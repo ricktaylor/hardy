@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use hardy_async::{CancellationToken, TaskPool};
-use hardy_bpa::{bpa::BpaRegistration, cla};
-use hardy_proto::client::RemoteBpa;
+use hardy_bpa::cla;
+use hardy_proto::client::{BpaClient, Endpoint};
 use hardy_tcpclv4::Tcpclv4;
 use tokio::{
     net::lookup_host,
@@ -46,7 +46,7 @@ impl DialFailures {
 
 pub struct Tcpclv4Server {
     cla: Arc<Tcpclv4>,
-    bpa_address: String,
+    bpa_endpoint: Endpoint,
     cla_name: String,
     peers: Vec<String>,
     tasks: TaskPool,
@@ -58,36 +58,45 @@ impl Tcpclv4Server {
     /// owns process policy (signals to the pool's cancellation token).
     pub fn new(config: Config, tasks: TaskPool) -> anyhow::Result<Self> {
         let cla = Tcpclv4::try_from(config.cla).context("Failed to create the TCPCLv4 CLA")?;
+        let bpa_endpoint =
+            BpaClient::default_endpoint(config.bpa_address).context("Invalid BPA address")?;
         Ok(Self {
             cla: Arc::new(cla),
-            bpa_address: config.bpa_address,
+            bpa_endpoint,
             cla_name: config.cla_name,
             peers: config.peers,
             tasks,
         })
     }
 
+    /// Registers with the BPA, dials the static peers, then holds the
+    /// registration handle until its session ends: the pool's cancellation
+    /// token, which the composition root wires signals to, a clean close, or
+    /// a lost connection.
     pub async fn run(self) -> anyhow::Result<()> {
-        info!("Connecting to BPA at {}", self.bpa_address);
+        info!("Connecting to BPA at {}", self.bpa_endpoint.uri());
 
-        let remote_bpa = RemoteBpa::new(self.bpa_address.clone());
+        let client = BpaClient::with_endpoint(self.bpa_endpoint.clone(), self.tasks.clone());
 
-        let node_ids = remote_bpa
-            .register_cla(
-                self.cla_name.clone(),
-                self.cla.clone(),
-                None,
-                self.cla.cla_init(),
-            )
+        // Registration returns once the handshake completes, and a failure
+        // returns here. The session runs on the pool. There is no automatic
+        // re-registration; a supervisor restarts the process.
+        let handle = client
+            .register_cla(self.cla_name.clone(), self.cla.clone(), self.cla.cla_init())
             .await
-            .map_err(|e| anyhow::anyhow!("CLA registration failed: {e}"))?;
-
+            .context("CLA registration failed")?;
         info!(
             "CLA {} registered, node IDs: {:?}",
             self.cla_name,
-            node_ids.iter().map(|n| n.to_string()).collect::<Vec<_>>()
+            handle
+                .id()
+                .iter()
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
         );
 
+        // Peering is a transport concern of the CLA entity, independent of
+        // the BPA registration.
         for peer in &self.peers {
             let cla = self.cla.clone();
             let peer = peer.clone();
@@ -99,20 +108,16 @@ impl Tcpclv4Server {
 
         info!("Started successfully");
 
-        self.tasks.cancel_token().cancelled().await;
-
-        self.shutdown().await;
-
+        // The handle resolves `Ok` only for an ending this process asked for
+        // (the pool's cancellation); the BPA closing the session or a lost
+        // connection is an error, so the exit code tells a supervisor to
+        // restart the process. The registration ran its own `on_unregister`,
+        // so the teardown left is the remaining tasks.
+        let result = handle.await;
+        self.tasks.shutdown().await;
         info!("Stopped");
 
-        Ok(())
-    }
-
-    /// Unregisters first, so the BPA stops offering bundles and sweeps this
-    /// CLA's queues, then waits for the remaining tasks.
-    async fn shutdown(&self) {
-        self.cla.unregister().await;
-        self.tasks.shutdown().await;
+        result.context("CLA session ended")
     }
 
     /// Resolution and connection failures are not fatal: a static peer may not
