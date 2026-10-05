@@ -292,23 +292,20 @@ impl Dispatcher {
             )
             .rebuild();
 
-        // Increment the Hop Count, where this node is the acceptor of the
-        // operations on it: ingress accepted them, and the block meets none
-        // here. The increment is a SHOULD (RFC 9171 §4.4.3), so one it is
-        // not travels unchanged, with its security operations, rather than
-        // holding the bundle back: a block still under a BIB operation,
-        // which this node holds no key for or could not accept, is not its
-        // to change, one the editor refuses (BCB-covered beside an encrypted
-        // BIB that may cover it) cannot be, and one this node could not
-        // read at ingress has no cached value.
+        // The increment is a SHOULD (RFC 9171 §4.4.3), so a Hop Count still
+        // under a BIB, refused by the editor, or unread at ingress travels
+        // unchanged; origination is not a hop, so an originated count stays.
         let signed = raw.blocks.values().any(|block| {
             block.block_type == block::Type::HopCount && block.bib != block::BibCoverage::None
         });
+        let originated = matches!(bundle.metadata.origin(), bundle::Origin::Originated);
         if signed {
             debug!(
                 "Hop Count block travels unchanged: under an integrity operation this node did not accept"
             );
-        } else if let Some(hop_count) = &bundle.metadata.per_hop.hop_count {
+        } else if let Some(hop_count) = &bundle.metadata.per_hop.hop_count
+            && !originated
+        {
             match editor.insert_block(block::Type::HopCount) {
                 Ok(block) => block
                     .with_flags(block::Flags {
