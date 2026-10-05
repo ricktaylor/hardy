@@ -48,7 +48,7 @@ The leg's planned work is on the branch, where the forward door streams. It open
 | Status | Task |
 |---|---|
 | ✅ | `Peer::forward` composes its own assignment record: the forward path no longer re-derives the peer identity from the channel's target status (on the branch) |
-| ✅ | An originated bundle leaves with its built Hop Count: origination is not a hop, so the next node makes the first increment (on the branch) |
+| ✅ | An originated bundle's Hop Count is incremented at egress as any other's: the source's send is a hop, so a limit of N allows N hops |
 | ✅ | `Store::load_stream`, the egress door's source, at its target signature (a pulled `Receiver<Segment>`): its interim body loads the whole bundle as one segment until the storage leg swaps in the backends' streamed load (on the branch) |
 | ✅ | The scheduled removals, the Egress Rewriters and the per-hop writes (with the legacy re-encode) run on one editor over the resident bytes, and the rebuild's chunks travel as segments, the payload passing through from the streamed load untouched (on the branch) |
 | ✅ | A cancelled transfer re-enters dispatch at once: `offer_to_cla` answers `cla::Error::StreamCancelled` with `OfferOutcome::Redispatch`, and `resolve_offer`'s one Redispatch arm re-claims the bundle and reloads it from storage, since the in-hand copy carries the attempt's in-memory rewrites; `transfer_outcome`'s `Failed` arm shares it. Every other `Cla::forward` error parks in `Waiting` (on the branch) |
