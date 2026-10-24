@@ -37,6 +37,14 @@ This document details the unit test cases for the `hardy-async` module. This cra
 | **Parent Cancels Child** | Shutdown the pool and verify the child token is cancelled. | `tests/bounded_task_pool.rs` | `shutdown().await` | Both cancel tokens triggered. |
 | **Shutdown Completion** | Spawn 4 tasks that await cancellation, then shutdown. | `tests/bounded_task_pool.rs` | `BoundedTaskPool::new(4)`, `shutdown().await` | Exactly 4 tasks completed when `shutdown` returns. |
 
+### 2.2a Semaphore
+
+*Objective: Verify the shared permit budget.*
+
+| Test Scenario | Description | Source File | Input | Expected Output |
+| ----- | ----- | ----- | ----- | ----- |
+| **Permits Held Until Dropped** | Hold every permit; a further acquire waits until one is dropped. | `tests/semaphore.rs` | `Semaphore::new(2)`, acquire 2, acquire a third | Third pending; ready once a held permit is dropped. |
+
 ### 2.3 sync::Mutex
 
 *Objective: Verify async-aware mutex semantics (wraps `tokio::sync::Mutex` or `std::sync::Mutex`).*

@@ -9,7 +9,7 @@
 
 ## 1. Functional Coverage Summary
 
-The `hardy-async` crate has no formal LLRs -- it is internal infrastructure. The table below maps functional areas to their verification status. All functional areas verified (17 pass).
+The `hardy-async` crate has no formal LLRs -- it is internal infrastructure. The table below maps functional areas to their verification status. All functional areas verified (19 pass).
 
 | Area | Feature | Result | Test |
 | :--- | :--- | :--- | :--- |
@@ -21,6 +21,7 @@ The `hardy-async` crate has no formal LLRs -- it is internal infrastructure. The
 | **BoundedTaskPool** | Default uses available parallelism | Pass | `tests/bounded_task_pool.rs::the_default_limit_is_the_available_parallelism` |
 | **BoundedTaskPool** | Graceful shutdown completes all tasks | Pass | `tests/bounded_task_pool.rs::shutdown_waits_for_every_task` |
 | **BoundedTaskPool** | Child and parent cancellation | Pass | `tests/bounded_task_pool.rs::cancelling_a_child_token_leaves_the_pool_running`, `shutdown_cancels_the_child_tokens` |
+| **Semaphore** | Clones share one budget; a dropped permit is released | Pass | `tests/semaphore.rs::permits_are_held_until_dropped` |
 | **channel** | FIFO, disconnection, rendezvous, error variants | Pass | `tests/channel.rs::unbounded_try_send_never_full`, `unbounded_send_fails_after_receiver_dropped`, `bounded_zero_is_rendezvous`, `recv_disconnects_after_drain`, `try_send_error_variants_return_the_message` |
 | **closeable** | Close semantics, drain, fullness, `len` | Pass | `tests/closeable.rs::send_recv_round_trip`, `close_rejects_subsequent_send`, `close_rejects_subsequent_try_send`, `buffered_messages_drain_then_disconnect`, `close_visible_to_clones`, `close_is_idempotent_across_clones`, `try_send_full_distinct_from_disconnected`, `dropping_receiver_disconnects_sender`, `recv_disconnects_on_close_with_empty_buffer`, `recv_disconnects_when_all_senders_dropped`, `parked_send_survives_close`, `len_reports_buffer_fill` |
 | **sync::Mutex** | Lock, try\_lock, into\_inner, get\_mut | Pass | `tests/sync.rs::general::mutex_basic`, `mutex_try_lock`, `mutex_into_inner`, `mutex_get_mut` |
@@ -36,12 +37,13 @@ The `hardy-async` crate has no formal LLRs -- it is internal infrastructure. The
 
 ### Integration Tests (`tests/`)
 
-54 test functions in 8 binaries, one per module, through the public API.
+55 test functions in 9 binaries, one per module, through the public API.
 
 | Binary | Tests | Scope |
 | :--- | :--- | :--- |
 | `tests/task_pool.rs` | 4 | Spawn and shutdown, spawn after shutdown, child token independence, parent cancels child |
 | `tests/bounded_task_pool.rs` | 5 | Concurrency limit and default limit measured behind a barrier, shutdown completion, child token independence, parent cancels child |
+| `tests/semaphore.rs` | 1 | Once every permit is held an acquire waits, and a dropped permit is released |
 | `tests/channel.rs` | 5 | Unbounded never full, send after receiver dropped, zero-capacity rendezvous, drain then disconnect, error variants return the message |
 | `tests/closeable.rs` | 12 | Round trip, close rejects sends, buffered drain after close, close visible to clones and idempotent, full is not disconnected, receiver drop, recv after close or after senders dropped, parked send survives close, `len` |
 | `tests/sync.rs` | 22 | The lock contract (basic, try, into\_inner, get\_mut) for `sync::Mutex`/`RwLock` and `sync::spin::Mutex`/`RwLock` through one macro; `Once` initialisation, idempotency, default, debug, and `wait` on and across threads |
@@ -70,6 +72,7 @@ Cross-reference against [`UTP-ASYNC-01`](unit_test_plan.md):
 | TaskPool lifecycle (spawn, cancel, shutdown) | 4 | Complete |
 | Hierarchical cancellation | 4 | Complete |
 | Bounded concurrency | 3 | Complete |
+| Semaphore | 1 | Complete |
 | Channels (`channel`, `closeable`) | 17 | Complete |
 | sync::Mutex | 4 | Complete |
 | sync::RwLock | 4 | Complete |
@@ -81,7 +84,7 @@ Cross-reference against [`UTP-ASYNC-01`](unit_test_plan.md):
 | Signal handling | 1 | Complete |
 | File watcher | 4 | Complete |
 | spawn! macro | 0 | Indirect (via consumers) |
-| **Total** | **58** | |
+| **Total** | **59** | |
 
 ## 4. Line Coverage
 
@@ -121,8 +124,8 @@ The figures predate the tests under `tests/` and the watcher tests; rerun the co
 
 The public API tests live under `tests/`, one binary per module, and see the crate as a consumer does; the watcher's tests are inline because `is_change_to` and `watch_loop` are private. No external test helpers, fixtures, or mock types are used.
 
-- The task pool, channel, Notify and sleep binaries are gated on the `tokio` feature; `tests/signal.rs` on `signal`; the general locks in `tests/sync.rs` on `std`. The spin locks and `Once` are `no_std` compatible.
-- Every wait synchronises on the event itself: pool tests rendezvous on a barrier and await cancellation; channel, Notify and sleep tests poll pinned futures; the sleep tests run on the paused clock.
+- The task pool, semaphore, channel, Notify and sleep binaries are gated on the `tokio` feature; `tests/signal.rs` on `signal`; the general locks in `tests/sync.rs` on `std`. The spin locks and `Once` are `no_std` compatible.
+- Every wait synchronises on the event itself: pool tests rendezvous on a barrier and await cancellation; semaphore, channel, Notify and sleep tests poll pinned futures; the sleep tests run on the paused clock.
 - The dev-dependency on tokio adds `rt-multi-thread`, which the doctests' `Runtime::new()` needs, and `test-util`, which the paused clock needs.
 
 ## 6. Key Gaps
@@ -135,4 +138,4 @@ The public API tests live under `tests/`, one binary per module, and see the cra
 
 ## 7. Conclusion
 
-The `hardy-async` crate has 58 tests: 54 under `tests/` through the public API and 4 inline for the watcher's private `is_change_to` and `watch_loop`. Every module with logic of its own is covered: the task pools' shutdown and concurrency bound, both channel flavours' close and disconnection contracts, the locks and `Once`, `Notify`'s stored and lost notifications, `sleep`'s early return and exact deadline, shutdown with the signal handler installed, and the watcher's change filter, its treatment of a rescan and its one callback per batch. The last measured line coverage, 76.1% (534/702 lines), predates the channel, Notify, sleep, signal and watcher tests.
+The `hardy-async` crate has 59 tests: 55 under `tests/` through the public API and 4 inline for the watcher's private `is_change_to` and `watch_loop`. Every module with logic of its own is covered: the task pools' shutdown and concurrency bound, the semaphore's shared budget, both channel flavours' close and disconnection contracts, the locks and `Once`, `Notify`'s stored and lost notifications, `sleep`'s early return and exact deadline, shutdown with the signal handler installed, and the watcher's change filter, its treatment of a rescan and its one callback per batch. The last measured line coverage, 76.1% (534/702 lines), predates the channel, Notify, sleep, signal and watcher tests.
