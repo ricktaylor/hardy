@@ -12,6 +12,7 @@ use std::{
 use hardy_bpa::{
     async_trait,
     bpa::{Bpa, BpaRegistration as _},
+    cla::Lanes,
     node_ids::NodeIds,
     routing::{RouteAction, StaticRoutingAgent},
     services::{self, Application, ApplicationSink, StatusNotify},
@@ -79,7 +80,7 @@ impl Peer {
 
     async fn serve(&self, application: Arc<dyn Application>) {
         self.bpa
-            .register_application(Service::Ipn(7), application)
+            .register_application(Service::Ipn(7), application, Lanes::Serial)
             .await
             .unwrap();
     }

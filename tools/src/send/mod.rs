@@ -12,6 +12,7 @@ use hardy_async::{TaskPool, signal::listen_for_cancel};
 use hardy_bpa::{
     Bytes,
     bpa::BpaRegistration as _,
+    cla::Lanes,
     services::{Error, SendOptions},
 };
 use tokio::time::timeout;
@@ -259,7 +260,11 @@ async fn exec_async(
     let application = Arc::new(Application::new(args.source.node().clone()));
     let exit_code = match node
         .bpa()
-        .register_application(args.source.service().clone(), application.clone())
+        .register_application(
+            args.source.service().clone(),
+            application.clone(),
+            Lanes::Serial,
+        )
         .await
     {
         Ok(_) => send(args, &application, payload, tasks.cancel_token()).await,
