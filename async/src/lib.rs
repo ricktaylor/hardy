@@ -9,6 +9,7 @@
 //!
 //! - [`TaskPool`] — manages cancellable tasks with graceful shutdown
 //! - [`BoundedTaskPool`] — a [`TaskPool`] with concurrency limits via a semaphore
+//! - [`Semaphore`] — a permit budget shared between tasks
 //! - [`CancellationToken`] and [`JoinHandle`] — the runtime's primitives behind one name
 //! - [`Notify`] — task notification primitive
 //! - [`channel`] — bounded and unbounded channels
@@ -59,6 +60,7 @@ pub mod channel;
 pub mod closeable;
 pub mod join_handle;
 pub mod notify;
+pub mod semaphore;
 pub mod sync;
 pub mod task_pool;
 pub mod time;
@@ -76,6 +78,7 @@ pub use self::bounded_task_pool::BoundedTaskPool;
 pub use self::cancellation_token::CancellationToken;
 pub use self::join_handle::JoinHandle;
 pub use self::notify::Notify;
+pub use self::semaphore::{OwnedSemaphorePermit, Semaphore};
 pub use self::task_pool::TaskPool;
 
 /// Returns the number of available hardware threads.

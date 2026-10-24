@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- The optional `egress-lane-cap` key (positive integer, default 8) sets the BPA's egress seat cap (`BpaBuilder::egress_lane_cap`): the most forwards one peer keeps in flight, bounding the lane count its CLA declares; worst-case memory per peer is the cap × `max-bundle-size`. CLAs that declare no lane limit — TCPCLv4, file-cla, and BIBE among the built-ins — now get up to the cap of concurrent forwards per peer. `1` forwards serially.
+
 ### Changed
 - `--upgrade-store` (`-u`) runs recovery too, as `--recover-store` does: an upgrade can remove records for recovery to rebuild from the bundle data, so an upgrade on its own would strand that data until the next recovery. Its help says the upgrade runs in place and cannot be undone, and `--recover-store`'s says it reconciles the metadata store with the bundle store, where it claimed to recover damaged records.
 - The `max-bundle-size` config key is a `u64` byte count (was bounded by the platform's pointer width), so a 32-bit node accepts the same configuration file as a 64-bit one; a value beyond the target's addressable bound is clamped by the library. A configured tcpclv4 CLA's transfer MRU is declared to the BPA at registration, so the effective size cap the CLA advertises to peers folds both limits.
