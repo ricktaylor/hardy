@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - The optional `egress-lane-cap` key (positive integer, default 8) sets the BPA's egress seat cap (`BpaBuilder::egress_lane_cap`): the most forwards one peer keeps in flight, bounding the lane count its CLA declares; worst-case memory per peer is the cap × `max-bundle-size`. CLAs that declare no lane limit — TCPCLv4, file-cla, and BIBE among the built-ins — now get up to the cap of concurrent forwards per peer. `1` forwards serially.
+- The optional `delivery-lane-cap` key (positive integer, default 8) sets the BPA's delivery seat cap (`BpaBuilder::delivery_lane_cap`): the most deliveries one service keeps in flight, bounding the lane count it declares at registration (one by default); worst-case memory per service is the cap × `max-bundle-size`. `1` delivers serially to every service. The built-in echo service declares a single lane.
 
 ### Changed
 - `--upgrade-store` (`-u`) runs recovery too, as `--recover-store` does: an upgrade can remove records for recovery to rebuild from the bundle data, so an upgrade on its own would strand that data until the next recovery. Its help says the upgrade runs in place and cannot be undone, and `--recover-store`'s says it reconciles the metadata store with the bundle store, where it claimed to recover damaged records.
