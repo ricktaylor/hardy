@@ -6,9 +6,14 @@ use core::{cell::OnceCell, ops::ControlFlow};
 
 use zeroize::Zeroizing;
 
-use super::{Decrypted, Error, bcb, key};
+use super::{
+    Decrypted, Error,
+    bcb::{OperationArgs, OperationSet},
+    key::KeySource,
+};
 use crate::{
-    HashMap, block,
+    HashMap,
+    block::{Block, Payload},
     editor::Editor,
     reader::{Availability, PlainReader, Reader},
 };
@@ -53,11 +58,11 @@ pub struct DecryptingReader<'a> {
     // Private, with the cache derived from them at construction: replacing
     // any of them afterwards would pair the memoised outcomes with other
     // blocks, bytes or keys.
-    blocks: &'a HashMap<u64, block::Block>,
+    blocks: &'a HashMap<u64, Block>,
     bodies: Bodies<'a>,
-    bcb_ops: &'a HashMap<u64, bcb::OperationSet>,
-    keys: &'a dyn key::KeySource,
-    // One cell per BCB-covered block, memoising its decrypt outcome.
+    bcb_ops: &'a HashMap<u64, OperationSet>,
+    keys: &'a dyn KeySource,
+    /// One cell per BCB-covered block, memoising its decrypt outcome.
     cache: HashMap<u64, OnceCell<Decrypt>>,
 }
 
@@ -73,17 +78,17 @@ impl<'a> DecryptingReader<'a> {
     /// Builds a reader over a parsed bundle's blocks, its complete
     /// in-memory bytes, its decoded BCB OperationSets, and a key source.
     pub fn new(
-        blocks: &'a HashMap<u64, block::Block>,
+        blocks: &'a HashMap<u64, Block>,
         source_data: &'a [u8],
-        bcb_ops: &'a HashMap<u64, bcb::OperationSet>,
-        keys: &'a dyn key::KeySource,
+        bcb_ops: &'a HashMap<u64, OperationSet>,
+        keys: &'a dyn KeySource,
     ) -> Self {
         Self {
             blocks,
             bodies: Bodies::Wire(source_data),
             bcb_ops,
             keys,
-            cache: Self::covered(blocks),
+            cache: Self::memo_cells(blocks),
         }
     }
 
@@ -98,22 +103,22 @@ impl<'a> DecryptingReader<'a> {
     /// staged block's data, or a kept block's wire bytes. A block the
     /// editor no longer holds reads as not resident.
     pub fn over_editor(
-        blocks: &'a HashMap<u64, block::Block>,
+        blocks: &'a HashMap<u64, Block>,
         editor: &'a Editor<'a>,
-        bcb_ops: &'a HashMap<u64, bcb::OperationSet>,
-        keys: &'a dyn key::KeySource,
+        bcb_ops: &'a HashMap<u64, OperationSet>,
+        keys: &'a dyn KeySource,
     ) -> Self {
         Self {
             blocks,
             bodies: Bodies::Editor(editor),
             bcb_ops,
             keys,
-            cache: Self::covered(blocks),
+            cache: Self::memo_cells(blocks),
         }
     }
 
-    // One empty memo cell per BCB-covered block.
-    fn covered(blocks: &HashMap<u64, block::Block>) -> HashMap<u64, OnceCell<Decrypt>> {
+    /// One empty memo cell per BCB-covered block.
+    fn memo_cells(blocks: &HashMap<u64, Block>) -> HashMap<u64, OnceCell<Decrypt>> {
         blocks
             .iter()
             .filter(|(_, block)| block.bcb.is_some())
@@ -178,11 +183,12 @@ impl<'a> DecryptingReader<'a> {
         let _ = cell.set(outcome);
     }
 
-    // The block's plain body: its wire bytes, or over an editor the body the
-    // editor holds. `None` when the body is not resident (`Block::payload`
-    // compares the extent in u64, so a block past usize::MAX on a 32-bit
-    // target is equally non-resident).
-    fn plain_body(&self, block_number: u64, block: &'a block::Block) -> Option<&'a [u8]> {
+    /// The block's plain body: its wire bytes, or over an editor the body the
+    /// editor holds. `None` when the body is not resident (`Block::payload`
+    /// compares the extent in u64, so a block past usize::MAX on a 32-bit
+    /// target is equally non-resident), and over an editor for a staged block
+    /// given no data yet.
+    fn plain_body(&self, block_number: u64, block: &'a Block) -> Option<&'a [u8]> {
         match self.bodies {
             Bodies::Wire(source_data) => block.payload(source_data),
             Bodies::Editor(editor) => editor.block(block_number).and_then(|(_, body)| body),
@@ -217,7 +223,7 @@ impl<'a> DecryptingReader<'a> {
         };
         op.decrypt(
             self.keys,
-            bcb::OperationArgs {
+            OperationArgs {
                 source: &opset.source,
                 target: block_number,
                 security_block: bcb_num,
@@ -234,7 +240,7 @@ impl<'a> DecryptingReader<'a> {
     fn wire_or_covering_bcb(
         &self,
         block_number: u64,
-    ) -> Result<ControlFlow<Option<block::Payload<'a>>, u64>, crate::Error> {
+    ) -> Result<ControlFlow<Option<Payload<'a>>, u64>, crate::Error> {
         let target = self
             .blocks
             .get(&block_number)
@@ -244,8 +250,7 @@ impl<'a> DecryptingReader<'a> {
         };
         match target.bcb {
             Some(bcb_num) => Ok(ControlFlow::Continue(bcb_num)),
-            // Unencrypted — the plain body is the plaintext.
-            None => Ok(ControlFlow::Break(Some(block::Payload::Borrowed(body)))),
+            None => Ok(ControlFlow::Break(Some(Payload::Borrowed(body)))),
         }
     }
 
@@ -273,10 +278,7 @@ impl<'a> DecryptingReader<'a> {
     ///   fails.
     /// - [`Altered`](crate::Error::Altered) when the coverage index and
     ///   `bcb_ops` disagree (mismatched parse products).
-    pub fn block_data(
-        &self,
-        block_number: u64,
-    ) -> Result<Option<block::Payload<'a>>, crate::Error> {
+    pub fn block_data(&self, block_number: u64) -> Result<Option<Payload<'a>>, crate::Error> {
         let bcb_num = match self.wire_or_covering_bcb(block_number)? {
             ControlFlow::Break(answer) => return Ok(answer),
             ControlFlow::Continue(bcb_num) => bcb_num,
@@ -287,15 +289,13 @@ impl<'a> DecryptingReader<'a> {
             .get(&block_number)
             .expect("the decrypt cache indexes every covered block");
         match cell.get() {
-            Some(Decrypt::Plain(plaintext)) => {
-                Ok(Some(block::Payload::Decrypted(plaintext.clone())))
-            }
+            Some(Decrypt::Plain(plaintext)) => Ok(Some(Payload::Decrypted(plaintext.clone()))),
             Some(Decrypt::NoKey) => Err(crate::Error::InvalidBPSec(Error::NoKey)),
             // A cached failure is re-run: a repeat failure is deterministic,
             // and re-running surfaces the exact cause instead of a summary.
             Some(Decrypt::Failed) | None => match self.decrypt_target(block_number, bcb_num) {
                 Ok(plaintext) => {
-                    let payload = block::Payload::Decrypted(plaintext.clone());
+                    let payload = Payload::Decrypted(plaintext.clone());
                     let _ = cell.set(Decrypt::Plain(plaintext));
                     Ok(Some(payload))
                 }
@@ -325,7 +325,7 @@ impl<'a> DecryptingReader<'a> {
     pub fn into_block_data(
         mut self,
         block_number: u64,
-    ) -> Result<Option<block::Payload<'a>>, crate::Error> {
+    ) -> Result<Option<Payload<'a>>, crate::Error> {
         let bcb_num = match self.wire_or_covering_bcb(block_number)? {
             ControlFlow::Break(answer) => return Ok(answer),
             ControlFlow::Continue(bcb_num) => bcb_num,
@@ -336,34 +336,33 @@ impl<'a> DecryptingReader<'a> {
             .remove(&block_number)
             .and_then(OnceCell::into_inner)
         {
-            Some(Decrypt::Plain(plaintext)) => Ok(Some(block::Payload::Decrypted(plaintext))),
+            Some(Decrypt::Plain(plaintext)) => Ok(Some(Payload::Decrypted(plaintext))),
             Some(Decrypt::NoKey) => Err(crate::Error::InvalidBPSec(Error::NoKey)),
             // A cached failure is re-run, as `block_data` does, for the exact
             // cause.
             Some(Decrypt::Failed) | None => self
                 .decrypt_target(block_number, bcb_num)
-                .map(|plaintext| Some(block::Payload::Decrypted(plaintext))),
+                .map(|plaintext| Some(Payload::Decrypted(plaintext))),
         }
     }
 }
 
 impl<'a> Reader<'a> for DecryptingReader<'a> {
-    // Panics when a block's coverage index names a BCB absent from
-    // `bcb_ops`, or one with no operation for the block. The parser derives
-    // the coverage index from the OperationSets themselves, so either means
-    // mismatched parse products (see the type doc) — a logic error, not a
-    // runtime state — and this infallible method has no error channel to
-    // report it through.
-    fn block(&'a self, block_number: u64) -> Option<(&'a block::Block, Availability<'a>)> {
+    /// Reads a block, decrypting a covered one on its first request.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a block's coverage index names a BCB absent from
+    /// `bcb_ops`, or one with no operation for the block: the parser derives
+    /// the coverage index from the OperationSets themselves, so either means
+    /// mismatched parse products (see [`DecryptingReader`]).
+    fn block(&'a self, block_number: u64) -> Option<(&'a Block, Availability<'a>)> {
         let block = self.blocks.get(&block_number)?;
         let Some(body) = self.plain_body(block_number, block) else {
             return Some((block, Availability::NotResident));
         };
         let Some(bcb_num) = block.bcb else {
-            return Some((
-                block,
-                Availability::Available(block::Payload::Borrowed(body)),
-            ));
+            return Some((block, Availability::Available(Payload::Borrowed(body))));
         };
 
         let outcome = self
@@ -381,16 +380,14 @@ impl<'a> Reader<'a> for DecryptingReader<'a> {
         Some((
             block,
             match outcome {
-                Decrypt::Plain(plaintext) => {
-                    Availability::Available(block::Payload::Borrowed(plaintext))
-                }
+                Decrypt::Plain(plaintext) => Availability::Available(Payload::Borrowed(plaintext)),
                 Decrypt::NoKey => Availability::NoKey,
                 Decrypt::Failed => Availability::NotDecryptable,
             },
         ))
     }
 
-    fn block_header(&'a self, block_number: u64) -> Option<&'a block::Block> {
+    fn block_header(&'a self, block_number: u64) -> Option<&'a Block> {
         self.blocks.get(&block_number)
     }
 }
