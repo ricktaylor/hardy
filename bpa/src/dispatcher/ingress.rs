@@ -1,9 +1,9 @@
 use alloc::sync::Arc;
 use core::{mem::take, ops::ControlFlow};
-use trace_err::*;
 
+// Aliased: the wire bundle beside the record `Bundle`, and bpv7's `Error`.
 use hardy_bpv7::{
-    Error as Bpv7Error,
+    Bundle as Bpv7Bundle, Error as Bpv7Error,
     block::{self, BibCoverage},
     bpsec::{Role, Roles, SecurityServices, bcb, bib, key::KeySource},
     builder::PayloadTrailer,
@@ -12,6 +12,7 @@ use hardy_bpv7::{
     parse::Parsed,
     status_report::ReasonCode,
 };
+use trace_err::*;
 use tracing::{debug, info};
 
 #[cfg(feature = "instrument")]
@@ -66,8 +67,11 @@ struct Admitted {
 enum Rewritten {
     /// The bundle as received.
     Unchanged,
-    Headers(hardy_bpv7::Bundle, Vec<Chunk>),
-    Payload(hardy_bpv7::Bundle, Vec<Chunk>, PayloadTrailer),
+    /// The headers rebuilt, the payload streaming on as received.
+    Headers(Bpv7Bundle, Vec<Chunk>),
+    /// The headers rebuilt through the payload block's header, the payload's
+    /// data framed by the trailer, where this node accepts the payload.
+    Payload(Bpv7Bundle, Vec<Chunk>, PayloadTrailer),
 }
 
 /// The payload's stages, begun on the resident headers for the drain to feed,
@@ -326,7 +330,7 @@ impl Dispatcher {
         // resident head may include payload bytes, or the whole bundle, so
         // there is one store path, not a resident/streamed fork. The door
         // owns the validation: a `ValidatingReceiver` decorates the arrival
-        // and `Store::save_stream` is the validation-blind drain. For a
+        // and `Store::save` is the validation-blind drain. For a
         // complete-at-head arrival the decorator yields the head as the
         // stream's `Final` and settles from it alone: the header pass already
         // took the arrival's `Final`, so the inner stream is not pulled again.
@@ -580,7 +584,7 @@ impl Dispatcher {
                         trailer,
                     )),
                 );
-                let outcome = self.store.save_stream(&mut tail_rx, max_size).await;
+                let outcome = self.store.save(&mut tail_rx, max_size).await;
                 (rebuilt, outcome, tail_rx)
             }
             Rewritten::Headers(rebuilt, chunks) => {
@@ -595,7 +599,7 @@ impl Dispatcher {
                 );
                 let outcome = {
                     let mut rebuilt_rx = RebuiltHeaders::new(chunks, &resident, &mut tail_rx);
-                    self.store.save_stream(&mut rebuilt_rx, max_size).await
+                    self.store.save(&mut rebuilt_rx, max_size).await
                 };
                 (rebuilt, outcome, tail_rx)
             }
@@ -609,7 +613,7 @@ impl Dispatcher {
                     payload_data,
                     None,
                 );
-                let outcome = self.store.save_stream(&mut tail_rx, max_size).await;
+                let outcome = self.store.save(&mut tail_rx, max_size).await;
                 (received, outcome, tail_rx)
             }
         };
