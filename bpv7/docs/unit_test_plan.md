@@ -89,7 +89,7 @@ The following scenarios are verified by the unit tests located in `bpv7/src/`.
 
 | Test Scenario | Description | Source File | Input | Expected Output |
  | ----- | ----- | ----- | ----- | ----- |
-| **Bundle Age Expiry** | Verify rejection if Creation Time is zero and Bundle Age missing. (LLR 1.1.33) | TODO | Bundle (Time=0, No Age) | Error: `MissingBundleAge` |
+| **Bundle Age Expiry** | Verify rejection if Creation Time is zero and Bundle Age missing. (LLR 1.1.33) | `tests/parse.rs` | Bundle (Time=0, No Age) | Error: `MissingBundleAge` |
 | **Hop Count** | Verify Hop Count parsing and limit checks. (LLR 1.1.34) | TODO | Bundle with HopCount | Parsed/Error if exceeded |
 | **Non-canonical Rejection** | Verify a bundle with non-deterministic CBOR is rejected, not rewritten. (LLR 1.1.31) | `tests/parse.rs` | Non-canonical Bundle | Error: `NotCanonical` |
 | **Extension Parsing** | Verify parsing of PreviousNode, BundleAge, HopCount. (LLR 1.1.19) | TODO | Bundle with Ext Blocks | Valid `Bundle` fields |

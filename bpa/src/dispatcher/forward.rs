@@ -290,10 +290,10 @@ impl Dispatcher {
         // security acceptor and verified it at ingress, as for a hop-by-hop
         // PreviousNode signature, the strip also discharges the RFC 9172
         // §5.1.2 acceptor duty; elsewhere the node in effect acts as the
-        // acceptor of an operation it may not have verified. A Previous Node
-        // or Bundle Age block the editor cannot safely update (BCB-covered,
-        // so possibly under an encrypted BIB) refuses, and the caller parks
-        // the bundle: both writes are MUSTs (RFC 9171 §5.4).
+        // acceptor of an operation it may not have verified. bpv7's parse
+        // never marks a Previous Node or Bundle Age block as maybe under an
+        // encrypted BIB, so the editor updates either; should it refuse one,
+        // the caller parks the bundle: both writes are MUSTs (RFC 9171 §5.4).
         let covered = |(_, e)| PerHopRefusal::Covered(e);
 
         // Previous Node Block

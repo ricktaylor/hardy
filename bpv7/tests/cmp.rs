@@ -57,11 +57,15 @@ fn different_primary_destination_detected() {
 
 #[test]
 fn missing_block_detected() {
-    // ORIGINAL minus the BundleAge block — different type set.
-    let no_age = hex!(
-        "9F88070000820282010282028202018202820201820018281A000F424085010100005823526561647920746F2067656E657261746520612033322D62797465207061796C6F6164FF"
+    // The Hop Count block added to `ORIGINAL` changes the block type set.
+    let with_hop_count = hex!(
+        "9F88070000820282010282028202018202820201820018281A000F4240"
+        "8507020000 4100"           // BundleAge block 2, age 0
+        "850A030000 4482181E00"     // HopCount block 3, limit 30, count 0
+        "85010100005823526561647920746F2067656E657261746520612033322D62797465207061796C6F6164"
+        "FF"
     );
-    assert!(!eq(ORIGINAL, &no_age));
+    assert!(!eq(ORIGINAL, &with_hop_count));
 }
 
 // --- block flags ---
@@ -194,6 +198,7 @@ fn previous_node_identical() {
     let bundle = hex!(
         "9F88070000820282010282028202018202820201820018281A000F4240"
         "8506020000458202820101"   // PreviousNode block 2, body = ipn:1.1
+        "8507030000 4100"          // BundleAge block 3, age 0
         "85010100005823526561647920746F2067656E657261746520612033322D62797465207061796C6F6164"
         "FF"
     );
@@ -206,12 +211,14 @@ fn different_previous_node_detected() {
     let pn_1_1 = hex!(
         "9F88070000820282010282028202018202820201820018281A000F4240"
         "8506020000458202820101"   // PreviousNode block 2, body = ipn:1.1
+        "8507030000 4100"          // BundleAge block 3, age 0
         "85010100005823526561647920746F2067656E657261746520612033322D62797465207061796C6F6164"
         "FF"
     );
     let pn_2_1 = hex!(
         "9F88070000820282010282028202018202820201820018281A000F4240"
         "8506020000458202820201"   // PreviousNode block 2, body = ipn:2.1
+        "8507030000 4100"          // BundleAge block 3, age 0
         "85010100005823526561647920746F2067656E657261746520612033322D62797465207061796C6F6164"
         "FF"
     );

@@ -427,8 +427,8 @@ impl<'a> Editor<'a> {
         Some((
             self.bib_overrides
                 .get(&block_number)
-                .cloned()
-                .unwrap_or_else(|| block.bib.clone()),
+                .copied()
+                .unwrap_or(block.bib),
             self.bcb_overrides
                 .get(&block_number)
                 .copied()
@@ -876,7 +876,7 @@ impl<'a> Editor<'a> {
                 // source bytes are ciphertext even after a strip.
                 let (bib, bcb) = self
                     .current_coverage(block_number)
-                    .unwrap_or_else(|| (block.bib.clone(), block.bcb));
+                    .unwrap_or((block.bib, block.bcb));
                 tmpl.block.bib = bib;
                 tmpl.block.bcb = bcb;
                 (false, tmpl)
@@ -1156,8 +1156,7 @@ impl<'a> Editor<'a> {
     /// [`MissingBundleAge`](Error::MissingBundleAge) when the edits leave a
     /// bundle without a creation time and without a Bundle Age block (RFC
     /// 9171 §4.4.2), by removing the block or by setting a timestamp without
-    /// a creation time. A bundle that lacked both before the edits is
-    /// rebuilt.
+    /// a creation time.
     pub fn rebuild_bundle(mut self) -> Result<(bundle::Bundle, Vec<Chunk>), Error> {
         self.check_report_on_failure()?;
         self.check_bundle_age()?;
@@ -1231,7 +1230,7 @@ impl<'a> Editor<'a> {
         // Apply security metadata overrides from Signer/Encryptor
         for (block_number, bib) in &self.bib_overrides {
             if let Some(block) = blocks_out.get_mut(block_number) {
-                block.bib = bib.clone();
+                block.bib = *bib;
             }
         }
         for (block_number, bcb) in &self.bcb_overrides {
@@ -1349,21 +1348,10 @@ impl<'a> Editor<'a> {
     }
 
     // RFC 9171 §4.4.2 against the final bundle, checked when it is rebuilt
-    // for the reason `check_report_on_failure` gives. A bundle that arrived
-    // without either passes, since a node that does not enforce the rule
-    // admits one and must still edit it.
+    // for the reason `check_report_on_failure` gives.
     fn check_bundle_age(&self) -> Result<(), Error> {
         let primary = self.primary.as_ref().unwrap_or(&self.original.primary);
         if !primary.requires_bundle_age() || self.contains_block_type(block::Type::BundleAge) {
-            return Ok(());
-        }
-        if self.original.primary.requires_bundle_age()
-            && !self
-                .original
-                .blocks
-                .values()
-                .any(|block| block.block_type == block::Type::BundleAge)
-        {
             return Ok(());
         }
         Err(Error::MissingBundleAge)
