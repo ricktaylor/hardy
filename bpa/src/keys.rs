@@ -18,13 +18,13 @@ pub trait KeyProvider: Send + Sync {
     /// (primary block + blocks map), and `data` its resident bytes. At an
     /// input door `data` may be only a prefix — the header blocks and
     /// whatever of the payload has arrived — so a block's extent can run
-    /// past its end. At the egress door and a raw service's delivery it is a
-    /// prefix of the stored bundle that reaches the payload's data, so every
-    /// block the output stages edit or read lies within it, and at an
-    /// Application's delivery the whole bundle. The decoded
-    /// extension fields (`previous_node`, `bundle_age`, `hop_count`) are *not*
-    /// available here — keyed BPSec hasn't run yet — so an implementation
-    /// that needs them must decode the relevant extension blocks itself.
+    /// past its end. At the per-attempt header rewrites it is a prefix of the
+    /// stored bundle that reaches the payload's data, with any declared
+    /// Deliver peek, so every block the output stages edit or read lies
+    /// within it. The decoded extension fields (`previous_node`, `bundle_age`,
+    /// `hop_count`) are *not* available here — keyed BPSec hasn't run yet —
+    /// so an implementation that needs them must decode the relevant
+    /// extension blocks itself.
     ///
     /// [`KeySource`]: hardy_bpv7::bpsec::key::KeySource
     fn key_source(&self, bundle: &hardy_bpv7::Bundle, data: &[u8]) -> Box<dyn KeySource>;
