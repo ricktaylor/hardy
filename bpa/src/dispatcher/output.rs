@@ -71,8 +71,8 @@ pub async fn pull_headers(
     let hold_to = payload.start + held_peek;
 
     let mut first: Option<Bytes> = None;
-    let mut gathered: Option<BytesMut> = None;
-    let loaded = loop {
+    let mut buf: Option<BytesMut> = None;
+    let loaded_bundle = loop {
         let (data, last) = match stream
             .recv()
             .await
@@ -82,7 +82,7 @@ pub async fn pull_headers(
             Segment::Final(data) => (data, true),
         };
 
-        let held = if let Some(current) = gathered.as_mut() {
+        let held = if let Some(current) = buf.as_mut() {
             current.extend_from_slice(&data);
             current.len()
         } else if let Some(head) = first.take() {
@@ -96,7 +96,7 @@ pub async fn pull_headers(
             };
             current.extend_from_slice(&data);
             let held = current.len();
-            gathered = Some(current);
+            buf = Some(current);
             held
         } else {
             let held = data.len();
@@ -105,7 +105,7 @@ pub async fn pull_headers(
         };
 
         if held as u64 >= hold_to {
-            let resident = match (first, gathered) {
+            let resident = match (first, buf) {
                 (Some(bytes), None) => bytes,
                 (None, Some(buffer)) => buffer.freeze(),
                 _ => unreachable!("exactly one accumulator holds the pulled bytes"),
@@ -120,7 +120,7 @@ pub async fn pull_headers(
             break None;
         }
     };
-    loaded.trace_expect("a stored bundle reaches its payload data")
+    loaded_bundle.trace_expect("a stored bundle reaches its payload data")
 }
 
 /// Returns the stored payload block's data range, in the stored bytes. Its
@@ -307,10 +307,10 @@ mod tests {
     #[tokio::test]
     async fn a_whole_buffer_load_is_held_as_is() {
         let (bundle, data) = stored(b"held as loaded");
-        let loaded = pull_headers(&bundle, Box::new(data.clone()), 0).await;
-        assert_eq!(loaded.resident.as_ptr(), data.as_ptr());
-        assert_eq!(loaded.resident.len(), data.len());
-        assert!(loaded.rest.is_none());
+        let loaded_bundle = pull_headers(&bundle, Box::new(data.clone()), 0).await;
+        assert_eq!(loaded_bundle.resident.as_ptr(), data.as_ptr());
+        assert_eq!(loaded_bundle.resident.len(), data.len());
+        assert!(loaded_bundle.rest.is_none());
     }
 
     // Wherever the load is cut (a header region split across two and three
@@ -330,16 +330,16 @@ mod tests {
             (vec![start + 3], start + 3, true),
             (vec![data.len()], data.len(), true),
         ] {
-            let loaded = pull_headers(&bundle, load(&data, &splits).await, 0).await;
-            assert_eq!(loaded.resident.len(), held, "cut at {splits:?}");
+            let loaded_bundle = pull_headers(&bundle, load(&data, &splits).await, 0).await;
+            assert_eq!(loaded_bundle.resident.len(), held, "cut at {splits:?}");
             assert_eq!(
-                loaded.resident.as_ptr() == data.as_ptr(),
+                loaded_bundle.resident.as_ptr() == data.as_ptr(),
                 shared,
                 "cut at {splits:?}: only a split header region is gathered"
             );
-            assert_eq!(loaded.rest.is_some(), !splits.is_empty());
+            assert_eq!(loaded_bundle.rest.is_some(), !splits.is_empty());
 
-            let (total_len, segments) = output(&bundle, loaded).await;
+            let (total_len, segments) = output(&bundle, loaded_bundle).await;
             assert_eq!(concat(&segments), &*expected, "cut at {splits:?}");
             assert_eq!(total_len, expected.len() as u64, "cut at {splits:?}");
         }
@@ -351,9 +351,9 @@ mod tests {
     async fn a_loaded_bundle_ends_after_its_final() {
         let (bundle, data) = stored(b"replayed once");
         let start = payload_start(&bundle);
-        let mut loaded = pull_headers(&bundle, load(&data, &[start]).await, 0).await;
-        assert_eq!(concat(&drain(&mut loaded).await), &*data);
-        assert!(matches!(loaded.recv().await, Err(RecvError)));
+        let mut loaded_bundle = pull_headers(&bundle, load(&data, &[start]).await, 0).await;
+        assert_eq!(concat(&drain(&mut loaded_bundle).await), &*data);
+        assert!(matches!(loaded_bundle.recv().await, Err(RecvError)));
     }
 
     // The rebuilt header region is yielded as one segment, and the kept
@@ -361,8 +361,8 @@ mod tests {
     #[tokio::test]
     async fn the_payload_shares_the_stored_allocation() {
         let (bundle, data) = stored(b"zero-copy payload");
-        let loaded = pull_headers(&bundle, Box::new(data.clone()), 0).await;
-        let (_, segments) = output(&bundle, loaded).await;
+        let loaded_bundle = pull_headers(&bundle, Box::new(data.clone()), 0).await;
+        let (_, segments) = output(&bundle, loaded_bundle).await;
         let [Segment::Next(head), Segment::Final(payload)] = segments.as_slice() else {
             panic!("the rebuilt headers, then the payload block: {segments:?}");
         };
@@ -387,8 +387,8 @@ mod tests {
             (vec![start], false),
             (vec![start + 3], false),
         ] {
-            let loaded = pull_headers(&bundle, load(&data, &splits).await, 0).await;
-            let editor = Editor::new(&bundle, &loaded.resident);
+            let loaded_bundle = pull_headers(&bundle, load(&data, &splits).await, 0).await;
+            let editor = Editor::new(&bundle, &loaded_bundle.resident);
             let current = editor.current_bundle();
             let reader =
                 DecryptingReader::over_editor(&current.blocks, &editor, &no_bcbs, &no_keys);
@@ -411,8 +411,8 @@ mod tests {
     async fn an_empty_payload_streams() {
         let (bundle, data) = stored(b"");
         let expected = Chunk::flatten(rebuild(&bundle, &data), &data);
-        let loaded = pull_headers(&bundle, Box::new(data.clone()), 0).await;
-        let (total_len, segments) = output(&bundle, loaded).await;
+        let loaded_bundle = pull_headers(&bundle, Box::new(data.clone()), 0).await;
+        let (total_len, segments) = output(&bundle, loaded_bundle).await;
         assert_eq!(concat(&segments), &*expected);
         assert_eq!(total_len, expected.len() as u64);
     }
@@ -424,9 +424,9 @@ mod tests {
         let (bundle, data) = stored(&[0x6B; 64]);
         let start = payload_start(&bundle);
         for splits in [vec![], vec![10, start + 10], vec![start], vec![start + 3]] {
-            let mut loaded = pull_headers(&bundle, load(&data, &splits).await, 0).await;
+            let mut loaded_bundle = pull_headers(&bundle, load(&data, &splits).await, 0).await;
             assert_eq!(
-                concat(&drain(&mut loaded).await),
+                concat(&drain(&mut loaded_bundle).await),
                 &*data,
                 "cut at {splits:?}"
             );
@@ -447,14 +447,14 @@ mod tests {
             (vec![start + 8], 8, start + 8),
             (vec![10, start + 40, end], 100, end),
         ] {
-            let loaded = pull_headers(&bundle, load(&data, &splits).await, peek).await;
+            let loaded_bundle = pull_headers(&bundle, load(&data, &splits).await, peek).await;
             assert_eq!(
-                loaded.resident.len(),
+                loaded_bundle.resident.len(),
                 held,
                 "peek {peek}, cut at {splits:?}"
             );
-            assert_eq!(&loaded.resident[..], &data[..held]);
-            assert!(loaded.rest.is_some(), "the rest still streams");
+            assert_eq!(&loaded_bundle.resident[..], &data[..held]);
+            assert!(loaded_bundle.rest.is_some(), "the rest still streams");
         }
     }
 
@@ -500,9 +500,10 @@ mod tests {
             vec![start + 3, end - 2],
             vec![end],
             vec![start, end + 2],
+            vec![data.len()],
         ] {
-            let loaded = pull_headers(&bundle, load(&data, &splits).await, 0).await;
-            let mut stream = PayloadReceiver::new(&bundle, loaded);
+            let loaded_bundle = pull_headers(&bundle, load(&data, &splits).await, 0).await;
+            let mut stream = PayloadReceiver::new(&bundle, loaded_bundle);
             assert_eq!(stream.total_len(), 64, "cut at {splits:?}");
             let segments = drain(&mut stream).await;
             assert_eq!(concat(&segments), expected, "cut at {splits:?}");
@@ -516,27 +517,42 @@ mod tests {
         let (bundle, data) = stored(&[0x19; 64]);
         let start = payload_start(&bundle);
         let end = start + 64;
-        let pulled = Arc::new(AtomicUsize::new(0));
+        let pulls = Arc::new(AtomicUsize::new(0));
         let load = Counted {
             segments: cut(&data, &[start + 3, end, end + 2]),
-            pulled: pulled.clone(),
+            pulled: pulls.clone(),
         };
-        let loaded = pull_headers(&bundle, Box::new(load), 0).await;
-        let mut stream = PayloadReceiver::new(&bundle, loaded);
+        let loaded_bundle = pull_headers(&bundle, Box::new(load), 0).await;
+        let mut stream = PayloadReceiver::new(&bundle, loaded_bundle);
         let segments = drain(&mut stream).await;
         assert_eq!(concat(&segments), bundle.blocks[&1].payload(&data).unwrap());
         assert_eq!(
-            pulled.load(Ordering::Relaxed),
+            pulls.load(Ordering::Relaxed),
             2,
             "the headers' segment and the data's rest, nothing after"
         );
     }
 
+    // Past its `Final`, a payload stream reports the stream ended, as a loaded
+    // bundle does.
+    #[tokio::test]
+    async fn a_payload_stream_ends_after_its_final() {
+        let (bundle, data) = stored(b"streamed once");
+        let start = payload_start(&bundle);
+        let loaded_bundle = pull_headers(&bundle, load(&data, &[start + 2]).await, 0).await;
+        let mut stream = PayloadReceiver::new(&bundle, loaded_bundle);
+        assert_eq!(
+            concat(&drain(&mut stream).await),
+            bundle.blocks[&1].payload(&data).unwrap()
+        );
+        assert!(matches!(stream.recv().await, Err(RecvError)));
+    }
+
     #[tokio::test]
     async fn an_empty_payload_streams_empty() {
         let (bundle, data) = stored(b"");
-        let loaded = pull_headers(&bundle, Box::new(data.clone()), 0).await;
-        let mut stream = PayloadReceiver::new(&bundle, loaded);
+        let loaded_bundle = pull_headers(&bundle, Box::new(data.clone()), 0).await;
+        let mut stream = PayloadReceiver::new(&bundle, loaded_bundle);
         assert_eq!(stream.total_len(), 0);
         assert!(matches!(stream.recv().await, Ok(Segment::Final(data)) if data.is_empty()));
     }
