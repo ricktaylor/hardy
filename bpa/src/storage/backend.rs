@@ -46,6 +46,12 @@ pub type ConfirmResponse = (BundleMetadata, BundleStatus);
 /// A change to how a backend stores a status or a bundle must come with a schema migration, so
 /// that a build too old to decode a record refuses the store when it opens it, and a build that
 /// can no longer read an older store's records removes or rewrites them as it upgrades it.
+///
+/// # Errors
+///
+/// An `Err` from any method is fatal: the BPA logs it and aborts the process. Recover from
+/// a transient failure inside the method, and return `Err` only for one that cannot be
+/// recovered.
 #[async_trait]
 pub trait MetadataStorage: Send + Sync {
     /// Retrieves the metadata for the bundle with the given `bundle_id`, or
@@ -209,6 +215,12 @@ pub type RecoveryResponse = (Arc<str>, OffsetDateTime);
 ///
 /// `recover` delivers entries to the caller via a [`Sender<RecoveryResponse>`] sink rather
 /// than returning a collection. See the [`MetadataStorage`] trait docs for the rationale.
+///
+/// # Errors
+///
+/// An `Err` from any method is fatal: the BPA logs it and aborts the process. Recover from
+/// a transient failure inside the method, and return `Err` only for one that cannot be
+/// recovered.
 #[async_trait]
 pub trait BundleStorage: Send + Sync {
     /// Recovers bundles from the bundle storage, pushing each to `stream`.
