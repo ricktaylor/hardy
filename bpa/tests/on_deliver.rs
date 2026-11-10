@@ -8,7 +8,9 @@ use hardy_bpa::keys::KeyProvider;
 use hardy_bpa::{
     Bytes, async_trait,
     bpa::{Bpa, BpaRegistration},
+    builder::BpaBuilder,
     cla,
+    filter::{RewriteContext, Rewriter, pack::FilterPack},
     node_ids::NodeIds,
     services,
     storage::{MetadataMemStorage, MetadataStorage},
@@ -24,8 +26,11 @@ use hardy_bpv7::{
     },
 };
 use hardy_bpv7::{
+    // Aliased: the key `Type` from bpsec is imported above.
+    block::{self, Type as BlockType},
     builder::Builder,
     bundle::{Flags, Id},
+    crc::CrcType,
     creation_timestamp::CreationTimestamp,
     eid::{Eid, IpnNodeId, NodeId, Service},
     parse::parse,
@@ -40,6 +45,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+// ---------------------------------------------------------------------------
 
 enum Event {
     /// The buffering service assembled the whole bundle.
@@ -53,6 +59,10 @@ enum Event {
     /// The delivery failed.
     Failed,
 }
+
+// ---------------------------------------------------------------------------
+// Mock services
+// ---------------------------------------------------------------------------
 
 /// Consumes the stream segment by segment, recording every segment it pulls.
 struct StreamingService {
@@ -254,6 +264,10 @@ impl services::Service for HoldingService {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Minimal CLA to inject inbound bundles
+// ---------------------------------------------------------------------------
+
 struct IngressCla {
     sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
 }
@@ -290,6 +304,10 @@ impl cla::Cla for IngressCla {
         Ok(cla::ForwardBundleResult::Sent)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
 
 fn build_bundle(source: &Eid, destination: &Eid, payload: &[u8]) -> Bytes {
     let (_, data) = Builder::new(source.clone(), destination.clone())
@@ -371,10 +389,14 @@ async fn bpa_with_inbound(payload: &[u8]) -> (Bpa, Bytes) {
     (bpa, inbound)
 }
 
-/// A streaming service receives the whole bundle as a single `Final`
-/// segment with an exact `total_len`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn streaming_service_receives_single_final_segment() {
+// ---------------------------------------------------------------------------
+// Full-path tests: deliver_bundle -> on_deliver
+// ---------------------------------------------------------------------------
+
+// Delivers a bundle from ipn:0.2.1 to a streaming service at ipn:0.1.7 on a
+// BPA built from `builder`, returning what the service pulled (id, segments
+// through the `Final`, `total_len`) and the bundle as it arrived.
+async fn stream_to_service(builder: BpaBuilder) -> (Id, Vec<Segment>, u64, Bytes) {
     let node_ids = NodeIds::try_from(
         [NodeId::Ipn(IpnNodeId {
             allocator_id: 0,
@@ -383,7 +405,7 @@ async fn streaming_service_receives_single_final_segment() {
         .as_slice(),
     )
     .unwrap();
-    let bpa = Bpa::builder().node_ids(node_ids).build().await.unwrap();
+    let bpa = builder.node_ids(node_ids).build().await.unwrap();
     bpa.start(false).await;
 
     let (svc, events_rx) = StreamingService::new(false);
@@ -391,6 +413,11 @@ async fn streaming_service_receives_single_final_segment() {
         .await
         .unwrap();
 
+    let inbound = build_bundle(
+        &"ipn:0.2.1".parse().unwrap(),
+        &"ipn:0.1.7".parse().unwrap(),
+        b"ping",
+    );
     let cla = IngressCla::new();
     bpa.register_cla(
         "ingress".to_string(),
@@ -404,15 +431,7 @@ async fn streaming_service_receives_single_final_segment() {
         cla.sink
             .get()
             .unwrap()
-            .dispatch(
-                None,
-                None,
-                &mut build_bundle(
-                    &"ipn:0.2.1".parse().unwrap(),
-                    &"ipn:0.1.7".parse().unwrap(),
-                    b"ping",
-                ),
-            )
+            .dispatch(None, None, &mut inbound.clone())
             .await
             .unwrap(),
         cla::Acceptance::Accepted
@@ -426,25 +445,90 @@ async fn streaming_service_receives_single_final_segment() {
     else {
         panic!("Expected the streamed door, got another event");
     };
-    assert_eq!(segments.len(), 1);
-    let Segment::Final(data) = &segments[0] else {
-        panic!("Expected a single Final segment");
-    };
+
+    // A completed shutdown is the barrier: nothing else reaches the service.
+    bpa.shutdown().await;
+    assert!(events_rx.is_empty());
+    (bundle_id, segments, total_len, inbound)
+}
+
+// The segments' bytes, checked to end in exactly one `Final`.
+fn assemble(segments: &[Segment]) -> Bytes {
+    let (last, init) = segments.split_last().expect("at least the Final");
+    assert!(
+        matches!(last, Segment::Final(_)),
+        "the stream ends in a Final"
+    );
+    assert!(
+        init.iter().all(|s| matches!(s, Segment::Next(_))),
+        "only the last segment is a Final"
+    );
+    segments
+        .iter()
+        .flat_map(|(Segment::Next(data) | Segment::Final(data))| data.iter().copied())
+        .collect::<Vec<u8>>()
+        .into()
+}
+
+/// A streaming service receives the stored bundle, unedited, ending in a
+/// `Final`, with an exact `total_len`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streaming_service_receives_the_stored_bundle() {
+    let (bundle_id, segments, total_len, inbound) = stream_to_service(Bpa::builder()).await;
+    let data = assemble(&segments);
+    assert_eq!(total_len, data.len() as u64);
+    assert_eq!(
+        data, inbound,
+        "an unedited delivery is the bundle as stored"
+    );
+    assert_eq!(bundle_id, parse(data).unwrap().bundle.primary.id);
+}
+
+// A Deliver Rewriter inserting an extension block.
+struct Inserter;
+
+const INSERTED: BlockType = BlockType::Unrecognised(200);
+
+impl Rewriter for Inserter {
+    fn rewrite(&self, ctx: &mut RewriteContext<'_, '_>) {
+        ctx.editor()
+            .insert(
+                INSERTED,
+                block::Flags::default(),
+                CrcType::None,
+                b"inserted".as_slice().into(),
+            )
+            .expect("an unprotected bundle accepts the insert");
+    }
+}
+
+/// A Deliver Rewriter's edit reaches a raw service as the rebuilt header
+/// region, then the stored payload block: several segments ending in a
+/// `Final`, with an exact `total_len`, the insert among the blocks and the
+/// payload intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streaming_service_receives_a_rewritten_bundle_as_segments() {
+    let mut pack = FilterPack::new("test");
+    pack.deliver_rewriter("inserter", Inserter);
+    let (bundle_id, segments, total_len, _) =
+        stream_to_service(Bpa::builder().add_filters(pack)).await;
+    assert!(segments.len() > 1, "the rebuilt headers are sent apart");
+    let data = assemble(&segments);
     assert_eq!(total_len, data.len() as u64);
 
-    let parsed = parse(data.clone()).expect("Failed to parse delivered bundle");
-    assert_eq!(bundle_id, parsed.bundle.primary.id);
+    let parsed = parse(data).expect("the delivered bundle parses");
+    assert_eq!(parsed.bundle.primary.id, bundle_id);
+    let block = parsed
+        .bundle
+        .blocks
+        .values()
+        .find(|b| b.block_type == INSERTED)
+        .expect("the Rewriter's insert is delivered");
+    assert_eq!(block.payload(&parsed.data), Some(&b"inserted"[..]));
     assert_eq!(
-        parsed.bundle.primary.id.source,
-        "ipn:0.2.1".parse().unwrap()
+        parsed.bundle.blocks[&1].payload(&parsed.data),
+        Some(&b"ping"[..])
     );
-    assert_eq!(
-        parsed.bundle.primary.destination,
-        "ipn:0.1.7".parse().unwrap()
-    );
-
-    assert!(events_rx.is_empty());
-    bpa.shutdown().await;
 }
 
 /// A service that buffers via `stream::buffer_stream` still receives the
@@ -521,18 +605,19 @@ fn decode_report(segments: &[Segment]) -> BundleStatusReport {
     status
 }
 
-// Shared rig for the mid-delivery expiry tests: node ipn:0.1 with report
-// capture at ipn:0.1.9; bundle A (ipn:0.2.1 → ipn:0.1.7, 2 s lifetime, delivery
-// and deletion reports requested) fails a first delivery — parking it as
-// WaitingForService, on the reaper's watch — and is then re-delivered to a
-// [`HoldingService`] that holds it open across its expiry. A companion bundle B
-// (ipn:0.2.2 → ipn:0.1.6, same lifetime, created after A) has no service at
-// all, so it parks as WaitingForService at dispatch and is reaped normally: B's
-// LifetimeExpired deletion report is the deterministic signal that the reaper's
-// expiry pass has run past A's (earlier) expiry — and popped A's watch entry —
-// while A was verifiably still held. Had the reaper wrongly reaped in-flight A,
-// A expires first, so A's report would arrive *before* B's and fail the first
-// source assertion.
+/// Shared rig for the mid-delivery expiry tests: node ipn:0.1 with report
+/// capture at ipn:0.1.9; bundle A (ipn:0.2.1 → ipn:0.1.7, 2 s lifetime,
+/// deletion report requested) fails a first delivery — parking it as
+/// WaitingForService, on the reaper's watch — and is then re-delivered to a
+/// [`HoldingService`] that holds it open across its expiry. A companion
+/// bundle B (ipn:0.2.2 → ipn:0.1.6, same lifetime, created after A) has no
+/// service at all, so it parks as WaitingForService at dispatch and is
+/// reaped normally: B's LifetimeExpired deletion report is the
+/// deterministic signal that the reaper's expiry pass has run past A's
+/// (earlier) expiry — and popped A's watch entry — while A was verifiably
+/// still held. Had the reaper wrongly reaped in-flight A, A expires first,
+/// so A's report would arrive *before* B's and fail the first source
+/// assertion.
 async fn expiry_mid_delivery_rig(
     holding_fails: bool,
 ) -> (
@@ -613,14 +698,14 @@ async fn expiry_mid_delivery_rig(
         .await
         .unwrap();
 
-    // The redelivery is in flight (the timeout only bounds a regression).
+    // The redelivery is in flight (the timeout only bounds a regression)...
     tokio::time::timeout(tokio::time::Duration::from_secs(5), started_rx.recv_async())
         .await
         .expect("Timed out waiting for the delivery to start")
         .expect("Holding service gone");
 
-    // Companion B: local destination, no registered service, so it parks as
-    // WaitingForService straight from dispatch (never Waiting).
+    // ...now create companion B: local destination, no registered service —
+    // it parks as WaitingForService straight from dispatch (never Waiting).
     let (_, data) = Builder::new("ipn:0.2.2".parse().unwrap(), "ipn:0.1.6".parse().unwrap())
         .with_report_to("ipn:0.1.9".parse().unwrap())
         .with_flags(Flags {
@@ -687,13 +772,13 @@ async fn assert_fully_resolved(
     );
 }
 
-// A bundle that expires while its delivery is in flight is resolved exactly
-// once — by the delivery. Once a delivery has commenced the BPA is committed:
-// the service consumes the bundle, so a "deleted: lifetime expired" report
-// would be a lie. The reaper defers the in-flight bundle, and the released
-// completion wins the terminal claim, reporting the bundle delivered with no
-// deletion asserted: it is discarded (RFC 9171 §5.11), not deleted (§5.10) —
-// and never as expired.
+/// A bundle that expires while its delivery is in flight is resolved
+/// exactly once — by the delivery. Once a delivery has commenced the BPA
+/// is committed: the service consumes the bundle, so a "deleted: lifetime
+/// expired" report would be a lie. The reaper defers the in-flight bundle,
+/// and the released completion wins the terminal claim, reporting the
+/// bundle delivered with no deletion asserted: it is discarded (RFC 9171
+/// §5.11), not deleted (§5.10) — and never as expired.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expiry_mid_delivery_resolves_once() {
     let (bpa, metadata_store, reports_rx, release_tx) = expiry_mid_delivery_rig(false).await;
@@ -742,6 +827,10 @@ async fn deferred_delivery_expires_honestly() {
 
     assert_fully_resolved(bpa, &metadata_store, &reports_rx).await;
 }
+
+// ---------------------------------------------------------------------------
+// Direct-call tests: a buffering service over `stream::buffer_stream`
+// ---------------------------------------------------------------------------
 
 fn expiry() -> time::OffsetDateTime {
     time::OffsetDateTime::now_utc() + time::Duration::hours(1)
