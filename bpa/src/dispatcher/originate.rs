@@ -293,7 +293,7 @@ impl Dispatcher {
         let mut metadata = BundleMetadata::originated();
 
         // Lifetime/hop admission and the config-gated RFC 9171 validity
-        // checks, at the same pre-drain seat as CLA ingress: parse-validated
+        // check, at the same pre-drain seat as CLA ingress: parse-validated
         // service bytes can trip any of them, where the ADU door, whose
         // Builder cannot make a hop-exhausted bundle, checks lifetime alone.
         // Nothing is stored yet — a rejection is purely an error to the

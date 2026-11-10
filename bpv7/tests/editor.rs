@@ -875,6 +875,7 @@ fn a_failed_strip_leaves_the_block_in_place() {
         mut bundle,
         bcbs,
         mut bibs,
+        ..
     } = parse::parse(Bytes::copy_from_slice(&encrypted_bytes)).expect("parse encrypted");
     let failed = checks::decrypt_and_validate_covered_bibs(
         &data,
@@ -1161,8 +1162,7 @@ fn owner_editor_refuses_the_forbidden_flag_at_rebuild() {
 
 // RFC 9171 §4.4.2, checked when the bundle is rebuilt: an edit that leaves
 // a bundle without a creation time and without a Bundle Age block is
-// refused, whether it removed the block or the creation time, while a
-// bundle that arrived without either is rebuilt as it came.
+// refused, whether it removed the block or the creation time.
 #[test]
 fn owner_editor_refuses_a_missing_bundle_age_at_rebuild() {
     let clockless = creation_timestamp::CreationTimestamp::from_parts(None, 1);
@@ -1205,22 +1205,6 @@ fn owner_editor_refuses_a_missing_bundle_age_at_rebuild() {
         .rebuild_bundle()
         .expect("an inserted Bundle Age block satisfies the rule");
     assert_rebuild_matches_parse(&rebuilt, &Chunk::flatten(chunks, &clocked_data));
-
-    // A bundle that arrived without either, as a node that does not enforce
-    // the rule admits it, rebuilds after an edit that leaves the rule alone.
-    let extent = &bundle.blocks[&age].extent;
-    let ageless_data: Box<[u8]> = [
-        &data[..usize::try_from(extent.start).unwrap()],
-        &data[usize::try_from(extent.end).unwrap()..],
-    ]
-    .concat()
-    .into();
-    let ageless = reparse(&ageless_data);
-    let (rebuilt, chunks) =
-        ok(Editor::new(&ageless, &ageless_data).with_destination("ipn:3.0".parse().unwrap()))
-            .rebuild_bundle()
-            .expect("a bundle that arrived without either is rebuilt");
-    assert_rebuild_matches_parse(&rebuilt, &Chunk::flatten(chunks, &ageless_data));
 }
 
 // `Type::canonicalize` folds an `Unrecognised` alias of a known code back
@@ -1499,8 +1483,8 @@ fn extension_editor_reserves_primary_and_payload_targets() {
 }
 
 // RFC 9171 §4.4.2: a bundle without a creation time keeps its Bundle Age
-// block, so its removal is refused with the error the owner Editor gives
-// when it rebuilds; a clocked bundle's Bundle Age may go.
+// block, so its removal is refused with the parser's own error; a clocked
+// bundle's Bundle Age may go.
 #[test]
 fn extension_editor_keeps_a_required_bundle_age() {
     for (timestamp, required) in [
@@ -1516,18 +1500,20 @@ fn extension_editor_keeps_a_required_bundle_age() {
                 .build(timestamp)
                 .unwrap();
         let bundle = reparse(&data);
-        let (&age, _) = bundle
+        let (&block_number, _) = bundle
             .blocks
             .iter()
             .find(|(_, b)| b.block_type == block::Type::BundleAge)
             .expect("the Bundle Age is present");
 
         let mut editor = ExtensionEditor::new(&bundle, &data);
-        let removed = editor.remove(age);
+        let removed = editor.remove(block_number);
         if required {
             assert!(matches!(
                 removed,
-                Err(extension_editor::Error::Editor(Error::MissingBundleAge))
+                Err(extension_editor::Error::Invalid(
+                    Bpv7Error::MissingBundleAge
+                ))
             ));
             assert!(!editor.is_modified(), "a refusal is not an edit");
         } else {
@@ -2439,6 +2425,7 @@ fn insert_block_replace_refuses_a_verified_encrypted_bib() {
         mut bundle,
         bcbs,
         mut bibs,
+        ..
     } = parse::parse(Bytes::copy_from_slice(&encrypted_bytes)).expect("parse encrypted");
     // Decrypting the BIB is all it takes to learn its targets; the signing
     // key stays out, since KeySet serves the first key whose operations
@@ -2562,6 +2549,7 @@ fn remove_blocks_shrinks_and_reencrypts_a_shared_encrypted_bib() {
         mut bundle,
         bcbs,
         mut bibs,
+        ..
     } = parse::parse(Bytes::copy_from_slice(&out)).expect("parse the shrunk bundle");
     let mut decrypted = HashMap::new();
     let failed = checks::decrypt_and_validate_covered_bibs(

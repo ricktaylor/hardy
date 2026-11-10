@@ -269,10 +269,9 @@ pub struct Options {
     #[arg(long, value_name = "NODE")]
     via: Option<NodeId>,
 
-    /// Relax RFC 9171 ingress validity checks on received bundles.
+    /// Relax the RFC 9171 validity check on received bundles.
     ///
-    /// Accepts bundles whose primary block has no CRC/BIB, and bundles with
-    /// an unclocked creation timestamp and no Bundle Age block. bp is a
+    /// Accepts bundles whose primary block has no CRC/BIB. bp is a
     /// diagnostic client, so it has to accept bundles from peers that do not
     /// meet every RFC 9171 ingress policy — notably dtn7-rs's dtnecho2,
     /// which reflects bundles without a primary-block CRC.
@@ -325,7 +324,6 @@ impl Options {
                 .status_reports(true)
                 .node_ids(node_ids)
                 .primary_block_integrity(!self.lax_rfc9171)
-                .bundle_age_required(!self.lax_rfc9171)
                 .build()
                 .await
                 .map_err(|e| anyhow!("Failed to build BPA: {e}"))?,

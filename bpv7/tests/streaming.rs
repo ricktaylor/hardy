@@ -12,7 +12,12 @@ use hardy_bpv7::{
     creation_timestamp, parse,
     parse::{BundleParser, ParserProgress, PayloadTail},
 };
+use hardy_cbor::encode::emit;
 use hex_literal::hex;
+
+mod common;
+use self::common::make_block;
+
 // A bundle with a large payload: pushed in pieces, its payload block is
 // incomplete when its header parses, so the parser hands back a tail.
 fn large_payload_bundle() -> Box<[u8]> {
@@ -84,6 +89,40 @@ fn large_payload_partial_then_finish() {
         full.len() as u64 - 1,
         "payload extent claims the full, not-yet-resident block"
     );
+}
+
+// The headers-only `finish` applies RFC 9171 §4.4.2 and decodes the per-hop
+// blocks, as the complete one does.
+#[test]
+fn a_headers_only_finish_applies_the_per_hop_rules() {
+    // No creation time, and a payload block holding a 50 000-byte string.
+    let primary = hex!("9f88070000820282010282028202018202820201820018281a000f4240");
+    let payload_header = hex!("850101000059c350");
+    let finish = |blocks: &[&[u8]]| {
+        let full = [
+            &primary[..],
+            &blocks.concat(),
+            &payload_header,
+            &[0xAB; 50_000],
+            &[0xff],
+        ]
+        .concat();
+        let (parser, consumed, _, _) = drive_to_partial(&full, 1024, 256);
+        parser.finish(consumed)
+    };
+
+    assert!(matches!(finish(&[]), Err(Error::MissingBundleAge)));
+    let parsed = finish(&[&make_block(7, 2, 0, &emit(&300u64).0)])
+        .expect("a Bundle Age block satisfies §4.4.2");
+    assert_eq!(parsed.per_hop.bundle_age, Some(300.into()));
+    let Err(Error::InvalidField {
+        field: "extension block data",
+        source,
+    }) = finish(&[&make_block(7, 2, 0, &[0x61, 0x78])])
+    else {
+        panic!("a Bundle Age that is not an unsigned integer must be rejected");
+    };
+    assert!(matches!(*source, Error::InvalidCBOR(_)));
 }
 
 // Draining the rest of the bundle through the tail completes it and verifies
@@ -505,6 +544,8 @@ fn byte_by_byte_push_of_tag24_block_data_streams_the_payload() {
     // this is receive-side interop input by construction.
     let full = hex!(
         "9f88070000820282010282028202018202820201820018281a000f4240"
+        // Bundle Age block 2, as no creation time is set (RFC 9171 §4.4.2).
+        "85070200004100"
         "8501010000d8184548454c4c4f"
         "ff"
     );

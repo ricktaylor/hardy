@@ -481,6 +481,7 @@ fn pics_2_6_acceptor_decrypt_then_verify_both() {
         bundle: mut raw,
         bcbs,
         bibs: mut bib_ops,
+        ..
     } = parse::parse(Bytes::copy_from_slice(&incoming)).expect("structural parse");
 
     // Acceptor: confirm every protected target authenticates. This decrypts
@@ -636,6 +637,7 @@ fn pics_2_8_acceptor_decrypt_and_verify_interleaved() {
         bundle: mut raw,
         bcbs,
         bibs: mut bib_ops,
+        ..
     } = parse::parse(Bytes::copy_from_slice(&incoming)).expect("structural parse");
 
     // Acceptor: confirm every protected target authenticates. This decrypts
@@ -945,6 +947,7 @@ fn pics_26_1_tampered_block_flags_must_fail() {
         bundle: mut raw,
         bcbs,
         bibs: mut bib_ops,
+        ..
     } = parse::parse(Bytes::copy_from_slice(&incoming)).expect("structural parse succeeds");
 
     // MUST FAIL: BIB verification fails because payload block flags were tampered
@@ -1098,6 +1101,7 @@ fn pics_37_1_non_payload_decrypt_wrong_key_removes_target() {
         bundle: mut raw,
         bcbs,
         bibs: mut bib_ops,
+        ..
     } = parse::parse(Bytes::copy_from_slice(&incoming)).expect("structural parse succeeds");
     let mut decrypted = HashMap::new();
     let no_updates = HashMap::new();
@@ -1269,6 +1273,7 @@ fn pics_54_1_verifier_keeps_bib() {
         bundle: mut raw,
         bcbs,
         bibs: mut bib_ops,
+        ..
     } = parse::parse(Bytes::copy_from_slice(&incoming)).expect("structural parse");
     let mut decrypted = HashMap::new();
     let no_updates = HashMap::new();
