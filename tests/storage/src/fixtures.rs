@@ -20,8 +20,7 @@ fn next_seq() -> u64 {
     SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
-/// A minimal valid bpv7 bundle for storage fixtures: explicit identity and
-/// lifetime, defaults for the fields the storage layer never reads.
+// The fields the storage layer never reads take their defaults.
 fn make_bpv7(id: Id, lifetime: Duration) -> Bpv7Bundle {
     Bpv7Bundle {
         primary: PrimaryBlock {
@@ -36,9 +35,9 @@ fn make_bpv7(id: Id, lifetime: Duration) -> Bpv7Bundle {
     }
 }
 
-/// Create a bundle received from a peer CLA, with every persisted metadata
-/// group populated: an `Origin::Ingress` provenance and decoded extension
-/// fields. Exercises the exact blob shape the SQL backends serialize.
+// Every persisted metadata group is populated (the `Origin::Ingress`
+// provenance and the decoded extension fields), so the bundle exercises the
+// exact blob shape the SQL backends serialize.
 pub fn ingress_bundle() -> bundle::Bundle {
     let seq = next_seq();
 
@@ -70,7 +69,6 @@ pub fn ingress_bundle() -> bundle::Bundle {
     }
 }
 
-/// Create a bundle with a unique ID, status `Waiting`, and a 1-hour lifetime.
 pub fn random_bundle() -> bundle::Bundle {
     let seq = next_seq();
 
@@ -90,7 +88,6 @@ pub fn random_bundle() -> bundle::Bundle {
     }
 }
 
-/// Create a bundle with a specific status and received_at timestamp.
 pub fn bundle_with_status(
     status: BundleStatus,
     received_at: time::OffsetDateTime,
@@ -113,7 +110,7 @@ pub fn bundle_with_status(
     }
 }
 
-/// Creates a bundle whose expiry is `creation_time` plus `lifetime`.
+// The bundle expires at `creation_time + lifetime`.
 pub fn bundle_with_expiry(
     status: BundleStatus,
     creation_time: time::OffsetDateTime,
@@ -140,7 +137,6 @@ pub fn bundle_with_expiry(
     }
 }
 
-/// Create a bundle with fragment info and the given AduFragment status.
 pub fn bundle_with_fragment(
     status: BundleStatus,
     offset: u64,
@@ -167,7 +163,6 @@ pub fn bundle_with_fragment(
     }
 }
 
-/// Returns `size` bytes in a fixed pattern.
 pub fn patterned_payload(size: usize) -> Bytes {
     Bytes::from_iter((0..size).map(|i| (i % 256) as u8))
 }
