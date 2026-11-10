@@ -9,6 +9,7 @@ use hardy_cbor::decode::{Error as CborError, Untagged};
 use thiserror::Error;
 
 use super::*;
+use crate::eid::Eid;
 
 /// The primary error type for the `bpv7` crate.
 #[derive(Error, Debug)]
@@ -60,6 +61,11 @@ pub enum Error {
     /// RFC 9171 §4.4.3 range (1 through 255).
     #[error("Hop Count Block has invalid hop limit {0} (must be in range 1..=255)")]
     InvalidHopLimit(u64),
+
+    /// Indicates that a Previous Node block's endpoint is not a node ID, which
+    /// RFC 9171 §4.4.1 requires of it. Carries the endpoint.
+    #[error("Previous Node block endpoint {0} is not a node ID")]
+    InvalidPreviousNodeId(Eid),
 
     /// Indicates that a bundle has multiple blocks of a type that should be unique.
     #[error("Bundle has multiple {0:?} blocks")]
@@ -122,6 +128,18 @@ pub enum Error {
     /// An error related to CBOR decoding.
     #[error(transparent)]
     InvalidCBOR(hardy_cbor::decode::Error),
+
+    /// Indicates that a block's data does not decode as its type defines it,
+    /// which makes the bundle malformed (RFC 9171 §5.6 Step 3).
+    #[error("{block_type:?} block {block_number} is malformed: {source}")]
+    MalformedBlock {
+        /// The block's number.
+        block_number: u64,
+        /// The block's type.
+        block_type: block::Type,
+        /// The decode error.
+        source: Box<Error>,
+    },
 
     /// A generic error for when parsing a specific field fails.
     #[error("Failed to parse {field}: {source}")]
