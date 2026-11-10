@@ -1,15 +1,20 @@
 //! Public-API tests for `bpsec::DecryptingReader`: the four `Availability`
-//! states, the lend (trait) / give (inherent) split and its consuming give,
-//! and the memoisation of decrypt outcomes.
+//! states, the borrowed payloads of the `Reader` impl against the owned ones
+//! of `block_data` and `into_block_data`, and the memoisation of decrypt
+//! outcomes.
 
-use core::cell::Cell;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::HashMap;
 
 use bytes::Bytes;
 use hardy_bpv7::{
     Error,
     block::{Block, Payload},
-    bpsec::{self, DecryptingReader, encryptor, key, rfc9173::ScopeFlags},
+    bpsec::{
+        self, Decrypted, DecryptingReader, encryptor,
+        key::{self, KeySet},
+        rfc9173::ScopeFlags,
+    },
     builder::Builder,
     creation_timestamp::CreationTimestamp,
     eid::Eid,
@@ -19,7 +24,7 @@ use hardy_bpv7::{
 use hardy_cbor::encode::emit;
 
 mod common;
-use self::common::rand_k;
+use self::common::enc_key;
 
 const PAYLOAD: &[u8] = b"reader memoisation plaintext";
 
@@ -27,39 +32,27 @@ const PAYLOAD: &[u8] = b"reader memoisation plaintext";
 // deterministically: a memoised outcome must not consult the keys again.
 struct CountingKeys<'a> {
     inner: &'a key::KeySet,
-    hits: Cell<usize>,
+    hits: AtomicUsize,
 }
 
 impl<'a> CountingKeys<'a> {
     fn new(inner: &'a key::KeySet) -> Self {
         Self {
             inner,
-            hits: Cell::new(0),
+            hits: AtomicUsize::new(0),
         }
     }
 
     fn hits(&self) -> usize {
-        self.hits.get()
+        self.hits.load(Ordering::Relaxed)
     }
 }
 
 impl key::KeySource for CountingKeys<'_> {
     fn key<'k>(&'k self, source: &Eid, operations: &[key::Operation]) -> Option<&'k key::Key> {
-        self.hits.set(self.hits.get() + 1);
+        self.hits.fetch_add(1, Ordering::Relaxed);
         self.inner.key(source, operations)
     }
-}
-
-fn enc_key() -> key::Key {
-    serde_json::from_value(serde_json::json!({
-        "kid": "ipn:2.1",
-        "kty": "oct",
-        "alg": "A128KW",
-        "enc": "A128GCM",
-        "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
-        "k": rand_k(16)
-    }))
-    .unwrap()
 }
 
 // A parsed bundle whose payload block (1) is BCB-encrypted with `key`:
@@ -104,7 +97,7 @@ fn encrypted_bundle(
 }
 
 #[test]
-fn covered_block_decrypts_once_and_lends() {
+fn covered_block_decrypts_once_and_borrows_from_the_cache() {
     let key = enc_key();
     let keys = key::KeySet::new(vec![key.clone()]);
     let (data, blocks, bcbs) = encrypted_bundle(&key);
@@ -119,7 +112,7 @@ fn covered_block_decrypts_once_and_lends() {
         };
         assert!(
             matches!(payload, Payload::Borrowed(_)),
-            "the trait path lends a borrow of the cache"
+            "the Reader impl borrows from the cache"
         );
         assert_eq!(payload.as_ref(), PAYLOAD);
         counting.hits()
@@ -139,23 +132,23 @@ fn covered_block_decrypts_once_and_lends() {
         "repeat reads must not consult the keys again"
     );
 
-    // The inherent door gives the same plaintext, owned, from the cache.
+    // `block_data` returns the same plaintext, owned, from the cache.
     let payload = reader
         .block_data(1)
         .expect("cached plaintext")
         .expect("resident");
     assert!(
         matches!(payload, Payload::Decrypted(_)),
-        "the inherent path gives owned plaintext, never a cache borrow"
+        "block_data returns owned plaintext, never a cache borrow"
     );
     assert_eq!(payload.as_ref(), PAYLOAD);
     assert_eq!(
         counting.hits(),
         after_first,
-        "the inherent path reuses the cached plaintext"
+        "block_data reuses the cached plaintext"
     );
 
-    // The consuming door moves the cached plaintext out, still without a
+    // `into_block_data` moves the cached plaintext out, still without a
     // key lookup: the buffer it returns is the cache's own allocation.
     let cached_at = {
         let (_, availability) = reader.block(1).expect("payload block exists");
@@ -173,13 +166,74 @@ fn covered_block_decrypts_once_and_lends() {
     assert_eq!(
         payload.as_ref().as_ptr(),
         cached_at,
-        "the consuming door moves the cached plaintext, never copies it"
+        "into_block_data moves the cached plaintext, never copies it"
     );
     assert_eq!(
         counting.hits(),
         after_first,
-        "the consuming door moves the cached plaintext"
+        "into_block_data moves the cached plaintext"
     );
+}
+
+// A reader seeded with an earlier pass's outcomes over the same parse
+// decrypts none of them again: a seeded plaintext reads without a key
+// lookup, and the reader hands it back for the pass after.
+#[test]
+fn seeded_plaintext_is_never_decrypted_again() {
+    let key = enc_key();
+    let keys = KeySet::new(vec![key.clone()]);
+    let (data, blocks, bcbs) = encrypted_bundle(&key);
+
+    // An earlier pass decrypts the payload and hands its outcome on.
+    let first = DecryptingReader::new(&blocks, &data, &bcbs, &keys);
+    assert!(matches!(
+        first.block(1),
+        Some((_, Availability::Available(_)))
+    ));
+    let decrypted = first.into_decrypted();
+    assert_eq!(
+        decrypted.plaintext.get(&1).map(|p| p.as_ref()),
+        Some(PAYLOAD)
+    );
+
+    let counting = CountingKeys::new(&keys);
+    let reader = DecryptingReader::new(&blocks, &data, &bcbs, &counting).with_decrypted(decrypted);
+    let Some((_, Availability::Available(payload))) = reader.block(1) else {
+        panic!("the seeded plaintext reads through the Reader impl");
+    };
+    assert_eq!(payload.as_ref(), PAYLOAD);
+    assert_eq!(counting.hits(), 0, "a seeded plaintext needs no key");
+    assert_eq!(
+        reader
+            .into_decrypted()
+            .plaintext
+            .get(&1)
+            .map(|p| p.as_ref()),
+        Some(PAYLOAD),
+        "the seeded plaintext is handed back"
+    );
+}
+
+// A seeded failure replays through the `Reader` impl without another
+// decrypt, and is handed back as a failure.
+#[test]
+fn seeded_failure_is_never_decrypted_again() {
+    let key = enc_key();
+    let keys = KeySet::new(vec![key.clone()]);
+    let (data, blocks, bcbs) = encrypted_bundle(&key);
+
+    let counting = CountingKeys::new(&keys);
+    let reader =
+        DecryptingReader::new(&blocks, &data, &bcbs, &counting).with_decrypted(Decrypted {
+            plaintext: HashMap::new(),
+            failed: [1].into_iter().collect(),
+        });
+    assert!(matches!(
+        reader.block(1),
+        Some((_, Availability::NotDecryptable))
+    ));
+    assert_eq!(counting.hits(), 0, "a seeded failure is not retried");
+    assert!(reader.into_decrypted().failed.contains(&1));
 }
 
 #[test]
@@ -199,7 +253,7 @@ fn into_block_data_decrypts_an_uncached_block() {
 }
 
 #[test]
-fn give_door_primes_the_lending_door() {
+fn block_data_fills_the_cache_the_reader_impl_reads() {
     let key = enc_key();
     let keys = key::KeySet::new(vec![key.clone()]);
     let (data, blocks, bcbs) = encrypted_bundle(&key);
@@ -207,23 +261,26 @@ fn give_door_primes_the_lending_door() {
     let counting = CountingKeys::new(&keys);
     let reader = DecryptingReader::new(&blocks, &data, &bcbs, &counting);
 
-    let given = reader
+    let owned = reader
         .block_data(1)
         .expect("the payload decrypts")
         .expect("resident");
-    assert_eq!(given.as_ref(), PAYLOAD);
-    let after_give = counting.hits();
-    assert!(after_give >= 1, "the first read must consult the keys");
+    assert_eq!(owned.as_ref(), PAYLOAD);
+    let after_block_data = counting.hits();
+    assert!(
+        after_block_data >= 1,
+        "the first read must consult the keys"
+    );
 
     let (_, availability) = reader.block(1).expect("payload block exists");
-    let Availability::Available(lent) = availability else {
-        panic!("the give door's plaintext must serve the lending door, got {availability:?}");
+    let Availability::Available(borrowed) = availability else {
+        panic!("block_data's plaintext must serve the Reader impl, got {availability:?}");
     };
-    assert_eq!(lent.as_ref(), PAYLOAD);
+    assert_eq!(borrowed.as_ref(), PAYLOAD);
     assert_eq!(
         counting.hits(),
-        after_give,
-        "the lending door replays the plaintext the give door cached"
+        after_block_data,
+        "the Reader impl replays the plaintext block_data cached"
     );
 }
 
@@ -234,7 +291,7 @@ fn absent_block_is_missing() {
     let (data, blocks, bcbs) = encrypted_bundle(&key);
 
     let reader = DecryptingReader::new(&blocks, &data, &bcbs, &keys);
-    assert!(reader.block(99).is_none(), "no block to lend");
+    assert!(reader.block(99).is_none(), "no block to read");
     assert!(matches!(
         reader.block_data(99),
         Err(Error::MissingBlock(99))
@@ -267,11 +324,11 @@ fn uncovered_block_borrows_the_wire() {
 
     let payload = reader.block_data(1).expect("uncovered").expect("resident");
     let Payload::Borrowed(body) = payload else {
-        panic!("uncovered plaintext is a wire slice on both doors");
+        panic!("uncovered plaintext is a wire slice from block_data as from the Reader impl");
     };
     assert_eq!(body, PAYLOAD);
-    // The give doors' promise that `Bytes::slice_ref` consumers rely on: a
-    // borrowed payload lies inside the source buffer.
+    // The promise of the owning accessors that `Bytes::slice_ref` consumers
+    // rely on: a borrowed payload lies inside the source buffer.
     let (wire, body) = (data.as_ptr_range(), body.as_ptr_range());
     assert!(
         wire.start <= body.start && body.end <= wire.end,
@@ -284,7 +341,7 @@ fn uncovered_block_borrows_the_wire() {
         .expect("resident");
     assert!(
         matches!(payload, Payload::Borrowed(_)),
-        "the consuming door gives the same wire slice"
+        "into_block_data returns the same wire slice"
     );
     assert_eq!(payload.as_ref(), PAYLOAD);
 }
@@ -318,7 +375,8 @@ fn no_key_is_a_replayed_state() {
         "a no-key outcome is attempted once and replayed"
     );
 
-    // Inherent parity: the same state as a typed error, also from the cache.
+    // `block_data` reports the same state as a typed error, also from the
+    // cache.
     assert!(matches!(
         reader.block_data(1),
         Err(Error::InvalidBPSec(bpsec::Error::NoKey))
@@ -336,7 +394,7 @@ fn no_key_is_a_replayed_state() {
     assert_eq!(
         counting.hits(),
         after_first,
-        "the consuming door replays the cached no-key too"
+        "into_block_data replays the cached no-key too"
     );
 }
 
@@ -359,11 +417,11 @@ fn non_resident_extent_is_not_resident() {
     ));
     assert!(
         reader.block_data(1).expect("not an error").is_none(),
-        "the inherent door reports non-residency as Ok(None)"
+        "block_data reports non-residency as Ok(None)"
     );
     assert!(
         reader.into_block_data(1).expect("not an error").is_none(),
-        "so does the consuming door"
+        "so does into_block_data"
     );
 }
 
@@ -399,24 +457,24 @@ fn corrupted_ciphertext_is_not_decryptable() {
         "a failed decrypt is attempted once and replayed"
     );
 
-    // Inherent parity: re-runs the decrypt to surface the exact cause.
+    // `block_data` runs the decrypt again for the exact cause.
     assert!(matches!(
         reader.block_data(1),
         Err(Error::InvalidBPSec(bpsec::Error::DecryptionFailed))
     ));
     assert!(
         counting.hits() > after_first,
-        "the give door re-runs a cached failure for its cause"
+        "block_data runs a cached failure again for its cause"
     );
 
-    let after_give = counting.hits();
+    let after_block_data = counting.hits();
     assert!(matches!(
         reader.into_block_data(1),
         Err(Error::InvalidBPSec(bpsec::Error::DecryptionFailed))
     ));
     assert!(
-        counting.hits() > after_give,
-        "the consuming door re-runs a cached failure for its cause too"
+        counting.hits() > after_block_data,
+        "into_block_data runs a cached failure again for its cause too"
     );
 }
 
@@ -424,7 +482,7 @@ fn corrupted_ciphertext_is_not_decryptable() {
 // has no entry — mismatched parse products, a logic error.
 #[test]
 #[should_panic(expected = "no operation for it")]
-fn mismatched_parse_products_panic_on_the_trait_door() {
+fn mismatched_parse_products_panic_through_the_reader_impl() {
     let key = enc_key();
     let keys = key::KeySet::new(vec![key.clone()]);
     let (data, blocks, _) = encrypted_bundle(&key);
@@ -435,7 +493,7 @@ fn mismatched_parse_products_panic_on_the_trait_door() {
 }
 
 #[test]
-fn mismatched_parse_products_error_on_the_inherent_door() {
+fn mismatched_parse_products_error_through_the_owning_accessors() {
     let key = enc_key();
     let keys = key::KeySet::new(vec![key.clone()]);
     let (data, blocks, _) = encrypted_bundle(&key);

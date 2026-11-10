@@ -1,20 +1,36 @@
 use alloc::{boxed::Box, string::ToString, sync::Arc, vec::Vec};
-use core::ops::Range;
+use core::{
+    fmt::{self, Debug, Formatter},
+    ops::Range,
+};
 
 use aes_gcm::{
-    KeyInit,
-    aes::cipher::consts::{U8, U9, U10, U11, U12, U13, U14, U15, U16},
+    AeadCore, AeadInOut, Aes128Gcm, Aes256Gcm, AesGcm, KeyInit, KeySizeUser,
+    aead::{Aead, Nonce, Payload, Tag, array::typenum::Unsigned},
+    aes::{
+        Aes128, Aes256,
+        cipher::{
+            BlockCipherEncrypt, BlockSizeUser,
+            consts::{U8, U9, U10, U11, U12, U13, U14, U15, U16},
+        },
+    },
 };
 use hardy_cbor::{
     decode::FromCbor,
     encode::{Array, Encoder, Raw, ToCbor},
 };
+use zeroize::Zeroizing;
 
 use super::{ScopeFlags, canonical_primary, iv::Iv, key_wrap::KeyWrap, rand_array, rand_bytes};
 use crate::{
     HashMap,
-    bpsec::{Context, Error, bcb, key, parse},
-    eid,
+    bpsec::{
+        Context, Error,
+        bcb::{self, OperationArgs},
+        key::{self, Key, KeySource},
+        parse,
+    },
+    eid::{self, Eid},
 };
 /// The RFC 9173 §4.3.2 variant parameter. A foreign wire value is a
 /// legitimate RFC 9172 pass-through state, carried as `Unrecognised`;
@@ -27,6 +43,18 @@ pub enum AesVariant {
     #[default]
     A256GCM,
     Unrecognised(u64),
+}
+
+impl AesVariant {
+    // The content-encryption key's length in bytes, `None` for a foreign
+    // variant.
+    fn key_size(self) -> Option<usize> {
+        match self {
+            Self::A128GCM => Some(Aes128::key_size()),
+            Self::A256GCM => Some(Aes256::key_size()),
+            Self::Unrecognised(_) => None,
+        }
+    }
 }
 
 impl ToCbor for AesVariant {
@@ -198,11 +226,11 @@ fn build_data(flags: &ScopeFlags, args: &bcb::OperationArgs) -> Result<Vec<u8>, 
     if flags.include_security_header {
         let source_block = args
             .blocks
-            .block(args.source)
+            .block(args.security_block)
             .ok_or(Error::MissingSecurityTarget)?
             .0;
         encoder.emit(&source_block.block_type);
-        encoder.emit(&args.source);
+        encoder.emit(&args.security_block);
         encoder.emit(&source_block.flags);
     }
 
@@ -211,17 +239,84 @@ fn build_data(flags: &ScopeFlags, args: &bcb::OperationArgs) -> Result<Vec<u8>, 
 
 // Deliberately generic over the cipher (and hence its nonce size) for the
 // 8-16 byte IV round-trip test, so the slice-to-nonce conversion stays.
-fn encrypt_inner<C: aes_gcm::aead::Aead>(
+fn encrypt_inner<C: Aead>(
     cipher: C,
     iv: &[u8],
     aad: &[u8],
     msg: &[u8],
 ) -> Result<Box<[u8]>, Error> {
-    let nonce = <&aes_gcm::aead::Nonce<C>>::try_from(iv).map_err(|_| Error::EncryptionFailed)?;
+    let nonce = <&Nonce<C>>::try_from(iv).map_err(|_| Error::EncryptionFailed)?;
     cipher
-        .encrypt(nonce, aes_gcm::aead::Payload { msg, aad })
+        .encrypt(nonce, Payload { msg, aad })
         .map(Into::into)
         .map_err(|_| Error::EncryptionFailed)
+}
+
+/// The length of a BCB-AES-GCM authentication tag, whatever the variant
+/// (RFC 9173 §4.3.2, §4.4.1): the 128 bits `aes-gcm` produces by default.
+const TAG_LEN: usize = <Aes256Gcm as AeadCore>::TagSize::USIZE;
+
+/// A BCB-AES-GCM decryption of a target whose data streams past.
+///
+/// AES-GCM's keyed state derives from the content-encryption key whatever
+/// its shape, so the decryptor holds that key, zeroized on drop, across the
+/// stream. It collects the ciphertext and decrypts it whole when finished,
+/// the tag checked before any plaintext is returned.
+pub struct Decryptor {
+    operation: Operation,
+    cek: Zeroizing<Box<[u8]>>,
+    aad: Vec<u8>,
+    ciphertext: Vec<u8>,
+    target_len: u64,
+    plaintext_len: u64,
+    overrun: bool,
+}
+
+// By hand: lengths only, never the key.
+impl Debug for Decryptor {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Decryptor")
+            .field("target_len", &self.target_len)
+            .field("plaintext_len", &self.plaintext_len)
+            .field("received", &self.ciphertext.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Decryptor {
+    /// The plaintext's length: the target's data, less the tag when it
+    /// carries one.
+    pub(crate) fn plaintext_len(&self) -> u64 {
+        self.plaintext_len
+    }
+
+    /// Absorbs the next run of the target's data. A run that would carry it
+    /// past its length is refused, and fails the decryption.
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        let new_len = (self.ciphertext.len() as u64).saturating_add(bytes.len() as u64);
+        if self.overrun || new_len > self.target_len {
+            self.overrun = true;
+            return;
+        }
+        self.ciphertext.extend_from_slice(bytes);
+    }
+
+    /// Decrypts the target's data, every byte of it absorbed: the
+    /// plaintext, once the tag has authenticated it (constant-time
+    /// comparison). Fails with [`Error::DecryptionFailed`] when the tag
+    /// does not authenticate or the data was not exactly its length.
+    pub(crate) fn finish(self) -> Result<Zeroizing<Box<[u8]>>, Error> {
+        if self.overrun || self.ciphertext.len() as u64 != self.target_len {
+            return Err(Error::DecryptionFailed);
+        }
+        let (op, cek, aad, data) = (&self.operation, &self.cek, &self.aad, &self.ciphertext);
+        match op.parameters.variant {
+            AesVariant::A128GCM => op.decrypt_gcm::<Aes128>(cek, aad, data),
+            AesVariant::A256GCM => op.decrypt_gcm::<Aes256>(cek, aad, data),
+            // `begin_decrypt` refuses it.
+            AesVariant::Unrecognised(_) => Err(Error::UnsupportedOperation),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -231,13 +326,13 @@ pub struct Operation {
 }
 
 impl Operation {
-    pub fn is_unsupported(&self) -> bool {
+    pub(crate) fn is_unsupported(&self) -> bool {
         matches!(self.parameters.variant, AesVariant::Unrecognised(_))
     }
 
     // Whether the AAD scope puts the primary block in this operation's
     // additional authenticated data (RFC 9173 §4.7.2).
-    pub fn scope_includes_primary(&self) -> bool {
+    pub(crate) fn scope_includes_primary(&self) -> bool {
         self.parameters
             .flags
             .clone()
@@ -245,8 +340,8 @@ impl Operation {
             .include_primary_block
     }
 
-    pub fn encrypt(
-        jwk: &key::Key,
+    pub(crate) fn encrypt(
+        jwk: &Key,
         scope_flags: ScopeFlags,
         args: bcb::OperationArgs,
     ) -> Result<(Self, Box<[u8]>), Error> {
@@ -292,7 +387,7 @@ impl Operation {
         };
 
         let cek = if key_wrap.is_some() {
-            Some(zeroize::Zeroizing::from(match variant {
+            Some(Zeroizing::from(match variant {
                 AesVariant::A128GCM => rand_bytes::<16>()?,
                 AesVariant::A256GCM => rand_bytes::<32>()?,
                 // Dead in practice: the match above never yields it.
@@ -310,19 +405,20 @@ impl Operation {
 
         let aad = build_data(&scope_flags, &args)?;
 
-        let active_cek = cek.as_ref().map_or(
-            kek.expose_secret(),
-            |cek: &zeroize::Zeroizing<Box<[u8]>>| cek.as_ref(),
-        );
+        let active_cek = cek
+            .as_ref()
+            .map_or(kek.expose_secret(), |cek: &Zeroizing<Box<[u8]>>| {
+                cek.as_ref()
+            });
 
         // 12-byte IV: the RFC 9173 §4.3.1 SHOULD.
         let iv = Iv::B12(rand_array::<12>()?);
 
         let ciphertext = match variant {
-            AesVariant::A128GCM => aes_gcm::Aes128Gcm::new_from_slice(active_cek)
+            AesVariant::A128GCM => Aes128Gcm::new_from_slice(active_cek)
                 .map_err(|e| Error::Algorithm(e.to_string()))
                 .and_then(|cipher| encrypt_inner(cipher, iv.as_slice(), &aad, payload.as_ref())),
-            AesVariant::A256GCM => aes_gcm::Aes256Gcm::new_from_slice(active_cek)
+            AesVariant::A256GCM => Aes256Gcm::new_from_slice(active_cek)
                 .map_err(|e| Error::Algorithm(e.to_string()))
                 .and_then(|cipher| encrypt_inner(cipher, iv.as_slice(), &aad, payload.as_ref())),
             // Dead in practice: the enc-algorithm match above never yields it.
@@ -356,84 +452,129 @@ impl Operation {
         ))
     }
 
-    pub fn decrypt<K>(
+    /// Begins decrypting a target whose block-type-specific data streams
+    /// past: the key is resolved, and in key-wrap mode the CEK unwrapped,
+    /// and the additional authenticated data built from the resident
+    /// headers, so a missing or unusable key is known before the first
+    /// byte. `target_len` is the length of the target's received data, its
+    /// authentication tag included when the operation carries none.
+    pub(crate) fn begin_decrypt<K>(
         &self,
         key_source: &K,
-        args: bcb::OperationArgs,
-    ) -> Result<zeroize::Zeroizing<Box<[u8]>>, Error>
+        args: &OperationArgs,
+        target_len: u64,
+    ) -> Result<Decryptor, Error>
     where
-        K: key::KeySource + ?Sized,
+        K: KeySource + ?Sized,
     {
-        let data = args
-            .blocks
-            .block(args.target)
-            .ok_or(Error::MissingSecurityTarget)?
-            .1
-            .available()
-            .ok_or(Error::MissingSecurityTarget)?;
-
-        let aad = build_data(&self.parameters.flags, &args)?;
-
-        if let Some(wrapped_cek) = &self.parameters.key {
-            // Key wrapping mode - need a KEK to unwrap
-            let jwk = key_source
-                .key(
-                    args.bpsec_source,
-                    &[key::Operation::UnwrapKey, key::Operation::Decrypt],
-                )
-                .ok_or(Error::NoKey)?;
-
-            let key::Type::OctetSequence { key: kek } = &jwk.key_type else {
-                return Err(Error::DecryptionFailed);
-            };
-
-            let cek = jwk
-                .key_algorithm
-                .and_then(KeyWrap::from_bare_alg)
-                .ok_or(Error::DecryptionFailed)?
-                .unwrap_key(kek.expose_secret(), wrapped_cek)
-                .map_err(|_| Error::DecryptionFailed)?;
-
-            self.decrypt_middle(jwk.enc_algorithm, cek.as_ref(), &aad, data.as_ref())
-        } else {
-            // Direct mode - need a decryption key
-            let jwk = key_source
-                .key(args.bpsec_source, &[key::Operation::Decrypt])
-                .ok_or(Error::NoKey)?;
-
-            if let Some(key_algorithm) = jwk.key_algorithm
-                && !matches!(key_algorithm, key::KeyAlgorithm::Direct)
-            {
-                return Err(Error::DecryptionFailed);
-            }
-
-            let key::Type::OctetSequence { key: cek } = &jwk.key_type else {
-                return Err(Error::DecryptionFailed);
-            };
-
-            self.decrypt_middle(jwk.enc_algorithm, cek.expose_secret(), &aad, data.as_ref())
+        let aad = build_data(&self.parameters.flags, args)?;
+        let (key, key_wrap) = self.decryption_key(key_source, args.source)?;
+        // The content-encryption key: in key-wrap mode the key unwraps the
+        // wrapped key parameter, in direct mode it is the key itself.
+        let cek = match (&self.parameters.key, key_wrap) {
+            (Some(wrapped_cek), Some(key_wrap)) => key_wrap
+                .unwrap_key(key, wrapped_cek)
+                .map_err(|_| Error::DecryptionFailed)?,
+            (None, None) => Zeroizing::new(Box::from(key)),
+            // Dead in practice: `decryption_key` returns a key wrap exactly
+            // when the operation carries a wrapped key.
+            (Some(_), None) | (None, Some(_)) => return Err(Error::DecryptionFailed),
+        };
+        // An unwrapped key's length comes from the wire, so a wrong one is a
+        // failed decryption, not an unusable key.
+        if Some(cek.len()) != self.parameters.variant.key_size() {
+            return Err(Error::DecryptionFailed);
         }
+        // RFC 9173 §4.4: a tag not carried as the security result follows
+        // the ciphertext in the target's data.
+        let plaintext_len = if self.results.0.is_some() {
+            target_len
+        } else {
+            target_len
+                .checked_sub(TAG_LEN as u64)
+                .ok_or(Error::DecryptionFailed)?
+        };
+        Ok(Decryptor {
+            operation: Operation {
+                parameters: self.parameters.clone(),
+                results: Results(self.results.0.clone()),
+            },
+            cek,
+            aad,
+            ciphertext: Vec::new(),
+            target_len,
+            plaintext_len,
+            overrun: false,
+        })
     }
 
-    fn decrypt_middle(
+    /// Checks that `key_source` holds a key this operation can decrypt with,
+    /// looked up and checked as [`decrypt`](Self::decrypt) does, without
+    /// decrypting.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoKey`] when it holds none, or holds one whose algorithm,
+    /// type or length does not fit the operation, and
+    /// [`Error::UnsupportedOperation`] for a variant this node does not
+    /// implement.
+    pub(crate) fn require_key<K>(&self, key_source: &K, source: &Eid) -> Result<(), Error>
+    where
+        K: KeySource + ?Sized,
+    {
+        self.decryption_key(key_source, source).map(|_| ())
+    }
+
+    /// The key decryption needs, as the security source keyed the operation,
+    /// once it fits the operation: in key-wrap mode a key-encryption key and
+    /// the AES key wrap it unwraps the wrapped key parameter with, in direct
+    /// mode the content-encryption key. The one lookup and check
+    /// `begin_decrypt` and `require_key` share.
+    ///
+    /// A key held for the source that does not fit is [`Error::NoKey`], as
+    /// if it were not held: its algorithm disagrees with the variant or the
+    /// mode, it is not an octet sequence, or its length is not the one its
+    /// algorithm takes.
+    fn decryption_key<'k, K>(
         &self,
-        enc_algorithm: Option<key::EncAlgorithm>,
-        cek: &[u8],
-        aad: &[u8],
-        data: &[u8],
-    ) -> Result<zeroize::Zeroizing<Box<[u8]>>, Error> {
-        match (self.parameters.variant, enc_algorithm) {
-            (AesVariant::A128GCM, Some(key::EncAlgorithm::A128GCM)) => {
-                self.decrypt_gcm::<aes_gcm::aes::Aes128>(cek, aad, data)
-            }
-            (AesVariant::A256GCM, Some(key::EncAlgorithm::A256GCM) | None) => {
-                self.decrypt_gcm::<aes_gcm::aes::Aes256>(cek, aad, data)
-            }
+        key_source: &'k K,
+        source: &Eid,
+    ) -> Result<(&'k [u8], Option<KeyWrap>), Error>
+    where
+        K: KeySource + ?Sized,
+    {
+        let operations: &[key::Operation] = if self.parameters.key.is_some() {
+            &[key::Operation::UnwrapKey, key::Operation::Decrypt]
+        } else {
+            &[key::Operation::Decrypt]
+        };
+        let jwk = key_source.key(source, operations).ok_or(Error::NoKey)?;
+        let cek_size = match (self.parameters.variant, jwk.enc_algorithm) {
+            (AesVariant::A128GCM, Some(key::EncAlgorithm::A128GCM)) => Aes128::key_size(),
+            (AesVariant::A256GCM, Some(key::EncAlgorithm::A256GCM) | None) => Aes256::key_size(),
             // A foreign wire variant is a legitimate RFC 9172 pass-through
             // state; this node just cannot decrypt it.
-            (AesVariant::Unrecognised(_), _) => Err(Error::UnsupportedOperation),
-            _ => Err(Error::DecryptionFailed),
+            (AesVariant::Unrecognised(_), _) => return Err(Error::UnsupportedOperation),
+            _ => return Err(Error::NoKey),
+        };
+        let key::Type::OctetSequence { key } = &jwk.key_type else {
+            return Err(Error::NoKey);
+        };
+        let (key_wrap, key_size) = match (&self.parameters.key, jwk.key_algorithm) {
+            (Some(_), key_algorithm) => {
+                let key_wrap = key_algorithm
+                    .and_then(KeyWrap::from_bare_alg)
+                    .ok_or(Error::NoKey)?;
+                (Some(key_wrap), key_wrap.key_size())
+            }
+            (None, None | Some(key::KeyAlgorithm::Direct)) => (None, cek_size),
+            (None, Some(_)) => return Err(Error::NoKey),
+        };
+        let key = key.expose_secret();
+        if key.len() != key_size {
+            return Err(Error::NoKey);
         }
+        Ok((key, key_wrap))
     }
 
     // AES-GCM decryption dispatched on the IV size. RFC 9173 §4.3.1 permits
@@ -446,24 +587,17 @@ impl Operation {
         cek: &[u8],
         aad: &[u8],
         data: &[u8],
-    ) -> Result<zeroize::Zeroizing<Box<[u8]>>, Error>
+    ) -> Result<Zeroizing<Box<[u8]>>, Error>
     where
-        Aes: aes_gcm::aes::cipher::BlockSizeUser<BlockSize = aes_gcm::aes::cipher::consts::U16>
-            + aes_gcm::aes::cipher::BlockCipherEncrypt
-            + KeyInit,
+        Aes: BlockSizeUser<BlockSize = U16> + BlockCipherEncrypt + KeyInit,
     {
         macro_rules! decrypt_sized {
             ($n:ty, $iv:expr) => {{
-                let cipher = aes_gcm::AesGcm::<Aes, $n>::new_from_slice(cek)
-                    .map_err(|_| Error::DecryptionFailed)?;
+                let cipher =
+                    AesGcm::<Aes, $n>::new_from_slice(cek).map_err(|_| Error::DecryptionFailed)?;
                 // `From<[u8; N]>` is infallible: the arm proves the size.
-                self.decrypt_inner(
-                    cipher,
-                    aes_gcm::aead::Nonce::<aes_gcm::AesGcm<Aes, $n>>::from(*$iv),
-                    aad,
-                    data,
-                )
-                .ok_or(Error::DecryptionFailed)
+                self.decrypt_inner(cipher, Nonce::<AesGcm<Aes, $n>>::from(*$iv), aad, data)
+                    .ok_or(Error::DecryptionFailed)
             }};
         }
 
@@ -481,37 +615,36 @@ impl Operation {
         }
     }
 
-    fn decrypt_inner<C: aes_gcm::aead::Aead + aes_gcm::aead::AeadInOut>(
+    fn decrypt_inner<C: Aead + AeadInOut>(
         &self,
         cipher: C,
-        nonce: aes_gcm::aead::Nonce<C>,
+        nonce: Nonce<C>,
         aad: &[u8],
         msg: &[u8],
-    ) -> Option<zeroize::Zeroizing<Box<[u8]>>> {
-        let nonce = &nonce;
-        if let Some(tag) = self.results.0.as_ref() {
-            let tag = <&aes_gcm::aead::Tag<C>>::try_from(tag.as_ref()).ok()?;
-            let mut msg = zeroize::Zeroizing::new(Box::<[u8]>::from(msg));
-            cipher
-                .decrypt_inout_detached(nonce, aad, (&mut msg[..]).into(), tag)
-                .ok()
-                .map(|_| msg)
-        } else {
-            cipher
-                .decrypt(nonce, aes_gcm::aead::Payload { aad, msg })
-                .ok()
-                .map(|r| zeroize::Zeroizing::new(r.into()))
-        }
+    ) -> Option<Zeroizing<Box<[u8]>>> {
+        // The tag is the security result, or follows the ciphertext in the
+        // target's data (RFC 9173 §4.4). Decrypting in place into one wiped
+        // buffer of exact length leaves no unwiped copy in spare capacity.
+        let (ciphertext, tag) = match self.results.0.as_ref() {
+            Some(tag) => (msg, tag.as_ref()),
+            None => msg.split_at_checked(msg.len().checked_sub(TAG_LEN)?)?,
+        };
+        let tag = <&Tag<C>>::try_from(tag).ok()?;
+        let mut plaintext = Zeroizing::new(Box::<[u8]>::from(ciphertext));
+        cipher
+            .decrypt_inout_detached(&nonce, aad, (&mut plaintext[..]).into(), tag)
+            .ok()
+            .map(|_| plaintext)
     }
 
-    pub fn emit_context(&self, encoder: &mut Encoder, source: &eid::Eid) {
+    pub(crate) fn emit_context(&self, encoder: &mut Encoder, source: &Eid) {
         encoder.emit(&Context::BCB_AES_GCM);
         encoder.emit(&1);
         encoder.emit(source);
         encoder.emit(self.parameters.as_ref());
     }
 
-    pub fn emit_result(&self, array: &mut Array) {
+    pub(crate) fn emit_result(&self, array: &mut Array) {
         array.emit(&self.results);
     }
 }
@@ -559,7 +692,7 @@ mod tests {
             ($n:ty, $len:expr) => {{
                 let iv = Iv::from_bytes(&alloc::vec![0xAB; $len]).unwrap();
                 let cipher =
-                    aes_gcm::AesGcm::<aes_gcm::aes::Aes256, $n>::new_from_slice(&key).unwrap();
+                    AesGcm::<Aes256, $n>::new_from_slice(&key).unwrap();
                 let ct = encrypt_inner(cipher, iv.as_slice(), aad, plaintext).unwrap();
                 let (ciphertext, tag) = ct.split_at(ct.len() - 16);
                 let op = Operation {
@@ -572,21 +705,21 @@ mod tests {
                     results: Results(Some(tag.into())),
                 };
                 let out = op
-                    .decrypt_gcm::<aes_gcm::aes::Aes256>(&key, aad, ciphertext)
+                    .decrypt_gcm::<Aes256>(&key, aad, ciphertext)
                     .unwrap_or_else(|e| panic!("IV length {} should decrypt: {e}", $len));
                 assert_eq!(out.as_ref(), plaintext, "IV length {} round trip", $len);
             }};
         }
 
-        roundtrip!(aes_gcm::aes::cipher::consts::U8, 8);
-        roundtrip!(aes_gcm::aes::cipher::consts::U9, 9);
-        roundtrip!(aes_gcm::aes::cipher::consts::U10, 10);
-        roundtrip!(aes_gcm::aes::cipher::consts::U11, 11);
-        roundtrip!(aes_gcm::aes::cipher::consts::U12, 12);
-        roundtrip!(aes_gcm::aes::cipher::consts::U13, 13);
-        roundtrip!(aes_gcm::aes::cipher::consts::U14, 14);
-        roundtrip!(aes_gcm::aes::cipher::consts::U15, 15);
-        roundtrip!(aes_gcm::aes::cipher::consts::U16, 16);
+        roundtrip!(U8, 8);
+        roundtrip!(U9, 9);
+        roundtrip!(U10, 10);
+        roundtrip!(U11, 11);
+        roundtrip!(U12, 12);
+        roundtrip!(U13, 13);
+        roundtrip!(U14, 14);
+        roundtrip!(U15, 15);
+        roundtrip!(U16, 16);
     }
 
     // RFC 9173 §4.3.1: an IV outside the 8-16 byte range is rejected at
