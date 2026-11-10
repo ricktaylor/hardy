@@ -9,7 +9,7 @@
 
 ## 1. LLR Coverage Summary (Requirements Verification Matrix)
 
-All LLRs assigned to this module pass (15 pass, 1 N/A, 1 withdrawn).
+All LLRs assigned to this module pass (16 pass, 1 withdrawn).
 
 | LLR | Feature | Result | Unit Test | CLI Test | Part 4 Ref |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -25,7 +25,7 @@ All LLRs assigned to this module pass (15 pass, 1 N/A, 1 withdrawn).
 | **1.1.24** | IPN legacy 2-element detection | Pass | `eid/cbor_tests.rs` | — | 1.2 |
 | **1.1.25** | Valid canonical bundle generation | Pass | `builder.rs::test_builder`, `test_template` | CREATE-01..03, PIPE-01 | 1.2 |
 | **1.1.30** | Rewriting rules for unknown blocks | Pass | `checks.rs::unknown_block_discard` | REWRITE-01 | 1.2 |
-| **1.1.33** | Bundle Age for expiry | N/A | Enforced by BPA rfc9171-filter, not parser | — | 1.2 |
+| **1.1.33** | Bundle Age for expiry | Pass | `tests/parse.rs::a_bundle_without_a_creation_time_needs_a_bundle_age` | — | 1.2 |
 | **1.1.34** | Hop Count processing | Pass | `parse.rs::hop_count_extraction` | EXT-02 (add hop-count) | 1.2 |
 | **2.1.1** | BPSec integrity/confidentiality | Pass | 18 tests in `tests/rfc9173.rs` | SIGN + ENC suites (12 tests) | 2.3, 2.4 |
 | **2.1.2** | BPSec target cleanup | Pass | `test_bib_removal_and_readd`, `test_bcb_without_bib_removal` | remove-integrity, remove-encryption | 2.3 |

@@ -19,14 +19,12 @@
 //! An edit that would make a malformed bundle is refused at call time
 //! instead of failing at [`finish`](ExtensionEditor::finish) or at the
 //! receiver's decoders. What the structural parser rejects — a
-//! `report_on_failure` flag the bundle forbids, an unrecognised CRC type —
-//! is refused with the parser's own error. Removing the Bundle Age block of
-//! a bundle without a creation time, which RFC 9171 §4.4.2 requires, is
-//! refused with the error the owner [`Editor`] gives when it rebuilds.
-//! Previous Node, Bundle Age, or Hop Count data that does not decode as its
-//! type is refused as [`UndecodableBody`](Error::UndecodableBody): the
-//! parser never decodes those bodies, but a receiving BPA does, with the
-//! same decoders.
+//! `report_on_failure` flag the bundle forbids, an unrecognised CRC type,
+//! a bundle without a creation time losing its Bundle Age block (RFC 9171
+//! §4.4.2) — is refused with the parser's own error. Previous Node, Bundle Age, or
+//! Hop Count data that does not decode as its type, or a Previous Node that
+//! is not a node ID, is refused as [`UndecodableBody`](Error::UndecodableBody),
+//! decoded as the parser decodes a received one.
 //!
 //! Receiver policy over a well-formed bundle is the caller's to decide, not
 //! refused here: hop limits, and how a receiver treats blocks it does not
@@ -37,7 +35,6 @@
 
 use alloc::{borrow::Cow, boxed::Box, vec::Vec};
 
-use hardy_cbor::decode::parse_exact;
 use thiserror::Error;
 
 // Aliased `Error`s: this module's own `Error` is the refusal enum below.
@@ -45,11 +42,9 @@ use crate::{
     Error as Bpv7Error,
     block::{BibCoverage, Flags, Type},
     bundle::Bundle,
-    bundle_age::BundleAge,
     crc::{CrcType, Error as CrcError},
     editor::{Chunk, Editor, Error as EditorError},
-    eid::Eid,
-    hop_info::HopInfo,
+    parse::PerHopFields,
 };
 
 /// Errors from scoped editing — each refused operation names its reason,
@@ -83,8 +78,8 @@ pub enum Error {
     Invalid(#[from] Bpv7Error),
 
     /// Previous Node, Bundle Age, or Hop Count data that does not decode as
-    /// its type. The structural parser never decodes these bodies; a
-    /// receiving BPA does, with the same decoders.
+    /// its type, or a Previous Node that is not a node ID, which the parser
+    /// rejects in a received block.
     #[error("{block_type:?} block data does not decode")]
     UndecodableBody {
         /// The well-known type the data was checked as.
@@ -144,7 +139,8 @@ impl<'a> ExtensionEditor<'a> {
     /// - [`Invalid`](Error::Invalid) for a `report_on_failure` flag the
     ///   bundle forbids or an unrecognised CRC type.
     /// - [`UndecodableBody`](Error::UndecodableBody) for well-known data
-    ///   that does not decode as its type.
+    ///   that does not decode as its type, or a Previous Node that is not a
+    ///   node ID.
     /// - [`Editor`](Error::Editor) for a second instance of a singleton type
     ///   or exhausted block numbers.
     pub fn insert(
@@ -207,7 +203,8 @@ impl<'a> ExtensionEditor<'a> {
     ///   [`ReservedType`](Error::ReservedType), or
     ///   [`Covered`](Error::Covered) for a target outside the scope.
     /// - [`UndecodableBody`](Error::UndecodableBody) for well-known data
-    ///   that does not decode as its type.
+    ///   that does not decode as its type, or a Previous Node that is not a
+    ///   node ID.
     pub fn replace(&mut self, block_number: u64, data: Box<[u8]>) -> Result<()> {
         let block_type = self.check_target(block_number)?;
         check_body(block_type, &data)?;
@@ -237,14 +234,12 @@ impl<'a> ExtensionEditor<'a> {
     ///   [`NoSuchBlock`](Error::NoSuchBlock),
     ///   [`ReservedType`](Error::ReservedType), or
     ///   [`Covered`](Error::Covered) for a target outside the scope.
-    /// - [`Editor`](Error::Editor) with
-    ///   [`MissingBundleAge`](EditorError::MissingBundleAge) for the Bundle
-    ///   Age block of a bundle without a creation time, which RFC 9171
-    ///   §4.4.2 requires.
+    /// - [`Invalid`](Error::Invalid) for the Bundle Age block of a bundle
+    ///   without a creation time, which RFC 9171 §4.4.2 requires.
     pub fn remove(&mut self, block_number: u64) -> Result<()> {
         let block_type = self.check_target(block_number)?;
         if self.bundle_age_required && block_type == Type::BundleAge {
-            return Err(EditorError::MissingBundleAge.into());
+            return Err(Bpv7Error::MissingBundleAge.into());
         }
 
         let editor = self
@@ -309,19 +304,14 @@ impl<'a> ExtensionEditor<'a> {
     }
 }
 
-// A well-known extension block's data must decode as its type, exactly as
-// the receive path decodes it: the structural parser never looks inside
-// these bodies, so a malformed one would otherwise ship. Other types are
-// opaque here.
+/// Checks that a well-known extension block's data decodes as its type, as
+/// the parser requires of a received one, so a malformed body is refused here
+/// rather than by the next node's parser. Other types are opaque here.
 fn check_body(block_type: Type, data: &[u8]) -> Result<()> {
-    let decoded = match block_type {
-        Type::PreviousNode => parse_exact::<Eid>(data).map(drop).map_err(Bpv7Error::from),
-        Type::BundleAge => parse_exact::<BundleAge>(data).map(drop),
-        Type::HopCount => parse_exact::<HopInfo>(data).map(drop),
-        _ => Ok(()),
-    };
-    decoded.map_err(|source| Error::UndecodableBody {
-        block_type,
-        source: Box::new(source),
-    })
+    PerHopFields::default()
+        .decode(block_type, data)
+        .map_err(|source| Error::UndecodableBody {
+            block_type,
+            source: Box::new(source),
+        })
 }
