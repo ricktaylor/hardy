@@ -7,11 +7,22 @@ This crate provides the building blocks for working with BPv7 bundles, including
 
 - [`bundle`]: Contains the structural [`Bundle`] (primary block + blocks map) and its identifying types, including [`Bundle::semantic_eq`](bundle::Bundle::semantic_eq) for RFC-tolerant equivalence.
 - [`parse`]: The streaming wire parser ([`parse`](parse::parse) / [`BundleParser`](parse::BundleParser)).
-- [`checks`] / [`rewrite`]: Composable BPSec validation and rewrite primitives.
+*/
+#![cfg_attr(
+    feature = "bpsec",
+    doc = "- [`checks`] / [`rewrite`]: Composable BPSec validation and rewrite primitives."
+)]
+/*!
 - [`builder`]: Provides a [`Builder`](builder::Builder) for constructing new bundles.
 - [`editor`]: Offers an [`Editor`](editor::Editor) for modifying existing bundles.
 - [`extension_editor`]: An [`ExtensionEditor`](extension_editor::ExtensionEditor) for scoped extension-block editing, without the owner privileges.
-- [`reader`]: The [`Reader`](reader::Reader) block-read abstraction and its plain implementation; the decrypting one is [`bpsec::DecryptingReader`].
+- [`reader`]: The [`Reader`](reader::Reader) block-read abstraction and its plain implementation.
+*/
+#![cfg_attr(
+    feature = "bpsec",
+    doc = "The decrypting one is [`bpsec::DecryptingReader`]."
+)]
+/*!
 - [`eid`]: Implements Endpoint Identifiers (EIDs) as defined in BPv7.
 - [`block`]: Defines the structure of blocks within a bundle.
 
@@ -77,6 +88,7 @@ optional functionality:
 
 - **`std`**: Enables system clock access, computes CRC-32C with the CPU's CRC instructions on x86-64 and aarch64, and propagates `std` to dependencies.
 - **`rfc9173`** (default): Enables RFC 9173 security contexts, which require random number generation.
+- **`bpsec`** (default, through `rfc9173`): BPSec processing, both sides: the keyed operations and the decrypting reader, the keyed checks, the BPSec editing and rewrites, the signer and the encryptor. Every security-context feature enables it; without it the crate still parses security blocks and classifies them by their flags.
 - **`serde`**: Enables serialization support. Requires `std`.
 - **`critical-section`**: Enables atomic fallback via `critical-section` for targets without native CAS (e.g., Cortex-M0).
 
@@ -107,6 +119,7 @@ pub mod bpsec;
 pub mod builder;
 pub mod bundle;
 pub mod bundle_age;
+#[cfg(feature = "bpsec")]
 pub mod checks;
 pub mod crc;
 pub mod creation_timestamp;
@@ -119,6 +132,7 @@ pub mod lifetime;
 pub mod parse;
 pub mod primary_block;
 pub mod reader;
+#[cfg(feature = "bpsec")]
 pub mod rewrite;
 pub mod status_report;
 

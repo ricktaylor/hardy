@@ -12,10 +12,12 @@
 //!   bundle; no decryption, no staged rewrites.
 //! - The editor's internal reader — staged (unmaterialised) rewrites.
 //!
-//! For BCB-covered payloads decrypted on demand, see
-//! [`bpsec::DecryptingReader`](crate::bpsec::DecryptingReader), which
-//! composes a [`PlainReader`] with the BCB decrypt operation and memoises
-//! the outcomes.
+#![cfg_attr(
+    feature = "bpsec",
+    doc = "For BCB-covered payloads decrypted on demand, see \
+           [`bpsec::DecryptingReader`](crate::bpsec::DecryptingReader), which composes a \
+           [`PlainReader`] with the BCB decrypt operation and memoises the outcomes."
+)]
 
 use hardy_cbor::decode::{Error as CborError, FromCbor, parse_exact};
 
@@ -46,8 +48,12 @@ pub enum Availability<'a> {
     /// The block is BCB-covered and this node cannot produce its plaintext
     /// despite trying: the ciphertext failed to authenticate, or the BCB's
     /// security context or parameters are ones this node does not support.
-    /// Not by itself evidence of tampering; the give doors of
-    /// [`DecryptingReader`](crate::bpsec::DecryptingReader) report the cause.
+    /// Not by itself evidence of tampering.
+    #[cfg_attr(
+        feature = "bpsec",
+        doc = "The give doors of [`DecryptingReader`](crate::bpsec::DecryptingReader) report the \
+               cause."
+    )]
     NotDecryptable,
 }
 

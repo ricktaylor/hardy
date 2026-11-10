@@ -8,10 +8,15 @@ use smallvec::SmallVec;
 use crate::bpsec::rfc9173;
 use crate::{
     HashMap, block,
-    bpsec::{Context, Error, key, parse},
-    eid,
+    bpsec::{Context, Error, parse},
+    eid::{self, Eid},
     reader::Reader,
 };
+
+#[cfg(feature = "bpsec")]
+mod keyed;
+#[cfg(feature = "bpsec")]
+pub use keyed::Verifier;
 /// A parsed BIB (Block Integrity Block) security operation.
 #[allow(clippy::upper_case_acronyms)]
 #[allow(non_camel_case_types)]
@@ -27,70 +32,19 @@ pub enum Operation {
 /// Arguments passed to a BIB verification operation.
 pub struct OperationArgs<'a> {
     /// The EID of the security source that created this BIB.
-    pub bpsec_source: &'a eid::Eid,
+    pub source: &'a Eid,
     /// The block number of the block being verified.
     pub target: u64,
     /// The block number of the BIB itself.
-    pub source: u64,
+    pub security_block: u64,
     /// A view of the bundle's blocks for accessing related data during verification.
     pub blocks: &'a dyn Reader<'a>,
 }
 
-/// Incremental verifier for one BIB operation. Context-dispatching wrapper
-/// over the per-context verifiers; the single verification engine — the
-/// all-in-one [`Operation::verify`] is a thin resident-target wrapper over
-/// it, and the streaming ingress drain feeds it a non-resident payload
-/// target segment by segment.
-///
-/// Owns everything it needs, so it is `Send` and may cross `await` points
-/// and task boundaries. That includes keyed state: the HMAC-SHA2 verifier
-/// holds the MAC state derived from the key (see the per-context verifier
-/// docs for what is copied and what is zeroized).
-///
-/// Contract for future security contexts: a verifier carries the *minimum
-/// derived state* across the drain — a running digest, never a raw key
-/// larger than the digest state. Resolve key material from the
-/// [`KeySource`](super::key::KeySource) inside `begin_verify`'s sync scope;
-/// a context that instead needs the key at settle (a hash-then-verify
-/// signature scheme, say) should extend [`finish`](Self::finish) to take a
-/// `KeySource` — the settle site is sync and can re-resolve — rather than
-/// store the key in the verifier.
-#[allow(clippy::upper_case_acronyms)]
-#[allow(non_camel_case_types)]
-#[must_use = "an unfinished verifier is an unchecked integrity statement — call finish()"]
-pub enum Verifier {
-    /// HMAC-SHA2 incremental verification (RFC 9173).
-    #[cfg(feature = "rfc9173")]
-    HMAC_SHA2(rfc9173::bib_hmac_sha2::Verifier),
-}
-
-impl Verifier {
-    /// Absorb the next run of the target's block-type-specific data.
-    #[cfg_attr(not(feature = "rfc9173"), allow(unused_variables))]
-    pub fn update(&mut self, bytes: &[u8]) {
-        // Match on the place (`*self`), not the reference: with no security
-        // context compiled in the enum is empty, and an empty enum's place
-        // needs no arms, where a reference to it still needs one.
-        match *self {
-            #[cfg(feature = "rfc9173")]
-            Self::HMAC_SHA2(ref mut v) => v.update(bytes),
-        }
-    }
-
-    /// Settle the operation once every byte has been absorbed. Fails with
-    /// [`Error::IntegrityCheckFailed`] on tag mismatch.
-    pub fn finish(self) -> Result<(), Error> {
-        // By-value match: with no security context compiled in the enum is
-        // empty, so the match is exhaustive with no arms.
-        match self {
-            #[cfg(feature = "rfc9173")]
-            Self::HMAC_SHA2(v) => v.finish(),
-        }
-    }
-}
-
 impl Operation {
-    /// Returns `true` if this operation uses an unrecognised security context.
+    /// Returns `true` if this node cannot process the operation: its security
+    /// context is unrecognised, or recognised with parameters this node does
+    /// not support.
     pub fn is_unsupported(&self) -> bool {
         self.unsupported_error().is_some()
     }
@@ -99,7 +53,7 @@ impl Operation {
     /// [`Error::UnrecognisedContext`] for an unrecognised security context
     /// id, [`Error::UnsupportedOperation`] for a recognised context with
     /// unrecognised parameters. `None` when the operation is supported.
-    pub fn unsupported_error(&self) -> Option<Error> {
+    pub(crate) fn unsupported_error(&self) -> Option<Error> {
         match self {
             #[cfg(feature = "rfc9173")]
             Self::HMAC_SHA2(operation) => operation
@@ -117,73 +71,11 @@ impl Operation {
     ///
     /// The answer is about the primary as part of another target's input:
     /// an operation whose target is the primary block covers it regardless.
-    pub fn scope_includes_primary(&self) -> bool {
+    pub(crate) fn scope_includes_primary(&self) -> bool {
         match self {
             #[cfg(feature = "rfc9173")]
             Self::HMAC_SHA2(operation) => operation.scope_includes_primary(),
             Self::Unrecognised(..) => true,
-        }
-    }
-
-    /// Begin incremental verification of this operation: the returned
-    /// [`Verifier`] absorbs the target's data streamed through
-    /// [`Verifier::update`] (the ingress drain); a resident target takes the
-    /// all-in-one [`verify`](Self::verify) instead. As in `verify`, a
-    /// target's CRC field, if present, is not in the IPPT
-    /// ([RFC 9173 Section 3.7]).
-    ///
-    /// Crate-internal: its one caller,
-    /// [`begin_payload_verification`](crate::checks::begin_payload_verification),
-    /// targets the payload. The streamed IPPT frames the target's raw data,
-    /// which is wrong for a primary-block target's canonical form.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::NoKey`] when no key is held for the operation, the caller's
-    /// policy skip.
-    ///
-    /// [RFC 9173 Section 3.7]: https://www.rfc-editor.org/rfc/rfc9173.html#section-3.7
-    #[cfg_attr(not(feature = "rfc9173"), allow(unused_variables))]
-    pub(crate) fn begin_verify<K>(
-        &self,
-        key_source: &K,
-        args: &OperationArgs,
-    ) -> Result<Verifier, Error>
-    where
-        K: key::KeySource + ?Sized,
-    {
-        match self {
-            #[cfg(feature = "rfc9173")]
-            Self::HMAC_SHA2(o) => o.begin_verify(key_source, args).map(Verifier::HMAC_SHA2),
-            Self::Unrecognised(id, ..) => Err(Error::UnrecognisedContext(*id)),
-        }
-    }
-
-    /// Verifies the integrity of a fully-resident target block. The
-    /// all-in-one counterpart to the crate's streaming `begin_verify`;
-    /// both share the per-context IPPT/MAC primitives.
-    ///
-    /// A target's CRC field, if present, is not in the IPPT, which takes the
-    /// canonical form of the target's block-type-specific data
-    /// ([RFC 9173 Section 3.7]). A primary-block target's CRC is in it, since
-    /// the primary's canonical form is the whole block ([RFC 9172 Section 4]).
-    ///
-    /// # Errors
-    ///
-    /// [`Error::NoKey`] when no key is held for the operation, the caller's
-    /// policy skip.
-    ///
-    /// [RFC 9173 Section 3.7]: https://www.rfc-editor.org/rfc/rfc9173.html#section-3.7
-    /// [RFC 9172 Section 4]: https://www.rfc-editor.org/rfc/rfc9172.html#section-4
-    #[cfg_attr(not(feature = "rfc9173"), allow(unused_variables))]
-    pub fn verify<K>(&self, key_source: &K, args: OperationArgs) -> Result<(), Error>
-    where
-        K: key::KeySource + ?Sized,
-    {
-        match self {
-            #[cfg(feature = "rfc9173")]
-            Self::HMAC_SHA2(o) => o.verify(key_source, &args),
-            Self::Unrecognised(id, ..) => Err(Error::UnrecognisedContext(*id)),
         }
     }
 
@@ -231,15 +123,10 @@ impl OperationSet {
         &self.operations
     }
 
-    /// Returns `true` if any operation in this set uses an unrecognised context.
-    pub fn is_unsupported(&self) -> bool {
-        self.operations.values().any(|op| op.is_unsupported())
-    }
-
     /// The error describing why this set is unsupported (the first
     /// unsupported operation's [`Operation::unsupported_error`]), or `None`
     /// when every operation is supported.
-    pub fn unsupported_error(&self) -> Option<Error> {
+    pub(crate) fn unsupported_error(&self) -> Option<Error> {
         self.operations
             .values()
             .find_map(|op| op.unsupported_error())
@@ -255,17 +142,17 @@ impl OperationSet {
     ///
     /// §3.8 (a BCB targeting a BIB must share a target with it) is not
     /// checked here — it fires only for BCB-encrypted BIBs whose
-    /// OperationSet can't be decoded without keys. Shared by the
-    /// structural parser ([`crate::parse`]) and the keyed
-    /// [`crate::checks::verify`] pass as the single source of truth for
-    /// the per-OperationSet BIB rules.
+    /// OperationSet can't be decoded without keys; the checks a decrypted
+    /// BIB gets add it. Shared by the structural parser ([`crate::parse`])
+    /// and the keyed checks as the single source of truth for the
+    /// per-OperationSet BIB rules.
     ///
     /// # Panics
     ///
     /// Panics if `bib_block_number` is not in `blocks`. The caller looked
     /// the BIB up in `blocks` to obtain this OperationSet; passing a
     /// different block set is a caller error, not a recoverable state.
-    pub fn check<'a, B>(&self, bib_block_number: u64, blocks: &'a B) -> Result<(), Error>
+    pub(crate) fn check<'a, B>(&self, bib_block_number: u64, blocks: &'a B) -> Result<(), Error>
     where
         B: Reader<'a> + ?Sized,
     {

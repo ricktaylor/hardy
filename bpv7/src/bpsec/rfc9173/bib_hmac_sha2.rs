@@ -1,17 +1,31 @@
 use alloc::{borrow::Cow, boxed::Box, string::ToString, sync::Arc};
-use core::ops::Range;
+use core::{
+    fmt::{self, Debug, Formatter},
+    ops::Range,
+};
 
 use hardy_cbor::{
     decode::FromCbor,
-    encode::{Array, Encoder, ToCbor, emit},
+    encode::{Array, BytesHeader, Encoder, ToCbor, emit},
 };
 use hmac::{KeyInit, Mac};
+use zeroize::Zeroizing;
 
-use super::{ScopeFlags, canonical_primary, key_wrap::KeyWrap, mac_tag::MacTag, rand_bytes};
+use super::{
+    ScopeFlags, canonical_primary,
+    key_wrap::{HeldKey, KeyWrap},
+    mac_tag::MacTag,
+    rand_bytes,
+};
 use crate::{
     HashMap, block,
-    bpsec::{Context, Error, bib, key, parse},
-    eid,
+    bpsec::{
+        Context, Error,
+        bib::{self, OperationArgs},
+        key::{self, Key, KeySource},
+        parse,
+    },
+    eid::Eid,
 };
 
 /// The RFC 9173 §3.3.1 variant parameter. A foreign wire value is a
@@ -141,24 +155,29 @@ impl ToCbor for Results {
 
 /// Incremental verifier for one HMAC-SHA2 payload-target operation.
 ///
-/// Created by the crate's streaming `begin_verify` with every
+/// Created by [`bib::Operation::begin_verify`] with every
 /// header-resident IPPT part already absorbed; the caller feeds the target's
 /// block-type-specific data through [`update`](Self::update) as it streams
 /// past, then settles the operation with [`finish`](Self::finish).
 ///
 /// The verifier owns everything it needs — the MAC state keyed with the
-/// resolved content-encryption key — so it is deliberately `Send` and may
-/// cross `await` points and task boundaries: the streamed target's bytes
-/// are not resident, so the keyed state must live for the duration of the
-/// drain. This is a recorded exception to the header pass's
-/// no-key-material-across-awaits rule. The CEK copy `begin_verify` resolves
-/// is zeroized once the MAC is keyed, but the MAC state itself — the `hmac`
-/// crate's inner and outer pads, derived from the key — is not zeroized
-/// when the verifier drops: the crate's zeroize support is not enabled.
+/// resolved HMAC key — so it is deliberately `Send` and may cross `await`
+/// points and task boundaries: the streamed target's bytes are not
+/// resident, so the keyed state must live for the duration of the drain.
+/// An HMAC key `begin_verify` unwraps is zeroized once the MAC is keyed,
+/// and the MAC state, derived from the key, is zeroized when the verifier
+/// drops.
 #[must_use = "an unfinished verifier is an unchecked integrity statement — call finish()"]
 pub struct Verifier {
     mac: MacInner,
     expected: MacTag,
+}
+
+// By hand: the MAC state derives from the key.
+impl Debug for Verifier {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Verifier").finish_non_exhaustive()
+    }
 }
 
 enum MacInner {
@@ -212,14 +231,14 @@ impl MacInner {
 
 impl Verifier {
     /// Absorb the next run of the target's block-type-specific data.
-    pub fn update(&mut self, bytes: &[u8]) {
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
         self.mac.update(bytes);
     }
 
     /// Settle the operation: every byte of the target's data has been
     /// absorbed. Fails with [`Error::IntegrityCheckFailed`] on tag mismatch
     /// (constant-time comparison).
-    pub fn finish(self) -> Result<(), Error> {
+    pub(crate) fn finish(self) -> Result<(), Error> {
         if self.mac.verify_tag(&self.expected) {
             Ok(())
         } else {
@@ -302,11 +321,11 @@ fn ippt_prefix(
     if flags.include_security_header {
         let source_block = args
             .blocks
-            .block_header(args.source)
+            .block_header(args.security_block)
             .ok_or(Error::MissingSecurityTarget)?;
         let mut encoder = Encoder::new();
         encoder.emit(&source_block.block_type);
-        encoder.emit(&args.source);
+        encoder.emit(&args.security_block);
         encoder.emit(&source_block.flags);
         mac.update(&encoder.build());
     }
@@ -350,18 +369,18 @@ pub fn can_share(flags: &ScopeFlags) -> bool {
 }
 
 // The keying one BIB's operations share. The BIB carries one parameter
-// set, so under key wrap one CEK, wrapped once into those parameters, keys
-// every target's HMAC (RFC 9173 §3.8.2); a direct key keys them all
+// set, so under key wrap one HMAC key, wrapped once into those parameters,
+// keys every target's HMAC (RFC 9173 §3.8.2); a direct key keys them all
 // itself. No `Debug`: it holds key material.
 pub struct Keying<'k> {
     variant: ShaVariant,
     key: &'k [u8],
-    cek: Option<zeroize::Zeroizing<Box<[u8]>>>,
-    wrapped: Option<Box<[u8]>>,
+    hmac_key: Option<Zeroizing<Box<[u8]>>>,
+    wrapped_key: Option<Box<[u8]>>,
 }
 
 impl<'k> Keying<'k> {
-    pub fn new(jwk: &'k key::Key) -> Result<Self, Error> {
+    pub fn new(jwk: &'k Key) -> Result<Self, Error> {
         if let Some(ops) = &jwk.operations
             && !ops.contains(&key::Operation::Sign)
         {
@@ -375,7 +394,7 @@ impl<'k> Keying<'k> {
             return Err(Error::InvalidKey(key::Operation::Sign, jwk.clone()));
         };
 
-        let (cek, wrapped) = match key_wrap {
+        let (hmac_key, wrapped_key) = match key_wrap {
             Some(key_wrap) => {
                 if let Some(ops) = &jwk.operations
                     && !ops.contains(&key::Operation::WrapKey)
@@ -384,7 +403,7 @@ impl<'k> Keying<'k> {
                 }
                 // RFC 9173 §3.5: an HMAC key is as long as the HMAC's output,
                 // whichever key wrap carries it.
-                let cek = zeroize::Zeroizing::from(match variant {
+                let hmac_key = Zeroizing::from(match variant {
                     ShaVariant::HMAC_256_256 => rand_bytes::<32>()?,
                     ShaVariant::HMAC_384_384 => rand_bytes::<48>()?,
                     ShaVariant::HMAC_512_512 => rand_bytes::<64>()?,
@@ -392,11 +411,11 @@ impl<'k> Keying<'k> {
                         unreachable!("as_variant names only recognised variants")
                     }
                 });
-                let wrapped = key_wrap
-                    .wrap_key(key.expose_secret(), &cek)
-                    .map_err(Error::Algorithm)?
+                let wrapped_key = key_wrap
+                    .wrap_key(key.expose_secret(), &hmac_key)
+                    .map_err(|e| Error::Algorithm(e.to_string()))?
                     .into();
-                (Some(cek), Some(wrapped))
+                (Some(hmac_key), Some(wrapped_key))
             }
             None => (None, None),
         };
@@ -404,13 +423,15 @@ impl<'k> Keying<'k> {
         Ok(Self {
             variant,
             key: key.expose_secret(),
-            cek,
-            wrapped,
+            hmac_key,
+            wrapped_key,
         })
     }
 
     fn active_key(&self) -> &[u8] {
-        self.cek.as_deref().map_or(self.key, |cek| cek)
+        self.hmac_key
+            .as_deref()
+            .map_or(self.key, |hmac_key| hmac_key)
     }
 }
 
@@ -421,13 +442,13 @@ pub struct Operation {
 }
 
 impl Operation {
-    pub fn is_unsupported(&self) -> bool {
+    pub(crate) fn is_unsupported(&self) -> bool {
         matches!(self.parameters.variant, ShaVariant::Unrecognised(_))
     }
 
     // Whether the integrity scope puts the primary block in this
     // operation's IPPT (RFC 9173 §3.7 step 2).
-    pub fn scope_includes_primary(&self) -> bool {
+    pub(crate) fn scope_includes_primary(&self) -> bool {
         self.parameters
             .flags
             .clone()
@@ -453,7 +474,7 @@ impl Operation {
         Ok(Self {
             parameters: Arc::new(Parameters {
                 variant: keying.variant,
-                key: keying.wrapped.clone(),
+                key: keying.wrapped_key.clone(),
                 flags: scope_flags,
             }),
             results,
@@ -462,35 +483,32 @@ impl Operation {
 
     /// Begin incremental verification of this operation against a target
     /// whose block-type-specific data is not resident (the streaming
-    /// ingress drain). Absorbs every header-resident IPPT part — the
-    /// target's data length comes from its parsed extent — and returns the
-    /// [`Verifier`] the caller feeds as the data streams past.
+    /// ingress drain). Absorbs every header-resident IPPT part and the head
+    /// of the target's byte string, sized `target_len`, and returns the
+    /// [`Verifier`] the caller feeds exactly `target_len` bytes as the data
+    /// streams past: the received data's parsed extent, or the plaintext of
+    /// a target this node decrypted.
     ///
-    /// The resolved key material is *copied* into the returned MAC state
-    /// (see [`Verifier`] for the recorded key-handling exception).
+    /// The resolved key material is copied into the returned MAC state,
+    /// which is zeroized when the [`Verifier`] drops.
     /// [`Error::NoKey`] means no usable key: the caller's policy skip.
     pub(crate) fn begin_verify<K>(
         &self,
         key_source: &K,
         args: &bib::OperationArgs,
+        target_len: u64,
     ) -> Result<Verifier, Error>
     where
-        K: key::KeySource + ?Sized,
+        K: KeySource + ?Sized,
     {
         let mut mac = self.prepared_mac(key_source, args)?;
 
         // The streamed target's bytes are not resident, so the byte-string
-        // head sizes from the parsed extent — the drain feeds exactly that
-        // many bytes through `Verifier::update`. (The resident `verify` path
-        // sizes its head from the payload's own length in
+        // head sizes from the length the caller will feed. (The resident
+        // `verify` path sizes its head from the payload's own length in
         // `absorb_resident_target`, because the editor's in-flight template
         // carries a placeholder `Block.data` range.)
-        let target_block = args
-            .blocks
-            .block_header(args.target)
-            .ok_or(Error::MissingSecurityTarget)?;
-        let extent_len = target_block.data.end - target_block.data.start;
-        mac.update(&emit(&hardy_cbor::encode::BytesHeader(extent_len)).0);
+        mac.update(&emit(&BytesHeader(target_len)).0);
 
         Ok(Verifier {
             mac,
@@ -506,9 +524,9 @@ impl Operation {
     /// every other primitive — [`prepared_mac`](Self::prepared_mac) for the
     /// IPPT header, `absorb_resident_target` for the resident head + body,
     /// and [`Verifier::finish`] for the constant-time settle.
-    pub fn verify<K>(&self, key_source: &K, args: &bib::OperationArgs) -> Result<(), Error>
+    pub(crate) fn verify<K>(&self, key_source: &K, args: &OperationArgs) -> Result<(), Error>
     where
-        K: key::KeySource + ?Sized,
+        K: KeySource + ?Sized,
     {
         let mut verifier = Verifier {
             mac: self.prepared_mac(key_source, args)?,
@@ -524,66 +542,99 @@ impl Operation {
     // that legitimately differs (resident length vs streamed extent).
     fn prepared_mac<K>(&self, key_source: &K, args: &bib::OperationArgs) -> Result<MacInner, Error>
     where
-        K: key::KeySource + ?Sized,
+        K: KeySource + ?Sized,
     {
-        let cek = self.resolve_cek_owned(key_source, args.bpsec_source)?;
-        let mut mac = MacInner::new(self.parameters.variant, &cek)?;
+        let mut mac = match self.held_key(key_source, args.source)? {
+            HeldKey::Direct(hmac_key) => MacInner::new(self.parameters.variant, hmac_key)?,
+            HeldKey::Wrapped {
+                kek,
+                key_wrap,
+                wrapped_key,
+            } => {
+                let hmac_key = key_wrap
+                    .unwrap_key(kek, wrapped_key)
+                    .map_err(|_| Error::IntegrityCheckFailed)?;
+                MacInner::new(self.parameters.variant, &hmac_key)?
+            }
+        };
         ippt_prefix(&mut mac, &self.parameters.flags, args)?;
         Ok(mac)
     }
 
-    // The single verification-key resolver, shared by `verify` and
-    // `begin_verify`: the unwrapped CEK in key-wrap mode, a copy of the
-    // KeySource's key in direct mode — owned, because a streaming verifier
-    // outlives the KeySource borrow (the resident path pays one small key
-    // copy for the shared code path).
-    fn resolve_cek_owned<K>(
-        &self,
-        key_source: &K,
-        bpsec_source: &eid::Eid,
-    ) -> Result<zeroize::Zeroizing<Box<[u8]>>, Error>
+    /// Checks that `key_source` holds a key this operation can verify with,
+    /// looked up and checked as [`verify`](Self::verify) does, without
+    /// verifying.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoKey`] when it holds none, or holds one whose algorithm,
+    /// type, length or `key_ops` does not fit the operation, and
+    /// [`Error::UnsupportedOperation`] for a variant this node does not
+    /// implement.
+    pub(crate) fn require_key<K>(&self, key_source: &K, source: &Eid) -> Result<(), Error>
     where
-        K: key::KeySource + ?Sized,
+        K: KeySource + ?Sized,
     {
-        if let Some(wrapped_cek) = &self.parameters.key {
-            let jwk = key_source
-                .key(
-                    bpsec_source,
-                    &[key::Operation::UnwrapKey, key::Operation::Verify],
-                )
-                .ok_or(Error::NoKey)?;
+        self.held_key(key_source, source).map(|_| ())
+    }
 
-            if Some(self.parameters.variant) != as_variant(jwk.key_algorithm) {
-                return Err(Error::IntegrityCheckFailed);
-            }
-
-            let key::Type::OctetSequence { key } = &jwk.key_type else {
-                return Err(Error::IntegrityCheckFailed);
-            };
-
-            jwk.key_algorithm
-                .and_then(KeyWrap::from_alg)
-                .ok_or(Error::IntegrityCheckFailed)?
-                .unwrap_key(key.expose_secret(), wrapped_cek)
-                .map_err(|_| Error::IntegrityCheckFailed)
+    /// Looks up the key the security source keyed this operation with and
+    /// checks that it fits the operation: in key-wrap mode a key-encryption
+    /// key with the AES key wrap that unwraps the wrapped key parameter, in
+    /// direct mode the HMAC key itself. The one lookup and check
+    /// `prepared_mac` and `require_key` share.
+    ///
+    /// A variant this node does not implement is
+    /// [`Error::UnsupportedOperation`] whatever the key source holds. A held
+    /// key that does not fit is [`Error::NoKey`], as if it were not held: its
+    /// `key_ops` does not list `unwrapKey` where the operation carries a
+    /// wrapped key, its `alg` names another SHA variant, names a key wrap where
+    /// the operation carries no wrapped key or none where it carries one, it is
+    /// not an octet sequence, or a key-encryption key is not the length its key
+    /// wrap takes.
+    fn held_key<'a, K>(&'a self, key_source: &'a K, source: &Eid) -> Result<HeldKey<'a>, Error>
+    where
+        K: KeySource + ?Sized,
+    {
+        if self.is_unsupported() {
+            return Err(Error::UnsupportedOperation);
+        }
+        let operations: &[key::Operation] = if self.parameters.key.is_some() {
+            &[key::Operation::UnwrapKey, key::Operation::Verify]
         } else {
-            let jwk = key_source
-                .key(bpsec_source, &[key::Operation::Verify])
-                .ok_or(Error::NoKey)?;
-
-            if Some(self.parameters.variant) != as_variant(jwk.key_algorithm) {
-                return Err(Error::IntegrityCheckFailed);
+            &[key::Operation::Verify]
+        };
+        let jwk = key_source.key(source, operations).ok_or(Error::NoKey)?;
+        if self.parameters.key.is_some()
+            && let Some(ops) = &jwk.operations
+            && !ops.contains(&key::Operation::UnwrapKey)
+        {
+            return Err(Error::NoKey);
+        }
+        if Some(self.parameters.variant) != as_variant(jwk.key_algorithm) {
+            return Err(Error::NoKey);
+        }
+        let key::Type::OctetSequence { key } = &jwk.key_type else {
+            return Err(Error::NoKey);
+        };
+        let key = key.expose_secret();
+        match (
+            &self.parameters.key,
+            jwk.key_algorithm.and_then(KeyWrap::from_alg),
+        ) {
+            (Some(wrapped_key), Some(key_wrap)) if key.len() == key_wrap.key_size() => {
+                Ok(HeldKey::Wrapped {
+                    kek: key,
+                    key_wrap,
+                    wrapped_key,
+                })
             }
-
-            let key::Type::OctetSequence { key } = &jwk.key_type else {
-                return Err(Error::IntegrityCheckFailed);
-            };
-
-            Ok(zeroize::Zeroizing::from(Box::from(key.expose_secret())))
+            (None, None) => Ok(HeldKey::Direct(key)),
+            _ => Err(Error::NoKey),
         }
     }
 
-    pub fn emit_context(&self, encoder: &mut Encoder, source: &eid::Eid) {
+    pub(crate) fn emit_context(&self, encoder: &mut Encoder, source: &Eid) {
         encoder.emit(&Context::BIB_HMAC_SHA2);
         if self.parameters.as_ref() == &Parameters::default() {
             encoder.emit(&0);
@@ -595,7 +646,7 @@ impl Operation {
         }
     }
 
-    pub fn emit_result(&self, array: &mut Array) {
+    pub(crate) fn emit_result(&self, array: &mut Array) {
         array.emit(&self.results);
     }
 }
@@ -603,7 +654,7 @@ impl Operation {
 pub fn parse(
     asb: parse::AbstractSyntaxBlock,
     data: &[u8],
-) -> Result<(eid::Eid, HashMap<u64, bib::Operation>), Error> {
+) -> Result<(Eid, HashMap<u64, bib::Operation>), Error> {
     asb.into_operations(
         data,
         "RFC9173 HMAC-SHA2 parameters",
@@ -617,4 +668,47 @@ pub fn parse(
             })
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use super::*;
+    use crate::bpsec::key::{KeyAlgorithm, KeySet, Type};
+
+    // A variant this node does not implement makes a direct-mode operation
+    // one it cannot process, whether or not the key source holds a key for
+    // its source.
+    #[test]
+    fn an_unrecognised_variant_in_direct_mode_is_unsupported() {
+        let operation = Operation {
+            parameters: Arc::new(Parameters {
+                variant: ShaVariant::Unrecognised(99),
+                ..Parameters::default()
+            }),
+            results: Results(MacTag::from_bytes(rand_bytes::<32>().unwrap())),
+        };
+        let source = "ipn:2.1".parse().unwrap();
+        let held = KeySet::new(vec![Key {
+            key_type: Type::octet_sequence(rand_bytes::<32>().unwrap()),
+            key_algorithm: Some(KeyAlgorithm::HS256),
+            operations: Some([key::Operation::Verify].into_iter().collect()),
+            ..Key::default()
+        }]);
+        let verdicts = [
+            operation.require_key(&KeySet::EMPTY, &source),
+            operation.require_key(&held, &source),
+        ];
+        assert!(
+            matches!(
+                verdicts,
+                [
+                    Err(Error::UnsupportedOperation),
+                    Err(Error::UnsupportedOperation)
+                ]
+            ),
+            "{verdicts:?}"
+        );
+    }
 }

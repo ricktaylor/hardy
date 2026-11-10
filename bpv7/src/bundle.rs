@@ -2,9 +2,13 @@
 This module defines the core bundle data model: the [`Bundle`] structure
 (primary block + blocks map) together with its identifying types
 ([`Id`], [`Flags`], [`FragmentInfo`]). The wire parser lives in
-[`crate::parse`]; the BPSec validation/transform primitives in
-[`crate::checks`] and [`crate::rewrite`].
+[`crate::parse`].
 */
+#![cfg_attr(
+    feature = "bpsec",
+    doc = "The BPSec validation/transform primitives are in [`crate::checks`] and \
+           [`crate::rewrite`]."
+)]
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use core::hash::{Hash, Hasher};

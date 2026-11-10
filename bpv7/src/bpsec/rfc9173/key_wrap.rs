@@ -1,18 +1,35 @@
-use super::*;
-use alloc::{
-    boxed::Box,
-    format,
-    string::{String, ToString},
-    vec::Vec,
-};
+use alloc::{boxed::Box, vec, vec::Vec};
 
 use aes_kw::{
-    IV_LEN,
-    cipher::{BlockCipherDecrypt, BlockCipherEncrypt, BlockSizeUser, KeyInit, consts::U16},
+    AesKw, IV_LEN,
+    aes::{Aes128, Aes192, Aes256},
+    cipher::{
+        BlockCipherDecrypt, BlockCipherEncrypt, BlockSizeUser, InvalidLength, KeyInit, KeySizeUser,
+        consts::U16,
+    },
 };
+use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::bpsec::key::KeyAlgorithm;
+
+/// An AES key wrap (RFC 3394) failure.
+#[derive(Debug, Error)]
+pub enum Error {
+    /// The key-encryption key is not the length its cipher takes.
+    #[error("invalid key-encryption key length")]
+    InvalidKekLength(#[from] InvalidLength),
+    /// The wrapped key holds fewer than two 64-bit blocks of key data
+    /// (RFC 3394 §2).
+    #[error("invalid wrapped key length {0}, must be at least 24 bytes (RFC 3394 Section 2)")]
+    InvalidWrappedKeyLength(usize),
+    /// The key to wrap is not a whole number of 64-bit blocks, or the
+    /// wrapped key fails the RFC 3394 integrity check.
+    #[error(transparent)]
+    KeyWrap(#[from] aes_kw::Error),
+}
+
+pub type Result<T> = core::result::Result<T, Error>;
 
 /// An AES key-wrap (RFC 3394) algorithm, selected from a JWK `alg` by
 /// the security contexts. Owns the per-cipher dispatch for both
@@ -59,61 +76,90 @@ impl KeyWrap {
         }
     }
 
-    pub fn wrap_key(self, kek: &[u8], cek: &[u8]) -> Result<Vec<u8>, String> {
+    /// The length in bytes of the key-encryption key the wrap takes.
+    pub fn key_size(self) -> usize {
         match self {
-            Self::Aes128 => wrap::<aes_kw::aes::Aes128>(kek, cek),
-            Self::Aes192 => wrap::<aes_kw::aes::Aes192>(kek, cek),
-            Self::Aes256 => wrap::<aes_kw::aes::Aes256>(kek, cek),
+            Self::Aes128 => Aes128::key_size(),
+            Self::Aes192 => Aes192::key_size(),
+            Self::Aes256 => Aes256::key_size(),
         }
     }
 
-    pub fn unwrap_key(
-        self,
-        kek: &[u8],
-        wrapped_key: &[u8],
-    ) -> Result<Zeroizing<Box<[u8]>>, String> {
+    pub fn wrap_key(self, kek: &[u8], key: &[u8]) -> Result<Vec<u8>> {
         match self {
-            Self::Aes128 => unwrap::<aes_kw::aes::Aes128>(kek, wrapped_key),
-            Self::Aes192 => unwrap::<aes_kw::aes::Aes192>(kek, wrapped_key),
-            Self::Aes256 => unwrap::<aes_kw::aes::Aes256>(kek, wrapped_key),
+            Self::Aes128 => wrap::<Aes128>(kek, key),
+            Self::Aes192 => wrap::<Aes192>(kek, key),
+            Self::Aes256 => wrap::<Aes256>(kek, key),
+        }
+    }
+
+    pub fn unwrap_key(self, kek: &[u8], wrapped_key: &[u8]) -> Result<Zeroizing<Box<[u8]>>> {
+        match self {
+            Self::Aes128 => unwrap::<Aes128>(kek, wrapped_key),
+            Self::Aes192 => unwrap::<Aes192>(kek, wrapped_key),
+            Self::Aes256 => unwrap::<Aes256>(kek, wrapped_key),
         }
     }
 }
 
-fn wrap<C>(kek: &[u8], cek: &[u8]) -> Result<Vec<u8>, String>
+/// The key a key source holds for an operation, in the operation's mode:
+/// in direct mode the key itself, in key-wrap mode the key-encryption key
+/// and its AES key wrap, beside the operation's wrapped key. No `Debug`:
+/// it holds key material.
+pub enum HeldKey<'a> {
+    Direct(&'a [u8]),
+    Wrapped {
+        kek: &'a [u8],
+        key_wrap: KeyWrap,
+        wrapped_key: &'a [u8],
+    },
+}
+
+fn wrap<C>(kek: &[u8], key: &[u8]) -> Result<Vec<u8>>
 where
     C: BlockCipherEncrypt + BlockSizeUser<BlockSize = U16>,
-    aes_kw::AesKw<C>: KeyInit,
+    AesKw<C>: KeyInit,
 {
-    let kw = aes_kw::AesKw::<C>::new_from_slice(kek).map_err(|e| e.to_string())?;
-    let mut buf = vec![0u8; cek.len() + 8];
-    kw.wrap_key(cek, &mut buf)
-        .map(|out| out.to_vec())
-        .map_err(|e| e.to_string())
+    let kw = AesKw::<C>::new_from_slice(kek)?;
+    let mut buf = vec![0u8; key.len() + 8];
+    kw.wrap_key(key, &mut buf)?;
+    Ok(buf)
 }
 
-// Unwraps an AES-KW wrapped CEK. The plaintext buffer is owned by
+// Unwraps an AES-KW wrapped key. The plaintext buffer is owned by
 // `Zeroizing` while still all-zero, so every exit path, including `?`,
 // wipes it on drop.
-fn unwrap<C>(kek: &[u8], wrapped_key: &[u8]) -> Result<Zeroizing<Box<[u8]>>, String>
+fn unwrap<C>(kek: &[u8], wrapped_key: &[u8]) -> Result<Zeroizing<Box<[u8]>>>
 where
     C: BlockCipherDecrypt + BlockSizeUser<BlockSize = U16>,
-    aes_kw::AesKw<C>: KeyInit,
+    AesKw<C>: KeyInit,
 {
     // RFC 3394 §2 requires at least two 64-bit blocks of key data, which wrap
     // to three; aes-kw accepts none, and unwraps the RFC 3394 IV alone to an
     // empty key under every KEK.
     const MIN_WRAPPED_KEY_LEN: usize = 3 * IV_LEN;
     if wrapped_key.len() < MIN_WRAPPED_KEY_LEN {
-        return Err(format!(
-            "AES-KW wrapped key of {} bytes holds fewer than two 64-bit blocks of key data (RFC 3394 Section 2)",
-            wrapped_key.len()
-        ));
+        return Err(Error::InvalidWrappedKeyLength(wrapped_key.len()));
     }
-    let kw = aes_kw::AesKw::<C>::new_from_slice(kek).map_err(|e| e.to_string())?;
+    let kw = AesKw::<C>::new_from_slice(kek)?;
     let mut buf: Zeroizing<Box<[u8]>> =
         Zeroizing::new(vec![0u8; wrapped_key.len() - IV_LEN].into_boxed_slice());
-    kw.unwrap_key(wrapped_key, &mut buf)
-        .map_err(|e| e.to_string())?;
+    kw.unwrap_key(wrapped_key, &mut buf)?;
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Each wrap takes a key-encryption key of its AES cipher's key size.
+    #[test]
+    fn a_key_wrap_takes_its_cipher_key_size() {
+        let sizes = [
+            KeyWrap::Aes128.key_size(),
+            KeyWrap::Aes192.key_size(),
+            KeyWrap::Aes256.key_size(),
+        ];
+        assert_eq!(sizes, [16, 24, 32]);
+    }
 }

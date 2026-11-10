@@ -37,7 +37,7 @@ The letters are stage *names*, not a strict numeric sequence — the numbering i
 
 ### Policy-free fact-producers
 
-The `checks` helpers return facts rather than verdicts because the same security outcome means different things to different callers: at BPA ingress a wrong key may mean "drop the corrupt block", at delivery it means "drop the bundle", and in the fuzz harness it means nothing at all. Encoding any one of those choices into bpv7 would force the others to fight it. Returning the raw outcome (and leaving `accept`/`reject`/`ignore` to the caller) is also what enables the BPA's Verifier/Acceptor role model, and — because a fact-producer need not mutate the bundle — lets read-only checks run concurrently.
+The `checks` helpers return facts rather than verdicts because the same security outcome means different things to different callers: at BPA ingress a block that fails to decrypt may mean "drop the corrupt block", at delivery it means "drop the bundle", and in the fuzz harness it means nothing at all. Encoding any one of those choices into bpv7 would force the others to fight it. Returning the raw outcome (and leaving `accept`/`reject`/`ignore` to the caller) is also what enables the BPA's Verifier/Acceptor role model, and — because a fact-producer need not mutate the bundle — lets read-only checks run concurrently.
 
 ### Eager "maybe" coverage, resolved after decryption
 
