@@ -18,8 +18,11 @@ use hardy_bpa::{
     node_ids::NodeIds,
     routing::{RouteAction, RoutingAgent, RoutingSink, StaticRoutingAgent},
     services,
-    storage::{BundleMemStorage, BundleStorage, MetadataMemStorage, MetadataStorage},
-    stream::{Receiver, Segment, buffer_stream},
+    storage::{
+        BundleMemStorage, BundleStorage, MetadataMemStorage, MetadataStorage, RecoveryResponse,
+        Result as StorageResult,
+    },
+    stream::{Receiver, Segment, Sender, buffer_stream},
 };
 // Aliased: this file names several crates' `Error`s.
 use hardy_bpv7::{
@@ -41,9 +44,17 @@ use hardy_bpv7::{
 };
 // Aliased: the key type, beside the block `Type` imported above.
 #[cfg(feature = "rfc9173")]
-use hardy_bpv7::bpsec::{
-    encryptor::{Context as EncryptContext, Encryptor},
-    key::{EncAlgorithm, Key, Operation, Type as KeyType},
+use hardy_bpa::keys::KeyProvider;
+#[cfg(feature = "rfc9173")]
+use hardy_bpv7::{
+    block::BibCoverage,
+    bpsec::{
+        Role, Roles, SecurityServices,
+        encryptor::{Context as EncryptContext, Encryptor},
+        key::{EncAlgorithm, Key, KeyAlgorithm, KeySet, KeySource, Operation, Type as KeyType},
+        rfc9173::ScopeFlags,
+        signer::{self, Signer},
+    },
 };
 use hardy_cbor::{
     decode::skip_value,
@@ -62,6 +73,8 @@ use std::{
     },
     thread::available_parallelism,
 };
+
+mod common;
 
 struct PipelineCla {
     sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
@@ -431,19 +444,1871 @@ async fn app_to_cla_routing() {
     bpa.shutdown().await;
 }
 
-// A block the ingress gate schedules for §E removal (here an unrecognised
-// extension block flagged `delete_block_on_failure`) is kept in the stored
-// bundle — no editing on input — and stripped per attempt ahead of the
-// Egress chain, so the transmitted wire form no longer carries it while the
-// payload survives.
+// Bundle storage that hands each saved bundle to the test, so it can see
+// what is stored, and each deleted one to `deleted_tx`, where the test asks.
+struct SavedBundles {
+    inner: BundleMemStorage,
+    saved_tx: flume::Sender<Bytes>,
+    deleted_tx: Option<flume::Sender<Bytes>>,
+}
+
+impl SavedBundles {
+    fn new() -> (Arc<Self>, flume::Receiver<Bytes>) {
+        let (saved_tx, saved_rx) = flume::unbounded();
+        (
+            Arc::new(Self {
+                inner: BundleMemStorage::new(None, None),
+                saved_tx,
+                deleted_tx: None,
+            }),
+            saved_rx,
+        )
+    }
+
+    // As `new`, handing each deleted bundle to the second receiver too.
+    #[cfg(feature = "rfc9173")]
+    fn with_deletions() -> (Arc<Self>, flume::Receiver<Bytes>, flume::Receiver<Bytes>) {
+        let (saved_tx, saved_rx) = flume::unbounded();
+        let (deleted_tx, deleted_rx) = flume::unbounded();
+        (
+            Arc::new(Self {
+                inner: BundleMemStorage::new(None, None),
+                saved_tx,
+                deleted_tx: Some(deleted_tx),
+            }),
+            saved_rx,
+            deleted_rx,
+        )
+    }
+}
+
+#[async_trait]
+impl BundleStorage for SavedBundles {
+    async fn recover(&self, stream: &dyn Sender<RecoveryResponse>) -> StorageResult<()> {
+        self.inner.recover(stream).await
+    }
+
+    async fn load(&self, storage_name: &str) -> StorageResult<Option<Bytes>> {
+        self.inner.load(storage_name).await
+    }
+
+    async fn save(&self, data: Bytes) -> StorageResult<Arc<str>> {
+        let _ = self.saved_tx.send(data.clone());
+        self.inner.save(data).await
+    }
+
+    async fn delete(&self, storage_name: &str) -> StorageResult<()> {
+        if let Some(deleted_tx) = &self.deleted_tx
+            && let Some(data) = self.inner.load(storage_name).await?
+        {
+            let _ = deleted_tx.send(data);
+        }
+        self.inner.delete(storage_name).await
+    }
+}
+
+// The first bundle stored from `source`.
+async fn stored_from(saved_rx: &flume::Receiver<Bytes>, source: &Eid) -> Parsed {
+    loop {
+        // Event-driven wait; the timeout only bounds a regression.
+        let data = tokio::time::timeout(tokio::time::Duration::from_secs(5), saved_rx.recv_async())
+            .await
+            .expect("timeout waiting for the stored bundle")
+            .expect("channel closed");
+        let stored = parse(data).expect("a stored bundle parses");
+        if &stored.bundle.primary.id.source == source {
+            return stored;
+        }
+    }
+}
+
+// `base` with an unrecognised extension block (type 999, block 2) flagged
+// `delete_block_on_failure` inserted between the primary and the payload:
+// a block the header pass schedules for removal.
+fn with_unknown_deletable_block(base: &[u8]) -> Bytes {
+    let unknown = emit_array(Some(5), |a| {
+        a.emit(&999u64); // unrecognised block type
+        a.emit(&2u64); // block number
+        a.emit(&0x10u64); // flags: delete_block_on_failure
+        a.emit(&0u64); // CRC type: none
+        a.emit(&hardy_cbor::encode::Bytes(&[0xDE, 0xAD]));
+    });
+    assert_eq!(base[0], 0x9F, "bundle is an indefinite array");
+    let (_, primary_len) = skip_value(&base[1..], 16).expect("skip primary");
+    let insert = 1 + primary_len;
+    let mut modified = Vec::with_capacity(base.len() + unknown.len());
+    modified.extend_from_slice(&base[..insert]);
+    modified.extend_from_slice(&unknown);
+    modified.extend_from_slice(&base[insert..]);
+    Bytes::from(modified)
+}
+
+// A key provider lending the same keys for every bundle.
+#[cfg(feature = "rfc9173")]
+struct FixedKeys(Vec<Key>);
+
+#[cfg(feature = "rfc9173")]
+impl KeyProvider for FixedKeys {
+    fn key_source(&self, _bundle: &hardy_bpv7::Bundle, _data: &[u8]) -> Box<dyn KeySource> {
+        Box::new(KeySet::new(self.0.clone()))
+    }
+}
+
+// A signing key and an encryption key. Immaterial key values: generated per
+// the no-literal-keys rule.
+#[cfg(feature = "rfc9173")]
+fn generated_keys() -> (Key, Key) {
+    let generated = || {
+        let mut k = vec![0u8; 32];
+        SysRng.try_fill_bytes(&mut k).unwrap();
+        KeyType::octet_sequence(k)
+    };
+    let sign_key = Key {
+        key_type: generated(),
+        key_algorithm: Some(KeyAlgorithm::HS256),
+        enc_algorithm: None,
+        operations: Some([Operation::Sign, Operation::Verify].into_iter().collect()),
+        id: None,
+        key_use: None,
+    };
+    let enc_key = Key {
+        key_type: generated(),
+        key_algorithm: None,
+        enc_algorithm: Some(EncAlgorithm::A256GCM),
+        operations: Some(
+            [Operation::Encrypt, Operation::Decrypt]
+                .into_iter()
+                .collect(),
+        ),
+        id: None,
+        key_use: None,
+    };
+    (sign_key, enc_key)
+}
+
+// A bundle from `source` to `dest` whose previous node, `previous`, encrypted
+// the Previous Node and Hop Count blocks for this hop and signed the Bundle
+// Age block (5 s): the bundle, and the keys this node holds for them.
+#[cfg(feature = "rfc9173")]
+fn with_protected_per_hop_blocks(source: &Eid, dest: &Eid, previous: &Eid) -> (Bytes, Vec<Key>) {
+    let (built, data) = Builder::new(source.clone(), dest.clone())
+        .add_extension_block(Type::PreviousNode)
+        .unwrap()
+        .build(emit(previous).0.into())
+        .add_extension_block(Type::BundleAge)
+        .unwrap()
+        .build(emit(&5_000u64).0.into())
+        .with_hop_count(&HopInfo {
+            limit: NonZeroU8::new(64).unwrap(),
+            count: 1,
+        })
+        .with_payload(b"payload".as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+    let number = |block_type: Type| {
+        *built
+            .blocks
+            .iter()
+            .find(|(_, b)| b.block_type == block_type)
+            .expect("the per-hop block is present")
+            .0
+    };
+
+    let (sign_key, enc_key) = generated_keys();
+
+    let mut signer = Signer::new(&built, &data);
+    signer
+        .sign_block(
+            number(Type::BundleAge),
+            signer::Context::HMAC_SHA2(Default::default()),
+            previous.clone(),
+            &sign_key,
+        )
+        .expect("sign the Bundle Age");
+    let signed = parse(Bytes::from(
+        signer.rebuild().expect("rebuild the signed bundle"),
+    ))
+    .unwrap();
+    let mut encryptor = Encryptor::new(&signed.bundle, &signed.data);
+    encryptor
+        .encrypt_block(
+            number(Type::PreviousNode),
+            EncryptContext::AES_GCM(Default::default()),
+            previous.clone(),
+            &enc_key,
+        )
+        .expect("encrypt the Previous Node");
+    encryptor
+        .encrypt_block(
+            number(Type::HopCount),
+            EncryptContext::AES_GCM(Default::default()),
+            previous.clone(),
+            &enc_key,
+        )
+        .expect("encrypt the Hop Count");
+    let encrypted = encryptor.rebuild().expect("rebuild the encrypted bundle");
+    (Bytes::from(encrypted), vec![sign_key, enc_key])
+}
+
+// Ingress accepts the operations on the per-hop blocks this node must
+// replace, and on a Hop Count it holds the key for, before the bundle is
+// first stored.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn accepted_per_hop_blocks_are_stored_in_plaintext() {
+    let source: Eid = "ipn:0.9.1".parse().unwrap();
+    let previous: Eid = "ipn:0.4.0".parse().unwrap();
+    let (inbound, keys) =
+        with_protected_per_hop_blocks(&source, &"ipn:0.2.99".parse().unwrap(), &previous);
+
+    let (bpa, saved_rx, _) = keyed_node_receiving(keys, None, inbound).await;
+
+    let stored = stored_from(&saved_rx, &source).await;
+    assert!(
+        stored.bundle.blocks.values().all(|b| b.bcb.is_none()
+            && b.bib == BibCoverage::None
+            && !matches!(b.block_type, Type::BlockIntegrity | Type::BlockSecurity)),
+        "every operation on the per-hop blocks is accepted"
+    );
+    assert_eq!(stored.per_hop.previous_node, Some(previous));
+    assert_eq!(stored.per_hop.bundle_age.map(u64::from), Some(5_000));
+    assert_eq!(stored.per_hop.hop_count.map(|h| h.count), Some(1));
+
+    bpa.shutdown().await;
+}
+
+// A bundle without a creation time whose previous node signed or encrypted
+// its Bundle Age block, changed after where `altered` so the operation
+// fails: the bundle and the key.
+#[cfg(feature = "rfc9173")]
+fn unclocked_with_protected_bundle_age(signed: bool, altered: bool) -> (Bytes, Key) {
+    let previous: Eid = "ipn:0.4.0".parse().unwrap();
+    let (built, data) = Builder::new("ipn:0.9.1".parse().unwrap(), REMOTE.parse().unwrap())
+        .with_flags(Flags {
+            delete_report_requested: true,
+            ..Default::default()
+        })
+        .with_report_to("ipn:0.2.1".parse().unwrap())
+        .add_extension_block(Type::BundleAge)
+        .unwrap()
+        // Without a CRC, as an RFC 9173 source leaves a target, so the
+        // alteration reaches the security check.
+        .with_crc_type(CrcType::None)
+        .build(emit(&5_000u64).0.into())
+        .with_payload(b"payload".as_slice().into())
+        .build(CreationTimestamp::default())
+        .unwrap();
+    let age = *built
+        .blocks
+        .iter()
+        .find(|(_, b)| b.block_type == Type::BundleAge)
+        .expect("the Bundle Age is present")
+        .0;
+    let (sign_key, enc_key) = generated_keys();
+    let (protected, key) = if signed {
+        let mut signer = Signer::new(&built, &data);
+        signer
+            .sign_block(
+                age,
+                signer::Context::HMAC_SHA2(Default::default()),
+                previous,
+                &sign_key,
+            )
+            .expect("sign the Bundle Age");
+        let signed = signer.rebuild().expect("rebuild the signed bundle");
+        (signed, sign_key)
+    } else {
+        let mut encryptor = Encryptor::new(&built, &data);
+        encryptor
+            .encrypt_block(
+                age,
+                EncryptContext::AES_GCM(Default::default()),
+                previous,
+                &enc_key,
+            )
+            .expect("encrypt the Bundle Age");
+        let encrypted = encryptor.rebuild().expect("rebuild the encrypted bundle");
+        (encrypted, enc_key)
+    };
+    let mut inbound = Vec::from(protected);
+    if altered {
+        // The last byte of the block's data: the value changes, the CBOR
+        // still decodes, and a ciphertext no longer authenticates.
+        let parsed = parse(Bytes::copy_from_slice(&inbound)).unwrap();
+        let last = usize::try_from(parsed.bundle.blocks[&age].payload_range().end).unwrap() - 1;
+        inbound[last] ^= 0x01;
+    }
+    (Bytes::from(inbound), key)
+}
+
+// A bundle without a creation time cannot lose its Bundle Age, its only
+// expiry signal (RFC 9171 §4.4.2), so an operation on it this node cannot
+// accept deletes the bundle.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn an_unclocked_bundle_whose_bundle_age_it_cannot_accept_is_deleted() {
+    for (signed, altered, reason) in [
+        (false, false, ReasonCode::BlockUnsupported),
+        (true, false, ReasonCode::BlockUnsupported),
+        (false, true, ReasonCode::FailedSecurityOperation),
+        (true, true, ReasonCode::FailedSecurityOperation),
+    ] {
+        let (inbound, key) = unclocked_with_protected_bundle_age(signed, altered);
+        let keys = if altered { vec![key] } else { Vec::new() };
+        let (bpa, saved_rx, sent_rx) = keyed_node_receiving(keys, None, inbound).await;
+        assert_eq!(
+            deletion_reason(&sent_rx).await,
+            reason,
+            "signed {signed}, altered {altered}"
+        );
+        bpa.shutdown().await;
+        assert_never_stored(&saved_rx, &"ipn:0.9.1".parse().unwrap());
+    }
+}
+
+// A destination behind node 1's peer, and one at node 1, for a service that
+// has not registered.
+#[cfg(feature = "rfc9173")]
+const REMOTE: &str = "ipn:0.2.99";
+#[cfg(feature = "rfc9173")]
+const LOCAL: &str = "ipn:0.1.99";
+
+// Node 1, storing through `SavedBundles` with a CLA peer for node 2, once it
+// has received `inbound` from that CLA: the node, the bundles it stored, and
+// those it sent.
+#[cfg(feature = "rfc9173")]
+async fn keyed_node_receiving(
+    keys: Vec<Key>,
+    pack: Option<FilterPack>,
+    inbound: Bytes,
+) -> (Bpa, flume::Receiver<Bytes>, flume::Receiver<Bytes>) {
+    let (bpa, saved_rx, _, sent_rx) = keyed_node_receiving_in(keys, pack, inbound, 1).await;
+    (bpa, saved_rx, sent_rx)
+}
+
+// As `keyed_node_receiving`, the bundle sent in `segments` segments so the
+// header pass holds only a prefix of the payload: the node, the bundles it
+// stored, those it deleted from storage, and those it sent.
+#[cfg(feature = "rfc9173")]
+async fn keyed_node_receiving_in(
+    keys: Vec<Key>,
+    pack: Option<FilterPack>,
+    inbound: Bytes,
+    segments: usize,
+) -> (
+    Bpa,
+    flume::Receiver<Bytes>,
+    flume::Receiver<Bytes>,
+    flume::Receiver<Bytes>,
+) {
+    let node_ids = NodeIds::try_from(
+        [NodeId::Ipn(IpnNodeId {
+            allocator_id: 0,
+            node_number: 1,
+        })]
+        .as_slice(),
+    )
+    .unwrap();
+    let (saved, saved_rx, deleted_rx) = SavedBundles::with_deletions();
+    let mut builder = Bpa::builder()
+        .node_ids(node_ids)
+        .bundle_storage(saved)
+        .status_reports(true)
+        .key_provider(Arc::new(FixedKeys(keys)));
+    if let Some(pack) = pack {
+        builder = builder.add_filters(pack);
+    }
+    let bpa = builder.build().await.unwrap();
+    bpa.start(false).await;
+    let (cla, forwarded_rx) = PipelineCla::new();
+    bpa.register_cla(
+        "test".to_string(),
+        cla.clone(),
+        None,
+        cla::ClaInit::default(),
+    )
+    .await
+    .unwrap();
+    cla.sink
+        .get()
+        .unwrap()
+        .add_peer(
+            cla::ClaAddress::Private("peer".as_bytes().into()),
+            &[NodeId::Ipn(IpnNodeId {
+                allocator_id: 0,
+                node_number: 2,
+            })],
+        )
+        .await
+        .unwrap();
+    let step = inbound.len().div_ceil(segments);
+    let mut split: Vec<Segment> = (0..inbound.len())
+        .step_by(step)
+        .map(|start| Segment::Next(inbound.slice(start..(start + step).min(inbound.len()))))
+        .collect();
+    if let Some(Segment::Next(last)) = split.pop() {
+        split.push(Segment::Final(last));
+    }
+    let (tx, mut rx) = hardy_async::channel::bounded(1);
+    // A gate that rejects the bundle returns before draining the rest,
+    // which the producer then stops sending.
+    let producer = tokio::spawn(async move {
+        for segment in split {
+            if hardy_async::channel::Sender::send(&tx, segment)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    assert_eq!(
+        cla.sink
+            .get()
+            .unwrap()
+            .dispatch(None, None, &mut rx)
+            .await
+            .unwrap(),
+        cla::Acceptance::Accepted
+    );
+    drop(rx);
+    producer.await.unwrap();
+    (bpa, saved_rx, deleted_rx, forwarded_rx)
+}
+
+// Announces `role` on every security operation each block of its types
+// carries: the services present on the block.
+#[cfg(feature = "rfc9173")]
+struct AnnouncesPresent {
+    role: Role,
+    block_types: Vec<Type>,
+}
+
+#[cfg(feature = "rfc9173")]
+impl Classifier for AnnouncesPresent {
+    fn classify(&self, ctx: &ClassifyContext<'_>) -> Verdict<MetadataDelta> {
+        let mut delta = MetadataDelta::default();
+        for (&n, b) in &ctx.bundle().blocks {
+            if !self.block_types.contains(&b.block_type) {
+                continue;
+            }
+            let present = SecurityServices {
+                confidentiality: b.bcb.is_some(),
+                integrity: b.bib != BibCoverage::None,
+            };
+            delta.roles.insert(n, Roles::each(self.role, present));
+        }
+        Verdict::Continue(delta)
+    }
+}
+
+// Announces the given roles on every block of each type.
+#[cfg(feature = "rfc9173")]
+struct AnnouncesRoles(Vec<(Type, Roles)>);
+
+#[cfg(feature = "rfc9173")]
+impl Classifier for AnnouncesRoles {
+    fn classify(&self, ctx: &ClassifyContext<'_>) -> Verdict<MetadataDelta> {
+        let mut delta = MetadataDelta::default();
+        for (&n, b) in &ctx.bundle().blocks {
+            if let Some((_, roles)) = self.0.iter().find(|(t, _)| *t == b.block_type) {
+                delta.roles.insert(n, *roles);
+            }
+        }
+        Verdict::Continue(delta)
+    }
+}
+
+// A filter pack announcing this node the acceptor of every security
+// operation on every block of `block_types`.
+#[cfg(feature = "rfc9173")]
+fn accepting(block_types: &[Type]) -> Option<FilterPack> {
+    let mut pack = FilterPack::new("test");
+    pack.ingress_classifier(
+        "accepts",
+        AnnouncesPresent {
+            role: Role::Acceptor,
+            block_types: block_types.to_vec(),
+        },
+    );
+    Some(pack)
+}
+
+// A filter pack announcing this node the verifier of every security
+// operation on every block of `block_types`.
+#[cfg(feature = "rfc9173")]
+fn verifying(block_types: &[Type]) -> Option<FilterPack> {
+    let mut pack = FilterPack::new("test");
+    pack.ingress_classifier(
+        "verifies",
+        AnnouncesPresent {
+            role: Role::Verifier,
+            block_types: block_types.to_vec(),
+        },
+    );
+    Some(pack)
+}
+
+// A filter pack announcing the given roles on every block of each type.
+#[cfg(feature = "rfc9173")]
+fn with_roles(roles: &[(Type, Roles)]) -> Option<FilterPack> {
+    let mut pack = FilterPack::new("test");
+    pack.ingress_classifier("roles", AnnouncesRoles(roles.to_vec()));
+    Some(pack)
+}
+
+// The first status report the node sends.
+#[cfg(feature = "rfc9173")]
+async fn sent_status_report(sent_rx: &flume::Receiver<Bytes>) -> BundleStatusReport {
+    loop {
+        // Event-driven wait; the timeout only bounds a regression.
+        let sent = tokio::time::timeout(Duration::from_secs(5), sent_rx.recv_async())
+            .await
+            .expect("timeout waiting for the status report")
+            .expect("channel closed");
+        let sent = parse(sent).expect("a sent bundle parses");
+        if !sent.bundle.primary.flags.is_admin_record {
+            continue;
+        }
+        let body = sent.bundle.blocks[&1]
+            .payload(&sent.data)
+            .expect("the report's payload is resident");
+        let AdministrativeRecord::BundleStatusReport(status) =
+            hardy_cbor::decode::parse(body).expect("the payload is an admin record");
+        return status;
+    }
+}
+
+// Of what the node stored, none is `source`'s: the caller's completed
+// shutdown is the barrier.
+#[cfg(feature = "rfc9173")]
+fn assert_never_stored(saved_rx: &flume::Receiver<Bytes>, source: &Eid) {
+    assert!(
+        saved_rx.try_iter().all(|data| parse(data)
+            .expect("a stored bundle parses")
+            .bundle
+            .primary
+            .id
+            .source
+            != *source),
+        "the deleted bundle is never stored"
+    );
+}
+
+// A bundle reporting to ipn:0.2.1, which the receiving node routes, with an
+// extension block of type 199 and no CRC, so an alteration of its data
+// reaches the security checks: the bundle as parsed and the block's number.
+#[cfg(feature = "rfc9173")]
+fn with_block_199(destination: &str, flags: BlockFlags, bundle_flags: Flags) -> (Parsed, u64) {
+    let source: Eid = "ipn:0.9.1".parse().unwrap();
+    let (built, data) = Builder::new(source, destination.parse().unwrap())
+        .with_flags(bundle_flags)
+        .with_report_to("ipn:0.2.1".parse().unwrap())
+        .add_extension_block(Type::Unrecognised(199))
+        .unwrap()
+        .with_flags(flags)
+        .with_crc_type(CrcType::None)
+        .build(b"announced".as_slice().into())
+        .with_payload(b"payload".as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+    let block = *built
+        .blocks
+        .iter()
+        .find(|(_, b)| b.block_type == Type::Unrecognised(199))
+        .expect("the block is present")
+        .0;
+    (parse(Bytes::from(data)).unwrap(), block)
+}
+
+// The scope under which one source's results share one security block:
+// without the security header in them.
+#[cfg(feature = "rfc9173")]
+fn shared_scope() -> ScopeFlags {
+    ScopeFlags {
+        include_security_header: false,
+        ..ScopeFlags::default()
+    }
+}
+
+// `parsed` with `targets` signed by its source, ipn:0.9.1, with `key`, into
+// one BIB.
+#[cfg(feature = "rfc9173")]
+fn signed_by_source(parsed: &Parsed, targets: &[u64], key: &Key) -> Parsed {
+    let source: Eid = "ipn:0.9.1".parse().unwrap();
+    let mut signing = Signer::new(&parsed.bundle, &parsed.data);
+    for &n in targets {
+        signing
+            .sign_block(
+                n,
+                signer::Context::HMAC_SHA2(shared_scope()),
+                source.clone(),
+                key,
+            )
+            .expect("sign the target");
+    }
+    parse(Bytes::from(signing.rebuild().expect("rebuild signed"))).unwrap()
+}
+
+// A bundle whose source signed its type 199 block, and the payload too where
+// `with_payload`, into one BIB, encrypting nothing: the bundle, the block's
+// number, and the signing key.
+#[cfg(feature = "rfc9173")]
+fn with_signed_block(
+    destination: &str,
+    flags: BlockFlags,
+    with_payload: bool,
+    bundle_flags: Flags,
+) -> (Bytes, u64, Key) {
+    let (parsed, block) = with_block_199(destination, flags, bundle_flags);
+    let targets: Vec<u64> = if with_payload {
+        vec![block, 1]
+    } else {
+        vec![block]
+    };
+    let (sign_key, _) = generated_keys();
+    let signed = signed_by_source(&parsed, &targets, &sign_key);
+    (signed.data, block, sign_key)
+}
+
+// A bundle whose source signed its type 199 block, and the payload too where
+// `with_payload`, into one BIB, then encrypted the block and the BIB: the
+// bundle, the block's number, and the keys.
+#[cfg(feature = "rfc9173")]
+fn with_protected_block(
+    destination: &str,
+    flags: BlockFlags,
+    signed: bool,
+    with_payload: bool,
+) -> (Bytes, u64, Vec<Key>) {
+    protected_block(destination, flags, signed, with_payload, false)
+}
+
+// As `with_protected_block`, the block's data altered after signing, where
+// `altered`, so the BIB's operation on it fails.
+#[cfg(feature = "rfc9173")]
+fn protected_block(
+    destination: &str,
+    flags: BlockFlags,
+    signed: bool,
+    with_payload: bool,
+    altered: bool,
+) -> (Bytes, u64, Vec<Key>) {
+    let source: Eid = "ipn:0.9.1".parse().unwrap();
+    let (parsed, block) = with_block_199(destination, flags, Flags::default());
+    let targets: Vec<u64> = if with_payload {
+        vec![block, 1]
+    } else {
+        vec![block]
+    };
+    let (sign_key, enc_key) = generated_keys();
+    let signed = if signed {
+        signed_by_source(&parsed, &targets, &sign_key)
+    } else {
+        parsed
+    };
+    let signed = if altered {
+        // The block carries no CRC, so the altered block still parses and
+        // the alteration reaches the security checks.
+        let start = usize::try_from(signed.bundle.blocks[&block].payload_range().start).unwrap();
+        let mut data = signed.data.to_vec();
+        data[start] ^= 0x01;
+        parse(Bytes::from(data)).unwrap()
+    } else {
+        signed
+    };
+    let mut encrypting = Encryptor::new(&signed.bundle, &signed.data);
+    for &n in &targets {
+        encrypting
+            .encrypt_block(
+                n,
+                EncryptContext::AES_GCM(shared_scope()),
+                source.clone(),
+                &enc_key,
+            )
+            .expect("encrypt the target");
+    }
+    (
+        Bytes::from(encrypting.rebuild().expect("rebuild encrypted")),
+        block,
+        vec![sign_key, enc_key],
+    )
+}
+
+// An announced block's BCB, the BCB over its encrypted BIB, and its BIB
+// operation are processed and removed at the gate, before the bundle is
+// first stored.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn an_announced_block_is_stored_without_its_operations() {
+    let (inbound, block, keys) = with_protected_block(REMOTE, BlockFlags::default(), true, false);
+
+    let (bpa, saved_rx, _) =
+        keyed_node_receiving(keys, accepting(&[Type::Unrecognised(199)]), inbound).await;
+
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    assert!(
+        stored.bundle.blocks.values().all(|b| b.bcb.is_none()
+            && b.bib == BibCoverage::None
+            && !matches!(b.block_type, Type::BlockIntegrity | Type::BlockSecurity)),
+        "every operation on the announced block is accepted"
+    );
+    assert_eq!(
+        stored.bundle.blocks[&block].payload(&stored.data),
+        Some(b"announced".as_slice())
+    );
+    bpa.shutdown().await;
+}
+
+// An announced block whose BCB this node holds no key for is a failed
+// acceptance, a block it cannot process (RFC 9171 §5.6 Step 4), which its
+// flags leave to be discarded with its operations.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn an_announced_block_without_its_key_is_discarded() {
+    let (inbound, block, _) = with_protected_block(REMOTE, BlockFlags::default(), false, false);
+
+    let (bpa, saved_rx, _) =
+        keyed_node_receiving(Vec::new(), accepting(&[Type::Unrecognised(199)]), inbound).await;
+
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    assert!(
+        !stored.bundle.blocks.contains_key(&block),
+        "the block is discarded"
+    );
+    assert!(
+        stored.bundle.blocks.values().all(|b| b.bcb.is_none()),
+        "with its BCB"
+    );
+    bpa.shutdown().await;
+}
+
+// The announcement expects a security operation, so a block without one is
+// a failed acceptance, discarded as RFC 9172 §5.1.1 and §5.1.2 recommend,
+// and its flags demand the report, "Missing security operation".
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn an_announced_block_without_a_security_operation_is_discarded() {
+    let (received, block) = with_block_199(
+        REMOTE,
+        BlockFlags {
+            report_on_failure: true,
+            ..BlockFlags::default()
+        },
+        Flags::default(),
+    );
+
+    let (bpa, saved_rx, sent_rx) = keyed_node_receiving(
+        Vec::new(),
+        with_roles(&[(
+            Type::Unrecognised(199),
+            Roles::each(Role::Acceptor, SecurityServices::BOTH),
+        )]),
+        received.data,
+    )
+    .await;
+
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    assert!(
+        !stored.bundle.blocks.contains_key(&block),
+        "the block is discarded"
+    );
+    let status = sent_status_report(&sent_rx).await;
+    assert!(status.received.is_some(), "reception asserted");
+    assert_eq!(status.reason, ReasonCode::MissingSecurityOperation);
+    bpa.shutdown().await;
+}
+
+// An announced payload that carries no security operation deletes the
+// bundle, which cannot lose its payload, reported "Missing security
+// operation".
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn an_announced_payload_without_a_security_operation_deletes_the_bundle() {
+    let (received, _) = with_block_199(
+        REMOTE,
+        BlockFlags::default(),
+        Flags {
+            delete_report_requested: true,
+            ..Flags::default()
+        },
+    );
+
+    let (bpa, saved_rx, sent_rx) = keyed_node_receiving(
+        Vec::new(),
+        with_roles(&[(
+            Type::Payload,
+            Roles::each(Role::Acceptor, SecurityServices::BOTH),
+        )]),
+        received.data,
+    )
+    .await;
+
+    assert_eq!(
+        deletion_reason(&sent_rx).await,
+        ReasonCode::MissingSecurityOperation
+    );
+    bpa.shutdown().await;
+    assert_never_stored(&saved_rx, &"ipn:0.9.1".parse().unwrap());
+}
+
+// The payload's BCB operation goes with the block's, and only the BCB's
+// security source may encrypt the BIB again, so the block stays as received
+// rather than strip the payload's integrity.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn an_announced_block_tied_to_the_payload_is_a_failed_acceptance() {
+    let (inbound, block, keys) = with_protected_block(REMOTE, BlockFlags::default(), true, true);
+    let received = parse(inbound.clone()).unwrap();
+
+    let (bpa, saved_rx, _) =
+        keyed_node_receiving(keys, accepting(&[Type::Unrecognised(199)]), inbound).await;
+
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    assert_eq!(
+        stored.bundle.blocks[&block].payload(&stored.data),
+        received.bundle.blocks[&block].payload(&received.data),
+        "the block stays as received"
+    );
+    assert!(
+        stored
+            .bundle
+            .blocks
+            .values()
+            .any(|b| b.block_type == Type::BlockIntegrity),
+        "with the BIB"
+    );
+    assert!(
+        stored.bundle.blocks[&1].bcb.is_some(),
+        "the payload travels encrypted"
+    );
+    bpa.shutdown().await;
+}
+
+// With the payload announced too, a block whose encrypted BIB also covers
+// it is accepted with it at a relay, whether the payload arrives whole or in
+// segments: both are stored in plaintext, and no security block remains.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn an_announced_block_tied_to_an_announced_payload_is_accepted_with_it() {
+    for segments in [1, 3] {
+        let (inbound, block, keys) =
+            with_protected_block(REMOTE, BlockFlags::default(), true, true);
+        let pack = accepting(&[Type::Unrecognised(199), Type::Payload]);
+
+        let (bpa, saved_rx, _, _) = keyed_node_receiving_in(keys, pack, inbound, segments).await;
+
+        let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+        assert!(
+            stored.bcbs.is_empty() && stored.bibs.is_empty(),
+            "{segments} segments: every operation is accepted"
+        );
+        assert_eq!(
+            stored.bundle.blocks[&block].payload(&stored.data),
+            Some(b"announced".as_slice()),
+            "{segments} segments"
+        );
+        assert_eq!(
+            stored.bundle.blocks[&1].payload(&stored.data),
+            Some(b"payload".as_slice()),
+            "{segments} segments"
+        );
+        bpa.shutdown().await;
+    }
+}
+
+// A block a Classifier designates this node to verify, whose BIB operation
+// the header pass checks with the key it holds, travels as received: a
+// verifier changes nothing (RFC 9172 §5.1.2).
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_designated_block_this_node_verifies_travels_as_received() {
+    let (inbound, block, key) =
+        with_signed_block(REMOTE, BlockFlags::default(), false, Flags::default());
+    let received = parse(inbound.clone()).unwrap();
+
+    let (bpa, saved_rx, _) =
+        keyed_node_receiving(vec![key], verifying(&[Type::Unrecognised(199)]), inbound).await;
+
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    assert_eq!(
+        stored.bundle.blocks[&block].payload(&stored.data),
+        received.bundle.blocks[&block].payload(&received.data),
+        "the block stays as received"
+    );
+    assert_eq!(
+        stored.bundle.blocks[&block].bib, received.bundle.blocks[&block].bib,
+        "under its BIB"
+    );
+    bpa.shutdown().await;
+}
+
+// Without the key, a designated block's verification fails, a block this
+// node cannot process (RFC 9171 §5.6 Step 4): its flags discard it with its
+// operation and demand the reception report, "Block unsupported".
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_designated_block_without_its_key_is_discarded() {
+    let (inbound, block, _) = with_signed_block(
+        REMOTE,
+        BlockFlags {
+            report_on_failure: true,
+            ..BlockFlags::default()
+        },
+        false,
+        Flags::default(),
+    );
+
+    let (bpa, saved_rx, sent_rx) =
+        keyed_node_receiving(Vec::new(), verifying(&[Type::Unrecognised(199)]), inbound).await;
+
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    assert!(
+        !stored.bundle.blocks.contains_key(&block),
+        "the block is discarded"
+    );
+    assert!(
+        stored
+            .bundle
+            .blocks
+            .values()
+            .all(|b| b.block_type != Type::BlockIntegrity),
+        "with its BIB"
+    );
+    let status = sent_status_report(&sent_rx).await;
+    assert!(status.received.is_some(), "reception asserted");
+    assert_eq!(status.reason, ReasonCode::BlockUnsupported);
+    bpa.shutdown().await;
+}
+
+// If the designated block's flags say "delete bundle if block can't be
+// processed", the failed verification deletes the bundle, reported "Block
+// unsupported".
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_designated_block_without_its_key_deletes_the_bundle_its_flags_protect() {
+    let (inbound, _, _) = with_signed_block(
+        REMOTE,
+        BlockFlags {
+            delete_bundle_on_failure: true,
+            ..BlockFlags::default()
+        },
+        false,
+        Flags {
+            delete_report_requested: true,
+            ..Flags::default()
+        },
+    );
+
+    let (bpa, saved_rx, sent_rx) =
+        keyed_node_receiving(Vec::new(), verifying(&[Type::Unrecognised(199)]), inbound).await;
+
+    assert_eq!(
+        deletion_reason(&sent_rx).await,
+        ReasonCode::BlockUnsupported
+    );
+    bpa.shutdown().await;
+    assert_never_stored(&saved_rx, &"ipn:0.9.1".parse().unwrap());
+}
+
+// RFC 9172 §5.1.2 recommends discarding a target that policy expected
+// integrity on and that carries none; its flags demand the reception report,
+// "Missing security operation".
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_designated_block_without_an_integrity_operation_is_discarded() {
+    let (received, block) = with_block_199(
+        REMOTE,
+        BlockFlags {
+            report_on_failure: true,
+            ..BlockFlags::default()
+        },
+        Flags::default(),
+    );
+
+    let (bpa, saved_rx, sent_rx) = keyed_node_receiving(
+        Vec::new(),
+        with_roles(&[(
+            Type::Unrecognised(199),
+            Roles::each(Role::Verifier, SecurityServices::INTEGRITY),
+        )]),
+        received.data,
+    )
+    .await;
+
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    assert!(
+        !stored.bundle.blocks.contains_key(&block),
+        "the block is discarded"
+    );
+    let status = sent_status_report(&sent_rx).await;
+    assert!(status.received.is_some(), "reception asserted");
+    assert_eq!(status.reason, ReasonCode::MissingSecurityOperation);
+    bpa.shutdown().await;
+}
+
+// A designated payload that carries no integrity operation deletes the
+// bundle, which cannot lose its payload, reported "Missing security
+// operation".
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_designated_payload_without_an_integrity_operation_deletes_the_bundle() {
+    let (received, _) = with_block_199(
+        REMOTE,
+        BlockFlags::default(),
+        Flags {
+            delete_report_requested: true,
+            ..Flags::default()
+        },
+    );
+
+    let (bpa, saved_rx, sent_rx) = keyed_node_receiving(
+        Vec::new(),
+        with_roles(&[(
+            Type::Payload,
+            Roles::each(Role::Verifier, SecurityServices::INTEGRITY),
+        )]),
+        received.data,
+    )
+    .await;
+
+    assert_eq!(
+        deletion_reason(&sent_rx).await,
+        ReasonCode::MissingSecurityOperation
+    );
+    bpa.shutdown().await;
+    assert_never_stored(&saved_rx, &"ipn:0.9.1".parse().unwrap());
+}
+
+// A BIB in an unsupported security context fails the verification and is a
+// block this node cannot process: each block's flags discard it, and the
+// BIB's report names "Unknown security operation".
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_designated_block_in_an_unsupported_context_is_discarded_with_its_bib() {
+    let (received, block) = with_block_199(
+        REMOTE,
+        BlockFlags {
+            report_on_failure: true,
+            ..BlockFlags::default()
+        },
+        Flags::default(),
+    );
+    // A BIB with an unrecognised security context over the block, flagged
+    // to report and to be discarded if it cannot be processed.
+    let inbound = splice_unrecognised_security_block(&received.data, 11, 7, block, 0x12);
+
+    let (bpa, saved_rx, sent_rx) =
+        keyed_node_receiving(Vec::new(), verifying(&[Type::Unrecognised(199)]), inbound).await;
+
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    assert!(
+        !stored.bundle.blocks.contains_key(&block),
+        "the block is discarded"
+    );
+    assert!(
+        !stored.bundle.blocks.contains_key(&7),
+        "and the BIB with it"
+    );
+    let status = sent_status_report(&sent_rx).await;
+    assert!(status.received.is_some(), "reception asserted");
+    assert_eq!(status.reason, ReasonCode::UnknownSecurityOperation);
+    bpa.shutdown().await;
+}
+
+// A designated block this node also accepts is verified by its acceptance:
+// the designation adds nothing, and the block is stored in plaintext
+// without its operations, not discarded for the BCB it arrived under.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_designated_block_this_node_accepts_is_verified_by_its_acceptance() {
+    let (inbound, block, keys) = with_protected_block(REMOTE, BlockFlags::default(), true, false);
+    let mut pack = FilterPack::new("test");
+    pack.ingress_classifier(
+        "accepts",
+        AnnouncesPresent {
+            role: Role::Acceptor,
+            block_types: vec![Type::Unrecognised(199)],
+        },
+    );
+    pack.ingress_classifier(
+        "verifies",
+        AnnouncesPresent {
+            role: Role::Verifier,
+            block_types: vec![Type::Unrecognised(199)],
+        },
+    );
+
+    let (bpa, saved_rx, _) = keyed_node_receiving(keys, Some(pack), inbound).await;
+
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    assert_eq!(
+        stored.bundle.blocks[&block].payload(&stored.data),
+        Some(b"announced".as_slice()),
+        "the block is accepted"
+    );
+    assert!(
+        stored.bundle.blocks.values().all(|b| b.bcb.is_none()
+            && b.bib == BibCoverage::None
+            && !matches!(b.block_type, Type::BlockIntegrity | Type::BlockSecurity)),
+        "without its operations"
+    );
+    bpa.shutdown().await;
+}
+
+// The bundle cannot lose its payload, so a designated payload without its
+// key deletes it, "Block unsupported", whether checked resident at the
+// header pass or as it streams past to the drain.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_designated_payload_without_its_key_deletes_the_bundle() {
+    // Resident: the whole bundle in one segment.
+    let (inbound, _, _) = with_signed_block(
+        REMOTE,
+        BlockFlags::default(),
+        true,
+        Flags {
+            delete_report_requested: true,
+            ..Flags::default()
+        },
+    );
+    let (bpa, saved_rx, sent_rx) =
+        keyed_node_receiving(Vec::new(), verifying(&[Type::Payload]), inbound).await;
+    assert_eq!(
+        deletion_reason(&sent_rx).await,
+        ReasonCode::BlockUnsupported,
+        "resident payload"
+    );
+    bpa.shutdown().await;
+    assert_never_stored(&saved_rx, &"ipn:0.9.1".parse().unwrap());
+
+    // Streaming: a 6 KiB payload in segments, of which only a prefix is
+    // resident at the header pass.
+    let (inbound, _, _) = with_protected_payload(REMOTE, true, false);
+    let (bpa, saved_rx, _, sent_rx) =
+        keyed_node_receiving_in(Vec::new(), verifying(&[Type::Payload]), inbound, 3).await;
+    assert_eq!(
+        deletion_reason(&sent_rx).await,
+        ReasonCode::BlockUnsupported,
+        "streaming payload"
+    );
+    bpa.shutdown().await;
+    assert_never_stored(&saved_rx, &"ipn:0.2.1".parse().unwrap());
+}
+
+// A designated payload that streams past the header pass is checked by the
+// drain with the key this node holds, and the bundle is stored as received.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_designated_payload_is_verified_as_it_streams() {
+    let (inbound, plaintext, keys) = with_protected_payload(REMOTE, true, false);
+
+    let (bpa, saved_rx, _, _) = keyed_node_receiving_in(
+        vec![keys[0].clone()],
+        verifying(&[Type::Payload]),
+        inbound,
+        3,
+    )
+    .await;
+
+    let stored = stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
+    assert_eq!(
+        stored.bundle.blocks[&1].payload(&stored.data),
+        Some(plaintext.as_slice()),
+        "the payload is stored as received"
+    );
+    assert!(
+        stored
+            .bundle
+            .blocks
+            .values()
+            .any(|b| b.block_type == Type::BlockIntegrity),
+        "under its BIB"
+    );
+    bpa.shutdown().await;
+}
+
+// A bundle whose source signed extension blocks of types 199 and 200 into
+// one BIB and then encrypted them, the BIB with them: the bundle, the two
+// blocks' numbers, and the keys.
+#[cfg(feature = "rfc9173")]
+fn with_blocks_signed_together() -> (Bytes, u64, u64, Vec<Key>) {
+    let source: Eid = "ipn:0.9.1".parse().unwrap();
+    let (built, data) = Builder::new(source.clone(), REMOTE.parse().unwrap())
+        .add_extension_block(Type::Unrecognised(199))
+        .unwrap()
+        .build(b"announced".as_slice().into())
+        .add_extension_block(Type::Unrecognised(200))
+        .unwrap()
+        .build(b"unannounced".as_slice().into())
+        .with_payload(b"payload".as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+    let number = |block_type| {
+        *built
+            .blocks
+            .iter()
+            .find(|(_, b)| b.block_type == block_type)
+            .expect("the block is present")
+            .0
+    };
+    let targets = [
+        number(Type::Unrecognised(199)),
+        number(Type::Unrecognised(200)),
+    ];
+    let (sign_key, enc_key) = generated_keys();
+    // Without the security header in scope, the results share one BIB.
+    let scope = ScopeFlags {
+        include_security_header: false,
+        ..ScopeFlags::default()
+    };
+    let mut signing = Signer::new(&built, &data);
+    for n in targets {
+        signing
+            .sign_block(
+                n,
+                signer::Context::HMAC_SHA2(scope.clone()),
+                source.clone(),
+                &sign_key,
+            )
+            .expect("sign the target");
+    }
+    let signed = parse(Bytes::from(signing.rebuild().expect("rebuild signed"))).unwrap();
+    let mut encrypting = Encryptor::new(&signed.bundle, &signed.data);
+    for n in targets {
+        encrypting
+            .encrypt_block(
+                n,
+                EncryptContext::AES_GCM(scope.clone()),
+                source.clone(),
+                &enc_key,
+            )
+            .expect("encrypt the target");
+    }
+    (
+        Bytes::from(encrypting.rebuild().expect("rebuild encrypted")),
+        targets[0],
+        targets[1],
+        vec![sign_key, enc_key],
+    )
+}
+
+// The unannounced block's BCB operation goes with the announced one's (RFC
+// 9172 §3.9) and is not this node's to remove; no RFC requires the announced
+// block gone, so it stays as received rather than re-encrypt the BIB.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn an_announced_block_tied_to_an_unannounced_block_is_a_failed_acceptance() {
+    let (inbound, announced, other, keys) = with_blocks_signed_together();
+    let received = parse(inbound.clone()).unwrap();
+
+    let (bpa, saved_rx, _) =
+        keyed_node_receiving(keys, accepting(&[Type::Unrecognised(199)]), inbound).await;
+
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    assert_eq!(
+        stored.bundle.blocks[&announced].payload(&stored.data),
+        received.bundle.blocks[&announced].payload(&received.data),
+        "the announced block stays as received"
+    );
+    assert!(
+        stored.bundle.blocks[&other].bcb.is_some(),
+        "the other block stays encrypted"
+    );
+    assert_eq!(
+        stored.bundle.blocks[&other].payload(&stored.data),
+        received.bundle.blocks[&other].payload(&received.data),
+        "with its ciphertext"
+    );
+    bpa.shutdown().await;
+}
+
+// Verifying a block's integrity needs its plaintext, which only the acceptor
+// of its BCB operation reads, even where a neighbour's acceptance decrypts
+// the shared BIB; both acceptances fail and both blocks are discarded.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_block_accepted_for_integrity_alone_fails_with_its_coupled_neighbour() {
+    let (inbound, both, integrity_only, keys) = with_blocks_signed_together();
+
+    let (bpa, saved_rx, _) = keyed_node_receiving(
+        keys,
+        with_roles(&[
+            (
+                Type::Unrecognised(199),
+                Roles::each(Role::Acceptor, SecurityServices::BOTH),
+            ),
+            (
+                Type::Unrecognised(200),
+                Roles::each(Role::Acceptor, SecurityServices::INTEGRITY),
+            ),
+        ]),
+        inbound,
+    )
+    .await;
+
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    for (number, what) in [
+        (integrity_only, "the integrity-only block"),
+        (both, "its neighbour"),
+    ] {
+        assert!(
+            !stored.bundle.blocks.contains_key(&number),
+            "{what} is discarded"
+        );
+    }
+    assert!(
+        stored
+            .bundle
+            .blocks
+            .values()
+            .all(|b| !matches!(b.block_type, Type::BlockIntegrity | Type::BlockSecurity)),
+        "with their security blocks"
+    );
+    bpa.shutdown().await;
+}
+
+// A Hop Count its source signed into one BIB with the payload, in
+// plaintext, couples nothing: a relay holding the key accepts it, and stores
+// it without its BIB operation, which the payload's keeps.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_relay_accepts_a_hop_count_sharing_a_plaintext_bib_with_the_payload() {
+    let source: Eid = "ipn:0.9.1".parse().unwrap();
+    let (built, data) = Builder::new(source.clone(), REMOTE.parse().unwrap())
+        .with_hop_count(&HopInfo {
+            limit: NonZeroU8::new(64).unwrap(),
+            count: 1,
+        })
+        .with_payload(b"payload".as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+    let hop_count = *built
+        .blocks
+        .iter()
+        .find(|(_, b)| b.block_type == Type::HopCount)
+        .expect("the Hop Count is present")
+        .0;
+    let (sign_key, _) = generated_keys();
+    // Without the security header in scope, the results share one BIB.
+    let scope = ScopeFlags {
+        include_security_header: false,
+        ..ScopeFlags::default()
+    };
+    let mut signing = Signer::new(&built, &data);
+    for n in [hop_count, 1] {
+        signing
+            .sign_block(
+                n,
+                signer::Context::HMAC_SHA2(scope.clone()),
+                source.clone(),
+                &sign_key,
+            )
+            .expect("sign the target");
+    }
+    let inbound = Bytes::from(signing.rebuild().expect("rebuild signed"));
+
+    let (bpa, saved_rx, _) = keyed_node_receiving(vec![sign_key], None, inbound).await;
+
+    let stored = stored_from(&saved_rx, &source).await;
+    assert_eq!(
+        stored.bundle.blocks[&hop_count].bib,
+        BibCoverage::None,
+        "the Hop Count's operation is accepted"
+    );
+    assert!(
+        matches!(stored.bundle.blocks[&1].bib, BibCoverage::Some(_)),
+        "the payload's stays"
+    );
+    bpa.shutdown().await;
+}
+
+// A bundle whose source signed its Hop Count and `partner` block into one BIB
+// and then encrypted them, the BIB with them: the bundle, the Hop Count's
+// number, the partner's, and the signing and encryption keys.
+#[cfg(feature = "rfc9173")]
+fn with_hop_count_signed_with(partner: Type) -> (Bytes, u64, u64, Key, Key) {
+    let source: Eid = "ipn:0.9.1".parse().unwrap();
+    let (built, data) = Builder::new(source.clone(), REMOTE.parse().unwrap())
+        // The Hop Count carries no CRC, as RFC 9173 §3.8.1 and §4.8.1 leave a
+        // target, so that an alteration of its data reaches the security
+        // check rather than the CRC.
+        .add_extension_block(Type::HopCount)
+        .unwrap()
+        .with_flags(BlockFlags {
+            report_on_failure: true,
+            must_replicate: true,
+            ..Default::default()
+        })
+        .with_crc_type(CrcType::None)
+        .build(
+            emit(&HopInfo {
+                limit: NonZeroU8::new(64).unwrap(),
+                count: 1,
+            })
+            .0
+            .into(),
+        )
+        .add_extension_block(Type::Unrecognised(199))
+        .unwrap()
+        .with_crc_type(CrcType::None)
+        .build(b"partner".as_slice().into())
+        .with_payload(b"payload".as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+    let number = |block_type| {
+        *built
+            .blocks
+            .iter()
+            .find(|(_, b)| b.block_type == block_type)
+            .expect("the block is present")
+            .0
+    };
+    let (hop_count, partner) = (number(Type::HopCount), number(partner));
+    let (sign_key, enc_key) = generated_keys();
+    // Without the security header in scope, the results share one BIB.
+    let scope = ScopeFlags {
+        include_security_header: false,
+        ..ScopeFlags::default()
+    };
+    let mut signing = Signer::new(&built, &data);
+    for n in [hop_count, partner] {
+        signing
+            .sign_block(
+                n,
+                signer::Context::HMAC_SHA2(scope.clone()),
+                source.clone(),
+                &sign_key,
+            )
+            .expect("sign the target");
+    }
+    let signed = parse(Bytes::from(signing.rebuild().expect("rebuild signed"))).unwrap();
+    let mut encrypting = Encryptor::new(&signed.bundle, &signed.data);
+    for n in [hop_count, partner] {
+        encrypting
+            .encrypt_block(
+                n,
+                EncryptContext::AES_GCM(scope.clone()),
+                source.clone(),
+                &enc_key,
+            )
+            .expect("encrypt the target");
+    }
+    (
+        Bytes::from(encrypting.rebuild().expect("rebuild encrypted")),
+        hop_count,
+        partner,
+        sign_key,
+        enc_key,
+    )
+}
+
+// One encrypted BIB covers the Hop Count and the payload, so a relay
+// accepting the payload accepts every block that BIB covers: their BCB
+// operations go together (RFC 9172 §3.9).
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_relay_accepting_the_payload_accepts_a_hop_count_tied_to_it() {
+    for segments in [1, 3] {
+        let (inbound, hop_count, _, sign_key, enc_key) = with_hop_count_signed_with(Type::Payload);
+
+        let (bpa, saved_rx, _, _) = keyed_node_receiving_in(
+            vec![sign_key, enc_key],
+            accepting(&[Type::Payload]),
+            inbound,
+            segments,
+        )
+        .await;
+
+        let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+        assert!(
+            stored.bcbs.is_empty() && stored.bibs.is_empty(),
+            "{segments} segments: every operation is accepted"
+        );
+        assert_eq!(
+            stored.bundle.blocks[&1].payload(&stored.data),
+            Some(b"payload".as_slice()),
+            "{segments} segments"
+        );
+        assert!(
+            stored.bundle.blocks[&hop_count].bcb.is_none(),
+            "{segments} segments: the Hop Count is stored in plaintext"
+        );
+        bpa.shutdown().await;
+    }
+}
+
+// Without the signing key, the relay cannot check the Hop Count's operation
+// in the BIB it shares with the announced block; removing that block would
+// shrink the BIB, so both stay as received, the increment being a SHOULD.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_relay_keeps_a_hop_count_it_cannot_check() {
+    let (inbound, hop_count, partner, _, enc_key) =
+        with_hop_count_signed_with(Type::Unrecognised(199));
+
+    let (bpa, saved_rx, _) = keyed_node_receiving(
+        vec![enc_key],
+        accepting(&[Type::Unrecognised(199)]),
+        inbound,
+    )
+    .await;
+
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    assert!(
+        stored.bundle.blocks[&partner].bcb.is_some()
+            && stored
+                .bundle
+                .blocks
+                .values()
+                .any(|b| b.block_type == Type::BlockIntegrity),
+        "the announced block stays as received, with the BIB"
+    );
+    assert!(
+        stored.bundle.blocks[&hop_count].bcb.is_some(),
+        "the Hop Count stays as received"
+    );
+    bpa.shutdown().await;
+}
+
+// RFC 9171 §5.6 Step 4 requires the block removed, so a relay with the keys
+// removes the shared BIB with it rather than encrypt the BIB again; one
+// without them keeps the block, lest the BIB name a block that is gone.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_relay_removes_a_discard_flagged_block_with_its_shared_encrypted_bib() {
+    let flags = BlockFlags {
+        delete_block_on_failure: true,
+        ..BlockFlags::default()
+    };
+    let (inbound, block, keys) = with_protected_block(REMOTE, flags, true, true);
+    let received = parse(inbound.clone()).unwrap();
+
+    let (bpa, saved_rx, _) = keyed_node_receiving(keys, None, inbound.clone()).await;
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    assert!(
+        !stored.bundle.blocks.contains_key(&block)
+            && !stored
+                .bundle
+                .blocks
+                .values()
+                .any(|b| b.block_type == Type::BlockIntegrity),
+        "the block is removed with the BIB"
+    );
+    assert_eq!(
+        stored.bundle.blocks[&1].payload(&stored.data),
+        received.bundle.blocks[&1].payload(&received.data),
+        "the payload keeps its ciphertext"
+    );
+    bpa.shutdown().await;
+
+    let (bpa, saved_rx, _) = keyed_node_receiving(Vec::new(), None, inbound).await;
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    assert_eq!(
+        stored.bundle.blocks[&block].payload(&stored.data),
+        received.bundle.blocks[&block].payload(&received.data),
+        "without the keys the block stays as received"
+    );
+    bpa.shutdown().await;
+}
+
+// A block that fails is discarded with every security block associated with
+// it (RFC 9172 §5.1.1): the shared encrypted BIB goes whole, so nothing is
+// encrypted again, and the other block keeps its ciphertext.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_relay_discards_an_undecryptable_hop_count_with_its_encrypted_bib() {
+    let (inbound, hop_count, partner, sign_key, enc_key) =
+        with_hop_count_signed_with(Type::Unrecognised(199));
+    let received = parse(inbound.clone()).unwrap();
+    let bib = *received
+        .bundle
+        .blocks
+        .iter()
+        .find(|(_, b)| b.block_type == Type::BlockIntegrity)
+        .expect("one encrypted BIB covers both blocks")
+        .0;
+    let last = usize::try_from(received.bundle.blocks[&hop_count].payload_range().end).unwrap() - 1;
+    let mut tampered = inbound.to_vec();
+    tampered[last] ^= 0x01;
+
+    let (bpa, saved_rx, _) =
+        keyed_node_receiving(vec![sign_key, enc_key], None, Bytes::from(tampered)).await;
+
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    assert!(
+        !stored.bundle.blocks.contains_key(&hop_count) && !stored.bundle.blocks.contains_key(&bib),
+        "the Hop Count is discarded with its BIB"
+    );
+    assert_eq!(
+        stored.bundle.blocks[&partner].payload(&stored.data),
+        received.bundle.blocks[&partner].payload(&received.data),
+        "the other block keeps its ciphertext"
+    );
+    bpa.shutdown().await;
+}
+
+// A Hop Count with an operation in a security context this node does not
+// support is not its to accept: the relay stores it with that operation,
+// which it has not checked.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_relay_leaves_a_hop_count_under_an_unsupported_bib() {
+    let source: Eid = "ipn:0.9.1".parse().unwrap();
+    let (built, data) = Builder::new(source.clone(), REMOTE.parse().unwrap())
+        .with_hop_count(&HopInfo {
+            limit: NonZeroU8::new(64).unwrap(),
+            count: 1,
+        })
+        .with_payload(b"payload".as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+    let hop_count = *built
+        .blocks
+        .iter()
+        .find(|(_, b)| b.block_type == Type::HopCount)
+        .expect("the Hop Count is present")
+        .0;
+    let inbound = splice_unrecognised_security_block(&data, 11, 9, hop_count, 0);
+
+    let (bpa, saved_rx, _) = keyed_node_receiving(Vec::new(), None, inbound).await;
+
+    let stored = stored_from(&saved_rx, &source).await;
+    assert_eq!(
+        stored.bundle.blocks[&hop_count].bib,
+        BibCoverage::Some(9),
+        "the unsupported operation stays"
+    );
+    bpa.shutdown().await;
+}
+
+// The bundle's destination is the acceptor of every security operation in
+// it (RFC 9172 §1.4), even with no Classifier and the local service not yet
+// registered.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_local_destination_accepts_every_operation() {
+    let (inbound, block, keys) = with_protected_block(LOCAL, BlockFlags::default(), true, false);
+
+    let (bpa, saved_rx, _) = keyed_node_receiving(keys, None, inbound).await;
+
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    assert!(
+        stored.bundle.blocks.values().all(|b| b.bcb.is_none()
+            && b.bib == BibCoverage::None
+            && !matches!(b.block_type, Type::BlockIntegrity | Type::BlockSecurity)),
+        "every operation is accepted"
+    );
+    assert_eq!(
+        stored.bundle.blocks[&block].payload(&stored.data),
+        Some(b"announced".as_slice())
+    );
+    bpa.shutdown().await;
+}
+
+// A block whose encrypted BIB also covers the payload goes with the payload's
+// BCB, all or none (RFC 9172 §3.9), and the BIB's operation on it is checked
+// over its plaintext.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_local_destination_accepts_a_block_tied_to_the_payload() {
+    for segments in [1, 3] {
+        let (inbound, block, keys) = with_protected_block(LOCAL, BlockFlags::default(), true, true);
+
+        let (bpa, saved_rx, _, _) = keyed_node_receiving_in(keys, None, inbound, segments).await;
+
+        let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+        assert!(
+            stored.bcbs.is_empty() && stored.bibs.is_empty(),
+            "{segments} segments: every operation is accepted"
+        );
+        assert_eq!(
+            stored.bundle.blocks[&block].payload(&stored.data),
+            Some(b"announced".as_slice()),
+            "{segments} segments"
+        );
+        assert_eq!(
+            stored.bundle.blocks[&1].payload(&stored.data),
+            Some(b"payload".as_slice()),
+            "{segments} segments"
+        );
+        bpa.shutdown().await;
+    }
+}
+
+// A block tied to the payload whose BIB operation fails at the destination
+// is a failed security operation on it: its flags discard it, the payload
+// still accepted, or delete the bundle, which nothing then stores.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_local_destination_checks_a_block_tied_to_the_payload() {
+    let source: Eid = "ipn:0.9.1".parse().unwrap();
+    for segments in [1, 3] {
+        let (inbound, block, keys) =
+            protected_block(LOCAL, BlockFlags::default(), true, true, true);
+        let (bpa, saved_rx, _, _) = keyed_node_receiving_in(keys, None, inbound, segments).await;
+        let stored = stored_from(&saved_rx, &source).await;
+        assert!(
+            !stored.bundle.blocks.contains_key(&block),
+            "{segments} segments: the block is discarded"
+        );
+        assert!(
+            stored.bcbs.is_empty() && stored.bibs.is_empty(),
+            "{segments} segments: with its operations"
+        );
+        assert_eq!(
+            stored.bundle.blocks[&1].payload(&stored.data),
+            Some(b"payload".as_slice()),
+            "{segments} segments"
+        );
+        bpa.shutdown().await;
+
+        let flags = BlockFlags {
+            delete_bundle_on_failure: true,
+            ..BlockFlags::default()
+        };
+        let (inbound, _, keys) = protected_block(LOCAL, flags, true, true, true);
+        let (bpa, saved_rx, deleted_rx, _) =
+            keyed_node_receiving_in(keys, None, inbound, segments).await;
+        bpa.shutdown().await;
+        assert!(
+            nothing_left_from(&saved_rx, &deleted_rx, &source),
+            "{segments} segments: the bundle is deleted"
+        );
+    }
+}
+
+// A bundle from node 1's peer whose source signed its primary block, and the
+// payload too where `with_payload`, under a scope including the primary
+// block: the bundle and the signing key.
+#[cfg(feature = "rfc9173")]
+fn with_signed_primary(with_payload: bool) -> (Bytes, Key) {
+    let source: Eid = "ipn:0.2.1".parse().unwrap();
+    let (built, data) = Builder::new(source.clone(), "ipn:0.3.99".parse().unwrap())
+        .with_flags(Flags {
+            delete_report_requested: true,
+            ..Default::default()
+        })
+        .with_payload(b"payload".as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+    let (sign_key, _) = generated_keys();
+    let mut signing = Signer::new(&built, &data);
+    signing
+        .sign_block(
+            0,
+            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            source.clone(),
+            &sign_key,
+        )
+        .expect("sign the primary block");
+    if with_payload {
+        signing
+            .sign_block(
+                1,
+                signer::Context::HMAC_SHA2(ScopeFlags::default()),
+                source,
+                &sign_key,
+            )
+            .expect("sign the payload");
+    }
+    (
+        Bytes::from(signing.rebuild().expect("rebuild signed")),
+        sign_key,
+    )
+}
+
+// The primary is stored as received (RFC 9171 §4.3.1), its CRC in place, so
+// an operation that keeps the primary in its scope, as the payload's BIB does
+// under RFC 9173's default scope, still verifies.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn an_announced_primary_blocks_bib_is_removed_leaving_the_primary_as_received() {
+    for with_payload in [false, true] {
+        let (inbound, key) = with_signed_primary(with_payload);
+        let received = parse(inbound.clone()).expect("the inbound bundle parses");
+        let (bpa, saved_rx, _) =
+            keyed_node_receiving(vec![key.clone()], accepting(&[Type::Primary]), inbound).await;
+        let stored = stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
+        assert_eq!(
+            stored.bundle.blocks[&0].bib,
+            BibCoverage::None,
+            "the primary block's BIB is removed (payload signed: {with_payload})"
+        );
+        assert_ne!(stored.bundle.primary.crc_type, CrcType::None);
+        assert_eq!(
+            stored.bundle.blocks[&0].payload(&stored.data),
+            received.bundle.blocks[&0].payload(&received.data),
+            "the primary is stored as received (payload signed: {with_payload})"
+        );
+        let payload_signed = matches!(stored.bundle.blocks[&1].bib, BibCoverage::Some(_));
+        assert_eq!(payload_signed, with_payload);
+        common::verify_all_bibs(&stored.data, &KeySet::new(vec![key]))
+            .expect("every remaining BIB verifies over the stored primary");
+        bpa.shutdown().await;
+    }
+}
+
+// Without the key, a BIB on the primary block is a verifier's skip, but an
+// announced one is a failed acceptance; the primary block has no flags and
+// the bundle cannot lose it, so the bundle is deleted.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn an_announced_primary_block_without_its_key_deletes_the_bundle() {
+    let (inbound, _) = with_signed_primary(false);
+    let (bpa, saved_rx, _) = keyed_node_receiving(Vec::new(), None, inbound.clone()).await;
+    stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
+    bpa.shutdown().await;
+
+    let (bpa, saved_rx, sent_rx) =
+        keyed_node_receiving(Vec::new(), accepting(&[Type::Primary]), inbound).await;
+    // Event-driven wait; the timeout only bounds a regression.
+    let sent = tokio::time::timeout(tokio::time::Duration::from_secs(5), sent_rx.recv_async())
+        .await
+        .expect("timeout waiting for the deletion report")
+        .expect("channel closed");
+    let report = parse(sent).expect("the report parses");
+    let body = report.bundle.blocks[&1]
+        .payload(&report.data)
+        .expect("the report's payload is resident");
+    let AdministrativeRecord::BundleStatusReport(status) =
+        hardy_cbor::decode::parse(body).expect("the payload is an admin record");
+    assert!(status.deleted.is_some(), "deletion asserted");
+    assert_eq!(status.reason, ReasonCode::BlockUnsupported);
+
+    // The completed shutdown is the barrier: of what the node stored, only
+    // its own report remains, never the deleted bundle.
+    bpa.shutdown().await;
+    let source: Eid = "ipn:0.2.1".parse().unwrap();
+    assert!(
+        saved_rx.try_iter().all(|data| parse(data)
+            .expect("a stored bundle parses")
+            .bundle
+            .primary
+            .id
+            .source
+            != source),
+        "the deleted bundle is never stored"
+    );
+}
+
+// A block the ingress gate schedules for §E removal, an unrecognised block
+// flagged `delete_block_on_failure`, leaves the bundle before it is first
+// stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn deferred_removal_applied_at_egress() {
+async fn scheduled_removal_leaves_before_storage() {
     let node_id = IpnNodeId {
         allocator_id: 0,
         node_number: 1,
     };
     let node_ids = NodeIds::try_from([NodeId::Ipn(node_id)].as_slice()).unwrap();
-    let bpa = Bpa::builder().node_ids(node_ids).build().await.unwrap();
+    let (saved, saved_rx) = SavedBundles::new();
+    let bpa = Bpa::builder()
+        .node_ids(node_ids)
+        .bundle_storage(saved)
+        .build()
+        .await
+        .unwrap();
     bpa.start(false).await;
 
     let (cla, forwarded_rx) = PipelineCla::new();
@@ -467,27 +2332,11 @@ async fn deferred_removal_applied_at_egress() {
         .await
         .unwrap();
 
-    // Craft a bundle to the remote node carrying an unrecognised block (type
-    // 999, block 2) flagged delete_block_on_failure, inserted between the
-    // primary and the payload.
+    // A bundle to the remote node carrying an unrecognised block flagged
+    // `delete_block_on_failure`.
     let source: Eid = "ipn:0.9.1".parse().unwrap();
     let dest: Eid = "ipn:0.2.99".parse().unwrap();
-    let base = build_bundle(&source, &dest, b"payload");
-    let unknown = emit_array(Some(5), |a| {
-        a.emit(&999u64); // unrecognised block type
-        a.emit(&2u64); // block number
-        a.emit(&0x10u64); // flags: delete_block_on_failure
-        a.emit(&0u64); // CRC type: none
-        a.emit(&hardy_cbor::encode::Bytes(&[0xDE, 0xAD]));
-    });
-    assert_eq!(base[0], 0x9F, "bundle is an indefinite array");
-    let (_, primary_len) = skip_value(&base[1..], 16).expect("skip primary");
-    let insert = 1 + primary_len;
-    let mut modified = Vec::with_capacity(base.len() + unknown.len());
-    modified.extend_from_slice(&base[..insert]);
-    modified.extend_from_slice(&unknown);
-    modified.extend_from_slice(&base[insert..]);
-    let inbound = Bytes::from(modified);
+    let inbound = with_unknown_deletable_block(&build_bundle(&source, &dest, b"payload"));
 
     // The crafted bundle really carries the unrecognised block as it arrives.
     let Parsed { bundle: pre, .. } = parse(inbound.clone()).expect("crafted bundle parses");
@@ -509,6 +2358,20 @@ async fn deferred_removal_applied_at_egress() {
         "an unknown deletable block is accepted, not refused"
     );
 
+    let stored = stored_from(&saved_rx, &source).await;
+    assert!(
+        stored
+            .bundle
+            .blocks
+            .values()
+            .all(|b| b.block_type != Type::Unrecognised(999)),
+        "the scheduled removal is applied before the bundle is stored"
+    );
+    assert!(
+        stored.bundle.blocks.contains_key(&1),
+        "the payload survives"
+    );
+
     let forwarded = tokio::time::timeout(
         tokio::time::Duration::from_secs(5),
         forwarded_rx.recv_async(),
@@ -522,7 +2385,7 @@ async fn deferred_removal_applied_at_egress() {
         fwd.blocks
             .values()
             .all(|b| b.block_type != Type::Unrecognised(999)),
-        "the deferred removal is applied at the egress door"
+        "the transmitted bundle does not carry it"
     );
     assert!(fwd.blocks.contains_key(&1), "the payload survives");
 
@@ -577,12 +2440,81 @@ impl services::Service for CapturingService {
     }
 }
 
-// The deliver-side twin of `deferred_removal_applied_at_egress`: a bundle
-// addressed to a local raw-bundle service, carrying an unrecognised
-// `delete_block_on_failure` block, is delivered with that block stripped —
-// the stored bundle stays as received.
+// Once the scheduled removal is applied, the record's block map is the
+// rebuilt one, matching the stored bytes. Nothing can forward the bundle, so
+// it stays stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn deferred_removal_applied_at_delivery() {
+async fn scheduled_removal_leaves_the_record_describing_the_stored_bundle() {
+    let node_id = IpnNodeId {
+        allocator_id: 0,
+        node_number: 1,
+    };
+    let node_ids = NodeIds::try_from([NodeId::Ipn(node_id)].as_slice()).unwrap();
+    let (saved, saved_rx) = SavedBundles::new();
+    let records = Arc::new(MetadataMemStorage::new(None));
+    let bpa = Bpa::builder()
+        .node_ids(node_ids)
+        .bundle_storage(saved)
+        .metadata_storage(records.clone())
+        .build()
+        .await
+        .unwrap();
+    bpa.start(false).await;
+    let (cla, _forwarded_rx) = PipelineCla::new();
+    bpa.register_cla(
+        "test".to_string(),
+        cla.clone(),
+        None,
+        cla::ClaInit::default(),
+    )
+    .await
+    .unwrap();
+
+    let source: Eid = "ipn:0.9.1".parse().unwrap();
+    let dest: Eid = "ipn:0.2.99".parse().unwrap();
+    let inbound = with_unknown_deletable_block(&build_bundle(&source, &dest, b"payload"));
+    let id = parse(inbound.clone())
+        .expect("crafted bundle parses")
+        .bundle
+        .primary
+        .id;
+    assert_eq!(
+        cla.sink
+            .get()
+            .unwrap()
+            .dispatch(None, None, &mut inbound.clone())
+            .await
+            .unwrap(),
+        cla::Acceptance::Accepted
+    );
+
+    let stored = stored_from(&saved_rx, &source).await;
+    let record = records
+        .get(&id)
+        .await
+        .unwrap()
+        .expect("the unforwardable bundle stays stored");
+    assert!(
+        record
+            .bpv7
+            .blocks
+            .values()
+            .all(|b| b.block_type != Type::Unrecognised(999)),
+        "the record's block map is the rebuilt one"
+    );
+    assert_eq!(
+        record.bpv7.blocks[&1].extent, stored.bundle.blocks[&1].extent,
+        "the record locates the payload where the stored bytes hold it"
+    );
+
+    bpa.shutdown().await;
+}
+
+// The deliver-side twin of `scheduled_removal_leaves_before_storage`: a
+// bundle addressed to a local raw-bundle service, carrying an unrecognised
+// `delete_block_on_failure` block, is delivered without that block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduled_removal_is_absent_at_delivery() {
     let node_id = IpnNodeId {
         allocator_id: 0,
         node_number: 1,
@@ -605,7 +2537,7 @@ async fn deferred_removal_applied_at_delivery() {
     .unwrap();
 
     // A bundle to the local service, carrying an unrecognised block (type
-    // 999, block 2) flagged delete_block_on_failure.
+    // 999, block 2) flagged `delete_block_on_failure`.
     let source: Eid = "ipn:0.9.1".parse().unwrap();
     let base = build_bundle(&source, &endpoint, b"payload");
     let unknown = emit_array(Some(5), |a| {
@@ -721,12 +2653,12 @@ fn assert_insert_survives(data: Bytes) {
     assert_eq!(inserted.payload(&out.data), Some(emit(&42u64).0.as_slice()));
 }
 
-/// The scheduled removals apply ahead of the Egress chain: a Rewriter never
-/// sees a block scheduled for removal, and the block it inserts travels,
-/// where a removal applied after it could delete an insert that took the
-/// removed block's number.
+/// The scheduled removals, applied before the bundle is stored, precede the
+/// Egress chain: a Rewriter never sees a block scheduled for removal, and
+/// the block it inserts travels, where a removal applied after it could
+/// delete an insert that took the removed block's number.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn deferred_removal_precedes_the_egress_rewriters() {
+async fn scheduled_removal_precedes_the_egress_rewriters() {
     let saw_scheduled = Arc::new(AtomicBool::new(false));
     let mut pack = FilterPack::new("test");
     pack.egress_rewriter(
@@ -806,11 +2738,12 @@ async fn deferred_removal_precedes_the_egress_rewriters() {
     bpa.shutdown().await;
 }
 
-/// The Deliver twin: the scheduled removals apply ahead of the Deliver
-/// chain, so a Deliver Rewriter never sees a block scheduled for removal,
-/// and the raw-bundle service receives its insert.
+/// The Deliver twin: the scheduled removals, applied before the bundle is
+/// stored, precede the Deliver chain, so a Deliver Rewriter never sees a
+/// block scheduled for removal, and the raw-bundle service receives its
+/// insert.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn deferred_removal_precedes_the_deliver_chain() {
+async fn scheduled_removal_precedes_the_deliver_chain() {
     let saw_scheduled = Arc::new(AtomicBool::new(false));
     let mut pack = FilterPack::new("test");
     pack.deliver_rewriter(
@@ -880,9 +2813,7 @@ async fn deferred_removal_precedes_the_deliver_chain() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// INT-BPA-02: Echo Round-Trip
-// ---------------------------------------------------------------------------
+// INT-BPA-02: echo round trip.
 
 /// A bundle dispatched via CLA to the echo service is reflected back
 /// and forwarded out via the CLA with source/destination swapped.
@@ -897,11 +2828,9 @@ async fn echo_round_trip() {
     let bpa = Bpa::builder().node_ids(node_ids).build().await.unwrap();
     bpa.start(false).await;
 
-    // Register echo service on service number 7
     let echo = EchoService::new();
     bpa.register_service(Service::Ipn(7), echo).await.unwrap();
 
-    // Register CLA with a peer for the "remote" node (ipn:0.2)
     let (cla, forwarded_rx) = PipelineCla::new();
     bpa.register_cla(
         "test".to_string(),
@@ -924,12 +2853,10 @@ async fn echo_round_trip() {
         .await
         .unwrap();
 
-    // Build an inbound bundle: from remote node, to our echo service
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
     let echo_dest: Eid = "ipn:0.1.7".parse().unwrap();
     let mut inbound = build_bundle(&remote_source, &echo_dest, b"ping");
 
-    // Dispatch it as if received from the CLA
     assert_eq!(
         cla.sink
             .get()
@@ -952,13 +2879,12 @@ async fn echo_round_trip() {
     .expect("Timeout waiting for echo reply")
     .expect("Channel closed");
 
-    // Parse and verify the echo reply (structural — no keys).
+    // The reply is parsed structurally, with no keys.
     let Parsed {
         bundle: parsed_bundle,
         ..
     } = parse(forwarded).expect("Failed to parse echo reply");
 
-    // Source and destination should be swapped
     assert_eq!(
         parsed_bundle.primary.destination, remote_source,
         "Echo reply destination should be the original source"
@@ -971,23 +2897,33 @@ async fn echo_round_trip() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// INT-BPA-12: Streamed service originate
-// ---------------------------------------------------------------------------
+// INT-BPA-12: Streamed service originate.
 
-// Register a service and a CLA peer; the returned (bpa, sink-holder, forwarded
-// channel, service EID) drive ServiceSink::send directly with multi-segment streams.
+// Registers a service and a CLA peer; the returned BPA, service, forwarded
+// channel and service EID drive `ServiceSink::send` with multi-segment
+// streams.
 async fn streamed_originate_setup() -> (Bpa, Arc<EchoService>, flume::Receiver<Bytes>, Eid) {
+    streamed_originate_setup_with(None).await
+}
+
+// As `streamed_originate_setup`, storing bundles in `bundles` when given.
+async fn streamed_originate_setup_with(
+    bundles: Option<Arc<dyn BundleStorage>>,
+) -> (Bpa, Arc<EchoService>, flume::Receiver<Bytes>, Eid) {
     let node_id = IpnNodeId {
         allocator_id: 0,
         node_number: 1,
     };
     let node_ids = NodeIds::try_from([NodeId::Ipn(node_id)].as_slice()).unwrap();
 
-    let bpa = Bpa::builder().node_ids(node_ids).build().await.unwrap();
+    let mut builder = Bpa::builder().node_ids(node_ids);
+    if let Some(bundles) = bundles {
+        builder = builder.bundle_storage(bundles);
+    }
+    let bpa = builder.build().await.unwrap();
     bpa.start(false).await;
 
-    // The service only captures its sink here; the test drives the sink itself.
+    // The service only captures its sink; the test drives the sink itself.
     let svc = EchoService::new();
     bpa.register_service(Service::Ipn(7), svc.clone())
         .await
@@ -1028,8 +2964,8 @@ async fn service_streamed_originate_forwards() {
     let dest: Eid = "ipn:0.2.1".parse().unwrap();
     let data = build_bundle(&source_eid, &dest, b"streamed-originate");
 
-    // Split into two Next segments and a Final; the channel is sized to hold
-    // them all so the producer side completes before the sink pulls.
+    // Two `Next` segments and a `Final`; the channel is sized to hold them
+    // all so the producer side completes before the sink pulls.
     let third = data.len() / 3;
     let (tx, mut rx) = hardy_async::channel::bounded(4);
     tx.send(Segment::Next(data.slice(..third))).await.unwrap();
@@ -1124,9 +3060,9 @@ async fn service_unregister_cancels_parked_send() {
         tokio::spawn(async move { svc.sink.get().unwrap().send(&mut rx).await })
     };
 
-    // Let the consumer enter the stream and park on the second pull.
-    // Known test-guide deviation (timed quiesce): scheduled for the
-    // dedicated pipeline de-flake pass (see bpa/docs/TODO.md).
+    // The consumer enters the stream and parks on the second pull.
+    // Known test-guide deviation (timed quiesce), tracked by the pipeline
+    // de-flake pass in `bpa/docs/TODO.md`.
     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
     svc.sink.get().unwrap().unregister().await;
@@ -1140,6 +3076,51 @@ async fn service_unregister_cancels_parked_send() {
         Err(hardy_bpa::services::Error::StreamCancelled)
     ));
     drop(tx);
+
+    bpa.shutdown().await;
+}
+
+/// The raw service door carries a bundle as its service built it: a block
+/// CLA ingress would remove is the receiving nodes' to handle by its flags,
+/// so it is stored and forwarded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn originate_raw_carries_the_bundle_as_built() {
+    let (saved, saved_rx) = SavedBundles::new();
+    let (bpa, svc, forwarded_rx, source_eid) = streamed_originate_setup_with(Some(saved)).await;
+
+    let dest: Eid = "ipn:0.2.1".parse().unwrap();
+    let data = with_unknown_deletable_block(&build_bundle(&source_eid, &dest, b"originated"));
+    originate_raw(&svc, data)
+        .await
+        .expect("origination admits the bundle");
+
+    let stored = stored_from(&saved_rx, &source_eid).await;
+    assert!(
+        stored
+            .bundle
+            .blocks
+            .values()
+            .any(|b| b.block_type == Type::Unrecognised(999)),
+        "the bundle is stored as built"
+    );
+
+    // Event-driven wait; the timeout only bounds a regression.
+    let forwarded = tokio::time::timeout(
+        tokio::time::Duration::from_secs(5),
+        forwarded_rx.recv_async(),
+    )
+    .await
+    .expect("timeout waiting for the forwarded bundle")
+    .expect("channel closed");
+    let forwarded = parse(forwarded).expect("the forwarded bundle parses");
+    assert!(
+        forwarded
+            .bundle
+            .blocks
+            .values()
+            .any(|b| b.block_type == Type::Unrecognised(999)),
+        "the bundle is forwarded as built"
+    );
 
     bpa.shutdown().await;
 }
@@ -1167,41 +3148,21 @@ async fn service_streamed_send_rejects_spoofed_source() {
     bpa.shutdown().await;
 }
 
-// Sends `data` through the raw service door and returns the bundle the
-// CLA forwards: origination admitted it.
-#[cfg(feature = "rfc9173")]
-async fn originate_raw_and_forward(
-    svc: &EchoService,
-    forwarded_rx: &flume::Receiver<Bytes>,
-    data: Bytes,
-) -> Parsed {
+// Sends `data` through the raw service door, returning its verdict.
+async fn originate_raw(svc: &EchoService, data: Bytes) -> services::Result<Id> {
     let (tx, mut rx) = hardy_async::channel::bounded(1);
     tx.send(Segment::Final(data)).await.unwrap();
     drop(tx);
-    svc.sink
-        .get()
-        .unwrap()
-        .send(&mut rx)
-        .await
-        .expect("origination admits the bundle");
-    // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("timeout waiting for the forwarded bundle")
-    .expect("channel closed");
-    parse(forwarded).expect("the forwarded bundle parses")
+    svc.sink.get().unwrap().send(&mut rx).await
 }
 
-/// Origination admits a Hop Count block this node cannot decrypt, as
-/// ingress does (its increment is a SHOULD), and the bundle leaves with the
-/// block unchanged.
+/// Origination refuses a Hop Count block a BCB covers: this node's egress
+/// rewrites the block at once, so no security operation on it could reach
+/// its acceptor.
 #[cfg(feature = "rfc9173")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn service_streamed_send_accepts_an_undecryptable_hop_count() {
-    let (bpa, svc, forwarded_rx, source_eid) = streamed_originate_setup().await;
+async fn service_streamed_send_refuses_a_protected_hop_count() {
+    let (bpa, svc, _forwarded_rx, source_eid) = streamed_originate_setup().await;
 
     // Immaterial key value: generated per the no-literal-keys rule.
     let mut key_bytes = vec![0u8; 32];
@@ -1242,27 +3203,37 @@ async fn service_streamed_send_accepts_an_undecryptable_hop_count() {
     ))
     .unwrap();
 
-    let out = originate_raw_and_forward(&svc, &forwarded_rx, encrypted.data.clone()).await;
-    let before = &encrypted.bundle.blocks[&hop_count];
-    let after = out
-        .bundle
-        .blocks
-        .values()
-        .find(|b| b.block_type == Type::HopCount)
-        .expect("the Hop Count block travels");
-    assert!(after.bcb.is_some(), "the block stays encrypted");
-    assert_eq!(
-        after.payload(&out.data),
-        before.payload(&encrypted.data),
-        "the encrypted block travels unchanged"
-    );
+    assert!(matches!(
+        originate_raw(&svc, encrypted.data).await,
+        Err(services::Error::ProtectedPerHopBlock(n)) if n == hop_count
+    ));
 
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// INT-BPA-03: Local Delivery
-// ---------------------------------------------------------------------------
+/// Origination refuses a Previous Node block: an originated bundle has no
+/// previous node (RFC 9171 §4.4.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_streamed_send_refuses_a_previous_node() {
+    let (bpa, svc, _forwarded_rx, source_eid) = streamed_originate_setup().await;
+
+    let (_, data) = Builder::new(source_eid, "ipn:0.2.1".parse().unwrap())
+        .add_extension_block(Type::PreviousNode)
+        .unwrap()
+        .build(emit(&"ipn:0.9.0".parse::<Eid>().unwrap()).0.into())
+        .with_payload(b"a previous node".as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+
+    assert!(matches!(
+        originate_raw(&svc, Bytes::from(data)).await,
+        Err(services::Error::PreviousNodeBlock)
+    ));
+
+    bpa.shutdown().await;
+}
+
+// INT-BPA-03: local delivery.
 
 /// A bundle dispatched via CLA addressed to a local application is
 /// delivered to that application's on_deliver callback.
@@ -1277,13 +3248,12 @@ async fn local_delivery() {
     let bpa = Bpa::builder().node_ids(node_ids).build().await.unwrap();
     bpa.start(false).await;
 
-    // Register an application on service number 42
     let (app, app_rx) = TestApp::new();
     bpa.register_application(Service::Ipn(42), app.clone())
         .await
         .unwrap();
 
-    // Register CLA (needed for dispatch)
+    // A CLA is needed to dispatch.
     let (cla, _forwarded_rx) = PipelineCla::new();
     bpa.register_cla(
         "test".to_string(),
@@ -1294,12 +3264,10 @@ async fn local_delivery() {
     .await
     .unwrap();
 
-    // Build an inbound bundle addressed to our local application
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
     let local_dest: Eid = "ipn:0.1.42".parse().unwrap();
     let mut inbound = build_bundle(&remote_source, &local_dest, b"Hello local");
 
-    // Dispatch via CLA
     assert_eq!(
         cla.sink
             .get()
@@ -1310,7 +3278,6 @@ async fn local_delivery() {
         cla::Acceptance::Accepted
     );
 
-    // Application should receive the payload
     let (source, payload) =
         // Event-driven wait; the timeout only bounds a regression.
         tokio::time::timeout(tokio::time::Duration::from_secs(5), app_rx.recv_async())
@@ -1328,19 +3295,30 @@ async fn local_delivery() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// Reception report reason codes (RFC 9172 §7.1)
-// ---------------------------------------------------------------------------
+// Reception report reason codes (RFC 9172 §7.1).
 
-// Splice a BCB with an unrecognised security context (id 99) targeting the
+// Splices a BCB with an unrecognised security context (id 99) targeting the
 // payload into `data` as block number 2, flagged must-replicate (required
-// for a payload target) + report-on-failure.
+// for a payload target) and report-on-failure.
 fn splice_unrecognised_bcb(data: &[u8]) -> Bytes {
-    // ASB CBOR sequence: targets [1], context id 99, context flags 0 (no
-    // parameters), source EID, then one result list per target.
+    splice_unrecognised_security_block(data, 12, 2, 1, 0x03)
+}
+
+// Splices a security block of type `block_type` (11, a BIB, or 12, a BCB),
+// numbered `number`, with an unrecognised security context (id 99), over the
+// block numbered `target`, into `data`, with the block flags `flags`.
+fn splice_unrecognised_security_block(
+    data: &[u8],
+    block_type: u64,
+    number: u64,
+    target: u64,
+    flags: u64,
+) -> Bytes {
+    // ASB CBOR sequence: targets [target], context id 99, context flags 0
+    // (no parameters), source EID, then one result list per target.
     let result_val = [0x41u8, 0xAA]; // result value: bytes(0xAA)
     let source: Eid = "ipn:0.2.1".parse().unwrap();
-    let mut asb = emit(&[1u64]).0;
+    let mut asb = emit(&[target]).0;
     asb.extend(emit(&99u64).0);
     asb.extend(emit(&0u64).0);
     asb.extend(emit(&source).0);
@@ -1351,9 +3329,9 @@ fn splice_unrecognised_bcb(data: &[u8]) -> Bytes {
     }));
 
     let bcb_block = emit_array(Some(5), |a| {
-        a.emit(&12u64); // block type: BCB
-        a.emit(&2u64); // block number
-        a.emit(&0x03u64); // flags: must_replicate | report_on_failure
+        a.emit(&block_type);
+        a.emit(&number);
+        a.emit(&flags);
         a.emit(&0u64); // CRC type: none
         a.emit(&hardy_cbor::encode::Bytes(&asb));
     });
@@ -1368,14 +3346,11 @@ fn splice_unrecognised_bcb(data: &[u8]) -> Bytes {
     modified.into()
 }
 
-// A transit bundle carrying a BCB this node cannot understand (unrecognised
-// security context, `report_on_failure` set) is still forwarded, and the
-// requested reception report carries the RFC 9172 `UnknownSecurityOperation`
-// reason rather than the generic `BlockUnsupported`. The bundle is addressed
-// to a remote node so it forwards — a payload-targeting BCB is only ever
-// decrypted at delivery.
+// An unsupported operation's flags are its acceptor's, so a relay neither
+// acts on them nor reports the operation: the bundle forwards with its BCB
+// intact, and the requested reception report carries no reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reception_report_carries_unknown_security_operation() {
+async fn a_relay_leaves_an_unknown_security_operation_unreported() {
     use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
 
     let node_id = IpnNodeId {
@@ -1392,9 +3367,8 @@ async fn reception_report_carries_unknown_security_operation() {
         .unwrap();
     bpa.start(false).await;
 
-    // Register CLA with a peer for the remote node (ipn:0.2) — the route for
-    // both the forwarded bundle and the reception report (report-to defaults
-    // to the source).
+    // The CLA's peer for ipn:0.2 is the route for both the forwarded bundle
+    // and the reception report (report-to defaults to the source).
     let (cla, forwarded_rx) = PipelineCla::new();
     bpa.register_cla(
         "test".to_string(),
@@ -1460,8 +3434,8 @@ async fn reception_report_carries_unknown_security_operation() {
         }
     }
 
-    // The original is forwarded intact, BCB and all (an operation we cannot
-    // understand is left for a downstream security acceptor).
+    // The original is forwarded intact, BCB and all: an operation this node
+    // cannot understand is left for a downstream security acceptor.
     let original = original.expect("Original bundle should be forwarded");
     assert_eq!(original.bundle.primary.destination, dest);
     assert!(
@@ -1473,7 +3447,7 @@ async fn reception_report_carries_unknown_security_operation() {
         "Forwarded bundle should still carry the BCB"
     );
 
-    // The reception report goes to the source and carries the RFC 9172 code.
+    // The reception report goes to the source, and names no operation.
     let report = report.expect("Reception report should be emitted");
     assert_eq!(report.bundle.primary.destination, remote_source);
     let body = report
@@ -1486,16 +3460,195 @@ async fn reception_report_carries_unknown_security_operation() {
     let record = hardy_cbor::decode::parse::<AdministrativeRecord>(body)
         .expect("Report payload is an administrative record");
     let AdministrativeRecord::BundleStatusReport(status) = record;
-    assert_eq!(status.reason, ReasonCode::UnknownSecurityOperation);
+    assert_eq!(status.reason, ReasonCode::NoAdditionalInformation);
     assert!(status.received.is_some(), "Reception assertion present");
     assert_eq!(status.bundle_id.source, remote_source);
 
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// INT-BPA-12: Streamed CLA ingress
-// ---------------------------------------------------------------------------
+// A bundle cannot lose its payload (RFC 9171 §4.1), so a payload under a BCB
+// in an unrecognised security context deletes the bundle at its destination,
+// "Block unsupported", whatever the payload's flags.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_destination_deletes_a_bundle_whose_payload_it_cannot_accept() {
+    use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
+
+    let node_ids = NodeIds::try_from(
+        [NodeId::Ipn(IpnNodeId {
+            allocator_id: 0,
+            node_number: 1,
+        })]
+        .as_slice(),
+    )
+    .unwrap();
+    let bpa = Bpa::builder()
+        .node_ids(node_ids)
+        .status_reports(true)
+        .build()
+        .await
+        .unwrap();
+    bpa.start(false).await;
+    let (cla, forwarded_rx) = PipelineCla::new();
+    bpa.register_cla(
+        "test".to_string(),
+        cla.clone(),
+        None,
+        cla::ClaInit::default(),
+    )
+    .await
+    .unwrap();
+    let remote_node = NodeId::Ipn(IpnNodeId {
+        allocator_id: 0,
+        node_number: 2,
+    });
+    cla.sink
+        .get()
+        .unwrap()
+        .add_peer(
+            cla::ClaAddress::Private("peer".as_bytes().into()),
+            from_ref(&remote_node),
+        )
+        .await
+        .unwrap();
+
+    let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
+    let (_, data) = Builder::new(remote_source.clone(), "ipn:0.1.99".parse().unwrap())
+        .with_flags(Flags {
+            delete_report_requested: true,
+            ..Default::default()
+        })
+        .add_extension_block(Type::Payload)
+        .unwrap()
+        .with_flags(BlockFlags::default())
+        .build(Cow::Borrowed(b"opaque"))
+        .build(CreationTimestamp::now())
+        .unwrap();
+    let mut inbound = splice_unrecognised_bcb(&data);
+    assert_eq!(
+        cla.sink
+            .get()
+            .unwrap()
+            .dispatch(Some(&remote_node), None, &mut inbound)
+            .await
+            .unwrap(),
+        cla::Acceptance::Accepted
+    );
+
+    // Event-driven wait; the timeout only bounds a regression.
+    let sent = tokio::time::timeout(
+        tokio::time::Duration::from_secs(5),
+        forwarded_rx.recv_async(),
+    )
+    .await
+    .expect("Timeout waiting for the deletion report")
+    .expect("Channel closed");
+    let report = parse(sent).expect("the report parses");
+    let body = report.bundle.blocks[&1]
+        .payload(&report.data)
+        .expect("the report's payload is resident");
+    let AdministrativeRecord::BundleStatusReport(status) =
+        hardy_cbor::decode::parse(body).expect("the payload is an admin record");
+    assert!(status.deleted.is_some(), "deletion asserted");
+    assert_eq!(status.reason, ReasonCode::BlockUnsupported);
+    bpa.shutdown().await;
+}
+
+// The destination accepts every operation in the bundle (RFC 9172 §1.4), so
+// a BIB in an unrecognised context, flagged `report_on_failure`, reports
+// `UnknownSecurityOperation`, and the block it covers is discarded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_destination_reports_an_unknown_security_operation_it_accepts() {
+    use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
+
+    let node_ids = NodeIds::try_from(
+        [NodeId::Ipn(IpnNodeId {
+            allocator_id: 0,
+            node_number: 1,
+        })]
+        .as_slice(),
+    )
+    .unwrap();
+    let (saved, saved_rx) = SavedBundles::new();
+    let bpa = Bpa::builder()
+        .node_ids(node_ids)
+        .bundle_storage(saved)
+        .status_reports(true)
+        .build()
+        .await
+        .unwrap();
+    bpa.start(false).await;
+    let (cla, forwarded_rx) = PipelineCla::new();
+    bpa.register_cla(
+        "test".to_string(),
+        cla.clone(),
+        None,
+        cla::ClaInit::default(),
+    )
+    .await
+    .unwrap();
+    let remote_node = NodeId::Ipn(IpnNodeId {
+        allocator_id: 0,
+        node_number: 2,
+    });
+    cla.sink
+        .get()
+        .unwrap()
+        .add_peer(
+            cla::ClaAddress::Private("peer".as_bytes().into()),
+            from_ref(&remote_node),
+        )
+        .await
+        .unwrap();
+
+    // A bundle for a local service, not yet registered, with an extension
+    // block (type 199, block 2) under a BIB (block 3) in context 99, flagged
+    // report-on-failure.
+    let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
+    let (_, data) = Builder::new(remote_source.clone(), "ipn:0.1.99".parse().unwrap())
+        .add_extension_block(Type::Unrecognised(199))
+        .unwrap()
+        .build(b"covered".as_slice().into())
+        .with_payload(Cow::Borrowed(b"opaque"))
+        .build(CreationTimestamp::now())
+        .unwrap();
+    let mut inbound = splice_unrecognised_security_block(&data, 11, 3, 2, 0x02);
+    assert_eq!(
+        cla.sink
+            .get()
+            .unwrap()
+            .dispatch(Some(&remote_node), None, &mut inbound)
+            .await
+            .unwrap(),
+        cla::Acceptance::Accepted
+    );
+
+    // Event-driven wait; the timeout only bounds a regression.
+    let sent = tokio::time::timeout(
+        tokio::time::Duration::from_secs(5),
+        forwarded_rx.recv_async(),
+    )
+    .await
+    .expect("Timeout waiting for the reception report")
+    .expect("Channel closed");
+    let report = parse(sent).expect("the report parses");
+    let body = report.bundle.blocks[&1]
+        .payload(&report.data)
+        .expect("the report's payload is resident");
+    let AdministrativeRecord::BundleStatusReport(status) =
+        hardy_cbor::decode::parse(body).expect("the payload is an admin record");
+    assert_eq!(status.reason, ReasonCode::UnknownSecurityOperation);
+    assert!(status.deleted.is_none(), "the bundle is kept");
+
+    let stored = stored_from(&saved_rx, &remote_source).await;
+    assert!(
+        !stored.bundle.blocks.contains_key(&2),
+        "the covered block is discarded"
+    );
+    bpa.shutdown().await;
+}
+
+// INT-BPA-12: streamed CLA ingress.
 
 /// A bundle dispatched through `Sink::dispatch` in several segments
 /// ingresses identically to the whole-buffer `dispatch`: the reassembled
@@ -1594,11 +3747,9 @@ async fn cla_unregister_cancels_parked_stream() {
     .await
     .unwrap();
 
-    // A producer that sends one segment then stalls — the sender stays
-    // alive throughout, so only registration teardown can end the stream.
-    // The segment is a genuine bundle prefix: the ingress gate parses
-    // eagerly, so arbitrary bytes would be rejected structurally instead
-    // of leaving the consumer parked on the next pull.
+    // The sender stays alive, so only registration teardown can end the
+    // stream; the segment is a genuine bundle prefix, as the eager ingress
+    // parse would reject arbitrary bytes before the consumer parks.
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
     let local_dest: Eid = "ipn:0.1.42".parse().unwrap();
     let inbound = build_bundle(&remote_source, &local_dest, b"parked");
@@ -1612,16 +3763,16 @@ async fn cla_unregister_cancels_parked_stream() {
         tokio::spawn(async move { cla.sink.get().unwrap().dispatch(None, None, &mut rx).await })
     };
 
-    // Let the consumer enter the stream and park on the second pull.
-    // Known test-guide deviation (timed quiesce): scheduled for the
-    // dedicated pipeline de-flake pass (see bpa/docs/TODO.md).
+    // The consumer enters the stream and parks on the second pull.
+    // Known test-guide deviation (timed quiesce), tracked by the pipeline
+    // de-flake pass in `bpa/docs/TODO.md`.
     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
     cla.sink.get().unwrap().unregister().await;
 
     // The parked pull must fail promptly — the assertion is event-driven;
     // the timeout only bounds a regression. The teardown is reported as the
-    // dead registration, not a per-bundle refusal.
+    // disconnected registration, not a per-bundle refusal.
     let result = tokio::time::timeout(tokio::time::Duration::from_secs(5), parked)
         .await
         .expect("parked stream was not woken by unregistration")
@@ -1674,8 +3825,8 @@ async fn cla_streamed_ingress_truncation_is_refused() {
     let result = cla.sink.get().unwrap().dispatch(None, None, &mut rx).await;
     assert!(matches!(result, Ok(cla::Acceptance::Refused)));
 
-    // Known test-guide deviation (quiet-window absence assert):
-    // scheduled for the dedicated pipeline de-flake pass (see bpa/docs/TODO.md).
+    // Known test-guide deviation (quiet-window absence assert), tracked by the
+    // pipeline de-flake pass in `bpa/docs/TODO.md`.
     assert!(
         tokio::time::timeout(tokio::time::Duration::from_millis(500), app_rx.recv_async())
             .await
@@ -1772,7 +3923,7 @@ async fn cla_segmented_without_final_is_refused() {
     let local_dest: Eid = "ipn:0.1.42".parse().unwrap();
     let inbound = build_bundle(&remote_source, &local_dest, &vec![0xA5_u8; 20_000]);
 
-    // Every byte arrives, in 1000-byte `Next` segments (forces Partial).
+    // Every byte arrives, in 1000-byte `Next` segments, which force `Partial`.
     let segments = inbound
         .chunks(1000)
         .map(|chunk| Segment::Next(Bytes::copy_from_slice(chunk)))
@@ -1787,11 +3938,8 @@ async fn cla_segmented_without_final_is_refused() {
     assert!(app_rx.is_empty(), "an abandoned transfer must not deliver");
 }
 
-// ---------------------------------------------------------------------------
-// Streamed ingress: a CLA delivers a bundle split across many segments, its
-// payload arriving after its header — exercising the `Partial` path
-// end-to-end, the payload drained by the `ValidatingReceiver`.
-// ---------------------------------------------------------------------------
+// Streamed ingress: a bundle split across segments takes the `Partial` path,
+// its payload drained by the `ValidatingReceiver`.
 
 // A `Receiver` that yields a fixed sequence of segments then reports the
 // producer is gone — mimics a CLA reassembling a transfer into segments.
@@ -1800,7 +3948,7 @@ struct SegmentReceiver {
 }
 
 impl SegmentReceiver {
-    // Split `data` into `chunk`-byte segments: `Next` for all but the last,
+    // Splits `data` into `chunk`-byte segments: `Next` for all but the last,
     // which is `Final`.
     fn new(data: &[u8], chunk: usize) -> Self {
         let mut segments = VecDeque::new();
@@ -1839,9 +3987,8 @@ impl Receiver<cla::Segment> for SegmentReceiver {
 }
 
 // A segment source that yields a fixed prefix of a bundle's segments and
-// then parks forever — a transfer whose producer never completes. A
-// consumer that returns while this source is parked provably did not wait
-// for the payload.
+// then parks forever, so a consumer that returns while it is parked provably
+// did not wait for the payload.
 struct ParkedReceiver {
     segments: VecDeque<cla::Segment>,
 }
@@ -1902,7 +4049,7 @@ async fn segmented_payload_local_delivery() {
     let payload = vec![0xA5_u8; 20_000];
     let inbound = build_bundle(&remote_source, &local_dest, &payload);
 
-    // Deliver the bundle as a stream of 1000-byte segments (forces Partial).
+    // 1000-byte segments force the `Partial` path.
     let mut stream = SegmentReceiver::new(&inbound, 1000);
     assert_eq!(
         cla.sink
@@ -1930,11 +4077,9 @@ async fn segmented_payload_local_delivery() {
     bpa.shutdown().await;
 }
 
-// A replayed arrival is settled at the ingress gate: the first copy was
-// committed (and, once delivered, tombstoned), so the replay's duplicate
-// probe fires while its payload source is still parked — the transfer is
-// acked and dropped without spooling a byte. A consumer that returns while
-// the source is parked provably did not wait for the payload.
+// The first copy is committed, and tombstoned once delivered, so the
+// replay's duplicate probe fires at the ingress gate while its payload
+// source is still parked, and the transfer is acked without spooling a byte.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn duplicate_arrival_never_awaits_the_payload() {
     let node_id = IpnNodeId {
@@ -1965,9 +4110,9 @@ async fn duplicate_arrival_never_awaits_the_payload() {
     let payload = vec![0xA5_u8; 20_000];
     let inbound = build_bundle(&remote_source, &local_dest, &payload);
 
-    // First copy: delivered whole, so the record commits and its id enters
-    // the gates' recently-committed cache (delivery tombstones the record,
-    // but the probe answers from the cached id, not the record's state).
+    // The original, delivered whole, commits its record and enters its id in
+    // the gates' recently-committed cache; delivery tombstones the record, but
+    // the probe answers from the cached id.
     let mut stream = SegmentReceiver::new(&inbound, 1000);
     assert_eq!(
         cla.sink
@@ -1984,10 +4129,9 @@ async fn duplicate_arrival_never_awaits_the_payload() {
         .expect("Timeout waiting for first delivery")
         .expect("Channel closed");
 
-    // Replay: headers resident, payload parked forever. The gate's duplicate
-    // probe must settle the transfer — acked, dropped — without the payload.
-    // The timeout only bounds a regression: a door that waits for the
-    // payload parks forever.
+    // The replay's payload parks forever, so the gate's duplicate probe must
+    // settle the transfer without it. The timeout only bounds a regression: a
+    // door that waits for the payload parks forever.
     let mut replay = ParkedReceiver::new(&inbound, 1000, 3);
     let acceptance = tokio::time::timeout(
         tokio::time::Duration::from_secs(5),
@@ -2035,10 +4179,9 @@ fn build_hop_exhausted_bundle(source: &Eid, destination: &Eid, payload: &[u8]) -
     Bytes::from(data)
 }
 
-// The §5.4 early-reject gate: a streamed bundle that fails a header-only check
-// (lifetime, hop count) is dropped *before* its payload tail is drained, so the
-// CLA never has to spool a gigantic invalid payload. Asserted by counting the
-// segments left un-pulled in the `SegmentReceiver`.
+// The RFC 9171 §5.4 early-reject gate drops a bundle that fails a
+// header-only check before its payload tail is drained, so the CLA never
+// spools a gigantic invalid payload.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn segmented_gate_drops_before_draining_payload() {
     let node_id = IpnNodeId {
@@ -2094,8 +4237,8 @@ async fn segmented_gate_drops_before_draining_payload() {
     );
 
     // Control: a valid bundle of the same size passes the gate, drains fully,
-    // and delivers — proving the un-pulled segments above are the gate at work,
-    // not a stalled stream.
+    // and delivers, so the gated bundles' un-pulled segments are the gate at
+    // work, not a stalled stream.
     let valid = build_bundle(&remote_source, &local_dest, &payload);
     let mut stream = SegmentReceiver::new(&valid, 1000);
     assert_eq!(
@@ -2123,12 +4266,9 @@ async fn segmented_gate_drops_before_draining_payload() {
     bpa.shutdown().await;
 }
 
-// The gate's reporting split: a hop-exhausted arrival with the report flags
-// set emits the combined §5.6/§5.10 status report — one §6.1.1 record
-// asserting both reception and deletion, citing `HopLimitExceeded` — while
-// an already-expired arrival with the same flags emits nothing at all
-// (anti-amplification: it is treated as if it never arrived). Swapping the
-// two gate branches fails both halves.
+// A hop-exhausted arrival emits the combined RFC 9171 §5.6/§5.10 report, one
+// §6.1.1 record; an expired arrival is treated as if it never arrived and
+// emits nothing, so that it cannot amplify traffic.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gate_reports_hop_exhaustion_but_not_expiry() {
     use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
@@ -2256,12 +4396,9 @@ async fn gate_reports_hop_exhaustion_but_not_expiry() {
     );
 }
 
-// A complete-but-invalid streamed payload — a CRC mismatch the drain's
-// `ValidatingReceiver` detects after the header pass admitted the bundle — is
-// accepted, terminated, and reported exactly like a gate drop: the §5.6/§5.10
-// reception + deletion pair, the deletion citing `BlockUnintelligible`. The
-// transfer is accepted, never refused: the content cannot become valid by
-// resending.
+// A CRC mismatch the drain's `ValidatingReceiver` detects after the header
+// pass is reported as a gate drop is (RFC 9171 §5.6, §5.10); the transfer is
+// accepted, as resending cannot make the content valid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drain_failure_reports_reception_then_deletion() {
     use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
@@ -2424,8 +4561,8 @@ async fn header_failure_reports_reception_then_deletion() {
     let dest: Eid = "ipn:0.2.99".parse().unwrap();
 
     // A report-requesting bundle carrying an unrecognised block (type 999,
-    // block 2) flagged delete_bundle_on_failure, spliced between the primary
-    // and the payload.
+    // block 2) flagged `delete_bundle_on_failure`, spliced between the
+    // primary and the payload.
     let (_, data) = Builder::new(remote_source.clone(), dest)
         .with_flags(Flags {
             receipt_report_requested: true,
@@ -2501,12 +4638,9 @@ async fn header_failure_reports_reception_then_deletion() {
     );
 }
 
-// §5.6 Step 4 reports, then deletes: an unrecognised block flagged both
-// `report_on_failure` and `delete_bundle_on_failure`, on a bundle requesting
-// no status reports at bundle level, still raises its reception report
-// citing `BlockUnsupported`. The report carries no deletion assertion (none
-// was requested); the deletion the second flag orders shows as the bundle
-// never leaving the node.
+// RFC 9171 §5.6 Step 4 reports, then deletes: the reception report carries
+// no deletion assertion, none being requested, and the deletion shows as the
+// bundle never leaving the node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn step4_block_flag_report_survives_delete_bundle() {
     use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
@@ -2663,7 +4797,7 @@ async fn reception_only_reject_carries_step4_reason() {
 
     // Hop-exhausted, reception-report-only bundle carrying an unrecognised
     // block (type 999, block 3 — the builder's Hop Count block takes 2)
-    // flagged report_on_failure.
+    // flagged `report_on_failure`.
     let (_, data) = Builder::new(remote_source.clone(), dest)
         .with_flags(Flags {
             receipt_report_requested: true,
@@ -2740,11 +4874,9 @@ async fn reception_only_reject_carries_step4_reason() {
     );
 }
 
-// §5.6 Step 4's block-flag-alone trigger: a bundle requesting NO status
-// reports at bundle level, carrying an unrecognised block flagged
-// `report_on_failure`, still generates a reception report citing
-// `BlockUnsupported` — the block's own flag is the request. The bundle
-// itself is forwarded intact, unrecognised block and all.
+// RFC 9171 §5.6 Step 4: an unrecognised block's `report_on_failure` flag is
+// itself the request for a reception report, even when the bundle requests
+// no status reports.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn step4_block_flag_alone_forces_reception_report() {
     use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
@@ -2787,7 +4919,7 @@ async fn step4_block_flag_alone_forces_reception_report() {
     let dest: Eid = "ipn:0.2.99".parse().unwrap();
 
     // No bundle-level report flags at all; unrecognised block (type 999,
-    // block 2) flagged report_on_failure, spliced after the primary.
+    // block 2) flagged `report_on_failure`, spliced after the primary.
     let base = build_bundle(&remote_source, &dest, b"payload");
     let unknown = emit_array(Some(5), |a| {
         a.emit(&999u64); // unrecognised block type
@@ -2844,7 +4976,7 @@ async fn step4_block_flag_alone_forces_reception_report() {
             .blocks
             .values()
             .any(|b| b.block_type == Type::Unrecognised(999)),
-        "the unrecognised block rides on unchanged"
+        "the unrecognised block is forwarded unchanged"
     );
 
     // The report asserts reception only, citing the Step-4 reason.
@@ -2866,11 +4998,9 @@ async fn step4_block_flag_alone_forces_reception_report() {
     bpa.shutdown().await;
 }
 
-// The null-endpoint carve-out for the forced report: the same
-// block-demanded bundle whose report-to is `dtn:none` produces no report —
-// there is nowhere to send it. (A bundle with no bundle-level report flags
-// may lawfully carry a null report-to; only the §4.2.3 flag combinations
-// are parse-rejected.) The bundle still forwards.
+// A forced report to `dtn:none` is never sent. A bundle with no
+// bundle-level report flags may lawfully carry a null report-to; only the
+// RFC 9171 §4.2.3 flag combinations are parse-rejected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn step4_forced_report_suppressed_for_null_report_to() {
     let node_id = IpnNodeId {
@@ -2965,11 +5095,9 @@ async fn step4_forced_report_suppressed_for_null_report_to() {
     );
 }
 
-// A transfer that delivers its `Final` with the bundle short is complete: the
-// bundle is invalid, so it is accepted and dropped, never refused (a custodial
-// peer would resend the same bytes until they expire), and its headers parsed,
-// so the drop is reported. A single `Final` carrying a bundle whose payload is
-// cut short is never handed to the payload drain, whose stream is exhausted.
+// A short bundle in a delivered `Final` is accepted and dropped, never
+// refused, as a custodial peer would resend the same bytes until they
+// expire; its headers parsed, the drop is reported.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_short_bundle_in_one_final_is_reported() {
     assert_short_final_is_reported(short_bundle(), None).await;
@@ -2984,7 +5112,7 @@ async fn a_short_bundle_in_segments_is_reported() {
 }
 
 // A bundle short by less than one parser chunk, in a single `Final`, is
-// reported too: the parser does not wait for bytes that will never come.
+// reported too: the parser does not wait for bytes that never come.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_final_short_within_one_parser_chunk_is_reported() {
     let full = reporting_bundle(10_000);
@@ -3030,7 +5158,7 @@ fn reporting_bundle(payload_len: usize) -> Bytes {
 }
 
 // A 20 KB-payload reporting bundle cut to 8 KB: the payload's byte-string
-// header still claims 20 KB, but the body is short.
+// header still declares 20 KB, but the body is short.
 fn short_bundle() -> Bytes {
     reporting_bundle(20_000).slice(..8_000)
 }
@@ -3097,9 +5225,8 @@ async fn assert_short_final_is_reported(short: Bytes, chunk: Option<usize>) {
 }
 
 // Dispatches `stream`, a complete transfer of an invalid bundle, and asserts
-// the transfer is accepted, the bundle never delivered, and exactly one
-// status report leaves: reception and deletion asserted, the deletion citing
-// `BlockUnintelligible`.
+// it is accepted, never delivered, and reported once: reception and
+// deletion asserted, the deletion citing `BlockUnintelligible`.
 async fn assert_rejected_with_one_report(stream: &mut SegmentReceiver) {
     use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
 
@@ -3177,11 +5304,9 @@ async fn a_payload_crc_mismatch_is_reported_however_it_arrives() {
     assert_rejected_with_one_report(&mut stream).await;
 }
 
-// R-04: the ingress size cap refuses an over-cap bundle at both of
-// `parse_headers`' enforcement points — the accumulated header bytes and the
-// declared whole-bundle size, each a `HeaderFailure::TooLarge` — surfacing
-// `Acceptance::Refused` so the CLA withholds the transfer ack. The declared
-// case refuses without awaiting the payload.
+// R-04: the ingress size cap refuses at both of `parse_headers`' enforcement
+// points, the accumulated header bytes and the declared size, surfacing
+// `Acceptance::Refused` so the CLA withholds the transfer ack.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ingress_size_cap_refuses_oversized_bundle() {
     let node_ids = NodeIds::try_from(
@@ -3229,10 +5354,9 @@ async fn ingress_size_cap_refuses_oversized_bundle() {
         bpa.shutdown().await;
     }
 
-    // Declared phase: a cap that admits the header chain (parse yields
-    // `Partial`) but not the declared payload refuses in the header pass,
-    // before a single payload byte is drained — proved by a source that parks
-    // forever after the header chunks. The timeout only bounds a regression.
+    // Declared phase: a cap that admits the header chain but not the declared
+    // payload refuses before a payload byte is drained, as the source parks
+    // forever. The timeout only bounds a regression.
     {
         let bpa = Bpa::builder()
             .node_ids(node_ids.clone())
@@ -3266,10 +5390,9 @@ async fn ingress_size_cap_refuses_oversized_bundle() {
     }
 }
 
-// A payload declaration whose wire form ends at `u64::MAX` leaves no room
-// for the outer break. The header pass rejects it as invalid, so the CLA door
-// disposes of it (accepted, never stored) without pulling a payload byte and
-// without computing the bundle's length, which would overflow.
+// A payload declaration ending at `u64::MAX` leaves no room for the outer
+// break, so the header pass rejects it before pulling a payload byte or
+// computing the bundle's length, which would overflow.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ingress_disposes_of_a_payload_declared_to_u64_max() {
     let node_ids = NodeIds::try_from(
@@ -3292,10 +5415,9 @@ async fn ingress_disposes_of_a_payload_declared_to_u64_max() {
     .await
     .unwrap();
 
-    // A built bundle with its payload block replaced by a CRC-32 payload
-    // header (`86 01 01 04 02 5b` + an 8-byte length) whose extent ends at
-    // exactly u64::MAX:
-    //   extent.end = block_start + header(14) + len + crc_trailer(5)
+    // The payload block becomes a CRC-32 header (`86 01 01 04 02 5b` and an
+    // 8-byte length) whose extent ends at exactly `u64::MAX`:
+    // `block_start + header(14) + len + crc_trailer(5)`.
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
     let local_dest: Eid = "ipn:0.1.42".parse().unwrap();
     let good = build_bundle(&remote_source, &local_dest, b"x");
@@ -3330,9 +5452,7 @@ async fn ingress_disposes_of_a_payload_declared_to_u64_max() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// PERF-01: Throughput (REQ-13: >1000 bundles/sec)
-// ---------------------------------------------------------------------------
+// PERF-01: throughput (REQ-13: >1000 bundles/sec).
 
 /// Measures bundle forwarding throughput through the BPA pipeline.
 /// Dispatches bundles via CLA, routes to a peer, signals on the other side.
@@ -3374,7 +5494,7 @@ async fn throughput() {
     let dst: Eid = "ipn:0.2.99".parse().unwrap();
     let count = 1000usize;
 
-    // Pre-generate all bundles with unique IDs (avoids construction overhead in measurement)
+    // Bundles are built ahead so construction stays out of the measurement.
     let warmup_bundles: Vec<_> = (0..10)
         .map(|_| build_bundle(&src, &dst, b"warmup"))
         .collect();
@@ -3382,7 +5502,6 @@ async fn throughput() {
         .map(|_| build_bundle(&src, &dst, b"throughput"))
         .collect();
 
-    // Warm up
     for (i, mut bundle) in warmup_bundles.into_iter().enumerate() {
         assert_eq!(
             cla.sink
@@ -3432,14 +5551,12 @@ async fn throughput() {
     // benchmark, not gated: a wall-clock gate here fails under build load.
     // This test pins that every bundle arrives, and reports the rate.
 
-    // Don't call bpa.shutdown() — 1000 ForwardPending bundles in metadata
-    // cause the internal poller to re-poll indefinitely during shutdown.
-    // The BPA is leaked; the runtime cleans up on test exit.
+    // `bpa.shutdown()` is not called: 1000 ForwardPending bundles in metadata
+    // make the internal poller re-poll indefinitely during shutdown. The BPA
+    // is leaked; the runtime cleans up on test exit.
 }
 
-// ---------------------------------------------------------------------------
-// PERF-LAT-01: Forwarding Latency
-// ---------------------------------------------------------------------------
+// PERF-LAT-01: forwarding latency.
 
 /// Measures per-bundle forwarding latency through the BPA pipeline.
 /// Unidirectional: CLA dispatch → BPA route → CLA forward.
@@ -3481,7 +5598,7 @@ async fn forwarding_latency() {
     let dst: Eid = "ipn:0.2.99".parse().unwrap();
     let count = 100usize;
 
-    // Pre-generate all bundles with unique IDs
+    // Bundles are built ahead so construction stays out of the measurement.
     let warmup_bundles: Vec<_> = (0..10)
         .map(|_| build_bundle(&src, &dst, b"warmup"))
         .collect();
@@ -3489,7 +5606,6 @@ async fn forwarding_latency() {
         .map(|_| build_bundle(&src, &dst, b"latency"))
         .collect();
 
-    // Warm up
     for (i, mut bundle) in warmup_bundles.into_iter().enumerate() {
         assert_eq!(
             cla.sink
@@ -3507,9 +5623,8 @@ async fn forwarding_latency() {
             .unwrap();
     }
 
-    // Measure individual dispatch-to-forward latencies.
-    // The arrival time is sampled inside forward(), so we measure the
-    // actual pipeline processing time, not the channel wait.
+    // The arrival time is sampled inside `forward`, so a latency is the
+    // pipeline's processing time, not the channel wait.
     let mut latencies = Vec::with_capacity(count);
 
     for (i, mut bundle) in test_bundles.into_iter().enumerate() {
@@ -3539,14 +5654,12 @@ async fn forwarding_latency() {
 
     eprintln!("Forwarding latency ({count} bundles): P50={p50:.2?} P95={p95:.2?} P99={p99:.2?}");
 
-    // Drop receiver to unblock any poller send_async, then shutdown
+    // Dropping the receiver ends any poller's pending `send_async`.
     drop(arrival_rx);
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// INT-BPA-06: Egress filter bundle/data consistency
-// ---------------------------------------------------------------------------
+// INT-BPA-06: Egress filter bundle and data consistency.
 
 // The block type the extent-checking Rewriter inserts.
 const INSERTED: Type = Type::Unrecognised(200);
@@ -3563,18 +5676,18 @@ struct ExtentCheckRewriter {
 impl Rewriter for ExtentCheckRewriter {
     fn rewrite(&self, ctx: &mut RewriteContext<'_>) {
         let reader = ctx.reader();
-        let mut mismatch = self.mismatch.lock().unwrap();
+        let mut guard = self.mismatch.lock().unwrap();
 
         // The payload extent must index the bytes.
         match reader.block(1) {
             Some((_, Availability::Available(payload))) if payload.as_ref() == b"Hello remote" => {}
             Some((_, Availability::Available(payload))) => {
-                *mismatch = Some(format!("payload extent skewed: {:?}", payload.as_ref()))
+                *guard = Some(format!("payload extent skewed: {:?}", payload.as_ref()))
             }
             Some((_, unavailable)) => {
-                *mismatch = Some(format!("payload unavailable: {unavailable:?}"))
+                *guard = Some(format!("payload unavailable: {unavailable:?}"))
             }
-            None => *mismatch = Some("no payload block".to_string()),
+            None => *guard = Some("no payload block".to_string()),
         }
 
         if let Err(e) = ctx.editor().insert(
@@ -3583,7 +5696,7 @@ impl Rewriter for ExtentCheckRewriter {
             CrcType::None,
             emit(&42u64).0.into(),
         ) {
-            *mismatch = Some(format!("the insert was refused: {e}"));
+            *guard = Some(format!("the insert was refused: {e}"));
         }
     }
 }
@@ -3605,7 +5718,6 @@ async fn egress_filter_sees_consistent_extents() {
     let bpa = Bpa::builder().add_filters(pack).build().await.unwrap();
     bpa.start(false).await;
 
-    // Register CLA and add a peer for the remote node (ipn:0.2)
     let (cla, forwarded_rx) = PipelineCla::new();
     bpa.register_cla(
         "test".to_string(),
@@ -3628,9 +5740,8 @@ async fn egress_filter_sees_consistent_extents() {
         .await
         .unwrap();
 
-    // Register an application and send a bundle to the remote node — a
-    // locally-originated bundle has no Previous Node block, so the per-hop
-    // rewrite inserts one after the Rewriter's insert
+    // A locally originated bundle has no Previous Node block, so the per-hop
+    // rewrite inserts one after the Rewriter's insert.
     let (app, _app_rx) = TestApp::new();
     let source = bpa
         .register_application(Service::Ipn(42), app.clone())
@@ -3792,10 +5903,9 @@ impl Classifier for LocalKeyingClassifier {
     }
 }
 
-// A bundle parks under the inputs its lookup walked: one addressed to an
-// unregistered local service but keyed onto a foreign EID waits for a route
-// to its key, not for its destination's service, so the key's route
-// appearing forwards it.
+// A bundle parks under the inputs its lookup walked: one keyed onto a
+// foreign EID waits for a route to its key, not for its destination's
+// service.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_keyed_local_destination_waits_for_its_key_route() {
     let node_ids = NodeIds::try_from(
@@ -3871,9 +5981,7 @@ async fn a_keyed_local_destination_waits_for_its_key_route() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// Failing Application — always returns Err from on_deliver
-// ---------------------------------------------------------------------------
+// Failing Application — always returns `Err` from `on_deliver`.
 
 struct FailingApp {
     sink: hardy_async::sync::spin::Once<Box<dyn services::ApplicationSink>>,
@@ -3928,9 +6036,7 @@ impl services::Application for FailingApp {
     }
 }
 
-// ---------------------------------------------------------------------------
-// INT-BPA-05: dispatcher tolerates on_deliver returning Err
-// ---------------------------------------------------------------------------
+// INT-BPA-05: the dispatcher tolerates `on_deliver` returning `Err`.
 
 /// When `on_deliver` returns `Err`, the dispatcher must preserve the bundle
 /// as `WaitingForService`, not report it delivered and delete it. Proven
@@ -3967,7 +6073,7 @@ async fn dispatcher_handles_on_deliver_err() {
         .await
         .unwrap();
 
-    // The failing receiver rejects the bundle from within on_deliver.
+    // The failing receiver rejects the bundle from within `on_deliver`.
     // Event-driven wait; the timeout only bounds a regression.
     tokio::time::timeout(
         tokio::time::Duration::from_secs(5),
@@ -3977,10 +6083,9 @@ async fn dispatcher_handles_on_deliver_err() {
     .expect("dispatcher must call on_deliver")
     .unwrap();
 
-    // Swap in a working receiver on the same service id — no quiesce
-    // needed: the failed delivery's park re-checks the routing snapshot, so
-    // whether it lands before this registration's WaitingForService poll or
-    // after it, the bundle re-enters dispatch and reaches the new receiver.
+    // No quiesce is needed: the failed delivery's park re-checks the routing
+    // snapshot, so the bundle reaches the new receiver whether the park lands
+    // before or after this registration's `WaitingForService` poll.
     failing.sink.get().unwrap().unregister().await;
     let (receiver, received_rx) = TestApp::new();
     bpa.register_application(Service::Ipn(42), receiver.clone())
@@ -4000,11 +6105,8 @@ async fn dispatcher_handles_on_deliver_err() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// Deferring CLA — answers Accepted for the first N offers, Sent afterwards,
-// and reports every offered bundle id to the test
-// ---------------------------------------------------------------------------
-
+// A CLA that answers Accepted for the first N offers and Sent afterwards,
+// reporting every offered bundle id to the test.
 struct DeferringCla {
     sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
     offers_tx: flume::Sender<Id>,
@@ -4063,7 +6165,7 @@ impl cla::Cla for DeferringCla {
     }
 }
 
-// Helper: BPA with a DeferringCla registered and a peer for ipn:0.<node>
+// A BPA with a `DeferringCla` registered and a peer for ipn:0.<node>.
 async fn deferring_setup(
     accepts: usize,
     peer_node_number: u32,
@@ -4110,8 +6212,8 @@ async fn expect_offer(rx: &flume::Receiver<Id>) -> Id {
         .expect("Channel closed")
 }
 
-// Known test-guide deviation (quiet-window absence helper):
-// scheduled for the dedicated pipeline de-flake pass (see bpa/docs/TODO.md).
+// Known test-guide deviation (quiet-window absence helper), tracked by the
+// pipeline de-flake pass in `bpa/docs/TODO.md`.
 async fn expect_no_offer(rx: &flume::Receiver<Id>) {
     assert!(
         tokio::time::timeout(tokio::time::Duration::from_secs(1), rx.recv_async())
@@ -4121,9 +6223,7 @@ async fn expect_no_offer(rx: &flume::Receiver<Id>) {
     );
 }
 
-// ---------------------------------------------------------------------------
-// INT-BPA-07: deferred outcome — Failed re-enters dispatch per-bundle
-// ---------------------------------------------------------------------------
+// INT-BPA-07: deferred outcome — Failed re-enters dispatch per bundle.
 
 /// A transfer answered `Accepted` whose outcome is reported `Failed` gets a
 /// fresh routing decision and is re-offered to the CLA; the bundle is never
@@ -4162,9 +6262,7 @@ async fn deferred_outcome_failed_redispatches() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// INT-BPA-08: deferred outcome — Completed resolves the transfer
-// ---------------------------------------------------------------------------
+// INT-BPA-08: deferred outcome — Completed resolves the transfer.
 
 /// A transfer answered `Accepted` whose outcome is reported `Completed` is
 /// complete: no re-offer, a late duplicate outcome is ignored, and a
@@ -4210,9 +6308,7 @@ async fn deferred_outcome_completed_resolves() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// INT-BPA-09: deferred outcome — peer removal resolves outcome-unknown
-// ---------------------------------------------------------------------------
+// INT-BPA-09: deferred outcome — peer removal resolves outcome-unknown.
 
 /// Removing the peer while a transfer awaits its outcome resolves it as
 /// outcome-unknown: the bundle returns to Waiting and is re-offered when the
@@ -4252,17 +6348,15 @@ async fn deferred_outcome_peer_removal_resolves_unknown() {
             .unwrap()
     );
 
-    // The unresolved transfer went back to Waiting on peer removal, and the
-    // re-added peer's route re-dispatches it.
+    // The unresolved transfer is back in Waiting after the peer removal, and
+    // the re-added peer's route re-dispatches it.
     let id2 = expect_offer(&offers_rx).await;
     assert_eq!(id, id2, "Re-offer must be the same bundle");
 
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// INT-BPA-10: deferred outcome — only the owning CLA may resolve a transfer
-// ---------------------------------------------------------------------------
+// INT-BPA-10: deferred outcome — only the owning CLA may resolve a transfer.
 
 /// An outcome reported by a CLA that does not own the transfer's peer is
 /// ignored; the owning CLA's subsequent outcome is still honoured. Outcomes
@@ -4271,7 +6365,7 @@ async fn deferred_outcome_peer_removal_resolves_unknown() {
 async fn deferred_outcome_ignores_wrong_cla() {
     let (bpa, cla_a, offers_a) = deferring_setup(1, 2).await;
 
-    // A second CLA with its own peer on a different node
+    // A second CLA with its own peer on a different node.
     let (cla_b, offers_b) = DeferringCla::new(0);
     bpa.register_cla(
         "deferring-b".to_string(),
@@ -4345,12 +6439,8 @@ async fn deferred_outcome_ignores_wrong_cla() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// INT-BPA-11: expiry during a CLA-owned transfer is covered by
-// tests/forward_expiry.rs — the reaper defers a ForwardAckPending bundle,
-// and the outcome resolves it (a failed transfer expires at the dispatch
-// expiry checkpoint).
-// ---------------------------------------------------------------------------
+// INT-BPA-11, expiry during a CLA-owned transfer, is covered by
+// `tests/forward_expiry.rs`.
 
 // ---------------------------------------------------------------------------
 // Blocking CLA — holds the first forward open until released, then fails it
@@ -4471,8 +6561,8 @@ async fn forward_failure_park_recheck_redispatches() {
             .unwrap();
     assert_eq!(offered, id);
 
-    // ...when a second peer for the same node appears. Its route event
-    // polls Waiting bundles and cannot see this one.
+    // A second peer for the same node appears; its route event polls Waiting
+    // bundles and cannot see this one.
     cla.sink
         .get()
         .unwrap()
@@ -4483,8 +6573,8 @@ async fn forward_failure_park_recheck_redispatches() {
         .await
         .unwrap();
 
-    // Release: the synchronous failure parks the bundle; the park detects
-    // the mid-flight routing change and re-dispatches.
+    // The synchronous failure parks the bundle, and the park detects the
+    // mid-flight routing change and re-dispatches.
     release_tx.send(()).expect("CLA gone");
     let offered =
         tokio::time::timeout(tokio::time::Duration::from_secs(5), offered_rx.recv_async())
@@ -4580,9 +6670,7 @@ async fn forward_failure_never_resurrects_resolved_bundle() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// The config-gated RFC 9171 validity checks at the pre-drain gate
-// ---------------------------------------------------------------------------
+// The config-gated RFC 9171 validity checks at the pre-drain gate.
 
 /// Feeds `data` to the BPA through the CLA sink as one Final segment.
 async fn dispatch_inbound(cla: &PipelineCla, data: Bytes) {
@@ -4711,13 +6799,9 @@ async fn a_clockless_bundle_without_age_is_refused() {
     );
 }
 
-// A peer removed while its construction is still in flight leaves nothing
-// behind (whole-codebase review #14): add_peer claims the address, builds
-// the peer complete, publishes, then re-checks its claim before installing
-// RIB entries — a concurrent remove wins the claim, and the half-added peer
-// is withdrawn (add_peer reports false). The policy's controller
-// construction is the interception point: it parks until released, and a
-// fresh add on the same address afterwards succeeds cleanly.
+// `add_peer` re-checks its claim on the address before installing RIB
+// entries, so a concurrent remove wins and the half-added peer is withdrawn.
+// The policy's controller construction parks to hold the add mid-flight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn peer_removed_mid_construction_is_withdrawn() {
     use hardy_bpa::policy;
@@ -4791,7 +6875,7 @@ async fn peer_removed_mid_construction_is_withdrawn() {
         node_number: 2,
     });
 
-    // The add parks in controller construction...
+    // The add parks in controller construction.
     let add = {
         let cla = cla.clone();
         let peer_addr = peer_addr.clone();
@@ -4810,7 +6894,7 @@ async fn peer_removed_mid_construction_is_withdrawn() {
         .expect("Timeout waiting for controller construction to start")
         .expect("Policy gone");
 
-    // ...and the removal wins the claim while it is parked.
+    // The removal wins the claim while the add is parked.
     assert!(
         cla.sink
             .get()
@@ -4843,11 +6927,9 @@ async fn peer_removed_mid_construction_is_withdrawn() {
     bpa.shutdown().await;
 }
 
-// Routing is decided at the ingress gate: a destination resolving to an
-// explicit Drop route rejects the bundle before its payload is drained —
-// the stream is left unconsumed and nothing spools. Drop-with-reason
-// reports like any gated drop (the combined reception + deletion record);
-// Drop-without-reason is silent, with no reception report either.
+// A Drop route rejects the bundle at the ingress gate before its payload is
+// drained. A reasoned Drop reports as any gated drop, with the combined
+// reception and deletion record; a silent Drop sends no report at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn early_route_drop_never_awaits_the_payload() {
     let node_id = IpnNodeId {
@@ -4913,10 +6995,9 @@ async fn early_route_drop_never_awaits_the_payload() {
         data
     };
 
-    // Reasoned Drop: accepted with one combined report, while the payload
-    // source is parked forever — the verdict returning at all proves the
-    // decision never awaited the drain, and a rejected arrival spools
-    // nothing. The timeout only bounds a regression.
+    // Reasoned Drop: the payload source parks forever, so the verdict
+    // returning at all proves the decision never awaited the drain. The
+    // timeout only bounds a regression.
     let data = oversized("ipn:0.9.99");
     let mut stream = ParkedReceiver::new(&data, 1000, 3);
     assert_eq!(
@@ -4997,11 +7078,9 @@ impl RoutingAgent for SinkAgent {
     async fn on_unregister(&self) {}
 }
 
-// The gate's decision of record is made again at the commit when the table
-// changed during the drain, so a route withdrawn while the payload was still
-// arriving does not carry the bundle. The route moves from one peer to
-// another while the source is parked mid-payload, and the bundle leaves
-// through the new route's peer.
+// The gate decides again at the commit when the table changed during the
+// drain, so a route withdrawn while the payload is still arriving does not
+// carry the bundle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_route_changed_during_the_drain_is_decided_again() {
     let node_ids = NodeIds::try_from(
@@ -5190,9 +7269,8 @@ impl services::Application for BlockingNotifyApp {
 }
 
 // An arrival's admin-endpoint arm runs on the processing pool, not on the
-// arriving CLA's task: the embedder callbacks it makes do not hold the
-// session's acknowledgement. The CLA's dispatch returns while the status
-// notification is still blocked.
+// arriving CLA's task, so the embedder methods it calls do not hold the
+// session's acknowledgement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_admin_record_does_not_hold_the_arriving_cla() {
     let node_ids = NodeIds::try_from(
@@ -5275,10 +7353,7 @@ async fn an_admin_record_does_not_hold_the_arriving_cla() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// The originate door: the validation split, route-at-door, and the caller's
-// error surface
-// ---------------------------------------------------------------------------
+// The originate door: the validation split, routing, and the error surface.
 
 /// Routing is decided at the originate door: a destination resolving to an
 /// explicit Drop route rejects the send before its payload is drained — the
@@ -5316,9 +7391,8 @@ async fn originate_route_drop_never_awaits_the_payload() {
         data
     };
 
-    // Reasoned Drop: the error returns while the payload source is parked
-    // forever — returning at all proves the decision never awaited the
-    // drain, and the cancelled spool persists nothing. The timeout only
+    // Reasoned Drop: the payload source parks forever, so the error returning
+    // at all proves the decision never awaited the drain. The timeout only
     // bounds a regression.
     let data = oversized("ipn:0.9.99");
     let mut stream = ParkedReceiver::new(&data, 1000, 3);
@@ -5433,8 +7507,7 @@ async fn raw_originate_applies_the_admission_gates() {
         Err(services::Error::Dropped(Some(ReasonCode::HopLimitExceeded)))
     ));
 
-    // Unprotected primary block: RFC 9171 §4.3.1, newly applied to raw
-    // sends.
+    // Unprotected primary block (RFC 9171 §4.3.1).
     let (_, data) = Builder::new(source_eid.clone(), dest.clone())
         .with_crc_type(CrcType::None)
         .with_payload(Cow::Borrowed(b"no integrity".as_slice()))
@@ -5474,9 +7547,9 @@ async fn raw_originate_rejects_a_fragment() {
     let (bpa, svc, forwarded_rx, source_eid) = streamed_originate_setup().await;
     let dest: Eid = "ipn:0.2.1".parse().unwrap();
 
-    // A valid bundle, rewritten as a self-declared fragment: the editor
-    // sets the fragment flag from the fragment_info and re-emits canonical
-    // bytes, so only the fragment fact can trip the door.
+    // A valid bundle rewritten as a self-declared fragment: the editor sets
+    // the fragment flag from `fragment_info` and re-emits canonical bytes, so
+    // only the fragment can trip the door.
     let (_, data) = Builder::new(source_eid, dest)
         .with_payload(Cow::Borrowed(b"a piece of an adu".as_slice()))
         .build(CreationTimestamp::now())
@@ -5543,9 +7616,8 @@ async fn raw_originate_duplicate_surfaces_to_the_caller() {
     assert!(forwarded_rx.is_empty(), "the duplicate must not forward");
 }
 
-// The originate twin of the gate-side duplicate probe: once the first send
-// commits, a replay through the raw door is refused with `DuplicateBundle`
-// while its payload source is still parked — the caller's stream is never
+// Once the first send commits, a replay through the raw door is refused
+// while its payload source is still parked: the caller's stream is never
 // drained for a bundle the node already holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raw_originate_duplicate_never_awaits_the_payload() {
@@ -5572,10 +7644,9 @@ async fn raw_originate_duplicate_never_awaits_the_payload() {
     .expect("Timeout waiting for forwarded bundle")
     .expect("Channel closed");
 
-    // Replay with the payload parked: the duplicate must surface from the
-    // gate probe, not from an insert that waited on the whole payload. The
-    // timeout only bounds a regression: a door that waits for the payload
-    // parks forever.
+    // The duplicate must surface from the gate probe, not from an insert that
+    // waited on the whole payload. The timeout only bounds a regression: a
+    // door that waits for the payload parks forever.
     let mut replay = ParkedReceiver::new(&data, 1000, 3);
     let result = tokio::time::timeout(
         tokio::time::Duration::from_secs(5),
@@ -5658,12 +7729,9 @@ async fn stored_bundles(bundles: &BundleMemStorage) -> usize {
     count
 }
 
-// The duplicate refusal of record is the metadata insert; the recent-id
-// cache answers only for what this process committed. Bundles forwarded
-// before a restart arrive again after it, the cache now cold: a CLA arrival
-// is accepted and refused at the insert, a raw send surfaces
-// `DuplicateBundle`, neither is forwarded again, and neither copy's spooled
-// data is kept.
+// The metadata insert is the duplicate refusal of record; the recent-id
+// cache answers only for what this process committed, so after a restart a
+// duplicate passes the cold cache and is refused at the insert.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_duplicate_after_a_restart_is_refused_at_the_insert() {
     let metadata = Arc::new(MetadataMemStorage::new(None));
@@ -5672,7 +7740,7 @@ async fn a_duplicate_after_a_restart_is_refused_at_the_insert() {
     let arrival = build_bundle(&"ipn:0.3.1".parse().unwrap(), &dest, b"arrives once");
     let raw = build_bundle(&"ipn:0.1.7".parse().unwrap(), &dest, b"sent once");
 
-    // First life: both forward. The timeouts only bound a regression.
+    // Before the restart, both forward. The timeouts only bound a regression.
     let (bpa, svc, cla, forwarded_rx) = restart_setup(metadata.clone(), bundles.clone()).await;
     assert_eq!(
         cla.sink
@@ -5700,7 +7768,7 @@ async fn a_duplicate_after_a_restart_is_refused_at_the_insert() {
     }
     bpa.shutdown().await;
 
-    // Second life over the same storage.
+    // After the restart, over the same storage.
     let held = stored_bundles(&bundles).await;
     let (bpa, svc, cla, forwarded_rx) = restart_setup(metadata, bundles.clone()).await;
     assert_eq!(
@@ -5806,12 +7874,9 @@ async fn oversized_originate_refuses_before_the_payload() {
     bpa.shutdown().await;
 }
 
-// An ADU whose payload fits `max_bundle_size` but whose headers carry the
-// bundle over it is refused by the shared stage's declared-size bound before
-// the payload is pulled: the source parks on its first pull. The declared
-// size is the built bundle's, whose length depends on the width of the
-// creation timestamp's sequence number, so it is checked against twins built
-// at one creation time with a sequence number of each CBOR width.
+// The source parks on its first pull, so only a refusal before the payload
+// is pulled returns. The built bundle's length depends on the sequence
+// number's CBOR width, so twins of each width pin the declared size.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adu_originate_refuses_headers_over_the_cap() {
     let node_ids = NodeIds::try_from(
@@ -5928,7 +7993,7 @@ async fn configured_endpoints_activate_at_start() {
         .unwrap();
     assert!(
         probe.registered.get().is_none(),
-        "a configured CLA must not go live before start"
+        "a configured CLA must not be activated before start"
     );
 
     bpa.start(false).await;
@@ -5940,9 +8005,7 @@ async fn configured_endpoints_activate_at_start() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// The streamed ADU door: ApplicationSink::send_streamed
-// ---------------------------------------------------------------------------
+// The streamed ADU door, `ApplicationSink::send_streamed`.
 
 /// A payload streamed through `send_streamed` originates a bundle
 /// wire-equivalent to the whole-buffer `send` of the same payload: same
@@ -6014,7 +8077,6 @@ async fn app_send_streamed_matches_whole_buffer_send() {
         .await
         .expect("streamed send failed");
 
-    // Whole-buffer twin.
     let buffered_id = app
         .sink
         .get()
@@ -6217,10 +8279,9 @@ async fn app_send_streamed_enforces_the_declared_length() {
         })
     ));
 
-    // A declaration past `max_bundle_size` is refused with its declared
-    // length before the payload is pulled, however large: `u64::MAX` would
-    // otherwise overflow the built bundle's extents. The timeout only bounds
-    // a regression.
+    // A declaration past `max_bundle_size` is refused before the payload is
+    // pulled: `u64::MAX` would otherwise overflow the built bundle's extents.
+    // The timeout only bounds a regression.
     let mut stream = ParkedReceiver::new(&[], 1, 0);
     let result = tokio::time::timeout(
         tokio::time::Duration::from_secs(5),
@@ -6317,4 +8378,983 @@ async fn app_send_streamed_default_buffers_and_delegates() {
         })
     ));
     assert!(sent_rx.is_empty(), "a violating stream never reaches send");
+}
+
+// A bundle from node 1's peer, so a report to it routes, whose 6 KiB payload
+// its source signed where `signed`, then encrypted where `encrypted`, the
+// BIB too (RFC 9172 §3.9): the bundle, the payload's plaintext and the keys.
+#[cfg(feature = "rfc9173")]
+fn with_protected_payload(
+    destination: &str,
+    signed: bool,
+    encrypted: bool,
+) -> (Bytes, Vec<u8>, Vec<Key>) {
+    protected_payload(destination, signed, encrypted, CrcType::CRC32_CASTAGNOLI)
+}
+
+// `with_protected_payload`, the payload carrying no CRC, as RFC 9173
+// §3.8.1 and §4.8.1 leave a target, so that a tamper reaches the security
+// check rather than the CRC.
+#[cfg(feature = "rfc9173")]
+fn with_protected_crcless_payload(
+    destination: &str,
+    signed: bool,
+    encrypted: bool,
+) -> (Bytes, Vec<u8>, Vec<Key>) {
+    protected_payload(destination, signed, encrypted, CrcType::None)
+}
+
+#[cfg(feature = "rfc9173")]
+fn protected_payload(
+    destination: &str,
+    signed: bool,
+    encrypted: bool,
+    crc_type: CrcType,
+) -> (Bytes, Vec<u8>, Vec<Key>) {
+    let source: Eid = "ipn:0.2.1".parse().unwrap();
+    let plaintext: Vec<u8> = (0..6144u32).map(|i| (i % 239) as u8).collect();
+    let (_, data) = Builder::new(source.clone(), destination.parse().unwrap())
+        .with_flags(Flags {
+            delete_report_requested: true,
+            ..Default::default()
+        })
+        .add_extension_block(Type::Payload)
+        .unwrap()
+        .with_flags(BlockFlags {
+            delete_bundle_on_failure: true,
+            ..Default::default()
+        })
+        .with_crc_type(crc_type)
+        .build(plaintext.as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+    let (sign_key, enc_key) = generated_keys();
+    let mut data = Bytes::from(data);
+    if signed {
+        let parsed = parse(data).unwrap();
+        let mut signer = Signer::new(&parsed.bundle, &parsed.data);
+        signer
+            .sign_block(
+                1,
+                signer::Context::HMAC_SHA2(ScopeFlags::default()),
+                source.clone(),
+                &sign_key,
+            )
+            .unwrap();
+        data = Bytes::from(signer.rebuild().unwrap());
+    }
+    if encrypted {
+        let parsed = parse(data).unwrap();
+        let mut encryptor = Encryptor::new(&parsed.bundle, &parsed.data);
+        encryptor
+            .encrypt_block(
+                1,
+                EncryptContext::AES_GCM(ScopeFlags::default()),
+                source,
+                &enc_key,
+            )
+            .unwrap();
+        data = Bytes::from(encryptor.rebuild().unwrap());
+    }
+    (data, plaintext, vec![sign_key, enc_key])
+}
+
+// Returns `true` if node 1 has since deleted every bundle it stored from
+// `source`: nothing of the source's is left in storage.
+#[cfg(feature = "rfc9173")]
+fn nothing_left_from(
+    saved_rx: &flume::Receiver<Bytes>,
+    deleted_rx: &flume::Receiver<Bytes>,
+    source: &Eid,
+) -> bool {
+    let from = |rx: &flume::Receiver<Bytes>| {
+        rx.drain()
+            .filter(|data| &parse(data.clone()).unwrap().bundle.primary.id.source == source)
+            .count()
+    };
+    from(saved_rx) == from(deleted_rx)
+}
+
+// The first bundle from `source` node 1 forwards. A status report it sends
+// first must not assert a deletion: the bundle was deleted, not forwarded.
+#[cfg(feature = "rfc9173")]
+async fn forwarded_from(sent_rx: &flume::Receiver<Bytes>, source: &Eid) -> Parsed {
+    loop {
+        // Event-driven wait; the timeout only bounds a regression.
+        let sent = tokio::time::timeout(Duration::from_secs(5), sent_rx.recv_async())
+            .await
+            .expect("timeout waiting for the forwarded bundle")
+            .expect("channel closed");
+        let sent = parse(sent).expect("a sent bundle parses");
+        if sent.bundle.primary.flags.is_admin_record {
+            let body = sent.bundle.blocks[&1]
+                .payload(&sent.data)
+                .expect("the report's payload is resident");
+            let AdministrativeRecord::BundleStatusReport(status) =
+                hardy_cbor::decode::parse(body).expect("the payload is an admin record");
+            assert!(
+                status.deleted.is_none(),
+                "the bundle was deleted, {:?}, not forwarded",
+                status.reason
+            );
+            continue;
+        }
+        if &sent.bundle.primary.id.source == source {
+            return sent;
+        }
+    }
+}
+
+// The deletion report node 1 sent for a bundle it received: its reason.
+#[cfg(feature = "rfc9173")]
+async fn deletion_reason(sent_rx: &flume::Receiver<Bytes>) -> ReasonCode {
+    let status = sent_status_report(sent_rx).await;
+    assert!(status.deleted.is_some(), "deletion asserted");
+    status.reason
+}
+
+// The destination accepts the payload's operations at ingress (RFC 9172
+// §1.4, §5.1.1), so delivery has nothing to decrypt; the stored payload
+// keeps its CRC type, its CRC over the plaintext.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_local_destination_stores_an_accepted_payload_in_plaintext() {
+    for segments in [1, 3] {
+        for (signed, encrypted) in [(false, true), (true, true), (true, false)] {
+            let case = format!("{segments} segments, signed {signed}, encrypted {encrypted}");
+            let (inbound, plaintext, keys) = with_protected_payload(LOCAL, signed, encrypted);
+            let (bpa, saved_rx, _, _) =
+                keyed_node_receiving_in(keys, None, inbound, segments).await;
+            let stored = stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
+            assert_eq!(
+                stored.bundle.blocks[&1].payload(&stored.data),
+                Some(plaintext.as_slice()),
+                "{case}"
+            );
+            assert!(stored.bcbs.is_empty() && stored.bibs.is_empty(), "{case}");
+            assert_eq!(
+                stored.bundle.blocks[&1].crc_type,
+                CrcType::CRC32_CASTAGNOLI,
+                "{case}"
+            );
+            bpa.shutdown().await;
+        }
+    }
+}
+
+// A node that is not the destination processes a BCB "if directed to do so
+// as a matter of security policy" (RFC 9172 §5.1.1): the payload is stored
+// in plaintext without its BCB and BIB, its CRC type as received.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_relay_accepts_an_announced_payload() {
+    for segments in [1, 3] {
+        for (signed, encrypted) in [(false, true), (true, true), (true, false)] {
+            let case = format!("{segments} segments, signed {signed}, encrypted {encrypted}");
+            let (inbound, plaintext, keys) = with_protected_payload(REMOTE, signed, encrypted);
+            let (bpa, saved_rx, _, _) =
+                keyed_node_receiving_in(keys, accepting(&[Type::Payload]), inbound, segments).await;
+            let stored = stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
+            assert_eq!(
+                stored.bundle.blocks[&1].payload(&stored.data),
+                Some(plaintext.as_slice()),
+                "{case}"
+            );
+            assert!(stored.bcbs.is_empty() && stored.bibs.is_empty(), "{case}");
+            assert_eq!(
+                stored.bundle.blocks[&1].crc_type,
+                CrcType::CRC32_CASTAGNOLI,
+                "{case}"
+            );
+            bpa.shutdown().await;
+        }
+    }
+}
+
+// A fragment's payload is part of the bundle's, whose operations are
+// accepted after reassembly: a Classifier's announcement of it is ignored,
+// and the fragment is stored as received.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_relay_leaves_an_announced_fragment_payload_as_received() {
+    let (inbound, _, keys) = with_protected_payload(REMOTE, true, true);
+    let fragment = as_fragment(inbound);
+
+    let (bpa, saved_rx, _) =
+        keyed_node_receiving(keys, accepting(&[Type::Payload]), fragment.clone()).await;
+    let stored = stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
+    assert_eq!(stored.data, fragment, "stored byte for byte as received");
+    bpa.shutdown().await;
+}
+
+// An acceptor overrides a verification: a Hop Count this node is the acceptor
+// of, kept as received because it holds no key for the BIB over it, is not
+// discarded for a designation that it be verified.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_designated_hop_count_this_node_cannot_check_is_still_kept() {
+    let (inbound, hop_count, _, _, enc_key) = with_hop_count_signed_with(Type::Unrecognised(199));
+
+    let (bpa, saved_rx, _) =
+        keyed_node_receiving(vec![enc_key], verifying(&[Type::HopCount]), inbound).await;
+
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    assert!(
+        stored.bundle.blocks[&hop_count].bcb.is_some(),
+        "the Hop Count stays as received"
+    );
+    bpa.shutdown().await;
+}
+
+// A block whose announced acceptance fails, tied by its encrypted BIB to the
+// payload, stays as received: its designation for verification does not
+// discard it as a block encrypted here.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_designated_block_stays_as_its_failed_acceptance_leaves_it() {
+    let (inbound, block, keys) = with_protected_block(REMOTE, BlockFlags::default(), true, true);
+    let received = parse(inbound.clone()).unwrap();
+    let mut pack = FilterPack::new("test");
+    pack.ingress_classifier(
+        "accepts",
+        AnnouncesPresent {
+            role: Role::Acceptor,
+            block_types: vec![Type::Unrecognised(199)],
+        },
+    );
+    pack.ingress_classifier(
+        "verifies",
+        AnnouncesPresent {
+            role: Role::Verifier,
+            block_types: vec![Type::Unrecognised(199)],
+        },
+    );
+
+    let (bpa, saved_rx, _) = keyed_node_receiving(keys, Some(pack), inbound).await;
+
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    assert_eq!(
+        stored.bundle.blocks[&block].payload(&stored.data),
+        received.bundle.blocks[&block].payload(&received.data),
+        "the block stays as received"
+    );
+    assert!(
+        stored.bundle.blocks[&1].bcb.is_some(),
+        "the payload travels encrypted"
+    );
+    bpa.shutdown().await;
+}
+
+// `data` with one byte of block `block`'s block-type-specific data flipped,
+// so that its ciphertext no longer authenticates.
+#[cfg(feature = "rfc9173")]
+fn with_byte_flipped(data: &Bytes, block: u64) -> Bytes {
+    let parsed = parse(data.clone()).unwrap();
+    let start = usize::try_from(parsed.bundle.blocks[&block].payload_range().start).unwrap();
+    let mut data = data.to_vec();
+    data[start] ^= 0x01;
+    Bytes::from(data)
+}
+
+// The BIB over a block decrypted here stays, in plaintext, for the next
+// node: checked where the signing key is held, and left unchecked, without
+// failure, where it is not.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_block_accepted_for_confidentiality_keeps_its_bib_in_plaintext() {
+    let (inbound, block, keys) = with_protected_block(REMOTE, BlockFlags::default(), true, false);
+    for held in [keys.clone(), vec![keys[1].clone()]] {
+        let case = format!("{} keys held", held.len());
+        let (bpa, saved_rx, _) = keyed_node_receiving(
+            held,
+            with_roles(&[(
+                Type::Unrecognised(199),
+                Roles::each(Role::Acceptor, SecurityServices::CONFIDENTIALITY),
+            )]),
+            inbound.clone(),
+        )
+        .await;
+
+        let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+        let accepted = &stored.bundle.blocks[&block];
+        assert_eq!(
+            accepted.payload(&stored.data),
+            Some(b"announced".as_slice()),
+            "the block is stored in plaintext, {case}"
+        );
+        assert!(accepted.bcb.is_none(), "without its BCB, {case}");
+        let BibCoverage::Some(bib) = accepted.bib else {
+            panic!("the BIB over it stays, {case}");
+        };
+        assert!(
+            stored.bundle.blocks[&bib].bcb.is_none(),
+            "in plaintext, {case}"
+        );
+        assert!(
+            stored
+                .bundle
+                .blocks
+                .values()
+                .all(|b| b.block_type != Type::BlockSecurity),
+            "and no BCB remains, {case}"
+        );
+        bpa.shutdown().await;
+    }
+}
+
+// A block encrypted here cannot be accepted for integrity alone: its BIB is
+// encrypted with it, and only the acceptor of the BCB operation reads it. A
+// failed acceptance, "Block unsupported".
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_block_accepted_for_integrity_while_encrypted_is_a_failed_acceptance() {
+    let (inbound, block, keys) = with_protected_block(
+        REMOTE,
+        BlockFlags {
+            report_on_failure: true,
+            ..BlockFlags::default()
+        },
+        true,
+        false,
+    );
+
+    let (bpa, saved_rx, sent_rx) = keyed_node_receiving(
+        keys,
+        with_roles(&[(
+            Type::Unrecognised(199),
+            Roles::each(Role::Acceptor, SecurityServices::INTEGRITY),
+        )]),
+        inbound,
+    )
+    .await;
+
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    assert!(
+        !stored.bundle.blocks.contains_key(&block),
+        "the block is discarded"
+    );
+    let status = sent_status_report(&sent_rx).await;
+    assert!(status.received.is_some(), "reception asserted");
+    assert_eq!(status.reason, ReasonCode::BlockUnsupported);
+    bpa.shutdown().await;
+}
+
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_block_accepted_for_integrity_is_stored_without_its_bib() {
+    let (inbound, block, key) =
+        with_signed_block(REMOTE, BlockFlags::default(), false, Flags::default());
+
+    let (bpa, saved_rx, _) = keyed_node_receiving(
+        vec![key],
+        with_roles(&[(
+            Type::Unrecognised(199),
+            Roles::each(Role::Acceptor, SecurityServices::INTEGRITY),
+        )]),
+        inbound,
+    )
+    .await;
+
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    assert_eq!(
+        stored.bundle.blocks[&block].payload(&stored.data),
+        Some(b"announced".as_slice()),
+        "the block stays"
+    );
+    assert!(
+        stored
+            .bundle
+            .blocks
+            .values()
+            .all(|b| b.block_type != Type::BlockIntegrity),
+        "without its BIB"
+    );
+    bpa.shutdown().await;
+}
+
+// A service announced that the block does not carry is missing: a block
+// announced for both services, carrying a BIB only, is a failed acceptance,
+// discarded, "Missing security operation".
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_service_announced_that_the_block_does_not_carry_is_missing() {
+    let (inbound, block, key) = with_signed_block(
+        REMOTE,
+        BlockFlags {
+            report_on_failure: true,
+            ..BlockFlags::default()
+        },
+        false,
+        Flags::default(),
+    );
+
+    let (bpa, saved_rx, sent_rx) = keyed_node_receiving(
+        vec![key],
+        with_roles(&[(
+            Type::Unrecognised(199),
+            Roles::each(Role::Acceptor, SecurityServices::BOTH),
+        )]),
+        inbound,
+    )
+    .await;
+
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    assert!(
+        !stored.bundle.blocks.contains_key(&block),
+        "the block is discarded"
+    );
+    let status = sent_status_report(&sent_rx).await;
+    assert!(status.received.is_some(), "reception asserted");
+    assert_eq!(status.reason, ReasonCode::MissingSecurityOperation);
+    bpa.shutdown().await;
+}
+
+// A block verified for confidentiality has its ciphertext authenticated
+// under the key this node holds, its plaintext discarded, and the
+// bundle travels as received, BCB and BIB with it.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_block_verified_for_confidentiality_travels_as_received() {
+    let (inbound, block, keys) = with_protected_block(REMOTE, BlockFlags::default(), true, false);
+    let received = parse(inbound.clone()).unwrap();
+
+    let (bpa, saved_rx, _) = keyed_node_receiving(
+        keys,
+        with_roles(&[(
+            Type::Unrecognised(199),
+            Roles::each(Role::Verifier, SecurityServices::CONFIDENTIALITY),
+        )]),
+        inbound,
+    )
+    .await;
+
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    assert!(
+        stored.bundle.blocks[&block].bcb.is_some(),
+        "the block stays encrypted"
+    );
+    assert_eq!(
+        stored.data, received.data,
+        "stored byte for byte as received"
+    );
+    bpa.shutdown().await;
+}
+
+// A failed verification is a block this node cannot process: discarded,
+// "Block unsupported". The block is unsigned, so no encrypted BIB keeps it
+// in the bundle.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_block_verified_for_confidentiality_without_its_key_is_discarded() {
+    let (inbound, block, _) = with_protected_block(
+        REMOTE,
+        BlockFlags {
+            report_on_failure: true,
+            ..BlockFlags::default()
+        },
+        false,
+        false,
+    );
+
+    let (bpa, saved_rx, sent_rx) = keyed_node_receiving(
+        Vec::new(),
+        with_roles(&[(
+            Type::Unrecognised(199),
+            Roles::each(Role::Verifier, SecurityServices::CONFIDENTIALITY),
+        )]),
+        inbound,
+    )
+    .await;
+
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    assert!(
+        !stored.bundle.blocks.contains_key(&block),
+        "the block is discarded"
+    );
+    let status = sent_status_report(&sent_rx).await;
+    assert!(status.received.is_some(), "reception asserted");
+    assert_eq!(status.reason, ReasonCode::BlockUnsupported);
+    bpa.shutdown().await;
+}
+
+// Ciphertext that does not authenticate is a failed operation: the block
+// is discarded with every security block associated with it (RFC 9172
+// §5.1.1), the encrypted BIB over it whole.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_block_whose_ciphertext_does_not_authenticate_is_discarded() {
+    let (inbound, block, keys) = with_protected_block(REMOTE, BlockFlags::default(), true, false);
+    let corrupted = with_byte_flipped(&inbound, block);
+
+    let (bpa, saved_rx, _) = keyed_node_receiving(
+        keys,
+        with_roles(&[(
+            Type::Unrecognised(199),
+            Roles::each(Role::Verifier, SecurityServices::CONFIDENTIALITY),
+        )]),
+        corrupted,
+    )
+    .await;
+
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    assert!(
+        !stored.bundle.blocks.contains_key(&block),
+        "the block is discarded"
+    );
+    assert!(
+        stored
+            .bundle
+            .blocks
+            .values()
+            .all(|b| !matches!(b.block_type, Type::BlockIntegrity | Type::BlockSecurity)),
+        "with its security blocks"
+    );
+    bpa.shutdown().await;
+}
+
+// A payload verified for confidentiality is authenticated as it streams,
+// its plaintext discarded, and the bundle is stored as received.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_payload_verified_for_confidentiality_is_stored_as_received() {
+    let (inbound, _, keys) = with_protected_payload(REMOTE, true, true);
+    let source: Eid = "ipn:0.2.1".parse().unwrap();
+
+    let (bpa, saved_rx, _, sent_rx) = keyed_node_receiving_in(
+        vec![keys[1].clone()],
+        with_roles(&[(
+            Type::Payload,
+            Roles::each(Role::Verifier, SecurityServices::CONFIDENTIALITY),
+        )]),
+        inbound.clone(),
+        3,
+    )
+    .await;
+
+    let stored = stored_from(&saved_rx, &source).await;
+    assert_eq!(stored.data, inbound, "stored byte for byte as received");
+    let forwarded = forwarded_from(&sent_rx, &source).await;
+    assert_eq!(forwarded.bundle.primary.id, stored.bundle.primary.id);
+    bpa.shutdown().await;
+}
+
+// A payload that arrives whole in the header pass leaves resident bytes
+// past its data, through its CRC and the breaks; the ciphertext
+// authenticated is the payload's alone.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_payload_verified_for_confidentiality_that_arrives_whole_is_stored_as_received() {
+    let (inbound, _, keys) = with_protected_payload(REMOTE, true, true);
+    let source: Eid = "ipn:0.2.1".parse().unwrap();
+
+    let (bpa, saved_rx, sent_rx) = keyed_node_receiving(
+        vec![keys[1].clone()],
+        with_roles(&[(
+            Type::Payload,
+            Roles::each(Role::Verifier, SecurityServices::CONFIDENTIALITY),
+        )]),
+        inbound.clone(),
+    )
+    .await;
+
+    let stored = stored_from(&saved_rx, &source).await;
+    assert_eq!(stored.data, inbound, "stored byte for byte as received");
+    let forwarded = forwarded_from(&sent_rx, &source).await;
+    assert_eq!(forwarded.bundle.primary.id, stored.bundle.primary.id);
+    bpa.shutdown().await;
+}
+
+// A payload verified for confidentiality without its key deletes the
+// bundle, which cannot lose its payload, "Block unsupported".
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_payload_verified_for_confidentiality_without_its_key_deletes_the_bundle() {
+    let (inbound, _, _) = with_protected_payload(REMOTE, true, true);
+
+    let (bpa, saved_rx, _, sent_rx) = keyed_node_receiving_in(
+        Vec::new(),
+        with_roles(&[(
+            Type::Payload,
+            Roles::each(Role::Verifier, SecurityServices::CONFIDENTIALITY),
+        )]),
+        inbound,
+        3,
+    )
+    .await;
+
+    assert_eq!(
+        deletion_reason(&sent_rx).await,
+        ReasonCode::BlockUnsupported
+    );
+    bpa.shutdown().await;
+    assert_never_stored(&saved_rx, &"ipn:0.2.1".parse().unwrap());
+}
+
+// A payload whose ciphertext does not authenticate as it streams deletes
+// the bundle, "Failed security operation".
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_payload_whose_ciphertext_does_not_authenticate_deletes_the_bundle() {
+    let (inbound, _, keys) = with_protected_crcless_payload(REMOTE, true, true);
+    let corrupted = with_byte_flipped(&inbound, 1);
+
+    let (bpa, saved_rx, _, sent_rx) = keyed_node_receiving_in(
+        vec![keys[1].clone()],
+        with_roles(&[(
+            Type::Payload,
+            Roles::each(Role::Verifier, SecurityServices::CONFIDENTIALITY),
+        )]),
+        corrupted,
+        3,
+    )
+    .await;
+
+    assert_eq!(
+        deletion_reason(&sent_rx).await,
+        ReasonCode::FailedSecurityOperation
+    );
+    // The ciphertext settles as the stream's `Final` arrives and fails the
+    // drain, so nothing is stored; the completed shutdown is the barrier.
+    bpa.shutdown().await;
+    assert_never_stored(&saved_rx, &"ipn:0.2.1".parse().unwrap());
+}
+
+// A payload accepted for confidentiality alone is decrypted as it streams
+// and stored in plaintext without its BCB, the BIB over it staying in
+// plaintext, checked here where the key is held.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_payload_accepted_for_confidentiality_keeps_its_bib() {
+    let (inbound, plaintext, keys) = with_protected_payload(REMOTE, true, true);
+
+    let (bpa, saved_rx, _, _) = keyed_node_receiving_in(
+        keys,
+        with_roles(&[(
+            Type::Payload,
+            Roles::each(Role::Acceptor, SecurityServices::CONFIDENTIALITY),
+        )]),
+        inbound,
+        3,
+    )
+    .await;
+
+    let stored = stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
+    let payload = &stored.bundle.blocks[&1];
+    assert_eq!(
+        payload.payload(&stored.data),
+        Some(plaintext.as_slice()),
+        "the payload is stored in plaintext"
+    );
+    assert!(payload.bcb.is_none(), "without its BCB");
+    let BibCoverage::Some(bib) = payload.bib else {
+        panic!("the BIB over it stays");
+    };
+    assert!(stored.bundle.blocks[&bib].bcb.is_none(), "in plaintext");
+    bpa.shutdown().await;
+}
+
+// The BIB over a block decrypted here is checked in plaintext and stays;
+// without the signing key, the designated verification fails, "Block
+// unsupported".
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn an_acceptor_of_confidentiality_may_verify_integrity_too() {
+    let roles = Roles {
+        confidentiality: Some(Role::Acceptor),
+        integrity: Some(Role::Verifier),
+    };
+    let flags = BlockFlags {
+        report_on_failure: true,
+        ..BlockFlags::default()
+    };
+
+    let (inbound, block, keys) = with_protected_block(REMOTE, flags.clone(), true, false);
+    let (bpa, saved_rx, _) = keyed_node_receiving(
+        keys,
+        with_roles(&[(Type::Unrecognised(199), roles)]),
+        inbound,
+    )
+    .await;
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let accepted = &stored.bundle.blocks[&block];
+    assert!(
+        accepted.bcb.is_none() && matches!(accepted.bib, BibCoverage::Some(_)),
+        "decrypted, verified, the BIB staying"
+    );
+    bpa.shutdown().await;
+
+    let (inbound, block, keys) = with_protected_block(REMOTE, flags, true, false);
+    let (bpa, saved_rx, sent_rx) = keyed_node_receiving(
+        vec![keys[1].clone()],
+        with_roles(&[(Type::Unrecognised(199), roles)]),
+        inbound,
+    )
+    .await;
+    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    assert!(
+        !stored.bundle.blocks.contains_key(&block),
+        "unverifiable without the signing key, the block is discarded"
+    );
+    let status = sent_status_report(&sent_rx).await;
+    assert_eq!(status.reason, ReasonCode::BlockUnsupported);
+    bpa.shutdown().await;
+}
+
+// A fragment's payload is verified after reassembly too: a Classifier's
+// designation of it is ignored, and a fragment whose payload this node
+// could not verify is stored as received rather than deleted.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_relay_leaves_a_designated_fragment_payload_as_received() {
+    let (inbound, _, _) = with_protected_payload(REMOTE, true, true);
+    let fragment = as_fragment(inbound);
+
+    let (bpa, saved_rx, _) =
+        keyed_node_receiving(Vec::new(), verifying(&[Type::Payload]), fragment.clone()).await;
+    let stored = stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
+    assert_eq!(stored.data, fragment, "stored byte for byte as received");
+    bpa.shutdown().await;
+}
+
+// RFC 9171 §5.6 Step 4: without the key for the payload's BCB or BIB, the
+// payload, which the bundle cannot lose, deletes the bundle as "Block
+// unsupported" before anything is stored.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_local_destination_without_the_payloads_key_deletes_the_bundle() {
+    let source: Eid = "ipn:0.2.1".parse().unwrap();
+    for segments in [1, 3] {
+        // The signing key alone, then the encryption key alone.
+        for (signed, encrypted, held) in [(false, true, 0), (true, false, 1)] {
+            let case = format!("{segments} segments, signed {signed}, encrypted {encrypted}");
+            let (inbound, _, keys) = with_protected_payload(LOCAL, signed, encrypted);
+            let (bpa, saved_rx, _, sent_rx) =
+                keyed_node_receiving_in(vec![keys[held].clone()], None, inbound, segments).await;
+            assert_eq!(
+                deletion_reason(&sent_rx).await,
+                ReasonCode::BlockUnsupported,
+                "{case}"
+            );
+            bpa.shutdown().await;
+            assert!(
+                saved_rx
+                    .drain()
+                    .all(|data| parse(data).unwrap().bundle.primary.id.source != source),
+                "{case}: nothing is stored for the deleted bundle"
+            );
+        }
+    }
+}
+
+// RFC 9172 §5.1.1: a payload tampered with in transit, or whose BIB is
+// checked under another key, deletes the bundle as "Failed security
+// operation"; the verdict fails the drain before its end, so none is stored.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_local_destination_deletes_a_payload_that_fails_its_check() {
+    let source: Eid = "ipn:0.2.1".parse().unwrap();
+    for segments in [1, 3] {
+        for (signed, encrypted, tamper) in [
+            (false, true, true),
+            (true, false, true),
+            (true, false, false),
+            (true, true, false),
+        ] {
+            let case = format!(
+                "{segments} segments, signed {signed}, encrypted {encrypted}, tampered {tamper}"
+            );
+            let (inbound, _, mut keys) = with_protected_crcless_payload(LOCAL, signed, encrypted);
+            let inbound = if tamper {
+                let parsed = parse(inbound.clone()).unwrap();
+                let data = parsed.bundle.blocks[&1].payload_range();
+                let mut tampered = inbound.to_vec();
+                tampered[usize::try_from(data.start).unwrap() + 100] ^= 0xFF;
+                Bytes::from(tampered)
+            } else {
+                keys[0] = generated_keys().0;
+                inbound
+            };
+            let (bpa, saved_rx, _, sent_rx) =
+                keyed_node_receiving_in(keys, None, inbound, segments).await;
+            assert_eq!(
+                deletion_reason(&sent_rx).await,
+                ReasonCode::FailedSecurityOperation,
+                "{case}"
+            );
+            bpa.shutdown().await;
+            assert_never_stored(&saved_rx, &source);
+        }
+    }
+}
+
+// A bundle whose source signed then encrypted its payload, as
+// `with_protected_payload` does, and whose previous node encrypted its
+// Previous Node block under `previous_node_scope`: the bundle and the keys.
+#[cfg(feature = "rfc9173")]
+fn with_protected_payload_and_previous_node(previous_node_scope: ScopeFlags) -> (Bytes, Vec<Key>) {
+    let source: Eid = "ipn:0.2.1".parse().unwrap();
+    let previous: Eid = "ipn:0.2.0".parse().unwrap();
+    let plaintext: Vec<u8> = (0..6144u32).map(|i| (i % 239) as u8).collect();
+    let (_, data) = Builder::new(source.clone(), LOCAL.parse().unwrap())
+        .with_flags(Flags {
+            delete_report_requested: true,
+            ..Default::default()
+        })
+        .add_extension_block(Type::PreviousNode)
+        .unwrap()
+        .build(emit(&previous).0.into())
+        .with_payload(plaintext.as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+    let (sign_key, enc_key) = generated_keys();
+    let parsed = parse(Bytes::from(data)).unwrap();
+    let mut signer = Signer::new(&parsed.bundle, &parsed.data);
+    signer
+        .sign_block(
+            1,
+            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            source.clone(),
+            &sign_key,
+        )
+        .unwrap();
+    let signed = parse(Bytes::from(signer.rebuild().unwrap())).unwrap();
+    let mut encryptor = Encryptor::new(&signed.bundle, &signed.data);
+    encryptor
+        .encrypt_block(
+            1,
+            EncryptContext::AES_GCM(ScopeFlags::default()),
+            source,
+            &enc_key,
+        )
+        .unwrap();
+    let encrypted = parse(Bytes::from(encryptor.rebuild().unwrap())).unwrap();
+    let previous_node = *encrypted
+        .bundle
+        .blocks
+        .iter()
+        .find(|(_, b)| b.block_type == Type::PreviousNode)
+        .expect("the Previous Node is present")
+        .0;
+    let mut encryptor = Encryptor::new(&encrypted.bundle, &encrypted.data);
+    encryptor
+        .encrypt_block(
+            previous_node,
+            EncryptContext::AES_GCM(previous_node_scope),
+            previous,
+            &enc_key,
+        )
+        .unwrap();
+    let data = encryptor.rebuild().unwrap();
+    (Bytes::from(data), vec![sign_key, enc_key])
+}
+
+// A bundle from ipn:0.2.1 to node 1 whose source signed an extension block
+// of type 199 and its 6 KiB payload into one BIB, in plaintext: the bundle,
+// the block's number and the keys.
+#[cfg(feature = "rfc9173")]
+fn with_block_signed_with_the_payload() -> (Bytes, u64, Vec<Key>) {
+    let source: Eid = "ipn:0.2.1".parse().unwrap();
+    let plaintext: Vec<u8> = (0..6144u32).map(|i| (i % 239) as u8).collect();
+    let (built, data) = Builder::new(source.clone(), LOCAL.parse().unwrap())
+        .add_extension_block(Type::Unrecognised(199))
+        .unwrap()
+        .build(b"signed".as_slice().into())
+        .with_payload(plaintext.as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+    let block = *built
+        .blocks
+        .iter()
+        .find(|(_, b)| b.block_type == Type::Unrecognised(199))
+        .expect("the block is present")
+        .0;
+    let (sign_key, enc_key) = generated_keys();
+    // Without the security header in scope, the results share one BIB.
+    let scope = ScopeFlags {
+        include_security_header: false,
+        ..ScopeFlags::default()
+    };
+    let mut signing = Signer::new(&built, &data);
+    for n in [block, 1] {
+        signing
+            .sign_block(
+                n,
+                signer::Context::HMAC_SHA2(scope.clone()),
+                source.clone(),
+                &sign_key,
+            )
+            .expect("sign the target");
+    }
+    (
+        Bytes::from(signing.rebuild().expect("rebuild signed")),
+        block,
+        vec![sign_key, enc_key],
+    )
+}
+
+// A BIB over a block and the payload is accepted whole or in segments,
+// though the header pass holds only a prefix of a segmented payload.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_local_destination_accepts_a_block_signed_with_the_payload() {
+    for segments in [1, 3] {
+        let (inbound, block, keys) = with_block_signed_with_the_payload();
+        let (bpa, saved_rx, _, _) = keyed_node_receiving_in(keys, None, inbound, segments).await;
+        let stored = stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
+        assert!(stored.bibs.is_empty(), "{segments} segments");
+        assert_eq!(
+            stored.bundle.blocks[&block].payload(&stored.data),
+            Some(b"signed".as_slice()),
+            "{segments} segments"
+        );
+        bpa.shutdown().await;
+    }
+}
+
+// The gate decrypts the BIB over the payload as the payload's acceptor, and
+// checks it against the plaintext all the same: a BIB that fails under
+// another key deletes the bundle.
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_local_destination_checks_a_payload_bib_the_gate_decrypted() {
+    let source: Eid = "ipn:0.2.1".parse().unwrap();
+    for segments in [1, 3] {
+        let (inbound, keys) = with_protected_payload_and_previous_node(ScopeFlags::default());
+        let (bpa, saved_rx, _, _) = keyed_node_receiving_in(keys, None, inbound, segments).await;
+        let stored = stored_from(&saved_rx, &source).await;
+        assert!(
+            stored.bcbs.is_empty() && stored.bibs.is_empty(),
+            "{segments} segments: every operation is accepted"
+        );
+        bpa.shutdown().await;
+
+        let (inbound, mut keys) = with_protected_payload_and_previous_node(ScopeFlags::default());
+        keys[0] = generated_keys().0;
+        let (bpa, saved_rx, _, sent_rx) =
+            keyed_node_receiving_in(keys, None, inbound, segments).await;
+        assert_eq!(
+            deletion_reason(&sent_rx).await,
+            ReasonCode::FailedSecurityOperation,
+            "{segments} segments"
+        );
+        bpa.shutdown().await;
+        assert_never_stored(&saved_rx, &source);
+    }
+}
+
+// Fragments, whose security is processed after reassembly (RFC 9172 §5.2).
+
+// `data` as fragment 0 of a bundle of 1 MiB, every block as it is.
+#[cfg(feature = "rfc9173")]
+fn as_fragment(data: Bytes) -> Bytes {
+    let parsed = parse(data).unwrap();
+    let mut editor = Editor::new(&parsed.bundle, &parsed.data);
+    editor
+        .set_fragment_info(Some(FragmentInfo {
+            offset: 0,
+            total_adu_length: 1 << 20,
+        }))
+        .expect("set the fragment info");
+    let chunks = editor.rebuild().expect("rebuild the fragment");
+    Chunk::flatten_bytes(chunks, parsed.data)
 }
