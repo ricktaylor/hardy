@@ -28,7 +28,7 @@ The §-sections, in execution order:
 | B6 | resolve residual "maybe" coverage | no | finalised coverage, once every encrypted BIB is accounted for |
 | C8 | decrypt the blocks the consumer accepts, the per-hop blocks at a receiver | yes | plaintext block bodies in the cache (or NoKey / decrypt-failed) |
 | C7 | verify every BIB | yes | the integrity of each covered block |
-| D | decode the per-hop blocks §C8 decrypted | reads the cache | their values (in the consumer) |
+| D | decode the per-hop blocks §C8 decrypted | reads the cache | their values, beside those the parse decoded (`PerHopFields::decode`, in the consumer) |
 | E | apply rewrites | yes | the rewritten wire bytes |
 
 The letters are stage *names*, not a strict numeric sequence — the numbering is historical (from the original step list), which is why `C8` runs before `C7`.
@@ -51,7 +51,7 @@ Verification (§C7) reads plaintext recovered earlier: encrypted BIB bodies from
 
 ### Extension-field decode (§D)
 
-A Previous Node, Bundle Age or Hop Count block's data is wire truth as far as RFC 9171 §4.4 defines it, so the parse decodes the plaintext ones into `Parsed::per_hop` beside the `Bundle`, and rejects data that does not decode. What the values mean, the hop limit, the expiry, the previous node to reflect to, is the consumer's; so is decoding a block §C8 decrypted, since the parse holds only ciphertext for it. `PerHopFields::decode`, the parse's decoder, decodes the plaintext.
+A Previous Node, Bundle Age or Hop Count block's data is wire truth as far as RFC 9171 §4.4 defines it, so the parse decodes the plaintext ones once, into `Parsed::per_hop` beside the `Bundle`, and rejects data that does not decode. What the values mean, the hop limit, the expiry, the previous node to reflect to, is the consumer's; so is decoding a block §C8 decrypted, with the same decoder (`PerHopFields::decode`), since the parse holds only ciphertext for it.
 
 ### The keyless / keyed seam
 
