@@ -10,22 +10,23 @@
 use std::collections::{HashMap, HashSet};
 
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
+use bytes::Bytes;
 use hardy_bpv7::{
-    block,
+    block::{Block, Type},
     bpsec::{
         self, Role, Roles, SecurityService, SecurityServices,
-        checks::{self, Checked},
+        checks::{Checked, Facts},
         edit::BPSecEditor,
         key::{KeySet, KeySource},
     },
     editor::{self, Chunk, Editor},
     eid::Eid,
-    parse,
+    parse::{Parsed, parse},
 };
 // The CBOR byte-string wrapper is aliased beside `bytes::Bytes`.
 use hardy_cbor::{
     decode::skip_value,
-    encode::{Bytes, Encoder, emit_array},
+    encode::{Bytes as CborBytes, Encoder, emit_array},
 };
 use rand::{TryRng, rngs::SysRng};
 
@@ -40,7 +41,7 @@ pub fn make_block(block_type: u64, block_number: u64, flags: u64, payload: &[u8]
         a.emit(&block_number);
         a.emit(&flags);
         a.emit(&0u64); // CRC type: none
-        a.emit(&Bytes(payload));
+        a.emit(&CborBytes(payload));
     })
 }
 
@@ -91,39 +92,34 @@ pub fn rand_k(len: usize) -> String {
     BASE64_URL_SAFE_NO_PAD.encode(buf)
 }
 
-// The bundle as its destination reads it: every block's encryption removed
-// with `keys`, as `BPSecEditor::remove_encryption` removes it (with the
-// encrypted BIB coupled to the block), and re-parsed, so every BIB is
-// plaintext. Block numbers are kept. The encrypted BIBs go first, each with
-// the targets coupled to it, since the parse reads a Previous Node or
-// Bundle Age block, which no valid bundle has under an encrypted BIB, as
-// covered by none. Fails on the first block the keys do not decrypt.
-pub fn accept_all(parsed: &parse::Parsed, keys: &KeySet) -> Result<parse::Parsed, editor::Error> {
+// Removes every encryption as the destination does, keeping block numbers,
+// and fails on a block the keys cannot decrypt. Encrypted BIBs go first: the
+// parse reads a Previous Node or Bundle Age block under one as uncovered.
+pub fn accept_all(parsed: &Parsed, keys: &KeySet) -> Result<Parsed, editor::Error> {
     let (bibs, targets): (Vec<u64>, Vec<u64>) = parsed
         .bundle
         .blocks
         .iter()
         .filter(|(_, b)| b.bcb.is_some())
         .map(|(&n, _)| n)
-        .partition(|n| parsed.bundle.blocks[n].block_type == block::Type::BlockIntegrity);
+        .partition(|n| parsed.bundle.blocks[n].block_type == Type::BlockIntegrity);
     let mut editor = Editor::new(&parsed.bundle, &parsed.data).with_key_source(keys);
     for n in bibs.into_iter().chain(targets) {
-        editor = match editor.remove_encryption(n) {
-            Ok(editor) => editor,
+        match editor.remove_encryption(n) {
             // Taken with an earlier block's coupled BIB.
-            Err((editor, editor::Error::NotEncrypted)) => editor,
-            Err((_, e)) => return Err(e),
-        };
+            Ok(()) | Err(editor::Error::NotEncrypted) => {}
+            Err(e) => return Err(e),
+        }
     }
     let data = Chunk::flatten_bytes(editor.rebuild()?, parsed.data.clone());
-    Ok(parse::parse(data)?)
+    Ok(parse(data)?)
 }
 
 // Checks every BIB operation in `data`, a complete bundle, with `keys` over a
 // fresh parse: a failed check is an error, as for a strict caller, and a
 // deferred one panics.
 pub fn verify_all_bibs(data: &[u8], keys: &KeySet) -> Result<(), hardy_bpv7::Error> {
-    let facts = parse::parse(::bytes::Bytes::copy_from_slice(data))?.check(
+    let facts = parse(Bytes::copy_from_slice(data))?.check(
         keys,
         &HashMap::new(),
         Roles::each(Role::Verifier, SecurityServices::INTEGRITY),
@@ -144,13 +140,13 @@ pub fn verify_all_bibs(data: &[u8], keys: &KeySet) -> Result<(), hardy_bpv7::Err
 
 // The per-hop blocks a receiving node accepts (RFC 9171 §5.4): every
 // Previous Node, Bundle Age and Hop Count block.
-pub fn per_hop_blocks(blocks: &HashMap<u64, block::Block>) -> HashSet<u64> {
+pub fn per_hop_blocks(blocks: &HashMap<u64, Block>) -> HashSet<u64> {
     blocks
         .iter()
         .filter(|(_, b)| {
             matches!(
                 b.block_type,
-                block::Type::PreviousNode | block::Type::BundleAge | block::Type::HopCount
+                Type::PreviousNode | Type::BundleAge | Type::HopCount
             )
         })
         .map(|(&n, _)| n)
@@ -161,10 +157,10 @@ pub fn per_hop_blocks(blocks: &HashMap<u64, block::Block>) -> HashSet<u64> {
 // per-hop blocks and `acceptors` accepted, both services, and every other
 // readable BIB operation verified, one `Facts`.
 pub fn verify_as_receiver(
-    parsed: &mut parse::Parsed,
+    parsed: &mut Parsed,
     keys: &dyn KeySource,
     acceptors: &HashSet<u64>,
-) -> Result<checks::Facts, hardy_bpv7::Error> {
+) -> Result<Facts, hardy_bpv7::Error> {
     let mut blocks = per_hop_blocks(&parsed.bundle.blocks);
     blocks.extend(acceptors.iter().copied());
     let roles: HashMap<u64, Roles> = blocks

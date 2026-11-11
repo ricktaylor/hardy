@@ -6,19 +6,21 @@ use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
 use hardy_bpv7::{
-    block,
+    block::{self, Block},
     bpsec::{
         self, Role, Roles, SecurityService, SecurityServices,
-        checks::{self, Checked},
+        checks::{Checked, Facts},
         edit::BPSecEditor,
-        encryptor, key,
+        encryptor::{self, Encryptor},
+        key::{self, EncAlgorithm, Key, KeySet, KeySource, Operation},
         rfc9173::ScopeFlags,
-        signer,
+        signer::{self, Signer},
     },
     bundle,
-    editor::{Chunk, Editor},
+    editor::{self, Chunk, Editor},
     eid::Eid,
-    parse, rewrite,
+    parse::{self, Parsed, parse},
+    rewrite::apply_rewrites,
 };
 use rand::{TryRng, rngs::SysRng};
 
@@ -120,8 +122,9 @@ fn pics_1_1_duplicate_bcb_on_payload_must_fail() {
     let parsed =
         parse::parse(Bytes::copy_from_slice(&incoming)).expect("Failed to parse incoming bundle");
 
+    let mut encryptor = Encryptor::new(&parsed.bundle, &incoming);
     // MUST FAIL: bundle already includes a BCB with target payload
-    let Err((_, err)) = encryptor::Encryptor::new(&parsed.bundle, &incoming).encrypt_block(
+    let Err(err) = encryptor.encrypt_block(
         1,
         encryptor::Context::AES_GCM(ScopeFlags::default()),
         "ipn:2.1".parse().unwrap(),
@@ -150,8 +153,9 @@ fn pics_1_2_duplicate_bib_on_payload_must_fail() {
     let parsed =
         parse::parse(Bytes::copy_from_slice(&incoming)).expect("Failed to parse incoming bundle");
 
+    let mut signer = Signer::new(&parsed.bundle, &incoming);
     // MUST FAIL: bundle already includes a BIB with target payload
-    let Err((_, err)) = signer::Signer::new(&parsed.bundle, &incoming).sign_block(
+    let Err(err) = signer.sign_block(
         1,
         signer::Context::HMAC_SHA2(ScopeFlags::default()),
         "ipn:2.1".parse().unwrap(),
@@ -177,28 +181,26 @@ const PICS_2_1_INCOMING: [u8; 79] = hex_literal::hex!(
 fn sign_payload_and_bundle_age(scope: ScopeFlags, sign_key: &key::Key) -> Box<[u8]> {
     let src: Eid = "ipn:3.1".parse().unwrap();
     let parsed = parse::parse(Bytes::copy_from_slice(&PICS_2_1_INCOMING)).expect("Failed to parse");
-    signer::Signer::new(&parsed.bundle, &PICS_2_1_INCOMING)
+    let mut signer = Signer::new(&parsed.bundle, &PICS_2_1_INCOMING);
+    signer
         .sign_block(
             1,
             signer::Context::HMAC_SHA2(scope.clone()),
             src.clone(),
             sign_key,
         )
-        .map_err(|(_, e)| e)
-        .unwrap()
+        .unwrap();
+    signer
         .sign_block(2, signer::Context::HMAC_SHA2(scope), src, sign_key)
-        .map_err(|(_, e)| e)
-        .unwrap()
-        .rebuild()
-        .unwrap()
+        .unwrap();
+    signer.rebuild().unwrap()
 }
 
 // Parse `bytes`, verify every BIB with `key`, and return each BIB's
 // targets, keyed by BIB block number.
 fn verified_bib_targets(bytes: &[u8], key: &key::Key) -> HashMap<u64, HashSet<u64>> {
-    let parse::Parsed { data, bibs, .. } =
-        parse::parse(Bytes::copy_from_slice(bytes)).expect("Failed to parse");
-    verify_all_bibs(&data, &key::KeySet::new(vec![key.clone()])).expect("every BIB verifies");
+    let Parsed { data, bibs, .. } = parse(Bytes::copy_from_slice(bytes)).expect("Failed to parse");
+    verify_all_bibs(&data, &KeySet::new(vec![key.clone()])).expect("every BIB verifies");
     bibs.iter()
         .map(|(bib, opset)| (*bib, opset.operations().keys().copied().collect()))
         .collect()
@@ -261,18 +263,18 @@ fn pics_2_1_received_shared_default_scope_bib_verifies() {
 #[test]
 fn pics_2_1_source_signs_the_payload_as_the_interop_vector() {
     let parsed = parse::parse(Bytes::copy_from_slice(&PICS_2_1_INCOMING)).expect("Failed to parse");
-    let signed = signer::Signer::new(&parsed.bundle, &PICS_2_1_INCOMING)
+    let mut signer = Signer::new(&parsed.bundle, &PICS_2_1_INCOMING);
+    let key = integrity_key();
+    signer
         .sign_block(
             1,
             signer::Context::HMAC_SHA2(ScopeFlags::default()),
             "ipn:3.1".parse().unwrap(),
-            &integrity_key(),
+            &key,
         )
-        .map_err(|(_, e)| e)
-        .unwrap()
-        .rebuild()
         .unwrap();
-    assert_bundles_equivalent(&signed, &PAYLOAD_SIGNED);
+    let bytes = signer.rebuild().unwrap();
+    assert_bundles_equivalent(&bytes, &PAYLOAD_SIGNED);
 }
 
 #[test]
@@ -293,13 +295,10 @@ fn pics_2_2_acceptor_verify_and_remove_bib() {
 
     let parsed = parse::parse(Bytes::copy_from_slice(&incoming)).unwrap();
 
-    let result = Editor::new(&parsed.bundle, &incoming)
-        .remove_integrity(1)
-        .map_err(|(_, e)| e)
-        .unwrap()
-        .remove_integrity(2)
-        .map_err(|(_, e)| e)
-        .unwrap()
+    let mut editor = Editor::new(&parsed.bundle, &incoming);
+    editor.remove_integrity(1).unwrap();
+    editor.remove_integrity(2).unwrap();
+    let result = editor
         .rebuild()
         .map(|c| Chunk::flatten(c, &incoming))
         .unwrap();
@@ -327,27 +326,26 @@ fn pics_2_3_source_encrypt_payload_and_bundle_age() {
     let src: Eid = "ipn:3.1".parse().unwrap();
     let parsed = parse::parse(Bytes::copy_from_slice(&incoming)).expect("Failed to parse");
 
-    let encrypted = encryptor::Encryptor::new(&parsed.bundle, &incoming)
+    let mut encryptor = Encryptor::new(&parsed.bundle, &incoming);
+    encryptor
         .encrypt_block(
             1,
             encryptor::Context::AES_GCM(ScopeFlags::default()),
             src.clone(),
             &enc_key,
         )
-        .map_err(|(_, e)| e)
-        .unwrap()
+        .unwrap();
+    encryptor
         .encrypt_block(
             2,
             encryptor::Context::AES_GCM(ScopeFlags::default()),
             src,
             &enc_key,
         )
-        .map_err(|(_, e)| e)
-        .unwrap()
-        .rebuild()
         .unwrap();
+    let bytes = encryptor.rebuild().unwrap();
 
-    assert_bundles_equivalent(&encrypted, &outgoing);
+    assert_bundles_equivalent(&bytes, &outgoing);
 }
 
 #[test]
@@ -369,8 +367,8 @@ fn pics_2_4_acceptor_decrypt_and_remove_bcb() {
     let parsed = parse::parse(Bytes::copy_from_slice(&incoming)).unwrap();
 
     let mut editor = Editor::new(&parsed.bundle, &parsed.data).with_key_source(&keys);
-    editor = editor.remove_encryption(1).map_err(|(_, e)| e).unwrap();
-    editor = editor.remove_encryption(2).map_err(|(_, e)| e).unwrap();
+    editor.remove_encryption(1).unwrap();
+    editor.remove_encryption(2).unwrap();
     let result = editor
         .rebuild()
         .map(|c| Chunk::flatten(c, &parsed.data))
@@ -409,62 +407,50 @@ fn pics_2_5_source_sign_then_encrypt_both() {
 
     let parsed = parse::parse(Bytes::copy_from_slice(&incoming)).unwrap();
 
-    let signed = signer::Signer::new(&parsed.bundle, &incoming)
+    let mut signer = Signer::new(&parsed.bundle, &incoming);
+    signer
         .sign_block(
             1,
             signer::Context::HMAC_SHA2(ScopeFlags::default()),
             src.clone(),
             &sign_key,
         )
-        .map_err(|(_, e)| e)
-        .unwrap()
+        .unwrap();
+    signer
         .sign_block(
             2,
             signer::Context::HMAC_SHA2(ScopeFlags::default()),
             src.clone(),
             &sign_key,
         )
-        .map_err(|(_, e)| e)
-        .unwrap()
-        .rebuild()
         .unwrap();
+    let bytes = signer.rebuild().unwrap();
 
-    let parsed_signed = parse::parse(Bytes::copy_from_slice(&signed)).unwrap();
+    let parsed_signed = parse::parse(Bytes::copy_from_slice(&bytes)).unwrap();
 
-    let encrypted = encryptor::Encryptor::new(&parsed_signed.bundle, &signed)
+    let mut encryptor = Encryptor::new(&parsed_signed.bundle, &bytes);
+    encryptor
         .encrypt_block(
             1,
             encryptor::Context::AES_GCM(flags.clone()),
             src.clone(),
             &enc_key,
         )
-        .map_err(|(_, e)| e)
-        .unwrap()
-        .encrypt_block(2, encryptor::Context::AES_GCM(flags), src, &enc_key)
-        .map_err(|(_, e)| e)
-        .unwrap()
-        .rebuild()
         .unwrap();
+    encryptor
+        .encrypt_block(2, encryptor::Context::AES_GCM(flags), src, &enc_key)
+        .unwrap();
+    let bytes = encryptor.rebuild().unwrap();
 
-    assert_bundles_equivalent(&encrypted, &outgoing);
+    assert_bundles_equivalent(&bytes, &outgoing);
 }
 
-// The PICS 2.6 and 2.8 vectors sign and then encrypt a Bundle Age block
-// (block 2) together with the payload: an integrity operation on a per-hop
-// block inside an encrypted BIB, which no valid bundle carries, and which
-// the next node cannot accept. Hardy's receiver's pass, accepting the
-// payload as the bundle's destination does, reads the BIB under the
-// payload's source's BCB and records the operation conflicting, for the
-// caller's floor, which deletes a bundle without a creation time for it,
-// since it cannot do without the block; a per-hop acceptor alone reads no
-// BIB on the Bundle Age's account. The PICS item itself, an acceptor that
-// decrypts and then verifies, is exercised through the primitives that
-// pass is built from: the encryption of every block removed as the bundle's
-// destination removes it, then every BIB verified over the plaintext.
-// Returns the structural parse, for the caller's own acceptance.
-fn acceptor_decrypts_then_verifies(incoming: &[u8], keys: &key::KeySet) -> parse::Parsed {
-    let mut received = parse::parse(Bytes::copy_from_slice(incoming)).expect("structural parse");
-    let facts = verify_as_receiver(&mut received, keys, &HashSet::from([1]))
+// The PICS 2.6 and 2.8 vectors put a BIB over the Bundle Age block under a
+// BCB, which the receiver's pass finds conflicting, so the item's acceptor is
+// exercised through its primitives: decrypt every block, then verify the BIBs.
+fn acceptor_decrypts_then_verifies(incoming: &[u8], keys: &KeySet) -> Parsed {
+    let mut parsed = parse(Bytes::copy_from_slice(incoming)).expect("structural parse");
+    let facts = verify_as_receiver(&mut parsed, keys, &HashSet::from([1]))
         .expect("the receiver's pass records the operation");
     assert_eq!(
         found_targets(&facts, Checked::Conflicting),
@@ -472,12 +458,10 @@ fn acceptor_decrypts_then_verifies(incoming: &[u8], keys: &key::KeySet) -> parse
         "the receiver's pass finds the encrypted BIB over the Bundle Age conflicting"
     );
 
-    let parsed = parse::parse(Bytes::copy_from_slice(incoming)).expect("structural parse");
-    // The encrypted BIBs go first, each taking the encryption of its targets
-    // with it, all or none: the parse marks no Bundle Age `Maybe`, so the one
-    // this invalid combination puts under an encrypted BIB reads as covered
-    // by none, and decrypted alone it would regain the CRC its BCB's context
-    // removed, which the BIB's check then refuses.
+    let parsed = parse(Bytes::copy_from_slice(incoming)).expect("structural parse");
+    // The encrypted BIBs go first, taking their targets' encryption with them:
+    // the Bundle Age under one reads as covered by none, and decrypted alone it
+    // would regain the CRC its BCB removed, which the BIB's check refuses.
     let (bibs, targets): (Vec<u64>, Vec<u64>) = parsed
         .bundle
         .blocks
@@ -487,23 +471,19 @@ fn acceptor_decrypts_then_verifies(incoming: &[u8], keys: &key::KeySet) -> parse
         .partition(|n| parsed.bundle.blocks[n].block_type == block::Type::BlockIntegrity);
     let mut editor = Editor::new(&parsed.bundle, &parsed.data).with_key_source(keys);
     for n in bibs.into_iter().chain(targets) {
-        editor = match editor.remove_encryption(n) {
-            Ok(editor) => editor,
+        match editor.remove_encryption(n) {
             // Taken with an earlier block's coupled BIB.
-            Err((editor, hardy_bpv7::editor::Error::NotEncrypted)) => editor,
-            Err((_, e)) => panic!("block {n} decrypts: {e}"),
-        };
+            Ok(()) | Err(editor::Error::NotEncrypted) => {}
+            Err(e) => panic!("block {n} decrypts: {e}"),
+        }
     }
-    let accepted = editor
+    let copy = editor
         .rebuild()
         .map(|chunks| Chunk::flatten_bytes(chunks, parsed.data.clone()))
         .expect("the accepted bundle rebuilds");
-    let accepted = parse::parse(accepted).expect("the accepted bundle parses");
-    assert!(
-        accepted.bcbs.is_empty(),
-        "the destination decrypts every block"
-    );
-    verify_all_bibs(&accepted.data, keys).expect("every BIB verifies over the plaintext");
+    let copy = parse(copy).expect("the accepted bundle parses");
+    assert!(copy.bcbs.is_empty(), "the destination decrypts every block");
+    verify_all_bibs(&copy.data, keys).expect("every BIB verifies over the plaintext");
     parsed
 }
 
@@ -545,11 +525,8 @@ fn pics_2_6_acceptor_decrypt_then_verify_both() {
         .map(|(&n, _)| n)
         .collect();
     let mut editor = Editor::new(&raw, &data).with_key_source(&all_keys);
-    editor = editor.remove_encryption(1).map_err(|(_, e)| e).unwrap();
-    let (editor, _) = editor
-        .remove_blocks(&bpsec_blocks)
-        .map_err(|(_, e)| e)
-        .unwrap();
+    editor.remove_encryption(1).unwrap();
+    let _ = editor.remove_blocks(&bpsec_blocks).unwrap();
     let result = editor.rebuild().map(|c| Chunk::flatten(c, &data)).unwrap();
 
     assert_bundles_equivalent(&result, &outgoing);
@@ -585,54 +562,50 @@ fn pics_2_7_source_interleaved_sign_encrypt() {
     };
     let parsed = parse::parse(Bytes::copy_from_slice(&incoming)).unwrap();
 
-    let step1 = signer::Signer::new(&parsed.bundle, &incoming)
+    let mut signer = Signer::new(&parsed.bundle, &incoming);
+    signer
         .sign_block(
             1,
             signer::Context::HMAC_SHA2(ScopeFlags::default()),
             src.clone(),
             &sign_key,
         )
-        .map_err(|(_, e)| e)
-        .unwrap()
-        .rebuild()
         .unwrap();
+    let step1 = signer.rebuild().unwrap();
 
     let p1 = parse::parse(Bytes::copy_from_slice(&step1)).unwrap();
 
-    let step2 = encryptor::Encryptor::new(&p1.bundle, &step1)
+    let mut encryptor = Encryptor::new(&p1.bundle, &step1);
+    encryptor
         .encrypt_block(
             1,
             encryptor::Context::AES_GCM(flags.clone()),
             src.clone(),
             &enc_key,
         )
-        .map_err(|(_, e)| e)
-        .unwrap()
-        .rebuild()
         .unwrap();
+    let step2 = encryptor.rebuild().unwrap();
 
     let p2 = parse::parse(Bytes::copy_from_slice(&step2)).unwrap();
 
-    let step3 = signer::Signer::new(&p2.bundle, &step2)
+    let mut signer = Signer::new(&p2.bundle, &step2);
+    signer
         .sign_block(
             2,
             signer::Context::HMAC_SHA2(ScopeFlags::default()),
             src.clone(),
             &sign_key,
         )
-        .map_err(|(_, e)| e)
-        .unwrap()
-        .rebuild()
         .unwrap();
+    let step3 = signer.rebuild().unwrap();
 
     let p3 = parse::parse(Bytes::copy_from_slice(&step3)).unwrap();
 
-    let step4 = encryptor::Encryptor::new(&p3.bundle, &step3)
+    let mut encryptor = Encryptor::new(&p3.bundle, &step3);
+    encryptor
         .encrypt_block(2, encryptor::Context::AES_GCM(flags), src, &enc_key)
-        .map_err(|(_, e)| e)
-        .unwrap()
-        .rebuild()
         .unwrap();
+    let step4 = encryptor.rebuild().unwrap();
 
     assert_bundles_equivalent(&step4, &outgoing);
 }
@@ -676,12 +649,9 @@ fn pics_2_8_acceptor_decrypt_and_verify_interleaved() {
         .map(|(&n, _)| n)
         .collect();
     let mut editor = Editor::new(&raw, &data).with_key_source(&all_keys);
-    editor = editor.remove_encryption(1).map_err(|(_, e)| e).unwrap();
-    editor = editor.remove_encryption(2).map_err(|(_, e)| e).unwrap();
-    let (editor, _) = editor
-        .remove_blocks(&bpsec_blocks)
-        .map_err(|(_, e)| e)
-        .unwrap();
+    editor.remove_encryption(1).unwrap();
+    editor.remove_encryption(2).unwrap();
+    let _ = editor.remove_blocks(&bpsec_blocks).unwrap();
     let result = editor.rebuild().map(|c| Chunk::flatten(c, &data)).unwrap();
 
     assert_bundles_equivalent(&result, &outgoing);
@@ -706,8 +676,9 @@ fn pics_7_1_bib_cannot_target_bib() {
         .map(|(bn, _)| *bn)
         .expect("No BIB found");
 
+    let mut signer = Signer::new(&parsed.bundle, &incoming);
     // MUST FAIL: a BIB cannot target a BIB
-    let Err((_, err)) = signer::Signer::new(&parsed.bundle, &incoming).sign_block(
+    let Err(err) = signer.sign_block(
         bib_bn,
         signer::Context::HMAC_SHA2(ScopeFlags::default()),
         "ipn:3.1".parse().unwrap(),
@@ -739,8 +710,9 @@ fn pics_7_2_bib_cannot_target_bcb() {
         .map(|(bn, _)| *bn)
         .expect("No BCB found");
 
+    let mut signer = Signer::new(&parsed.bundle, &incoming);
     // MUST FAIL: a BIB cannot target a BCB
-    let Err((_, err)) = signer::Signer::new(&parsed.bundle, &incoming).sign_block(
+    let Err(err) = signer.sign_block(
         bcb_bn,
         signer::Context::HMAC_SHA2(ScopeFlags::default()),
         "ipn:3.1".parse().unwrap(),
@@ -776,8 +748,9 @@ fn pics_14_1_bcb_cannot_target_bcb() {
         .map(|(bn, _)| *bn)
         .expect("No BCB found");
 
+    let mut encryptor = Encryptor::new(&parsed.bundle, &incoming);
     // MUST FAIL: a BCB cannot target a BCB
-    let Err((_, err)) = encryptor::Encryptor::new(&parsed.bundle, &incoming).encrypt_block(
+    let Err(err) = encryptor.encrypt_block(
         bcb_bn,
         encryptor::Context::AES_GCM(ScopeFlags::default()),
         "ipn:3.1".parse().unwrap(),
@@ -803,8 +776,9 @@ fn pics_15_1_bcb_cannot_target_primary() {
     let parsed =
         parse::parse(Bytes::copy_from_slice(&incoming)).expect("Failed to parse incoming bundle");
 
+    let mut encryptor = Encryptor::new(&parsed.bundle, &incoming);
     // MUST FAIL: a BCB cannot target the primary block (block 0)
-    let Err((_, err)) = encryptor::Encryptor::new(&parsed.bundle, &incoming).encrypt_block(
+    let Err(err) = encryptor.encrypt_block(
         0,
         encryptor::Context::AES_GCM(ScopeFlags::default()),
         "ipn:3.1".parse().unwrap(),
@@ -835,8 +809,9 @@ fn pics_16_1_bcb_cannot_target_bib_directly() {
         .map(|(bn, _)| *bn)
         .expect("No BIB found");
 
+    let mut encryptor = Encryptor::new(&parsed.bundle, &incoming);
     // MUST FAIL: a BCB cannot directly target a BIB
-    let Err((_, err)) = encryptor::Encryptor::new(&parsed.bundle, &incoming).encrypt_block(
+    let Err(err) = encryptor.encrypt_block(
         bib_bn,
         encryptor::Context::AES_GCM(ScopeFlags::default()),
         "ipn:3.1".parse().unwrap(),
@@ -885,14 +860,13 @@ fn pics_21_1_bib_split_on_partial_encrypt() {
         include_security_header: false,
         ..ScopeFlags::default()
     };
-    let encrypted = encryptor::Encryptor::new(&parsed.bundle, &incoming)
+    let mut encryptor = Encryptor::new(&parsed.bundle, &incoming);
+    encryptor
         .encrypt_block(1, encryptor::Context::AES_GCM(flags), src, &enc_key)
-        .map_err(|(_, e)| e)
-        .unwrap()
-        .rebuild()
         .unwrap();
+    let bytes = encryptor.rebuild().unwrap();
 
-    assert_bundles_equivalent(&encrypted, &outgoing);
+    assert_bundles_equivalent(&bytes, &outgoing);
 }
 
 // Requirement 22: A BIB MUST NOT be added for a security target that is already
@@ -912,8 +886,9 @@ fn pics_22_1_cannot_sign_encrypted_block() {
     let parsed =
         parse::parse(Bytes::copy_from_slice(&incoming)).expect("Failed to parse incoming bundle");
 
+    let mut signer = Signer::new(&parsed.bundle, &incoming);
     // MUST FAIL: cannot sign a block that is already encrypted
-    let Err((_, err)) = signer::Signer::new(&parsed.bundle, &incoming).sign_block(
+    let Err(err) = signer.sign_block(
         1,
         signer::Context::HMAC_SHA2(ScopeFlags::default()),
         "ipn:3.1".parse().unwrap(),
@@ -944,8 +919,7 @@ fn pics_26_1_tampered_block_flags_must_fail() {
 
     // Structural parse succeeds; the tampered payload flags only surface when
     // the BIB is verified.
-    let mut parsed =
-        parse::parse(Bytes::copy_from_slice(&incoming)).expect("structural parse succeeds");
+    let mut parsed = parse(Bytes::copy_from_slice(&incoming)).expect("structural parse succeeds");
 
     // The tampered payload flags fail the BIB check, a fact rather than an
     // error; a bundle cannot lose its payload, so the caller deletes it.
@@ -1033,15 +1007,12 @@ fn pics_36_1_payload_decrypt_wrong_key_must_discard() {
         .expect("Parse should succeed with encrypted payload");
 
     // MUST FAIL: decryption with wrong key
-    let editor = Editor::new(&parsed.bundle, &parsed.data);
-    let Err((_, err)) = editor.with_key_source(&wrong_keys).remove_encryption(1) else {
+    let mut editor = Editor::new(&parsed.bundle, &parsed.data).with_key_source(&wrong_keys);
+    let Err(err) = editor.remove_encryption(1) else {
         panic!("Expected decryption failure with wrong key");
     };
     assert!(
-        matches!(
-            err,
-            hardy_bpv7::editor::Error::Bpsec(hardy_bpv7::bpsec::Error::DecryptionFailed)
-        ),
+        matches!(err, editor::Error::Bpsec(bpsec::Error::DecryptionFailed)),
         "Expected DecryptionFailed, got: {err:?}"
     );
 }
@@ -1063,44 +1034,42 @@ fn pics_37_1_non_payload_decrypt_wrong_key_removes_target() {
 
     // Immaterial key values, generated: the key the source encrypted with,
     // and the different key this node holds under the same id.
-    let generated = || {
+    let random_k = || {
         let mut k = [0u8; 32];
         SysRng.try_fill_bytes(&mut k).unwrap();
         k
     };
-    let (source_k, held_k) = (generated(), generated());
+    let (source_k, held_k) = (random_k(), random_k());
     assert_ne!(source_k, held_k, "the held key differs");
-    let aes_key = |k: [u8; 32]| key::Key {
+    let aes_key = |k: [u8; 32]| Key {
         key_type: key::Type::octet_sequence(k.as_slice()),
         key_algorithm: None,
-        enc_algorithm: Some(key::EncAlgorithm::A256GCM),
+        enc_algorithm: Some(EncAlgorithm::A256GCM),
         operations: Some(
-            [key::Operation::Encrypt, key::Operation::Decrypt]
+            [Operation::Encrypt, Operation::Decrypt]
                 .into_iter()
                 .collect(),
         ),
         id: Some("aesgcmkey".into()),
         key_use: None,
     };
-    let parsed = parse::parse(Bytes::copy_from_slice(&incoming)).expect("Failed to parse");
-    let encrypted = encryptor::Encryptor::new(&parsed.bundle, &incoming)
+    let parsed = parse(Bytes::copy_from_slice(&incoming)).expect("Failed to parse");
+    let mut encryptor = Encryptor::new(&parsed.bundle, &incoming);
+    let key = aes_key(source_k);
+    encryptor
         .encrypt_block(
             3,
             encryptor::Context::AES_GCM(ScopeFlags::default()),
             "ipn:3.1".parse().unwrap(),
-            &aes_key(source_k),
+            &key,
         )
-        .map_err(|(_, e)| e)
-        .unwrap()
-        .rebuild()
         .unwrap();
-    let wrong_keys = key::KeySet::new(vec![aes_key(held_k)]);
+    let bytes = encryptor.rebuild().unwrap();
+    let wrong_keys = KeySet::new(vec![aes_key(held_k)]);
 
-    // Structural parse + keyed verification. The Hop Count's content is
-    // BCB-protected and cannot be authenticated with the wrong key, so it
-    // surfaces in `facts.bcb_failed` rather than failing the call outright.
-    let mut parsed =
-        parse::parse(Bytes::copy_from_slice(&encrypted)).expect("structural parse succeeds");
+    // The Hop Count cannot be decrypted with the wrong key, a failure the
+    // facts record rather than an error.
+    let mut parsed = parse(Bytes::copy_from_slice(&bytes)).expect("structural parse succeeds");
     let facts = verify_as_receiver(&mut parsed, &wrong_keys, &HashSet::new())
         .expect("a recoverable decrypt failure returns facts, not an error");
     let parse::Parsed {
@@ -1122,7 +1091,7 @@ fn pics_37_1_non_payload_decrypt_wrong_key_removes_target() {
         }
     }
 
-    let (bundle, _chunks) = rewrite::apply_rewrites(
+    let (bundle, _chunks) = apply_rewrites(
         Editor::new(&raw, &data).with_key_source(&wrong_keys),
         HashMap::new(),
         to_remove,
@@ -1243,10 +1212,9 @@ fn pics_49_1_missing_required_bib_on_extension_removes_target() {
         "Policy should remove the hop count: no BIB on non-payload target"
     );
 
-    let result = Editor::new(&parsed.bundle, &incoming)
-        .remove_block(3)
-        .map_err(|(_, e)| e)
-        .unwrap()
+    let mut editor = Editor::new(&parsed.bundle, &incoming);
+    editor.remove_block(3).unwrap();
+    let result = editor
         .rebuild()
         .map(|c| Chunk::flatten(c, &incoming))
         .unwrap();
@@ -1266,7 +1234,7 @@ fn pics_54_1_verifier_keeps_bib() {
     let incoming = PAYLOAD_SIGNED;
 
     let keys = key::KeySet::new(vec![integrity_key()]);
-    let mut parsed = parse::parse(Bytes::copy_from_slice(&incoming)).expect("structural parse");
+    let mut parsed = parse(Bytes::copy_from_slice(&incoming)).expect("structural parse");
     verify_as_receiver(&mut parsed, &keys, &HashSet::new()).expect("verification succeeds");
     let raw = &parsed.bundle;
 
@@ -1302,7 +1270,8 @@ fn pics_56_1_cannot_add_bcb_to_fragment() {
         "Bundle should be a fragment"
     );
 
-    let Err((_, err)) = encryptor::Encryptor::new(&parsed.bundle, &incoming).encrypt_block(
+    let mut encryptor = Encryptor::new(&parsed.bundle, &incoming);
+    let Err(err) = encryptor.encrypt_block(
         1,
         encryptor::Context::AES_GCM(ScopeFlags::default()),
         "ipn:3.1".parse().unwrap(),
@@ -1325,7 +1294,8 @@ fn pics_56_1b_cannot_add_bib_to_fragment() {
     let parsed =
         parse::parse(Bytes::copy_from_slice(&incoming)).expect("Failed to parse fragment bundle");
 
-    let Err((_, err)) = signer::Signer::new(&parsed.bundle, &incoming).sign_block(
+    let mut signer = Signer::new(&parsed.bundle, &incoming);
+    let Err(err) = signer.sign_block(
         1,
         signer::Context::HMAC_SHA2(ScopeFlags::default()),
         "ipn:3.1".parse().unwrap(),
@@ -1339,7 +1309,7 @@ fn pics_56_1b_cannot_add_bib_to_fragment() {
 // The operations `facts` found `checked`, as (security block, target), in
 // block-number order.
 #[allow(dead_code)]
-fn found(facts: &checks::Facts, checked: Checked) -> Vec<(u64, u64)> {
+fn found(facts: &Facts, checked: Checked) -> Vec<(u64, u64)> {
     let mut found: Vec<(u64, u64)> = facts
         .outcomes
         .iter()
@@ -1350,18 +1320,16 @@ fn found(facts: &checks::Facts, checked: Checked) -> Vec<(u64, u64)> {
     found
 }
 
-// The targets of the operations `facts` found `checked`, in order.
-fn found_targets(facts: &checks::Facts, checked: Checked) -> Vec<u64> {
+fn found_targets(facts: &Facts, checked: Checked) -> Vec<u64> {
     let mut targets: Vec<u64> = facts.targets(checked).collect();
     targets.sort_unstable();
     targets
 }
 
-// Every BIB operation in `data`, a complete bundle, checked with `keys` by
-// the keyed verification over a fresh parse: an error for a failed check,
-// and a panic should anything be deferred.
-fn verify_all_bibs(data: &[u8], keys: &key::KeySet) -> Result<(), hardy_bpv7::Error> {
-    let facts = parse::parse(Bytes::copy_from_slice(data))?.check(
+// Checks every BIB operation in `data`, a complete bundle, with `keys` over a
+// fresh parse: a failed check is an error, and a deferred one panics.
+fn verify_all_bibs(data: &[u8], keys: &KeySet) -> Result<(), hardy_bpv7::Error> {
+    let facts = parse(Bytes::copy_from_slice(data))?.check(
         keys,
         &HashMap::new(),
         Roles::each(Role::Verifier, SecurityServices::INTEGRITY),
@@ -1382,7 +1350,7 @@ fn verify_all_bibs(data: &[u8], keys: &key::KeySet) -> Result<(), hardy_bpv7::Er
 
 // The per-hop blocks a receiving node accepts (RFC 9171 §5.4): every
 // Previous Node, Bundle Age and Hop Count block.
-pub fn per_hop_blocks(blocks: &HashMap<u64, block::Block>) -> HashSet<u64> {
+pub fn per_hop_blocks(blocks: &HashMap<u64, Block>) -> HashSet<u64> {
     blocks
         .iter()
         .filter(|(_, b)| {
@@ -1399,13 +1367,13 @@ pub fn per_hop_blocks(blocks: &HashMap<u64, block::Block>) -> HashSet<u64> {
 // per-hop blocks and `acceptors` accepted, both services, and every other
 // readable BIB operation verified, one `Facts`.
 pub fn verify_as_receiver(
-    parsed: &mut parse::Parsed,
-    keys: &dyn key::KeySource,
+    parsed: &mut Parsed,
+    keys: &dyn KeySource,
     acceptors: &HashSet<u64>,
-) -> Result<checks::Facts, hardy_bpv7::Error> {
-    let mut accepted = per_hop_blocks(&parsed.bundle.blocks);
-    accepted.extend(acceptors.iter().copied());
-    let roles: HashMap<u64, Roles> = accepted
+) -> Result<Facts, hardy_bpv7::Error> {
+    let mut blocks = per_hop_blocks(&parsed.bundle.blocks);
+    blocks.extend(acceptors.iter().copied());
+    let roles: HashMap<u64, Roles> = blocks
         .into_iter()
         .map(|n| (n, Roles::each(Role::Acceptor, SecurityServices::BOTH)))
         .collect();

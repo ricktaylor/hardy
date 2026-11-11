@@ -6,7 +6,7 @@ use hardy_bpv7::{
     block::{Block, Type},
     bpsec::{
         self, Role, Roles, SecurityService, SecurityServices, bib,
-        checks::{self, Checked},
+        checks::{Checked, Facts},
         edit::BPSecEditor,
         key::KeySet,
     },
@@ -14,7 +14,8 @@ use hardy_bpv7::{
     editor::{self, Chunk, Editor},
     eid::Eid,
     hop_info::HopInfo,
-    parse,
+    parse::{self, Parsed, parse},
+    rewrite::apply_rewrites,
 };
 use hardy_cbor::{decode::FromCbor, encode::emit};
 use std::collections::{HashMap, HashSet};
@@ -68,9 +69,9 @@ pub(crate) fn parse_with_keys(
 /// Bundle Age and Hop Count block, RFC 9171 §5.4) are accepted for both
 /// services, and every other readable BIB operation is verified.
 pub(crate) fn receive_with_keys(
-    parsed: &mut parse::Parsed,
+    parsed: &mut Parsed,
     keys: &KeySet,
-) -> Result<checks::Facts, hardy_bpv7::Error> {
+) -> Result<Facts, hardy_bpv7::Error> {
     let per_hop: HashMap<u64, Roles> = parsed
         .bundle
         .blocks
@@ -90,9 +91,9 @@ pub(crate) fn receive_with_keys(
     )
 }
 
-/// The tool is strict: an integrity operation on a per-hop block inside an
-/// encrypted BIB, proven or possible, is refused.
-pub(crate) fn refuse_conflicting(facts: &checks::Facts) -> Result<(), hardy_bpv7::Error> {
+/// Refuses an integrity operation on a per-hop block inside an encrypted BIB,
+/// proven or possible, as the tool is strict.
+pub(crate) fn refuse_conflicting(facts: &Facts) -> Result<(), hardy_bpv7::Error> {
     match facts
         .targets(Checked::Conflicting)
         .chain(facts.targets(Checked::PossiblyConflicting))
@@ -103,16 +104,19 @@ pub(crate) fn refuse_conflicting(facts: &checks::Facts) -> Result<(), hardy_bpv7
     }
 }
 
-/// Whether any operation of `service` failed its check.
-pub(crate) fn failed(facts: &checks::Facts, service: SecurityService) -> bool {
+/// Returns `true` if any operation of `service` failed its check.
+pub(crate) fn failed(facts: &Facts, service: SecurityService) -> bool {
     facts.targets_of(service, Checked::Failed).next().is_some()
 }
 
-/// Hard assert: this is shipped code, and a silently dropped deferral is an
-/// unverified integrity statement. The tool parses complete buffers, so a
-/// check defers nothing but the operations on an encrypted payload, which
-/// [`accepted_copy`] decrypts for the checking commands to verify.
-pub(crate) fn assert_nothing_deferred(facts: &checks::Facts, bundle: &Bundle) {
+/// Asserts that a check deferred nothing but the operations on an encrypted
+/// payload, which [`accepted_copy`] decrypts for the checking commands to
+/// verify.
+///
+/// The tool parses complete buffers, so nothing else defers. It panics in
+/// release builds too, since a silently dropped deferral is an unverified
+/// integrity statement.
+pub(crate) fn assert_nothing_deferred(facts: &Facts, bundle: &Bundle) {
     let encrypted_payload = bundle.blocks.get(&1).is_some_and(|b| b.bcb.is_some());
     assert!(
         encrypted_payload || !facts.any(Checked::Deferred),
@@ -131,11 +135,7 @@ pub(crate) fn assert_nothing_deferred(facts: &checks::Facts, bundle: &Bundle) {
 /// encryption needs a key the set lacks stays encrypted; any other failure
 /// is an error. The copy keeps the original's block numbers,
 /// so its coverage and BIB OperationSets describe the original's blocks.
-pub(crate) fn accepted_copy(
-    parsed: &parse::Parsed,
-    keys: &KeySet,
-) -> anyhow::Result<parse::Parsed> {
-    // The encrypted BIBs first, each taking the targets coupled to it.
+pub(crate) fn accepted_copy(parsed: &Parsed, keys: &KeySet) -> anyhow::Result<Parsed> {
     let (bibs, targets): (Vec<u64>, Vec<u64>) = parsed
         .bundle
         .blocks
@@ -145,22 +145,16 @@ pub(crate) fn accepted_copy(
         .partition(|n| parsed.bundle.blocks[n].block_type == Type::BlockIntegrity);
     let mut editor = Editor::new(&parsed.bundle, &parsed.data).with_key_source(keys);
     for block_number in bibs.into_iter().chain(targets) {
-        editor = match editor.remove_encryption(block_number) {
-            Ok(editor) => editor,
+        match editor.remove_encryption(block_number) {
             // Taken with an earlier block's coupled BIB, or kept for lack of
             // a key.
-            Err((
-                editor,
-                editor::Error::NotEncrypted | editor::Error::Bpsec(bpsec::Error::NoKey),
-            )) => editor,
-            Err((_, e)) => return Err(e.into()),
-        };
+            Ok(())
+            | Err(editor::Error::NotEncrypted | editor::Error::Bpsec(bpsec::Error::NoKey)) => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     let chunks = editor.rebuild()?;
-    Ok(parse::parse(Chunk::flatten_bytes(
-        chunks,
-        parsed.data.clone(),
-    ))?)
+    Ok(parse(Chunk::flatten_bytes(chunks, parsed.data.clone()))?)
 }
 
 /// CBOR-decode `T` from `data`, requiring it to consume the whole slice
@@ -223,9 +217,7 @@ pub(crate) fn verify_block(
         // Every BIB the keys decrypt is plaintext in an accepted copy, so a
         // coverage still unresolved is a BIB the keys cannot decrypt.
         hardy_bpv7::block::BibCoverage::Maybe => {
-            return Err(hardy_bpv7::Error::InvalidBPSec(
-                hardy_bpv7::bpsec::Error::NoKey,
-            ));
+            return Err(hardy_bpv7::Error::InvalidBPSec(bpsec::Error::NoKey));
         }
     };
 
@@ -262,7 +254,7 @@ pub(crate) fn verify_block(
 /// `BundleAge` extension blocks under BCB; soft for `PreviousNode` and
 /// clocked `BundleAge`.
 pub(crate) fn full_rewrite(data: Bytes, keys: &KeySet) -> anyhow::Result<Option<Vec<Chunk>>> {
-    let mut parsed = parse::parse(data)?;
+    let mut parsed = parse(data)?;
 
     // The parser's classification (§A) decides the deletions.
     if let Some(error) = parsed.classification.delete_bundle.take() {
@@ -277,7 +269,7 @@ pub(crate) fn full_rewrite(data: Bytes, keys: &KeySet) -> anyhow::Result<Option<
     // passes through.
     let mut to_update: HashMap<u64, Vec<u8>> = HashMap::new();
     let facts = receive_with_keys(&mut parsed, keys)?;
-    let parse::Parsed { data, bundle, .. } = parsed;
+    let Parsed { data, bundle, .. } = parsed;
     refuse_conflicting(&facts)?;
     // RFC 9172 §5.1.1: a corrupt target is removed. The editor cascade
     // strips it from its covering BCB and drops the BCB once it empties;
@@ -285,7 +277,7 @@ pub(crate) fn full_rewrite(data: Bytes, keys: &KeySet) -> anyhow::Result<Option<
     // without its BCB.
     to_remove.extend(facts.targets_of(SecurityService::Confidentiality, Checked::Failed));
     if failed(&facts, SecurityService::Integrity) {
-        return Err(hardy_bpv7::bpsec::Error::IntegrityCheckFailed.into());
+        return Err(bpsec::Error::IntegrityCheckFailed.into());
     }
     if facts.outcomes.iter().any(|o| {
         o.checked == Checked::NoKey
@@ -295,7 +287,7 @@ pub(crate) fn full_rewrite(data: Bytes, keys: &KeySet) -> anyhow::Result<Option<
                 .get(&o.target)
                 .is_some_and(|b| b.block_type == Type::HopCount)
     }) {
-        return Err(hardy_bpv7::bpsec::Error::NoKey.into());
+        return Err(bpsec::Error::NoKey.into());
     }
 
     // §D — canonicalize known plaintext extension blocks. A non-shortest
@@ -334,7 +326,7 @@ pub(crate) fn full_rewrite(data: Bytes, keys: &KeySet) -> anyhow::Result<Option<
 
     // §E — apply rewrites; discard the post-rewrite Bundle (tool only
     // needs the chunks for the wire-form output).
-    Ok(hardy_bpv7::rewrite::apply_rewrites(
+    Ok(apply_rewrites(
         Editor::new(&bundle, &data).with_key_source(keys),
         to_update,
         to_remove,
