@@ -27,7 +27,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - An edit that only names the default priority on a static route, or drops it, no longer withdraws and re-adds the route.
 
 ### Removed
-- **BREAKING:** the `rfc9171-validity.bundle-age-required` key. A bundle whose creation time is zero must carry a Bundle Age block (RFC 9171 §4.4.2), and the BPA's parse now refuses one without, so there is no check left to relax. A config naming the key fails to load, with the known keys listed. A store that may hold a bundle stored while the key was `false`, with no creation time and no Bundle Age block, needs `--recover-store` on the first start after upgrading: recovery removes such a bundle, and without it, forwarding the bundle stops the server.
+- **BREAKING:** the `rfc9171-validity.bundle-age-required` key. A bundle whose creation time is zero must carry a Bundle Age block (RFC 9171 §4.4.2), and the BPA's parse now refuses one without, so there is no check left to relax; whether a forwarded bundle with a creation time gains a Bundle Age is a per-bundle decision a Classifier makes (`MetadataDelta::add_bundle_age`). A config naming the key fails to load, with the known keys listed. A store that may hold a bundle stored while the key was `false`, with no creation time and no Bundle Age block, needs `--recover-store` on the first start after upgrading: recovery removes such a bundle, and without it, forwarding the bundle stops the server.
 
 ## [0.2.0]
 
