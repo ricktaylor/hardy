@@ -16,7 +16,7 @@ The comparison does not decrypt or reverse any transformation. It compares the b
 
 All blocks are compared using parsed content, not raw bytes. This handles CBOR encoding differences (definite vs indefinite length) transparently.
 
-CRC type (CRC-16 vs CRC-32) is an implementation choice (RFC 9171 Section 4.2.1). The comparison only checks whether CRC is present or absent, not the specific type. When a security block is removed, the target block's CRC must be restored but the original CRC type is not preserved; the restoring node picks a type based on local policy (RFC 9173 Section 3.8.2, 4.8.2).
+CRC type (CRC-16 vs CRC-32) is an implementation choice (RFC 9171 Section 4.2.1). The comparison only checks whether CRC is present or absent, not the specific type. RFC 9173 has a security acceptor other than the bundle destination include a CRC on the target when it removes a security block, of a type its local policy picks (Sections 3.8.2, 4.8.2), so the type can differ between implementations; Hardy's security operations leave a target's CRC as it stands ([BPSec PICS](bpsec-pics.md), note 12).
 
 | Block | Tolerated | Normalized | Excluded |
 |-------|-----------|------------|----------|

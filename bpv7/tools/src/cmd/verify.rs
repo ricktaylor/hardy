@@ -26,22 +26,22 @@ impl Command {
 
         let data = self.input.read_all()?;
 
-        // `parse_with_keys` runs the structural parse and keyed BIB verification,
-        // but soft-skips any BIB whose key is absent — so its `Ok` does NOT mean
-        // this block's signature was checked. `verify_block` does the real check:
-        // it calls `op.verify` and surfaces a missing key (NoKey/Maybe) or a
-        // failed signature as an error, so `bundle verify` can't pass on the
-        // structural `BibCoverage` stamp alone.
-        let parse::Parsed {
-            data,
-            bundle,
-            bibs: bib_ops,
-            ..
-        } = parse_with_keys(data, &key_store)
+        // `parse_with_keys` and `accepted_copy` skip a BIB the keys cannot
+        // reach, so `verify_block` checks the signature itself and fails on a
+        // missing key; the command never passes on the `BibCoverage` alone.
+        let parsed = parse_with_keys(data, &key_store)
+            .map_err(|e| anyhow::anyhow!("Failed to verify block: {e}"))?;
+        let copy = accepted_copy(&parsed, &key_store)
             .map_err(|e| anyhow::anyhow!("Failed to verify block: {e}"))?;
 
-        if verify_block(self.block, &bundle.blocks, &data, &bib_ops, &key_store)
-            .map_err(|e| anyhow::anyhow!("Cannot verify block {}: {e}", self.block))?
+        if verify_block(
+            self.block,
+            &copy.bundle.blocks,
+            &copy.data,
+            &copy.bibs,
+            &key_store,
+        )
+        .map_err(|e| anyhow::anyhow!("Cannot verify block {}: {e}", self.block))?
         {
             Ok(())
         } else {

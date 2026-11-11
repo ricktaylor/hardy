@@ -172,11 +172,11 @@ impl Operation {
 }
 
 impl OperationSet {
-    /// The checks a BCB-encrypted BIB gets once a keyed check decrypts it:
-    /// [`check`](Self::check) on its targets, and RFC 9172 §3.8's rule that
-    /// `bcb`, the BCB that encrypted it, must share a target with it when
-    /// its security context lets one BCB encrypt several targets
-    /// (BCB-AES-GCM cannot).
+    /// The checks a BCB-encrypted BIB gets once decrypted, by whichever
+    /// operation decrypted it: [`check`](Self::check) on its targets, and
+    /// RFC 9172 §3.8's rule that `bcb`, the BCB that encrypted it, must
+    /// share a target with it when its security context lets one BCB
+    /// encrypt several targets (BCB-AES-GCM cannot).
     ///
     /// # Panics
     ///

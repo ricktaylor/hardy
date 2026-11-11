@@ -6,35 +6,6 @@ use crate::bpsec::{Context, key};
 
 #[derive(Error, Debug)]
 pub enum Error {
-    /// A block named for decryption is not the target of a BCB.
-    #[cfg_attr(
-        feature = "bpsec",
-        doc = "Returned by [`remove_encryption`](crate::bpsec::edit::remove_encryption)."
-    )]
-    #[error("Block is not the target of a BCB")]
-    NotEncrypted,
-
-    /// A block named for removal of its integrity is not the target of a BIB.
-    #[cfg_attr(
-        feature = "bpsec",
-        doc = "Returned by \
-               [`remove_integrity`](crate::bpsec::edit::BPSecEditor::remove_integrity)."
-    )]
-    #[error("Block is not the target of a BIB")]
-    NotSigned,
-
-    /// The block may be a target of an encrypted BIB that was not decrypted.
-    #[error("Block {0} may be protected by an encrypted BIB that couldn't be decrypted")]
-    MaybeHasBib(u64),
-
-    /// The blocks named for removal include this BCB but not all of its targets.
-    #[cfg_attr(
-        feature = "bpsec",
-        doc = "Returned by [`remove_blocks`](crate::bpsec::edit::BPSecEditor::remove_blocks)."
-    )]
-    #[error("Cannot remove BCB {0} without also removing all of its targets")]
-    StrandsCiphertext(u64),
-
     /// A BPSec block's security results do not match its security targets one
     /// for one.
     #[error("Mismatch Target and Results arrays")]

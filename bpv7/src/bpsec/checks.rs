@@ -9,8 +9,8 @@ parser's ([`Classification`](crate::parse::Classification)).
 The check is policy-free: it produces facts (decrypt/verify outcomes,
 coverage stamps) and applies no policy of its own. Consumers — the BPA
 ingress pipeline, the bpv7 CLI tools — name their roles and layer their own
-policy on top. The structural parser lives in [`crate::parse`]; rewrite
-application in [`crate::rewrite`].
+policy on top. The structural parser lives in [`parse`](crate::parse);
+rewrite application in [`rewrite`](crate::rewrite).
 
 The §A–§E pipeline the parser and this check implement — what each `A1` /
 `A2` / `A3` / `B` / `B6` / `C7` / `C8` / `D` / `E` label means — is
@@ -323,7 +323,7 @@ impl Parsed {
     ///
     /// Returns [`Facts`], to which the caller applies its failure policy,
     /// before removing the operations it accepted
-    /// ([`remove_encryption`](crate::bpsec::edit::remove_encryption)
+    /// ([`remove_encryption`](crate::bpsec::edit::BPSecEditor::remove_encryption)
     /// with the plaintext). Returns `Err` for an encrypted BIB whose
     /// plaintext does not decode or breaks RFC 9172's structural rules, for
     /// a decrypted per-hop block whose data does not decode
@@ -355,7 +355,7 @@ impl Parsed {
         let data: &[u8] = data;
         let blocks = &mut bundle.blocks;
         let mut recorder = Recorder::default();
-        let named = |n: u64| roles.get(&n).copied().unwrap_or(others);
+        let roles_of = |n: u64| roles.get(&n).copied().unwrap_or(others);
 
         // On a fragment, every operation but a per-hop block's is checked
         // after reassembly (RFC 9172 §5.2): it is recorded `Deferred`, and
@@ -374,7 +374,7 @@ impl Parsed {
         if fragment {
             for (&bcb, ops) in bcb_ops.iter() {
                 for &target in ops.operations().keys() {
-                    if !per_hop.contains(&target) && named(target).confidentiality.is_some() {
+                    if !per_hop.contains(&target) && roles_of(target).confidentiality.is_some() {
                         recorder.record(
                             bcb,
                             target,
@@ -386,7 +386,7 @@ impl Parsed {
             }
             for (&bib, ops) in bib_ops.iter() {
                 for &target in ops.operations().keys() {
-                    if !per_hop.contains(&target) && named(target).integrity.is_some() {
+                    if !per_hop.contains(&target) && roles_of(target).integrity.is_some() {
                         recorder.record(bib, target, SecurityService::Integrity, Checked::Deferred);
                     }
                 }
@@ -396,7 +396,7 @@ impl Parsed {
             if fragment && !per_hop.contains(&n) {
                 Roles::default()
             } else {
-                named(n)
+                roles_of(n)
             }
         };
 
@@ -437,10 +437,10 @@ impl Parsed {
             .filter_map(|bcb| bcb_ops.get(&bcb).map(|ops| &ops.source))
             .collect();
         if !sources.is_empty() {
-            let failed = decrypt_and_validate_covered_bibs(
+            let failures = decrypt_and_validate_covered_bibs(
                 data, key_source, blocks, bcb_ops, bib_ops, &sources, decrypted,
             )?;
-            for (bcb, bib) in failed {
+            for (bcb, bib) in failures {
                 recorder.record(bcb, bib, SecurityService::Confidentiality, Checked::Failed);
                 decrypted.failed.insert(bib);
             }
@@ -453,7 +453,7 @@ impl Parsed {
             &decrypted.plaintext,
             &mut recorder,
         );
-        let encrypted = |n: u64| blocks.get(&n).is_some_and(|b| b.bcb.is_some());
+        let has_bcb = |n: u64| blocks.get(&n).is_some_and(|b| b.bcb.is_some());
 
         // The payload's BCB: its key is resolved as its decryptor will resolve
         // it, without decrypting.
@@ -497,7 +497,7 @@ impl Parsed {
                     recorder.incomplete(number);
                     continue;
                 }
-                BibCoverage::Some(bib) if encrypted(bib) => coupled.push(bib),
+                BibCoverage::Some(bib) if has_bcb(bib) => coupled.push(bib),
                 _ => {}
             }
             let bibs: SmallVec<[u64; 2]> = coupled
@@ -515,7 +515,7 @@ impl Parsed {
                     .into_iter()
                     .flat_map(|ops| ops.operations.keys())
                 {
-                    if encrypted(target) && !coupled.contains(&target) {
+                    if has_bcb(target) && !coupled.contains(&target) {
                         coupled.push(target);
                     }
                 }
@@ -595,7 +595,7 @@ impl Parsed {
                 let target_block = blocks
                     .get(&target_number)
                     .expect("OperationSet::check verified targets exist");
-                let cached = decrypted.plaintext.contains_key(&target_number);
+                let in_cache = decrypted.plaintext.contains_key(&target_number);
                 let checked = if op.unsupported_error().is_some() {
                     Checked::Unsupported
                 } else if target_number == 1
@@ -609,7 +609,7 @@ impl Parsed {
                         Err(bpsec::Error::NoKey) => Checked::NoKey,
                         Err(e) => return Err(e.into()),
                     }
-                } else if target_block.bcb.is_some() && !cached {
+                } else if target_block.bcb.is_some() && !in_cache {
                     continue;
                 } else {
                     match op.verify(
@@ -698,7 +698,7 @@ fn decrypt_and_validate_covered_bibs(
 ) -> Result<SmallVec<[(u64, u64); 4]>, Error> {
     // The sources of the BCBs over the encrypted BIBs left unread or failed.
     let mut unresolved: HashSet<&Eid> = HashSet::new();
-    let mut failed: SmallVec<[(u64, u64); 4]> = SmallVec::new();
+    let mut failures: SmallVec<[(u64, u64); 4]> = SmallVec::new();
 
     // The list is collected first, since the loop stamps coverage on `blocks`.
     let encrypted_bibs: SmallVec<[u64; 4]> = blocks
@@ -714,9 +714,9 @@ fn decrypt_and_validate_covered_bibs(
         }
         let bcb_block_number = blocks
             .get(&bib_block_number)
-            .expect("encrypted BIB filtered above")
+            .expect("each encrypted BIB is in `blocks`")
             .bcb
-            .expect("encrypted BIB filtered above");
+            .expect("each encrypted BIB is BCB-covered");
 
         let bcb_op_set = bcb_ops
             .get(&bcb_block_number)
@@ -729,7 +729,7 @@ fn decrypt_and_validate_covered_bibs(
         }
         if decrypted.failed.contains(&bib_block_number) {
             unresolved.insert(&bcb_op_set.source);
-            failed.push((bcb_block_number, bib_block_number));
+            failures.push((bcb_block_number, bib_block_number));
             continue;
         }
 
@@ -769,7 +769,7 @@ fn decrypt_and_validate_covered_bibs(
                     // policy, and the BIB's targets keep their `Maybe`
                     // coverage.
                     unresolved.insert(&bcb_op_set.source);
-                    failed.push((bcb_block_number, bib_block_number));
+                    failures.push((bcb_block_number, bib_block_number));
                     continue;
                 }
                 Err(e) => return Err(e.into()),
@@ -832,7 +832,7 @@ fn decrypt_and_validate_covered_bibs(
         }
     }
 
-    Ok(failed)
+    Ok(failures)
 }
 
 /// Returns `true` if the BCB operation on `target` is in a security context
@@ -967,14 +967,14 @@ fn per_hop_integrity_in_encrypted_bibs(
         );
     }
 
-    let covered: SmallVec<[u64; 4]> = blocks
+    let bcb_targets: SmallVec<[u64; 4]> = blocks
         .iter()
         .filter(|(_, b)| b.bcb.is_some() && b.block_type != Type::BlockIntegrity)
         .map(|(&n, _)| n)
         .collect();
     let mut possibly: SmallVec<[(u64, u64); 4]> = SmallVec::new();
-    if !covered.is_empty()
-        && covered
+    if !bcb_targets.is_empty()
+        && bcb_targets
             .iter()
             .all(|n| blocks.get(n).is_some_and(always_replaced))
     {
@@ -983,7 +983,7 @@ fn per_hop_integrity_in_encrypted_bibs(
             .filter(|(n, b)| encrypted_bib(b) && !decrypted.contains_key(*n))
         {
             possibly.extend(
-                covered
+                bcb_targets
                     .iter()
                     .filter(|n| acceptors.contains(*n))
                     .map(|&n| (bib, n)),

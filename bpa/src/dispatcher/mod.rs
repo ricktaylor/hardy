@@ -1,11 +1,17 @@
 use core::num::{NonZeroU64, NonZeroUsize};
 
 use futures::join;
-use hardy_bpv7::{eid::Eid, status_report::ReasonCode};
+use hardy_bpv7::{
+    bpsec::edit::BPSecEditor as _,
+    editor::{self, Chunk, Editor},
+    eid::Eid,
+    parse::{Parsed, parse},
+    status_report::ReasonCode,
+};
 use hardy_eid_patterns::EidPattern;
 
 use super::*;
-use crate::filter::pack::chains::FilterChains;
+use crate::{HashSet, filter::pack::chains::FilterChains};
 
 mod admin;
 mod deliver;
@@ -443,35 +449,71 @@ impl Dispatcher {
         self.key_provider.key_source(bundle, data)
     }
 
-    // Applies the §E block removals the ingress gate deferred (RFC 9172
-    // §5.1.1 failure-drops and honoured `delete_block_on_failure` unknowns)
-    // to a bundle's wire form for one output attempt, ahead of the door's
-    // filter chain; the stored bundle keeps the blocks. The rebuilt block map
-    // replaces the record's, so the pair stays consistent (the primary is
-    // never replaced). Nothing scheduled costs one branch. bpv7's cascade
-    // retains, rather than fails on, a removal it cannot complete for want of
-    // a key; the bytes were validated at ingress, so any failure here is a
-    // BPA bug or storage corruption, and fatal.
+    /// Applies the block removals ingress scheduled to a bundle's wire form
+    /// for one output attempt, ahead of the output filter chain.
+    ///
+    /// The removals are the RFC 9172 §5.1.1 failure-drops and the
+    /// unrecognised blocks flagged `delete_block_on_failure` (RFC 9171 §5.6
+    /// Step 4); the stored bundle keeps the blocks. The rebuilt block map
+    /// replaces the record's, so the pair stays consistent (the primary is
+    /// never replaced). Nothing scheduled costs one branch.
+    ///
+    /// A removal the cascade refuses stays, logged, and the other removals
+    /// go: one that would shrink an encrypted BIB covering a block that
+    /// stays, or one an encrypted BIB this node cannot read may cover. The
+    /// bytes were validated at ingress, so any other failure is a BPA bug or
+    /// storage corruption, and fatal.
     fn strip_removed_blocks(&self, bundle: &mut bundle::Bundle, data: Bytes) -> Bytes {
-        use hardy_bpv7::bpsec::edit::BPSecEditor;
-
         if bundle.metadata.to_remove.is_empty() {
             return data;
         }
-        let hardy_bpv7::parse::Parsed {
+        let Parsed {
             data, bundle: raw, ..
-        } = hardy_bpv7::parse::parse(data).trace_expect("The stored bundle's bytes do not decode");
+        } = parse(data).trace_expect("The stored bundle's bytes do not decode");
         let key_source = self.key_source(&raw, &data);
-        let to_remove = bundle.metadata.to_remove.iter().copied().collect();
-        let (editor, _) = hardy_bpv7::editor::Editor::new(&raw, &data)
-            .remove_blocks(to_remove, key_source.as_ref())
-            .map_err(|(_, e)| e)
-            .trace_expect("The scheduled block removals failed");
+        let mut to_remove: HashSet<u64> = bundle.metadata.to_remove.iter().copied().collect();
+        let mut editor = Editor::new(&raw, &data).with_key_source(key_source.as_ref());
+        // A refusal returns the editor unchanged but for the coverage its
+        // decrypts resolved, so the next attempt starts from it.
+        while !to_remove.is_empty() {
+            match editor.remove_blocks(&to_remove) {
+                Ok((ed, _)) => {
+                    editor = ed;
+                    break;
+                }
+                Err((ed, error)) => {
+                    editor = ed;
+                    match refused_removal(&error).filter(|n| to_remove.remove(n)) {
+                        // A block the RFCs require removed stays, and the
+                        // bundle travels on with it: the operator should see
+                        // that.
+                        Some(block) => warn!(
+                            bundle.id = %bundle.id(),
+                            "Block {block} stays as received, though it must be removed (RFC 9172 §5.1.1, RFC 9171 §5.6): {error}"
+                        ),
+                        None => Err(error).trace_expect("The scheduled block removals failed"),
+                    }
+                }
+            }
+        }
         let (stripped, chunks) = editor
             .rebuild_bundle()
             .trace_expect("The scheduled block removals failed to rebuild the bundle");
         bundle.bpv7.blocks = stripped.blocks;
-        hardy_bpv7::editor::Chunk::flatten_bytes(chunks, data)
+        Chunk::flatten_bytes(chunks, data)
+    }
+}
+
+/// Returns the scheduled removal the cascade refused.
+///
+/// The block stays: one whose removal would shrink an encrypted BIB, or one
+/// an encrypted BIB this node cannot read may cover.
+fn refused_removal(error: &editor::Error) -> Option<u64> {
+    match error {
+        editor::Error::ShrinksEncryptedBib { block, .. } | editor::Error::MaybeHasBib(block) => {
+            Some(*block)
+        }
+        _ => None,
     }
 }
 
@@ -479,9 +521,24 @@ impl Dispatcher {
 #[cfg(test)]
 pub mod tests {
     use hardy_bpv7::eid::{IpnNodeId, NodeId};
+    #[cfg(feature = "rfc9173")]
+    use hardy_bpv7::{
+        block,
+        bpsec::{
+            encryptor::{self, Encryptor},
+            key::{EncAlgorithm, Key, KeyAlgorithm, KeySet, KeySource, Operation, Type},
+            rfc9173::ScopeFlags,
+            signer::{self, Signer},
+        },
+        builder::Builder,
+        creation_timestamp::CreationTimestamp,
+    };
+    #[cfg(feature = "rfc9173")]
+    use rand::{TryRng, rngs::SysRng};
 
     use super::*;
     use crate::{
+        keys::{KeyProvider, NullKeyProvider},
         node_ids::NodeIds,
         storage::{BundleMemStorage, MetadataMemStorage},
     };
@@ -489,6 +546,14 @@ pub mod tests {
     pub async fn dispatcher(
         metadata_store: Arc<MetadataMemStorage>,
         data_store: Arc<BundleMemStorage>,
+    ) -> Arc<Dispatcher> {
+        dispatcher_with_key_provider(metadata_store, data_store, Arc::new(NullKeyProvider)).await
+    }
+
+    pub async fn dispatcher_with_key_provider(
+        metadata_store: Arc<MetadataMemStorage>,
+        data_store: Arc<BundleMemStorage>,
+        key_provider: Arc<dyn KeyProvider>,
     ) -> Arc<Dispatcher> {
         let store = Arc::new(storage::store::Store::new(
             NonZeroUsize::new(16).unwrap(),
@@ -522,9 +587,244 @@ pub mod tests {
             node_ids,
             store,
             rib,
-            Arc::new(crate::keys::NullKeyProvider),
+            key_provider,
             filters,
         );
         dispatcher
+    }
+
+    // Immaterial key values: generated per the no-literal-keys rule.
+    #[cfg(feature = "rfc9173")]
+    fn random_key(len: usize) -> Vec<u8> {
+        let mut key = vec![0u8; len];
+        SysRng.try_fill_bytes(&mut key).unwrap();
+        key
+    }
+
+    #[cfg(feature = "rfc9173")]
+    fn sign_key() -> Key {
+        Key {
+            key_type: Type::octet_sequence(random_key(32)),
+            key_algorithm: Some(KeyAlgorithm::HS256),
+            enc_algorithm: None,
+            operations: Some([Operation::Sign, Operation::Verify].into_iter().collect()),
+            id: None,
+            key_use: None,
+        }
+    }
+
+    #[cfg(feature = "rfc9173")]
+    fn enc_key() -> Key {
+        Key {
+            key_type: Type::octet_sequence(random_key(32)),
+            key_algorithm: None,
+            enc_algorithm: Some(EncAlgorithm::A256GCM),
+            operations: Some(
+                [Operation::Encrypt, Operation::Decrypt]
+                    .into_iter()
+                    .collect(),
+            ),
+            id: None,
+            key_use: None,
+        }
+    }
+
+    // A key provider lending the same keys for every bundle.
+    #[cfg(feature = "rfc9173")]
+    struct FixedKeys(Vec<Key>);
+
+    #[cfg(feature = "rfc9173")]
+    impl KeyProvider for FixedKeys {
+        fn key_source(&self, _bundle: &hardy_bpv7::Bundle, _data: &[u8]) -> Box<dyn KeySource> {
+            Box::new(KeySet::new(self.0.clone()))
+        }
+    }
+
+    // A received bundle with three unrecognised blocks flagged
+    // `delete_block_on_failure`: A, signed with the payload under one BIB and
+    // encrypted with it and that BIB; B, with no security operation; and C,
+    // signed alone and encrypted with its own BIB. Each encryption is under
+    // `enc_key`: (bytes, [A, B, C], C's BIB).
+    #[cfg(feature = "rfc9173")]
+    fn encrypted_bibs_bundle(enc_key: &Key) -> (Bytes, [u64; 3], u64) {
+        let flags = block::Flags {
+            delete_block_on_failure: true,
+            ..Default::default()
+        };
+        let (built, data) =
+            Builder::new("ipn:0.2.1".parse().unwrap(), "ipn:0.3.99".parse().unwrap())
+                .add_extension_block(block::Type::Unrecognised(200))
+                .unwrap()
+                .with_flags(flags.clone())
+                .build(b"signed with the payload".as_slice().into())
+                .add_extension_block(block::Type::Unrecognised(201))
+                .unwrap()
+                .with_flags(flags.clone())
+                .build(b"unprotected".as_slice().into())
+                .add_extension_block(block::Type::Unrecognised(202))
+                .unwrap()
+                .with_flags(flags)
+                .build(b"signed alone".as_slice().into())
+                .with_payload(b"payload".as_slice().into())
+                .build(CreationTimestamp::now())
+                .unwrap();
+        let [a, b, c] = [200, 201, 202].map(|code| {
+            *built
+                .blocks
+                .iter()
+                .find(|(_, b)| b.block_type == block::Type::Unrecognised(code))
+                .expect("the builder emitted the block")
+                .0
+        });
+
+        // Targets share a BIB only when signed with the same key, and only
+        // under a scope that leaves the security header out.
+        let scope = ScopeFlags {
+            include_security_header: false,
+            ..ScopeFlags::default()
+        };
+        let source: Eid = "ipn:0.2.1".parse().unwrap();
+        let (shared_key, own_key) = (sign_key(), sign_key());
+        let signed = Signer::new(&built, &data)
+            .sign_block(
+                1,
+                signer::Context::HMAC_SHA2(scope.clone()),
+                source.clone(),
+                &shared_key,
+            )
+            .map_err(|(_, e)| e)
+            .expect("sign the payload")
+            .sign_block(
+                a,
+                signer::Context::HMAC_SHA2(scope.clone()),
+                source.clone(),
+                &shared_key,
+            )
+            .map_err(|(_, e)| e)
+            .expect("sign A with the payload")
+            .sign_block(
+                c,
+                signer::Context::HMAC_SHA2(scope.clone()),
+                source.clone(),
+                &own_key,
+            )
+            .map_err(|(_, e)| e)
+            .expect("sign C alone")
+            .rebuild()
+            .expect("rebuild the signed bundle");
+        let signed = parse(Bytes::from(signed)).expect("parse the signed bundle");
+        let block::BibCoverage::Some(bib_c) = signed.bundle.blocks[&c].bib else {
+            panic!("C is signed");
+        };
+
+        // Encrypting a target encrypts the BIB over it and that BIB's other
+        // targets too (RFC 9172 §3.9).
+        let encrypted = Encryptor::new(&signed.bundle, &signed.data)
+            .encrypt_block(
+                1,
+                encryptor::Context::AES_GCM(scope.clone()),
+                source.clone(),
+                enc_key,
+            )
+            .map_err(|(_, e)| e)
+            .expect("encrypt the payload")
+            .encrypt_block(c, encryptor::Context::AES_GCM(scope), source, enc_key)
+            .map_err(|(_, e)| e)
+            .expect("encrypt C")
+            .rebuild()
+            .expect("rebuild the encrypted bundle");
+        (Bytes::from(encrypted), [a, b, c], bib_c)
+    }
+
+    // `data`, as `strip_removed_blocks` writes it for one output attempt at a
+    // node holding `key_provider`'s keys, with `to_remove` scheduled, and the
+    // record it leaves.
+    #[cfg(feature = "rfc9173")]
+    async fn strip(
+        key_provider: Arc<dyn KeyProvider>,
+        data: &Bytes,
+        to_remove: &[u64],
+    ) -> (bundle::Bundle, Parsed) {
+        let dispatcher = dispatcher_with_key_provider(
+            Arc::new(MetadataMemStorage::new(None)),
+            Arc::new(BundleMemStorage::new(None, None)),
+            key_provider,
+        )
+        .await;
+        let mut metadata = bundle::BundleMetadata::originated();
+        metadata.to_remove = to_remove.to_vec();
+        let mut bundle = bundle::Bundle {
+            bpv7: parse(data.clone()).unwrap().bundle,
+            metadata,
+            status: bundle::BundleStatus::ForwardAckPending { peer: 7 },
+        };
+        let data = dispatcher.strip_removed_blocks(&mut bundle, data.clone());
+        (bundle, parse(data).expect("the stripped bundle parses"))
+    }
+
+    // The block numbers of `bundle`, in order.
+    #[cfg(feature = "rfc9173")]
+    fn block_numbers(bundle: &hardy_bpv7::Bundle) -> Vec<u64> {
+        let mut numbers: Vec<u64> = bundle.blocks.keys().copied().collect();
+        numbers.sort_unstable();
+        numbers
+    }
+
+    // Ingress schedules every unrecognised block flagged
+    // `delete_block_on_failure` for removal (RFC 9171 §5.6 Step 4). A node
+    // holding no key cannot read the encrypted BIBs that may cover A and C,
+    // so those two stay as received and B goes.
+    #[cfg(feature = "rfc9173")]
+    #[tokio::test]
+    async fn a_keyless_strip_keeps_a_block_an_unread_bib_may_cover() {
+        let (data, [a, b, c], _) = encrypted_bibs_bundle(&enc_key());
+        let received = parse(data.clone()).unwrap();
+
+        let (bundle, stripped) = strip(Arc::new(NullKeyProvider), &data, &[a, b, c]).await;
+
+        let mut expected = block_numbers(&received.bundle);
+        expected.retain(|&n| n != b);
+        assert_eq!(block_numbers(&stripped.bundle), expected);
+        for n in [a, c] {
+            assert_eq!(
+                stripped.bundle.blocks[&n].payload(&stripped.data),
+                received.bundle.blocks[&n].payload(&received.data),
+                "block {n} stays as received"
+            );
+        }
+        assert_eq!(bundle.bpv7.blocks, stripped.bundle.blocks);
+    }
+
+    // With the key to the encrypted BIBs, C goes with the BIB it alone
+    // empties, and its BIB's BCB and its own; A stays as received, since
+    // removing it would shrink the encrypted BIB over the payload, which
+    // only that BIB's security source may encrypt again.
+    #[cfg(feature = "rfc9173")]
+    #[tokio::test]
+    async fn a_keyed_strip_keeps_a_block_whose_removal_shrinks_an_encrypted_bib() {
+        let enc_key = enc_key();
+        let (data, [a, b, c], bib_c) = encrypted_bibs_bundle(&enc_key);
+        let received = parse(data.clone()).unwrap();
+        let gone = [
+            b,
+            c,
+            bib_c,
+            received.bundle.blocks[&c].bcb.expect("C is encrypted"),
+            received.bundle.blocks[&bib_c]
+                .bcb
+                .expect("C's BIB is encrypted"),
+        ];
+
+        let (bundle, stripped) = strip(Arc::new(FixedKeys(vec![enc_key])), &data, &[a, b, c]).await;
+
+        let mut expected = block_numbers(&received.bundle);
+        expected.retain(|n| !gone.contains(n));
+        assert_eq!(block_numbers(&stripped.bundle), expected);
+        assert_eq!(
+            stripped.bundle.blocks[&a].payload(&stripped.data),
+            received.bundle.blocks[&a].payload(&received.data),
+            "A stays as received"
+        );
+        assert_eq!(bundle.bpv7.blocks, stripped.bundle.blocks);
     }
 }
