@@ -7,8 +7,20 @@
 //! binary are expected.
 #![allow(dead_code)]
 
+use std::collections::{HashMap, HashSet};
+
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
-use hardy_bpv7::{bpsec::key::Key, eid::Eid};
+use hardy_bpv7::{
+    block,
+    bpsec::{
+        self, Role, Roles, SecurityService, SecurityServices,
+        checks::{self, Checked},
+        key::{Key, KeySet, KeySource},
+    },
+    eid::Eid,
+    parse,
+};
+// The CBOR byte-string wrapper is aliased beside `bytes::Bytes`.
 use hardy_cbor::{
     decode::skip_value,
     encode::{Bytes, Encoder, emit_array},
@@ -104,4 +116,63 @@ pub fn direct_enc_key() -> Key {
         "k": rand_k(32)
     }))
     .unwrap()
+}
+
+// Checks every BIB operation in `data`, a complete bundle, with `keys` over a
+// fresh parse: a failed check is an error, as for a strict caller, and a
+// deferred one panics.
+pub fn verify_all_bibs(data: &[u8], keys: &KeySet) -> Result<(), hardy_bpv7::Error> {
+    let facts = parse::parse(::bytes::Bytes::copy_from_slice(data))?.check(
+        keys,
+        &HashMap::new(),
+        Roles::each(Role::Verifier, SecurityServices::INTEGRITY),
+    )?;
+    if facts
+        .targets_of(SecurityService::Integrity, Checked::Failed)
+        .next()
+        .is_some()
+    {
+        return Err(bpsec::Error::IntegrityCheckFailed.into());
+    }
+    assert!(
+        !facts.any(Checked::Deferred),
+        "a complete buffer defers nothing"
+    );
+    Ok(())
+}
+
+// The per-hop blocks a receiving node accepts (RFC 9171 §5.4): every
+// Previous Node, Bundle Age and Hop Count block.
+pub fn per_hop_blocks(blocks: &HashMap<u64, block::Block>) -> HashSet<u64> {
+    blocks
+        .iter()
+        .filter(|(_, b)| {
+            matches!(
+                b.block_type,
+                block::Type::PreviousNode | block::Type::BundleAge | block::Type::HopCount
+            )
+        })
+        .map(|(&n, _)| n)
+        .collect()
+}
+
+// The keyed pass a receiving node makes over `parsed` (`Parsed::check`): the
+// per-hop blocks and `acceptors` accepted, both services, and every other
+// readable BIB operation verified, one `Facts`.
+pub fn verify_as_receiver(
+    parsed: &mut parse::Parsed,
+    keys: &dyn KeySource,
+    acceptors: &HashSet<u64>,
+) -> Result<checks::Facts, hardy_bpv7::Error> {
+    let mut blocks = per_hop_blocks(&parsed.bundle.blocks);
+    blocks.extend(acceptors.iter().copied());
+    let roles: HashMap<u64, Roles> = blocks
+        .into_iter()
+        .map(|n| (n, Roles::each(Role::Acceptor, SecurityServices::BOTH)))
+        .collect();
+    parsed.check(
+        keys,
+        &roles,
+        Roles::each(Role::Verifier, SecurityServices::INTEGRITY),
+    )
 }
