@@ -1,11 +1,18 @@
+use bytes::Bytes;
+// The crate-level `Error` is aliased: `Error` here is the status-report one.
 use hardy_bpv7::{
-    bundle, creation_timestamp, dtn_time,
+    Error as Bpv7Error, bpsec, builder, bundle, creation_timestamp, dtn_time,
+    eid::Eid,
+    parse,
     status_report::{AdministrativeRecord, BundleStatusReport, Error, ReasonCode, StatusAssertion},
 };
 use hardy_cbor::{
     decode::FromCbor,
-    encode::{emit, emit_array},
+    encode::{Encoder, emit, emit_array},
 };
+
+mod common;
+use self::common::{insert_after_primary, make_block};
 
 fn roundtrip_report(report: &BundleStatusReport) -> BundleStatusReport {
     let encoded = emit(report);
@@ -270,6 +277,90 @@ fn reason_code_cbor_roundtrip() {
     let (decoded, _, _) =
         ReasonCode::from_cbor(&encoded.0).expect("Should decode reason code from CBOR");
     assert_eq!(decoded, code);
+}
+
+// RFC 9171 §5.6 Steps 3 and 4 and RFC 9172 §7.1: the reason a bundle deleted
+// for an error is reported with.
+#[test]
+fn errors_map_to_their_reason_codes() {
+    for (error, reason) in [
+        (Bpv7Error::Unsupported(2), ReasonCode::BlockUnsupported),
+        (bpsec::Error::NoKey.into(), ReasonCode::BlockUnsupported),
+        (
+            bpsec::Error::UnrecognisedContext(99).into(),
+            ReasonCode::UnknownSecurityOperation,
+        ),
+        (
+            bpsec::Error::UnsupportedOperation.into(),
+            ReasonCode::UnknownSecurityOperation,
+        ),
+        (
+            bpsec::Error::InvalidContextParameter(9).into(),
+            ReasonCode::UnknownSecurityOperation,
+        ),
+        (
+            bpsec::Error::DecryptionFailed.into(),
+            ReasonCode::FailedSecurityOperation,
+        ),
+        (
+            bpsec::Error::IntegrityCheckFailed.into(),
+            ReasonCode::FailedSecurityOperation,
+        ),
+        (
+            bpsec::Error::EncryptedBibCoversPerHopBlock(2).into(),
+            ReasonCode::ConflictingSecurityOperation,
+        ),
+        (Bpv7Error::NotCanonical, ReasonCode::BlockUnintelligible),
+        (Bpv7Error::MissingBundleAge, ReasonCode::BlockUnintelligible),
+    ] {
+        assert_eq!(ReasonCode::from(&error), reason, "{error}");
+    }
+}
+
+// A BIB-HMAC-SHA2 Abstract Syntax Block over `target` whose one security
+// context parameter has an id RFC 9173 §3.3 does not define, and whose
+// result set is empty.
+fn hmac_asb_with_unknown_parameter(target: u64) -> Vec<u8> {
+    let mut encoder = Encoder::new();
+    encoder.emit_array(Some(1), |a| {
+        a.emit(&target);
+    });
+    encoder.emit(&1u64); // BIB-HMAC-SHA2
+    encoder.emit(&1u64); // flags: context parameters present
+    encoder.emit(&"ipn:1.0".parse::<Eid>().unwrap());
+    encoder.emit_array(Some(1), |a| {
+        a.emit_array(Some(2), |parameter| {
+            parameter.emit(&9u64);
+            parameter.emit(&0u64);
+        });
+    });
+    encoder.emit_array(Some(1), |a| {
+        a.emit_array(Some(0), |_| {});
+    });
+    encoder.build()
+}
+
+// RFC 9172 §7.1: a security block naming an unknown security context
+// parameter is reported as an unknown security operation, with the error as
+// the parse returns it, inside the `MalformedBlock` and field labels it adds.
+#[test]
+fn an_unknown_context_parameter_is_an_unknown_security_operation() {
+    let (_, data) = builder::Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
+        .with_payload(b"payload".as_slice().into())
+        .build(creation_timestamp::CreationTimestamp::now())
+        .unwrap();
+    let data = insert_after_primary(
+        &data,
+        &[&make_block(11, 2, 0, &hmac_asb_with_unknown_parameter(1))],
+    );
+    let Err(error) = parse::parse(Bytes::from(data)) else {
+        panic!("the parse accepts an unknown parameter");
+    };
+    assert_eq!(
+        ReasonCode::from(&error),
+        ReasonCode::UnknownSecurityOperation,
+        "{error}"
+    );
 }
 
 #[test]

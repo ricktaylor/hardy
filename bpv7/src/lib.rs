@@ -10,7 +10,9 @@ This crate provides the building blocks for working with BPv7 bundles, including
 */
 #![cfg_attr(
     feature = "bpsec",
-    doc = "- [`checks`] / [`rewrite`]: Composable BPSec validation and rewrite primitives."
+    doc = "- [`bpsec::checks`]: the keyed BPSec check, a method on [`parse::Parsed`], whose parser \
+           classifies the blocks this node cannot process; [`rewrite`]: the application of block \
+           removals and re-emits through the editor."
 )]
 /*!
 - [`builder`]: Provides a [`Builder`](builder::Builder) for constructing new bundles.
@@ -71,10 +73,7 @@ let (original_bundle, cbor) = Builder::new(source, destination.clone())
 
 // Structural parse — the cheapest entry point. Returns the authoritative
 // byte buffer, the primary block + blocks map, and the decoded BPSec
-// OperationSets. Slice with `&buf[block.payload_range()]`. Layer keyed
-// BPSec validation on top by composing the primitives in
-// `hardy_bpv7::checks` (`classify_*`, `decrypt_and_validate_covered_bibs`,
-// `verify_all_bibs`, …) and `hardy_bpv7::rewrite`.
+// OperationSets. Slice block data with `&parsed.data[block.payload_range()]`.
 let parsed = parse::parse(bytes::Bytes::copy_from_slice(&cbor)).unwrap();
 
 assert_eq!(parsed.bundle.primary.id, original_bundle.primary.id);
@@ -88,7 +87,7 @@ optional functionality:
 
 - **`std`**: Enables system clock access, computes CRC-32C with the CPU's CRC instructions on x86-64 and aarch64, and propagates `std` to dependencies.
 - **`rfc9173`** (default): Enables RFC 9173 security contexts, which require random number generation.
-- **`bpsec`** (default, through `rfc9173`): BPSec processing, both sides: the keyed operations and the decrypting reader, the keyed checks, the BPSec editing and rewrites, the signer and the encryptor. Every security-context feature enables it; without it the crate still parses security blocks and classifies them by their flags.
+- **`bpsec`** (default, through `rfc9173`): BPSec processing, both sides: the keyed check, the decrypting reader, the editor's security edits, the signer and the encryptor. Every security-context feature enables it; without it the crate still parses, classifies and removes security blocks by their flags.
 - **`serde`**: Enables serialization support. Requires `std`.
 - **`critical-section`**: Enables atomic fallback via `critical-section` for targets without native CAS (e.g., Cortex-M0).
 
