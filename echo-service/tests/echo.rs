@@ -243,12 +243,11 @@ async fn no_response_to_an_encrypted_payload() {
         id: None,
         key_use: None,
     };
-    let request = Encryptor::new(&bundle, &data)
+    let mut encryptor = Encryptor::new(&bundle, &data);
+    encryptor
         .encrypt_block(1, EncryptContext::AES_GCM(Default::default()), source, &key)
-        .map_err(|(_, e)| e)
-        .unwrap()
-        .rebuild()
         .unwrap();
+    let request = encryptor.rebuild().unwrap();
 
     assert!(deliver(&request).await.is_empty());
 }

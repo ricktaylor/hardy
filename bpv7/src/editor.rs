@@ -8,6 +8,7 @@ use thiserror::Error;
 use super::*;
 #[cfg(feature = "bpsec")]
 use crate::bpsec::{Decrypted, key::KeySource};
+use crate::reader::{Availability, Reader};
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -398,8 +399,8 @@ impl Chunk {
 /// The editor is designed to allow for efficient modification of a bundle by
 /// reusing the unmodified portions of the original bundle.
 ///
-/// The primary-block setters ([`with_source`](Self::with_source),
-/// [`with_destination`](Self::with_destination) and the rest) refuse while a
+/// The primary-block setters ([`set_source`](Self::set_source),
+/// [`set_destination`](Self::set_destination) and the rest) refuse while a
 /// BIB targets the primary block, and while any remaining BIB or BCB
 /// operation's scope includes it, as RFC 9173's default scope does: a
 /// change to the primary's bytes would break that operation. An encrypted
@@ -408,11 +409,11 @@ impl Chunk {
 /// or removing that BIB with
 /// [`remove_blocks`](crate::bpsec::edit::BPSecEditor::remove_blocks),
 /// releases a primary no other operation scopes. Fragment info is exempt
-/// (see [`with_fragment_info`](Self::with_fragment_info)).
+/// (see [`set_fragment_info`](Self::set_fragment_info)).
 pub struct Editor<'a> {
     original: &'a bundle::Bundle,
     source_data: &'a [u8],
-    /// Primary-block edits staged via `with_*` methods. `Some` =
+    /// Primary-block edits staged via the `set_*` methods. `Some` =
     /// caller has modified at least one primary field; `None` = use
     /// `original.primary` verbatim. Isomorphic to a `PrimaryBlock`
     /// because that's exactly what the edits collectively form.
@@ -430,6 +431,9 @@ pub struct Editor<'a> {
     /// streams past the editor rather than being resident
     /// ([`with_streamed_payload`](Self::with_streamed_payload)).
     streamed_payload: Option<u64>,
+    /// Grows with every change staged, each security block a cascade
+    /// rewrites or removes included, and is zero until the first.
+    generation: u64,
 }
 
 enum BlockTemplate<'a> {
@@ -440,11 +444,23 @@ enum BlockTemplate<'a> {
 
 /// The `BlockBuilder` is used to construct a new or replacement block for a
 /// bundle.
-pub struct BlockBuilder<'a> {
-    editor: Editor<'a>,
+///
+/// It borrows the editor it was taken from and stages the block into it on
+/// [`rebuild`](Self::rebuild), with the removal from the BIB and BCB over it
+/// that [`Editor::update_block`] describes. A builder dropped without a
+/// rebuild stages nothing.
+#[must_use = "a block builder stages nothing until it is rebuilt"]
+pub struct BlockBuilder<'e, 'a> {
+    editor: &'e mut Editor<'a>,
     block_number: u64,
     is_new: bool,
     template: builder::BlockTemplate<'a>,
+    /// The BIB over the block and the operation set it keeps without the
+    /// block's operation, staged on [`rebuild`](Self::rebuild).
+    bib_strip: Option<(u64, bpsec::bib::OperationSet)>,
+    /// The BCB over the block and the operation set it keeps without the
+    /// block's operation, staged on [`rebuild`](Self::rebuild).
+    bcb_strip: Option<(u64, bpsec::bcb::OperationSet)>,
 }
 
 /// The output of [`Editor::rebuild_streamed`]: the rebuilt bundle view, the
@@ -486,7 +502,19 @@ impl<'a> Editor<'a> {
             #[cfg(feature = "bpsec")]
             decrypted: None,
             streamed_payload: None,
+            generation: 0,
         }
+    }
+
+    /// A count that grows with every change the editor stages.
+    ///
+    /// A block inserted, updated, restored or removed, a primary field set,
+    /// and each security block a cascade rewrites or removes add one each, so
+    /// one edit may add more than one. Zero until the first change, so a
+    /// caller can ask the editor whether anything changed rather than keep a
+    /// flag beside it.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Declares that the payload's data streams past the editor, as the
@@ -607,17 +635,12 @@ impl<'a> Editor<'a> {
     ///
     /// [`Error::PrimaryBlockHasBib`] while a BIB targets the primary block,
     /// and [`Error::PrimaryInSecurityScope`] while a remaining operation's
-    /// scope includes it (see [`Editor`]). The editor comes back with the
-    /// error for reuse.
-    #[allow(clippy::result_large_err)]
-    pub fn with_bundle_flags(mut self, flags: bundle::Flags) -> Result<Self, (Self, Error)> {
-        match self.primary_block() {
-            Ok(pb) => {
-                pb.flags = flags.canonicalize();
-                Ok(self)
-            }
-            Err(e) => Err((self, e)),
-        }
+    /// scope includes it (see [`Editor`]).
+    pub fn set_bundle_flags(&mut self, flags: bundle::Flags) -> Result<(), Error> {
+        let pb = self.primary_block()?;
+        pb.flags = flags.canonicalize();
+        self.generation += 1;
+        Ok(())
     }
 
     /// Sets the [`crc::CrcType`] for this [`Editor`].
@@ -626,17 +649,12 @@ impl<'a> Editor<'a> {
     ///
     /// [`Error::PrimaryBlockHasBib`] while a BIB targets the primary block,
     /// and [`Error::PrimaryInSecurityScope`] while a remaining operation's
-    /// scope includes it (see [`Editor`]). The editor comes back with the
-    /// error for reuse.
-    #[allow(clippy::result_large_err)]
-    pub fn with_bundle_crc_type(mut self, crc_type: crc::CrcType) -> Result<Self, (Self, Error)> {
-        match self.primary_block() {
-            Ok(pb) => {
-                pb.crc_type = crc_type;
-                Ok(self)
-            }
-            Err(e) => Err((self, e)),
-        }
+    /// scope includes it (see [`Editor`]).
+    pub fn set_bundle_crc_type(&mut self, crc_type: crc::CrcType) -> Result<(), Error> {
+        let pb = self.primary_block()?;
+        pb.crc_type = crc_type;
+        self.generation += 1;
+        Ok(())
     }
 
     /// Sets the creation timestamp for this [`Editor`].
@@ -645,20 +663,14 @@ impl<'a> Editor<'a> {
     ///
     /// [`Error::PrimaryBlockHasBib`] while a BIB targets the primary block,
     /// and [`Error::PrimaryInSecurityScope`] while a remaining operation's
-    /// scope includes it (see [`Editor`]). The editor comes back with the
-    /// error for reuse.
-    #[allow(clippy::result_large_err)]
-    pub fn with_timestamp(
-        mut self,
+    /// scope includes it (see [`Editor`]).
+    pub fn set_timestamp(
+        &mut self,
         timestamp: creation_timestamp::CreationTimestamp,
-    ) -> Result<Self, (Self, Error)> {
-        match self.primary_block() {
-            Ok(pb) => {
-                pb.id.timestamp = timestamp;
-                Ok(self)
-            }
-            Err(e) => Err((self, e)),
-        }
+    ) -> Result<(), Error> {
+        self.primary_block()?.id.timestamp = timestamp;
+        self.generation += 1;
+        Ok(())
     }
 
     /// Sets the source [`eid::Eid`] for this [`Editor`].
@@ -667,17 +679,12 @@ impl<'a> Editor<'a> {
     ///
     /// [`Error::PrimaryBlockHasBib`] while a BIB targets the primary block,
     /// and [`Error::PrimaryInSecurityScope`] while a remaining operation's
-    /// scope includes it (see [`Editor`]). The editor comes back with the
-    /// error for reuse.
-    #[allow(clippy::result_large_err)]
-    pub fn with_source(mut self, source: eid::Eid) -> Result<Self, (Self, Error)> {
-        match self.primary_block() {
-            Ok(pb) => {
-                pb.id.source = source;
-                Ok(self)
-            }
-            Err(e) => Err((self, e)),
-        }
+    /// scope includes it (see [`Editor`]).
+    pub fn set_source(&mut self, source: eid::Eid) -> Result<(), Error> {
+        let pb = self.primary_block()?;
+        pb.id.source = source;
+        self.generation += 1;
+        Ok(())
     }
 
     /// Sets the destination [`eid::Eid`] for this [`Editor`].
@@ -686,17 +693,12 @@ impl<'a> Editor<'a> {
     ///
     /// [`Error::PrimaryBlockHasBib`] while a BIB targets the primary block,
     /// and [`Error::PrimaryInSecurityScope`] while a remaining operation's
-    /// scope includes it (see [`Editor`]). The editor comes back with the
-    /// error for reuse.
-    #[allow(clippy::result_large_err)]
-    pub fn with_destination(mut self, destination: eid::Eid) -> Result<Self, (Self, Error)> {
-        match self.primary_block() {
-            Ok(pb) => {
-                pb.destination = destination;
-                Ok(self)
-            }
-            Err(e) => Err((self, e)),
-        }
+    /// scope includes it (see [`Editor`]).
+    pub fn set_destination(&mut self, destination: eid::Eid) -> Result<(), Error> {
+        let pb = self.primary_block()?;
+        pb.destination = destination;
+        self.generation += 1;
+        Ok(())
     }
 
     /// Sets the report_to [`eid::Eid`] for this [`Editor`].
@@ -705,17 +707,12 @@ impl<'a> Editor<'a> {
     ///
     /// [`Error::PrimaryBlockHasBib`] while a BIB targets the primary block,
     /// and [`Error::PrimaryInSecurityScope`] while a remaining operation's
-    /// scope includes it (see [`Editor`]). The editor comes back with the
-    /// error for reuse.
-    #[allow(clippy::result_large_err)]
-    pub fn with_report_to(mut self, report_to: eid::Eid) -> Result<Self, (Self, Error)> {
-        match self.primary_block() {
-            Ok(pb) => {
-                pb.report_to = report_to;
-                Ok(self)
-            }
-            Err(e) => Err((self, e)),
-        }
+    /// scope includes it (see [`Editor`]).
+    pub fn set_report_to(&mut self, report_to: eid::Eid) -> Result<(), Error> {
+        let pb = self.primary_block()?;
+        pb.report_to = report_to;
+        self.generation += 1;
+        Ok(())
     }
 
     /// Sets the lifetime for this [`Editor`].
@@ -724,20 +721,15 @@ impl<'a> Editor<'a> {
     ///
     /// [`Error::PrimaryBlockHasBib`] while a BIB targets the primary block,
     /// and [`Error::PrimaryInSecurityScope`] while a remaining operation's
-    /// scope includes it (see [`Editor`]). The editor comes back with the
-    /// error for reuse.
-    #[allow(clippy::result_large_err)]
-    pub fn with_lifetime(mut self, lifetime: core::time::Duration) -> Result<Self, (Self, Error)> {
-        match self.primary_block() {
-            Ok(pb) => {
-                pb.lifetime = lifetime.min(core::time::Duration::from_millis(u64::MAX));
-                Ok(self)
-            }
-            Err(e) => Err((self, e)),
-        }
+    /// scope includes it (see [`Editor`]).
+    pub fn set_lifetime(&mut self, lifetime: core::time::Duration) -> Result<(), Error> {
+        let pb = self.primary_block()?;
+        pb.lifetime = lifetime.min(core::time::Duration::from_millis(u64::MAX));
+        self.generation += 1;
+        Ok(())
     }
 
-    /// Sets the fragment_info for this [`Editor`].
+    /// Sets the fragment info for this [`Editor`].
     ///
     /// Exempt from the other setters' security refusals, so it does not
     /// fail: no BIB or BCB is added to a bundle fragment (RFC 9172 §5.2),
@@ -745,13 +737,9 @@ impl<'a> Editor<'a> {
     /// and the fragment fields belong to fragmentation itself (RFC 9171
     /// §5.8). Clearing them at reassembly restores the primary those
     /// operations were computed over.
-    #[allow(clippy::result_large_err)]
-    pub fn with_fragment_info(
-        mut self,
-        fragment_info: Option<bundle::FragmentInfo>,
-    ) -> Result<Self, (Self, Error)> {
+    pub fn set_fragment_info(&mut self, fragment_info: Option<bundle::FragmentInfo>) {
         self.primary_block_unchecked().id.fragment_info = fragment_info;
-        Ok(self)
+        self.generation += 1;
     }
 
     /// Add a new block into the bundle.
@@ -760,18 +748,16 @@ impl<'a> Editor<'a> {
     /// second payload, Previous Node, Bundle Age or Hop Count block is
     /// refused with [`IllegalDuplicate`](Error::IllegalDuplicate).
     ///
-    /// On error, returns the editor along with the error so it can be reused for recovery.
-    #[allow(clippy::result_large_err)]
-    pub fn push_block(self, block_type: block::Type) -> Result<BlockBuilder<'a>, (Self, Error)> {
+    pub fn push_block(&mut self, block_type: block::Type) -> Result<BlockBuilder<'_, 'a>, Error> {
         // Canonicalized so an `Unrecognised` alias of a reserved code cannot
         // bypass the variant-matched refusals and singleton rules below.
         let block_type = block_type.canonicalize();
         match block_type {
             block::Type::Primary => {
-                return Err((self, Error::PrimaryBlock));
+                return Err(Error::PrimaryBlock);
             }
             block::Type::BlockIntegrity | block::Type::BlockSecurity => {
-                return Err((self, Error::SecurityBlock));
+                return Err(Error::SecurityBlock);
             }
             block::Type::Payload
             | block::Type::BundleAge
@@ -779,7 +765,7 @@ impl<'a> Editor<'a> {
             | block::Type::PreviousNode
                 if self.contains_block_type(block_type) =>
             {
-                return Err((self, Error::IllegalDuplicate(block_type)));
+                return Err(Error::IllegalDuplicate(block_type));
             }
             _ => {}
         }
@@ -789,17 +775,15 @@ impl<'a> Editor<'a> {
 
     /// Allocate the next available block number and return a builder.
     /// No policy checks — used internally and by Signer/Encryptor.
-    #[allow(clippy::result_large_err)]
     pub(crate) fn alloc_block(
-        self,
+        &mut self,
         block_type: block::Type,
-    ) -> Result<BlockBuilder<'a>, (Self, Error)> {
+    ) -> Result<BlockBuilder<'_, 'a>, Error> {
         let mut block_number = 2u64;
         while self.blocks.contains_key(&block_number) {
-            block_number = match block_number.checked_add(1) {
-                Some(n) => n,
-                None => return Err((self, Error::OutOfBlockNumbers)),
-            };
+            block_number = block_number
+                .checked_add(1)
+                .ok_or(Error::OutOfBlockNumbers)?;
         }
         Ok(BlockBuilder::new(self, block_number, block_type))
     }
@@ -812,9 +796,9 @@ impl<'a> Editor<'a> {
     ///
     /// Replacing a block that is a security target behaves exactly like
     /// [`update_block`](Self::update_block): the block is stripped from its
-    /// covering BIB/BCB target lists (the old signature could not survive a
-    /// body change), and the replace is refused with
-    /// [`BibIsEncrypted`](Error::BibIsEncrypted) /
+    /// covering BIB/BCB target lists when the builder is rebuilt (the old
+    /// signature could not survive a body change), and the replace is
+    /// refused with [`BibIsEncrypted`](Error::BibIsEncrypted) /
     /// [`MaybeHasBib`](Error::MaybeHasBib) where the coverage cannot
     /// be safely updated, a [`Maybe`](block::BibCoverage::Maybe) being first
     /// resolved with the editor's key source and plaintext cache.
@@ -828,18 +812,15 @@ impl<'a> Editor<'a> {
     /// the caller must supply fresh data with
     /// [`with_data`](BlockBuilder::with_data); rebuilding without it fails
     /// with [`NoBlockData`](builder::Error::NoBlockData).
-    ///
-    /// On error, returns the editor along with the error so it can be reused for recovery.
-    #[allow(clippy::result_large_err)]
-    pub fn insert_block(self, block_type: block::Type) -> Result<BlockBuilder<'a>, (Self, Error)> {
+    pub fn insert_block(&mut self, block_type: block::Type) -> Result<BlockBuilder<'_, 'a>, Error> {
         // Canonicalized so an `Unrecognised` alias of a reserved code cannot
         // bypass the refusals below, and the replace-by-type match compares
         // canonical types.
         let block_type = block_type.canonicalize();
         match block_type {
-            block::Type::Primary => return Err((self, Error::PrimaryBlock)),
+            block::Type::Primary => return Err(Error::PrimaryBlock),
             block::Type::BlockIntegrity | block::Type::BlockSecurity => {
-                return Err((self, Error::SecurityBlock));
+                return Err(Error::SecurityBlock);
             }
             _ => {}
         }
@@ -883,10 +864,11 @@ impl<'a> Editor<'a> {
     ///
     /// This will return a `BlockBuilder` that can be used to manipulate the
     /// existing block. If the block is a security target of a BIB or BCB, it
-    /// will be automatically removed from those target lists first (since the
-    /// signature/encryption would be invalid after modification). A block
-    /// that was BCB-covered comes back with no data (its body was
-    /// ciphertext), so the caller must supply fresh data with
+    /// is removed from those target lists when the builder is rebuilt, since
+    /// the signature or encryption would be invalid after the change; a
+    /// builder dropped without a rebuild removes nothing. A block that was
+    /// BCB-covered comes back with no data (its body was ciphertext), so the
+    /// caller must supply fresh data with
     /// [`with_data`](BlockBuilder::with_data); rebuilding without it fails
     /// with [`NoBlockData`](builder::Error::NoBlockData). A block under a BIB
     /// that is itself encrypted is refused with
@@ -899,58 +881,57 @@ impl<'a> Editor<'a> {
         doc = "The editor's key source is set by [`with_key_source`](Self::with_key_source) and \
                its plaintext cache by [`with_decrypted`](Self::with_decrypted)."
     )]
-    ///
-    /// On error, returns the editor along with the error so it can be reused for recovery.
-    #[allow(clippy::result_large_err)]
-    pub fn update_block(mut self, block_number: u64) -> Result<BlockBuilder<'a>, (Self, Error)> {
+    pub fn update_block(&mut self, block_number: u64) -> Result<BlockBuilder<'_, 'a>, Error> {
         // The block's type, then its current security references
         let Some(block_type) = self.block(block_number).map(|(block, _)| block.block_type) else {
-            return Err((self, Error::NoSuchBlock(block_number)));
+            return Err(Error::NoSuchBlock(block_number));
         };
         match block_type {
             block::Type::Primary => {
-                return Err((self, Error::PrimaryBlock));
+                return Err(Error::PrimaryBlock);
             }
             block::Type::BlockIntegrity | block::Type::BlockSecurity => {
-                return Err((self, Error::SecurityBlock));
+                return Err(Error::SecurityBlock);
             }
             _ => {}
         }
         let Some((mut bib, bcb)) = self.current_coverage(block_number) else {
-            return Err((self, Error::NoSuchBlock(block_number)));
+            return Err(Error::NoSuchBlock(block_number));
         };
         if matches!(bib, block::BibCoverage::Maybe) {
-            let (editor, resolved) = bpsec::edit::resolve_maybe(self, block_number);
-            self = editor;
-            bib = match resolved {
-                Ok(bib) => bib,
-                Err(e) => return Err((self, e)),
-            };
+            bib = bpsec::edit::resolve_maybe(self, block_number)?;
         }
 
-        // Handle BIB coverage — must remove from target list if present
-        match bib {
+        // Both strips are decoded here, where they can fail, and staged when
+        // the builder is rebuilt. A dropped builder leaves the block under the
+        // BIB and BCB that cover its bytes.
+        let bib_strip = match bib {
             block::BibCoverage::Maybe => {
-                return Err((self, Error::MaybeHasBib(block_number)));
+                return Err(Error::MaybeHasBib(block_number));
             }
             block::BibCoverage::Some(bib_num) => {
                 if self
                     .current_coverage(bib_num)
                     .is_some_and(|(_, bcb)| bcb.is_some())
                 {
-                    return Err((self, Error::BibIsEncrypted(block_number)));
+                    return Err(Error::BibIsEncrypted(block_number));
                 }
-                self = self.remove_from_bib_targets(block_number, bib_num)?;
+                self.bib_strip(block_number, bib_num)?
+                    .map(|opset| (bib_num, opset))
             }
-            block::BibCoverage::None => {}
-        }
+            block::BibCoverage::None => None,
+        };
+        let bcb_strip = match bcb {
+            Some(bcb_num) => self
+                .bcb_strip(block_number, bcb_num)?
+                .map(|opset| (bcb_num, opset)),
+            None => None,
+        };
 
-        // Remove from BCB target list if present
-        if let Some(bcb_num) = bcb {
-            self = self.remove_from_bcb_targets(block_number, bcb_num)?;
-        }
-
-        self.update_block_inner(block_number)
+        let mut builder = self.update_block_inner(block_number)?;
+        builder.bib_strip = bib_strip;
+        builder.bcb_strip = bcb_strip;
+        Ok(builder)
     }
 
     /// Updates an existing block, keeping the security operations over it.
@@ -966,15 +947,12 @@ impl<'a> Editor<'a> {
     /// primary block and the security blocks, as `update_block` does, and
     /// resolves no [`Maybe`](block::BibCoverage::Maybe) coverage, there
     /// being nothing to remove.
-    ///
-    /// On error, returns the editor along with the error so it can be reused for recovery.
-    #[allow(clippy::result_large_err)]
-    pub fn restore_block(self, block_number: u64) -> Result<BlockBuilder<'a>, (Self, Error)> {
+    pub fn restore_block(&mut self, block_number: u64) -> Result<BlockBuilder<'_, 'a>, Error> {
         match self.block(block_number).map(|(block, _)| block.block_type) {
-            None => Err((self, Error::NoSuchBlock(block_number))),
-            Some(block::Type::Primary) => Err((self, Error::PrimaryBlock)),
+            None => Err(Error::NoSuchBlock(block_number)),
+            Some(block::Type::Primary) => Err(Error::PrimaryBlock),
             Some(block::Type::BlockIntegrity | block::Type::BlockSecurity) => {
-                Err((self, Error::SecurityBlock))
+                Err(Error::SecurityBlock)
             }
             Some(_) => self.update_block_inner(block_number),
         }
@@ -984,20 +962,19 @@ impl<'a> Editor<'a> {
     ///
     /// This is for internal use by encryptor/signer which need to update blocks
     /// that are security targets without removing them from those target lists.
-    #[allow(clippy::result_large_err)]
     pub(crate) fn update_block_inner(
-        self,
+        &mut self,
         block_number: u64,
-    ) -> Result<BlockBuilder<'a>, (Self, Error)> {
+    ) -> Result<BlockBuilder<'_, 'a>, Error> {
         let (is_new, template) = match self.blocks.get(&block_number) {
-            None => return Err((self, Error::NoSuchBlock(block_number))),
+            None => return Err(Error::NoSuchBlock(block_number)),
             Some(BlockTemplate::Keep(t)) => {
                 if let &block::Type::Primary = t {
-                    return Err((self, Error::PrimaryBlock));
+                    return Err(Error::PrimaryBlock);
                 }
                 let block = match self.original.blocks.get(&block_number) {
                     Some(b) => b,
-                    None => return Err((self, Error::NoSuchBlock(block_number))),
+                    None => return Err(Error::NoSuchBlock(block_number)),
                 };
 
                 let mut tmpl = builder::BlockTemplate::new(
@@ -1051,15 +1028,12 @@ impl<'a> Editor<'a> {
         doc = "The editor's key source is set by [`with_key_source`](Self::with_key_source) and \
                its plaintext cache by [`with_decrypted`](Self::with_decrypted)."
     )]
-    ///
-    /// On error, returns the editor along with the error so it can be reused for recovery.
-    #[allow(clippy::result_large_err)]
-    pub fn remove_block(mut self, block_number: u64) -> Result<Self, (Self, Error)> {
+    pub fn remove_block(&mut self, block_number: u64) -> Result<(), Error> {
         if block_number == 0 {
-            return Err((self, Error::PrimaryBlock));
+            return Err(Error::PrimaryBlock);
         }
         if block_number == 1 {
-            return Err((self, Error::PayloadBlock));
+            return Err(Error::PayloadBlock);
         }
 
         // Reject security blocks and check BIB coverage of the target.
@@ -1074,21 +1048,16 @@ impl<'a> Editor<'a> {
                 block.block_type,
                 block::Type::BlockIntegrity | block::Type::BlockSecurity
             ) {
-                return Err((self, Error::SecurityBlock));
+                return Err(Error::SecurityBlock);
             }
         }
         if let Some((mut bib, _)) = self.current_coverage(block_number) {
             if matches!(bib, block::BibCoverage::Maybe) {
-                let (editor, resolved) = bpsec::edit::resolve_maybe(self, block_number);
-                self = editor;
-                bib = match resolved {
-                    Ok(bib) => bib,
-                    Err(e) => return Err((self, e)),
-                };
+                bib = bpsec::edit::resolve_maybe(self, block_number)?;
             }
             match bib {
                 block::BibCoverage::Maybe => {
-                    return Err((self, Error::MaybeHasBib(block_number)));
+                    return Err(Error::MaybeHasBib(block_number));
                 }
                 block::BibCoverage::Some(bib) => {
                     // Check if the BIB is encrypted
@@ -1096,7 +1065,7 @@ impl<'a> Editor<'a> {
                         .current_coverage(bib)
                         .is_some_and(|(_, bcb)| bcb.is_some())
                     {
-                        return Err((self, Error::BibIsEncrypted(block_number)));
+                        return Err(Error::BibIsEncrypted(block_number));
                     }
                 }
                 block::BibCoverage::None => {}
@@ -1108,8 +1077,7 @@ impl<'a> Editor<'a> {
         self.remove_block_inner(block_number)
     }
 
-    #[allow(clippy::result_large_err)]
-    pub(crate) fn remove_block_inner(mut self, block_number: u64) -> Result<Self, (Self, Error)> {
+    pub(crate) fn remove_block_inner(&mut self, block_number: u64) -> Result<(), Error> {
         // The block's current security references, read BEFORE removing it.
         let (bib, bcb) = self
             .current_coverage(block_number)
@@ -1145,23 +1113,24 @@ impl<'a> Editor<'a> {
         }
 
         // Strip the block from its security blocks' target lists, then
-        // remove it from the templates, so a failed strip returns an editor
-        // that still holds the block.
+        // remove it from the templates, so a failed strip leaves the block in
+        // the editor.
         if self.blocks.contains_key(&block_number) {
             // If there is a BIB, remove the block from the list of targets
             // If the BIB is now empty, recursively call this function.
             if let block::BibCoverage::Some(bib) = bib {
-                self = self.remove_from_bib_targets(block_number, bib)?;
+                self.remove_from_bib_targets(block_number, bib)?;
             }
 
             // If there is a BCB, remove the block from the list of targets
             // If the BCB is now empty, recursively call this function.
             if let Some(bcb) = bcb {
-                self = self.remove_from_bcb_targets(block_number, bcb)?;
+                self.remove_from_bcb_targets(block_number, bcb)?;
             }
             self.blocks.remove(&block_number);
+            self.generation += 1;
         }
-        Ok(self)
+        Ok(())
     }
 
     /// Remove a target block from a BIB's operation set.
@@ -1170,93 +1139,125 @@ impl<'a> Editor<'a> {
     /// Reads the BIB body from the current template, so the caller must
     /// have ensured it's plaintext (e.g. via `BPSecEditor::remove_blocks`
     /// staging) — this function will not decrypt ciphertext OpSets.
-    #[allow(clippy::result_large_err)]
     pub(crate) fn remove_from_bib_targets(
-        mut self,
+        &mut self,
         target_block: u64,
         bib_block: u64,
-    ) -> Result<Self, (Self, Error)> {
-        if let Some((_, Some(bib_payload))) = self.block(bib_block) {
-            let mut opset = match parse_exact::<bpsec::bib::OperationSet>(bib_payload) {
-                Ok(opset) => opset,
-                Err(e) => {
-                    return Err((
-                        self,
-                        error::Error::InvalidField {
-                            field: "BIB Abstract Syntax Block",
-                            source: Box::new(e.into()),
-                        }
-                        .into(),
-                    ));
-                }
-            };
-
-            // Remove the target from the BIB
-            if opset.operations.remove(&target_block).is_some() {
-                if opset.operations.is_empty() {
-                    // BIB is now empty, recursively remove it
-                    self = self.remove_block_inner(bib_block)?;
-                } else {
-                    // Rewrite BIB with updated operation set
-                    self = self
-                        .update_block_inner(bib_block)?
-                        .with_data(hardy_cbor::encode::emit(&opset).0.into())
-                        .rebuild();
-                }
-
-                // The target is no longer covered by this BIB. Clear its
-                // coverage so `rebuild_bundle()` does not report a dangling
-                // reference to a BIB that has been removed or rewritten.
-                self.bib_overrides
-                    .insert(target_block, block::BibCoverage::None);
-            }
+    ) -> Result<(), Error> {
+        match self.bib_strip(target_block, bib_block)? {
+            Some(opset) => self.stage_bib_strip(target_block, bib_block, opset),
+            None => Ok(()),
         }
-        Ok(self)
+    }
+
+    /// The operation set the BIB keeps once the target block's operation is
+    /// removed, or `None` if the BIB holds no operation on the target or its
+    /// body is not resident.
+    fn bib_strip(
+        &self,
+        target_block: u64,
+        bib_block: u64,
+    ) -> Result<Option<bpsec::bib::OperationSet>, Error> {
+        let Some((_, Some(bib_payload))) = self.block(bib_block) else {
+            return Ok(None);
+        };
+        let mut opset = parse_exact::<bpsec::bib::OperationSet>(bib_payload).map_err(|e| {
+            Error::from(error::Error::InvalidField {
+                field: "BIB Abstract Syntax Block",
+                source: Box::new(e.into()),
+            })
+        })?;
+        Ok(opset.operations.remove(&target_block).map(|_| opset))
+    }
+
+    /// Stages the BIB as [`bib_strip`](Self::bib_strip) leaves it: removed,
+    /// recursively, once it holds no operation, rewritten otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Only removing the BIB can fail, and only where a BIB or BCB covers
+    /// it.
+    fn stage_bib_strip(
+        &mut self,
+        target_block: u64,
+        bib_block: u64,
+        opset: bpsec::bib::OperationSet,
+    ) -> Result<(), Error> {
+        if opset.operations.is_empty() {
+            self.remove_block_inner(bib_block)?;
+        } else {
+            self.update_block_inner(bib_block)?
+                .with_data(hardy_cbor::encode::emit(&opset).0.into())
+                .rebuild();
+        }
+
+        // The target is no longer covered by this BIB. Clear its
+        // coverage so `rebuild_bundle()` does not report a dangling
+        // reference to a BIB that has been removed or rewritten.
+        self.bib_overrides
+            .insert(target_block, block::BibCoverage::None);
+        Ok(())
     }
 
     /// Remove a target block from a BCB's operation set.
     /// If the BCB becomes empty, recursively remove it.
-    #[allow(clippy::result_large_err)]
     pub(crate) fn remove_from_bcb_targets(
-        mut self,
+        &mut self,
         target_block: u64,
         bcb_block: u64,
-    ) -> Result<Self, (Self, Error)> {
-        if let Some((_, Some(bcb_payload))) = self.block(bcb_block) {
-            let mut opset = match parse_exact::<bpsec::bcb::OperationSet>(bcb_payload) {
-                Ok(opset) => opset,
-                Err(e) => {
-                    return Err((
-                        self,
-                        error::Error::InvalidField {
-                            field: "BCB Abstract Syntax Block",
-                            source: Box::new(e.into()),
-                        }
-                        .into(),
-                    ));
-                }
-            };
-
-            // Remove the target from the BCB
-            if opset.operations.remove(&target_block).is_some() {
-                if opset.operations.is_empty() {
-                    // BCB is now empty, recursively remove it
-                    self = self.remove_block_inner(bcb_block)?;
-                } else {
-                    // Rewrite BCB with updated operation set
-                    self = self
-                        .update_block_inner(bcb_block)?
-                        .with_data(hardy_cbor::encode::emit(&opset).0.into())
-                        .rebuild();
-                }
-
-                // The target is no longer covered by this BCB. Clear its
-                // coverage so `rebuild_bundle()` does not report a dangling
-                // reference (mirrors `remove_from_bib_targets`).
-                self.bcb_overrides.insert(target_block, None);
-            }
+    ) -> Result<(), Error> {
+        match self.bcb_strip(target_block, bcb_block)? {
+            Some(opset) => self.stage_bcb_strip(target_block, bcb_block, opset),
+            None => Ok(()),
         }
-        Ok(self)
+    }
+
+    /// The operation set the BCB keeps once the target block's operation is
+    /// removed, or `None` if the BCB holds no operation on the target or its
+    /// body is not resident.
+    fn bcb_strip(
+        &self,
+        target_block: u64,
+        bcb_block: u64,
+    ) -> Result<Option<bpsec::bcb::OperationSet>, Error> {
+        let Some((_, Some(bcb_payload))) = self.block(bcb_block) else {
+            return Ok(None);
+        };
+        let mut opset = parse_exact::<bpsec::bcb::OperationSet>(bcb_payload).map_err(|e| {
+            Error::from(error::Error::InvalidField {
+                field: "BCB Abstract Syntax Block",
+                source: Box::new(e.into()),
+            })
+        })?;
+        Ok(opset.operations.remove(&target_block).map(|_| opset))
+    }
+
+    /// Stages the BCB as [`bcb_strip`](Self::bcb_strip) leaves it: removed,
+    /// recursively, once it holds no operation, rewritten otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Only removing the BCB can fail, and only where a BIB or BCB covers
+    /// it.
+    fn stage_bcb_strip(
+        &mut self,
+        target_block: u64,
+        bcb_block: u64,
+        opset: bpsec::bcb::OperationSet,
+    ) -> Result<(), Error> {
+        if opset.operations.is_empty() {
+            self.remove_block_inner(bcb_block)?;
+        } else {
+            self.update_block_inner(bcb_block)?
+                .with_data(hardy_cbor::encode::emit(&opset).0.into())
+                .rebuild();
+        }
+
+        // The target is no longer covered by this BCB. Clear its
+        // coverage so `rebuild_bundle()` does not report a dangling
+        // reference (mirrors `stage_bib_strip`).
+        self.bcb_overrides.insert(target_block, None);
+        Ok(())
     }
 
     /// Resolve a block number to its current `Block` header + payload
@@ -1282,14 +1283,6 @@ impl<'a> Editor<'a> {
     pub(crate) fn block_numbers(&self) -> impl Iterator<Item = u64> + '_ {
         self.blocks.keys().copied()
     }
-
-    // `remove_integrity` and `remove_encryption` live on
-    // [`crate::bpsec::edit::BPSecEditor`] (pull the trait into scope for
-    // method syntax), reading the key source and plaintext cache set here:
-    //
-    //     use hardy_bpv7::bpsec::edit::BPSecEditor;
-    //     let editor = editor.with_key_source(&keys).remove_integrity(block_number)?;
-    //     let editor = editor.remove_encryption(block_number)?;
 
     /// Rebuild the bundle, applying all of the modifications.
     ///
@@ -1605,8 +1598,8 @@ impl<'a> Editor<'a> {
     }
 }
 
-impl<'a> BlockBuilder<'a> {
-    fn new(editor: Editor<'a>, block_number: u64, block_type: block::Type) -> Self {
+impl<'e, 'a> BlockBuilder<'e, 'a> {
+    fn new(editor: &'e mut Editor<'a>, block_number: u64, block_type: block::Type) -> Self {
         Self {
             template: builder::BlockTemplate::new(
                 block_type,
@@ -1617,11 +1610,13 @@ impl<'a> BlockBuilder<'a> {
             is_new: true,
             block_number,
             editor,
+            bib_strip: None,
+            bcb_strip: None,
         }
     }
 
     fn reuse_template(
-        editor: Editor<'a>,
+        editor: &'e mut Editor<'a>,
         block_number: u64,
         is_new: bool,
         template: builder::BlockTemplate<'a>,
@@ -1631,6 +1626,8 @@ impl<'a> BlockBuilder<'a> {
             block_number,
             is_new,
             editor,
+            bib_strip: None,
+            bcb_strip: None,
         }
     }
 
@@ -1658,18 +1655,57 @@ impl<'a> BlockBuilder<'a> {
         self.block_number
     }
 
-    /// Build the block and return the modified `Editor`.
-    pub fn rebuild(mut self) -> Editor<'a> {
-        self.editor.blocks.insert(
-            self.block_number,
-            if self.is_new {
-                BlockTemplate::Insert(self.template)
+    /// Stages the block into the editor, after the removal from the BIB and
+    /// BCB over it that [`Editor::update_block`] describes.
+    pub fn rebuild(self) {
+        let Self {
+            editor,
+            block_number,
+            is_new,
+            mut template,
+            bib_strip,
+            bcb_strip,
+        } = self;
+        // `update_block` found both blocks and refused a BIB under a BCB, and
+        // the borrow has kept the editor as it was. No BIB covers a BIB or a
+        // BCB, and no BCB a BCB: removing either block strips it from nothing.
+        if let Some((bib_block, opset)) = bib_strip {
+            editor
+                .stage_bib_strip(block_number, bib_block, opset)
+                .expect("the BIB is in the editor and nothing covers it");
+            template.block.bib = block::BibCoverage::None;
+        }
+        if let Some((bcb_block, opset)) = bcb_strip {
+            editor
+                .stage_bcb_strip(block_number, bcb_block, opset)
+                .expect("the BCB is in the editor and nothing covers it");
+            template.block.bcb = None;
+        }
+        editor.blocks.insert(
+            block_number,
+            if is_new {
+                BlockTemplate::Insert(template)
             } else {
-                BlockTemplate::Update(self.template)
+                BlockTemplate::Update(template)
             },
         );
+        editor.generation += 1;
+    }
+}
 
-        self.editor
+/// An editor reads as the bundle its staged edits leave: a staged block's
+/// data, a kept block's bytes as on the wire, nothing decrypted, and the
+/// primary as received. A read borrows the editor only for its own
+/// duration, so the editor can be edited after it.
+impl<'a> Reader<'a> for Editor<'a> {
+    fn block(&'a self, block_number: u64) -> Option<(&'a block::Block, Availability<'a>)> {
+        let (block, payload) = Editor::block(self, block_number)?;
+        Some((
+            block,
+            payload
+                .map(block::Payload::Borrowed)
+                .map_or(Availability::NotResident, Availability::Available),
+        ))
     }
 }
 

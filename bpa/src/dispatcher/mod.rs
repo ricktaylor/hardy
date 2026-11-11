@@ -473,27 +473,20 @@ impl Dispatcher {
         let key_source = self.key_source(&raw, &data);
         let mut to_remove: HashSet<u64> = bundle.metadata.to_remove.iter().copied().collect();
         let mut editor = Editor::new(&raw, &data).with_key_source(key_source.as_ref());
-        // A refusal returns the editor unchanged but for the coverage its
+        // A refusal leaves the editor unchanged but for the coverage its
         // decrypts resolved, so the next attempt starts from it.
         while !to_remove.is_empty() {
             match editor.remove_blocks(&to_remove) {
-                Ok((ed, _)) => {
-                    editor = ed;
-                    break;
-                }
-                Err((ed, error)) => {
-                    editor = ed;
-                    match refused_removal(&error).filter(|n| to_remove.remove(n)) {
-                        // A block the RFCs require removed stays, and the
-                        // bundle travels on with it: the operator should see
-                        // that.
-                        Some(block) => warn!(
-                            bundle.id = %bundle.id(),
-                            "Block {block} stays as received, though it must be removed (RFC 9172 §5.1.1, RFC 9171 §5.6): {error}"
-                        ),
-                        None => Err(error).trace_expect("The scheduled block removals failed"),
-                    }
-                }
+                Ok(_) => break,
+                Err(error) => match refused_removal(&error).filter(|n| to_remove.remove(n)) {
+                    // A block the RFCs require removed stays, and the bundle
+                    // travels on with it: the operator should see that.
+                    Some(block) => warn!(
+                        bundle.id = %bundle.id(),
+                        "Block {block} stays as received, though it must be removed (RFC 9172 §5.1.1, RFC 9171 §5.6): {error}"
+                    ),
+                    None => Err(error).trace_expect("The scheduled block removals failed"),
+                },
             }
         }
         let (stripped, chunks) = editor
@@ -685,33 +678,32 @@ pub mod tests {
         };
         let source: Eid = "ipn:0.2.1".parse().unwrap();
         let (shared_key, own_key) = (sign_key(), sign_key());
-        let signed = Signer::new(&built, &data)
+        let mut signer = Signer::new(&built, &data);
+        signer
             .sign_block(
                 1,
                 signer::Context::HMAC_SHA2(scope.clone()),
                 source.clone(),
                 &shared_key,
             )
-            .map_err(|(_, e)| e)
-            .expect("sign the payload")
+            .expect("sign the payload");
+        signer
             .sign_block(
                 a,
                 signer::Context::HMAC_SHA2(scope.clone()),
                 source.clone(),
                 &shared_key,
             )
-            .map_err(|(_, e)| e)
-            .expect("sign A with the payload")
+            .expect("sign A with the payload");
+        signer
             .sign_block(
                 c,
                 signer::Context::HMAC_SHA2(scope.clone()),
                 source.clone(),
                 &own_key,
             )
-            .map_err(|(_, e)| e)
-            .expect("sign C alone")
-            .rebuild()
-            .expect("rebuild the signed bundle");
+            .expect("sign C alone");
+        let signed = signer.rebuild().expect("rebuild the signed bundle");
         let signed = parse(Bytes::from(signed)).expect("parse the signed bundle");
         let block::BibCoverage::Some(bib_c) = signed.bundle.blocks[&c].bib else {
             panic!("C is signed");
@@ -719,20 +711,19 @@ pub mod tests {
 
         // Encrypting a target encrypts the BIB over it and that BIB's other
         // targets too (RFC 9172 §3.9).
-        let encrypted = Encryptor::new(&signed.bundle, &signed.data)
+        let mut encryptor = Encryptor::new(&signed.bundle, &signed.data);
+        encryptor
             .encrypt_block(
                 1,
                 encryptor::Context::AES_GCM(scope.clone()),
                 source.clone(),
                 enc_key,
             )
-            .map_err(|(_, e)| e)
-            .expect("encrypt the payload")
+            .expect("encrypt the payload");
+        encryptor
             .encrypt_block(c, encryptor::Context::AES_GCM(scope), source, enc_key)
-            .map_err(|(_, e)| e)
-            .expect("encrypt C")
-            .rebuild()
-            .expect("rebuild the encrypted bundle");
+            .expect("encrypt C");
+        let encrypted = encryptor.rebuild().expect("rebuild the encrypted bundle");
         (Bytes::from(encrypted), [a, b, c], bib_c)
     }
 
