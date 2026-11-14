@@ -12,7 +12,8 @@ use hardy_async::{TaskPool, sync::spin::Once};
 use hardy_bpa::{
     Bytes, async_trait,
     cla::{
-        self, Cla, ClaAddress, ClaAddressType, ClaInit, ForwardBundleResult, Sink, TransferOutcome,
+        self, Cla, ClaAddress, ClaAddressType, ClaInit, ForwardBundleResult, Lanes, Sink,
+        TransferOutcome,
     },
     stream::{Receiver, buffer_stream},
 };
@@ -123,16 +124,17 @@ impl Tcpclv4 {
     }
 
     /// The entity's set-once registration declarations, for the embedder
-    /// to pass to `register_cla`: a TCP address type and the configured
-    /// transfer MRU as the declared receive limit, which the BPA folds
-    /// into the effective `max_bundle_size` reported back at
+    /// to pass to `register_cla`: a TCP address type, one lane per
+    /// outstanding transfer the entity admits to a peer, and the
+    /// configured transfer MRU as the declared receive limit, which the
+    /// BPA folds into the effective `max_bundle_size` reported back at
     /// registration. The MRU here is the pre-registration declaration:
     /// once registered, sessions advertise the effective (possibly
     /// smaller) clamped MRU.
     pub fn cla_init(&self) -> ClaInit {
         ClaInit {
             address_type: Some(ClaAddressType::Tcp),
-            lane_count: None,
+            lanes: Lanes::Limited(lane_count(self.max_outstanding_transfers)),
             max_bundle_size: Some(self.transfer_mru),
         }
     }
@@ -366,6 +368,14 @@ impl Cla for Tcpclv4 {
 
         Ok(ForwardBundleResult::Accepted)
     }
+}
+
+/// Returns the lanes the entity declares for `max_outstanding_transfers`: one
+/// per transfer it admits to a peer, since a forward beyond that waits for
+/// admission holding its loaded bundle. A count past `u32::MAX` (64-bit only)
+/// declares `u32::MAX` lanes; the BPA's egress cap is far lower.
+fn lane_count(max_outstanding_transfers: NonZeroUsize) -> NonZeroU32 {
+    NonZeroU32::try_from(max_outstanding_transfers).unwrap_or(NonZeroU32::MAX)
 }
 
 // Peers can close at random times, so a transfer is retried this many
@@ -820,6 +830,26 @@ mod tests {
             listener.accept().map_err(|e| e.kind()).err(),
             Some(ErrorKind::WouldBlock),
             "an unregistered entity dialled"
+        );
+    }
+
+    // A lane per admitted transfer keeps the BPA from offering more forwards
+    // at once than the entity would accept.
+    #[test]
+    fn declares_a_lane_per_outstanding_transfer() {
+        let default = Tcpclv4::builder().build().unwrap();
+        assert_eq!(
+            default.cla_init().lanes,
+            Lanes::Limited(NonZeroU32::new(16).unwrap())
+        );
+
+        let cla = Tcpclv4::builder()
+            .max_outstanding_transfers(NonZeroUsize::new(3).unwrap())
+            .build()
+            .unwrap();
+        assert_eq!(
+            cla.cla_init().lanes,
+            Lanes::Limited(NonZeroU32::new(3).unwrap())
         );
     }
 
