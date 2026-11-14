@@ -35,7 +35,28 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 
 ## 3. Unit Test Cases
 
-All tests are located in `otel/src/metrics_otel.rs`.
+The metrics bridge tests (§3.1 onwards) are located in `otel/src/metrics_otel.rs` and need the `otlp` feature. The `LogLevel` tests are in `otel/tests/log_level.rs`. The console `init` tests need a build without `otlp`; `init` installs a global subscriber, so each is the only test in its binary, `otel/tests/console_init_level.rs` and `otel/tests/console_init_rust_log.rs`.
+
+### 3.0 Log Level (LogLevel)
+
+| Test Scenario | Test Function | Operation | Expected Value |
+| ----- | ----- | ----- | ----- |
+| **Default** | `default_is_info` | `LogLevel::default()` | `Level::INFO` |
+| **Names, any case** | `names_parse_in_any_case` | parse `error`..`trace`, lower and upper case | The matching `Level` |
+| **Numeric forms** | `numeric_forms_parse` | parse `1`..`5` | `ERROR`..`TRACE` |
+| **Unknown input refused** | `unknown_names_are_refused` | parse `banana`, `""`, `0`, `6`, `warning` | `ParseLogLevelError` naming the input |
+| **Display** | `display_writes_the_lowercase_name` | `to_string()` | The lowercase name |
+| **Conversion and comparison** | `converts_to_and_compares_with_a_level` | `Level::from`; `==` and `!=` against a `Level`, either side | The wrapped level; equal to it alone |
+| **Deserialize** (`serde`) | `deserializes_from_a_name` | `"debug"` | `Level::DEBUG` |
+| **Serialize round trip** (`serde`) | `serializes_the_lowercase_name_and_parses_back` | serialize then parse each level | The lowercase name; the same level back |
+| **Deserialize refused** (`serde`) | `an_unknown_name_is_refused` | `"banana"` | The `ParseLogLevelError` message |
+
+### 3.0.1 Console Init
+
+| Test Scenario | Test Function | Operation | Expected Value |
+| ----- | ----- | ----- | ----- |
+| **Configured level** | `logs_at_the_configured_level` | `init` at `warn`, `RUST_LOG` unset | `WARN` enabled, `INFO` not |
+| **`RUST_LOG` override** | `rust_log_overrides_the_configured_level` | `init` at `trace`, `RUST_LOG=error` | `ERROR` enabled, `WARN` not |
 
 ### 3.1 Gauge State Tracking (InnerGauge)
 
@@ -110,8 +131,8 @@ All tests are located in `otel/src/metrics_otel.rs`.
 
 ## 4. Execution & Pass Criteria
 
-* **Command:** `cargo test -p hardy-otel`
+* **Command:** `cargo test -p hardy-otel --all-features`, and `cargo test -p hardy-otel` for the `LogLevel` tests without `serde` and the console `init` tests.
 
-* **Pass Criteria:** All 28 tests listed above must return `ok`.
+* **Pass Criteria:** All 37 tests listed above other than the console `init` tests must return `ok` under `--all-features`, and those 2 without it.
 
 * **Coverage Target:** 100% line coverage for `src/metrics_otel.rs` (all `GaugeFn`, `CounterFn`, `HistogramFn` trait methods and `Recorder` registration methods exercised).

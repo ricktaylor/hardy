@@ -1,15 +1,16 @@
-use super::*;
-use dashmap::DashMap;
-use metrics::{Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit};
-use opentelemetry::metrics::{
-    Counter as OtelCounter, Gauge as OtelGauge, Histogram as OtelHistogram, Meter,
-};
 use std::{
     borrow::Cow,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+};
+
+use dashmap::DashMap;
+use metrics::{Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit};
+use opentelemetry::{
+    KeyValue,
+    metrics::{Counter as OtelCounter, Gauge as OtelGauge, Histogram as OtelHistogram, Meter},
 };
 
 /// A `metrics::Recorder` that forwards metrics to an OpenTelemetry `Meter`.
@@ -258,6 +259,7 @@ mod tests {
     use std::{sync::Barrier, thread};
 
     use metrics::{CounterFn, GaugeFn, HistogramFn, Label, Level};
+    use opentelemetry::metrics::MeterProvider as _;
     use opentelemetry_sdk::metrics::{
         InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
         data::{AggregatedMetrics, Metric, MetricData, ResourceMetrics},

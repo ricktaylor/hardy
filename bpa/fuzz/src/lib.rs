@@ -5,10 +5,14 @@ mod service;
 #[cfg(test)]
 mod test;
 
-use arbitrary::Arbitrary;
 use core::num::NonZeroUsize;
+use std::sync::{Arc, OnceLock};
+
+use arbitrary::Arbitrary;
+use flume::{Sender, bounded};
 use hardy_bpa::{bpa::BpaRegistration, cla::ClaInit};
-use std::sync::Arc;
+use hardy_otel::{LogLevel, OtelGuard, init};
+use tokio::runtime::{Builder, Runtime};
 
 #[derive(Arbitrary)]
 enum Msg {
@@ -19,20 +23,16 @@ enum Msg {
     // TODO: Implement Msg::UpdateRoute to test dynamic routing changes during processing.
 }
 
-fn get_runtime() -> &'static tokio::runtime::Runtime {
-    static RT: std::sync::OnceLock<(tokio::runtime::Runtime, hardy_otel::OtelGuard)> =
-        std::sync::OnceLock::new();
+fn get_runtime() -> &'static Runtime {
+    static RT: OnceLock<(Runtime, OtelGuard)> = OnceLock::new();
     &RT.get_or_init(|| {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = Builder::new_multi_thread().enable_all().build().unwrap();
 
         let guard = rt.block_on(async {
-            hardy_otel::init(
+            init(
                 env!("CARGO_PKG_NAME"),
                 env!("CARGO_PKG_VERSION"),
-                tracing::Level::INFO,
+                LogLevel::default(),
             )
         });
         (rt, guard)
@@ -132,9 +132,9 @@ async fn new_bpa(testname: &str) -> hardy_bpa::bpa::Bpa {
 
 impl Msg {
     fn send(self) {
-        static PIPE: std::sync::OnceLock<flume::Sender<Msg>> = std::sync::OnceLock::new();
+        static PIPE: OnceLock<Sender<Msg>> = OnceLock::new();
         PIPE.get_or_init(|| {
-            let (tx, rx) = flume::bounded::<Msg>(0);
+            let (tx, rx) = bounded::<Msg>(0);
 
             get_runtime().spawn(async move {
                 let bpa = new_bpa("fuzz").await;

@@ -5,19 +5,17 @@ mod connect;
 mod listen;
 
 use core::num::NonZeroU64;
+use std::{path::PathBuf, sync::Arc};
 
-use hardy_async::TaskPool;
-use hardy_async::sync::spin::Once;
+use clap::Parser;
+use hardy_async::{TaskPool, sync::spin::Once};
 use hardy_bpa::{
     bpa::BpaRegistration,
     cla::{ClaAddressType, ClaInit},
 };
 use hardy_bpv7::eid::NodeId;
-use std::sync::Arc;
+use hardy_otel::init;
 use tracing::{debug, error, info, warn};
-
-use clap::Parser;
-use std::path::PathBuf;
 
 const PKG_NAME: &str = env!("CARGO_PKG_NAME");
 const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -35,17 +33,7 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let config = config::Config::load(args.config)?;
 
-    {
-        use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
-        let filter = EnvFilter::builder()
-            .with_default_directive(
-                tracing_subscriber::filter::LevelFilter::from_level(config.log_level).into(),
-            )
-            .from_env_lossy();
-        tracing_subscriber::registry()
-            .with(tracing_subscriber::fmt::layer().with_filter(filter))
-            .init();
-    }
+    let _guard = init(PKG_NAME, PKG_VERSION, config.log_level);
 
     info!("{} version {} starting...", PKG_NAME, PKG_VERSION);
 
