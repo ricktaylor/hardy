@@ -60,7 +60,30 @@ The `hardy-otel` crate has no formal LLRs — it is internal infrastructure. The
 | `otel_unit_mapping` | `metrics_otel.rs` | 17 | All `metrics::Unit` variants → UCUM codes |
 | `macro_multiple_label_values_are_distinct` | `metrics_otel.rs` | 2 | Distinct label values → separate instruments |
 
-**Total: 28 unit tests, ~80 assertions.**
+**Total: 28 unit tests, ~80 assertions** (`otlp` feature).
+
+### Log Level Tests (`tests/log_level.rs`)
+
+| Test Function | Assertions | Scope |
+| :--- | :--- | :--- |
+| `default_is_info` | 1 | `LogLevel::default()` is `info` |
+| `names_parse_in_any_case` | 10 | Level names, lower and upper case |
+| `numeric_forms_parse` | 5 | `1`..`5` → `ERROR`..`TRACE` |
+| `unknown_names_are_refused` | 5 | `ParseLogLevelError` naming the input |
+| `display_writes_the_lowercase_name` | 5 | `Display` writes the config spelling |
+| `converts_to_and_compares_with_a_level` | 5 | `From<LogLevel> for Level`; `PartialEq<Level>` both ways |
+| `deserializes_from_a_name` | 1 | `serde`: deserialize from a name |
+| `serializes_the_lowercase_name_and_parses_back` | 10 | `serde`: serialize, then parse back |
+| `an_unknown_name_is_refused` | 1 | `serde`: refusal carries the parse error |
+
+**Total: 9 tests (3 under the `serde` feature).**
+
+### Console Init Tests (`tests/console_init_level.rs`, `tests/console_init_rust_log.rs`, without `otlp`)
+
+| Test Function | Assertions | Scope |
+| :--- | :--- | :--- |
+| `logs_at_the_configured_level` | 2 | With `RUST_LOG` unset, `init` enables the configured level and nothing finer |
+| `rust_log_overrides_the_configured_level` | 2 | `RUST_LOG` replaces the configured level |
 
 ### Integration Tests (`tests/test_otel_export.sh`)
 
@@ -77,8 +100,10 @@ Uses a minimal OpenTelemetry Collector (contrib image) with file exporters. Test
 | Section | Scenario | Planned | Implemented | Status |
 | :--- | :--- | :--- | :--- | :--- |
 | UTP-OTEL-01 | Metrics bridge unit tests | 28 | 28 | Complete |
+| UTP-OTEL-01 §3.0 | `LogLevel` tests | 9 | 9 | Complete |
+| UTP-OTEL-01 §3.0.1 | Console `init` tests | 2 | 2 | Complete |
 | OTEL-01..03 | OTLP export integration (traces, metrics, logs) | 3 | 3 | Complete (`test_otel_export.sh`) |
-| | **Total** | **31** | **31** | **100%** |
+| | **Total** | **42** | **42** | **100%** |
 
 ## 4. Line Coverage
 
@@ -101,7 +126,7 @@ Per-file breakdown (from HTML report):
 | `metrics_otel.rs` | 99.57% (458/460) | 100.00% (63/63) | 2 uncovered lines (see §4) |
 | `lib.rs` | 0.00% (0/92) | 0.00% (0/11) | Integration-only code (see below) |
 
-The `lib.rs` file (OTEL provider initialisation, tracing subscriber wiring) is not unit-testable in isolation — it requires an OTLP endpoint and sets global state. It is verified by the OTEL export integration test (`tests/test_otel_export.sh`).
+The provider initialisation in `otlp.rs` is not unit-testable in isolation — it sets global state and requires an OTLP endpoint — and is verified by the OTEL export integration test (`tests/test_otel_export.sh`). `console.rs` sets global state too, so each of its tests is the only one in its binary. `LogLevel`, in `lib.rs`, is unit-tested by `tests/log_level.rs`.
 
 ### Uncovered Lines
 
@@ -118,8 +143,8 @@ The 2 uncovered lines in `metrics_otel.rs`:
 | :--- | :--- | :--- | :--- |
 | Counter/histogram | No readable state for assertions | Low | OTEL SDK owns aggregation; verified via no-panic + registration cache presence |
 
-Note: `lib.rs` is not unit-tested but is fully covered by the OTEL export integration test ([`COMP-OTEL-01`](component_test_plan.md)). This is by design — it requires an OTLP endpoint and sets global state.
+Note: `otlp.rs` is not unit-tested but is fully covered by the OTEL export integration test ([`COMP-OTEL-01`](component_test_plan.md)). This is by design — it requires an OTLP endpoint and sets global state.
 
 ## 6. Conclusion
 
-28 unit tests verify the `metrics_otel.rs` recorder bridge across all three instrument types at three levels: direct trait calls, `Recorder` API, and `metrics::*!()` macros, with the values, attributes, units and descriptions read back through an in-memory exporter. The gauge state tracking (AtomicU64 CAS loop) has 7 dedicated unit tests plus 5 macro-level tests. The `lib.rs` initialisation and OTLP export path is verified by the OTEL export integration test (`tests/test_otel_export.sh`), which confirms traces (spans), metrics (counters, gauges, histograms), and structured logs reach an OTLP collector. This integration test covers all server binaries — bpa-server, tcpclv4-server, and tvr all use the same `hardy_otel::init()` call.
+28 unit tests verify the `metrics_otel.rs` recorder bridge across all three instrument types at three levels: direct trait calls, `Recorder` API, and `metrics::*!()` macros, with the values, attributes, units and descriptions read back through an in-memory exporter. The gauge state tracking (AtomicU64 CAS loop) has 7 dedicated unit tests plus 5 macro-level tests. The `otlp.rs` initialisation and OTLP export path is verified by the OTEL export integration test (`tests/test_otel_export.sh`), which confirms traces (spans), metrics (counters, gauges, histograms), and structured logs reach an OTLP collector. This integration test covers all server binaries — bpa-server, tcpclv4-server, and tvr all use the same `hardy_otel::init()` call.

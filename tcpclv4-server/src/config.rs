@@ -1,30 +1,8 @@
 use std::{env, path::PathBuf};
 
+use hardy_otel::LogLevel;
 use hardy_tcpclv4::config::Config as ClaConfig;
 use serde::{Deserialize, Serialize};
-use tracing::Level;
-
-mod log_level_serde {
-    use std::str::FromStr;
-
-    use serde::{Deserialize, Deserializer, Serializer};
-    use tracing::Level;
-
-    pub fn serialize<S>(level: &Level, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(level.as_str())
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Level, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        Level::from_str(&s).map_err(serde::de::Error::custom)
-    }
-}
 
 fn default_config_dir() -> PathBuf {
     #[cfg(unix)]
@@ -45,10 +23,6 @@ fn default_config_path() -> PathBuf {
     default_config_dir().join("tcpclv4")
 }
 
-fn default_log_level() -> Level {
-    Level::INFO
-}
-
 fn default_bpa_address() -> String {
     "http://[::1]:50051".to_string()
 }
@@ -64,9 +38,9 @@ fn default_cla_name() -> String {
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
-    /// Defaults to `INFO`.
-    #[serde(default = "default_log_level", with = "log_level_serde")]
-    pub log_level: Level,
+    /// Defaults to `info`.
+    #[serde(default)]
+    pub log_level: LogLevel,
 
     /// Defaults to `http://[::1]:50051`.
     #[serde(default = "default_bpa_address")]
@@ -141,6 +115,7 @@ mod tests {
         tls::{ClientAuth, Error as TlsError},
     };
     use serial_test::serial;
+    use tracing::Level;
 
     use super::*;
     use crate::server::Tcpclv4Server;

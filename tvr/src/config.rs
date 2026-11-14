@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use hardy_async::watcher::WatchMode;
+use hardy_otel::LogLevel;
 use serde::{Deserialize, Serialize};
-use tracing::Level;
 
 /// File watch configuration.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -24,27 +24,6 @@ impl From<WatchConfig> for Option<WatchMode> {
             WatchConfig::Native => Some(WatchMode::Native),
             WatchConfig::Poll => Some(WatchMode::Poll),
         }
-    }
-}
-
-mod log_level_serde {
-    use serde::{Deserialize, Deserializer, Serializer};
-    use std::str::FromStr;
-    use tracing::Level;
-
-    pub fn serialize<S>(level: &Level, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(level.as_str())
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Level, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        Level::from_str(&s).map_err(serde::de::Error::custom)
     }
 }
 
@@ -71,10 +50,6 @@ fn default_config_path() -> PathBuf {
     default_config_dir().join("tvr")
 }
 
-fn default_log_level() -> Level {
-    Level::INFO
-}
-
 fn default_bpa_address() -> String {
     "http://[::1]:50051".to_string()
 }
@@ -97,8 +72,8 @@ fn default_grpc_listen() -> std::net::SocketAddr {
 #[serde(rename_all = "kebab-case")]
 pub struct Config {
     // Logging level. Default: `INFO`.
-    #[serde(default = "default_log_level", with = "log_level_serde")]
-    pub log_level: Level,
+    #[serde(default)]
+    pub log_level: LogLevel,
 
     // The address of the BPA gRPC server. Default: `"http://[::1]:50051"`.
     #[serde(default = "default_bpa_address")]
@@ -167,8 +142,10 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use serial_test::serial;
+    use tracing::Level;
+
+    use super::*;
 
     // Helper: write a config file and load it.
     fn write_and_load(name: &str, content: &str) -> Config {

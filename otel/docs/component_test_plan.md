@@ -10,7 +10,7 @@
 
 ## 1. Introduction
 
-This document details the component-level testing strategy for `hardy-otel`'s OTLP export functionality. These tests verify that `hardy_otel::init()` correctly exports traces, metrics, and logs to an OTLP-compatible collector — covering the `lib.rs` initialisation code that is not exercised by the unit tests in [`UTP-OTEL-01`](unit_test_plan.md).
+This document details the component-level testing strategy for `hardy-otel`'s OTLP export functionality. These tests verify that `hardy_otel::init()` correctly exports traces, metrics, and logs to an OTLP-compatible collector — covering the `otlp.rs` initialisation code that is not exercised by the unit tests in [`UTP-OTEL-01`](unit_test_plan.md).
 
 **Scope:**
 

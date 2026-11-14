@@ -203,7 +203,16 @@ jobs:
           RUSTFLAGS: -D warnings
         run: >
           cargo hack check --feature-powerset --depth 2 --no-dev-deps
-          -p hardy-cbor -p hardy-bpv7 -p hardy-eid-patterns -p hardy-proto
+          -p hardy-cbor -p hardy-bpv7 -p hardy-eid-patterns -p hardy-proto -p hardy-otel
+
+      # Every workspace build unifies hardy-otel's `otlp` feature on, so the
+      # workspace gates never compile its console build. Its tests are
+      # feature-gated, so the dependency sweep above is not enough: lint and
+      # test every combination. No --no-dev-deps here, so --locked applies.
+      - name: Lint and test hardy-otel feature combinations
+        run: |
+          cargo hack clippy --locked --feature-powerset -p hardy-otel --all-targets -- -D warnings
+          cargo hack test --locked --feature-powerset -p hardy-otel
 
       # hardy-async has no API without a runtime backend and hardy-bpa
       # does not build without `tokio` yet, so both sweep with it pinned.

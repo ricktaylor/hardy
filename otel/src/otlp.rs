@@ -1,0 +1,227 @@
+//! The OpenTelemetry export stack: OTLP/gRPC providers for traces,
+//! metrics, and logs, bridged into `tracing` and the `metrics` facade.
+
+use std::env::var_os;
+
+use metrics::set_global_recorder;
+use opentelemetry::{KeyValue, global, metrics::MeterProvider as _, trace::TracerProvider as _};
+use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
+use opentelemetry_otlp::{LogExporter, MetricExporter, SpanExporter};
+use opentelemetry_sdk::{
+    Resource, error::OTelSdkResult, logs::SdkLoggerProvider, metrics::SdkMeterProvider,
+    trace::SdkTracerProvider,
+};
+use opentelemetry_semantic_conventions::{SCHEMA_URL, resource::SERVICE_VERSION};
+use tracing::warn;
+use tracing_opentelemetry::OpenTelemetryLayer;
+use tracing_subscriber::{
+    EnvFilter, Layer as _, fmt, layer::SubscriberExt as _, registry, util::SubscriberInitExt as _,
+};
+
+use crate::{LogLevel, metrics_otel::OpenTelemetryRecorder};
+
+fn endpoint_configured() -> bool {
+    var_os("OTEL_EXPORTER_OTLP_ENDPOINT").is_some()
+        || var_os("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT").is_some()
+        || var_os("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT").is_some()
+        || var_os("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT").is_some()
+}
+
+fn init_tracer(resource: &Resource) -> SdkTracerProvider {
+    let exporter = SpanExporter::builder()
+        .with_tonic()
+        .build()
+        .expect("Failed to create span exporter");
+
+    let tracer_provider = SdkTracerProvider::builder()
+        .with_resource(resource.clone())
+        .with_batch_exporter(exporter)
+        .build();
+
+    // The global provider serves `global::tracer()` callers; the returned
+    // clone is the one `OtelGuard` shuts down.
+    global::set_tracer_provider(tracer_provider.clone());
+
+    tracer_provider
+}
+
+fn init_metrics(resource: &Resource, pkg_name: &'static str) -> SdkMeterProvider {
+    let exporter = MetricExporter::builder()
+        .with_tonic()
+        .build()
+        .expect("Failed to create metric exporter");
+
+    let meter_provider = SdkMeterProvider::builder()
+        .with_periodic_exporter(exporter)
+        .with_resource(resource.clone())
+        .build();
+
+    let meter = meter_provider.meter(pkg_name);
+    let recorder = OpenTelemetryRecorder::new(meter);
+    set_global_recorder(recorder).expect("failed to install recorder");
+
+    meter_provider
+}
+
+fn init_logs(resource: &Resource) -> SdkLoggerProvider {
+    let exporter = LogExporter::builder()
+        .with_tonic()
+        .build()
+        .expect("Failed to create log exporter");
+
+    SdkLoggerProvider::builder()
+        .with_resource(resource.clone())
+        .with_batch_exporter(exporter)
+        .build()
+}
+
+/// Installs the `tracing` subscriber at `level`, with OpenTelemetry
+/// tracing, metrics, and logging providers.
+///
+/// Sets up OTLP/gRPC exporters for traces, metrics, and logs, installs a
+/// `tracing-subscriber` with both a formatted console layer and an
+/// OpenTelemetry bridge layer, and registers a `metrics` recorder backed by
+/// OpenTelemetry. The returned [`OtelGuard`] must be held for the lifetime
+/// of the application; dropping it flushes and shuts down all providers.
+///
+/// The log level defaults to `level` but can be overridden via the
+/// `RUST_LOG` environment variable.
+///
+/// # Panics
+///
+/// Panics if an OTLP exporter cannot be built, or if a global `metrics`
+/// recorder or `tracing` subscriber is already installed.
+pub fn init(pkg_name: &'static str, pkg_ver: &'static str, level: LogLevel) -> OtelGuard {
+    let resource = Resource::builder()
+        .with_service_name(pkg_name)
+        .with_schema_url([KeyValue::new(SERVICE_VERSION, pkg_ver)], SCHEMA_URL)
+        .build();
+
+    let tracer_provider = init_tracer(&resource);
+    let meter_provider = init_metrics(&resource, pkg_name);
+    let logger_provider = init_logs(&resource);
+
+    let otel_layer = OpenTelemetryTracingBridge::new(&logger_provider);
+
+    // The exporter's dependencies log without OpenTelemetry context, so their
+    // logs would loop back through it; these crates are off in every layer
+    // (https://github.com/open-telemetry/opentelemetry-rust/issues/2877).
+    const SUPPRESSED_CRATES: &[&str] = &[
+        "reqwest",
+        "tonic",
+        "tower",
+        "h2",
+        "hyper_util",
+        "opentelemetry_otlp",
+        "opentelemetry_sdk",
+    ];
+
+    let add_common_filters = |filter: EnvFilter| -> EnvFilter {
+        SUPPRESSED_CRATES.iter().fold(filter, |f, crate_name| {
+            f.add_directive(
+                format!("{crate_name}=off")
+                    .parse()
+                    .expect("a crate name with `=off` is a valid directive"),
+            )
+        })
+    };
+
+    let filter_otel = add_common_filters(level.env_filter());
+    let otel_layer = otel_layer.with_filter(filter_otel);
+
+    let filter_console = add_common_filters(level.env_filter()).add_directive(
+        "opentelemetry=off"
+            .parse()
+            .expect("`opentelemetry=off` is a valid directive"),
+    );
+    let console_layer = fmt::layer().with_filter(filter_console);
+
+    let tracer = tracer_provider.tracer("tracing-otel-subscriber");
+
+    registry()
+        .with(otel_layer)
+        .with(console_layer)
+        .with(OpenTelemetryLayer::new(tracer))
+        .init();
+
+    OtelGuard {
+        tracer_provider,
+        meter_provider,
+        logger_provider,
+        endpoint_configured: endpoint_configured(),
+    }
+}
+
+/// RAII guard that owns the OpenTelemetry trace, metric, and log providers.
+///
+/// Dropping this guard flushes all pending telemetry and shuts down each
+/// provider. Hold it in `main` until the application exits.
+#[must_use = "dropping the OtelGuard immediately shuts down all telemetry exporters"]
+#[derive(Debug)]
+pub struct OtelGuard {
+    tracer_provider: SdkTracerProvider,
+    meter_provider: SdkMeterProvider,
+    logger_provider: SdkLoggerProvider,
+    endpoint_configured: bool,
+}
+
+impl OtelGuard {
+    /// Flushes all pending telemetry to the collector.
+    ///
+    /// A short-lived process calls this before shutdown, where the periodic
+    /// export interval (60s for metrics) may not have fired.
+    pub fn force_flush(&self) {
+        self.report(
+            self.tracer_provider.force_flush(),
+            "OTEL tracer flush failed",
+        );
+        self.report(self.meter_provider.force_flush(), "OTEL meter flush failed");
+        self.report_logger(
+            self.logger_provider.force_flush(),
+            "OTEL logger flush failed",
+        );
+    }
+
+    /// Logs `message` with the error if `result` is one and an endpoint is
+    /// configured; without one, every export fails.
+    fn report(&self, result: OTelSdkResult, message: &str) {
+        if let Err(e) = result
+            && self.endpoint_configured
+        {
+            warn!(error = %e, "{message}");
+        }
+    }
+
+    /// As [`report`](Self::report), but writes to stderr: a failure of the
+    /// logger provider is not logged through it.
+    fn report_logger(&self, result: OTelSdkResult, message: &str) {
+        if let Err(e) = result
+            && self.endpoint_configured
+        {
+            eprintln!("Warning: {message}: {e}");
+        }
+    }
+}
+
+impl Drop for OtelGuard {
+    fn drop(&mut self) {
+        // Flush pending telemetry before shutdown to avoid timeout errors
+        // when the periodic export interval hasn't fired yet.
+        self.force_flush();
+
+        // The logger provider shuts down last, so the other two can still
+        // log through it.
+        self.report(
+            self.tracer_provider.shutdown(),
+            "OTEL tracer provider did not shut down cleanly",
+        );
+        self.report(
+            self.meter_provider.shutdown(),
+            "OTEL meter provider did not shut down cleanly",
+        );
+        self.report_logger(
+            self.logger_provider.shutdown(),
+            "OTEL logger provider did not shut down cleanly",
+        );
+    }
+}
