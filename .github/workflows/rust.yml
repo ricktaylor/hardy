@@ -49,6 +49,13 @@ jobs:
       - name: Check linting
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
+      # Every workspace build unifies hardy-otel's `otlp` feature on, so its
+      # console-only build is linted on its own.
+      - name: Check linting of hardy-otel without otlp
+        run: |
+          cargo clippy --locked -p hardy-otel --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p hardy-otel --no-default-features --features serde --all-targets -- -D warnings
+
   tests:
     runs-on: ubuntu-latest
     steps:
@@ -80,6 +87,11 @@ jobs:
           AWS_ACCESS_KEY_ID: rustfsadmin
           AWS_SECRET_ACCESS_KEY: rustfsadmin
         run: cargo test --locked --all-features --workspace
+
+      - name: Run hardy-otel tests without otlp
+        run: |
+          cargo test --locked -p hardy-otel --no-default-features
+          cargo test --locked -p hardy-otel --no-default-features --features serde
 
       - name: Stop postgres and rustfs
         if: always()

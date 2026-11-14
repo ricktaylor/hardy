@@ -35,7 +35,20 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 
 ## 3. Unit Test Cases
 
-All tests are located in `otel/src/metrics_otel.rs`.
+The metrics bridge tests (§3.1 onwards) are located in `otel/src/metrics_otel.rs` and need the `otlp` feature. The `LogLevel` tests are in `otel/tests/log_level.rs`.
+
+### 3.0 Log Level (LogLevel)
+
+| Test Scenario | Test Function | Operation | Expected Value |
+| ----- | ----- | ----- | ----- |
+| **Default** | `default_is_info` | `LogLevel::default()` | `Level::INFO` |
+| **Names, any case** | `names_parse_in_any_case` | parse `error`..`trace`, lower and upper case | The matching `Level` |
+| **Numeric forms** | `numeric_forms_parse` | parse `1`..`5` | `ERROR`..`TRACE` |
+| **Unknown input refused** | `unknown_names_are_refused` | parse `banana`, `""`, `0`, `6`, `warning` | `ParseLogLevelError` naming the input |
+| **Display** | `display_writes_the_lowercase_name` | `to_string()` | The lowercase name |
+| **Deserialize** (`serde`) | `deserializes_from_a_name` | `"debug"` | `Level::DEBUG` |
+| **Serialize round trip** (`serde`) | `serializes_the_lowercase_name_and_parses_back` | serialize then parse each level | The lowercase name; the same level back |
+| **Deserialize refused** (`serde`) | `an_unknown_name_is_refused` | `"banana"` | The `ParseLogLevelError` message |
 
 ### 3.1 Gauge State Tracking (InnerGauge)
 
@@ -110,8 +123,8 @@ All tests are located in `otel/src/metrics_otel.rs`.
 
 ## 4. Execution & Pass Criteria
 
-* **Command:** `cargo test -p hardy-otel`
+* **Command:** `cargo test -p hardy-otel --all-features`, and `cargo test -p hardy-otel` for the `LogLevel` tests without `serde`.
 
-* **Pass Criteria:** All 28 tests listed above must return `ok`.
+* **Pass Criteria:** All 36 tests listed above must return `ok` under `--all-features`.
 
 * **Coverage Target:** 100% line coverage for `src/metrics_otel.rs` (all `GaugeFn`, `CounterFn`, `HistogramFn` trait methods and `Recorder` registration methods exercised).
