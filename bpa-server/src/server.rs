@@ -11,9 +11,10 @@ use std::{collections::HashMap, io::ErrorKind, sync::Arc};
 use anyhow::Context;
 use hardy_async::TaskPool;
 #[cfg(feature = "echo")]
+use hardy_bpa::lanes::Lanes;
 use hardy_bpa::{
     bpa::Bpa,
-    cla::{Cla, ClaInit, Lanes},
+    cla::{Cla, ClaInit},
     policy::FlowControllerFactory,
     routing::RoutingAgent,
     storage::{BundleMemStorage, BundleStorage, MetadataMemStorage, MetadataStorage},

@@ -5,14 +5,12 @@ mod service;
 #[cfg(test)]
 mod test;
 
-use arbitrary::Arbitrary;
 use core::num::NonZeroUsize;
-use hardy_bpa::{
-    bpa::BpaRegistration,
-    cla::{ClaInit, Lanes},
-};
-use hardy_bpv7::eid::Service;
 use std::sync::Arc;
+
+use arbitrary::Arbitrary;
+use hardy_bpa::{bpa::BpaRegistration, cla::ClaInit, lanes::Lanes};
+use hardy_bpv7::eid::Service;
 
 #[derive(Arbitrary)]
 enum Msg {

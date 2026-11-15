@@ -5,29 +5,35 @@
 
 mod common;
 
-use common::{MockBpa, start_server};
 use core::{
     num::{NonZeroU32, NonZeroU64},
     time::Duration,
 };
-use hardy_async::available_parallelism;
-use hardy_async::sync::spin::Mutex;
-use hardy_bpa::bpa::BpaRegistration;
-use hardy_bpa::cla::{self, ClaAddress, ClaInit, ForwardBundleResult, Lanes};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+use hardy_async::{available_parallelism, sync::spin::Mutex};
 use hardy_bpa::{
     Bytes, async_trait,
-    cla::{Cla, Segment, Sink},
+    bpa::BpaRegistration,
+    cla::{self, Cla, ClaAddress, ClaInit, ForwardBundleResult, Segment, Sink},
+    lanes::Lanes,
     stream::Receiver,
 };
 use hardy_bpv7::{bundle::Id, creation_timestamp::CreationTimestamp, eid::NodeId};
 use hardy_proto::client::RemoteBpa;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, atomic::AtomicUsize};
-use tokio::spawn;
-use tokio::sync::Semaphore;
-use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::mpsc::unbounded_channel;
-use tokio::time::timeout;
+use tokio::{
+    spawn,
+    sync::{
+        Semaphore,
+        mpsc::{UnboundedSender, unbounded_channel},
+    },
+    time::timeout,
+};
+
+use common::{MockBpa, start_server};
 
 // A mock CLA that records lifecycle callbacks and forward requests.
 struct MockCla {

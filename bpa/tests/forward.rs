@@ -15,22 +15,21 @@ use hardy_bpa::keys::KeyProvider;
 use hardy_bpa::{
     Bytes, async_trait,
     bpa::{Bpa, BpaRegistration},
-    cla::{self, Cla, ClaInit, Lanes},
+    cla::{self, Cla, ClaInit},
+    lanes::Lanes,
     services::{self, SendOptions},
     stream::{Receiver, Segment},
 };
 #[cfg(feature = "rfc9173")]
 use hardy_bpa::{
     builder::BpaBuilder,
+    cla::{Acceptance, ClaAddress},
     filter::{Classifier, ClassifyContext, Verdict, pack::FilterPack, slots::MetadataDelta},
-};
-use hardy_bpv7::{
-    block,
-    eid::{Eid, IpnNodeId, NodeId},
-    parse::Parsed,
+    node_ids::NodeIds,
 };
 #[cfg(feature = "rfc9173")]
 use hardy_bpv7::{
+    Bundle,
     bpsec::{
         DecryptingReader,
         encryptor::{self, Encryptor},
@@ -40,13 +39,17 @@ use hardy_bpv7::{
     },
     builder::Builder,
     bundle::Flags as BundleFlags,
-    crc,
+    crc::CrcType,
     creation_timestamp::CreationTimestamp,
     dtn_time::DtnTime,
     hop_info::HopInfo,
-    parse::parse,
     reader::ReaderExt,
     status_report::{AdministrativeRecord, ReasonCode},
+};
+use hardy_bpv7::{
+    block::{self, Block},
+    eid::{Eid, IpnNodeId, NodeId, Service},
+    parse::{Parsed, parse},
 };
 use hardy_cbor::encode::emit;
 #[cfg(feature = "rfc9173")]
@@ -54,6 +57,9 @@ use rand::{TryRng, rngs::SysRng};
 // Aliased: `time`'s duration, the arithmetic type of `OffsetDateTime`.
 #[cfg(feature = "rfc9173")]
 use time::{Duration as TimeDuration, OffsetDateTime};
+
+#[cfg(feature = "rfc9173")]
+use self::common::verify_all_bibs;
 
 mod common;
 
@@ -282,7 +288,7 @@ async fn recv_event(rx: &flume::Receiver<Event>, secs: u64) -> Event {
 }
 
 // The block of `block_type` in `parsed`.
-fn extension(parsed: &Parsed, block_type: block::Type) -> &block::Block {
+fn extension(parsed: &Parsed, block_type: block::Type) -> &Block {
     parsed
         .bundle
         .blocks
@@ -344,11 +350,7 @@ async fn streaming_cla_receives_the_rebuild_as_segments() {
 
     let app = SendOnlyApp::new();
     let source_eid = bpa
-        .register_application(
-            hardy_bpv7::eid::Service::Ipn(42),
-            app.clone(),
-            Lanes::Serial,
-        )
+        .register_application(Service::Ipn(42), app.clone(), Lanes::Serial)
         .await
         .unwrap();
     let dest = originate(&app, b"Hello remote").await;
@@ -372,7 +374,7 @@ async fn streaming_cla_receives_the_rebuild_as_segments() {
         .collect();
     assert_eq!(total_len, data.len() as u64);
 
-    let parsed = hardy_bpv7::parse::parse(data.into()).expect("Failed to parse forwarded bundle");
+    let parsed = parse(data.into()).expect("Failed to parse forwarded bundle");
     assert_eq!(parsed.bundle.primary.id.source, source_eid);
     assert_eq!(parsed.bundle.primary.destination, dest);
     let Eid::Ipn { fqnn, .. } = source_eid else {
@@ -431,11 +433,7 @@ async fn buffered_cla_receives_whole_bundle() {
 
     let app = SendOnlyApp::new();
     let source_eid = bpa
-        .register_application(
-            hardy_bpv7::eid::Service::Ipn(42),
-            app.clone(),
-            Lanes::Serial,
-        )
+        .register_application(Service::Ipn(42), app.clone(), Lanes::Serial)
         .await
         .unwrap();
     let dest = originate(&app, b"Hello adapter").await;
@@ -472,13 +470,9 @@ async fn failed_streamed_forward_is_requeued_and_retried() {
         .unwrap();
 
     let app = SendOnlyApp::new();
-    bpa.register_application(
-        hardy_bpv7::eid::Service::Ipn(42),
-        app.clone(),
-        Lanes::Serial,
-    )
-    .await
-    .unwrap();
+    bpa.register_application(Service::Ipn(42), app.clone(), Lanes::Serial)
+        .await
+        .unwrap();
     originate(&app, b"Try again").await;
 
     assert!(matches!(recv_event(&events_rx, 5).await, Event::Failed));
@@ -671,11 +665,7 @@ async fn legacy_fixture(patterns: &[&str]) -> (Bpa, Arc<SendOnlyApp>, flume::Rec
 
     let app = SendOnlyApp::new();
     let source_eid = bpa
-        .register_application(
-            hardy_bpv7::eid::Service::Ipn(42),
-            app.clone(),
-            Lanes::Serial,
-        )
+        .register_application(Service::Ipn(42), app.clone(), Lanes::Serial)
         .await
         .unwrap();
     (bpa, app, events_rx, source_eid)
@@ -834,7 +824,7 @@ async fn legacy_relay_holding(keys: Vec<Key>) -> (Bpa, Arc<BufferedCla>, flume::
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("default-allocator peer".as_bytes().into()),
+            ClaAddress::Private("default-allocator peer".as_bytes().into()),
             &[remote_node(2)],
         )
         .await
@@ -943,7 +933,7 @@ async fn assert_forwarded(
         let Event::Forward(data) = event else {
             panic!("only the bundle and its reports leave the node");
         };
-        let report = hardy_bpv7::parse::parse(data).expect("the report parses");
+        let report = parse(data).expect("the report parses");
         assert!(
             report.bundle.primary.flags.is_admin_record,
             "the bundle leaves once"
@@ -960,7 +950,7 @@ async fn assert_forwarded_legacy(
     events_rx: flume::Receiver<Event>,
     received: &Parsed,
 ) -> Parsed {
-    let forwarded = assert_forwarded(bpa, events_rx, received).await;
+    let out = assert_forwarded(bpa, events_rx, received).await;
     // The re-encode keeps the node and service numbers.
     let legacy = |eid: &Eid| match eid {
         Eid::Ipn {
@@ -973,26 +963,26 @@ async fn assert_forwarded_legacy(
         other => panic!("the received bundle carries ipn EIDs, not {other}"),
     };
     assert_eq!(
-        forwarded.bundle.primary.id.source,
+        out.bundle.primary.id.source,
         legacy(&received.bundle.primary.id.source)
     );
     assert_eq!(
-        forwarded.bundle.primary.destination,
+        out.bundle.primary.destination,
         legacy(&received.bundle.primary.destination)
     );
     assert_eq!(
-        forwarded.bundle.primary.report_to,
+        out.bundle.primary.report_to,
         legacy(&received.bundle.primary.report_to)
     );
     assert_eq!(
-        previous_node(&forwarded),
+        previous_node(&out),
         Eid::LegacyIpn {
             fqnn: relay_node(1),
             service_number: 0
         },
         "the relay names itself in the two-element form"
     );
-    forwarded
+    out
 }
 
 // Sign `targets` of `bundle` under `scope` from its source: one BIB where
@@ -1076,23 +1066,23 @@ async fn legacy_peer_takes_a_default_allocator_bundle_whose_bib_scopes_the_prima
         .expect("build the bundle");
     let built = parse(Bytes::from(data)).unwrap();
     let key = sign_key();
-    let received = signed(&built, &[1], ScopeFlags::default(), &key);
+    let bundle = signed(&built, &[1], ScopeFlags::default(), &key);
 
-    receive(&cla, &received).await;
-    let forwarded = assert_forwarded(bpa, events_rx, &received).await;
+    receive(&cla, &bundle).await;
+    let out = assert_forwarded(bpa, events_rx, &bundle).await;
     assert_eq!(
-        forwarded.bundle.primary.id.source,
-        received.bundle.primary.id.source
+        out.bundle.primary.id.source,
+        bundle.bundle.primary.id.source
     );
     assert_eq!(
-        forwarded.bundle.primary.destination,
-        received.bundle.primary.destination
+        out.bundle.primary.destination,
+        bundle.bundle.primary.destination
     );
     assert_eq!(
-        forwarded.bundle.primary.report_to,
-        received.bundle.primary.report_to
+        out.bundle.primary.report_to,
+        bundle.bundle.primary.report_to
     );
-    common::verify_all_bibs(&forwarded.data, &KeySet::new(vec![key]))
+    verify_all_bibs(&out.data, &KeySet::new(vec![key]))
         .expect("the payload's signature, over the primary, verifies at the peer");
 }
 
@@ -1117,7 +1107,7 @@ async fn legacy_peer_takes_a_bundle_whose_bib_leaves_the_primary_out() {
     receive(&cla, &received).await;
     let forwarded = assert_forwarded_legacy(bpa, events_rx, &received).await;
     assert_eq!(forwarded.bibs.len(), 1, "the payload's BIB travels");
-    common::verify_all_bibs(&forwarded.data, &KeySet::new(vec![key]))
+    verify_all_bibs(&forwarded.data, &KeySet::new(vec![key]))
         .expect("the payload's signature verifies after the re-encode");
 }
 
@@ -1195,11 +1185,11 @@ async fn legacy_peer_takes_a_bundle_whose_bcb_leaves_the_primary_out() {
 async fn legacy_peer_takes_a_bundle_whose_only_bib_ingress_removes() {
     let sign_key = sign_key();
     let (built, hop_count) = legacy_bound_bundle();
-    let received = signed(&built, &[hop_count], ScopeFlags::default(), &sign_key);
+    let bundle = signed(&built, &[hop_count], ScopeFlags::default(), &sign_key);
 
     let (bpa, cla, events_rx) = legacy_relay_holding(vec![sign_key]).await;
-    receive(&cla, &received).await;
-    let forwarded = assert_forwarded_legacy(bpa, events_rx, &received).await;
+    receive(&cla, &bundle).await;
+    let forwarded = assert_forwarded_legacy(bpa, events_rx, &bundle).await;
     assert!(
         !forwarded
             .bundle
@@ -1210,8 +1200,8 @@ async fn legacy_peer_takes_a_bundle_whose_only_bib_ingress_removes() {
     );
 
     let (bpa, cla, events_rx) = legacy_relay().await;
-    receive(&cla, &received).await;
-    assert_dropped_as_unexpected(bpa, events_rx, &received).await;
+    receive(&cla, &bundle).await;
+    assert_dropped_as_unexpected(bpa, events_rx, &bundle).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1353,7 +1343,7 @@ struct KeysBySource(Vec<(Eid, Key)>);
 
 #[cfg(feature = "rfc9173")]
 impl KeyProvider for KeysBySource {
-    fn key_source(&self, _bundle: &hardy_bpv7::Bundle, _data: &[u8]) -> Box<dyn KeySource> {
+    fn key_source(&self, _bundle: &Bundle, _data: &[u8]) -> Box<dyn KeySource> {
         Box::new(self.clone())
     }
 }
@@ -1389,10 +1379,7 @@ async fn relay_with(
 ) -> Parsed {
     let bpa = configure(
         Bpa::builder()
-            .node_ids(
-                hardy_bpa::node_ids::NodeIds::try_from([NodeId::Ipn(relay_node(1))].as_slice())
-                    .unwrap(),
-            )
+            .node_ids(NodeIds::try_from([NodeId::Ipn(relay_node(1))].as_slice()).unwrap())
             .key_provider(Arc::new(FixedKeys(keys))),
     )
     .build()
@@ -1482,9 +1469,9 @@ fn assert_protected_blocks_untouched(received: &Parsed, out: &Parsed) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keyless_relay_forwards_a_signed_then_encrypted_bundle() {
     let enc_key = enc_key();
-    let received = protected_bundle(&sign_key(), &enc_key, &[]);
+    let bundle = protected_bundle(&sign_key(), &enc_key, &[]);
 
-    let out = relay(&received.data, Vec::new()).await;
+    let out = relay(&bundle.data, Vec::new()).await;
 
     let hop_info = extension(&out, block::Type::HopCount)
         .extract::<HopInfo>(&out.data)
@@ -1497,7 +1484,7 @@ async fn keyless_relay_forwards_a_signed_then_encrypted_bundle() {
         .expect("the previous node is resident");
     assert_eq!(previous, Eid::from(relay_node(1)), "the relay names itself");
 
-    assert_protected_blocks_untouched(&received, &out);
+    assert_protected_blocks_untouched(&bundle, &out);
 
     let keys = KeySet::new(vec![enc_key]);
     let payload = DecryptingReader::new(&out.bundle.blocks, &out.data, &out.bcbs, &keys)
@@ -1515,19 +1502,19 @@ async fn keyless_relay_forwards_a_signed_then_encrypted_bundle() {
 async fn keyless_relay_forwards_an_encrypted_hop_count_unchanged() {
     let enc_key = enc_key();
     let source: Eid = "ipn:1.3.1".parse().unwrap();
-    let received = protected_bundle(
+    let bundle = protected_bundle(
         &sign_key(),
         &enc_key,
         &[(block::Type::HopCount, &source, &enc_key)],
     );
     assert!(
-        extension(&received, block::Type::HopCount).bcb.is_some(),
+        extension(&bundle, block::Type::HopCount).bcb.is_some(),
         "the Hop Count arrives encrypted"
     );
 
-    let out = relay(&received.data, Vec::new()).await;
+    let out = relay(&bundle.data, Vec::new()).await;
 
-    assert_protected_blocks_untouched(&received, &out);
+    assert_protected_blocks_untouched(&bundle, &out);
     let previous = extension(&out, block::Type::PreviousNode)
         .extract::<Eid>(&out.data)
         .expect("the previous node decodes")
@@ -1560,13 +1547,13 @@ fn hop_count_under(out: &Parsed, key: Key) -> HopInfo {
 async fn key_holding_relay_increments_an_encrypted_hop_count() {
     let enc_key = enc_key();
     let source: Eid = "ipn:1.3.1".parse().unwrap();
-    let received = protected_bundle(
+    let bundle = protected_bundle(
         &sign_key(),
         &enc_key,
         &[(block::Type::HopCount, &source, &enc_key)],
     );
 
-    let out = relay(&received.data, vec![enc_key.clone()]).await;
+    let out = relay(&bundle.data, vec![enc_key.clone()]).await;
 
     let hop_count = extension(&out, block::Type::HopCount);
     assert!(hop_count.bcb.is_none(), "the Hop Count leaves in plaintext");
@@ -1577,7 +1564,7 @@ async fn key_holding_relay_increments_an_encrypted_hop_count() {
     assert_eq!(hop_info.count, 2, "the relay increments the count");
     assert_eq!(
         extension(&out, block::Type::Payload).payload(&out.data),
-        extension(&received, block::Type::Payload).payload(&received.data),
+        extension(&bundle, block::Type::Payload).payload(&bundle.data),
         "the payload's ciphertext is untouched"
     );
     let keys = KeySet::new(vec![enc_key]);
@@ -1596,13 +1583,13 @@ async fn key_holding_relay_increments_an_encrypted_hop_count() {
 async fn key_holding_relay_forwards_a_possibly_signed_hop_count_unchanged() {
     let previous = Eid::from(relay_node(4));
     let hop_key = enc_key();
-    let received = protected_bundle(
+    let bundle = protected_bundle(
         &sign_key(),
         &enc_key(),
         &[(block::Type::HopCount, &previous, &hop_key)],
     );
 
-    let out = relay_with(&received.data, Vec::new(), |builder| {
+    let out = relay_with(&bundle.data, Vec::new(), |builder| {
         builder.key_provider(Arc::new(KeysBySource(vec![(
             previous.clone(),
             hop_key.clone(),
@@ -1610,7 +1597,7 @@ async fn key_holding_relay_forwards_a_possibly_signed_hop_count_unchanged() {
     })
     .await;
 
-    assert_protected_blocks_untouched(&received, &out);
+    assert_protected_blocks_untouched(&bundle, &out);
     assert_eq!(
         hop_count_under(&out, hop_key).count,
         1,
@@ -1650,13 +1637,13 @@ fn assert_previous_node_replaced(received: &Parsed, out: &Parsed) {
 async fn key_holding_relay_accepts_an_encrypted_previous_node_beside_an_unreadable_bib() {
     let previous = Eid::from(relay_node(4));
     let hop_key = enc_key();
-    let received = protected_bundle(
+    let bundle = protected_bundle(
         &sign_key(),
         &enc_key(),
         &[(block::Type::PreviousNode, &previous, &hop_key)],
     );
 
-    let out = relay_with(&received.data, Vec::new(), |builder| {
+    let out = relay_with(&bundle.data, Vec::new(), |builder| {
         builder.key_provider(Arc::new(KeysBySource(vec![(
             previous.clone(),
             hop_key.clone(),
@@ -1664,7 +1651,7 @@ async fn key_holding_relay_accepts_an_encrypted_previous_node_beside_an_unreadab
     })
     .await;
 
-    assert_previous_node_replaced(&received, &out);
+    assert_previous_node_replaced(&bundle, &out);
 }
 
 // A relay without the hop's key fails to accept the Previous Node's BCB, so
@@ -1674,15 +1661,15 @@ async fn key_holding_relay_accepts_an_encrypted_previous_node_beside_an_unreadab
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keyless_relay_replaces_an_encrypted_previous_node_beside_an_unreadable_bib() {
     let previous = Eid::from(relay_node(4));
-    let received = protected_bundle(
+    let bundle = protected_bundle(
         &sign_key(),
         &enc_key(),
         &[(block::Type::PreviousNode, &previous, &enc_key())],
     );
 
-    let out = relay(&received.data, Vec::new()).await;
+    let out = relay(&bundle.data, Vec::new()).await;
 
-    assert_previous_node_replaced(&received, &out);
+    assert_previous_node_replaced(&bundle, &out);
 }
 
 // One encrypted BIB covers the Hop Count and a partner block, so removing
@@ -1705,7 +1692,7 @@ async fn key_holding_relay_forwards_a_hop_count_sharing_an_encrypted_bib_unchang
             .with_payload(b"relay me".as_slice().into())
             .build(CreationTimestamp::now())
             .expect("build the bundle");
-        let built = hardy_bpv7::parse::parse(Bytes::from(data)).unwrap();
+        let built = parse(Bytes::from(data)).unwrap();
         let number = |block_type| {
             *built
                 .bundle
@@ -1732,11 +1719,11 @@ async fn key_holding_relay_forwards_a_hop_count_sharing_an_encrypted_bib_unchang
                 )
                 .expect("sign the target");
         }
-        let signed = hardy_bpv7::parse::parse(Bytes::from(
+        let bundle = parse(Bytes::from(
             signing.rebuild().expect("rebuild the signed bundle"),
         ))
         .unwrap();
-        let mut encrypting = Encryptor::new(&signed.bundle, &signed.data);
+        let mut encrypting = Encryptor::new(&bundle.bundle, &bundle.data);
         for target in targets {
             encrypting
                 .encrypt_block(
@@ -1747,11 +1734,11 @@ async fn key_holding_relay_forwards_a_hop_count_sharing_an_encrypted_bib_unchang
                 )
                 .expect("encrypt the target");
         }
-        let received = hardy_bpv7::parse::parse(Bytes::from(
+        let bundle = parse(Bytes::from(
             encrypting.rebuild().expect("rebuild the encrypted bundle"),
         ))
         .unwrap();
-        let bibs: Vec<&block::Block> = received
+        let bibs: Vec<&Block> = bundle
             .bundle
             .blocks
             .values()
@@ -1768,9 +1755,9 @@ async fn key_holding_relay_forwards_a_hop_count_sharing_an_encrypted_bib_unchang
             vec![sign_key.clone(), enc_key.clone()],
             vec![enc_key.clone()],
         ] {
-            let out = relay(&received.data, keys).await;
+            let out = relay(&bundle.data, keys).await;
 
-            assert_protected_blocks_untouched(&received, &out);
+            assert_protected_blocks_untouched(&bundle, &out);
             assert_eq!(
                 hop_count_under(&out, enc_key.clone()).count,
                 1,
@@ -1811,7 +1798,7 @@ fn per_hop_under_encrypted_bib(
         .with_payload(b"relay me".as_slice().into())
         .build(timestamp)
         .expect("build the bundle");
-    let built = hardy_bpv7::parse::parse(Bytes::from(data)).unwrap();
+    let built = parse(Bytes::from(data)).unwrap();
     let target = *built
         .bundle
         .blocks
@@ -1828,7 +1815,7 @@ fn per_hop_under_encrypted_bib(
             sign_key,
         )
         .expect("sign the per-hop block");
-    let signed = hardy_bpv7::parse::parse(Bytes::from(
+    let bundle = parse(Bytes::from(
         signer.rebuild().expect("rebuild the signed bundle"),
     ))
     .unwrap();
@@ -1836,7 +1823,7 @@ fn per_hop_under_encrypted_bib(
         include_security_header: false,
         ..ScopeFlags::default()
     };
-    let mut encrypting = Encryptor::new(&signed.bundle, &signed.data);
+    let mut encrypting = Encryptor::new(&bundle.bundle, &bundle.data);
     encrypting
         .encrypt_block(
             target,
@@ -1850,7 +1837,7 @@ fn per_hop_under_encrypted_bib(
             .encrypt_block(1, encryptor::Context::AES_GCM(flags), source, enc_key)
             .expect("encrypt the payload");
     }
-    hardy_bpv7::parse::parse(Bytes::from(
+    parse(Bytes::from(
         encrypting.rebuild().expect("rebuild the encrypted bundle"),
     ))
     .unwrap()
@@ -1861,10 +1848,7 @@ fn per_hop_under_encrypted_bib(
 #[cfg(feature = "rfc9173")]
 async fn relay_refusal(received: &Parsed, keys: Vec<Key>) -> ReasonCode {
     let bpa = Bpa::builder()
-        .node_ids(
-            hardy_bpa::node_ids::NodeIds::try_from([NodeId::Ipn(relay_node(1))].as_slice())
-                .unwrap(),
-        )
+        .node_ids(NodeIds::try_from([NodeId::Ipn(relay_node(1))].as_slice()).unwrap())
         .key_provider(Arc::new(FixedKeys(keys)))
         .status_reports(true)
         .build()
@@ -1894,7 +1878,7 @@ async fn relay_refusal(received: &Parsed, keys: Vec<Key>) -> ReasonCode {
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("peer".as_bytes().into()),
+            ClaAddress::Private("peer".as_bytes().into()),
             &[NodeId::Ipn(relay_node(2))],
         )
         .await
@@ -1908,14 +1892,14 @@ async fn relay_refusal(received: &Parsed, keys: Vec<Key>) -> ReasonCode {
             .dispatch(None, None, &mut received.data.clone())
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // The timeout only bounds a regression.
     let Event::Forward(report) = recv_event(&events_rx, 5).await else {
         panic!("Expected the deletion report");
     };
-    let report = hardy_bpv7::parse::parse(report).expect("the report parses");
+    let report = parse(report).expect("the report parses");
     assert!(
         report.bundle.primary.flags.is_admin_record,
         "only a status report leaves the relay"
@@ -1951,21 +1935,22 @@ fn unprotected(out: &Parsed) -> bool {
 #[cfg(feature = "rfc9173")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keyless_relay_replaces_a_bundle_age_an_encrypted_bib_may_cover() {
-    let created = DtnTime::saturating_from(OffsetDateTime::now_utc() - TimeDuration::seconds(10));
-    let received = per_hop_under_encrypted_bib(
+    let creation_time =
+        DtnTime::saturating_from(OffsetDateTime::now_utc() - TimeDuration::seconds(10));
+    let bundle = per_hop_under_encrypted_bib(
         block::Type::BundleAge,
         block::Flags {
             delete_bundle_on_failure: true,
             report_on_failure: true,
             ..Default::default()
         },
-        CreationTimestamp::from_parts(Some(created), 1),
+        CreationTimestamp::from_parts(Some(creation_time), 1),
         false,
         &sign_key(),
         &enc_key(),
     );
 
-    let out = relay(&received.data, Vec::new()).await;
+    let out = relay(&bundle.data, Vec::new()).await;
 
     assert!(unprotected(&out), "the BIB and BCB go with the block");
     let age = extension(&out, block::Type::BundleAge)
@@ -1984,7 +1969,7 @@ async fn keyless_relay_replaces_a_bundle_age_an_encrypted_bib_may_cover() {
 #[cfg(feature = "rfc9173")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keyless_relay_replaces_a_previous_node_an_encrypted_bib_may_cover() {
-    let received = per_hop_under_encrypted_bib(
+    let bundle = per_hop_under_encrypted_bib(
         block::Type::PreviousNode,
         block::Flags::default(),
         CreationTimestamp::now(),
@@ -1992,11 +1977,11 @@ async fn keyless_relay_replaces_a_previous_node_an_encrypted_bib_may_cover() {
         &sign_key(),
         &enc_key(),
     );
-    let out = relay(&received.data, Vec::new()).await;
+    let out = relay(&bundle.data, Vec::new()).await;
     assert!(unprotected(&out), "the BIB and BCB go with the block");
-    assert_previous_node_replaced(&received, &out);
+    assert_previous_node_replaced(&bundle, &out);
 
-    let received = per_hop_under_encrypted_bib(
+    let bundle = per_hop_under_encrypted_bib(
         block::Type::PreviousNode,
         block::Flags {
             delete_bundle_on_failure: true,
@@ -2008,7 +1993,7 @@ async fn keyless_relay_replaces_a_previous_node_an_encrypted_bib_may_cover() {
         &enc_key(),
     );
     assert_eq!(
-        relay_refusal(&received, Vec::new()).await,
+        relay_refusal(&bundle, Vec::new()).await,
         ReasonCode::BlockUnsupported
     );
 }
@@ -2027,7 +2012,7 @@ async fn key_holding_relay_reads_no_bib_on_a_previous_nodes_account() {
             ..Default::default()
         },
     ] {
-        let received = per_hop_under_encrypted_bib(
+        let bundle = per_hop_under_encrypted_bib(
             block::Type::PreviousNode,
             flags,
             CreationTimestamp::now(),
@@ -2035,8 +2020,8 @@ async fn key_holding_relay_reads_no_bib_on_a_previous_nodes_account() {
             &sign_key(),
             &enc_key,
         );
-        let out = relay(&received.data, vec![enc_key.clone()]).await;
-        assert_previous_node_replaced(&received, &out);
+        let out = relay(&bundle.data, vec![enc_key.clone()]).await;
+        assert_previous_node_replaced(&bundle, &out);
         assert!(
             out.bundle
                 .blocks
@@ -2064,7 +2049,7 @@ fn previous_node_signed_with_the_payload(sign_key: &Key, enc_key: &Key) -> Parse
         .with_payload(b"relay me".as_slice().into())
         .build(CreationTimestamp::now())
         .expect("build the bundle");
-    let built = hardy_bpv7::parse::parse(Bytes::from(data)).unwrap();
+    let built = parse(Bytes::from(data)).unwrap();
     let previous = *built
         .bundle
         .blocks
@@ -2088,11 +2073,11 @@ fn previous_node_signed_with_the_payload(sign_key: &Key, enc_key: &Key) -> Parse
             )
             .expect("sign the target");
     }
-    let signed = hardy_bpv7::parse::parse(Bytes::from(
+    let bundle = parse(Bytes::from(
         signing.rebuild().expect("rebuild the signed bundle"),
     ))
     .unwrap();
-    let mut encryptor = Encryptor::new(&signed.bundle, &signed.data);
+    let mut encryptor = Encryptor::new(&bundle.bundle, &bundle.data);
     encryptor
         .encrypt_block(
             previous,
@@ -2101,7 +2086,7 @@ fn previous_node_signed_with_the_payload(sign_key: &Key, enc_key: &Key) -> Parse
             enc_key,
         )
         .expect("encrypt the Previous Node, and so its BIB");
-    hardy_bpv7::parse::parse(Bytes::from(
+    parse(Bytes::from(
         encryptor.rebuild().expect("rebuild the encrypted bundle"),
     ))
     .unwrap()
@@ -2114,11 +2099,11 @@ fn previous_node_signed_with_the_payload(sign_key: &Key, enc_key: &Key) -> Parse
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_key_holding_relay_reads_no_bib_on_a_previous_nodes_account() {
     let (sign_key, enc_key) = (sign_key(), enc_key());
-    let received = previous_node_signed_with_the_payload(&sign_key, &enc_key);
+    let bundle = previous_node_signed_with_the_payload(&sign_key, &enc_key);
 
-    let out = relay(&received.data, vec![sign_key, enc_key]).await;
+    let out = relay(&bundle.data, vec![sign_key, enc_key]).await;
 
-    assert_previous_node_replaced(&received, &out);
+    assert_previous_node_replaced(&bundle, &out);
     let count = |block_type| {
         out.bundle
             .blocks
@@ -2155,7 +2140,7 @@ fn with_failed_hop_count_sharing_an_encrypted_bib(sign_key: &Key, enc_key: &Key)
             must_replicate: true,
             ..Default::default()
         })
-        .with_crc_type(crc::CrcType::None)
+        .with_crc_type(CrcType::None)
         .build(
             emit(&HopInfo {
                 limit: NonZeroU8::new(64).unwrap(),
@@ -2167,7 +2152,7 @@ fn with_failed_hop_count_sharing_an_encrypted_bib(sign_key: &Key, enc_key: &Key)
         .with_payload(b"relay me".as_slice().into())
         .build(CreationTimestamp::now())
         .expect("build the bundle");
-    let built = hardy_bpv7::parse::parse(Bytes::from(data)).unwrap();
+    let built = parse(Bytes::from(data)).unwrap();
     let hop_count = *built
         .bundle
         .blocks
@@ -2192,17 +2177,17 @@ fn with_failed_hop_count_sharing_an_encrypted_bib(sign_key: &Key, enc_key: &Key)
             )
             .expect("sign the target");
     }
-    let signed = hardy_bpv7::parse::parse(Bytes::from(
+    let bundle = parse(Bytes::from(
         signing.rebuild().expect("rebuild the signed bundle"),
     ))
     .unwrap();
     // Raising the count of 1 in the data's last byte keeps valid CBOR but
     // breaks the signature; with no CRC, the altered block still parses.
-    let end = usize::try_from(signed.bundle.blocks[&hop_count].payload_range().end).unwrap();
-    let mut data = signed.data.to_vec();
+    let end = usize::try_from(bundle.bundle.blocks[&hop_count].payload_range().end).unwrap();
+    let mut data = bundle.data.to_vec();
     data[end - 1] += 1;
-    let altered = hardy_bpv7::parse::parse(Bytes::from(data)).unwrap();
-    let mut encrypting = Encryptor::new(&altered.bundle, &altered.data);
+    let bundle = parse(Bytes::from(data)).unwrap();
+    let mut encrypting = Encryptor::new(&bundle.bundle, &bundle.data);
     for target in targets {
         encrypting
             .encrypt_block(
@@ -2213,7 +2198,7 @@ fn with_failed_hop_count_sharing_an_encrypted_bib(sign_key: &Key, enc_key: &Key)
             )
             .expect("encrypt the target");
     }
-    hardy_bpv7::parse::parse(Bytes::from(
+    parse(Bytes::from(
         encrypting.rebuild().expect("rebuild the encrypted bundle"),
     ))
     .unwrap()
@@ -2226,9 +2211,9 @@ fn with_failed_hop_count_sharing_an_encrypted_bib(sign_key: &Key, enc_key: &Key)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn key_holding_relay_discards_a_failed_hop_count_with_its_shared_encrypted_bib() {
     let (sign_key, enc_key) = (sign_key(), enc_key());
-    let received = with_failed_hop_count_sharing_an_encrypted_bib(&sign_key, &enc_key);
+    let bundle = with_failed_hop_count_sharing_an_encrypted_bib(&sign_key, &enc_key);
 
-    let out = relay(&received.data, vec![sign_key, enc_key]).await;
+    let out = relay(&bundle.data, vec![sign_key, enc_key]).await;
 
     let present = |block_type| {
         out.bundle
@@ -2243,7 +2228,7 @@ async fn key_holding_relay_discards_a_failed_hop_count_with_its_shared_encrypted
     );
     assert_eq!(
         extension(&out, block::Type::Payload).payload(&out.data),
-        extension(&received, block::Type::Payload).payload(&received.data),
+        extension(&bundle, block::Type::Payload).payload(&bundle.data),
         "the payload's ciphertext is untouched"
     );
 }
@@ -2261,7 +2246,7 @@ fn with_signed_hop_count(sign_key: &Key) -> Parsed {
         .with_payload(b"relay me".as_slice().into())
         .build(CreationTimestamp::now())
         .expect("build the bundle");
-    let built = hardy_bpv7::parse::parse(Bytes::from(data)).unwrap();
+    let built = parse(Bytes::from(data)).unwrap();
     let hop_count = *built
         .bundle
         .blocks
@@ -2278,7 +2263,7 @@ fn with_signed_hop_count(sign_key: &Key) -> Parsed {
             sign_key,
         )
         .expect("sign the Hop Count");
-    hardy_bpv7::parse::parse(Bytes::from(
+    parse(Bytes::from(
         signer.rebuild().expect("rebuild the signed bundle"),
     ))
     .unwrap()
@@ -2291,7 +2276,7 @@ fn with_signed_hop_count(sign_key: &Key) -> Parsed {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_relay_increments_a_signed_hop_count_only_as_its_acceptor() {
     let sign_key = sign_key();
-    let received = with_signed_hop_count(&sign_key);
+    let bundle = with_signed_hop_count(&sign_key);
     let count = |out: &Parsed| {
         extension(out, block::Type::HopCount)
             .extract::<HopInfo>(&out.data)
@@ -2300,16 +2285,16 @@ async fn a_relay_increments_a_signed_hop_count_only_as_its_acceptor() {
             .count
     };
 
-    let out = relay(&received.data, vec![sign_key]).await;
+    let out = relay(&bundle.data, vec![sign_key]).await;
     assert_eq!(count(&out), 2, "the acceptor increments the count");
     assert!(unprotected(&out), "the BIB empties at ingress");
 
-    let out = relay(&received.data, Vec::new()).await;
-    assert_protected_blocks_untouched(&received, &out);
+    let out = relay(&bundle.data, Vec::new()).await;
+    assert_protected_blocks_untouched(&bundle, &out);
     assert_eq!(count(&out), 1, "a keyless relay leaves the count");
     assert_eq!(
         extension(&out, block::Type::HopCount).payload(&out.data),
-        extension(&received, block::Type::HopCount).payload(&received.data),
+        extension(&bundle, block::Type::HopCount).payload(&bundle.data),
         "the Hop Count leaves byte-identical"
     );
 }
@@ -2332,7 +2317,7 @@ fn with_encrypted_bundle_age(enc_key: &Key, timestamp: CreationTimestamp) -> Par
         .with_payload(b"relay me".as_slice().into())
         .build(timestamp)
         .expect("build the bundle");
-    let built = hardy_bpv7::parse::parse(Bytes::from(data)).unwrap();
+    let built = parse(Bytes::from(data)).unwrap();
     let age = *built
         .bundle
         .blocks
@@ -2348,7 +2333,7 @@ fn with_encrypted_bundle_age(enc_key: &Key, timestamp: CreationTimestamp) -> Par
     encryptor
         .encrypt_block(age, encryptor::Context::AES_GCM(flags), source, enc_key)
         .expect("encrypt the Bundle Age block");
-    hardy_bpv7::parse::parse(Bytes::from(
+    parse(Bytes::from(
         encryptor.rebuild().expect("rebuild the encrypted bundle"),
     ))
     .unwrap()
@@ -2360,9 +2345,9 @@ fn with_encrypted_bundle_age(enc_key: &Key, timestamp: CreationTimestamp) -> Par
 #[cfg(feature = "rfc9173")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keyless_relay_reports_an_unreadable_bundle_age_as_unsupported() {
-    let received = with_encrypted_bundle_age(&enc_key(), CreationTimestamp::default());
+    let bundle = with_encrypted_bundle_age(&enc_key(), CreationTimestamp::default());
     assert_eq!(
-        relay_refusal(&received, Vec::new()).await,
+        relay_refusal(&bundle, Vec::new()).await,
         ReasonCode::BlockUnsupported
     );
 }
@@ -2373,14 +2358,15 @@ async fn keyless_relay_reports_an_unreadable_bundle_age_as_unsupported() {
 #[cfg(feature = "rfc9173")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_classifier_has_a_relay_add_a_bundle_age() {
-    let created = DtnTime::saturating_from(OffsetDateTime::now_utc() - TimeDuration::seconds(10));
+    let creation_time =
+        DtnTime::saturating_from(OffsetDateTime::now_utc() - TimeDuration::seconds(10));
     let (_, data) = Builder::new("ipn:1.3.1".parse().unwrap(), "ipn:1.2.99".parse().unwrap())
         .with_payload(b"relay me".as_slice().into())
-        .build(CreationTimestamp::from_parts(Some(created), 1))
+        .build(CreationTimestamp::from_parts(Some(creation_time), 1))
         .expect("build the bundle");
-    let received = Bytes::from(data);
+    let data = Bytes::from(data);
 
-    let out = relay_with(&received, Vec::new(), |builder| {
+    let out = relay_with(&data, Vec::new(), |builder| {
         let mut pack = FilterPack::new("test");
         pack.ingress_classifier("bundle-age", AddsBundleAge);
         builder.add_filters(pack)
@@ -2392,7 +2378,7 @@ async fn a_classifier_has_a_relay_add_a_bundle_age() {
         .expect("the bundle age is resident");
     assert!(age >= 10_000, "the age is the clock's: {age} ms");
 
-    let out = relay(&received, Vec::new()).await;
+    let out = relay(&data, Vec::new()).await;
     assert!(
         !out.bundle
             .blocks
@@ -2435,18 +2421,21 @@ impl Classifier for DeclinesBundleAge {
 #[cfg(feature = "rfc9173")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_keyless_relay_replaces_an_unreadable_bundle_age() {
-    let created = DtnTime::saturating_from(OffsetDateTime::now_utc() - TimeDuration::seconds(10));
-    let received =
-        with_encrypted_bundle_age(&enc_key(), CreationTimestamp::from_parts(Some(created), 1));
-    let unprotected = |out: &Parsed| {
+    let creation_time =
+        DtnTime::saturating_from(OffsetDateTime::now_utc() - TimeDuration::seconds(10));
+    let bundle = with_encrypted_bundle_age(
+        &enc_key(),
+        CreationTimestamp::from_parts(Some(creation_time), 1),
+    );
+    let in_plaintext = |out: &Parsed| {
         out.bundle
             .blocks
             .values()
             .all(|b| b.bcb.is_none() && b.block_type != block::Type::BlockSecurity)
     };
 
-    let out = relay(&received.data, Vec::new()).await;
-    assert!(unprotected(&out), "the BCB goes with the block it covered");
+    let out = relay(&bundle.data, Vec::new()).await;
+    assert!(in_plaintext(&out), "the BCB goes with the block it covered");
     let age = extension(&out, block::Type::BundleAge)
         .extract::<u64>(&out.data)
         .expect("the bundle age decodes")
@@ -2456,13 +2445,13 @@ async fn a_keyless_relay_replaces_an_unreadable_bundle_age() {
         "the age is the clock's, not the discarded block's: {age} ms"
     );
 
-    let out = relay_with(&received.data, Vec::new(), |builder| {
+    let out = relay_with(&bundle.data, Vec::new(), |builder| {
         let mut pack = FilterPack::new("test");
         pack.ingress_classifier("bundle-age", DeclinesBundleAge);
         builder.add_filters(pack)
     })
     .await;
-    assert!(unprotected(&out), "the BCB goes with the block it covered");
+    assert!(in_plaintext(&out), "the BCB goes with the block it covered");
     assert!(
         !out.bundle
             .blocks

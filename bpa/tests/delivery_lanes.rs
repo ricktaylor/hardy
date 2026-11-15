@@ -17,9 +17,10 @@ use hardy_bpa::{
     bpa::{Bpa, BpaRegistration},
     builder::BpaBuilder,
     bundle::BundleStatus,
-    cla::{self, Lanes},
+    cla::{self, Acceptance, Cla, ClaAddress, ClaInit, ForwardBundleResult, Sink},
+    lanes::Lanes,
     node_ids::NodeIds,
-    services,
+    services::{self, Service, ServiceSink, StatusNotify},
     storage::{MetadataMemStorage, MetadataStorage},
     stream::{Receiver, Segment},
 };
@@ -27,7 +28,8 @@ use hardy_bpv7::{
     builder::Builder,
     bundle::Id,
     creation_timestamp::CreationTimestamp,
-    eid::{Eid, IpnNodeId, NodeId, Service},
+    // Aliased: `Service` is the `services` trait.
+    eid::{Eid, IpnNodeId, NodeId, Service as ServiceId},
     status_report::ReasonCode,
 };
 use time::OffsetDateTime;
@@ -39,7 +41,7 @@ use tokio::time::{Duration, timeout};
 // Each delivery holds until the test sends on or drops `release_tx`, and
 // `max_in_flight` records the most deliveries ever in flight at once.
 struct HoldService {
-    sink: Once<Box<dyn services::ServiceSink>>,
+    sink: Once<Box<dyn ServiceSink>>,
     entered_tx: flume::Sender<Id>,
     release_rx: flume::Receiver<()>,
     delivered_tx: flume::Sender<Id>,
@@ -77,8 +79,8 @@ impl HoldService {
 }
 
 #[async_trait]
-impl services::Service for HoldService {
-    async fn on_register(&self, _endpoint: &Eid, sink: Box<dyn services::ServiceSink>) {
+impl Service for HoldService {
+    async fn on_register(&self, _endpoint: &Eid, sink: Box<dyn ServiceSink>) {
         self.sink.call_once(|| sink);
     }
 
@@ -113,7 +115,7 @@ impl services::Service for HoldService {
         &self,
         _bundle_id: &Id,
         _from: &Eid,
-        _kind: services::StatusNotify,
+        _kind: StatusNotify,
         _reason: ReasonCode,
         _timestamp: Option<OffsetDateTime>,
     ) {
@@ -122,14 +124,14 @@ impl services::Service for HoldService {
 
 // Injects inbound bundles; never forwards.
 struct IngressCla {
-    sink: Once<Box<dyn cla::Sink>>,
+    sink: Once<Box<dyn Sink>>,
 }
 
 #[async_trait]
-impl cla::Cla for IngressCla {
+impl Cla for IngressCla {
     async fn on_register(
         &self,
-        sink: Box<dyn cla::Sink>,
+        sink: Box<dyn Sink>,
         _node_ids: &[NodeId],
         _max_bundle_size: Option<NonZeroU64>,
     ) {
@@ -141,12 +143,12 @@ impl cla::Cla for IngressCla {
     async fn forward(
         &self,
         _lane: Option<u32>,
-        _cla_addr: &cla::ClaAddress,
+        _cla_addr: &ClaAddress,
         _bundle_id: &Id,
         _total_len: u64,
         _stream: &mut dyn Receiver<Segment>,
-    ) -> cla::Result<cla::ForwardBundleResult> {
-        Ok(cla::ForwardBundleResult::Sent)
+    ) -> cla::Result<ForwardBundleResult> {
+        Ok(ForwardBundleResult::Sent)
     }
 }
 
@@ -182,7 +184,7 @@ async fn rig(
     bpa.start(false).await;
 
     let (svc, handles) = HoldService::new();
-    bpa.register_service(Service::Ipn(SERVICE), svc.clone(), lanes)
+    bpa.register_service(ServiceId::Ipn(SERVICE), svc.clone(), lanes)
         .await
         .unwrap();
 
@@ -191,7 +193,7 @@ async fn rig(
         "ingress".to_string(),
         ingress.clone(),
         None,
-        cla::ClaInit::default(),
+        ClaInit::default(),
     )
     .await
     .unwrap();
@@ -219,7 +221,7 @@ async fn queue_bundles(ingress: &IngressCla, count: u32) -> Vec<Id> {
                 .dispatch(None, None, &mut Bytes::from(data))
                 .await
                 .unwrap(),
-            cla::Acceptance::Accepted
+            Acceptance::Accepted
         );
         ids.push(bundle.primary.id);
     }

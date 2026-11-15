@@ -3,18 +3,30 @@
 //! services that need a contiguous bundle.
 
 use core::{num::NonZeroU64, time::Duration};
-#[cfg(feature = "rfc9173")]
-use hardy_bpa::keys::KeyProvider;
+use std::{
+    borrow::Cow,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
 use hardy_bpa::{
     Bytes, async_trait,
     bpa::{Bpa, BpaRegistration},
     builder::BpaBuilder,
-    cla::{self, Lanes},
+    cla,
     filter::{RewriteContext, Rewriter, pack::FilterPack},
+    lanes::Lanes,
     node_ids::NodeIds,
     services,
     storage::{MetadataMemStorage, MetadataStorage},
     stream::{Receiver, Segment, buffer_stream},
+};
+#[cfg(feature = "rfc9173")]
+use hardy_bpa::{
+    cla::{Acceptance, ClaInit},
+    keys::KeyProvider,
 };
 #[cfg(feature = "rfc9173")]
 use hardy_bpv7::{
@@ -26,8 +38,8 @@ use hardy_bpv7::{
     },
 };
 use hardy_bpv7::{
-    // Aliased: the key `Type` from bpsec is imported above.
-    block::{self, Type as BlockType},
+    // Aliased: `Type` is the bpsec key type and `Flags` the bundle flags.
+    block::{Flags as BlockFlags, Type as BlockType},
     builder::Builder,
     bundle::{Flags, Id},
     crc::CrcType,
@@ -38,13 +50,6 @@ use hardy_bpv7::{
 };
 #[cfg(feature = "rfc9173")]
 use rand::{TryRng, rngs::SysRng};
-use std::{
-    borrow::Cow,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
 // ---------------------------------------------------------------------------
 
 enum Event {
@@ -492,7 +497,7 @@ impl Rewriter for Inserter {
         ctx.editor()
             .insert(
                 INSERTED,
-                block::Flags::default(),
+                BlockFlags::default(),
                 CrcType::None,
                 b"inserted".as_slice().into(),
             )
@@ -1014,14 +1019,9 @@ async fn a_service_receives_an_accepted_payload_in_plaintext() {
         .await
         .unwrap();
     let cla = IngressCla::new();
-    bpa.register_cla(
-        "ingress".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("ingress".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
     assert_eq!(
         cla.sink
             .get()
@@ -1029,7 +1029,7 @@ async fn a_service_receives_an_accepted_payload_in_plaintext() {
             .dispatch(None, None, &mut data.clone())
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     let Event::Streamed { segments, .. } = recv_event(&events_rx, 5).await else {

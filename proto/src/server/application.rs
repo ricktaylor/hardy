@@ -1,5 +1,5 @@
 use super::*;
-use proto::service::*;
+use proto::{lanes::declared, service::*};
 
 type AppSink = Arc<dyn hardy_bpa::services::ApplicationSink>;
 
@@ -262,7 +262,7 @@ async fn run_application_session(
                         register_request::ServiceId::Ipn(s) => hardy_bpv7::eid::Service::Ipn(*s),
                     })
                     .ok_or_else(|| tonic::Status::invalid_argument("service_id is required"))?;
-                let lanes = proto::service::declared_lanes(request.lanes)?;
+                let lanes = declared(request.lanes)?;
                 let endpoint_id = bpa
                     .register_application(service_id, app.clone(), lanes)
                     .await

@@ -1,4 +1,4 @@
-use hardy_bpa::{bpa::BpaRegistration, cla::Lanes};
+use hardy_bpa::{bpa::BpaRegistration, lanes::Lanes};
 
 use super::*;
 
