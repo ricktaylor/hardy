@@ -1,17 +1,30 @@
 use core::num::NonZeroU32;
 
-use hardy_async::Semaphore;
+use hardy_async::{Semaphore, TaskPool, closeable::Receiver};
 use hardy_bpv7::eid::Eid;
 use tracing::warn;
 
 use super::*;
-use crate::lanes;
+use crate::{
+    bundle::Bundle,
+    lanes::seat::{budget, drain, effective},
+    policy::FlowController,
+};
 
 // PeerTable uses hardy_async::sync::spin::RwLock because:
 // 1. All operations are O(1) HashMap lookups/inserts
 // 2. Read-heavy pattern (forward is called frequently)
 // 3. No blocking/iteration while holding lock
 // 4. Avoids OS rwlock overhead on hot forwarding path
+
+/// The egress seat's settings, the same for every peer: the depth of each
+/// queue's in-memory channel, and the cap on any one peer's concurrent
+/// forwards, whatever its CLA declares.
+#[derive(Clone, Copy)]
+pub struct EgressConfig {
+    pub poll_channel_depth: usize,
+    pub lane_cap: NonZeroU32,
+}
 
 pub struct Peer {
     // The id every one of `queues` is keyed under.
@@ -33,13 +46,12 @@ impl Peer {
     /// half-built state to guard against.
     ///
     /// The peer keeps up to its effective lanes of forwards in flight: one
-    /// for a serial CLA, a limited CLA's count bounded by `egress_lane_cap`,
-    /// or the cap for an unlimited one, shared by all of the peer's queue
-    /// pollers, so the declaration holds whatever the policy's queue count.
-    #[allow(clippy::too_many_arguments)]
+    /// for a serial CLA, a limited CLA's count bounded by the egress lane
+    /// cap, or the cap for an unlimited one, shared by all of the peer's
+    /// queue pollers, so the declaration holds whatever the policy's queue
+    /// count.
     pub async fn start(
-        poll_channel_depth: usize,
-        egress_lane_cap: NonZeroU32,
+        config: EgressConfig,
         cla: Arc<registry::Cla>,
         peer: u32,
         cla_addr: ClaAddress,
@@ -58,12 +70,12 @@ impl Peer {
             ))
             .await;
 
-        let lanes = lanes::budget(lanes::effective(cla.lanes, egress_lane_cap));
+        let lanes = budget(effective(cla.lanes, config.lane_cap));
         let queue_count = cla.policy.queue_count().get();
         let mut queues = Vec::with_capacity(queue_count as usize);
         for q in 0..queue_count {
             queues.push(Self::start_queue_poller(
-                poll_channel_depth,
+                config.poll_channel_depth,
                 lanes.clone(),
                 controller.clone(),
                 store.clone(),
@@ -125,14 +137,14 @@ impl Peer {
     /// `instrument` feature.
     #[cfg_attr(not(feature = "instrument"), allow(unused_variables))]
     async fn drain_queue(
-        rx: hardy_async::closeable::Receiver<bundle::Bundle>,
+        rx: Receiver<Bundle>,
         lanes: Semaphore,
-        controller: Arc<dyn policy::FlowController>,
-        forwards: hardy_async::TaskPool,
+        controller: Arc<dyn FlowController>,
+        forwards: TaskPool,
         peer: u32,
         queue: u32,
     ) {
-        lanes::drain(&rx, &lanes, |bundle, lane| {
+        drain(&rx, &lanes, |bundle, lane| {
             let controller = controller.clone();
             hardy_async::spawn!(
                 forwards,
@@ -305,27 +317,28 @@ mod tests {
     //     todo!("Verify the controller's queue_for() selects the peer queue");
     // }
 
-    use core::{future::Future, pin::pin};
+    use core::{future::Future, pin::pin, time::Duration};
 
     use futures::poll;
     use hardy_async::closeable;
+    use tokio::{task::yield_now, time::timeout};
 
     use super::*;
     use crate::bundle::tests::test_bundle;
 
     struct HoldController {
-        entered_tx: flume::Sender<hardy_bpv7::bundle::Id>,
+        entered_tx: flume::Sender<Id>,
         release_rx: flume::Receiver<()>,
-        finished_tx: flume::Sender<hardy_bpv7::bundle::Id>,
+        finished_tx: flume::Sender<Id>,
     }
 
     #[async_trait]
-    impl policy::FlowController for HoldController {
+    impl FlowController for HoldController {
         fn queue_for(&self) -> u32 {
             0
         }
 
-        async fn forward(&self, _queue: u32, bundle: bundle::Bundle) {
+        async fn forward(&self, _queue: u32, bundle: Bundle) {
             let _ = self.entered_tx.send(bundle.id().clone());
             let _ = self.release_rx.recv_async().await;
             let _ = self.finished_tx.send(bundle.id().clone());
@@ -333,12 +346,12 @@ mod tests {
     }
 
     struct Rig {
-        tx: closeable::Sender<bundle::Bundle>,
-        rx: closeable::Receiver<bundle::Bundle>,
+        tx: closeable::Sender<Bundle>,
+        rx: closeable::Receiver<Bundle>,
         controller: Arc<HoldController>,
-        entered_rx: flume::Receiver<hardy_bpv7::bundle::Id>,
+        entered_rx: flume::Receiver<Id>,
         release_tx: flume::Sender<()>,
-        finished_rx: flume::Receiver<hardy_bpv7::bundle::Id>,
+        finished_rx: flume::Receiver<Id>,
     }
 
     // A queue's in-memory channel — what the poller drains — with `count`
@@ -371,13 +384,13 @@ mod tests {
     // regression.
     async fn drive_until_entered<P: Future<Output = ()> + Unpin>(
         poller: &mut P,
-        entered: &flume::Receiver<hardy_bpv7::bundle::Id>,
+        entered: &flume::Receiver<Id>,
         n: usize,
     ) {
-        tokio::time::timeout(tokio::time::Duration::from_secs(10), async {
+        timeout(Duration::from_secs(10), async {
             while entered.len() < n {
                 assert!(poll!(&mut *poller).is_pending());
-                tokio::task::yield_now().await;
+                yield_now().await;
             }
         })
         .await
@@ -387,7 +400,7 @@ mod tests {
 
     // The timeout only bounds a regression.
     async fn recv<T>(rx: &flume::Receiver<T>) -> T {
-        tokio::time::timeout(tokio::time::Duration::from_secs(10), rx.recv_async())
+        timeout(Duration::from_secs(10), rx.recv_async())
             .await
             .expect("the timeout only bounds a regression")
             .unwrap()
@@ -396,10 +409,10 @@ mod tests {
     #[tokio::test]
     async fn the_poller_pulls_no_bundle_without_a_free_lane() {
         let rig = rig(5).await;
-        let forwards = hardy_async::TaskPool::new();
+        let forwards = TaskPool::new();
         let drain_queue = Peer::drain_queue(
             rig.rx,
-            lanes::budget(NonZeroU32::new(2).unwrap()),
+            budget(NonZeroU32::new(2).unwrap()),
             rig.controller.clone(),
             forwards.clone(),
             1,
@@ -424,35 +437,34 @@ mod tests {
     #[tokio::test]
     async fn a_closed_queue_poller_waits_for_its_forwards() {
         let rig = rig(2).await;
-        let forwards = hardy_async::TaskPool::new();
-        let poller = Peer::drain_queue(
+        let forwards = TaskPool::new();
+        let drain_queue = Peer::drain_queue(
             rig.rx,
-            lanes::budget(NonZeroU32::new(2).unwrap()),
+            budget(NonZeroU32::new(2).unwrap()),
             rig.controller.clone(),
             forwards.clone(),
             1,
             0,
         );
-        let mut poller = pin!(poller);
+        let mut drain_queue = pin!(drain_queue);
 
-        drive_until_entered(&mut poller, &rig.entered_rx, 2).await;
+        drive_until_entered(&mut drain_queue, &rig.entered_rx, 2).await;
         rig.tx.close();
         assert!(
-            poll!(poller.as_mut()).is_pending(),
+            poll!(drain_queue.as_mut()).is_pending(),
             "both forwards are still in flight"
         );
 
         rig.release_tx.send(()).unwrap();
         recv(&rig.finished_rx).await;
         assert!(
-            poll!(poller.as_mut()).is_pending(),
+            poll!(drain_queue.as_mut()).is_pending(),
             "one forward is still in flight"
         );
 
         rig.release_tx.send(()).unwrap();
-        // The timeout only bounds a regression: the poller returns once the
-        // last forward has finished.
-        tokio::time::timeout(tokio::time::Duration::from_secs(10), poller)
+        // The timeout only bounds a regression.
+        timeout(Duration::from_secs(10), drain_queue)
             .await
             .expect("the poller returns once its forwards finish");
         assert_eq!(rig.finished_rx.len(), 1, "the last forward finished");

@@ -149,25 +149,30 @@ mod tests {
     };
 
     #[cfg(feature = "rfc9173")]
-    use hardy_bpv7::bpsec::{
-        key::{Key, KeyAlgorithm, KeySet, KeySource, Operation, Type},
-        signer::{self, Signer},
+    use hardy_bpv7::{
+        bpsec::{
+            key::{Key, KeyAlgorithm, KeySet, KeySource, Operation, Type},
+            signer::{self, Signer},
+        },
+        builder::Builder,
+        creation_timestamp::CreationTimestamp,
     };
     #[cfg(feature = "rfc9173")]
     use rand::{TryRng, rngs::SysRng};
 
     use super::*;
-    #[cfg(feature = "rfc9173")]
-    use crate::keys::KeyProvider;
     use crate::{
         bpa::{Bpa, BpaRegistration},
-        cla::{ClaInit, Lanes},
+        cla::ClaInit,
+        lanes::Lanes,
         storage::{
             BundleMemStorage, BundleStorage, ConfirmResponse, MetadataMemStorage, MetadataStorage,
             Result as StorageResult,
         },
         stream::Sender,
     };
+    #[cfg(feature = "rfc9173")]
+    use crate::{keys::KeyProvider, node_ids::NodeIds};
 
     struct RecordingCla {
         sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
@@ -308,7 +313,7 @@ mod tests {
 
     #[cfg(feature = "rfc9173")]
     impl KeyProvider for FixedKeys {
-        fn key_source(&self, _: &hardy_bpv7::Bundle, _: &[u8]) -> Box<dyn KeySource> {
+        fn key_source(&self, _: &Bpv7Bundle, _: &[u8]) -> Box<dyn KeySource> {
             Box::new(KeySet::new(self.0.clone()))
         }
     }
@@ -345,13 +350,11 @@ mod tests {
         let (signing, rotated) = (random_key(), random_key());
         assert_ne!(signing, rotated, "the rotated key differs");
         let (signing_key, rotated_key) = (hmac_key(signing), hmac_key(rotated));
-        let (built, data) = hardy_bpv7::builder::Builder::new(
-            "ipn:0.3.1".parse().unwrap(),
-            "ipn:0.2.99".parse().unwrap(),
-        )
-        .with_payload(b"signed before the rotation".to_vec().into())
-        .build(hardy_bpv7::creation_timestamp::CreationTimestamp::now())
-        .unwrap();
+        let (built, data) =
+            Builder::new("ipn:0.3.1".parse().unwrap(), "ipn:0.2.99".parse().unwrap())
+                .with_payload(b"signed before the rotation".to_vec().into())
+                .build(CreationTimestamp::now())
+                .unwrap();
         let mut signer = Signer::new(&built, &data);
         signer
             .sign_block(
@@ -360,8 +363,8 @@ mod tests {
                 "ipn:0.3.1".parse().unwrap(),
                 &signing_key,
             )
-            .expect("sign the payload");
-        let data = Bytes::from(signer.rebuild().expect("rebuild the signed bundle"));
+            .expect("the payload signs");
+        let data = Bytes::from(signer.rebuild().expect("the signed bundle rebuilds"));
         let storage_name = data_store.save(data.clone()).await.unwrap();
         let mut metadata = bundle::BundleMetadata::originated();
         metadata.storage_name = Some(storage_name.clone());
@@ -373,7 +376,7 @@ mod tests {
         let id = bundle.id().clone();
         assert!(metadata_store.insert(&bundle).await.unwrap());
 
-        let node_ids = crate::node_ids::NodeIds::try_from(
+        let node_ids = NodeIds::try_from(
             [NodeId::Ipn(IpnNodeId {
                 allocator_id: 0,
                 node_number: 1,
@@ -431,11 +434,11 @@ mod tests {
         .unwrap();
         let data = Bytes::from(data);
         let storage_name = data_store.save(data.clone()).await.unwrap();
-        let parsed = parse(data.clone()).unwrap().bundle;
+        let bpv7 = parse(data.clone()).unwrap().bundle;
         let mut metadata = bundle::BundleMetadata::originated();
         metadata.storage_name = Some(storage_name);
         let bundle = bundle::Bundle {
-            bpv7: parsed,
+            bpv7,
             metadata,
             status: bundle::BundleStatus::ForwardAckPending { peer: 7 },
         };
@@ -528,11 +531,11 @@ mod tests {
         .unwrap();
         let data = Bytes::from(data);
         let storage_name = data_store.save(data.clone()).await.unwrap();
-        let parsed = parse(data.clone()).unwrap().bundle;
+        let bpv7 = parse(data.clone()).unwrap().bundle;
         let mut metadata = bundle::BundleMetadata::originated();
         metadata.storage_name = Some(storage_name);
         let bundle = bundle::Bundle {
-            bpv7: parsed,
+            bpv7,
             metadata,
             status: bundle::BundleStatus::DispatchPending,
         };
@@ -672,11 +675,11 @@ mod tests {
             .unwrap();
             let data = Bytes::from(data);
             let storage_name = data_store.save(data.clone()).await.unwrap();
-            let parsed = parse(data.clone()).unwrap().bundle;
+            let bpv7 = parse(data.clone()).unwrap().bundle;
             let mut metadata = bundle::BundleMetadata::originated();
             metadata.storage_name = Some(storage_name);
             let bundle = bundle::Bundle {
-                bpv7: parsed,
+                bpv7,
                 metadata,
                 status,
             };

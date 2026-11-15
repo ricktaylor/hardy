@@ -71,10 +71,10 @@ impl Dispatcher {
     /// recalled: the reaper defers it, and the unregister sweep only touches
     /// the queued status.
     async fn claim_delivery(&self, bundle: &mut bundle::Bundle, service_eid: &Eid) -> bool {
-        let claimed = bundle::BundleStatus::DeliveryAckPending {
+        let status = bundle::BundleStatus::DeliveryAckPending {
             service: service_eid.clone(),
         };
-        self.store.swap_status(bundle, &claimed).await
+        self.store.swap_status(bundle, &status).await
     }
 
     /// Loads a claimed bundle until its headers are resident, the rest
@@ -96,16 +96,16 @@ impl Dispatcher {
         seen: &routing::RibSnapshot,
     ) -> Option<(bundle::Bundle, LoadedBundle)> {
         let (bundle, stream) = self.load_or_drop(bundle).await?;
-        let loaded = pull_headers(&bundle.bpv7, stream, self.filters.deliver.peek).await;
+        let loaded_bundle = pull_headers(&bundle.bpv7, stream, self.filters.deliver.peek).await;
         if service.cancel.is_cancelled() {
             debug!("Service unregistered during the load, parking the bundle");
-            let parked = bundle::BundleStatus::WaitingForService {
+            let status = bundle::BundleStatus::WaitingForService {
                 service: service_eid.clone(),
             };
-            self.park_bundle(bundle, parked, seen).await;
+            self.park_bundle(bundle, status, seen).await;
             return None;
         }
-        Some((bundle, loaded))
+        Some((bundle, loaded_bundle))
     }
 
     /// Offer a claimed bundle to its service. Runs strictly inside the
@@ -159,7 +159,7 @@ impl Dispatcher {
                     .bpv7
                     .blocks
                     .get(&1)
-                    .trace_expect("A stored bundle has no payload block");
+                    .trace_expect("a stored bundle has a payload block");
                 if block.bcb.is_some() {
                     debug!("Payload still encrypted at delivery; dropped");
                     return OfferOutcome::Dropped(bundle, Some(ReasonCode::BlockUnsupported));
@@ -227,22 +227,36 @@ impl Dispatcher {
         Ok(editor.is_modified().then(|| {
             editor
                 .rebuild()
-                .trace_expect("The delivery rewrite failed to rebuild the bundle")
+                .trace_expect("the delivery rewrite rebuilds the bundle")
         }))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    // `ServiceId` keeps bpv7's service identifier apart from the registry's
-    // `Service` imported above; `services::Service`, the trait, stays
-    // qualified for the same reason.
+    #[cfg(feature = "rfc9173")]
+    use core::time::Duration;
+
+    #[cfg(feature = "rfc9173")]
+    use flume::unbounded;
+    // Aliased: `Sender` and `Receiver` are the BPA's stream traits.
+    use flume::{Receiver as FlumeReceiver, Sender as FlumeSender, bounded};
+    #[cfg(feature = "rfc9173")]
+    use hardy_async::sync::spin::Once;
+    // Aliased: `super::*` brings in the registry's `Service`, so bpv7's
+    // service number is `ServiceId`, and the `services::Service` trait stays
+    // qualified.
     use hardy_bpv7::{bundle::Id, eid::Service as ServiceId};
     #[cfg(feature = "rfc9173")]
     use hardy_bpv7::{
         eid::{IpnNodeId, NodeId},
         status_report::AdministrativeRecord,
     };
+    #[cfg(feature = "rfc9173")]
+    use hardy_cbor::decode::parse;
+    use time::OffsetDateTime;
+    #[cfg(feature = "rfc9173")]
+    use tokio::time::timeout;
 
     use super::*;
     #[cfg(feature = "rfc9173")]
@@ -255,10 +269,10 @@ mod tests {
         stream::{Sender, buffer_stream},
     };
     use crate::{
-        cla::Lanes,
         dispatcher::tests::{
             CountingBundleStorage, bundle_data, deletion_reasons, reporting_dispatcher, seed,
         },
+        lanes::Lanes,
         storage::{BundleStorage, MetadataMemStorage, MetadataStorage},
         stream::{Receiver, Segment},
     };
@@ -267,13 +281,13 @@ mod tests {
     #[cfg(feature = "rfc9173")]
     struct DeletingStore {
         inner: BundleMemStorage,
-        deleted_tx: flume::Sender<Bytes>,
+        deleted_tx: FlumeSender<Bytes>,
     }
 
     #[cfg(feature = "rfc9173")]
     impl DeletingStore {
-        fn new() -> (Arc<Self>, flume::Receiver<Bytes>) {
-            let (deleted_tx, deleted_rx) = flume::unbounded();
+        fn new() -> (Arc<Self>, FlumeReceiver<Bytes>) {
+            let (deleted_tx, deleted_rx) = unbounded();
             (
                 Arc::new(Self {
                     inner: BundleMemStorage::new(None, None),
@@ -311,8 +325,8 @@ mod tests {
     // keeps its sink: dropping the sink unregisters the application.
     #[cfg(feature = "rfc9173")]
     struct RecordingApp {
-        sink: hardy_async::sync::spin::Once<Box<dyn services::ApplicationSink>>,
-        delivered_tx: flume::Sender<Bytes>,
+        sink: Once<Box<dyn services::ApplicationSink>>,
+        delivered_tx: FlumeSender<Bytes>,
     }
 
     #[cfg(feature = "rfc9173")]
@@ -327,7 +341,7 @@ mod tests {
         async fn on_deliver(
             &self,
             _bundle_id: &Id,
-            _expiry: time::OffsetDateTime,
+            _expiry: OffsetDateTime,
             _ack_requested: bool,
             total_len: u64,
             stream: &mut dyn Receiver<Segment>,
@@ -343,7 +357,7 @@ mod tests {
             _from: &Eid,
             _kind: services::StatusNotify,
             _reason: ReasonCode,
-            _timestamp: Option<time::OffsetDateTime>,
+            _timestamp: Option<OffsetDateTime>,
         ) {
         }
     }
@@ -379,7 +393,7 @@ mod tests {
         let storage_name = bundle_store.save(data.clone()).await.unwrap();
         let mut record = bundle::Bundle::new(
             bpv7,
-            bundle::BundleMetadata::new(time::OffsetDateTime::now_utc(), Origin::Recovered),
+            bundle::BundleMetadata::new(OffsetDateTime::now_utc(), Origin::Recovered),
         );
         record.metadata.storage_name = Some(storage_name);
         record.status = bundle::BundleStatus::WaitingForService {
@@ -388,11 +402,11 @@ mod tests {
         assert!(metadata_store.insert(&record).await.unwrap());
 
         // Registration polls the park and offers the record.
-        let (delivered_tx, delivered_rx) = flume::unbounded();
+        let (delivered_tx, delivered_rx) = unbounded();
         bpa.register_application(
-            hardy_bpv7::eid::Service::Ipn(9),
+            ServiceId::Ipn(9),
             Arc::new(RecordingApp {
-                sink: hardy_async::sync::spin::Once::new(),
+                sink: Once::new(),
                 delivered_tx,
             }),
             Lanes::Serial,
@@ -401,23 +415,19 @@ mod tests {
         .unwrap();
 
         // The timeouts only bound a regression.
-        let deleted =
-            tokio::time::timeout(core::time::Duration::from_secs(5), deleted_rx.recv_async())
-                .await
-                .expect("the record is deleted")
-                .expect("the store is open");
-        assert_eq!(deleted, data, "the encrypted record is deleted");
+        let actual = timeout(Duration::from_secs(5), deleted_rx.recv_async())
+            .await
+            .expect("the record is deleted")
+            .expect("the store is open");
+        assert_eq!(actual, data, "the encrypted record is deleted");
 
         // The first delivery is the deletion report, not the ciphertext.
-        let delivered = tokio::time::timeout(
-            core::time::Duration::from_secs(5),
-            delivered_rx.recv_async(),
-        )
-        .await
-        .expect("the deletion is reported to the application")
-        .expect("the application is registered");
+        let payload = timeout(Duration::from_secs(5), delivered_rx.recv_async())
+            .await
+            .expect("the deletion is reported to the application")
+            .expect("the application is registered");
         let AdministrativeRecord::BundleStatusReport(status) =
-            hardy_cbor::decode::parse(&delivered).expect("the first delivery is the report");
+            parse(&payload).expect("the first delivery is the report");
         assert!(status.deleted.is_some(), "deletion asserted");
         assert_eq!(status.reason, ReasonCode::BlockUnsupported);
         bpa.shutdown().await;
@@ -427,7 +437,7 @@ mod tests {
 
     // Records each delivery, and completes it.
     struct RecordingService {
-        deliveries_tx: flume::Sender<Id>,
+        deliveries_tx: FlumeSender<Id>,
     }
 
     #[async_trait]
@@ -439,7 +449,7 @@ mod tests {
         async fn on_deliver(
             &self,
             bundle_id: &Id,
-            _expiry: time::OffsetDateTime,
+            _expiry: OffsetDateTime,
             _total_len: u64,
             _stream: &mut dyn Receiver<Segment>,
         ) -> services::Result<()> {
@@ -453,15 +463,15 @@ mod tests {
             _from: &Eid,
             _kind: services::StatusNotify,
             _reason: ReasonCode,
-            _timestamp: Option<time::OffsetDateTime>,
+            _timestamp: Option<OffsetDateTime>,
         ) {
         }
     }
 
     // The registration `deliver_bundle` delivers to, with its live delivery
     // queue, recording each delivery.
-    fn recording_service(dispatcher: &Dispatcher) -> (Arc<Service>, flume::Receiver<Id>) {
-        let (deliveries_tx, deliveries_rx) = flume::bounded(16);
+    fn recording_service(dispatcher: &Dispatcher) -> (Arc<Service>, FlumeReceiver<Id>) {
+        let (deliveries_tx, deliveries_rx) = bounded(16);
         let eid: Eid = SERVICE.parse().unwrap();
         let (tx, _rx) = dispatcher.new_delivery_channel(&eid);
         let service = Service::new(

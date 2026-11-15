@@ -12,7 +12,8 @@ use hardy_bpa::{
     Bytes, async_trait,
     bpa::{Bpa, BpaRegistration},
     bundle::{Bundle, BundleMetadata, BundleStatus},
-    cla::{self, Acceptance, ClaInit, Lanes},
+    cla::{self, Acceptance, ClaInit},
+    lanes::Lanes,
     node_ids::NodeIds,
     services,
     storage::{

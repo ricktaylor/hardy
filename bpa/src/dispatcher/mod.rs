@@ -230,15 +230,19 @@ impl Dispatcher {
     /// its data is missing (`DepletedStorage`).
     ///
     /// This is the last checkpoint before the bundle is acted on, and it
-    /// resolves whatever it refuses rather than leave it to the reaper: the
-    /// hand-off callers have already claimed the bundle (`ForwardAckPending`,
-    /// `DeliveryAckPending`), and the reaper defers those claims, so a bundle
-    /// left to it would leave the claim dangling. The expiry check follows
-    /// the load, which takes real time, so a hand-off never commences for a
-    /// bundle that expired during it. Like every drop, the resolution is
-    /// conditional on the caller's status snapshot: where another resolver
-    /// got there first — the reaper, or a sweep that moved the claimed
-    /// bundle on — its resolution stands, and this one stays silent.
+    /// resolves whatever it refuses rather than leave it to the reaper. The
+    /// hand-off callers (`forward_bundle`, `deliver_bundle`) have already
+    /// claimed the bundle (`ForwardAckPending`, `DeliveryAckPending`), which
+    /// the reaper defers, so a bundle left to it would leave the claim
+    /// dangling. The administrative-record caller holds the bundle in
+    /// `Dispatching`, which the reaper does not defer: there both may find
+    /// it expired, and the conditional drop lets only one of them resolve
+    /// it. The expiry check follows the load, which takes real time, so a
+    /// bundle that expired during it is never acted on. Like every drop, the
+    /// resolution is conditional on the caller's status snapshot: where
+    /// another resolver resolved it first — the reaper, or a sweep that moved
+    /// a claimed bundle on — its resolution stands, and this one stays
+    /// silent.
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
     async fn load_or_drop(
         &self,
@@ -448,9 +452,11 @@ fn rewrite_received_headers(
         to_remove,
         keys,
     )?;
-    Ok(Some(editor.rebuild_bundle().trace_expect(
-        "The ingress rewrite failed to rebuild the bundle",
-    )))
+    Ok(Some(
+        editor
+            .rebuild_bundle()
+            .trace_expect("the ingress rewrite rebuilds the bundle"),
+    ))
 }
 
 /// Rewrites an arrival whose payload this node accepts (RFC 9172 §1.4), as
@@ -472,7 +478,7 @@ fn rewrite_received_bundle(
     let editor = edit_received(editor, parsed, accepted, to_remove, keys)?;
     Ok(editor
         .rebuild_streamed()
-        .trace_expect("The ingress rewrite failed to rebuild the bundle"))
+        .trace_expect("the ingress rewrite rebuilds the bundle"))
 }
 
 /// Applies the edits both ingress rewrites make: the accepted operations
@@ -546,7 +552,7 @@ fn remove_scheduled(
                 None => match error {
                     editor::Error::Bpsec(e) => return Err(e.into()),
                     editor::Error::Builder(builder::Error::InternalError(e)) => return Err(e),
-                    error => Err(error).trace_expect("The scheduled block removals failed"),
+                    error => Err(error).trace_expect("the header pass checked every removal"),
                 },
             },
         }
@@ -586,14 +592,14 @@ fn accept_operations(
         match editor.remove_encryption(number) {
             Ok(()) => {}
             Err(e) if taken_already(&e) => {}
-            Err(e) => Err(e).trace_expect("The acceptance of a block's BCB failed"),
+            Err(e) => Err(e).trace_expect("the accepted BCB operation was checked at ingress"),
         }
     }
     if services.integrity && matches!(block.bib, block::BibCoverage::Some(_)) {
         match editor.remove_integrity(number) {
             Ok(()) => {}
             Err(e) if taken_already(&e) => {}
-            Err(e) => Err(e).trace_expect("The acceptance of a block's BIB failed"),
+            Err(e) => Err(e).trace_expect("the accepted BIB operation was checked at ingress"),
         }
     }
 }
@@ -614,12 +620,20 @@ fn stored_name(bundle: &bundle::Bundle) -> &str {
         .metadata
         .storage_name
         .as_ref()
-        .trace_expect("Bundle without storage_name reached an output door")
+        .trace_expect("every record in the pipeline has its data stored")
 }
 
 // Fixtures shared by the dispatcher's submodule tests.
 #[cfg(test)]
 pub mod tests {
+    use core::time::Duration;
+
+    // Aliased: `Sender` and `Receiver` are the BPA's stream traits, and
+    // `bounded` is hardy-async's channel.
+    use flume::{
+        Receiver as FlumeReceiver, Sender as FlumeSender, bounded as flume_bounded, unbounded,
+    };
+    use hardy_async::channel::bounded;
     #[cfg(feature = "rfc9173")]
     use hardy_bpv7::bpsec::{
         encryptor::{Context, Encryptor},
@@ -634,9 +648,13 @@ pub mod tests {
         parse::parse,
         status_report::AdministrativeRecord,
     };
+    // Aliased: `parse` is bpv7's bundle parser.
+    use hardy_cbor::decode::parse as cbor_parse;
     use portable_atomic::{AtomicUsize, Ordering};
     #[cfg(feature = "rfc9173")]
     use rand::{TryRng, rngs::SysRng};
+    // Aliased beside core's `Duration`, which the bundle lifetimes take.
+    use time::{Duration as TimeDuration, OffsetDateTime};
 
     use super::*;
     use crate::{
@@ -773,16 +791,16 @@ pub mod tests {
     // while a load is in progress.
     pub struct GatedBundleStorage {
         inner: BundleMemStorage,
-        entered_tx: flume::Sender<()>,
-        release_rx: flume::Receiver<()>,
+        entered_tx: FlumeSender<()>,
+        release_rx: FlumeReceiver<()>,
     }
 
     impl GatedBundleStorage {
         // The storage, the receiver each load's entry signals, and the
         // sender whose drop releases the loads.
-        pub fn new() -> (Arc<Self>, flume::Receiver<()>, flume::Sender<()>) {
-            let (entered_tx, entered_rx) = flume::unbounded();
-            let (release_tx, release_rx) = flume::bounded(1);
+        pub fn new() -> (Arc<Self>, FlumeReceiver<()>, FlumeSender<()>) {
+            let (entered_tx, entered_rx) = unbounded();
+            let (release_tx, release_rx) = flume_bounded(1);
             (
                 Arc::new(Self {
                     inner: BundleMemStorage::new(None, None),
@@ -842,7 +860,7 @@ pub mod tests {
         metadata_store: &MetadataMemStorage,
         data_store: &dyn BundleStorage,
     ) -> Vec<ReasonCode> {
-        let (tx, rx) = hardy_async::channel::bounded(16);
+        let (tx, rx) = bounded(16);
         metadata_store
             .poll_pending(&tx, &bundle::BundleStatus::DispatchPending, 16)
             .await
@@ -856,8 +874,7 @@ pub mod tests {
                 .unwrap()
                 .unwrap();
             let payload = report.bpv7.blocks[&1].payload(&data).unwrap();
-            let AdministrativeRecord::BundleStatusReport(status) =
-                hardy_cbor::decode::parse(payload).unwrap();
+            let AdministrativeRecord::BundleStatusReport(status) = cbor_parse(payload).unwrap();
             assert!(status.deleted.is_some(), "a deletion report");
             reasons.push(status.reason);
         }
@@ -868,7 +885,7 @@ pub mod tests {
     // expired when `expired`.
     pub fn bundle_data(destination: &str, expired: bool) -> Bytes {
         let timestamp = if expired {
-            let past = time::OffsetDateTime::now_utc() - time::Duration::days(2);
+            let past = OffsetDateTime::now_utc() - TimeDuration::days(2);
             CreationTimestamp::from_parts(Some(DtnTime::saturating_from(past)), 1)
         } else {
             CreationTimestamp::now()
@@ -878,7 +895,7 @@ pub mod tests {
                 delete_report_requested: true,
                 ..Default::default()
             })
-            .with_lifetime(core::time::Duration::from_secs(24 * 60 * 60))
+            .with_lifetime(Duration::from_secs(24 * 60 * 60))
             .with_payload(b"queued".to_vec().into())
             .build(timestamp)
             .unwrap();
@@ -888,7 +905,7 @@ pub mod tests {
     // A bundle to `destination`, reporting to it, whose payload is under a
     // BCB, under a key generated per the no-literal-keys rule.
     #[cfg(feature = "rfc9173")]
-    pub fn encrypted_payload_to(destination: &str) -> (hardy_bpv7::Bundle, Bytes) {
+    pub fn encrypted_payload_to(destination: &str) -> (Bpv7Bundle, Bytes) {
         let mut key_bytes = vec![0u8; 32];
         SysRng.try_fill_bytes(&mut key_bytes).unwrap();
         let key = Key {
@@ -910,7 +927,7 @@ pub mod tests {
                 delete_report_requested: true,
                 ..Default::default()
             })
-            .with_lifetime(core::time::Duration::from_secs(3600))
+            .with_lifetime(Duration::from_secs(3600))
             .with_payload(b"secret".as_slice().into())
             .build(CreationTimestamp::now())
             .unwrap();
@@ -922,8 +939,8 @@ pub mod tests {
                 "ipn:0.2.1".parse().unwrap(),
                 &key,
             )
-            .expect("encrypt the payload");
-        let encrypted = Bytes::from(encryptor.rebuild().expect("rebuild the encrypted bundle"));
+            .expect("the payload encrypts");
+        let encrypted = Bytes::from(encryptor.rebuild().expect("the encrypted bundle rebuilds"));
         let parsed = parse(encrypted).expect("the encrypted bundle parses");
         (parsed.bundle, parsed.data)
     }

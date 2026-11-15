@@ -7,7 +7,7 @@ use anyhow::anyhow;
 use hardy_async::{TaskPool, signal::listen_for_cancel};
 use hardy_bpa::{
     bpa::{Bpa, BpaRegistration},
-    cla::Lanes,
+    lanes::Lanes,
 };
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
