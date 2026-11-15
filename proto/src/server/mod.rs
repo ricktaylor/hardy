@@ -22,11 +22,9 @@ mod service;
 fn registration_error_to_status(e: services::Error) -> Status {
     match e {
         services::Error::ServiceIdInUse(_) => Status::already_exists(e.to_string()),
-        services::Error::AdministrativeEndpoint(_)
-        | services::Error::DtnInvalidServiceName(_)
-        | services::Error::NoIpnNodeId
-        | services::Error::NoDtnNodeId
-        | services::Error::NodeId(_) => tonic::Status::invalid_argument(e.to_string()),
+        services::Error::AdministrativeEndpoint(_) | services::Error::NodeId(_) => {
+            Status::invalid_argument(e.to_string())
+        }
         services::Error::Disconnected => Status::unavailable(e.to_string()),
         other => Status::internal(other.to_string()),
     }
@@ -184,10 +182,14 @@ mod tests {
     use tonic::Code;
 
     use super::*;
-    use crate::proto::lanes::{Lanes as WireLanes, lanes::Kind};
-    use crate::proto::service::{
-        AppToBpa, RegisterRequest, ServiceToBpa, app_to_bpa, application_client::ApplicationClient,
-        register_request, service_client::ServiceClient, service_to_bpa,
+    // `Lanes` is the BPA's declaration; the generated message is aliased.
+    use crate::proto::{
+        lanes::{Lanes as WireLanes, lanes::Kind},
+        service::{
+            AppToBpa, RegisterRequest, ServiceToBpa, app_to_bpa,
+            application_client::ApplicationClient, register_request, service_client::ServiceClient,
+            service_to_bpa,
+        },
     };
 
     // The loopback host for test servers: IPv6 when available, IPv4 as a
