@@ -121,7 +121,7 @@ Unless `watch` is `none`, hardy-tvr monitors the contact plan file for changes, 
   scheduled, removed contacts are withdrawn, unchanged contacts are
   unaffected.
 - **File deleted**: all contacts from the file source are withdrawn.
-- **Parse errors on reload**: logged, existing contacts kept.
+- **Read or parse errors on reload**: logged, existing contacts kept.
 
 ## Metrics
 

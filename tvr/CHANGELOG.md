@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 - Contact-plan `duration` and `delay` values are parsed with `jiff`, replacing the unmaintained `humantime`. Days and weeks count as 24-hour multiples; months and years, which have no fixed length, are refused.
 
+### Fixed
+- A watched contact plan that fails to read or parse on reload keeps the current contacts, as documented. Previously the error became an empty plan, so one bad edit withdrew every contact. A deleted file still withdraws every contact.
+
 ## [0.2.0]
 
 ### Changed

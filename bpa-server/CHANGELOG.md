@@ -20,6 +20,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The `node-ids` configuration key is renamed `admin-endpoints`, naming what it always stored: the node's administrative endpoints, at most one per scheme (`ipn:[A.]B.0` or `dtn://node/`). `node-ids` remains accepted as an alias.
 - **BREAKING**: the `ipn-legacy-filter` cargo feature is removed and the `ipn-legacy-nodes` config key is always available (previously feature-gated; a build without the feature refused the key). The key now drives the BPA's built-in per-hop re-encode (`BpaBuilder::ipn_legacy_peers`) instead of registering the standalone `IpnLegacyFilter`, which had become inert — nothing populates the `BundleMetadata::next_hop` field it reads. The built-in rewrites the transmitted wire form only and never replaces the stored bundle's primary block.
 
+### Fixed
+- A watched static-routes file that fails to read or parse on reload keeps the installed routes, as documented. Previously the error became an empty route list, so one bad edit withdrew every static route, operator `drop` routes included. A deleted file still withdraws every route.
+
 ## [0.2.0]
 
 ### Added
