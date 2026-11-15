@@ -167,7 +167,7 @@ mod tests {
     use hardy_async::TaskPool;
     use hardy_bpa::{
         bpa::{Bpa, BpaRegistration},
-        cla::Lanes,
+        lanes::Lanes,
         node_ids,
         services::{Service, ServiceSink, StatusNotify},
         stream::{Receiver, Segment},
@@ -184,6 +184,7 @@ mod tests {
     use tonic::Code;
 
     use super::*;
+    use crate::proto::lanes::{Lanes as WireLanes, lanes::Kind};
     use crate::proto::service::{
         AppToBpa, RegisterRequest, ServiceToBpa, app_to_bpa, application_client::ApplicationClient,
         register_request, service_client::ServiceClient, service_to_bpa,
@@ -262,7 +263,7 @@ mod tests {
         }
     }
 
-    fn register_request(lanes: Option<register_request::Lanes>) -> RegisterRequest {
+    fn register_request(lanes: Option<WireLanes>) -> RegisterRequest {
         RegisterRequest {
             service_id: Some(register_request::ServiceId::Ipn(42)),
             lanes,
@@ -329,7 +330,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_zero_lane_limit_rejects_the_registration() {
         let (bpa, addr, tasks) = serve().await;
-        let zero = || register_request(Some(register_request::Lanes::Limited(0)));
+        let zero = || {
+            register_request(Some(WireLanes {
+                kind: Some(Kind::Limited(0)),
+            }))
+        };
 
         assert_eq!(
             register_raw_service(&addr, zero()).await,

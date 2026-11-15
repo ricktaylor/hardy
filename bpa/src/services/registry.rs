@@ -1,10 +1,12 @@
 use hardy_async::{async_trait, sync::spin::Mutex};
+// `Service` is this module's registration record; the EID service is aliased.
 use hardy_bpv7::eid::{Eid, Service as ServiceId};
 use portable_atomic::{AtomicU32, Ordering};
 use tracing::{error, info};
 
 use crate::{
-    Arc, Bytes, HashMap, Weak, bundle, cla::Lanes, dispatcher, node_ids, routing, services, storage,
+    Arc, Bytes, HashMap, Weak, bundle, dispatcher, lanes::Lanes, node_ids, routing, services,
+    storage,
 };
 
 // ServiceRegistry uses hardy_async::sync::spin::Mutex because:

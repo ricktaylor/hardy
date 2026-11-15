@@ -1,9 +1,9 @@
 use core::num::NonZeroU64;
 
-use hardy_bpa::cla::Lanes;
+use hardy_bpa::lanes::Lanes;
 
 use super::*;
-use proto::cla::*;
+use proto::{cla::*, lanes::on_wire};
 
 async fn forward(
     cla: &dyn hardy_bpa::cla::Cla,
@@ -254,7 +254,7 @@ pub async fn register_cla(
                 .into()
             }),
             max_bundle_size: init.max_bundle_size.map(NonZeroU64::get),
-            lanes: Some(init.lanes.into()),
+            lanes: on_wire(init.lanes),
         }),
     )
     .await

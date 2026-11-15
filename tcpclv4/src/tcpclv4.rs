@@ -12,9 +12,9 @@ use hardy_async::{TaskPool, sync::spin::Once};
 use hardy_bpa::{
     Bytes, async_trait,
     cla::{
-        self, Cla, ClaAddress, ClaAddressType, ClaInit, ForwardBundleResult, Lanes, Sink,
-        TransferOutcome,
+        self, Cla, ClaAddress, ClaAddressType, ClaInit, ForwardBundleResult, Sink, TransferOutcome,
     },
+    lanes::Lanes,
     stream::{Receiver, buffer_stream},
 };
 use hardy_bpv7::{bundle::Id, eid::NodeId};

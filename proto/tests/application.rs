@@ -5,16 +5,22 @@
 
 mod common;
 
-use common::{MockBpa, start_server};
 use core::num::NonZeroU32;
-use hardy_bpa::async_trait;
-use hardy_bpa::bpa::BpaRegistration;
-use hardy_bpa::cla::Lanes;
-use hardy_bpa::services::{Application, ApplicationSink, StatusNotify};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+use hardy_bpa::{
+    async_trait,
+    bpa::BpaRegistration,
+    lanes::Lanes,
+    services::{Application, ApplicationSink, StatusNotify},
+};
 use hardy_bpv7::eid::{Eid, Service};
 use hardy_proto::client::RemoteBpa;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+
+use common::{MockBpa, start_server};
 
 // A mock Application that records lifecycle callbacks and incoming payloads.
 struct MockApplication {

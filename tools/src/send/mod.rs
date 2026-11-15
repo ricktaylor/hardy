@@ -12,7 +12,7 @@ use hardy_async::{TaskPool, signal::listen_for_cancel};
 use hardy_bpa::{
     Bytes,
     bpa::BpaRegistration as _,
-    cla::Lanes,
+    lanes::Lanes,
     services::{Error, SendOptions},
 };
 use tokio::time::timeout;

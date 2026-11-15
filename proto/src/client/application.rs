@@ -1,5 +1,5 @@
 use super::*;
-use proto::service::*;
+use proto::{lanes::on_wire, service::*};
 
 async fn receive(
     service: &dyn hardy_bpa::services::Application,
@@ -258,7 +258,7 @@ pub async fn register_application_service(
                     register_request::ServiceId::Dtn(service_name.into())
                 }
             }),
-            lanes: proto::service::wire_lanes(lanes),
+            lanes: on_wire(lanes),
         }),
     )
     .await

@@ -1,15 +1,17 @@
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
-use trace_err::*;
 
+use hardy_async::available_parallelism;
 use hardy_eid_patterns::EidPattern;
+use trace_err::*;
 
 use crate::{
     Arc,
     bpa::Bpa,
-    cla::{Cla, ClaInit, Lanes, registry::ClaRegistryBuilder},
+    cla::{Cla, ClaInit, peers::EgressConfig, registry::ClaRegistryBuilder},
     dispatcher::{Config as DispatcherConfig, Dispatcher},
     filter::pack::{FilterPack, chains::FilterChains},
     keys::KeyProvider,
+    lanes::Lanes,
     node_ids::NodeIds,
     policy::FlowControllerFactory,
     routing::{RibBuilder, RoutingAgent},
@@ -70,9 +72,8 @@ impl BpaBuilder {
     // The one constructor: reachable only through Bpa::builder().
     pub(crate) fn new() -> Self {
         let poll_channel_depth = DEFAULT_POLL_CHANNEL_DEPTH;
-        let processing_pool_size =
-            NonZeroUsize::new(hardy_async::available_parallelism().get() * 4)
-                .trace_expect("the available parallelism is non-zero");
+        let processing_pool_size = NonZeroUsize::new(available_parallelism().get() * 4)
+            .trace_expect("the available parallelism is non-zero");
 
         Self {
             poll_channel_depth,
@@ -127,7 +128,7 @@ impl BpaBuilder {
     ///
     /// A peer's queues drain into its effective lanes, from the lanes its
     /// CLA declared ([`ClaInit::lanes`](crate::cla::ClaInit)): one for
-    /// [`Lanes::Serial`](crate::cla::Lanes), the default; the declared
+    /// [`Lanes::Serial`](crate::lanes::Lanes), the default; the declared
     /// count bounded by this cap for `Limited`; and the whole cap for
     /// `Unlimited`. Each in-flight forward holds its loaded bundle until the
     /// CLA answers, so the cap bounds that memory per peer: up to the cap
@@ -218,7 +219,7 @@ impl BpaBuilder {
     ) -> Self {
         self.cla_registry_builder
             .insert(name.into(), cla, policy, init)
-            .trace_expect("Failed to insert CLA");
+            .trace_expect("a configured CLA's name is unique");
         self
     }
 
@@ -237,7 +238,7 @@ impl BpaBuilder {
                 services::registry::ServiceImpl::LowLevel(service),
                 lanes,
             )
-            .trace_expect("Failed to register service");
+            .trace_expect("a configured service id is unique and not administrative");
         self
     }
 
@@ -345,8 +346,10 @@ impl BpaBuilder {
         let service_registry = self.service_registry_builder.build(&node_ids)?;
         let cla_registry = self.cla_registry_builder.build(
             &node_ids,
-            self.poll_channel_depth.into(),
-            self.egress_lane_cap,
+            EgressConfig {
+                poll_channel_depth: self.poll_channel_depth.into(),
+                lane_cap: self.egress_lane_cap,
+            },
             &rib,
             &store,
         );

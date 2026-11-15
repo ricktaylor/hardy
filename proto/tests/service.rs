@@ -11,12 +11,16 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+use hardy_async::{
+    available_parallelism,
+    sync::spin::{Mutex, Once},
+};
 use hardy_bpa::{
     Bytes, async_trait,
     bpa::{Bpa, BpaRegistration},
-    cla::Lanes,
+    lanes::Lanes,
     node_ids::NodeIds,
-    services::{Application, ApplicationSink, Service, ServiceSink, StatusNotify},
+    services::{self, Application, ApplicationSink, Service, ServiceSink, StatusNotify},
     stream::{Receiver, Segment, buffer_stream},
 };
 // `Service` is the services trait; the EID service is aliased.
@@ -27,9 +31,15 @@ use hardy_bpv7::{
 };
 use hardy_proto::client::RemoteBpa;
 use time::OffsetDateTime;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::{
+    sync::{
+        Semaphore,
+        mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    },
+    time::timeout,
+};
 
-use common::MockBpa;
+use common::{MockBpa, start_server, start_server_for};
 
 // A mock Service that records lifecycle callbacks and incoming bundles.
 struct MockService {
@@ -96,11 +106,7 @@ async fn svc_cli_01_registration() {
     let remote_bpa = RemoteBpa::new(grpc_addr);
 
     let endpoint: Eid = remote_bpa
-        .register_service(
-            hardy_bpv7::eid::Service::Ipn(42),
-            svc.clone(),
-            Lanes::Serial,
-        )
+        .register_service(ServiceId::Ipn(42), svc.clone(), Lanes::Serial)
         .await
         .expect("registration should succeed");
 
@@ -124,11 +130,7 @@ async fn svc_cli_02_send_bundle() {
     let remote_bpa = RemoteBpa::new(grpc_addr);
 
     let _endpoint: Eid = remote_bpa
-        .register_service(
-            hardy_bpv7::eid::Service::Ipn(42),
-            svc.clone(),
-            Lanes::Serial,
-        )
+        .register_service(ServiceId::Ipn(42), svc.clone(), Lanes::Serial)
         .await
         .expect("registration should succeed");
 
@@ -155,11 +157,7 @@ async fn svc_cli_03_receive_bundle() {
     let remote_bpa = RemoteBpa::new(grpc_addr);
 
     let _endpoint: Eid = remote_bpa
-        .register_service(
-            hardy_bpv7::eid::Service::Ipn(42),
-            svc.clone(),
-            Lanes::Serial,
-        )
+        .register_service(ServiceId::Ipn(42), svc.clone(), Lanes::Serial)
         .await
         .expect("registration should succeed");
 
@@ -202,11 +200,7 @@ async fn svc_cli_04_status_notify() {
     let remote_bpa = RemoteBpa::new(grpc_addr);
 
     let _endpoint: Eid = remote_bpa
-        .register_service(
-            hardy_bpv7::eid::Service::Ipn(42),
-            svc.clone(),
-            Lanes::Serial,
-        )
+        .register_service(ServiceId::Ipn(42), svc.clone(), Lanes::Serial)
         .await
         .expect("registration should succeed");
 
@@ -307,11 +301,7 @@ async fn svc_cli_06_concurrent_reply_from_on_deliver() {
     });
     let remote_bpa = RemoteBpa::new(grpc_addr);
     remote_bpa
-        .register_service(
-            hardy_bpv7::eid::Service::Ipn(42),
-            svc.clone(),
-            Lanes::Serial,
-        )
+        .register_service(ServiceId::Ipn(42), svc.clone(), Lanes::Serial)
         .await
         .expect("registration should succeed");
 
@@ -370,7 +360,7 @@ async fn svc_cli_06_concurrent_reply_from_on_deliver() {
 #[tokio::test]
 async fn svc_cli_07_lanes_round_trip() {
     let bpa = Arc::new(MockBpa::new());
-    let (grpc_addr, server_tasks) = common::start_server(&bpa, &["service"]).await;
+    let (grpc_addr, server_tasks) = start_server(&bpa, &["service"]).await;
     let remote_bpa = RemoteBpa::new(grpc_addr);
 
     for lanes in [
@@ -397,8 +387,8 @@ async fn svc_cli_07_lanes_round_trip() {
 }
 
 struct HoldingService {
-    sink: hardy_async::sync::spin::Mutex<Option<Box<dyn ServiceSink>>>,
-    entered_tx: mpsc::UnboundedSender<()>,
+    sink: Mutex<Option<Box<dyn ServiceSink>>>,
+    entered_tx: UnboundedSender<()>,
     release: Arc<Semaphore>,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
@@ -418,7 +408,7 @@ impl Service for HoldingService {
         _expiry: OffsetDateTime,
         total_len: u64,
         stream: &mut dyn Receiver<Segment>,
-    ) -> hardy_bpa::services::Result<()> {
+    ) -> services::Result<()> {
         buffer_stream(stream, total_len).await?;
         let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_in_flight.fetch_max(now, Ordering::SeqCst);
@@ -444,7 +434,7 @@ impl Service for HoldingService {
 }
 
 struct Originator {
-    sink: hardy_async::sync::spin::Once<Box<dyn ApplicationSink>>,
+    sink: Once<Box<dyn ApplicationSink>>,
 }
 
 #[async_trait]
@@ -462,7 +452,7 @@ impl Application for Originator {
         _ack_requested: bool,
         _total_len: u64,
         _stream: &mut dyn Receiver<Segment>,
-    ) -> hardy_bpa::services::Result<()> {
+    ) -> services::Result<()> {
         Ok(())
     }
 
@@ -477,10 +467,9 @@ impl Application for Originator {
     }
 }
 
-// Event-driven wait for the next delivery to enter the service; the timeout
-// only bounds a regression.
-async fn entered(rx: &mut mpsc::UnboundedReceiver<()>) {
-    tokio::time::timeout(Duration::from_secs(10), rx.recv())
+// The timeout only bounds a regression.
+async fn entered(rx: &mut UnboundedReceiver<()>) {
+    timeout(Duration::from_secs(10), rx.recv())
         .await
         .expect("delivery never arrived")
         .expect("service gone")
@@ -499,7 +488,7 @@ async fn svc_cli_08_declared_lanes_deliver_concurrently_end_to_end() {
         .as_slice(),
     )
     .unwrap();
-    let lanes = hardy_async::available_parallelism().get() + 2;
+    let lanes = available_parallelism().get() + 2;
     let lane_count = NonZeroU32::new(u32::try_from(lanes).unwrap()).unwrap();
     let bpa = Arc::new(
         Bpa::builder()
@@ -510,12 +499,12 @@ async fn svc_cli_08_declared_lanes_deliver_concurrently_end_to_end() {
             .unwrap(),
     );
     bpa.start(false).await;
-    let (grpc_addr, server_tasks) = common::start_server_for(bpa.clone(), &["service"]).await;
+    let (grpc_addr, server_tasks) = start_server_for(bpa.clone(), &["service"]).await;
 
-    let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+    let (entered_tx, mut entered_rx) = unbounded_channel();
     let release = Arc::new(Semaphore::new(0));
     let svc = Arc::new(HoldingService {
-        sink: hardy_async::sync::spin::Mutex::new(None),
+        sink: Mutex::new(None),
         entered_tx,
         release: release.clone(),
         in_flight: AtomicUsize::new(0),
@@ -526,9 +515,7 @@ async fn svc_cli_08_declared_lanes_deliver_concurrently_end_to_end() {
         .await
         .expect("registration should succeed");
 
-    let originator = Arc::new(Originator {
-        sink: hardy_async::sync::spin::Once::new(),
-    });
+    let originator = Arc::new(Originator { sink: Once::new() });
     bpa.register_application(ServiceId::Ipn(9), originator.clone(), Lanes::Serial)
         .await
         .unwrap();

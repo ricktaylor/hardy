@@ -12,7 +12,7 @@ use std::{
 use hardy_bpa::{
     async_trait,
     bpa::{Bpa, BpaRegistration as _},
-    cla::Lanes,
+    lanes::Lanes,
     node_ids::NodeIds,
     routing::{RouteAction, StaticRoutingAgent},
     services::{self, Application, ApplicationSink, StatusNotify},
