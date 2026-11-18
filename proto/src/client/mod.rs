@@ -1,3 +1,5 @@
+use hardy_bpa::service::{Application, Service};
+
 use super::*;
 use proxy::*;
 
@@ -12,16 +14,17 @@ fn from_timestamp(t: prost_types::Timestamp) -> Result<time::OffsetDateTime, ton
         + time::Duration::nanoseconds(t.nanos.into()))
 }
 
-/// A remote BPA client that implements `BpaRegistration` via gRPC.
+/// A remote BPA, reached over gRPC.
 ///
-/// This allows CLAs, services, and applications to connect to a remote BPA
-/// server using the same interface as a local `Bpa` instance.
+/// Implements the same registration doors as a local `Bpa`, so a CLA,
+/// service, application or routing agent attaches to a BPA in another
+/// process through the interface it already uses.
 ///
 /// # Example
 ///
 /// ```ignore
 /// let remote_bpa = RemoteBpa::new("http://[::1]:50051".to_string());
-/// cla.register(&remote_bpa, "tcp0".to_string(), None).await?;
+/// let cla = remote_bpa.register_cla("tcp0", Tcpclv4::builder().build()?).await?;
 /// ```
 pub struct RemoteBpa {
     grpc_addr: String,
@@ -44,22 +47,22 @@ impl RemoteBpa {
 }
 
 #[async_trait]
-impl hardy_bpa::bpa::BpaRegistration for RemoteBpa {
-    async fn register_cla(
+impl hardy_bpa::cla::Registrar for RemoteBpa {
+    async fn register_cla_boxed(
         &self,
-        name: String,
-        cla: Arc<dyn hardy_bpa::cla::Cla>,
-        _policy: Option<Arc<dyn hardy_bpa::policy::FlowControllerFactory>>,
-        init: hardy_bpa::cla::ClaInit,
-    ) -> hardy_bpa::cla::Result<Vec<hardy_bpv7::eid::NodeId>> {
-        // Note: policy is not supported over gRPC currently
-        cla::register_cla(self.grpc_addr.clone(), name, cla, init).await
+        name: &str,
+        factory: hardy_bpa::cla::BoxFactory<'_>,
+    ) -> hardy_bpa::cla::Result<()> {
+        cla::register_cla(self.grpc_addr.clone(), name, factory).await
     }
+}
 
+#[async_trait]
+impl hardy_bpa::bpa::BpaRegistration for RemoteBpa {
     async fn register_service(
         &self,
         service_id: hardy_bpv7::eid::Service,
-        service: Arc<dyn hardy_bpa::service::Service>,
+        service: Arc<dyn Service>,
     ) -> hardy_bpa::service::Result<hardy_bpv7::eid::Eid> {
         service::register_service(self.grpc_addr.clone(), Some(service_id), service).await
     }
@@ -67,7 +70,7 @@ impl hardy_bpa::bpa::BpaRegistration for RemoteBpa {
     async fn register_application(
         &self,
         service_id: hardy_bpv7::eid::Service,
-        application: Arc<dyn hardy_bpa::service::Application>,
+        application: Arc<dyn Application>,
     ) -> hardy_bpa::service::Result<hardy_bpv7::eid::Eid> {
         application::register_application(self.grpc_addr.clone(), Some(service_id), application)
             .await
@@ -75,14 +78,14 @@ impl hardy_bpa::bpa::BpaRegistration for RemoteBpa {
 
     async fn register_dynamic_service(
         &self,
-        service: Arc<dyn hardy_bpa::service::Service>,
+        service: Arc<dyn Service>,
     ) -> hardy_bpa::service::Result<hardy_bpv7::eid::Eid> {
         service::register_service(self.grpc_addr.clone(), None, service).await
     }
 
     async fn register_dynamic_application(
         &self,
-        application: Arc<dyn hardy_bpa::service::Application>,
+        application: Arc<dyn Application>,
     ) -> hardy_bpa::service::Result<hardy_bpv7::eid::Eid> {
         application::register_application(self.grpc_addr.clone(), None, application).await
     }

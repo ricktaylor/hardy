@@ -2,7 +2,7 @@ use hardy_async::{TaskPool, sync::spin::RwLock};
 use hardy_bpv7::eid::Eid;
 use tracing::warn;
 
-use super::{Address, queue, registry::Registration};
+use super::{Address, queue, table::Registration};
 use crate::{
     Arc, HashMap, HashSet,
     bundle::{Bundle, BundleStatus},
@@ -50,7 +50,7 @@ impl Peer {
                 dispatcher,
                 peer,
                 cla_addr,
-                cla.lane_count,
+                cla.terms.lane_count,
             ))
             .await;
 

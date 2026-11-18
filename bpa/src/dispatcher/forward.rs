@@ -3,7 +3,7 @@
 use hardy_bpv7::editor::Error as EditorError;
 
 use super::*;
-use crate::cla::registry::Registration;
+use crate::cla::table::Registration;
 
 impl Dispatcher {
     #[cfg_attr(feature = "instrument", instrument(skip(self,cla,bundle),fields(bundle.id = %bundle.id())))]
@@ -446,9 +446,8 @@ enum PerHopRefusal {
 
 #[cfg(test)]
 mod tests {
-    use core::num::NonZeroU64;
 
-    use hardy_bpv7::{bundle::Id, eid::NodeId};
+    use hardy_bpv7::bundle::Id;
 
     use super::*;
     use crate::{
@@ -462,16 +461,6 @@ mod tests {
 
     #[async_trait]
     impl cla::Cla for RecordingCla {
-        async fn on_register(
-            &self,
-            _sink: Box<dyn cla::Sink>,
-            _node_ids: &[NodeId],
-            _max_bundle_size: Option<NonZeroU64>,
-        ) {
-        }
-
-        async fn on_unregister(&self) {}
-
         async fn forward(
             &self,
             _lane: Option<u32>,

@@ -16,14 +16,15 @@ use tracing::{error, info};
 // This module's own `Sink` implements both service sink traits, so it takes
 // the bare name here; the traits stay module-qualified at their few use
 // sites.
-use super::{Application, Error, Result, SendOptions, Service, ServiceSink, StatusNotify};
+use super::{
+    Application, ApplicationSink, Error, Result, SendOptions, Service, ServiceSink, StatusNotify,
+};
 use crate::{
     Arc, Bytes, HashMap, Weak,
     bundle::Bundle,
     dispatcher::Dispatcher,
     node_ids::{NodeIds, service_is_admin_endpoint},
     routing::Rib,
-    service,
     storage::channel::{SendError, Sender},
     stream::{CancellableReceiver, Receiver, Segment},
 };
@@ -197,7 +198,7 @@ impl ServiceSink for Sink {
 }
 
 #[async_trait]
-impl service::ApplicationSink for Sink {
+impl ApplicationSink for Sink {
     async fn unregister(&self) {
         self.unregister_inner().await
     }
@@ -538,7 +539,7 @@ mod tests {
     // A minimal payload-only service: registration-shape tests never
     // exercise delivery.
     struct PayloadService {
-        sink: Once<Box<dyn service::ApplicationSink>>,
+        sink: Once<Box<dyn ApplicationSink>>,
     }
 
     impl PayloadService {
@@ -549,7 +550,7 @@ mod tests {
 
     #[async_trait]
     impl Application for PayloadService {
-        async fn on_register(&self, _source: &Eid, sink: Box<dyn service::ApplicationSink>) {
+        async fn on_register(&self, _source: &Eid, sink: Box<dyn ApplicationSink>) {
             self.sink.call_once(|| sink);
         }
         async fn on_unregister(&self) {}
@@ -578,7 +579,7 @@ mod tests {
     #[tokio::test]
     async fn test_duplicate_reg() {
         let bpa = Bpa::builder().build().await.unwrap();
-        bpa.start(false).await;
+        assert!(bpa.start(false).await.is_empty());
 
         let svc_id = ServiceId::Ipn(42);
 
@@ -601,7 +602,7 @@ mod tests {
     #[tokio::test]
     async fn test_cleanup() {
         let bpa = Bpa::builder().build().await.unwrap();
-        bpa.start(false).await;
+        assert!(bpa.start(false).await.is_empty());
 
         let svc_id = ServiceId::Ipn(99);
 
