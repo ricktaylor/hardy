@@ -1,4 +1,4 @@
-use hardy_bpa::service::{Application, Service};
+use hardy_bpa::service::{BoxApplicationFactory, BoxServiceFactory};
 
 use super::*;
 use proxy::*;
@@ -58,38 +58,26 @@ impl hardy_bpa::cla::Registrar for RemoteBpa {
 }
 
 #[async_trait]
+impl hardy_bpa::service::Registrar for RemoteBpa {
+    async fn register_application_boxed(
+        &self,
+        id: Option<hardy_bpv7::eid::Service>,
+        factory: BoxApplicationFactory<'_>,
+    ) -> hardy_bpa::service::Result<()> {
+        application::register_application(self.grpc_addr.clone(), id, factory).await
+    }
+
+    async fn register_service_boxed(
+        &self,
+        id: Option<hardy_bpv7::eid::Service>,
+        factory: BoxServiceFactory<'_>,
+    ) -> hardy_bpa::service::Result<()> {
+        service::register_service(self.grpc_addr.clone(), id, factory).await
+    }
+}
+
+#[async_trait]
 impl hardy_bpa::bpa::BpaRegistration for RemoteBpa {
-    async fn register_service(
-        &self,
-        service_id: hardy_bpv7::eid::Service,
-        service: Arc<dyn Service>,
-    ) -> hardy_bpa::service::Result<hardy_bpv7::eid::Eid> {
-        service::register_service(self.grpc_addr.clone(), Some(service_id), service).await
-    }
-
-    async fn register_application(
-        &self,
-        service_id: hardy_bpv7::eid::Service,
-        application: Arc<dyn Application>,
-    ) -> hardy_bpa::service::Result<hardy_bpv7::eid::Eid> {
-        application::register_application(self.grpc_addr.clone(), Some(service_id), application)
-            .await
-    }
-
-    async fn register_dynamic_service(
-        &self,
-        service: Arc<dyn Service>,
-    ) -> hardy_bpa::service::Result<hardy_bpv7::eid::Eid> {
-        service::register_service(self.grpc_addr.clone(), None, service).await
-    }
-
-    async fn register_dynamic_application(
-        &self,
-        application: Arc<dyn Application>,
-    ) -> hardy_bpa::service::Result<hardy_bpv7::eid::Eid> {
-        application::register_application(self.grpc_addr.clone(), None, application).await
-    }
-
     async fn register_routing_agent(
         &self,
         name: String,

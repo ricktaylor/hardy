@@ -9,10 +9,10 @@ use std::{borrow::Cow, sync::Arc};
 
 use hardy_bpa::{
     Bytes, async_trait,
-    bpa::{Bpa, BpaRegistration},
+    bpa::Bpa,
     cla::{self, Context, Factory, RegistrarExt, Request, factory_fn},
     node_ids::NodeIds,
-    service::{self, Service, ServiceSink, StatusNotify},
+    service::{self, RegistrarExt as _, Service, ServiceFactory, StatusNotify, service_factory_fn},
     storage::{MetadataMemStorage, MetadataStorage},
     stream::{Receiver, Segment, buffer_stream},
 };
@@ -37,18 +37,17 @@ enum Event {
 // ---------------------------------------------------------------------------
 
 struct CaptureService {
-    sink: hardy_async::sync::spin::Once<Box<dyn ServiceSink>>,
     events_tx: flume::Sender<Event>,
 }
 
 impl CaptureService {
-    fn new() -> (Arc<Self>, flume::Receiver<Event>) {
+    fn factory() -> (
+        impl ServiceFactory<Component = Self>,
+        flume::Receiver<Event>,
+    ) {
         let (tx, rx) = flume::bounded(16);
         (
-            Arc::new(Self {
-                sink: hardy_async::sync::spin::Once::new(),
-                events_tx: tx,
-            }),
+            service_factory_fn(|_| Ok(Arc::new(Self { events_tx: tx }))),
             rx,
         )
     }
@@ -56,13 +55,7 @@ impl CaptureService {
 
 #[async_trait]
 impl Service for CaptureService {
-    async fn on_register(&self, _endpoint: &Eid, sink: Box<dyn ServiceSink>) {
-        self.sink.call_once(|| sink);
-    }
-
-    async fn on_unregister(&self) {}
-
-    async fn on_deliver(
+    async fn deliver(
         &self,
         _bundle_id: &Id,
         _expiry: time::OffsetDateTime,
@@ -84,7 +77,7 @@ impl Service for CaptureService {
         Ok(())
     }
 
-    async fn on_status_notify(
+    async fn report_status(
         &self,
         _bundle_id: &Id,
         _from: &Eid,
@@ -232,8 +225,8 @@ async fn expiry_mid_transfer_rig() -> (
     assert!(bpa.start(false).await.is_empty());
 
     // Deletion reports are addressed to ipn:0.1.9: a local capture service.
-    let (reports, reports_rx) = CaptureService::new();
-    bpa.register_service(ServiceId::Ipn(9), reports.clone())
+    let (reports, reports_rx) = CaptureService::factory();
+    bpa.register_service(Some(ServiceId::Ipn(9)), reports)
         .await
         .unwrap();
 
@@ -421,8 +414,8 @@ async fn deferred_handoffs_do_not_starve_expiry() {
         .unwrap();
     assert!(bpa.start(false).await.is_empty());
 
-    let (reports, reports_rx) = CaptureService::new();
-    bpa.register_service(ServiceId::Ipn(9), reports.clone())
+    let (reports, reports_rx) = CaptureService::factory();
+    bpa.register_service(Some(ServiceId::Ipn(9)), reports)
         .await
         .unwrap();
 

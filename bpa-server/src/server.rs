@@ -235,7 +235,7 @@ impl BpaServer {
                     } else {
                         for service_id in services {
                             builder = builder
-                                .service(Arc::new(EchoService::new()), service_id);
+                                .service(Some(service_id), EchoService::factory());
                         }
                     }
                 }
