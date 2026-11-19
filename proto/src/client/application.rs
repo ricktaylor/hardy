@@ -1,3 +1,5 @@
+// `Sink` is this module's own proxy sink, so the BPA's trait of that
+// name is imported anonymously, for its methods alone.
 use hardy_bpa::service::{Application, ApplicationContext, ApplicationSink, BoxApplicationFactory};
 
 use super::*;
@@ -221,9 +223,9 @@ impl ProxyHandler for Handler {
     async fn on_close(&self) {
         let service = self.service.lock().take();
         if let Some(service) = service
-            && let Err(e) = service.shutdown().await
+            && let Err(e) = service.unregister().await
         {
-            warn!("Application shutdown failed: {e}");
+            warn!("Application unregister failed: {e}");
         }
     }
 }
@@ -305,18 +307,18 @@ pub async fn register_application(
     let sink = Arc::new(Sink { proxy });
 
     // The application runs against the proxy from here, so a build or
-    // start failure takes the session down with it.
-    let started = async {
+    // registration failure takes the session down with it.
+    let registered = async {
         let service = factory.build(ApplicationContext::new(sink.clone(), eid.clone()))?;
-        service.start().await?;
+        service.register().await?;
         Ok(service)
     }
     .await;
 
-    match started {
+    match registered {
         Ok(service) => {
             *session.lock() = Some(service);
-            info!("Proxy Application service {eid} started");
+            info!("Proxy Application service {eid} registered");
             Ok(())
         }
         Err(e) => {

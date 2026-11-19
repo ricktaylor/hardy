@@ -79,7 +79,7 @@ impl Handler {
 #[async_trait]
 // `Application` is this module's gRPC type, so the BPA trait stays qualified.
 impl hardy_bpa::service::Application for Application {
-    async fn shutdown(&self) -> hardy_bpa::service::Result<()> {
+    async fn unregister(&self) -> hardy_bpa::service::Result<()> {
         self.proxy.shutdown().await;
         Ok(())
     }
