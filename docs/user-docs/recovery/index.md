@@ -12,9 +12,23 @@ When started with `--recover-store`, or with `--upgrade-store`, which implies it
 2. **Confirm** -- the bundle data store is walked. For each bundle found, the corresponding metadata entry is confirmed.
 3. **Cleanup** -- any metadata entry still unconfirmed is deleted, because its bundle data is missing.
 
-After recovery completes, every metadata entry is guaranteed to have matching bundle data. The server then begins normal operation.
+Recovery also restarts the bundles that were in progress when the server stopped. A bundle that was queued for routing, or being routed, is routed again. A bundle that was queued for a peer or a service, or part-way through a transfer or a delivery, goes back to waiting for a route or for its service. When recovery completes, every metadata entry has matching bundle data, and only then does the server start its CLAs and services. It logs `Starting store consistency check...` as it begins and `Store consistency check completed` when it ends.
 
 This protocol is idempotent. If the server crashes during recovery itself, the next start with `--recover-store` runs the protocol again from the beginning.
+
+### When to Use `--recover-store`
+
+Start the server with `--recover-store` after any stop that was not an orderly shutdown (SIGTERM or Ctrl+C): a crash, a kill, or a power loss. Use it too after restoring a store from a backup or editing one by hand.
+
+Without it, the server does not reconcile its stores, and these states remain after a crash:
+
+- **Bundle data saved without its metadata** stays in the bundle store. It is never forwarded, and nothing deletes it.
+- **Metadata whose data is gone** stays until the server next tries to forward or deliver the bundle, when it drops the bundle and reports it deleted, or until the bundle expires.
+- **Bundles in progress** keep the state they were in. A bundle still queued for routing is routed when the server starts. One that was being routed waits until it expires. Peer IDs are assigned again each time the server starts, so a bundle queued for a peer can be sent to a different one, or wait until it expires. A bundle part-way through a transfer or a delivery may never be retried, and does not expire.
+
+A supervisor that restarts the server after a crash (a systemd unit, a Docker Compose `restart:` policy) starts it the same way every time, so a supervised server recovers from a crash only if `--recover-store` is in its command line. In Docker Compose, add `-r` to the service's `command:`, unless it already passes `-u`, which implies it.
+
+Recovery reads every stored bundle, so it lengthens the start in proportion to the size of the store. With the local disk backend it also depends on the system clock being right: see the recovery walk below.
 
 ## Bundle Data Backends
 
@@ -43,7 +57,9 @@ Saving a bundle is a six-step process designed so that a crash at any point leav
 
 If a crash occurs during any of the first four steps, the bundle data is lost but the metadata store will detect the missing bundle during the confirm phase and clean up its own entry. No manual intervention is needed.
 
-**Recovery walk:** During recovery, the store directory is walked. All `.tmp` files and 0-byte placeholders are deleted. Empty directories are removed. A timestamp fence ensures that files being written by concurrent operations are not accidentally deleted. Surviving files are reported to the metadata store for confirmation.
+**Recovery walk:** When recovery runs, the store directory is walked. All `.tmp` files and 0-byte placeholders are deleted. Empty directories are removed. A timestamp fence ensures that files being written by concurrent operations are not accidentally deleted. Surviving files are reported to the metadata store for confirmation.
+
+The fence compares each file's time with the system clock when the walk starts, and skips any file that is newer. If the clock has been set backwards since files were written, those files look new and are not reported: recovery removes their metadata entries and reports those bundles deleted, and leaves their data files on disk with no metadata. Once the clock passes the files' times, a later recovery finds them and discards them as duplicates of the deleted bundles, so those bundles are lost. On a system with no battery-backed clock that starts at a fixed date, that is every bundle in the store. Make sure the clock is right before the server starts with `--recover-store`. Where `--recover-store` is in a supervisor's command line and the clock can be behind at boot, start the server only once the clock has been synchronised.
 
 **The `fsync` option:**
 
@@ -52,7 +68,7 @@ If a crash occurs during any of the first four steps, the bundle data is lost bu
 
 **Delete:** A single `remove_file` call. If the file is already gone, the error is ignored.
 
-**Operator actions:** None required. Recovery is fully automatic.
+**Operator actions:** Start the server with `--recover-store` after a crash, with the clock set correctly.
 
 ### S3
 
@@ -125,7 +141,7 @@ SQLite uses Write-Ahead Logging (WAL) mode. All writes run on a single writer th
 | During `confirm_exists()` | Some bundles not yet confirmed | They remain in `unconfirmed_bundles` and will be cleaned up in the next cleanup phase |
 | During `remove_unconfirmed()`, or a shutdown that cancels it | The pages already committed are removed. For a page committed before the BPA was told of its orphans, any deletion reports those orphans would have produced are not sent | The records left unconfirmed are marked again by the next `start_recovery()` and removed then |
 
-**Operator actions:** None required. You can also use the `--upgrade-store` and `--recover-store` CLI flags to upgrade or repair the SQLite database:
+**Operator actions:** Start the server with `--recover-store` (`-r`) after a crash: see [When to Use `--recover-store`](#when-to-use-recover-store). The `--upgrade-store` and `--recover-store` CLI flags upgrade or repair the SQLite database:
 
 - `--upgrade-store` (`-u`): upgrades the database schema in place to this build's, then runs recovery. An upgrade cannot be undone, so back up the database first. Upgrading a store written by v0.2.0 removes its live records, and recovery rebuilds them from the bundle data as newly received bundles. Their statuses start again, so bundles are routed again and a service may receive a delivery it already had. A reception report is sent again for each bundle that asked for one, a bundle larger than the current `max_bundle_size` is deleted with a warning, and `bpa.restart.orphan` counts every rebuilt bundle.
 - `--recover-store` (`-r`): reconciles the metadata store with the bundle store at startup.
@@ -228,4 +244,4 @@ Since metadata and bundle data live in separate stores, three inconsistent state
 
 - `confirm_exists` succeeds, the entry is removed from the unconfirmed set, and normal operation resumes.
 
-The recovery protocol handles every combination automatically.
+Recovery handles every combination without further action, once the server is started with `--recover-store`.
