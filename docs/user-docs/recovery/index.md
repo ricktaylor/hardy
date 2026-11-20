@@ -38,24 +38,25 @@ The local disk backend stores each bundle as a file on the filesystem.
 
 **Save operation:**
 
-Saving a bundle is a six-step process designed so that a crash at any point leaves the system in a recoverable state:
+With `fsync` enabled (the default), saving a bundle is a five-step process designed so that a crash at any point leaves the system in a recoverable state:
 
-1. Create a 0-byte placeholder file with a unique random name.
-2. Rename the placeholder to a `.tmp` extension.
-3. Write the bundle data to the `.tmp` file.
-4. Sync the file data to disk (`fsync`).
-5. Rename the `.tmp` file to its final filename. This is an atomic operation on POSIX filesystems.
-6. Sync the parent directory to make the rename durable.
+1. Claim the bundle's final name by creating a 0-byte placeholder under a random name. The create fails if a file already has that name, and the save tries the next name.
+2. Write the bundle data to a `.tmp` file beside the placeholder.
+3. Sync the file data to disk (`fsync`).
+4. Rename the `.tmp` file over the placeholder. This is an atomic operation on POSIX filesystems.
+5. Sync the directory holding the file to make the rename durable.
+
+A save that fails part-way removes its placeholder and its `.tmp` file. With `fsync` disabled, the save is different: see the `fsync` option below.
 
 **What happens if the system crashes:**
 
 | Crash point | State on disk | What happens on restart |
 |---|---|---|
-| During steps 1-4 | A `.tmp` or 0-byte file exists | The file is detected and deleted during recovery |
-| After step 5, before step 6 | File has its final name but the directory is not synced | On most modern journaling filesystems the file will be visible. In rare cases it may be lost. |
-| After step 6 | File is fully durable | Nothing to do |
+| During steps 1-3 | A 0-byte placeholder, and perhaps a `.tmp` file, exist | The files are deleted the next time recovery runs |
+| After step 4, before step 5 | File has its final name but the directory is not synced | On most modern journaling filesystems the file will be visible. In rare cases it may be lost. |
+| After step 5 | File is fully durable | Nothing to do |
 
-If a crash occurs during any of the first four steps, the bundle data is lost but the metadata store will detect the missing bundle during the confirm phase and clean up its own entry. No manual intervention is needed.
+A crash during the first three steps loses that bundle's data, but no metadata refers to it yet: the server records a bundle only after its save has completed.
 
 **Recovery walk:** When recovery runs, the store directory is walked. All `.tmp` files and 0-byte placeholders are deleted. Empty directories are removed. A timestamp fence ensures that files being written by concurrent operations are not accidentally deleted. Surviving files are reported to the metadata store for confirmation.
 
@@ -63,8 +64,8 @@ The fence compares each file's time with the system clock when the walk starts, 
 
 **The `fsync` option:**
 
-- `fsync: true` (default): writes use `O_SYNC` and both file data and directory metadata are explicitly synced. This is the safest option.
-- `fsync: false`: no sync calls are made. The OS may buffer writes. A crash can lose data that has not yet been flushed to disk. Use this only when performance matters more than durability (e.g. in-memory tmpfs, or when bundles can be retransmitted).
+- `fsync: true` (default): the save above. The file data is synced before the rename, and the directory after it. This is the safest option.
+- `fsync: false`: the bundle is written straight to its final name through the file that claims it, with no `.tmp` file and no rename, and no sync calls are made. The OS may buffer writes. A crash can lose data that has not yet been flushed to disk, and can leave an empty or partly written file under a final name: recovery deletes an empty file, and deletes a file it cannot read as a bundle. Use this only when performance matters more than durability (e.g. in-memory tmpfs, or when bundles can be retransmitted).
 
 **Delete:** A single `remove_file` call. If the file is already gone, the error is ignored.
 
@@ -228,11 +229,11 @@ Then start the node with `--recover-store`. If the bundle's data is still in the
 
 Since metadata and bundle data live in separate stores, three inconsistent states are possible after a crash:
 
-**Metadata exists, bundle data missing** (crash after metadata insert but before bundle save completes):
+**Metadata exists, bundle data missing** (data lost from the bundle store, or a crash part-way through one of the few deletions that remove the data before the metadata):
 
 - The recovery walk does not find the bundle data.
 - The metadata entry stays unconfirmed.
-- The cleanup phase deletes the orphaned metadata.
+- The cleanup phase deletes the orphaned metadata, and the bundle is reported deleted.
 
 **Bundle data exists, metadata missing** (crash after bundle save but before metadata insert):
 
