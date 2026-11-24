@@ -19,8 +19,8 @@ All LLRs assigned to this module pass (15 pass, 1 N/A, 1 withdrawn).
 | **1.1.31** | Non-canonical input rejected | Pass | `parse.rs::non_canonical_rewriting_rejects_outer_tag`, `block_gate_rejects_tag_head_as_not_canonical`, `eid.rs::non_shortest_scheme_uint_rejected` | — | 1.2 |
 | **1.1.15** | Primary block validation | Pass | `parse.rs::invalid_flags` | VALID-01 | 1.2 |
 | **1.1.19** | Extension block parsing | Pass | `parse.rs::extension_block_parsing` | EXT-02, EXT-05, add/remove-block | 1.2 |
-| **1.1.21** | CRC validation | Pass | `primary_block.rs::valid_crc`, `invalid_crc` | VALID-01 | 1.2 |
-| **1.1.22** | CRC types (16/32) | Pass | `primary_block.rs::crc_types_supported`, `parse.rs::crc16_bundle` | CREATE-01 (CRC-32) | 1.2 |
+| **1.1.21** | CRC validation | Pass | `primary_block.rs::valid_crc`, `invalid_crc`, `tests/crc.rs::verify_refuses_a_different_value`, `built_bundle_crcs_match_reference` | VALID-01 | 1.2 |
+| **1.1.22** | CRC types (16/32) | Pass | `primary_block.rs::crc_types_supported`, `parse.rs::crc16_bundle`, `tests/crc.rs::check_values`, `digest_matches_reference_at_every_length_and_alignment` | CREATE-01 (CRC-32) | 1.2 |
 | **1.1.23** | IPN 3-element CBOR encoding | Pass | `eid/cbor_tests.rs` | — | 1.2 |
 | **1.1.24** | IPN legacy 2-element detection | Pass | `eid/cbor_tests.rs` | — | 1.2 |
 | **1.1.25** | Valid canonical bundle generation | Pass | `builder.rs::test_builder`, `test_template` | CREATE-01..03, PIPE-01 | 1.2 |
@@ -49,9 +49,11 @@ All LLRs assigned to this module pass (15 pass, 1 N/A, 1 withdrawn).
 | `test_encrypt_then_sign_fails` | `tests/rfc9173.rs` | Constraint: can't sign encrypted block |
 | `test_signature_tamper_detection` | `tests/rfc9173.rs` | Integrity verification failure |
 | `test_sign_primary_block_with_crc*` | `tests/rfc9173.rs` | Primary block signing + CRC interaction |
+| `check_values`, `verify_accepts_the_computed_value`, `verify_refuses_a_different_value`, `verify_refuses_a_value_of_the_wrong_width`, `digest_matches_reference_at_every_length_and_alignment`, `piecewise_push_matches_one_shot`, `push_zeros_pushes_a_zeroed_crc_field`, `built_bundle_crcs_match_reference` | `tests/crc.rs` | CRC-16/X-25 and CRC-32C check values; `verify` against the right value, a different value and the wrong width; agreement with the bit-at-a-time reference at every length and alignment, piecewise and with the CRC field zeroed; the CRC fields of built bundles (LLR 1.1.21, 1.1.22) |
+| `table_crc32c_check_value`, `table_crc32c_matches_reference`, `table_crc32c_piecewise_matches_one_shot` | `crc.rs` | The slice-by-16 CRC-32C, which builds without the `crc32c` path use, against the reference |
 | 5 more constraint tests | `tests/rfc9173.rs` | Removal, re-add, error paths |
 
-**Total: 110 test functions (78 unit, 32 integration)**
+**Total: 121 test functions (81 unit, 40 integration)**
 
 ### Component Tests (CLI Integration)
 
