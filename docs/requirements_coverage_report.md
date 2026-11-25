@@ -15,9 +15,9 @@ This report maps every requirement from [requirements.md](requirements.md) to im
   * 10 Done
   * 9 Partial
   * 1 Not started
-* 168 LLRs
+* 169 LLRs
   * 126 Done
-  * 2 Implemented, not yet traced to a test
+  * 3 Implemented, not yet traced to a test
   * 6 Withdrawn
   * 34 Not implemented
 * Gaps and implementation status detailed in [§4](#4-gaps)
@@ -352,6 +352,7 @@ Implementing crates: `bpa`, `bpa-server`. [bpa coverage report](../bpa/docs/test
 | **6.1.19** | Static routes reloaded on file change | Done | `bpa-server/tests/test_static_routes.sh` TEST 2, TEST 6 |
 | **6.1.20** | Malformed routes file keeps existing routes | Done | `bpa-server/src/static_routes/agent.rs::a_reload_that_fails_to_parse_keeps_the_routes`; `bpa-server/tests/test_static_routes.sh` TEST 4 |
 | **6.1.21** | Multiple routing tables | Not implemented | — |
+| **6.1.22** | Routes withdrawn when a routing agent leaves | Not Tested | Implemented in `src/routing/rib.rs` (`unregister_agent` removes the agent's routes and re-polls affected queues); no test asserts the withdrawal |
 
 ### Local Disk Storage (7.1)
 
@@ -520,7 +521,7 @@ Verified by: the CI `no-std` job in `.github/workflows/rust.yml`
 | **5.6** BTP-U | 3 | 2 | 0 | 0 | 1 |
 | **6.1** EID Patterns | 3 | 3 | 0 | 0 | 0 |
 | **6.1** CLA APIs | 7 | 4 | 0 | 0 | 3 |
-| **6.1** Routing | 11 | 9 | 0 | 0 | 2 |
+| **6.1** Routing | 12 | 10 | 1 | 0 | 1 |
 | **7.1** Local Disk Storage | 3 | 1 | 0 | 2 | 0 |
 | **7.2** SQLite Storage | 2 | 2 | 0 | 0 | 0 |
 | **7.3** Storage and Recovery | 10 | 6 | 0 | 0 | 4 |
@@ -533,7 +534,7 @@ Verified by: the CI `no-std` job in `.github/workflows/rust.yml`
 | **21.2** Documentation | 3 | 3 | 0 | 0 | 0 |
 | **21.3** Issue Reporting and Tracking | 2 | 2 | 0 | 0 | 0 |
 | **22.1** Embedded Platforms | 4 | 2 | 0 | 0 | 2 |
-| **Total** | **168** | **125** | **2** | **6** | **35** |
+| **Total** | **169** | **126** | **3** | **6** | **34** |
 
 ## 4. Gaps
 
@@ -543,6 +544,7 @@ Verified by: the CI `no-std` job in `.github/workflows/rust.yml`
 | :--- | :--- |
 | 1.2.4 | Forwarding and delivery status reports have no test asserting the report content. |
 | 2.1.10 | No test asserts that `SecretBytes` redacts its `Debug` output. |
+| 6.1.22 | No test asserts that a routing agent's routes are withdrawn when it unregisters or its gRPC session ends. |
 
 ### 4.2. Not Implemented
 

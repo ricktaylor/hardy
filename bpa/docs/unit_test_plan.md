@@ -262,6 +262,7 @@ All 15 tests implemented. ECMP uses per-instance `RandomState` for deterministic
 | **Adjacencies on Demand** (LLR 6.1.15) | Configured peers are connected at start and reconnected after a loss; a bundle routed to a node with no adjacency causes the node to be resolved and connected. | TODO | Not implemented |
 | **Unresolved Transfer** (LLR 6.1.16) | A transfer a CLA accepts but never resolves returns its bundle to routing, and the bundle expires with a status report if its lifetime ends first. | TODO | Not implemented |
 | **Multiple Routing Tables** (LLR 6.1.21) | A bundle is routed in the table chosen for it; a miss in that table waits rather than falling through. | TODO | Not implemented |
+| **Route Withdrawal on Agent Departure** (LLR 6.1.22) | A routing agent installs routes and then unregisters: its routes are removed, other sources' routes stay, and a bundle that was routed by the withdrawn routes waits and is routed again when a new route appears. | TODO | Implemented; test missing |
 | **BPA Capacity and Eviction** (LLR 7.3.7) | With a maximum stored total configured, storing past it evicts in the configured order, for each backend. | TODO | Not implemented |
 | **Automatic Recovery** (LLR 7.3.9) | After an unclean shutdown, recovery runs at start-up without being requested. | TODO | Not implemented |
 | **Recovery Reporting** (LLR 7.3.10) | Recovery reports why it ran, each finding and a summary; the check-only mode repairs nothing and exits with a status reflecting its findings. | TODO | Not implemented |

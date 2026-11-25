@@ -561,6 +561,7 @@ The implementation and verification status of each requirement is recorded in th
 | **6.1.19** | Static routes read from a configuration file shall be reloaded when the file changes, without a restart |
 | **6.1.20** | A static routes file that fails to parse on reload shall leave the existing static routes in force and log the error |
 | **6.1.21** | The implementation shall support multiple routing tables, with the table used for each bundle chosen per bundle, and a lookup that misses in the chosen table shall wait rather than fall through to another table |
+| **6.1.22** | When a routing agent unregisters, or its gRPC session ends, every route it installed shall be withdrawn, and bundles waiting on those routes shall be routed again, waiting where no other route matches (LLR 6.1.17) |
 
 ## Local Disk Storage (7.1)
 
@@ -845,7 +846,7 @@ This annex lists every requirement that differs from the version 1.2 baseline. I
 | 3.1.11, 3.1.12 | New: Node ID authentication, retransmittable refusal. |
 | 4.5.1–4.5.3 | New section: Bundle-in-Bundle Encapsulation. |
 | 5.6.1–5.6.3 | New section: BTP-U. |
-| 6.1.11–6.1.21 | New: 'dtn' EID patterns, CLA peer reporting, transfer outcomes, acceptance reporting, adjacencies on demand, unresolved transfers, default-to-wait, routing agent API, static route reload, multiple routing tables. |
+| 6.1.11–6.1.22 | New: 'dtn' EID patterns, CLA peer reporting, transfer outcomes, acceptance reporting, adjacencies on demand, unresolved transfers, default-to-wait, routing agent API, static route reload, multiple routing tables, route withdrawal when a routing agent leaves. |
 | 7.1.2, 7.1.3, 9.1.2, 9.1.3 | Withdrawn: capacity and discard move to the Bundle Protocol Agent (7.3.6, 7.3.7). |
 | 7.3.1–7.3.10 | New section: storage and recovery. |
 | 13.1.1–13.1.6 | New section: egress scheduling. |
