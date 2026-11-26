@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A watched contact plan that fails to read or parse on reload keeps the current contacts. Previously the error became an empty plan, so one bad edit withdrew every contact.
 - An edit that only names the default priority on a contact, or drops it, no longer withdraws and re-adds the contact's route.
 - A reload that finds the scheduler stopped is not counted as a success.
+- A refused contact-plan value is reported with the field's own message. For a next hop, priority, timestamp, cron expression, bandwidth or delay the caret was already on the value, but the message was the parser's generic `expected <field> value`. A bad EID pattern or duration, and a broken schedule rule such as `'end' must be after 'start'`, were reported as `found '…' expected contact` at the start of the line. A repeated field is now reported at the repeat rather than at the start of the field list, and a repeated bandwidth is named `'bandwidth'` (it was `'bps'`). Each line's refused values are all reported, until the parser meets a line it cannot read at all.
 
 ## [0.2.0]
 
