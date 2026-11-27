@@ -90,7 +90,8 @@ impl hardy_bpa::services::Application for Application {
         *self.sink.lock() = Some(Arc::from(sink));
     }
 
-    async fn on_unregister(&self) {
+    // One stream registers one endpoint, so the endpoint is implicit.
+    async fn on_unregister(&self, _endpoint: &hardy_bpv7::eid::Eid) {
         if self.sink.lock().take().is_none() {
             return;
         }
@@ -108,6 +109,7 @@ impl hardy_bpa::services::Application for Application {
     // bpa/docs/streaming_pipeline_design.md.
     async fn on_deliver(
         &self,
+        _endpoint: &hardy_bpv7::eid::Eid,
         bundle_id: &hardy_bpv7::bundle::Id,
         expiry: time::OffsetDateTime,
         ack_requested: bool,
@@ -210,7 +212,7 @@ impl ProxyHandler for Handler {
 }
 
 pub struct Service {
-    bpa: Arc<dyn hardy_bpa::bpa::BpaRegistration>,
+    bpa: Arc<dyn hardy_bpa::registration::BpaRegistration>,
     session_tasks: hardy_async::TaskPool,
     channel_size: usize,
 }
@@ -242,7 +244,7 @@ impl application_server::Application for Service {
 async fn run_application_session(
     mut channel_sender: tokio::sync::mpsc::Sender<Result<BpaToApp, tonic::Status>>,
     mut channel_receiver: tonic::Streaming<AppToBpa>,
-    bpa: Arc<dyn hardy_bpa::bpa::BpaRegistration>,
+    bpa: Arc<dyn hardy_bpa::registration::BpaRegistration>,
 ) {
     let app = Arc::new(Application {
         sink: Mutex::new(None),
@@ -293,7 +295,7 @@ async fn run_application_session(
 
 /// Create a new Application gRPC service.
 pub fn new_application_service(
-    bpa: &Arc<dyn hardy_bpa::bpa::BpaRegistration>,
+    bpa: &Arc<dyn hardy_bpa::registration::BpaRegistration>,
     tasks: &hardy_async::TaskPool,
 ) -> application_server::ApplicationServer<Service> {
     application_server::ApplicationServer::new(Service {

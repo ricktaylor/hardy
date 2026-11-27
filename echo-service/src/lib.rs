@@ -1,22 +1,28 @@
-/*!
-Bundle echo service for the Hardy BPA.
+//! Bundle echo service for the Hardy BPA.
+//!
+//! Implements a simple echo (ping) service: for each received bundle it builds a
+//! fresh response bundle that reflects the payload back to the sender, conforming
+//! to the BPv7 Echo Service specification (draft-taylor-dtn-echo-service). The
+//! response is a freshly-sourced bundle (new creation timestamp) sourced from the
+//! pinged endpoint and addressed to the request's source; only the payload is
+//! reflected. The response is submitted to the BPA for normal forwarding.
+//!
+//! # Key types
+//!
+//! - [`EchoService`] — the service implementation; one instance serves every
+//!   endpoint it is registered on, answering each request from the endpoint
+//!   that was pinged.
 
-Implements a simple echo (ping) service: for each received bundle it builds a
-fresh response bundle that reflects the payload back to the sender, conforming
-to the BPv7 Echo Service specification (draft-taylor-dtn-echo-service). The
-response is a freshly-sourced bundle (new creation timestamp) sourced from the
-pinged endpoint and addressed to the request's source; only the payload is
-reflected. The response is submitted to the BPA for normal forwarding.
+use std::{
+    collections::HashMap,
+    fmt::{self, Debug, Formatter},
+    sync::Arc,
+};
 
-# Key types
-
-- [`EchoService`] — the service implementation, one instance per registered endpoint.
-*/
-
-use hardy_async::sync::spin::Once;
+use hardy_async::sync::spin::Mutex;
 use hardy_bpa::{
-    async_trait,
-    services::StatusNotify,
+    Bytes, Error, async_trait,
+    services::{ServiceSink, StatusNotify},
     stream::{Receiver, Segment, buffer_stream},
 };
 use hardy_bpv7::{
@@ -28,14 +34,26 @@ use hardy_bpv7::{
     status_report::ReasonCode,
 };
 use tracing::{debug, warn};
+
 /// A BPA service that echoes received bundles back to their source.
 ///
-/// A bundle delivered to the registered endpoint is answered with a fresh
+/// A bundle delivered to a registered endpoint is answered with a fresh
 /// bundle that reflects the payload back to its source: the DTN equivalent of
-/// ICMP echo.
+/// ICMP echo. One instance may be registered on several endpoints: each has
+/// its own sink, and a response is sent through the sink of the endpoint that
+/// was pinged.
 pub struct EchoService {
-    /// Communication channel back to the BPA, set once during registration.
-    sink: Once<Box<dyn hardy_bpa::services::ServiceSink>>,
+    /// The communication channel back to the BPA for each registered endpoint.
+    sinks: Mutex<HashMap<Eid, Arc<dyn ServiceSink>>>,
+}
+
+impl Debug for EchoService {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let endpoints: Vec<Eid> = self.sinks.lock().keys().cloned().collect();
+        f.debug_struct("EchoService")
+            .field("endpoints", &endpoints)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for EchoService {
@@ -45,19 +63,24 @@ impl Default for EchoService {
 }
 
 impl EchoService {
-    /// Creates a new `EchoService` with no BPA sink attached.
+    /// Creates a new `EchoService`, registered on no endpoint.
     pub fn new() -> Self {
-        EchoService { sink: Once::new() }
+        EchoService {
+            sinks: Mutex::new(HashMap::new()),
+        }
     }
 
+    /// Unregisters every endpoint this service is registered on.
     pub async fn unregister(&self) {
-        if let Some(sink) = self.sink.get() {
+        let sinks: Vec<_> = self.sinks.lock().values().cloned().collect();
+        for sink in sinks {
             sink.unregister().await;
         }
     }
 
-    async fn echo(&self, data: hardy_bpa::Bytes) -> Result<(), hardy_bpa::Error> {
-        let Some(sink) = self.sink.get() else {
+    async fn echo(&self, endpoint: &Eid, data: Bytes) -> Result<(), Error> {
+        // The sink is cloned out, so the lock is not held across the send.
+        let Some(sink) = self.sinks.lock().get(endpoint).cloned() else {
             return Ok(());
         };
 
@@ -135,13 +158,15 @@ impl EchoService {
 
 #[async_trait]
 impl hardy_bpa::services::Service for EchoService {
-    /// Stores the BPA sink for later use when echoing bundles.
-    async fn on_register(&self, _source: &Eid, sink: Box<dyn hardy_bpa::services::ServiceSink>) {
-        self.sink.call_once(|| sink);
+    /// Stores the endpoint's sink, for echoing bundles delivered to it.
+    async fn on_register(&self, endpoint: &Eid, sink: Box<dyn ServiceSink>) {
+        self.sinks.lock().insert(endpoint.clone(), Arc::from(sink));
     }
 
-    /// Does nothing: the sink is the only resource.
-    async fn on_unregister(&self) {}
+    /// Releases the endpoint's sink.
+    async fn on_unregister(&self, endpoint: &Eid) {
+        self.sinks.lock().remove(endpoint);
+    }
 
     /// Does nothing: a status report is not echoed.
     async fn on_status_notify(
@@ -158,13 +183,14 @@ impl hardy_bpa::services::Service for EchoService {
     // bpa/docs/streaming_pipeline_design.md).
     async fn on_deliver(
         &self,
+        endpoint: &Eid,
         _bundle_id: &Id,
         _expiry: time::OffsetDateTime,
         total_len: u64,
         stream: &mut dyn Receiver<Segment>,
     ) -> hardy_bpa::services::Result<()> {
         let data = buffer_stream(stream, total_len).await?;
-        self.echo(data).await.map_err(Into::into)
+        self.echo(endpoint, data).await.map_err(Into::into)
     }
 }
 

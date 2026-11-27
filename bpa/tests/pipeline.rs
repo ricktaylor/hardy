@@ -9,13 +9,14 @@ use core::{
 };
 use hardy_bpa::{
     Bytes, async_trait,
-    bpa::{Bpa, BpaRegistration},
+    bpa::Bpa,
     cla::{self, ClaInit, Prebuilt},
     filter::{
         Classifier, ClassifyContext, RewriteContext, Rewriter, Verdict, pack::FilterPack,
         slots::MetadataDelta,
     },
     node_ids::NodeIds,
+    registration::BpaRegistration,
     routing::{RouteAction, RoutingAgent, RoutingSink, StaticRoutingAgent},
     services,
     storage::{BundleMemStorage, BundleStorage, MetadataMemStorage, MetadataStorage},
@@ -134,10 +135,11 @@ impl services::Application for TestApp {
         self.sink.call_once(|| sink);
     }
 
-    async fn on_unregister(&self) {}
+    async fn on_unregister(&self, _endpoint: &Eid) {}
 
     async fn on_deliver(
         &self,
+        _endpoint: &Eid,
         bundle_id: &Id,
         _expiry: time::OffsetDateTime,
         _ack_requested: bool,
@@ -183,10 +185,11 @@ impl services::Service for EchoService {
         self.sink.call_once(|| sink);
     }
 
-    async fn on_unregister(&self) {}
+    async fn on_unregister(&self, _endpoint: &Eid) {}
 
     async fn on_deliver(
         &self,
+        _endpoint: &Eid,
         _bundle_id: &Id,
         _expiry: time::OffsetDateTime,
         total_len: u64,
@@ -552,9 +555,10 @@ impl services::Service for CapturingService {
     async fn on_register(&self, _endpoint: &Eid, sink: Box<dyn services::ServiceSink>) {
         self.sink.call_once(|| sink);
     }
-    async fn on_unregister(&self) {}
+    async fn on_unregister(&self, _endpoint: &Eid) {}
     async fn on_deliver(
         &self,
+        _endpoint: &Eid,
         _bundle_id: &Id,
         _expiry: time::OffsetDateTime,
         total_len: u64,
@@ -3901,10 +3905,11 @@ impl services::Application for FailingApp {
         self.sink.call_once(|| sink);
     }
 
-    async fn on_unregister(&self) {}
+    async fn on_unregister(&self, _endpoint: &Eid) {}
 
     async fn on_deliver(
         &self,
+        _endpoint: &Eid,
         _bundle_id: &Id,
         _expiry: time::OffsetDateTime,
         _ack_requested: bool,
@@ -5181,10 +5186,11 @@ impl services::Application for BlockingNotifyApp {
         self.sink.call_once(|| sink);
     }
 
-    async fn on_unregister(&self) {}
+    async fn on_unregister(&self, _endpoint: &Eid) {}
 
     async fn on_deliver(
         &self,
+        _endpoint: &Eid,
         _bundle_id: &Id,
         _expiry: time::OffsetDateTime,
         _ack_requested: bool,

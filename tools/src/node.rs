@@ -11,7 +11,8 @@ use anyhow::anyhow;
 use clap::Args;
 use hardy_async::TaskPool;
 use hardy_bpa::{
-    bpa::{Bpa, BpaRegistration as _},
+    bpa::Bpa,
+    registration::BpaRegistration as _,
     routing::{RouteAction, StaticRoutingAgent},
 };
 use hardy_bpv7::{

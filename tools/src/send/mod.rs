@@ -11,7 +11,7 @@ use clap::{Parser, ValueEnum};
 use hardy_async::{TaskPool, signal::listen_for_cancel};
 use hardy_bpa::{
     Bytes,
-    bpa::BpaRegistration as _,
+    registration::BpaRegistration as _,
     services::{Error, SendOptions},
 };
 use tokio::time::timeout;

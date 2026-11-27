@@ -221,7 +221,7 @@ pub enum TransferOutcome {
 /// A CLA's set-once registration declarations.
 ///
 /// Returned by [`Factory::request`], or passed to
-/// [`BpaRegistration::register_cla`](crate::bpa::BpaRegistration::register_cla)
+/// [`BpaRegistration::register_cla`](crate::registration::BpaRegistration::register_cla)
 /// with the CLA. The BPA reads it once, at registration, and holds it for
 /// the life of the registration. A CLA with nothing to declare registers
 /// with `ClaInit::default()`.
