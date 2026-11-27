@@ -1,4 +1,4 @@
-use hardy_bpa::bpa::BpaRegistration;
+use hardy_bpa::registration::BpaRegistration;
 
 use super::*;
 
