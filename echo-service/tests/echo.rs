@@ -92,16 +92,15 @@ async fn deliver(data: &[u8]) -> Vec<Vec<u8>> {
 // sends for `data`.
 async fn deliver_to(endpoint: &str, data: &[u8]) -> Vec<Vec<u8>> {
     let service = EchoService::new();
+    let endpoint: Eid = endpoint.parse().unwrap();
     let responses = Arc::new(Mutex::new(Vec::new()));
     service
-        .on_register(
-            &endpoint.parse().unwrap(),
-            Box::new(RecordingSink(responses.clone())),
-        )
+        .on_register(&endpoint, Box::new(RecordingSink(responses.clone())))
         .await;
 
     service
         .on_deliver(
+            &endpoint,
             &Id::default(),
             OffsetDateTime::UNIX_EPOCH,
             data.len() as u64,

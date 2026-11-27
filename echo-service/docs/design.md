@@ -14,7 +14,7 @@ In-process echo service implementing [draft-ietf-dtn-echo-service](https://datat
 
 ## Architecture Overview
 
-The echo service implements the BPA's `Service` trait. The BPA delivers a bundle addressed to the registered endpoint as a segment stream; the service buffers the stream, parses the bundle, builds a fresh response bundle, and submits it through the `ServiceSink` the BPA gave it at registration.
+The echo service implements the BPA's `Service` trait. The BPA delivers a bundle addressed to a registered endpoint as a segment stream; the service buffers the stream, parses the bundle, builds a fresh response bundle, and submits it through the `ServiceSink` the BPA gave it for that endpoint at registration.
 
 ```
 Request bundle                    Echo service                        Response bundle
@@ -52,7 +52,7 @@ A request whose payload block is the target of a Block Confidentiality Block get
 
 ### Requests from echo service endpoints
 
-A request whose source is an echo service endpoint gets no response (draft Section 3.3.1). Only an echo service sources bundles from an echo service endpoint, and then only responses, so such a request is a response from another echo service, usually caused by a request whose source was forged. Answering it would start an exchange between the two echo services that nothing ends, since each response is a new bundle with its own creation timestamp and lifetime. The service recognises ipn service number 128, the first value of the Standards Action range from which the draft asks IANA to assign the echo service number, and the service of the endpoint it is registered on, since the node's configuration already names that service as echo. It does not recognise an echo service endpoint on any other service number.
+A request whose source is an echo service endpoint gets no response (draft Section 3.3.1). Only an echo service sources bundles from an echo service endpoint, and then only responses, so such a request is a response from another echo service, usually caused by a request whose source was forged. Answering it would start an exchange between the two echo services that nothing ends, since each response is a new bundle with its own creation timestamp and lifetime. The service recognises ipn service number 128, the first value of the Standards Action range from which the draft asks IANA to assign the echo service number, and the service of the endpoint the request was delivered to, since the node's configuration already names that service as echo. It does not recognise an echo service endpoint on any other service number.
 
 ### Payload block CRC type
 
@@ -72,7 +72,7 @@ A request gets no response for the reasons `response::Error` names: it does not 
 
 ### With hardy-bpa
 
-The service implements `hardy_bpa::services::Service` and stores the `ServiceSink` it is given in `on_register` in a `hardy_async` `Once` cell, a value that is written once and read many times without a lock. It submits responses through `ServiceSink::send`, after which the BPA applies its normal outbound processing. Status notifications are ignored.
+The service implements `hardy_bpa::services::Service`. One instance may be registered on several endpoints: it keeps the `ServiceSink` it is given in `on_register` for each endpoint in a map under a `hardy_async` spin `Mutex`, and drops it in `on_unregister`. A response goes through the sink of the endpoint the request was delivered to, cloned out of the map so that the lock is not held across the send. It submits responses through `ServiceSink::send`, after which the BPA applies its normal outbound processing. Status notifications are ignored.
 
 ### With hardy-bpa-server
 

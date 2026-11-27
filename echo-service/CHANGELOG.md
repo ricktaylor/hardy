@@ -12,9 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 - The `instrument` feature puts a `tracing` span on each delivery, carrying the bundle id; it enabled `tracing`'s attribute macros and nothing used them.
 - The response payload block carries the request payload block's CRC type, including no CRC, instead of CRC-32C unconditionally, so a peer that omits the payload CRC it cannot verify receives a response without one. The primary block keeps CRC-32C.
+- One `EchoService` serves every endpoint it is registered on, keeping a sink per endpoint and answering each request from the endpoint that was pinged.
 
 ### Fixed
-- A request whose source is an echo service endpoint, either ipn service 128 or the service the echo service is registered on, gets no response, as draft-ietf-dtn-echo-service-00 Section 3.3.1 requires. Such a request is a response from another echo service, and answering it let two echo services exchange the responses to one forged request without end.
+- A request whose source is an echo service endpoint, either ipn service 128 or the service of the endpoint the request was delivered to, gets no response, as draft-ietf-dtn-echo-service-00 Section 3.3.1 requires. Such a request is a response from another echo service, and answering it let two echo services exchange the responses to one forged request without end.
 - A request whose payload block is under a Block Confidentiality Block gets no response, instead of a response carrying the ciphertext in an unprotected payload block.
 - The crate builds standalone again: the `hardy-bpa` dependency now enables `tokio` explicitly (previously only workspace feature unification made any configuration compile). Temporary until hardy-bpa's no_std build is complete.
 

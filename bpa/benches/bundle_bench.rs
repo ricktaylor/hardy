@@ -5,9 +5,9 @@
 
 use core::num::NonZeroU64;
 use criterion::*;
-use hardy_bpa::bpa::{Bpa, BpaRegistration};
 use hardy_bpa::cla;
 use hardy_bpa::{Bytes, async_trait};
+use hardy_bpa::{bpa::Bpa, registration::BpaRegistration};
 use hardy_bpv7::eid::{IpnNodeId, NodeId};
 use std::sync::Arc;
 

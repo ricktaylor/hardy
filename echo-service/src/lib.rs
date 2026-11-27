@@ -9,7 +9,9 @@
 //!
 //! # Key types
 //!
-//! - [`EchoService`] — the service implementation, one instance per registered endpoint.
+//! - [`EchoService`] — the service implementation; one instance serves every
+//!   endpoint it is registered on, answering each request from the endpoint
+//!   that was pinged.
 //!
 //! # Feature flags
 //!
@@ -17,8 +19,9 @@
 //! - `instrument` — a `tracing` span on each delivery, carrying the bundle id.
 
 use core::fmt::{self, Debug, Formatter};
+use std::{collections::HashMap, sync::Arc};
 
-use hardy_async::sync::spin::Once;
+use hardy_async::sync::spin::Mutex;
 use hardy_bpa::{
     Bytes, async_trait,
     services::{self, Service, ServiceSink, StatusNotify},
@@ -34,23 +37,19 @@ mod response;
 
 /// A BPA service that echoes received bundles back to their source.
 ///
-/// A bundle delivered to the registered endpoint is answered with a response
+/// A bundle delivered to a registered endpoint is answered with a response
 /// bundle that carries its payload back to its source, as ICMP echo does for
-/// IP.
+/// IP. One instance may be registered on several endpoints: each has its own
+/// sink, and a response is sent through the sink of the endpoint that was
+/// pinged.
 #[derive(Default)]
 pub struct EchoService {
-    /// Set once, when the BPA registers the service.
-    registration: Once<Registration>,
-}
-
-/// The endpoint the service is registered on, and the sink the BPA handed it.
-struct Registration {
-    endpoint: Eid,
-    sink: Box<dyn ServiceSink>,
+    /// The sink the BPA handed the service for each registered endpoint.
+    sinks: Mutex<HashMap<Eid, Arc<dyn ServiceSink>>>,
 }
 
 impl EchoService {
-    /// Creates an `EchoService` with no BPA sink attached.
+    /// Creates an `EchoService`, registered on no endpoint.
     ///
     /// The service reflects a payload of any length the BPA delivers.
     /// draft-ietf-dtn-echo-service §5.3 asks that the size of the requests an
@@ -61,19 +60,21 @@ impl EchoService {
     /// the network carries.
     pub fn new() -> Self {
         EchoService {
-            registration: Once::new(),
+            sinks: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Unregisters the service from the BPA, if it was registered.
+    /// Unregisters every endpoint the service is registered on.
     pub async fn unregister(&self) {
-        if let Some(registration) = self.registration.get() {
-            registration.sink.unregister().await;
+        let sinks: Vec<_> = self.sinks.lock().values().cloned().collect();
+        for sink in sinks {
+            sink.unregister().await;
         }
     }
 
-    async fn echo(&self, bundle_id: &Id, data: Bytes) -> services::Result<()> {
-        let Some(Registration { endpoint, sink }) = self.registration.get() else {
+    async fn echo(&self, endpoint: &Eid, bundle_id: &Id, data: Bytes) -> services::Result<()> {
+        // The sink is cloned out, so the lock is not held across the send.
+        let Some(sink) = self.sinks.lock().get(endpoint).cloned() else {
             return Ok(());
         };
 
@@ -98,24 +99,25 @@ impl EchoService {
 // By hand: the sink is a trait object without `Debug`.
 impl Debug for EchoService {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let endpoints: Vec<Eid> = self.sinks.lock().keys().cloned().collect();
         f.debug_struct("EchoService")
-            .field("registered", &self.registration.is_completed())
-            .finish()
+            .field("endpoints", &endpoints)
+            .finish_non_exhaustive()
     }
 }
 
 #[async_trait]
 impl Service for EchoService {
-    /// Stores the endpoint and the sink the responses are sent through.
+    /// Stores the endpoint's sink, which the responses to requests delivered
+    /// to it are sent through.
     async fn on_register(&self, endpoint: &Eid, sink: Box<dyn ServiceSink>) {
-        self.registration.call_once(|| Registration {
-            endpoint: endpoint.clone(),
-            sink,
-        });
+        self.sinks.lock().insert(endpoint.clone(), Arc::from(sink));
     }
 
-    /// Does nothing: the sink is the only resource.
-    async fn on_unregister(&self) {}
+    /// Releases the endpoint's sink.
+    async fn on_unregister(&self, endpoint: &Eid) {
+        self.sinks.lock().remove(endpoint);
+    }
 
     /// Does nothing: a status report is not echoed.
     async fn on_status_notify(
@@ -136,12 +138,13 @@ impl Service for EchoService {
     )]
     async fn on_deliver(
         &self,
+        endpoint: &Eid,
         bundle_id: &Id,
         _expiry: OffsetDateTime,
         total_len: u64,
         stream: &mut dyn Receiver<Segment>,
     ) -> services::Result<()> {
         let data = buffer_stream(stream, total_len).await?;
-        self.echo(bundle_id, data).await
+        self.echo(endpoint, bundle_id, data).await
     }
 }

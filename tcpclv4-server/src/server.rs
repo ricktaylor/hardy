@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use hardy_async::{CancellationToken, TaskPool};
-use hardy_bpa::{bpa::BpaRegistration, cla};
+use hardy_bpa::{cla, registration::BpaRegistration};
 use hardy_proto::client::RemoteBpa;
 use hardy_tcpclv4::Tcpclv4;
 use tokio::{

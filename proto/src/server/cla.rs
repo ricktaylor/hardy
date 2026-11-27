@@ -245,7 +245,7 @@ impl ProxyHandler for Handler {
 }
 
 pub struct Service {
-    bpa: Arc<dyn hardy_bpa::bpa::BpaRegistration>,
+    bpa: Arc<dyn hardy_bpa::registration::BpaRegistration>,
     session_tasks: hardy_async::TaskPool,
     channel_size: usize,
 }
@@ -277,7 +277,7 @@ impl cla_server::Cla for Service {
 async fn run_cla_session(
     mut channel_sender: tokio::sync::mpsc::Sender<Result<BpaToCla, tonic::Status>>,
     mut channel_receiver: tonic::Streaming<ClaToBpa>,
-    bpa: Arc<dyn hardy_bpa::bpa::BpaRegistration>,
+    bpa: Arc<dyn hardy_bpa::registration::BpaRegistration>,
 ) {
     let cla = Arc::new(Cla {
         sink: Mutex::new(None),
@@ -371,7 +371,7 @@ async fn run_cla_session(
 
 /// Create a new CLA gRPC service.
 pub fn new_cla_service(
-    bpa: &Arc<dyn hardy_bpa::bpa::BpaRegistration>,
+    bpa: &Arc<dyn hardy_bpa::registration::BpaRegistration>,
     tasks: &hardy_async::TaskPool,
 ) -> cla_server::ClaServer<Service> {
     cla_server::ClaServer::new(Service {

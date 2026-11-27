@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 
 use arbitrary::Arbitrary;
 use flume::{Sender, bounded};
-use hardy_bpa::{bpa::BpaRegistration, cla::ClaInit};
+use hardy_bpa::{cla::ClaInit, registration::BpaRegistration};
 use hardy_otel::{LogLevel, OtelGuard, init};
 use tokio::runtime::{Builder, Runtime};
 

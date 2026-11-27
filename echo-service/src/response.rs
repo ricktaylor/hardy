@@ -120,7 +120,7 @@ pub fn build(endpoint: &Eid, data: Bytes) -> Result<Box<[u8]>> {
 }
 
 // draft-ietf-dtn-echo-service §3.3.1: an EID with the well-known echo service
-// number, or with the service of the endpoint this service is registered on.
+// number, or with the service of the endpoint the request was delivered to.
 fn is_echo_service_endpoint(source: &Eid, endpoint: &Eid) -> bool {
     match source.service() {
         Some(Service::Ipn(ECHO_SERVICE_NUMBER)) => true,

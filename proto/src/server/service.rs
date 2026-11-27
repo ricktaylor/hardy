@@ -67,7 +67,8 @@ impl hardy_bpa::services::Service for LowLevelService {
         *self.sink.lock() = Some(Arc::from(sink));
     }
 
-    async fn on_unregister(&self) {
+    // One stream registers one endpoint, so the endpoint is implicit.
+    async fn on_unregister(&self, _endpoint: &hardy_bpv7::eid::Eid) {
         if self.sink.lock().take().is_none() {
             return;
         }
@@ -85,6 +86,7 @@ impl hardy_bpa::services::Service for LowLevelService {
     // bpa/docs/streaming_pipeline_design.md.
     async fn on_deliver(
         &self,
+        _endpoint: &hardy_bpv7::eid::Eid,
         bundle_id: &hardy_bpv7::bundle::Id,
         expiry: time::OffsetDateTime,
         total_len: u64,
@@ -185,7 +187,7 @@ impl ProxyHandler for Handler {
 }
 
 pub struct GrpcService {
-    bpa: Arc<dyn hardy_bpa::bpa::BpaRegistration>,
+    bpa: Arc<dyn hardy_bpa::registration::BpaRegistration>,
     session_tasks: hardy_async::TaskPool,
     channel_size: usize,
 }
@@ -218,7 +220,7 @@ impl service_server::Service for GrpcService {
 async fn run_service_session(
     mut channel_sender: tokio::sync::mpsc::Sender<Result<BpaToService, tonic::Status>>,
     mut channel_receiver: tonic::Streaming<ServiceToBpa>,
-    bpa: Arc<dyn hardy_bpa::bpa::BpaRegistration>,
+    bpa: Arc<dyn hardy_bpa::registration::BpaRegistration>,
 ) {
     let svc = Arc::new(LowLevelService {
         sink: Mutex::new(None),
@@ -271,7 +273,7 @@ async fn run_service_session(
 
 /// Create a new low-level Service gRPC service.
 pub fn new_endpoint_service(
-    bpa: &Arc<dyn hardy_bpa::bpa::BpaRegistration>,
+    bpa: &Arc<dyn hardy_bpa::registration::BpaRegistration>,
     tasks: &hardy_async::TaskPool,
 ) -> service_server::ServiceServer<GrpcService> {
     service_server::ServiceServer::new(GrpcService {

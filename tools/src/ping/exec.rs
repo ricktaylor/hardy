@@ -5,7 +5,7 @@ use std::sync::{
 
 use anyhow::anyhow;
 use hardy_async::{TaskPool, signal::listen_for_cancel};
-use hardy_bpa::bpa::{Bpa, BpaRegistration};
+use hardy_bpa::{bpa::Bpa, registration::BpaRegistration};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 

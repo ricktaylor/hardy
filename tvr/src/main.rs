@@ -2,7 +2,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use clap::Parser;
 use hardy_async::TaskPool;
-use hardy_bpa::bpa::BpaRegistration;
+use hardy_bpa::registration::BpaRegistration;
 use hardy_otel::init;
 use tracing::{error, info};
 

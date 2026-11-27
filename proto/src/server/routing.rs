@@ -138,7 +138,7 @@ impl ProxyHandler for Handler {
 }
 
 pub struct Service {
-    bpa: Arc<dyn hardy_bpa::bpa::BpaRegistration>,
+    bpa: Arc<dyn hardy_bpa::registration::BpaRegistration>,
     session_tasks: hardy_async::TaskPool,
     channel_size: usize,
 }
@@ -170,7 +170,7 @@ impl routing_agent_server::RoutingAgent for Service {
 async fn run_routing_session(
     mut channel_sender: tokio::sync::mpsc::Sender<Result<BpaToAgent, tonic::Status>>,
     mut channel_receiver: tonic::Streaming<AgentToBpa>,
-    bpa: Arc<dyn hardy_bpa::bpa::BpaRegistration>,
+    bpa: Arc<dyn hardy_bpa::registration::BpaRegistration>,
 ) {
     let agent = Arc::new(RemoteRoutingAgent {
         sink: Mutex::new(None),
@@ -219,7 +219,7 @@ async fn run_routing_session(
 
 /// Create a new RoutingAgent gRPC service.
 pub fn new_routing_agent_service(
-    bpa: &Arc<dyn hardy_bpa::bpa::BpaRegistration>,
+    bpa: &Arc<dyn hardy_bpa::registration::BpaRegistration>,
     tasks: &hardy_async::TaskPool,
 ) -> routing_agent_server::RoutingAgentServer<Service> {
     routing_agent_server::RoutingAgentServer::new(Service {
