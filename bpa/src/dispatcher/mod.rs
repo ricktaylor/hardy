@@ -1,7 +1,9 @@
+use alloc::boxed::Box;
 use core::num::{NonZeroU64, NonZeroUsize};
 
 use futures::join;
 use hardy_bpv7::{eid::Eid, status_report::ReasonCode};
+use hardy_cbor::encode::emit;
 use hardy_eid_patterns::EidPattern;
 
 use super::*;
@@ -81,6 +83,43 @@ enum OfferKind {
     Delivery,
 }
 
+pub(crate) struct AdminEndpointsCbor {
+    ipn: Option<Box<[u8]>>,
+    legacy_ipn: Option<Box<[u8]>>,
+    dtn: Option<Box<[u8]>>,
+}
+
+impl AdminEndpointsCbor {
+    fn from_node_ids(node_ids: &node_ids::NodeIds) -> Self {
+        Self {
+            ipn: node_ids
+                .ipn
+                .map(|fqnn| emit(&Eid::from(fqnn)).0.into_boxed_slice()),
+            legacy_ipn: node_ids.ipn.map(|fqnn| {
+                emit(&Eid::LegacyIpn {
+                    fqnn,
+                    service_number: 0,
+                })
+                .0
+                .into_boxed_slice()
+            }),
+            dtn: node_ids
+                .dtn
+                .as_ref()
+                .map(|node_name| emit(&Eid::from(node_name.clone())).0.into_boxed_slice()),
+        }
+    }
+
+    pub(crate) fn for_destination(&self, destination: &Eid) -> &[u8] {
+        match (destination, &self.ipn, &self.legacy_ipn, &self.dtn) {
+            (Eid::LegacyIpn { .. }, _, Some(bytes), _) => bytes,
+            (Eid::Dtn { .. }, _, _, Some(bytes)) | (_, None, _, Some(bytes)) => bytes,
+            (_, Some(bytes), _, _) => bytes,
+            _ => unreachable!("NodeIds require at least one scheme at construction"),
+        }
+    }
+}
+
 pub(crate) struct Dispatcher {
     tasks: hardy_async::TaskPool,
     processing_pool: hardy_async::BoundedTaskPool,
@@ -96,6 +135,7 @@ pub(crate) struct Dispatcher {
     // Config options
     status_reports: bool,
     node_ids: Arc<node_ids::NodeIds>,
+    admin_endpoints_cbor: AdminEndpointsCbor,
     poll_channel_depth: usize,
     max_bundle_size: Option<NonZeroU64>,
     primary_block_integrity: bool,
@@ -135,6 +175,8 @@ impl Dispatcher {
             poll_channel_depth_usize,
         );
 
+        let admin_endpoints_cbor = AdminEndpointsCbor::from_node_ids(&node_ids);
+
         let dispatcher = Arc::new(Self {
             tasks: hardy_async::TaskPool::new(),
             processing_pool: hardy_async::BoundedTaskPool::new(config.processing_pool_size),
@@ -146,6 +188,7 @@ impl Dispatcher {
             dispatch_tx,
             status_reports: config.status_reports,
             node_ids,
+            admin_endpoints_cbor,
             poll_channel_depth: poll_channel_depth_usize,
             // Interim: an unset cap takes the private default while ingress
             // buffers in memory; streaming makes "no policy" the default.
@@ -533,5 +576,54 @@ pub mod tests {
             filters,
         );
         dispatcher
+    }
+
+    #[test]
+    fn admin_endpoints_cbor_matches_node_ids() {
+        let dual = NodeIds::try_from(
+            [
+                NodeId::Ipn(IpnNodeId {
+                    allocator_id: 1,
+                    node_number: 42,
+                }),
+                "dtn://node-a/".parse().unwrap(),
+            ]
+            .as_slice(),
+        )
+        .unwrap();
+        let cached = AdminEndpointsCbor::from_node_ids(&dual);
+
+        for dest in [
+            "ipn:2.1".parse::<Eid>().unwrap(),
+            "ipn:2.0.1".parse::<Eid>().unwrap(),
+            "dtn://other/svc".parse::<Eid>().unwrap(),
+        ] {
+            let expected = emit(&dual.get_admin_endpoint(&dest)).0;
+            assert_eq!(cached.for_destination(&dest), expected.as_slice());
+        }
+
+        // LegacyIpn destination selects 2-element LegacyIpn admin endpoint encoding.
+        let legacy_dest = Eid::LegacyIpn {
+            fqnn: IpnNodeId {
+                allocator_id: 0,
+                node_number: 99,
+            },
+            service_number: 1,
+        };
+        let expected_legacy = emit(&dual.get_admin_endpoint(&legacy_dest)).0;
+        assert_eq!(
+            cached.for_destination(&legacy_dest),
+            expected_legacy.as_slice()
+        );
+
+        // DTN-only NodeIds falls back to DTN admin endpoint even for IPN destinations.
+        let dtn_only =
+            NodeIds::try_from(["dtn://node-b/".parse::<NodeId>().unwrap()].as_slice()).unwrap();
+        let cached_dtn = AdminEndpointsCbor::from_node_ids(&dtn_only);
+        let ipn_dest: Eid = "ipn:3.1".parse().unwrap();
+        assert_eq!(
+            cached_dtn.for_destination(&ipn_dest),
+            emit(&dtn_only.get_admin_endpoint(&ipn_dest)).0.as_slice()
+        );
     }
 }

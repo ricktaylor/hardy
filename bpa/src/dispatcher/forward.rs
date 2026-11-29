@@ -1,8 +1,11 @@
+use alloc::borrow::Cow;
+
 // `EditorError` keeps bpv7's editor error apart from this crate's `Error`,
 // in scope through the parent module.
-use hardy_bpv7::editor::Error as EditorError;
+use hardy_bpv7::editor::{Editor, Error as EditorError};
 
 use super::*;
+use crate::bundle::parse::verify_wire_envelope;
 
 impl Dispatcher {
     #[cfg_attr(feature = "instrument", instrument(skip(self,cla,bundle),fields(bundle.id = %bundle.id())))]
@@ -256,19 +259,10 @@ impl Dispatcher {
         source_data: Bytes,
         next_hop: &Eid,
     ) -> Result<(hardy_bpv7::Bundle, Bytes), PerHopRefusal> {
-        // We read the cached extension fields (`hop_count` / `age` from
-        // `metadata.extensions`) to rebuild the wire blocks, but never write the
-        // bumped values back: the rewrite is per-attempt and in-memory only, and
-        // the cache mirrors the stored bytes, which stay as received. The cache
-        // IS observed again after this rewrite: a park's reaper expiry watch
-        // reads `extensions.age`, and wants the original, un-bumped value.
-        //
-        // Editor needs a `&Bundle`, so re-parse structurally.
-        let hardy_bpv7::parse::Parsed {
-            data: source_data,
-            bundle: raw,
-            ..
-        } = hardy_bpv7::parse::parse(source_data)
+        // Verify the wire envelope against `bundle.bpv7` without re-parsing
+        // headers or recomputing payload CRCs: `bundle.bpv7` is kept in sync
+        // with `source_data` by `strip_removed_blocks` and `run_egress`.
+        verify_wire_envelope(&bundle.bpv7, &source_data)
             .trace_expect("The per-hop rewrite's bytes do not decode");
 
         let legacy = self.ipn_legacy_peers.iter().any(|p| p.matches(next_hop));
@@ -297,31 +291,30 @@ impl Dispatcher {
         let covered = |(_, e)| PerHopRefusal::Covered(e);
 
         // Previous Node Block
-        let mut editor = hardy_bpv7::editor::Editor::new(&raw, &source_data)
+        let mut editor = Editor::new(&bundle.bpv7, &source_data)
             .insert_block(hardy_bpv7::block::Type::PreviousNode)
             .map_err(covered)?
             .with_flags(hardy_bpv7::block::Flags {
                 report_on_failure,
                 ..Default::default()
             })
-            .with_data(
-                hardy_cbor::encode::emit(
-                    &self
-                        .node_ids
-                        .get_admin_endpoint(&bundle.primary().destination),
-                )
-                .0
-                .into(),
-            )
+            .with_data(Cow::Borrowed(
+                self.admin_endpoints_cbor
+                    .for_destination(&bundle.primary().destination),
+            ))
             .rebuild();
 
         // Increment Hop Count, where the block can be updated. The increment
-        // is a SHOULD (RFC 9171 §4.4.3): a Hop Count block the editor refuses
-        // (BCB-covered beside an encrypted BIB that may cover it) travels
-        // unchanged, with its security operations, rather than holding the
-        // bundle back. One this node could not read at ingress has no cached
-        // value, and travels unchanged too.
-        if let Some(hop_count) = &bundle.metadata.extensions.hop_count {
+        // is a SHOULD (RFC 9171 §4.4.3): a BCB-covered Hop Count (or one the
+        // editor refuses due to encrypted/unresolved BIB coverage) travels
+        // unchanged, with its security operations, rather than stripping its
+        // BCB or holding the bundle back. One this node could not read at
+        // ingress has no cached value, and travels unchanged too.
+        let hop_count_is_encrypted =
+            bundle.bpv7.blocks.values().any(|b| {
+                matches!(b.block_type, hardy_bpv7::block::Type::HopCount) && b.bcb.is_some()
+            });
+        if !hop_count_is_encrypted && let Some(hop_count) = &bundle.metadata.extensions.hop_count {
             editor = match editor.insert_block(hardy_bpv7::block::Type::HopCount) {
                 Ok(block) => block
                     .with_flags(hardy_bpv7::block::Flags {

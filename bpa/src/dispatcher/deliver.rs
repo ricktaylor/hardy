@@ -1,15 +1,12 @@
 // `Bpv7Error` disambiguates the bpv7 wire-format error from this crate's
 // `Error` in scope via the parent module.
-use hardy_bpv7::{
-    Error as Bpv7Error,
-    block::Payload,
-    bpsec,
-    parse::{self, Parsed},
-    status_report::ReasonCode,
-};
+use hardy_bpv7::{Error as Bpv7Error, bpsec, status_report::ReasonCode};
 
 use super::*;
-use crate::services::registry::{Service, ServiceImpl};
+use crate::{
+    bundle::parse::extract_payload_data,
+    services::registry::{Service, ServiceImpl},
+};
 
 impl Dispatcher {
     #[cfg_attr(feature = "instrument", instrument(skip(self, bundle),fields(bundle.id = %bundle.id())))]
@@ -102,40 +99,10 @@ impl Dispatcher {
                     .await
             }
             ServiceImpl::Application(app) => {
-                // Extract and decrypt payload for Application.
-                // KeyProvider needs a &Bundle; scope the parse
-                // as a match expression so the parse OperationSets
-                // (which contain `Rc<…>` and are therefore `!Send`) are
-                // dropped at the arm boundary, before any `.await` in
-                // this async fn. Consume `data` into the parse and work
-                // from the authoritative buffer it returns (the streaming
-                // path concatenates pushes), converting the payload to an
-                // owned `Bytes` (zero-copy for the unencrypted case via
-                // `slice_ref`) before the arm ends.
-                let payload_result = match parse::parse(data) {
-                    Ok(Parsed {
-                        data: buf,
-                        bundle: raw,
-                        bcbs: bcb_ops,
-                        ..
-                    }) => {
-                        let key_source = self.key_source(&raw, &buf);
-                        match bpsec::DecryptingReader::new(
-                            &raw.blocks,
-                            &buf,
-                            &bcb_ops,
-                            &*key_source,
-                        )
-                        .into_block_data(1)
-                        .and_then(|p| p.ok_or(Bpv7Error::Altered))
-                        {
-                            Ok(Payload::Borrowed(s)) => Ok(buf.slice_ref(s)),
-                            Ok(Payload::Decrypted(d)) => Ok(Bytes::from_owner(d)),
-                            Err(e) => Err(e),
-                        }
-                    }
-                    Err(e) => Err(e),
-                };
+                // Extract (and if BCB-covered, decrypt) block 1's payload
+                // without re-parsing the full bundle. `extract_payload_data`
+                // drops any `!Send` BCB decode products before returning `Bytes`.
+                let payload_result = extract_payload_data(&bundle.bpv7, data, &*self.key_provider);
 
                 let mut payload = match payload_result {
                     Err(Bpv7Error::InvalidBPSec(bpsec::Error::NoKey)) => {
