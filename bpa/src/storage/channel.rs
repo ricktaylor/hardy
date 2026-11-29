@@ -226,6 +226,24 @@ impl Sender {
         &self.shared.status
     }
 
+    /// Whether the channel is closing or closed.
+    pub fn is_closing(&self) -> bool {
+        self.shared.load_state(Ordering::Acquire) == ChannelState::Closing
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_idle(&self) {
+        // The startup poll raises one signal before any bundle arrives; once
+        // it completes its cycle and returns the fast path to Open, sends queue
+        // in memory without re-waking the poller.
+        while self.shared.drain_cycles.load(Ordering::Relaxed) < 1 {
+            self.shared.drain_notify.notified().await;
+        }
+        while self.state() != ChannelState::Open {
+            self.shared.state_notify.notified().await;
+        }
+    }
+
     /// Offer a bundle with its full per-bundle assignment record; `status`
     /// must name this channel's queue
     /// ([`same_queue`](BundleStatus::same_queue)). See
@@ -247,6 +265,23 @@ impl Sender {
             return Ok(());
         }
 
+        self.enqueue(bundle)
+    }
+
+    /// Enqueue a bundle whose metadata was already persisted with this
+    /// channel's target status (`same_queue`), skipping the conditional
+    /// `swap_status` write.
+    ///
+    /// Returns `Err(SendError(bundle))` only if the channel is closing or
+    /// disconnected; a full in-memory buffer spills to storage and notifies
+    /// the poller, returning `Ok(())`.
+    #[allow(clippy::result_large_err)]
+    pub fn enqueue(&self, bundle: Bundle) -> Result<(), SendError> {
+        debug_assert!(
+            bundle.status.same_queue(&self.shared.status),
+            "enqueue bundle status names a different queue"
+        );
+
         // State can change between load and CAS - this is fine, CAS handles races
         let state = self.shared.load_state(Ordering::Acquire);
 
@@ -264,10 +299,10 @@ impl Sender {
                     }
 
                     Err(TrySendError::Full(_dropped)) => {
-                        // Intentional drop: the bundle's status was just
-                        // durably moved by the conditional swap above, so the
-                        // poller can recover it via `poll_pending`. See the
-                        // module-level delivery contract.
+                        // Intentional drop: the bundle's status is already
+                        // durably persisted in this queue's target status, so
+                        // the poller can recover it via `poll_pending`. See
+                        // the module-level delivery contract.
                         let _ = self.shared.compare_exchange_state(
                             ChannelState::Open,
                             ChannelState::Draining,
