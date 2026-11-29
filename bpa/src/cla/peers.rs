@@ -95,14 +95,7 @@ impl Peer {
         tx
     }
 
-    // Err(bundle) deliberately hands ownership back to the caller; boxing
-    // the bundle to shrink the Err variant would tax every call site.
-    #[allow(clippy::result_large_err)]
-    pub async fn forward(
-        &self,
-        next_hop: Eid,
-        bundle: bundle::Bundle,
-    ) -> core::result::Result<(), bundle::Bundle> {
+    fn select_queue(&self, next_hop: Eid) -> (&storage::channel::Sender, bundle::BundleStatus) {
         // The per-peer controller owns the queue assignment; nothing on
         // this path touches shared policy state.
         let queue = self.controller.queue_for();
@@ -125,6 +118,29 @@ impl Peer {
             queue: *q,
             next_hop,
         };
+        (queue, status)
+    }
+
+    // Return the selected egress channel and target `ForwardPending` status
+    // if the queue is still open, so admission can insert once with the target
+    // status before enqueueing.
+    fn prepare_forward(
+        &self,
+        next_hop: Eid,
+    ) -> Option<(storage::channel::Sender, bundle::BundleStatus)> {
+        let (queue, status) = self.select_queue(next_hop);
+        (!queue.is_closing()).then(|| (queue.clone(), status))
+    }
+
+    // Err(bundle) deliberately hands ownership back to the caller; boxing
+    // the bundle to shrink the Err variant would tax every call site.
+    #[allow(clippy::result_large_err)]
+    pub async fn forward(
+        &self,
+        next_hop: Eid,
+        bundle: bundle::Bundle,
+    ) -> core::result::Result<(), bundle::Bundle> {
+        let (queue, status) = self.select_queue(next_hop);
 
         match queue.send_to(bundle, status).await {
             Ok(_) => Ok(()),
@@ -189,6 +205,18 @@ impl PeerTable {
         if let Some(peer) = peer {
             peer.close();
         }
+    }
+
+    pub fn prepare_forward(
+        &self,
+        peer_id: u32,
+        next_hop: Eid,
+    ) -> Option<(storage::channel::Sender, bundle::BundleStatus)> {
+        self.inner
+            .read()
+            .peers
+            .get(&peer_id)
+            .and_then(|peer| peer.prepare_forward(next_hop))
     }
 
     // Err(bundle) deliberately hands ownership back to the caller; boxing

@@ -44,7 +44,7 @@ use crate::{
     },
     cla::Segment,
     filter::ChainOutcome,
-    otel_metrics::{reason_label, status_label},
+    otel_metrics::reason_label,
     routing::{Decision, DispatchAction},
     services::{Error, SendOptions},
     stream::{ConcatError, Receiver, RecvError},
@@ -455,10 +455,11 @@ impl Dispatcher {
         };
         bundle.metadata.storage_name = Some(storage_name);
 
-        // `insert_metadata` is the authoritative atomic duplicate check;
-        // the duplicate loses its staged data and `DuplicateBundle`
-        // surfaces to the door's caller.
-        if !self.store.insert_metadata(&bundle).await {
+        // `admit_and_dispatch` inserts once with the resolved queue/park status
+        // and runs the authoritative atomic duplicate check; the duplicate loses
+        // its staged data and `DuplicateBundle` surfaces to the door's caller.
+        let bundle_id = bundle.id().clone();
+        if let Err(bundle) = self.admit_and_dispatch(bundle, decision).await {
             if let Some(storage_name) = &bundle.metadata.storage_name {
                 self.store.delete_data(storage_name).await;
             }
@@ -468,14 +469,6 @@ impl Dispatcher {
         metrics::counter!("bpa.bundle.originated").increment(1);
         metrics::counter!("bpa.bundle.originated.bytes").increment(data_len as u64);
 
-        let bundle_id = bundle.id().clone();
-        metrics::gauge!("bpa.bundle.status", "state" => status_label(&bundle.status))
-            .increment(1.0);
-
-        // Execute the routing decision of record as at CLA ingress: decided
-        // again if the table changed during the drain, with the
-        // admin-endpoint arm queued for the processing pool.
-        self.execute_admitted(bundle, decision).await;
         Ok(bundle_id)
     }
 
