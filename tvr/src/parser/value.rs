@@ -144,32 +144,34 @@ pub fn delay(token: &str) -> Result<u32, ValueError> {
     u32::try_from(us).map_err(|_| ValueError::DelayTooLarge(us))
 }
 
-// Parse a bandwidth value with optional SI suffix.
-//
-// Accepts: `10G`, `256K`, `1M`, `9600` (bare = bps).
-// Case-insensitive suffixes: `K` (×1,000), `M` (×1,000,000),
-// `G` (×1,000,000,000), `T` (×1,000,000,000,000).
-fn parse_bandwidth(s: &str) -> Result<u64, BandwidthError> {
-    let s_upper = s.to_ascii_uppercase();
-    let (num_part, multiplier) =
-        if let Some(num) = s_upper.strip_suffix("TBPS").or(s_upper.strip_suffix('T')) {
-            (num, 1_000_000_000_000u64)
-        } else if let Some(num) = s_upper.strip_suffix("GBPS").or(s_upper.strip_suffix('G')) {
-            (num, 1_000_000_000)
-        } else if let Some(num) = s_upper.strip_suffix("MBPS").or(s_upper.strip_suffix('M')) {
-            (num, 1_000_000)
-        } else if let Some(num) = s_upper.strip_suffix("KBPS").or(s_upper.strip_suffix('K')) {
-            (num, 1_000)
-        } else if let Some(num) = s_upper.strip_suffix("BPS") {
-            (num, 1)
-        } else {
-            (s_upper.as_str(), 1)
-        };
+// The SI multiplier for each unit suffix, longest first so `KBPS` is tried
+// before `K`.
+const BANDWIDTH_UNITS: [(&str, u64); 9] = [
+    ("TBPS", 1_000_000_000_000),
+    ("GBPS", 1_000_000_000),
+    ("MBPS", 1_000_000),
+    ("KBPS", 1_000),
+    ("BPS", 1),
+    ("T", 1_000_000_000_000),
+    ("G", 1_000_000_000),
+    ("M", 1_000_000),
+    ("K", 1_000),
+];
 
-    let n: u64 = num_part
+// Parse a bandwidth value in bits per second, with an optional SI suffix.
+//
+// Accepts: `10G`, `256K`, `1M`, `9600` (bare = bps), and the same with `bps`
+// (`256Kbps`). Suffixes are case-insensitive.
+fn parse_bandwidth(s: &str) -> Result<u64, BandwidthError> {
+    let upper = s.to_ascii_uppercase();
+    let (number, multiplier) = BANDWIDTH_UNITS
+        .iter()
+        .find_map(|&(unit, multiplier)| Some((upper.strip_suffix(unit)?, multiplier)))
+        .unwrap_or((upper.as_str(), 1));
+
+    let n: u64 = number
         .parse()
         .map_err(|_| BandwidthError::Invalid(s.to_owned()))?;
-
     n.checked_mul(multiplier)
         .ok_or_else(|| BandwidthError::Overflow(s.to_owned()))
 }
