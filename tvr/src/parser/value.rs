@@ -1,12 +1,10 @@
 use core::{num::ParseIntError, time::Duration};
 
-use chumsky::prelude::*;
 use hardy_bpv7::{eid, status_report};
 use hardy_eid_patterns::EidPattern;
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset, error::Parse, format_description::well_known::Rfc3339};
 
-use super::Extra;
 use crate::{
     cron::CronExpr,
     duration::{DurationError, parse_duration},
@@ -73,24 +71,6 @@ pub enum BandwidthError {
 
     #[error("'{0}' overflows u64")]
     Overflow(String),
-}
-
-// Converts a parsed token into a field value. A token the conversion refuses
-// still counts as parsed, so the parser keeps its place on the line and the
-// refusal reaches the user with the field's own message; the value is then
-// `None`, and the emitted error means the plan is refused.
-pub fn validated<'a, P, T>(
-    parser: P,
-    convert: fn(&str) -> Result<T, ValueError>,
-) -> impl Parser<'a, &'a str, Option<T>, Extra<'a>>
-where
-    P: Parser<'a, &'a str, &'a str, Extra<'a>>,
-{
-    parser.validate(move |token, extra, emitter| {
-        convert(token)
-            .map_err(|e| emitter.emit(Rich::custom(extra.span(), e.to_string())))
-            .ok()
-    })
 }
 
 pub fn pattern(token: &str) -> Result<EidPattern, ValueError> {

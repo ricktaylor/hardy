@@ -5,7 +5,7 @@ use hardy_bpa::routing::RouteAction;
 use hardy_eid_patterns::EidPattern;
 use time::OffsetDateTime;
 
-use self::value::validated;
+use self::value::ValueError;
 use crate::{
     contacts::{Contact, Schedule},
     cron::CronExpr,
@@ -33,6 +33,24 @@ fn keyword<'a>(word: &'static str) -> impl Parser<'a, &'a str, (), Extra<'a>> {
     text::ascii::keyword(AnyCase(word)).ignored()
 }
 
+// Converts a parsed token into a field value. A token the conversion
+// refuses still counts as parsed, so the line keeps its place and the
+// refusal is reported at the token with the field's own message; the value
+// is then `None`, and the emitted error refuses the plan.
+fn converted<'a, P, T>(
+    parser: P,
+    convert: impl Fn(&str) -> Result<T, ValueError>,
+) -> impl Parser<'a, &'a str, Option<T>, Extra<'a>>
+where
+    P: Parser<'a, &'a str, &'a str, Extra<'a>>,
+{
+    parser.validate(move |token, extra, emitter| {
+        convert(token)
+            .inspect_err(|e| emitter.emit(Rich::custom(extra.span(), e.to_string())))
+            .ok()
+    })
+}
+
 // A non-whitespace token (used for EIDs, patterns, etc.)
 fn non_ws_token<'a>() -> impl Parser<'a, &'a str, &'a str, Extra<'a>> {
     any()
@@ -45,7 +63,7 @@ fn non_ws_token<'a>() -> impl Parser<'a, &'a str, &'a str, Extra<'a>> {
 // ── Pattern ─────────────────────────────────────────────────────────
 
 fn pattern<'a>() -> impl Parser<'a, &'a str, Option<EidPattern>, Extra<'a>> {
-    validated(non_ws_token(), value::pattern).labelled("EID pattern")
+    converted(non_ws_token(), value::pattern).labelled("EID pattern")
 }
 
 // ── Actions (via / drop — no reflect) ───────────────────────────────
@@ -57,7 +75,7 @@ fn drop_action<'a>() -> impl Parser<'a, &'a str, Option<RouteAction>, Extra<'a>>
         .ignore_then(
             text::inline_whitespace()
                 .at_least(1)
-                .ignore_then(validated(text::int(10), value::reason_code))
+                .ignore_then(converted(text::int(10), value::reason_code))
                 .or_not(),
         )
         .map(|reason| match reason {
@@ -67,11 +85,10 @@ fn drop_action<'a>() -> impl Parser<'a, &'a str, Option<RouteAction>, Extra<'a>>
         .labelled("drop action")
 }
 
-// The next hop is `None` when its EID was refused (the error is emitted).
 fn via_action<'a>() -> impl Parser<'a, &'a str, Option<RouteAction>, Extra<'a>> {
     keyword("via")
         .then(text::inline_whitespace().at_least(1))
-        .ignore_then(validated(non_ws_token(), value::next_hop).labelled("next-hop EID"))
+        .ignore_then(converted(non_ws_token(), value::next_hop).labelled("next-hop EID"))
         .map(|eid| eid.map(RouteAction::Via))
         .labelled("via action")
 }
@@ -88,13 +105,13 @@ fn action<'a>() -> impl Parser<'a, &'a str, Option<RouteAction>, Extra<'a>> {
 fn priority_field<'a>() -> impl Parser<'a, &'a str, Option<u32>, Extra<'a>> {
     keyword("priority")
         .then(text::inline_whitespace().at_least(1))
-        .ignore_then(validated(text::int(10), value::priority).labelled("priority value"))
+        .ignore_then(converted(text::int(10), value::priority).labelled("priority value"))
         .labelled("priority")
 }
 
 // RFC 3339 timestamp (e.g. "2026-03-27T08:00:00Z"), converted to UTC.
 fn rfc3339_timestamp<'a>() -> impl Parser<'a, &'a str, Option<OffsetDateTime>, Extra<'a>> {
-    validated(non_ws_token(), value::timestamp).labelled("RFC 3339 timestamp")
+    converted(non_ws_token(), value::timestamp).labelled("RFC 3339 timestamp")
 }
 
 fn start_field<'a>() -> impl Parser<'a, &'a str, Option<OffsetDateTime>, Extra<'a>> {
@@ -134,13 +151,13 @@ fn quoted_string<'a>() -> impl Parser<'a, &'a str, &'a str, Extra<'a>> {
 fn cron_field<'a>() -> impl Parser<'a, &'a str, Option<CronExpr>, Extra<'a>> {
     keyword("cron")
         .then(text::inline_whitespace().at_least(1))
-        .ignore_then(validated(quoted_string(), value::cron).labelled("cron expression"))
+        .ignore_then(converted(quoted_string(), value::cron).labelled("cron expression"))
         .labelled("cron")
 }
 
 // Duration value: e.g. "90m", "2h", "4h30m", "1h15m30s"
 fn duration_value<'a>() -> impl Parser<'a, &'a str, Option<Duration>, Extra<'a>> {
-    validated(non_ws_token(), value::duration).labelled("duration")
+    converted(non_ws_token(), value::duration).labelled("duration")
 }
 
 fn duration_field<'a>() -> impl Parser<'a, &'a str, Option<Duration>, Extra<'a>> {
@@ -153,14 +170,14 @@ fn duration_field<'a>() -> impl Parser<'a, &'a str, Option<Duration>, Extra<'a>>
 fn bandwidth_field<'a>() -> impl Parser<'a, &'a str, Option<u64>, Extra<'a>> {
     keyword("bandwidth")
         .then(text::inline_whitespace().at_least(1))
-        .ignore_then(validated(non_ws_token(), value::bandwidth).labelled("bandwidth value"))
+        .ignore_then(converted(non_ws_token(), value::bandwidth).labelled("bandwidth value"))
         .labelled("bandwidth")
 }
 
 fn delay_field<'a>() -> impl Parser<'a, &'a str, Option<u32>, Extra<'a>> {
     keyword("delay")
         .then(text::inline_whitespace().at_least(1))
-        .ignore_then(validated(non_ws_token(), value::delay).labelled("delay value"))
+        .ignore_then(converted(non_ws_token(), value::delay).labelled("delay value"))
         .labelled("delay")
 }
 
