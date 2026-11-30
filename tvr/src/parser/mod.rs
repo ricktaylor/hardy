@@ -324,13 +324,13 @@ enum ScheduleError {
     #[error("cannot mix one-shot (start/end) and recurring (cron/duration) fields")]
     MixedOneShotAndRecurring,
 
-    #[error("'cron' requires 'duration' field")]
+    #[error("'cron' requires a 'duration' field")]
     CronWithoutDuration,
 
-    #[error("'duration' requires 'cron' expression")]
+    #[error("'duration' requires a 'cron' field")]
     DurationWithoutCron,
 
-    #[error("'until' requires 'cron' (recurring schedule)")]
+    #[error("'until' requires a 'cron' field")]
     UntilWithoutCron,
 
     #[error("'end' must be after 'start'")]
@@ -1029,7 +1029,7 @@ ipn:3.*.* via ipn:3.1.0 priority 10
             firsts,
             [
                 "line 1: invalid bandwidth: '10X' is not a valid bandwidth",
-                "line 1: 'cron' requires 'duration' field",
+                "line 1: 'cron' requires a 'duration' field",
             ]
         );
     }
@@ -1083,7 +1083,7 @@ ipn:3.*.* via ipn:3.1.0 priority 10
     #[test]
     fn schedule_rules_are_reported() {
         let (message, _) = only_error("ipn:2.*.* via ipn:2.1.0 cron \"0 8 * * *\"");
-        assert_eq!(message, "'cron' requires 'duration' field");
+        assert_eq!(message, "'cron' requires a 'duration' field");
         let (message, _) = only_error(
             "ipn:2.*.* via ipn:2.1.0 start 2026-03-27T09:30:00Z end 2026-03-27T08:00:00Z",
         );
