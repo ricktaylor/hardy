@@ -51,7 +51,8 @@ pub struct Config {
     pub transfer_mru: Option<NonZeroU64>,
 
     /// Soft cap on the sessions pooled per remote socket address, active
-    /// plus idle; 0 disables pooling.
+    /// plus idle; 0 closes every session after one transfer and dials
+    /// without limit.
     pub max_idle_connections: Option<usize>,
 
     /// Transfers accepted but not yet resolved with an outcome, per peer.

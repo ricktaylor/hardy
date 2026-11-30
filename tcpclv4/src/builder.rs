@@ -87,7 +87,7 @@ impl Tcpclv4Builder {
         self
     }
 
-    /// Soft cap on the sessions pooled per remote address, active plus idle; zero disables pooling.
+    /// Soft cap on the sessions pooled per remote address, active plus idle; zero closes every session after one transfer and dials without limit.
     ///
     /// A busy pool under the cap dials another session, if its address was reached by dialling; a session that finishes a transfer over the cap is closed rather than kept idle. Default: 6.
     pub fn max_idle_connections(mut self, limit: usize) -> Self {
