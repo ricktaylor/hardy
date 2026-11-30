@@ -1,8 +1,9 @@
-use std::time::Duration;
+use std::{mem, time::Duration};
 
 use chumsky::prelude::*;
 use hardy_bpa::routing::RouteAction;
 use hardy_eid_patterns::EidPattern;
+use thiserror::Error;
 use time::OffsetDateTime;
 
 use self::value::ValueError;
@@ -153,14 +154,6 @@ impl<T> Slot<T> {
     }
 
     // The value, if one was given and accepted.
-    fn value(&self) -> Option<&T> {
-        match self {
-            Self::Set(value) => Some(value),
-            Self::Absent | Self::Refused => None,
-        }
-    }
-
-    // The value, if one was given and accepted.
     fn into_value(self) -> Option<T> {
         match self {
             Self::Set(value) => Some(value),
@@ -295,14 +288,14 @@ fn contact<'a>() -> impl Parser<'a, &'a str, Option<Contact>, Extra<'a>> {
                 .labelled("action"),
         )
         .then(contact_fields())
-        .validate(|((pattern, action), fields), extra, emitter| {
+        .validate(|((pattern, action), mut fields), extra, emitter| {
             // A refused schedule field already has its error; checking the
             // schedule without it would only report the gap it left.
             let schedule = if fields.schedule_refused() {
                 None
             } else {
-                resolve_schedule(&fields, extra.span())
-                    .map_err(|e| emitter.emit(e))
+                resolve_schedule(&mut fields)
+                    .inspect_err(|e| emitter.emit(Rich::custom(extra.span(), e.to_string())))
                     .ok()
             };
             let refused = fields.priority.is_refused()
@@ -321,58 +314,51 @@ fn contact<'a>() -> impl Parser<'a, &'a str, Option<Contact>, Extra<'a>> {
         .labelled("contact")
 }
 
-// Resolve schedule from parsed fields. Validates mutual exclusivity of
-// one-shot (start/end) vs recurring (cron/duration/until).
-fn resolve_schedule<'a>(
-    fields: &ContactFields,
-    span: Span,
-) -> Result<Schedule, Rich<'a, char, Span>> {
-    let has_oneshot = !fields.start.is_absent() || !fields.end.is_absent();
-    let has_recurring = !fields.cron.is_absent() || !fields.duration.is_absent();
+// Why a contact line's schedule fields do not form a schedule.
+#[derive(Debug, Error, PartialEq, Eq)]
+enum ScheduleError {
+    #[error("cannot mix one-shot (start/end) and recurring (cron/duration) fields")]
+    MixedOneShotAndRecurring,
 
-    if has_oneshot && has_recurring {
-        return Err(Rich::custom(
-            span,
-            "cannot mix one-shot (start/end) and recurring (cron/duration) fields",
-        ));
-    }
+    #[error("'cron' requires 'duration' field")]
+    CronWithoutDuration,
 
-    if !fields.until.is_absent() && !has_recurring {
-        return Err(Rich::custom(
-            span,
-            "'until' requires 'cron' (recurring schedule)",
-        ));
-    }
+    #[error("'duration' requires 'cron' expression")]
+    DurationWithoutCron,
 
-    if has_recurring {
-        let cron = fields
-            .cron
-            .value()
-            .cloned()
-            .ok_or_else(|| Rich::custom(span, "'duration' requires 'cron' expression"))?;
-        let duration = fields
-            .duration
-            .value()
-            .copied()
-            .ok_or_else(|| Rich::custom(span, "'cron' requires 'duration' field"))?;
-        Ok(Schedule::Recurring {
+    #[error("'until' requires 'cron' (recurring schedule)")]
+    UntilWithoutCron,
+
+    #[error("'end' must be after 'start'")]
+    EndBeforeStart,
+}
+
+// The schedule a line's fields describe: none, a one-shot window
+// (start/end), or a recurrence (cron/duration/until). Called only when no
+// schedule field was refused.
+fn resolve_schedule(fields: &mut ContactFields) -> Result<Schedule, ScheduleError> {
+    let start = mem::take(&mut fields.start).into_value();
+    let end = mem::take(&mut fields.end).into_value();
+    let cron = mem::take(&mut fields.cron).into_value();
+    let duration = mem::take(&mut fields.duration).into_value();
+    let until = mem::take(&mut fields.until).into_value();
+    match (start, end, cron, duration, until) {
+        (None, None, None, None, None) => Ok(Schedule::Permanent),
+        (None, None, Some(cron), Some(duration), until) => Ok(Schedule::Recurring {
             cron,
             duration,
-            until: fields.until.value().copied(),
-        })
-    } else if has_oneshot {
-        // Validate end > start if both present
-        if let (Some(start), Some(end)) = (fields.start.value(), fields.end.value())
-            && end <= start
-        {
-            return Err(Rich::custom(span, "'end' must be after 'start'"));
+            until,
+        }),
+        (None, None, Some(_), None, _) => Err(ScheduleError::CronWithoutDuration),
+        (None, None, None, Some(_), _) => Err(ScheduleError::DurationWithoutCron),
+        // Before the one-shot arms, so `start` with `until` names the
+        // rule it breaks rather than a mix the user never wrote
+        (_, _, None, None, Some(_)) => Err(ScheduleError::UntilWithoutCron),
+        (Some(start), Some(end), None, None, None) if end <= start => {
+            Err(ScheduleError::EndBeforeStart)
         }
-        Ok(Schedule::OneShot {
-            start: fields.start.value().copied(),
-            end: fields.end.value().copied(),
-        })
-    } else {
-        Ok(Schedule::Permanent)
+        (start, end, None, None, None) => Ok(Schedule::OneShot { start, end }),
+        _ => Err(ScheduleError::MixedOneShotAndRecurring),
     }
 }
 
@@ -1194,6 +1180,64 @@ ipn:3.*.* via ipn:3.1.0 priority 10
             "Should show the offending line, got: {}",
             errors[0]
         );
+    }
+
+    // The schedule rules, without a parser: each combination of schedule
+    // fields gives its schedule or the rule it breaks.
+    #[test]
+    fn schedule_rules() {
+        let at = |s: &str| value::timestamp(s).unwrap();
+        let cron = || Slot::Set(value::cron("0 8 * * *").unwrap());
+        let hour = || Slot::Set(Duration::from_secs(3600));
+        let resolve = |fields: ContactFields| resolve_schedule(&mut { fields });
+
+        assert_eq!(resolve(ContactFields::default()), Ok(Schedule::Permanent));
+        assert_eq!(
+            resolve(ContactFields {
+                cron: cron(),
+                ..Default::default()
+            }),
+            Err(ScheduleError::CronWithoutDuration)
+        );
+        assert_eq!(
+            resolve(ContactFields {
+                duration: hour(),
+                ..Default::default()
+            }),
+            Err(ScheduleError::DurationWithoutCron)
+        );
+        assert_eq!(
+            resolve(ContactFields {
+                until: Slot::Set(at("2026-06-30T00:00:00Z")),
+                ..Default::default()
+            }),
+            Err(ScheduleError::UntilWithoutCron)
+        );
+        assert_eq!(
+            resolve(ContactFields {
+                start: Slot::Set(at("2026-03-27T09:30:00Z")),
+                end: Slot::Set(at("2026-03-27T08:00:00Z")),
+                ..Default::default()
+            }),
+            Err(ScheduleError::EndBeforeStart)
+        );
+        assert_eq!(
+            resolve(ContactFields {
+                start: Slot::Set(at("2026-03-27T08:00:00Z")),
+                cron: cron(),
+                duration: hour(),
+                ..Default::default()
+            }),
+            Err(ScheduleError::MixedOneShotAndRecurring)
+        );
+        assert!(matches!(
+            resolve(ContactFields {
+                cron: cron(),
+                duration: hour(),
+                ..Default::default()
+            }),
+            Ok(Schedule::Recurring { .. })
+        ));
     }
 
     // A keyword is matched whole: a longer word is reported as the word it
