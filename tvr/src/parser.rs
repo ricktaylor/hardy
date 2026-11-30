@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use chumsky::prelude::*;
 use hardy_bpa::routing::RouteAction;
 use hardy_eid_patterns as eid_patterns;
@@ -499,21 +497,6 @@ pub fn parse_contacts(input: &str) -> Result<Vec<Contact>, Vec<String>> {
         .parse(input)
         .into_result()
         .map_err(|errors| errors.iter().map(|e| format_error(input, e)).collect())
-}
-
-// Load and parse a contact plan file. A read or parse error is returned, so
-// the caller keeps the contacts it has.
-pub async fn load_contacts(path: &Path) -> anyhow::Result<Vec<Contact>> {
-    let input = tokio::fs::read_to_string(path).await.map_err(|e| {
-        anyhow::anyhow!("Failed to read contact plan file '{}': {e}", path.display())
-    })?;
-    parse_contacts(&input).map_err(|errors| {
-        anyhow::anyhow!(
-            "Failed to parse '{}':\n{}",
-            path.display(),
-            errors.join("\n")
-        )
-    })
 }
 
 #[cfg(test)]

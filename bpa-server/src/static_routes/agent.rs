@@ -13,7 +13,7 @@ use hardy_bpv7::eid::NodeId;
 use hardy_eid_patterns::EidPattern;
 use tracing::{error, info, warn};
 
-use super::loader;
+use super::loader::{self, LoadError};
 
 // Default route priority when not specified per-route.
 const DEFAULT_PRIORITY: u32 = 100;
@@ -73,7 +73,7 @@ impl StaticRoutesAgent {
                 let routes = routes.clone();
                 async move {
                     info!("Reloading static routes from '{}'", routes_file.display());
-                    reload_routes(&routes_file, priority, &*sink, &routes).await;
+                    reload_routes(&routes_file, priority, &*sink, &routes, Load::Reload).await;
                 }
             })
             .await;
@@ -81,18 +81,41 @@ impl StaticRoutesAgent {
     }
 }
 
-// Brings the installed routes in line with the file. A file that cannot be
-// read or parsed leaves the installed routes as they are.
+// Whether a load is the first, at registration, or a watched reload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Load {
+    Startup,
+    Reload,
+}
+
+// Brings the installed routes in line with the file. A file that is missing,
+// or cannot be read or parsed, leaves the installed routes as they are; an
+// empty file withdraws them.
 async fn reload_routes(
     routes_file: &Path,
     priority: u32,
     sink: &dyn RoutingSink,
     routes: &Mutex<Vec<StaticRoute>>,
+    load: Load,
 ) {
-    let new_routes = match loader::load_routes(routes_file).await {
-        Ok(routes) => routes,
-        Err(e) => {
-            error!("Failed to load static routes, keeping the installed routes: {e}");
+    let new_routes = match (loader::load_routes(routes_file).await, load) {
+        (Ok(routes), _) => routes,
+        (Err(e @ LoadError::NotFound(_)), Load::Startup) => {
+            warn!("No static routes installed: {e}");
+            return;
+        }
+        (Err(e @ LoadError::NotFound(_)), Load::Reload) => {
+            error!(
+                "Keeping the installed static routes: {e}. Write an empty file to withdraw them"
+            );
+            return;
+        }
+        (Err(e), Load::Startup) => {
+            error!("No static routes installed: {e}");
+            return;
+        }
+        (Err(e), Load::Reload) => {
+            error!("Keeping the installed static routes: {e}");
             return;
         }
     };
@@ -158,6 +181,7 @@ impl RoutingAgent for StaticRoutesAgent {
             self.priority,
             &**self.sink.get().unwrap(),
             &self.routes,
+            Load::Startup,
         )
         .await;
 
@@ -267,7 +291,7 @@ mod tests {
         }
 
         async fn reload(&self) {
-            reload_routes(&self.path, PRIORITY, &self.sink, &self.routes).await;
+            reload_routes(&self.path, PRIORITY, &self.sink, &self.routes, Load::Reload).await;
         }
 
         // Restores the original file and reloads it: a route still tracked as
@@ -301,12 +325,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_deleted_routes_file_withdraws_its_routes() {
+    async fn a_deleted_routes_file_keeps_the_routes() {
         let fixture = Fixture::installed().await;
 
         fs::remove_file(&fixture.path).unwrap();
         fixture.reload().await;
 
+        assert_eq!(fixture.restore().await, vec![add()]);
+    }
+
+    #[tokio::test]
+    async fn an_empty_routes_file_withdraws_the_routes() {
+        let fixture = Fixture::installed().await;
+
+        fs::write(&fixture.path, "").unwrap();
+        fixture.reload().await;
+
         assert_eq!(fixture.restore().await, vec![add(), remove(), add()]);
+    }
+
+    #[tokio::test]
+    async fn a_missing_routes_file_at_startup_installs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = RecordingSink::default();
+        let routes = Mutex::new(Vec::new());
+
+        reload_routes(
+            &dir.path().join("static_routes"),
+            PRIORITY,
+            &sink,
+            &routes,
+            Load::Startup,
+        )
+        .await;
+
+        assert_eq!(sink.calls.into_inner().unwrap(), vec![]);
+        assert!(routes.into_inner().unwrap().is_empty());
     }
 }

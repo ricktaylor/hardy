@@ -21,7 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **BREAKING**: the `ipn-legacy-filter` cargo feature is removed and the `ipn-legacy-nodes` config key is always available (previously feature-gated; a build without the feature refused the key). The key now drives the BPA's built-in per-hop re-encode (`BpaBuilder::ipn_legacy_peers`) instead of registering the standalone `IpnLegacyFilter`, which had become inert — nothing populates the `BundleMetadata::next_hop` field it reads. The built-in rewrites the transmitted wire form only and never replaces the stored bundle's primary block.
 
 ### Fixed
-- A watched static-routes file that fails to read or parse on reload keeps the installed routes, as documented. Previously the error became an empty route list, so one bad edit withdrew every static route, operator `drop` routes included. A deleted file still withdraws every route.
+- A watched static-routes file that is deleted, or fails to read or parse, on reload keeps the installed routes. Previously the error became an empty route list, so one bad edit withdrew every static route, operator `drop` routes included, and so did a file absent for longer than the watcher's debounce. Emptying the file withdraws every route. A file missing at startup is logged as a warning, not an error.
 
 ## [0.2.0]
 

@@ -82,7 +82,7 @@ These tests are implemented in [`tests/test_tvr.sh`](../tests/test_tvr.sh) and e
 | :--- | :--- | :--- | :--- |
 | **TVR-SYS-01** | TEST 1 | **Permanent Route** — create contact plan, start hardy-tvr, ping Node 2. | `bp ping` succeeds. |
 | **TVR-SYS-02** | TEST 2 | **Hot-Reload (Add)** — modify contact plan, ping original destination. | `bp ping` still succeeds. |
-| **TVR-SYS-03** | TEST 3 | **File Removal** — delete contact plan, ping phantom node. | `bp ping` fails — routes withdrawn. |
+| **TVR-SYS-03** | TEST 3 | **File Removal** — delete the contact plan, then write an empty one, and ping the phantom node. | Deleting the plan keeps the phantom route and logs an error; the empty plan withdraws it, and `bp ping` fails. |
 | **TVR-SYS-04** | TEST 4 | **File Restore** — recreate contact plan, ping Node 2. | `bp ping` succeeds. |
 | **TVR-SYS-05** | TEST 5 | **gRPC Session Open** — open session via `grpcurl`. | `OpenSessionResponse` received. |
 | **TVR-SYS-06** | TEST 6 | **gRPC Add Contacts** — add contact via session, verify response. | `AddContactsResponse` with `added` count. |

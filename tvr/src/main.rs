@@ -124,28 +124,17 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
 
     // Load contact plan file if configured
     if let Some(contact_plan) = &config.contact_plan {
-        info!("Loading contact plan from '{}'", contact_plan.display());
-        match parser::load_contacts(contact_plan).await {
-            Ok(contacts) => {
-                let source = format!("file:{}", contact_plan.display());
-                if let Some(result) = scheduler_handle
-                    .replace_contacts(&source, contacts, config.priority)
-                    .await
-                {
-                    info!(
-                        "Loaded contact plan: {} added, {} active",
-                        result.added,
-                        result.added - result.removed, // all new on first load
-                    );
-                }
-            }
-            Err(e) => {
-                error!("Failed to load contact plan: {e}");
-            }
-        }
+        let source = format!("file:{}", contact_plan.display());
+        contact_plan::reload(
+            contact_plan,
+            &source,
+            config.priority,
+            &scheduler_handle,
+            contact_plan::Load::Startup,
+        )
+        .await;
         if let Some(watch_mode) = config.watch.into() {
             let plan = contact_plan.clone();
-            let source = format!("file:{}", plan.display());
             let priority = config.priority;
             let scheduler = scheduler_handle.clone();
             let cancel = tasks.cancel_token().clone();
@@ -162,7 +151,14 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
                     let source = source.clone();
                     let scheduler = scheduler.clone();
                     async move {
-                        contact_plan::reload(&plan, &source, priority, &scheduler).await;
+                        contact_plan::reload(
+                            &plan,
+                            &source,
+                            priority,
+                            &scheduler,
+                            contact_plan::Load::Reload,
+                        )
+                        .await;
                     }
                 })
                 .await;

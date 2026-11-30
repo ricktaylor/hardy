@@ -1,34 +1,95 @@
-use std::path::Path;
+use std::{
+    io::{self, ErrorKind},
+    path::{Path, PathBuf},
+};
 
-use tracing::{error, info};
+use thiserror::Error;
+use tracing::{error, info, warn};
 
-use crate::{parser, scheduler::SchedulerHandle};
+use crate::{contacts::Contact, parser, scheduler::SchedulerHandle};
 
-// Brings the scheduler in line with the contact plan file after a watched
-// change. A deleted file withdraws the file's contacts; a file that cannot be
-// read or parsed leaves the current contacts in place.
-pub async fn reload(path: &Path, source: &str, priority: u32, scheduler: &SchedulerHandle) {
-    if !path.exists() {
-        info!("Contact plan file removed, withdrawing all contacts");
-        scheduler.withdraw_all(source).await;
-        return;
-    }
+// Why a contact plan file could not be loaded.
+#[derive(Debug, Error)]
+pub enum LoadError {
+    #[error("'{0}' not found")]
+    NotFound(PathBuf),
 
-    info!("Reloading contact plan from '{}'", path.display());
-    match parser::load_contacts(path).await {
-        Ok(contacts) => {
-            if let Some(result) = scheduler.replace_contacts(source, contacts, priority).await {
-                info!(
-                    "Contact plan reloaded: {} added, {} removed, {} unchanged",
-                    result.added, result.removed, result.unchanged
-                );
+    #[error("failed to read '{path}': {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("failed to parse '{path}':\n{errors}")]
+    Parse { path: PathBuf, errors: String },
+}
+
+// Whether a load is the first, at startup, or a watched reload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Load {
+    Startup,
+    Reload,
+}
+
+// Reads and parses a contact plan file. What a missing or bad file means is
+// the caller's to decide.
+pub async fn load(path: &Path) -> Result<Vec<Contact>, LoadError> {
+    let input = tokio::fs::read_to_string(path)
+        .await
+        .map_err(|source| match source.kind() {
+            ErrorKind::NotFound => LoadError::NotFound(path.to_path_buf()),
+            _ => LoadError::Io {
+                path: path.to_path_buf(),
+                source,
+            },
+        })?;
+    parser::parse_contacts(&input).map_err(|errors| LoadError::Parse {
+        path: path.to_path_buf(),
+        errors: errors.join("\n"),
+    })
+}
+
+// Brings the scheduler in line with the contact plan file. A file that is
+// missing, or cannot be read or parsed, leaves the current contacts in
+// place; an empty file withdraws them.
+pub async fn reload(
+    path: &Path,
+    source: &str,
+    priority: u32,
+    scheduler: &SchedulerHandle,
+    load: Load,
+) {
+    info!("Loading contact plan from '{}'", path.display());
+    let contacts = match (self::load(path).await, load) {
+        (Ok(contacts), _) => contacts,
+        (Err(e @ LoadError::NotFound(_)), Load::Startup) => {
+            warn!("No contacts installed: {e}");
+            return;
+        }
+        (Err(e), Load::Startup) => {
+            error!("No contacts installed: {e}");
+            return;
+        }
+        (Err(e), Load::Reload) => {
+            if matches!(e, LoadError::NotFound(_)) {
+                error!("Keeping the current contacts: {e}. Write an empty file to withdraw them");
+            } else {
+                error!("Keeping the current contacts: {e}");
             }
-            metrics::counter!("tvr_file_reloads", "outcome" => "success").increment(1);
-        }
-        Err(e) => {
-            error!("Failed to reload contact plan, keeping the current contacts: {e}");
             metrics::counter!("tvr_file_reloads", "outcome" => "error").increment(1);
+            return;
         }
+    };
+
+    if let Some(result) = scheduler.replace_contacts(source, contacts, priority).await {
+        info!(
+            "Contact plan loaded: {} added, {} removed, {} unchanged",
+            result.added, result.removed, result.unchanged
+        );
+    }
+    if load == Load::Reload {
+        metrics::counter!("tvr_file_reloads", "outcome" => "success").increment(1);
     }
 }
 
@@ -145,7 +206,7 @@ mod tests {
         }
 
         async fn reload(&self) {
-            reload(&self.path, SOURCE, PRIORITY, &self.scheduler).await;
+            reload(&self.path, SOURCE, PRIORITY, &self.scheduler, Load::Reload).await;
         }
 
         // Restores the original plan and reloads it. The scheduler answers
@@ -181,10 +242,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_deleted_plan_withdraws_its_contacts() {
+    async fn a_deleted_plan_keeps_the_contacts() {
         let fixture = Fixture::installed().await;
 
         fs::remove_file(&fixture.path).unwrap();
+        fixture.reload().await;
+
+        assert_eq!(fixture.restore().await, vec![add()]);
+    }
+
+    #[tokio::test]
+    async fn an_empty_plan_withdraws_the_contacts() {
+        let fixture = Fixture::installed().await;
+
+        fs::write(&fixture.path, "").unwrap();
         fixture.reload().await;
 
         assert_eq!(fixture.restore().await, vec![add(), remove(), add()]);

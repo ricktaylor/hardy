@@ -27,7 +27,7 @@
 
 ## 2. Test Inventory
 
-### Unit Tests (76 tests)
+### Unit Tests (78 tests)
 
 The tables below list 59 of them by name. The configuration table predates 11 of the 34 configuration tests, and still names three that have since been renamed or removed.
 
@@ -71,19 +71,21 @@ The `PatternKeySource` resolution logic: EID pattern matching (wildcard, specifi
 
 Parser tests for the static routes file format: via/drop/reflect actions, priority, comments, blank lines, CRLF, multi-line, error messages.
 
-#### Static Routes Reload (`static_routes/agent.rs` — 3 tests)
+#### Static Routes Reload (`static_routes/agent.rs` — 5 tests)
 
-`reload_routes` through a recording `RoutingSink`: a routes file that fails to parse, or to read, keeps the installed routes (no `remove_route`), and a deleted file withdraws them.
+`reload_routes` through a recording `RoutingSink`: a routes file that is deleted, or fails to parse or to read, keeps the installed routes (no `remove_route`); an empty file withdraws them; a file missing at startup installs nothing.
 
-#### Static Routes Integration (`tests/test_static_routes.sh` — 5 tests)
+#### Static Routes Integration (`tests/test_static_routes.sh` — 7 tests)
 
 | Test | Scope |
 | :--- | :--- |
 | TEST 1: Startup with routes | BPA starts with routes file |
-| TEST 2: Hot-reload | Modify routes file, BPA reloads without error |
-| TEST 3: File removal | Delete routes file, BPA handles gracefully |
-| TEST 4: File restore | Recreate routes file, BPA reloads without error |
-| TEST 5: Ping echo | BPA functional after reload cycle |
+| TEST 2: Hot-reload | Modify routes file, the new route is installed |
+| TEST 3: File removal | Delete routes file, routes kept and an error logged |
+| TEST 4: Bad edit | A file that fails to parse, routes kept and an error logged |
+| TEST 5: Empty file | An empty routes file withdraws both routes |
+| TEST 6: File restore | Recreate routes file, the route is installed again |
+| TEST 7: Ping echo | BPA functional after reload cycle |
 
 ### Cross-Coverage from Other Test Suites
 
@@ -99,10 +101,10 @@ Lifecycle scenarios (startup, registration, shutdown) are exercised by:
 | Configuration (CFG-01..06) | Defaults, parsing, env, validation, storage, CLA | 6 | 6 | Complete (34 tests) |
 | BPSec key configuration & resolution | Config validation + `PatternKeySource` | — | 24 | Complete |
 | Static routes parser | Parser unit tests | — | 15 | Complete |
-| Static routes reload | Reload error keeps routes; deletion withdraws | — | 3 | Complete |
+| Static routes reload | A missing or bad file keeps routes; an empty file withdraws | — | 5 | Complete |
 | Lifecycle (SYS-01..03) | Startup, registration, shutdown | 3 | 3 | Exercised by interop + CI (implicit) |
 | Lifecycle (SYS-04) | Crash recovery | — | — | Delegated to bpa + storage harness |
-| Lifecycle (SYS-05) | Config reload (static routes) | 1 | 1 | Complete (`test_static_routes.sh`, 5 tests) |
+| Lifecycle (SYS-05) | Config reload (static routes) | 1 | 1 | Complete (`test_static_routes.sh`, 7 tests) |
 | Observability (OTEL-01..03) | Trace, metric, log export | — | — | Delegated to [`COMP-OTEL-01`](../../otel/docs/component_test_plan.md) |
 | Performance, stress, packaging | System-level non-functional | 27 | 0 | Full Activity scope |
 | **Total** | | **37** | **27** | **73%** |
@@ -121,7 +123,7 @@ lcov --summary lcov.info
   functions..: 72.0% (134 of 186 functions)
 ```
 
-Unit tests (76) exercise configuration loading and validation, BPSec key configuration and resolution, and static routes parsing and reload.
+Unit tests (78) exercise configuration loading and validation, BPSec key configuration and resolution, and static routes parsing and reload.
 
 ## 5. Key Gaps
 
@@ -131,4 +133,4 @@ Unit tests (76) exercise configuration loading and validation, BPSec key configu
 
 ## 6. Conclusion
 
-76 unit tests cover configuration loading (34 tests across YAML, TOML, JSON, env overrides, validation, and error handling), BPSec key configuration and pattern-based key resolution (24 tests), static routes parsing (15 tests), and static routes reload (3 tests). All 6 configuration test scenarios (CFG-01..06) from the test plan are covered. Lifecycle scenarios (startup, registration, shutdown) are verified implicitly by interop and CI tests. 27 of 37 planned scenarios implemented (73%). Crash recovery (SYS-04) is delegated to the bpa and storage harness. OTEL export (OTEL-01..03) is delegated to the hardy-otel crate — all binaries use the same `hardy_otel::init()`. Remaining gap is performance — Full Activity scope.
+78 unit tests cover configuration loading (34 tests across YAML, TOML, JSON, env overrides, validation, and error handling), BPSec key configuration and pattern-based key resolution (24 tests), static routes parsing (15 tests), and static routes reload (5 tests). All 6 configuration test scenarios (CFG-01..06) from the test plan are covered. Lifecycle scenarios (startup, registration, shutdown) are verified implicitly by interop and CI tests. 27 of 37 planned scenarios implemented (73%). Crash recovery (SYS-04) is delegated to the bpa and storage harness. OTEL export (OTEL-01..03) is delegated to the hardy-otel crate — all binaries use the same `hardy_otel::init()`. Remaining gap is performance — Full Activity scope.

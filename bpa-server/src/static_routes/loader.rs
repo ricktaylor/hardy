@@ -1,9 +1,12 @@
-use std::{io::ErrorKind, path::Path};
+use std::{
+    io::{self, ErrorKind},
+    path::{Path, PathBuf},
+};
 
 use chumsky::prelude::*;
 use hardy_bpa::routing::RouteAction;
 use hardy_eid_patterns::EidPattern;
-use tracing::warn;
+use thiserror::Error;
 
 use super::agent::StaticRoute;
 
@@ -180,37 +183,46 @@ fn format_error(input: &str, error: &Rich<'_, char, Span>) -> String {
     format!("line {line_num}: {error}\n  {source_line}\n  {caret}")
 }
 
-// Reads and parses the routes file. A missing file is an empty route set, so
-// deleting a watched file withdraws its routes. Any other read error, and any
-// parse error, is returned, so the caller keeps the routes it has installed.
-pub async fn load_routes(routes_file: &Path) -> anyhow::Result<Vec<StaticRoute>> {
-    match tokio::fs::read_to_string(routes_file).await {
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            warn!(
-                "Static routes file '{}' not found, so it provides no routes",
-                routes_file.display()
-            );
-            Ok(Vec::new())
-        }
-        Err(e) => Err(anyhow::anyhow!(
-            "Failed to read from static routes file '{}': {e}",
-            routes_file.display()
-        )),
-        Ok(input) => match routes().parse(&input).into_result() {
-            Err(errors) => {
-                let msg = errors
-                    .iter()
-                    .map(|e| format_error(&input, e))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                Err(anyhow::anyhow!(
-                    "Failed to parse '{}':\n{msg}",
-                    routes_file.display()
-                ))
-            }
-            Ok(v) => Ok(v),
-        },
-    }
+// Why a routes file could not be loaded.
+#[derive(Debug, Error)]
+pub enum LoadError {
+    #[error("'{0}' not found")]
+    NotFound(PathBuf),
+
+    #[error("failed to read '{path}': {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("failed to parse '{path}':\n{errors}")]
+    Parse { path: PathBuf, errors: String },
+}
+
+// Reads and parses the routes file. What a missing or bad file means is the
+// caller's to decide.
+pub async fn load_routes(routes_file: &Path) -> Result<Vec<StaticRoute>, LoadError> {
+    let input = tokio::fs::read_to_string(routes_file)
+        .await
+        .map_err(|source| match source.kind() {
+            ErrorKind::NotFound => LoadError::NotFound(routes_file.to_path_buf()),
+            _ => LoadError::Io {
+                path: routes_file.to_path_buf(),
+                source,
+            },
+        })?;
+    routes()
+        .parse(&input)
+        .into_result()
+        .map_err(|errors| LoadError::Parse {
+            path: routes_file.to_path_buf(),
+            errors: errors
+                .iter()
+                .map(|e| format_error(&input, e))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        })
 }
 
 #[cfg(test)]

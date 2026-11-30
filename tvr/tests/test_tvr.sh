@@ -14,7 +14,7 @@
 # Tests:
 #   1. Permanent route: ping succeeds immediately
 #   2. Hot-reload: add a route by modifying the contact plan file
-#   3. File removal: withdraw routes by deleting the contact plan file
+#   3. File removal keeps the routes; an empty contact plan withdraws them
 #   4. File restore: re-add routes by recreating the contact plan file
 #   5. gRPC session open: open session via grpcurl, verify response
 #   6. gRPC add contacts: add contacts via session, verify route installed
@@ -347,7 +347,7 @@ wait_for_port ::1 "$TVR_GRPC_PORT" 20 "hardy-tvr gRPC" "$TVR_PID" \
 log_info "hardy-tvr started with PID $TVR_PID"
 
 # The route must actually reach Node 1's RIB, then the ping must succeed
-if wait_for_log "$TVR_LOG" "Loaded contact plan" 1 15 \
+if wait_for_log "$TVR_LOG" "Contact plan loaded" 1 15 \
     && wait_for_log "$NODE1_LOG" "Adding route ipn:$NODE2_NUM" 1 15 \
     && do_ping "ipn:$NODE2_NUM.7" "127.0.0.1:$NODE2_TCPCLV4_PORT" pass "Permanent route ping"
 then
@@ -374,7 +374,7 @@ EOF
 
 # Wait for debounce + reload, then check the route landed and the
 # original route still works
-if wait_for_log "$TVR_LOG" "Contact plan reloaded" 1 15 \
+if wait_for_log "$TVR_LOG" "Contact plan loaded" 2 15 \
     && wait_for_log "$NODE1_LOG" "Adding route ipn:$NODE3_NUM" 1 15 \
     && do_ping "ipn:$NODE2_NUM.7" "127.0.0.1:$NODE2_TCPCLV4_PORT" pass "After hot-reload ping"
 then
@@ -384,34 +384,37 @@ else
 fi
 
 # =============================================================================
-# TEST 3: File removal — withdraw routes, phantom node unreachable
+# TEST 3: File removal keeps the routes; an empty plan withdraws them
 # =============================================================================
 echo ""
 echo "============================================================"
-log_step "TEST 3: File removal — withdraw phantom node route"
+log_step "TEST 3: File removal keeps routes, empty plan withdraws"
 echo "============================================================"
 
 # Replace with only the phantom node route (no Node 2 route).
-# Then delete the file entirely to withdraw everything.
 cat > "$TEST_DIR/contacts" << EOF
 ipn:$NODE3_NUM.*.* via ipn:$NODE3_NUM.1.0 priority 20
 EOF
 
 TEST3=1
-# Second reload: the Node 2 route must be withdrawn from Node 1's RIB
-if wait_for_log "$TVR_LOG" "Contact plan reloaded" 2 15 \
+# Third load: the Node 2 route must be withdrawn from Node 1's RIB
+if wait_for_log "$TVR_LOG" "Contact plan loaded" 3 15 \
     && wait_for_log "$NODE1_LOG" "Removed route ipn:$NODE2_NUM" 1 15
 then
-    # Delete the file: all TVR routes withdrawn
+    # Delete the file: TVR keeps the phantom route and logs an error
     rm -f "$TEST_DIR/contacts"
-
-    # Ping the phantom node once withdrawal is done: should fail
-    # (no route, no CLA peer)
-    if wait_for_log "$TVR_LOG" "withdrawing all contacts" 1 15 \
-        && wait_for_log "$NODE1_LOG" "Removed route ipn:$NODE3_NUM" 1 15 \
-        && do_ping "ipn:$NODE3_NUM.7" "127.0.0.1:$NODE2_TCPCLV4_PORT" fail "Phantom node after file removal"
+    if wait_for_log "$TVR_LOG" "Keeping the current contacts" 1 15 \
+        && [ "$(grep -c "Removed route ipn:$NODE3_NUM" "$NODE1_LOG")" -eq 0 ]
     then
-        TEST3=0
+        # An empty plan withdraws it: ping the phantom node once the
+        # withdrawal is done, and it should fail (no route, no CLA peer)
+        : > "$TEST_DIR/contacts"
+        if wait_for_log "$TVR_LOG" "Contact plan loaded" 4 15 \
+            && wait_for_log "$NODE1_LOG" "Removed route ipn:$NODE3_NUM" 1 15 \
+            && do_ping "ipn:$NODE3_NUM.7" "127.0.0.1:$NODE2_TCPCLV4_PORT" fail "Phantom node after an empty plan"
+        then
+            TEST3=0
+        fi
     fi
 fi
 
@@ -428,9 +431,9 @@ cat > "$TEST_DIR/contacts" << EOF
 ipn:$NODE2_NUM.*.* via ipn:$NODE2_NUM.1.0 priority 10
 EOF
 
-# Wait for the third reload and the Node 2 route to be re-installed
+# Wait for the fifth load and the Node 2 route to be re-installed
 # (second "Adding route ipn:2" in Node 1's log), then ping again
-if wait_for_log "$TVR_LOG" "Contact plan reloaded" 3 15 \
+if wait_for_log "$TVR_LOG" "Contact plan loaded" 5 15 \
     && wait_for_log "$NODE1_LOG" "Adding route ipn:$NODE2_NUM" 2 15 \
     && do_ping "ipn:$NODE2_NUM.7" "127.0.0.1:$NODE2_TCPCLV4_PORT" pass "After file restore ping"
 then
@@ -480,9 +483,9 @@ if [ "$SKIP_GRPC" = true ]; then
     TEST6=skip
 else
 
-# First, remove the file-based contacts so only gRPC routes are active
-rm -f "$TEST_DIR/contacts"
-wait_for_log "$TVR_LOG" "withdrawing all contacts" 2 15 || true
+# First, empty the contact plan so only gRPC routes are active
+: > "$TEST_DIR/contacts"
+wait_for_log "$TVR_LOG" "Contact plan loaded" 6 15 || true
 
 # Open a session in background using a FIFO to keep the stream alive
 ADD_FIFO="$TEST_DIR/add_fifo"
@@ -678,7 +681,7 @@ for t in TEST1 TEST2 TEST3 TEST4 TEST5 TEST6 TEST7 TEST8 TEST9 TEST10; do
     case $t in
         TEST1)  desc="Permanent route" ;;
         TEST2)  desc="Hot-reload (add)" ;;
-        TEST3)  desc="File removal" ;;
+        TEST3)  desc="File removal keeps, empty plan withdraws" ;;
         TEST4)  desc="File restore" ;;
         TEST5)  desc="gRPC session open" ;;
         TEST6)  desc="gRPC add contacts + route" ;;

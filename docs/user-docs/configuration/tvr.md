@@ -115,13 +115,13 @@ EOF
 
 ## Hot-Reload
 
-Unless `watch` is `none`, hardy-tvr monitors the contact plan file for changes, with a 1-second debounce window.
+Unless `watch` is `none`, hardy-tvr monitors the contact plan file for changes, with a 1-second debounce window. A contact plan missing at startup installs no contacts.
 
 - **File modified**: re-parse and compute diff — new contacts are
   scheduled, removed contacts are withdrawn, unchanged contacts are
   unaffected.
-- **File deleted**: all contacts from the file source are withdrawn.
-- **Read or parse errors on reload**: logged, existing contacts kept.
+- **File deleted, unreadable or unparseable**: logged, existing contacts kept.
+- **File emptied**: all contacts from the file source are withdrawn.
 
 ## Metrics
 

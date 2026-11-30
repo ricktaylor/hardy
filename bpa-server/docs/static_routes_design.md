@@ -84,8 +84,11 @@ All static routes are registered under a single `protocol_id`. This allows:
 
 Errors in the routes file don't crash the server:
 
-- Missing file: warn and install no routes. With `watch` enabled the file may be created later; deleting it withdraws every route this protocol installed.
-- Read or parse error: log the error and keep the routes already installed, at startup (none yet) and on every reload.
+- Missing file at startup: warn and install no routes. With `watch` enabled the file may be created later.
+- Missing file on a reload: log an error and keep the routes already installed. An editor or a deploy can leave the file absent for longer than the watcher's debounce, and an empty file says "no routes" on purpose.
+- Read or parse error at startup: log an error and install no routes.
+- Read or parse error on a reload: log an error and keep the routes already installed.
+- Empty file: withdraws every route this protocol installed.
 
 ## Future Work
 
