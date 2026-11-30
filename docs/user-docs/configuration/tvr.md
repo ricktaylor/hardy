@@ -16,7 +16,7 @@ variables (`HARDY_TVR_` prefix, `__` for nesting).
 | `agent-name` | String | `hardy-tvr` | Routing agent name registered with BPA. |
 | `priority` | Integer | `100` | Default route priority for contacts without explicit priority. |
 | `contact-plan` | File path | *(none)* | Path to contact plan file. If omitted, gRPC-only mode. |
-| `watch` | Boolean | `true` | Monitor contact plan file for changes. |
+| `watch` | `native`, `poll`, `none` | `native` | Monitor the contact plan file for changes and reload it: `native` uses OS file events, `poll` checks periodically (works in Docker), `none` disables reloading. |
 | `grpc-listen` | Address | `[::1]:50052` | TVR gRPC service listen address. |
 | `log-level` | `trace`, `debug`, `info`, `warn`, `error` | `info` | Logging verbosity. |
 
@@ -115,9 +115,7 @@ EOF
 
 ## Hot-Reload
 
-When `watch = true` (the default), hardy-tvr monitors the contact plan
-file for changes using filesystem notifications with a 1-second
-debounce window.
+Unless `watch` is `none`, hardy-tvr monitors the contact plan file for changes, with a 1-second debounce window.
 
 - **File modified**: re-parse and compute diff — new contacts are
   scheduled, removed contacts are withdrawn, unchanged contacts are
