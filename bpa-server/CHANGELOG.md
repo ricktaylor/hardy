@@ -23,6 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Each static-routes load logs how many routes it added, removed and left unchanged, and a reload that withdraws every route because the file contains none logs a warning naming the file.
 
 ### Fixed
+- A static-routes parse error in a file whose lines end in a carriage return alone reports the right line number.
 - A watched static-routes file that fails to read or parse on reload keeps the installed routes. Previously the error became an empty route list, so one bad edit withdrew every static route, operator `drop` routes included.
 - An edit that only names the default priority on a static route, or drops it, no longer withdraws and re-adds the route.
 

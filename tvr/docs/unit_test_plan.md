@@ -221,6 +221,7 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 | **Field Value Diagnostics** | Each refused value names its field. | `src/parser/mod.rs` | Bad pattern, next hop, reason code, priority, timestamp, cron, duration, bandwidth, delay | The field's own message, caret on the value. |
 | **Every Refusal Reported** | Several bad values in one plan. | `src/parser/mod.rs` | Two bad fields on line 1, one on line 2 | One error per value, in order. |
 | **Schedule Rule Diagnostics** | Rules broken by valid values. | `src/parser/mod.rs` | `cron` without `duration`; `end` before `start` | The rule's own message. |
+| **CR-Only Plan** | Lines ended by CR alone. | `src/parser/mod.rs` | Two CR-ended lines, the second bad | `line 2`, showing that line alone. |
 | **Value Conversions** | Typed refusal per field. | `src/parser/value.rs` | One bad value per field; a non-UTC timestamp | The field's `ValueError` variant; the timestamp in UTC. |
 
 ### 3.15 Scheduler — Permanent Contacts (REQ-6.1)

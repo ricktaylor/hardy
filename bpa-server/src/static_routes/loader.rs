@@ -148,40 +148,54 @@ fn routes<'a>(default_priority: u32) -> impl Parser<'a, &'a str, Vec<StaticRoute
         .then_ignore(end())
 }
 
+// The characters `text::newline()` ends a line on.
+fn is_line_terminator(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r' | '\x0B' | '\x0C' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+// The byte offset each line of `input` starts at, splitting on the same
+// terminators as the grammar's `text::newline()`, CR LF counted once.
+fn line_starts(input: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    let mut chars = input.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let end = match c {
+            '\r' => match chars.next_if(|&(_, c)| c == '\n') {
+                Some((j, _)) => j + 1,
+                None => i + 1,
+            },
+            c if is_line_terminator(c) => i + c.len_utf8(),
+            _ => continue,
+        };
+        starts.push(end);
+    }
+    starts
+}
+
 // Format a parse error with line number, column, source context, and a caret.
 //
 // Example output:
 //   line 3: expected action
 //     ipn:*.*.* Broken
 //               ^
-fn format_error(input: &str, error: &Rich<'_, char, Span>) -> String {
+fn format_error(input: &str, starts: &[usize], error: &Rich<'_, char, Span>) -> String {
     let offset = error.span().start;
-
-    // Compute line number (1-based) and column (1-based)
-    let mut line_num = 1;
-    let mut line_start = 0;
-    for (i, ch) in input.char_indices() {
-        if i >= offset {
-            break;
-        }
-        if ch == '\n' {
-            line_num += 1;
-            line_start = i + 1;
-        }
-    }
+    let line = starts.partition_point(|&start| start <= offset);
+    let line_start = starts[line - 1];
+    let line_end = starts
+        .get(line)
+        .map_or(input.len(), |&next| next)
+        .max(line_start);
+    let source_line = input[line_start..line_end].trim_end_matches(is_line_terminator);
     let col = offset - line_start + 1;
-
-    // Extract the source line
-    let line_end = input[line_start..]
-        .find('\n')
-        .map(|i| line_start + i)
-        .unwrap_or(input.len());
-    let source_line = &input[line_start..line_end];
 
     // Build the caret indicator
     let caret = format!("{:>width$}", "^", width = col);
 
-    format!("line {line_num}: {error}\n  {source_line}\n  {caret}")
+    format!("line {line}: {error}\n  {source_line}\n  {caret}")
 }
 
 #[derive(Debug, Error)]
@@ -226,13 +240,16 @@ pub async fn load_routes(
     routes(default_priority)
         .parse(&input)
         .into_result()
-        .map_err(|errors| LoadError::Parse {
-            path: routes_file.to_path_buf(),
-            errors: errors
-                .iter()
-                .map(|e| format_error(&input, e))
-                .collect::<Vec<_>>()
-                .join("\n"),
+        .map_err(|errors| {
+            let starts = line_starts(&input);
+            LoadError::Parse {
+                path: routes_file.to_path_buf(),
+                errors: errors
+                    .iter()
+                    .map(|e| format_error(&input, &starts, e))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            }
         })
 }
 
@@ -385,7 +402,7 @@ mod test {
         let input = "ipn:*.*.* Broken";
         let result = routes(DEFAULT_PRIORITY).parse(input).into_result();
         let errors = result.unwrap_err();
-        let formatted = format_error(input, &errors[0]);
+        let formatted = format_error(input, &line_starts(input), &errors[0]);
 
         // Should include line number, source context, and caret
         assert!(
@@ -407,7 +424,7 @@ mod test {
         let input = "ipn:*.*.* via ipn:0.1.0\nBroken line here\nipn:2.*.* drop";
         let result = routes(DEFAULT_PRIORITY).parse(input).into_result();
         let errors = result.unwrap_err();
-        let formatted = format_error(input, &errors[0]);
+        let formatted = format_error(input, &line_starts(input), &errors[0]);
 
         assert!(
             formatted.contains("line 2"),
@@ -417,5 +434,20 @@ mod test {
             formatted.contains("Broken line here"),
             "Should show the offending line, got: {formatted}"
         );
+    }
+
+    // Lines end where the grammar ends them, so a CR-only file reports the
+    // line the error is on.
+    #[test]
+    fn a_cr_only_file_reports_the_right_line() {
+        let input = "ipn:*.*.* via ipn:0.1.0\ripn:*.*.* Broken\r";
+        let errors = routes(DEFAULT_PRIORITY)
+            .parse(input)
+            .into_result()
+            .unwrap_err();
+        let formatted = format_error(input, &line_starts(input), &errors[0]);
+        let lines: Vec<_> = formatted.lines().collect();
+        assert_eq!(lines[1], "  ipn:*.*.* Broken", "{formatted}");
+        assert!(lines[0].starts_with("line 2: "), "{formatted}");
     }
 }
