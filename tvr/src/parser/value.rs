@@ -5,7 +5,6 @@ use hardy_bpv7::{eid, status_report};
 use hardy_eid_patterns::EidPattern;
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset, error::Parse, format_description::well_known::Rfc3339};
-use tracing::warn;
 
 use super::Extra;
 use crate::{
@@ -111,13 +110,12 @@ pub fn priority(token: &str) -> Result<u32, ValueError> {
     token.parse().map_err(ValueError::Priority)
 }
 
-// An RFC 3339 timestamp, converted to UTC (schedule evaluation uses UTC).
+// An RFC 3339 timestamp, converted to UTC: schedule evaluation uses UTC, and
+// the conversion keeps the instant.
 pub fn timestamp(token: &str) -> Result<OffsetDateTime, ValueError> {
-    let dt = OffsetDateTime::parse(token, &Rfc3339).map_err(ValueError::Timestamp)?;
-    if dt.offset() != UtcOffset::UTC {
-        warn!("timestamp '{token}' is not UTC — converting to UTC (schedule evaluation uses UTC)");
-    }
-    Ok(dt.to_offset(UtcOffset::UTC))
+    OffsetDateTime::parse(token, &Rfc3339)
+        .map(|dt| dt.to_offset(UtcOffset::UTC))
+        .map_err(ValueError::Timestamp)
 }
 
 pub fn cron(token: &str) -> Result<CronExpr, ValueError> {
