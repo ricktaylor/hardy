@@ -27,9 +27,11 @@
 
 ## 2. Test Inventory
 
-### Unit Tests (62 tests)
+### Unit Tests (73 tests)
 
-#### Configuration (`config/mod.rs` — 23 tests)
+The tables below list 59 of them by name. The configuration table predates 11 of the 34 configuration tests, and still names three that have since been renamed or removed.
+
+#### Configuration (`config/mod.rs`, `config/storage.rs` — 34 tests)
 
 | Test Function | Plan Ref | Scope |
 | :--- | :--- | :--- |
@@ -90,7 +92,7 @@ Lifecycle scenarios (startup, registration, shutdown) are exercised by:
 
 | Source | Scope | Planned | Implemented | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| Configuration (CFG-01..06) | Defaults, parsing, env, validation, storage, CLA | 6 | 6 | Complete (23 tests) |
+| Configuration (CFG-01..06) | Defaults, parsing, env, validation, storage, CLA | 6 | 6 | Complete (34 tests) |
 | BPSec key configuration & resolution | Config validation + `PatternKeySource` | — | 24 | Complete |
 | Static routes parser | Parser unit tests | — | 15 | Complete |
 | Lifecycle (SYS-01..03) | Startup, registration, shutdown | 3 | 3 | Exercised by interop + CI (implicit) |
@@ -114,7 +116,7 @@ lcov --summary lcov.info
   functions..: 72.0% (134 of 186 functions)
 ```
 
-Unit tests (62) exercise configuration loading and validation, BPSec key configuration and resolution, and static routes parsing.
+Unit tests (73) exercise configuration loading and validation, BPSec key configuration and resolution, and static routes parsing.
 
 ## 5. Key Gaps
 
@@ -124,4 +126,4 @@ Unit tests (62) exercise configuration loading and validation, BPSec key configu
 
 ## 6. Conclusion
 
-62 unit tests cover configuration loading (23 tests across YAML, TOML, JSON, env overrides, validation, and error handling), BPSec key configuration and pattern-based key resolution (24 tests), and static routes parsing (15 tests). All 6 configuration test scenarios (CFG-01..06) from the test plan are covered. Lifecycle scenarios (startup, registration, shutdown) are verified implicitly by interop and CI tests. 27 of 37 planned scenarios implemented (73%). Crash recovery (SYS-04) is delegated to the bpa and storage harness. OTEL export (OTEL-01..03) is delegated to the hardy-otel crate — all binaries use the same `hardy_otel::init()`. Remaining gap is performance — Full Activity scope.
+73 unit tests cover configuration loading (34 tests across YAML, TOML, JSON, env overrides, validation, and error handling), BPSec key configuration and pattern-based key resolution (24 tests), and static routes parsing (15 tests). All 6 configuration test scenarios (CFG-01..06) from the test plan are covered. Lifecycle scenarios (startup, registration, shutdown) are verified implicitly by interop and CI tests. 27 of 37 planned scenarios implemented (73%). Crash recovery (SYS-04) is delegated to the bpa and storage harness. OTEL export (OTEL-01..03) is delegated to the hardy-otel crate — all binaries use the same `hardy_otel::init()`. Remaining gap is performance — Full Activity scope.

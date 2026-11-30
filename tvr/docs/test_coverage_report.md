@@ -140,6 +140,15 @@ All functional areas verified (6 pass). The TVR crate implements REQ-6 (Time-Var
 | `refcount_dedup_same_route` | 3.21 | Route deduplication |
 | `remove_matches_by_content` | 3.21 | Content-based matching |
 
+### Durations (`src/duration.rs` — 4 tests)
+
+| Test Function | Plan Ref | Scope |
+| :--- | :--- | :--- |
+| `days_and_weeks_are_24_hour_multiples` | 3.12 | Day and week units |
+| `calendar_units_are_refused` | 3.12 | Months and years rejected |
+| `missing_units_are_refused` | 3.12 | Bare number rejection |
+| `negative_and_oversized_durations_are_refused` | 3.12 | Negative and oversized rejection |
+
 ### Proto Conversion (`src/server.rs` — 24 tests)
 
 | Test Function | Plan Ref | Scope |
@@ -178,9 +187,10 @@ All functional areas verified (6 pass). The TVR crate implements REQ-6 (Time-Var
 | UTP 3.15-3.21 | Scheduler | 18 | 18 | Complete |
 | UTP 3.22-3.24 | Proto conversion | 24 | 24 | Complete |
 | COMP 3 | gRPC session lifecycle | 12 | 6 | Partial (6 via grpcurl; 3 deferred, 1 unit-covered, 1 implicit, 1 untestable) |
-| UTP 3.25 | Configuration loading | 14 | 14 | Complete |
+| UTP 3.25 | Configuration loading | 13 | 13 | Complete |
+| UTP 3.12 | Duration values (`src/duration.rs`) | 4 | 4 | Complete |
 | COMP 4 | System integration (test_tvr.sh) | 4 | 4 | Complete |
-| | **Total** | **157** | **151** | **96%** |
+| | **Total** | **160** | **154** | **96%** |
 
 ### System & Component Integration Tests
 
@@ -218,7 +228,7 @@ cargo llvm-cov test --package hardy-tvr --lcov --output-path lcov.info --html
 | `src/parser.rs` | 653 / 717 | 91.1% |
 | `src/scheduler.rs` | 691 / 865 | 79.9% |
 | `src/server.rs` | 249 / 448 | 55.6% |
-| `src/config.rs` | — | Now covered by 14 config unit tests |
+| `src/config.rs` | — | Covered by 13 config unit tests |
 | `src/contacts.rs` | 0 / 27 | 0.0% |
 | `src/main.rs` | 0 / 82 | 0.0% |
 | **Total** | **2206 / 2856** | **77.2%** |
@@ -232,7 +242,7 @@ which are only exercised by system tests. `server.rs` (55.6%) reflects
 that the gRPC session handling (`run_session`, `handle_message`) is only
 tested at the system level via `test_tvr.sh`, while the conversion
 functions are fully covered by unit tests. `config.rs` is now covered
-by 14 config loading unit tests (defaults, multi-format, env override,
+by 13 config loading unit tests (defaults, multi-format, env override,
 validation).
 
 The 0% files (`contacts.rs`, `main.rs`) are application wiring, trait impl delegation and `main()` orchestration, which are exercised by the system integration tests but not by `cargo test`.
@@ -248,4 +258,4 @@ Six of twelve gRPC session scenarios are tested via `grpcurl` in `test_tvr.sh`. 
 
 ## 6. Conclusion
 
-The TVR crate has comprehensive test coverage: cron engine (43 tests), contact plan parser (42 tests), scheduler (18 tests), proto conversion (24 tests), and configuration loading (14 tests) are all fully covered at the unit level. The gRPC session protocol is verified by 6 `grpcurl`-based component tests covering open, add, close cleanup, duplicate name rejection, missing open, and name reuse. System integration is verified by 4 end-to-end tests using `bp ping`. Overall coverage is 151/157 scenarios (96%), 78.1% line coverage, with only 3 low-risk deferred gRPC scenarios remaining.
+The TVR crate has comprehensive test coverage: cron engine (43 tests), contact plan parser (42 tests), scheduler (18 tests), proto conversion (24 tests), configuration loading (13 tests) and duration values (4 tests) are all fully covered at the unit level. The gRPC session protocol is verified by 6 `grpcurl`-based component tests covering open, add, close cleanup, duplicate name rejection, missing open, and name reuse. System integration is verified by 4 end-to-end tests using `bp ping`. Overall coverage is 154/160 scenarios (96%), 78.1% line coverage, with only 3 low-risk deferred gRPC scenarios remaining.
