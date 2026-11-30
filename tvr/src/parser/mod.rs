@@ -45,7 +45,7 @@ fn non_ws_token<'a>() -> impl Parser<'a, &'a str, &'a str, Extra<'a>> {
 // ── Pattern ─────────────────────────────────────────────────────────
 
 fn pattern<'a>() -> impl Parser<'a, &'a str, Option<EidPattern>, Extra<'a>> {
-    validated(non_ws_token(), value::eid_pattern).labelled("EID pattern")
+    validated(non_ws_token(), value::pattern).labelled("EID pattern")
 }
 
 // ── Actions (via / drop — no reflect) ───────────────────────────────
@@ -982,7 +982,7 @@ ipn:3.*.* via ipn:3.1.0 priority 10
             (
                 "notapattern via ipn:2.1.0",
                 "notapattern",
-                value::eid_pattern("notapattern").err(),
+                value::pattern("notapattern").err(),
             ),
             (
                 "ipn:2.*.* via notaneid",
