@@ -216,7 +216,7 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 | **Duplicate Priority** | Repeated field. | `src/parser/mod.rs` | `... priority 10 priority 20` | `duplicate 'priority' field`, caret on the second. |
 | **Duplicate Start** | Repeated field. | `src/parser/mod.rs` | `... start <t1> start <t2>` | `duplicate 'start' field`, caret on the second. |
 | **Duplicate Bandwidth** | Repeated field named by its keyword. | `src/parser/mod.rs` | `... bandwidth 1M bandwidth 2M` | `duplicate 'bandwidth' field`. |
-| **Repeat Reported Once** | Repeats with a refused value. | `src/parser/mod.rs` | `priority 10 priority 99999999999` | The refusal and one duplicate. |
+| **Repeat Reported Once** | Repeats with a refused value, and three repeats. | `src/parser/mod.rs` | `priority 10 priority 99999999999`; `priority 1 priority 2 priority 3` | The refusal and one duplicate; one duplicate. |
 | **Invalid Inputs** | Various malformed lines. | `src/parser/mod.rs` | Empty pattern, bad EID, etc. | Error. |
 | **Useful Error Messages** | Error includes line:column. | `src/parser/mod.rs` | Various invalid inputs | Caret-annotated error. |
 | **Multiline Error Location** | Error on line > 1. | `src/parser/mod.rs` | Error on second line | Correct line number. |
