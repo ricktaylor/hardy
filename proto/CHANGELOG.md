@@ -26,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **BREAKING:** tracked the upstream `hardy-bpa` trait rework: the client-side `Application`/`Service` implementations deliver via `on_deliver` with the bundle ID and a segment stream, and the CLA client's `forward` carries the lane, `total_len`, and segment stream.
 
 ### Fixed
+- The server proxies start a session's proxy before they reply to its registration, on all four endpoints. A call the BPA made between the reply and the proxy's start (a forward to a remote CLA, a delivery to a remote service or application) failed with `Disconnected`, and an unregistration in that window skipped the proxy's shutdown.
 - The `bundle_id` comments claimed the id is "formatted as specified in RFC 9171" — an encoding that RFC does not define. The actual encoding (base64url without padding over the canonical CBOR array of the id's components) is now documented on `SendResponse.bundle_id` and referenced by every other `bundle_id` field.
 
 ### Removed

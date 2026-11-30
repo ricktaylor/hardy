@@ -5,10 +5,9 @@ use core::{
 use std::collections::HashMap;
 
 use hardy_async::{available_parallelism, sync::spin::Mutex};
+use tonic::{Status, Streaming};
 
 use super::*;
-use tonic::Status;
-use tonic::Streaming;
 
 pub trait SendMsg {
     type Msg;
@@ -403,19 +402,25 @@ where
     T: SendMsg + Send + 'static,
     T::Msg: Send,
 {
-    /// Synchronous receive-then-send for the server's pre-proxy handshake
-    /// phase. Used before `run()` is called, when the caller owns both
-    /// halves directly.
+    /// Receives the client's registration and runs `f` on it, before the
+    /// session's proxy is started.
     ///
-    /// A handshake `f` rejects is relayed to the client as the stream's
-    /// terminal status before the error is returned, so a rejected
-    /// registration reaches the client as its own status rather than as a
-    /// closed stream.
-    pub async fn recv<F, Fut>(
+    /// Returns the message id and the reply, which the caller sends with
+    /// [`RpcProxy::reply`] once the proxy is running, so that the client never
+    /// receives the reply while the server still cannot call it. A
+    /// registration `f` rejects is relayed to the client as the stream's
+    /// terminal status.
+    ///
+    /// # Errors
+    ///
+    /// Returns the stream's error if the client's first message cannot be
+    /// read, `UNAVAILABLE` if the stream ends before it, or the status `f`
+    /// rejected the registration with.
+    pub async fn handshake<F, Fut>(
         channel_sender: &mut Sender<Result<T, Status>>,
         channel_receiver: &mut Streaming<R>,
         f: F,
-    ) -> Result<(), tonic::Status>
+    ) -> Result<(u32, T::Msg), Status>
     where
         F: FnOnce(R::Msg) -> Fut,
         Fut: Future<Output = Result<T::Msg, Status>>,
@@ -426,16 +431,23 @@ where
             .ok_or(Status::unavailable("Server shut down"))?;
 
         let msg_id = msg.msg_id();
-        let msg = match f(msg.msg()?).await {
-            Ok(msg) => msg,
+        match f(msg.msg()?).await {
+            Ok(reply) => Ok((msg_id, reply)),
             Err(status) => {
                 // Best effort: a disconnected client cannot receive it.
                 let _ = channel_sender.send(Err(status.clone())).await;
-                return Err(status);
+                Err(status)
             }
-        };
+        }
+    }
 
-        channel_sender
+    /// Sends the reply to a [`RpcProxy::handshake`] through the running proxy.
+    ///
+    /// # Errors
+    ///
+    /// Returns `UNAVAILABLE` if the proxy's writer has already stopped.
+    pub async fn reply(&self, msg_id: u32, msg: T::Msg) -> Result<(), Status> {
+        self.write_tx
             .send(Ok(T::compose(msg_id, msg)))
             .await
             .map_err(|e| Status::unavailable(format!("Server shut down: {e}")))

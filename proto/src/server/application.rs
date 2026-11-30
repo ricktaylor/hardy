@@ -249,7 +249,7 @@ async fn run_application_session(
         proxy: Once::new(),
     });
 
-    let result = RpcProxy::recv(&mut channel_sender, &mut channel_receiver, |msg| async {
+    let result = RpcProxy::handshake(&mut channel_sender, &mut channel_receiver, |msg| async {
         match msg {
             app_to_bpa::Msg::Register(request) => {
                 let service_id = request
@@ -281,14 +281,19 @@ async fn run_application_session(
     })
     .await;
 
-    if let Err(e) = result {
-        warn!("Application registration failed: {e}");
-        return;
-    }
+    let (msg_id, reply) = match result {
+        Ok(handshake) => handshake,
+        Err(e) => {
+            warn!("Application registration failed: {e}");
+            return;
+        }
+    };
 
-    // Start the proxy for ongoing communication
+    // The proxy is running before the client receives the registration
+    // reply, so a call the BPA makes once registration completes always
+    // finds it.
     let handler = Box::new(Handler { app: app.clone() });
-    app.proxy.call_once(|| {
+    let proxy = app.proxy.call_once(|| {
         RpcProxy::run(
             channel_sender,
             channel_receiver,
@@ -297,6 +302,9 @@ async fn run_application_session(
             default_handlers(),
         )
     });
+    if let Err(e) = proxy.reply(msg_id, reply).await {
+        warn!("Application registration reply failed: {e}");
+    }
 }
 
 /// Create a new Application gRPC service.
