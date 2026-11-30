@@ -50,16 +50,20 @@ fn pattern<'a>() -> impl Parser<'a, &'a str, Option<EidPattern>, Extra<'a>> {
 
 // ── Actions (via / drop — no reflect) ───────────────────────────────
 
-fn drop_action<'a>() -> impl Parser<'a, &'a str, RouteAction, Extra<'a>> {
+// The action is `None` when its reason code was refused, as for a refused
+// next hop; `Drop(None)` is a drop with no reason given.
+fn drop_action<'a>() -> impl Parser<'a, &'a str, Option<RouteAction>, Extra<'a>> {
     keyword("drop")
-        .then(
+        .ignore_then(
             text::inline_whitespace()
                 .at_least(1)
                 .ignore_then(validated(text::int(10), value::reason_code))
-                .or_not()
-                .map(Option::flatten),
+                .or_not(),
         )
-        .map(|(_, reason)| RouteAction::Drop(reason))
+        .map(|reason| match reason {
+            None => Some(RouteAction::Drop(None)),
+            Some(code) => code.map(|code| RouteAction::Drop(Some(code))),
+        })
         .labelled("drop action")
 }
 
@@ -73,7 +77,7 @@ fn via_action<'a>() -> impl Parser<'a, &'a str, Option<RouteAction>, Extra<'a>> 
 }
 
 fn action<'a>() -> impl Parser<'a, &'a str, Option<RouteAction>, Extra<'a>> {
-    choice((drop_action().map(Some), via_action())).labelled("action")
+    choice((drop_action(), via_action())).labelled("action")
 }
 
 // ── Named fields (keyword-value pairs) ──────────────────────────────
@@ -1058,6 +1062,17 @@ ipn:3.*.* via ipn:3.1.0 priority 10
                 "line 1: invalid bandwidth: '10X' is not a valid bandwidth",
                 "line 1: 'cron' requires 'duration' field",
             ]
+        );
+    }
+
+    // A refused reason code makes the action, and so the contact, refused:
+    // the plan is refused rather than holding a drop with no reason.
+    #[test]
+    fn a_refused_reason_code_refuses_the_action() {
+        assert_eq!(drop_action().parse("drop 255").into_output(), Some(None));
+        assert_eq!(
+            drop_action().parse("drop").into_output(),
+            Some(Some(RouteAction::Drop(None)))
         );
     }
 
