@@ -221,7 +221,6 @@ cargo llvm-cov test --package hardy-tvr --lcov --output-path lcov.info --html
 | `src/config.rs` | — | Now covered by 14 config unit tests |
 | `src/contacts.rs` | 0 / 27 | 0.0% |
 | `src/main.rs` | 0 / 82 | 0.0% |
-| `src/watcher.rs` | 0 / 74 | 0.0% |
 | **Total** | **2206 / 2856** | **77.2%** |
 
 _Per-file figures are from a previous detailed run; regenerate with `cargo llvm-cov --html`._
@@ -236,17 +235,14 @@ functions are fully covered by unit tests. `config.rs` is now covered
 by 14 config loading unit tests (defaults, multi-format, env override,
 validation).
 
-The 0% files (`contacts.rs`, `main.rs`, `watcher.rs`) are application
-wiring — trait impl delegation, `main()` orchestration, and filesystem
-watching — which are exercised by the system integration tests but not
-by `cargo test`.
+The 0% files (`contacts.rs`, `main.rs`) are application wiring, trait impl delegation and `main()` orchestration, which are exercised by the system integration tests but not by `cargo test`.
 
 ## 5. Key Gaps
 
 | Area | Gap | Severity | Notes |
 | :--- | :--- | :--- | :--- |
 | gRPC session lifecycle | 3 deferred scenarios (TVR-04, TVR-07, TVR-08) | Low | Straightforward request/response handling with no complex state |
-| `contacts.rs`, `main.rs`, `watcher.rs` | 0% line coverage (unit tests only) | Low | Application wiring exercised by system integration tests |
+| `contacts.rs`, `main.rs` | 0% line coverage (unit tests only) | Low | Application wiring exercised by system integration tests |
 
 Six of twelve gRPC session scenarios are tested via `grpcurl` in `test_tvr.sh`. TVR-06 is covered by unit tests. TVR-10 is implicit in test teardown. TVR-11 is not testable from a well-behaved gRPC client.
 
