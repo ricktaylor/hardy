@@ -286,8 +286,12 @@ fn contact_fields<'a>() -> impl Parser<'a, &'a str, ContactFields, Extra<'a>> {
         .collect::<Vec<_>>()
         .validate(|fields, _, emitter| {
             let mut contact_fields = ContactFields::default();
+            let mut reported = Vec::new();
             for (field, span) in fields {
-                if let Some(name) = contact_fields.insert(field) {
+                if let Some(name) = contact_fields.insert(field)
+                    && !reported.contains(&name)
+                {
+                    reported.push(name);
                     emitter.emit(Rich::custom(span, format!("duplicate '{name}' field")));
                 }
             }
@@ -915,7 +919,8 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         assert_eq!(column, column_of(input, "bandwidth 2M"));
     }
 
-    // A repeat is reported whether or not either value was refused.
+    // A repeat is reported whether or not either value was refused, and a
+    // field repeated several times on one line is reported once.
     #[test]
     fn a_repeated_field_is_reported_once_whatever_its_values() {
         let input = "ipn:2.*.* via ipn:2.1.0 priority 10 priority 99999999999";
@@ -928,6 +933,9 @@ ipn:3.*.* via ipn:3.1.0 priority 10
                 "line 1: duplicate 'priority' field",
             ]
         );
+
+        let (message, _) = only_error("ipn:2.*.* via ipn:2.1.0 priority 1 priority 2 priority 3");
+        assert_eq!(message, "duplicate 'priority' field");
     }
 
     // ── Scheduled drop ──────────────────────────────────────────────
