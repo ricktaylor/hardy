@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use chumsky::{input::Emitter, prelude::*};
+use chumsky::prelude::*;
 use hardy_bpa::routing::RouteAction;
 use hardy_eid_patterns::EidPattern;
 use time::OffsetDateTime;
@@ -162,62 +162,120 @@ fn delay_field<'a>() -> impl Parser<'a, &'a str, Option<u32>, Extra<'a>> {
 
 // ── Contact fields (order-independent keyword fields) ───────────────
 
+// One field's value on a contact line.
+#[derive(Default)]
+enum Slot<T> {
+    #[default]
+    Absent,
+    // The value was refused, and its error emitted.
+    Refused,
+    Set(T),
+}
+
+impl<T> Slot<T> {
+    fn is_absent(&self) -> bool {
+        matches!(self, Self::Absent)
+    }
+
+    fn is_refused(&self) -> bool {
+        matches!(self, Self::Refused)
+    }
+
+    // The value, if one was given and accepted.
+    fn value(&self) -> Option<&T> {
+        match self {
+            Self::Set(value) => Some(value),
+            Self::Absent | Self::Refused => None,
+        }
+    }
+
+    // The value, if one was given and accepted.
+    fn into_value(self) -> Option<T> {
+        match self {
+            Self::Set(value) => Some(value),
+            Self::Absent | Self::Refused => None,
+        }
+    }
+
+    // Fills the slot, refused or not, and reports whether it was filled
+    // already.
+    fn fill(&mut self, value: Option<T>) -> bool {
+        let repeated = !self.is_absent();
+        *self = value.map_or(Self::Refused, Self::Set);
+        repeated
+    }
+}
+
 // All optional fields that can appear after the action, in any order.
-// `refused` is set when a field's value was refused (and its error emitted).
 #[derive(Default)]
 struct ContactFields {
-    refused: bool,
-    priority: Option<u32>,
-    start: Option<OffsetDateTime>,
-    end: Option<OffsetDateTime>,
-    cron: Option<CronExpr>,
-    duration: Option<Duration>,
-    until: Option<OffsetDateTime>,
-    bps: Option<u64>,
-    delay: Option<u32>,
+    priority: Slot<u32>,
+    start: Slot<OffsetDateTime>,
+    end: Slot<OffsetDateTime>,
+    cron: Slot<CronExpr>,
+    duration: Slot<Duration>,
+    until: Slot<OffsetDateTime>,
+    bandwidth: Slot<u64>,
+    delay: Slot<u32>,
 }
 
-// A single optional field, parsed one at a time and accumulated into ContactFields.
+impl ContactFields {
+    // Whether a schedule field's value was refused: the schedule rules
+    // would only report the gap it left.
+    fn schedule_refused(&self) -> bool {
+        self.start.is_refused()
+            || self.end.is_refused()
+            || self.cron.is_refused()
+            || self.duration.is_refused()
+            || self.until.is_refused()
+    }
+}
+
+// A single optional field, parsed one at a time and accumulated into
+// ContactFields. Each value is `None` when it was refused.
 enum Field {
-    Priority(u32),
-    Start(OffsetDateTime),
-    End(OffsetDateTime),
-    Cron(CronExpr),
-    Duration(Duration),
-    Until(OffsetDateTime),
-    Bps(u64),
-    Delay(u32),
+    Priority(Option<u32>),
+    Start(Option<OffsetDateTime>),
+    End(Option<OffsetDateTime>),
+    Cron(Option<CronExpr>),
+    Duration(Option<Duration>),
+    Until(Option<OffsetDateTime>),
+    Bandwidth(Option<u64>),
+    Delay(Option<u32>),
 }
 
-// A field and where it sits on the line; `None` when its value was refused.
-fn field<'a>() -> impl Parser<'a, &'a str, (Option<Field>, Span), Extra<'a>> {
+// A field and where it sits on the line.
+fn field<'a>() -> impl Parser<'a, &'a str, (Field, Span), Extra<'a>> {
     choice((
-        priority_field().map(|v| v.map(Field::Priority)),
-        start_field().map(|v| v.map(Field::Start)),
-        end_field().map(|v| v.map(Field::End)),
-        cron_field().map(|v| v.map(Field::Cron)),
-        duration_field().map(|v| v.map(Field::Duration)),
-        until_field().map(|v| v.map(Field::Until)),
-        bandwidth_field().map(|v| v.map(Field::Bps)),
-        delay_field().map(|v| v.map(Field::Delay)),
+        priority_field().map(Field::Priority),
+        start_field().map(Field::Start),
+        end_field().map(Field::End),
+        cron_field().map(Field::Cron),
+        duration_field().map(Field::Duration),
+        until_field().map(Field::Until),
+        bandwidth_field().map(Field::Bandwidth),
+        delay_field().map(Field::Delay),
     ))
     .map_with(|field, extra| (field, extra.span()))
     .labelled("field")
 }
 
-// Stores one field's value, emitting an error at the field when it repeats
-// an earlier one.
-fn set_once<T>(
-    slot: &mut Option<T>,
-    value: T,
-    name: &str,
-    span: Span,
-    emitter: &mut Emitter<Rich<'_, char, Span>>,
-) {
-    if slot.is_some() {
-        emitter.emit(Rich::custom(span, format!("duplicate '{name}' field")));
+impl ContactFields {
+    // Stores a field's value, returning its name if the field was given
+    // already on this line.
+    fn insert(&mut self, field: Field) -> Option<&'static str> {
+        let (repeated, name) = match field {
+            Field::Priority(v) => (self.priority.fill(v), "priority"),
+            Field::Start(v) => (self.start.fill(v), "start"),
+            Field::End(v) => (self.end.fill(v), "end"),
+            Field::Cron(v) => (self.cron.fill(v), "cron"),
+            Field::Duration(v) => (self.duration.fill(v), "duration"),
+            Field::Until(v) => (self.until.fill(v), "until"),
+            Field::Bandwidth(v) => (self.bandwidth.fill(v), "bandwidth"),
+            Field::Delay(v) => (self.delay.fill(v), "delay"),
+        };
+        repeated.then_some(name)
     }
-    *slot = Some(value);
 }
 
 fn contact_fields<'a>() -> impl Parser<'a, &'a str, ContactFields, Extra<'a>> {
@@ -227,24 +285,13 @@ fn contact_fields<'a>() -> impl Parser<'a, &'a str, ContactFields, Extra<'a>> {
         .repeated()
         .collect::<Vec<_>>()
         .validate(|fields, _, emitter| {
-            let mut cf = ContactFields::default();
+            let mut contact_fields = ContactFields::default();
             for (field, span) in fields {
-                let Some(field) = field else {
-                    cf.refused = true;
-                    continue;
-                };
-                match field {
-                    Field::Priority(v) => set_once(&mut cf.priority, v, "priority", span, emitter),
-                    Field::Start(v) => set_once(&mut cf.start, v, "start", span, emitter),
-                    Field::End(v) => set_once(&mut cf.end, v, "end", span, emitter),
-                    Field::Cron(v) => set_once(&mut cf.cron, v, "cron", span, emitter),
-                    Field::Duration(v) => set_once(&mut cf.duration, v, "duration", span, emitter),
-                    Field::Until(v) => set_once(&mut cf.until, v, "until", span, emitter),
-                    Field::Bps(v) => set_once(&mut cf.bps, v, "bandwidth", span, emitter),
-                    Field::Delay(v) => set_once(&mut cf.delay, v, "delay", span, emitter),
+                if let Some(name) = contact_fields.insert(field) {
+                    emitter.emit(Rich::custom(span, format!("duplicate '{name}' field")));
                 }
             }
-            cf
+            contact_fields
         })
 }
 
@@ -262,22 +309,27 @@ fn contact<'a>() -> impl Parser<'a, &'a str, Option<Contact>, Extra<'a>> {
         )
         .then(contact_fields())
         .validate(|((pattern, action), fields), extra, emitter| {
-            // A refused field already has its error; checking the schedule
-            // without it would only report the gap it left.
-            if fields.refused {
-                return None;
-            }
-            let schedule = resolve_schedule(&fields, extra.span())
-                .map_err(|e| emitter.emit(e))
-                .ok()?;
-            Some(Contact {
+            // A refused schedule field already has its error; checking the
+            // schedule without it would only report the gap it left.
+            let schedule = if fields.schedule_refused() {
+                None
+            } else {
+                resolve_schedule(&fields, extra.span())
+                    .map_err(|e| emitter.emit(e))
+                    .ok()
+            };
+            let refused = fields.priority.is_refused()
+                || fields.bandwidth.is_refused()
+                || fields.delay.is_refused();
+            let contact = Contact {
                 pattern: pattern?,
                 action: action?,
-                priority: fields.priority,
-                schedule,
-                bandwidth_bps: fields.bps,
-                delay_us: fields.delay,
-            })
+                priority: fields.priority.into_value(),
+                schedule: schedule?,
+                bandwidth_bps: fields.bandwidth.into_value(),
+                delay_us: fields.delay.into_value(),
+            };
+            (!refused).then_some(contact)
         })
         .labelled("contact")
 }
@@ -288,8 +340,8 @@ fn resolve_schedule<'a>(
     fields: &ContactFields,
     span: Span,
 ) -> Result<Schedule, Rich<'a, char, Span>> {
-    let has_oneshot = fields.start.is_some() || fields.end.is_some();
-    let has_recurring = fields.cron.is_some() || fields.duration.is_some();
+    let has_oneshot = !fields.start.is_absent() || !fields.end.is_absent();
+    let has_recurring = !fields.cron.is_absent() || !fields.duration.is_absent();
 
     if has_oneshot && has_recurring {
         return Err(Rich::custom(
@@ -298,7 +350,7 @@ fn resolve_schedule<'a>(
         ));
     }
 
-    if fields.until.is_some() && !has_recurring {
+    if !fields.until.is_absent() && !has_recurring {
         return Err(Rich::custom(
             span,
             "'until' requires 'cron' (recurring schedule)",
@@ -308,26 +360,29 @@ fn resolve_schedule<'a>(
     if has_recurring {
         let cron = fields
             .cron
-            .clone()
+            .value()
+            .cloned()
             .ok_or_else(|| Rich::custom(span, "'duration' requires 'cron' expression"))?;
         let duration = fields
             .duration
+            .value()
+            .copied()
             .ok_or_else(|| Rich::custom(span, "'cron' requires 'duration' field"))?;
         Ok(Schedule::Recurring {
             cron,
             duration,
-            until: fields.until,
+            until: fields.until.value().copied(),
         })
     } else if has_oneshot {
         // Validate end > start if both present
-        if let (Some(start), Some(end)) = (fields.start, fields.end)
+        if let (Some(start), Some(end)) = (fields.start.value(), fields.end.value())
             && end <= start
         {
             return Err(Rich::custom(span, "'end' must be after 'start'"));
         }
         Ok(Schedule::OneShot {
-            start: fields.start,
-            end: fields.end,
+            start: fields.start.value().copied(),
+            end: fields.end.value().copied(),
         })
     } else {
         Ok(Schedule::Permanent)
@@ -846,7 +901,33 @@ ipn:3.*.* via ipn:3.1.0 priority 10
 
     #[test]
     fn duplicate_start() {
-        parse_err("ipn:2.*.* via ipn:2.1.0 start 2026-03-27T08:00:00Z start 2026-03-27T09:00:00Z");
+        let input = "ipn:2.*.* via ipn:2.1.0 start 2026-03-27T08:00:00Z start 2026-03-27T09:00:00Z";
+        let (message, column) = only_error(input);
+        assert_eq!(message, "duplicate 'start' field");
+        assert_eq!(column, column_of(input, "start 2026-03-27T09"));
+    }
+
+    #[test]
+    fn duplicate_bandwidth_is_named_bandwidth() {
+        let input = "ipn:2.*.* via ipn:2.1.0 bandwidth 1M bandwidth 2M";
+        let (message, column) = only_error(input);
+        assert_eq!(message, "duplicate 'bandwidth' field");
+        assert_eq!(column, column_of(input, "bandwidth 2M"));
+    }
+
+    // A repeat is reported whether or not either value was refused.
+    #[test]
+    fn a_repeated_field_is_reported_once_whatever_its_values() {
+        let input = "ipn:2.*.* via ipn:2.1.0 priority 10 priority 99999999999";
+        let errors = parse_contacts(input).unwrap_err();
+        let firsts: Vec<_> = errors.iter().map(|e| e.lines().next().unwrap()).collect();
+        assert_eq!(
+            firsts,
+            [
+                "line 1: invalid priority: number too large to fit in target type",
+                "line 1: duplicate 'priority' field",
+            ]
+        );
     }
 
     // ── Scheduled drop ──────────────────────────────────────────────
@@ -952,6 +1033,22 @@ ipn:3.*.* via ipn:3.1.0 priority 10
                 format!("line 1: {}", value::bandwidth("10X").unwrap_err()),
                 format!("line 1: {}", value::delay("30").unwrap_err()),
                 format!("line 2: {}", value::reason_code("255").unwrap_err()),
+            ]
+        );
+    }
+
+    // A refused value that is not a schedule field leaves the schedule rules
+    // to run: a broken schedule on the same line is still reported.
+    #[test]
+    fn a_refused_link_value_does_not_hide_a_schedule_rule() {
+        let input = "ipn:2.*.* via ipn:2.1.0 bandwidth 10X cron \"0 8 * * *\"";
+        let errors = parse_contacts(input).unwrap_err();
+        let firsts: Vec<_> = errors.iter().map(|e| e.lines().next().unwrap()).collect();
+        assert_eq!(
+            firsts,
+            [
+                "line 1: invalid bandwidth: '10X' is not a valid bandwidth",
+                "line 1: 'cron' requires 'duration' field",
             ]
         );
     }
