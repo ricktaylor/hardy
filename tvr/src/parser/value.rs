@@ -46,7 +46,7 @@ pub enum ValueError {
     ZeroDuration,
 
     #[error("invalid bandwidth: {0}")]
-    Bandwidth(String),
+    Bandwidth(#[source] BandwidthError),
 
     #[error("invalid delay: {0}")]
     Delay(#[source] DurationError),
@@ -64,6 +64,16 @@ fn first_line(e: &impl ToString) -> String {
         .unwrap_or_default()
         .trim_end()
         .to_owned()
+}
+
+// Why a bandwidth value was refused.
+#[derive(Debug, Error)]
+pub enum BandwidthError {
+    #[error("'{0}' is not a valid bandwidth")]
+    Invalid(String),
+
+    #[error("'{0}' overflows u64")]
+    Overflow(String),
 }
 
 // Converts a parsed token into a field value. A token the conversion refuses
@@ -139,7 +149,7 @@ pub fn delay(token: &str) -> Result<u32, ValueError> {
 // Accepts: `10G`, `256K`, `1M`, `9600` (bare = bps).
 // Case-insensitive suffixes: `K` (×1,000), `M` (×1,000,000),
 // `G` (×1,000,000,000), `T` (×1,000,000,000,000).
-fn parse_bandwidth(s: &str) -> Result<u64, String> {
+fn parse_bandwidth(s: &str) -> Result<u64, BandwidthError> {
     let s_upper = s.to_ascii_uppercase();
     let (num_part, multiplier) =
         if let Some(num) = s_upper.strip_suffix("TBPS").or(s_upper.strip_suffix('T')) {
@@ -158,10 +168,10 @@ fn parse_bandwidth(s: &str) -> Result<u64, String> {
 
     let n: u64 = num_part
         .parse()
-        .map_err(|_| format!("'{s}' is not a valid bandwidth"))?;
+        .map_err(|_| BandwidthError::Invalid(s.to_owned()))?;
 
     n.checked_mul(multiplier)
-        .ok_or_else(|| format!("'{s}' overflows u64"))
+        .ok_or_else(|| BandwidthError::Overflow(s.to_owned()))
 }
 
 #[cfg(test)]
