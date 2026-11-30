@@ -99,40 +99,23 @@ fn action<'a>() -> impl Parser<'a, &'a str, Option<RouteAction>, Extra<'a>> {
 
 // ── Named fields (keyword-value pairs) ──────────────────────────────
 
-// Each field parser yields `None` for a value it refused; the refusal has
-// already been emitted with the field's own message.
-
-fn priority_field<'a>() -> impl Parser<'a, &'a str, Option<u32>, Extra<'a>> {
-    keyword("priority")
+// A keyword-value field. Its keyword is the field's one spelling: matched
+// here, and naming the field in a diagnostic.
+fn named_field<'a, T>(
+    name: &'static str,
+    value: impl Parser<'a, &'a str, Option<T>, Extra<'a>>,
+    field: impl Fn(Option<T>) -> Field,
+) -> impl Parser<'a, &'a str, (&'static str, Field), Extra<'a>> {
+    keyword(name)
         .then(text::inline_whitespace().at_least(1))
-        .ignore_then(converted(text::int(10), value::priority).labelled("priority value"))
-        .labelled("priority")
+        .ignore_then(value)
+        .map(move |value| (name, field(value)))
+        .labelled(name)
 }
 
 // RFC 3339 timestamp (e.g. "2026-03-27T08:00:00Z"), converted to UTC.
 fn rfc3339_timestamp<'a>() -> impl Parser<'a, &'a str, Option<OffsetDateTime>, Extra<'a>> {
     converted(non_ws_token(), value::timestamp).labelled("RFC 3339 timestamp")
-}
-
-fn start_field<'a>() -> impl Parser<'a, &'a str, Option<OffsetDateTime>, Extra<'a>> {
-    keyword("start")
-        .then(text::inline_whitespace().at_least(1))
-        .ignore_then(rfc3339_timestamp())
-        .labelled("start time")
-}
-
-fn end_field<'a>() -> impl Parser<'a, &'a str, Option<OffsetDateTime>, Extra<'a>> {
-    keyword("end")
-        .then(text::inline_whitespace().at_least(1))
-        .ignore_then(rfc3339_timestamp())
-        .labelled("end time")
-}
-
-fn until_field<'a>() -> impl Parser<'a, &'a str, Option<OffsetDateTime>, Extra<'a>> {
-    keyword("until")
-        .then(text::inline_whitespace().at_least(1))
-        .ignore_then(rfc3339_timestamp())
-        .labelled("until time")
 }
 
 // Quoted string (for cron expressions): `"0 8 * * *"`
@@ -146,39 +129,6 @@ fn quoted_string<'a>() -> impl Parser<'a, &'a str, &'a str, Extra<'a>> {
         )
         .then_ignore(just('"'))
         .labelled("quoted string")
-}
-
-fn cron_field<'a>() -> impl Parser<'a, &'a str, Option<CronExpr>, Extra<'a>> {
-    keyword("cron")
-        .then(text::inline_whitespace().at_least(1))
-        .ignore_then(converted(quoted_string(), value::cron).labelled("cron expression"))
-        .labelled("cron")
-}
-
-// Duration value: e.g. "90m", "2h", "4h30m", "1h15m30s"
-fn duration_value<'a>() -> impl Parser<'a, &'a str, Option<Duration>, Extra<'a>> {
-    converted(non_ws_token(), value::duration).labelled("duration")
-}
-
-fn duration_field<'a>() -> impl Parser<'a, &'a str, Option<Duration>, Extra<'a>> {
-    keyword("duration")
-        .then(text::inline_whitespace().at_least(1))
-        .ignore_then(duration_value())
-        .labelled("duration field")
-}
-
-fn bandwidth_field<'a>() -> impl Parser<'a, &'a str, Option<u64>, Extra<'a>> {
-    keyword("bandwidth")
-        .then(text::inline_whitespace().at_least(1))
-        .ignore_then(converted(non_ws_token(), value::bandwidth).labelled("bandwidth value"))
-        .labelled("bandwidth")
-}
-
-fn delay_field<'a>() -> impl Parser<'a, &'a str, Option<u32>, Extra<'a>> {
-    keyword("delay")
-        .then(text::inline_whitespace().at_least(1))
-        .ignore_then(converted(non_ws_token(), value::delay).labelled("delay value"))
-        .labelled("delay")
 }
 
 // ── Contact fields (order-independent keyword fields) ───────────────
@@ -266,36 +216,50 @@ enum Field {
 }
 
 // A field and where it sits on the line.
-fn field<'a>() -> impl Parser<'a, &'a str, (Field, Span), Extra<'a>> {
+fn field<'a>() -> impl Parser<'a, &'a str, (&'static str, Field, Span), Extra<'a>> {
     choice((
-        priority_field().map(Field::Priority),
-        start_field().map(Field::Start),
-        end_field().map(Field::End),
-        cron_field().map(Field::Cron),
-        duration_field().map(Field::Duration),
-        until_field().map(Field::Until),
-        bandwidth_field().map(Field::Bandwidth),
-        delay_field().map(Field::Delay),
+        named_field(
+            "priority",
+            converted(text::int(10), value::priority),
+            Field::Priority,
+        ),
+        named_field("start", rfc3339_timestamp(), Field::Start),
+        named_field("end", rfc3339_timestamp(), Field::End),
+        named_field("cron", converted(quoted_string(), value::cron), Field::Cron),
+        named_field(
+            "duration",
+            converted(non_ws_token(), value::duration),
+            Field::Duration,
+        ),
+        named_field("until", rfc3339_timestamp(), Field::Until),
+        named_field(
+            "bandwidth",
+            converted(non_ws_token(), value::bandwidth),
+            Field::Bandwidth,
+        ),
+        named_field(
+            "delay",
+            converted(non_ws_token(), value::delay),
+            Field::Delay,
+        ),
     ))
-    .map_with(|field, extra| (field, extra.span()))
+    .map_with(|(name, field), extra| (name, field, extra.span()))
     .labelled("field")
 }
 
 impl ContactFields {
-    // Stores a field's value, returning its name if the field was given
-    // already on this line.
-    fn insert(&mut self, field: Field) -> Option<&'static str> {
-        let (repeated, name) = match field {
-            Field::Priority(v) => (self.priority.fill(v), "priority"),
-            Field::Start(v) => (self.start.fill(v), "start"),
-            Field::End(v) => (self.end.fill(v), "end"),
-            Field::Cron(v) => (self.cron.fill(v), "cron"),
-            Field::Duration(v) => (self.duration.fill(v), "duration"),
-            Field::Until(v) => (self.until.fill(v), "until"),
-            Field::Bandwidth(v) => (self.bandwidth.fill(v), "bandwidth"),
-            Field::Delay(v) => (self.delay.fill(v), "delay"),
-        };
-        repeated.then_some(name)
+    // Returns whether the field was given already on this line.
+    fn insert(&mut self, field: Field) -> bool {
+        match field {
+            Field::Priority(v) => self.priority.fill(v),
+            Field::Start(v) => self.start.fill(v),
+            Field::End(v) => self.end.fill(v),
+            Field::Cron(v) => self.cron.fill(v),
+            Field::Duration(v) => self.duration.fill(v),
+            Field::Until(v) => self.until.fill(v),
+            Field::Bandwidth(v) => self.bandwidth.fill(v),
+            Field::Delay(v) => self.delay.fill(v),
+        }
     }
 }
 
@@ -308,10 +272,8 @@ fn contact_fields<'a>() -> impl Parser<'a, &'a str, ContactFields, Extra<'a>> {
         .validate(|fields, _, emitter| {
             let mut contact_fields = ContactFields::default();
             let mut reported = Vec::new();
-            for (field, span) in fields {
-                if let Some(name) = contact_fields.insert(field)
-                    && !reported.contains(&name)
-                {
+            for (name, field, span) in fields {
+                if contact_fields.insert(field) && !reported.contains(&name) {
                     reported.push(name);
                     emitter.emit(Rich::custom(span, format!("duplicate '{name}' field")));
                 }
