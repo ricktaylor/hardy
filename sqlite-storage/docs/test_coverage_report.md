@@ -9,7 +9,7 @@
 
 ## 1. LLR Coverage Summary (Requirements Verification Matrix)
 
-The `MetadataStorage` trait contract is verified by the shared storage harness (16 tests, all pass). Recovery is verified end to end: the harness exercises `MetadataStorage::start_recovery()` (META-12), `confirm_exists()` (META-05) and the removal of unconfirmed records by `remove_unconfirmed()` (META-13). The BPA's `storage/recover.rs` orchestrates these trait methods during restart.
+The `MetadataStorage` trait contract is verified by the shared storage harness (16 tests, all pass). Recovery is verified end to end: the harness checks that `MetadataStorage::start_recovery()` leaves every record unchanged (META-12), that `confirm_exists()` returns a marked record (META-05), and that `remove_unconfirmed()` reports and removes only the records nobody confirmed, with their stored status (META-13). The BPA's `storage/recover.rs` orchestrates these trait methods during restart.
 
 | Part 4 Ref | Requirement | Result | Verified By |
 | :--- | :--- | :--- | :--- |
@@ -28,7 +28,7 @@ All 16 pass. No failures or skips.
 
 ### Backend-specific tests (`migrate.rs`, `storage.rs`, `writer.rs`, `reader_pool.rs`, `checkpoint.rs`, `wal.rs`, `retry.rs`, `thread.rs`)
 
-51 unit tests. 43 cover the 24 planned scenarios (SQL-01..24); the other 8 pin the status encoding and the queue-poll query plans, which the plan does not list as scenarios.
+53 unit tests. 45 cover the 26 planned scenarios (SQL-01..26); the other 8 pin the status encoding and the queue-poll query plans, which the plan does not list as scenarios.
 
 | Test Function | Plan Ref | Scope |
 | :--- | :--- | :--- |
@@ -75,6 +75,8 @@ All 16 pass. No failures or skips.
 | `an_unrecoverable_failure_is_not_retried` | SQL-24 | A failure that will not clear runs once |
 | `a_failed_sync_is_unrecoverable` | SQL-24 | Which failures may clear |
 | `a_batch_that_fails_until_the_failure_clears_runs_again` | SQL-24 | The batch runs again; each write takes effect once |
+| `remove_unconfirmed_sweeps_past_a_batch_tombstoned_since_marking` | SQL-25 | Orphans behind a tombstoned batch are still reported, with their status |
+| `poll_waiting_reads_past_a_page_tombstoned_since_queueing` | SQL-26 | Bundles queued behind a tombstoned page are still returned |
 | `test_journal_mode_is_wal` | — | The database is in WAL mode |
 | `test_forward_ack_pending_roundtrip_and_reset` | — | `ForwardAckPending` round trip and peer reset |
 | `test_swap_status_is_conditional` | — | `swap_status` applies only from the expected status |
@@ -93,7 +95,7 @@ Coverage is measured against [`PLAN-SQLITE-01`](test_plan.md) (backend-specific)
 | `PLAN-STORE-01` Suite A (META-01..04, 15) | CRUD & tombstone semantics | 5 | 5 | Complete |
 | `PLAN-STORE-01` Suite B (META-06..10, 14) | Polling & ordering | 6 | 6 | Complete |
 | `PLAN-STORE-01` Suite C (META-05, 11..13, 16) | State transitions & bulk ops | 5 | 5 | Complete |
-| `PLAN-SQLITE-01` §4 (SQL-01..24) | Backend-specific | 24 | 24 | Complete (43 tests) |
+| `PLAN-SQLITE-01` §4 (SQL-01..26) | Backend-specific | 26 | 26 | Complete (45 tests) |
 | **Total** | | **40** | **40** | **100%** |
 
 ## 4. Line Coverage
@@ -110,8 +112,8 @@ lcov --summary lcov.info
   functions..: 83.1% (374 of 450 functions)
 ```
 
-The 51 unit tests exercise the writer thread, the checkpoint thread, the readers, migrations, the status encoding and the trait methods that have backend-specific tests. The lines left uncovered are mostly `MetadataStorage` methods exercised only by the generic storage harness (16 tests), which runs in a separate crate and is not captured by `llvm-cov`. The function-coverage figure varies with monomorphisation counting; line coverage is the reliable signal.
+The 53 unit tests exercise the writer thread, the checkpoint thread, the readers, migrations, the status encoding and the trait methods that have backend-specific tests. The lines left uncovered are mostly `MetadataStorage` methods exercised only by the generic storage harness (16 tests), which runs in a separate crate and is not captured by `llvm-cov`. The function-coverage figure varies with monomorphisation counting; line coverage is the reliable signal.
 
 ## 5. Conclusion
 
-67 tests (16 integration + 51 unit) verify both the `MetadataStorage` trait contract and all backend-specific scenarios (100% of planned scenarios). All trait-level operations pass: CRUD, polling with FIFO ordering, exact-match filtering, peer queue reset, recovery protocol, and fragment handling. Backend-specific tests cover migration logic, tamper detection and the upgrade of an existing store; concurrent writer safety; batched-write isolation, commit failure, a batch that loses its transaction, and the retry of a failure that may clear; the abort when a store thread panics or a checkpoint fails; query-only readers; background checkpoints and the WAL's restart and size limit; the live-row indexes; corrupt data resilience; configuration; and waiting queue cache correctness.
+69 tests (16 integration + 53 unit) verify both the `MetadataStorage` trait contract and all backend-specific scenarios (100% of planned scenarios). All trait-level operations pass: CRUD, polling with FIFO ordering, exact-match filtering, peer queue reset, recovery protocol, and fragment handling. Backend-specific tests cover migration logic, tamper detection and the upgrade of an existing store; concurrent writer safety; batched-write isolation, commit failure, a batch that loses its transaction, and the retry of a failure that may clear; the abort when a store thread panics or a checkpoint fails; query-only readers; background checkpoints and the WAL's restart and size limit; the live-row indexes; corrupt data resilience; configuration; waiting queue cache correctness; and an unconfirmed sweep and a waiting poll that reach the records behind a batch tombstoned since it was claimed.

@@ -25,7 +25,7 @@ Trait-level contract testing (CRUD, polling, ordering, state transitions, recove
 
 ## 3. Generic Harness Coverage
 
-This backend is registered in the storage harness with `storage_meta_tests!(sqlite, ...)` plus a dedicated `meta_05_confirm_exists` recovery test. The following suites run against SQLite:
+This backend is registered in the storage harness with `storage_meta_tests!(sqlite, ...)` plus the dedicated `meta_05_confirm_exists` and `meta_13_remove_unconfirmed` recovery tests. The following suites run against SQLite:
 
 - Suite A: Basic CRUD Operations (META-01..04, META-15)
 - Suite B: Polling & Ordering (META-06..10, META-14)
@@ -63,6 +63,8 @@ Persistence across restart (META-05) is explicitly tested — the harness insert
 | **SQL-22** | **Abort on a store thread's panic** | `thread.rs`, `writer.rs`, `reader_pool.rs` | In a child process:<br>1. Panic on a worker thread.<br>2. Panic inside a write.<br>3. Panic inside a read. | Each child is killed by `SIGABRT`. A worker whose work returns is joined without aborting. |
 | **SQL-23** | **Failed checkpoint** | `checkpoint.rs`, `wal.rs` | 1. Give a step the `SQLITE_BUSY` error.<br>2. On the writer, give a step `SQLITE_BUSY`, an I/O error, and a failed sync.<br>3. Run a cycle on a connection that opened the database read-only.<br>4. In a child process, have the checkpoint thread run that cycle. | The busy step is deferred. The writer defers a step that may clear and panics on a failed sync. The failing cycle is retried until the policy gives up, then returns its I/O error. The child aborts. |
 | **SQL-24** | **Retry of a failure that may clear** | `retry.rs`, `writer.rs` | 1. Run steps that fail with a full disk until it clears, keep failing with a full disk, and fail with corruption.<br>2. Classify a full disk, a shortage of memory, a file that cannot be opened, I/O errors, a failed sync, a lock held by another connection, a protocol failure, a read-only database, corruption and a constraint violation.<br>3. Queue three writes, one failing once with an I/O error. | A recoverable failure is retried until it clears or the budget is spent; an unrecoverable one runs once. Only a full disk, a shortage of memory, a file that cannot be opened and non-sync I/O errors are recoverable. The batch runs again and every write takes effect once, each caller getting its own result. |
+| **SQL-25** | **Unconfirmed sweep past a dead batch** | `storage.rs` | 1. Insert a full claim batch of records, then one more.<br>2. Start recovery.<br>3. Tombstone every record in the first batch.<br>4. Remove unconfirmed records. | The last record is reported once, with its stored status, and removed. |
+| **SQL-26** | **Waiting poll past a dead page** | `storage.rs` | 1. Insert two pages of waiting records, then one more, received in that order.<br>2. Poll waiting with a consumer that takes nothing, leaving them queued.<br>3. Tombstone both pages.<br>4. Poll waiting. | The last record is returned. |
 
 ## 5. Execution
 

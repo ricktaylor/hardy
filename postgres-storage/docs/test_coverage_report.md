@@ -9,7 +9,7 @@
 
 ## 1. LLR Coverage Summary (Requirements Verification Matrix)
 
-The `MetadataStorage` trait contract is verified by the shared storage harness (16 tests, all pass when a PostgreSQL instance is available). Recovery is verified end to end: the harness exercises `MetadataStorage::start_recovery()` (META-12), `confirm_exists()` (META-05) and the removal of unconfirmed records by `remove_unconfirmed()` (META-13). The BPA's `storage/recover.rs` orchestrates these trait methods during restart.
+The `MetadataStorage` trait contract is verified by the shared storage harness (16 tests, all pass when a PostgreSQL instance is available). Recovery is verified end to end: the harness checks that `MetadataStorage::start_recovery()` leaves every record unchanged (META-12), that `confirm_exists()` returns a marked record (META-05), and that `remove_unconfirmed()` reports and removes only the records nobody confirmed, with their stored status (META-13). The BPA's `storage/recover.rs` orchestrates these trait methods during restart.
 
 | Part 4 Ref | Requirement | Result | Verified By |
 | :--- | :--- | :--- | :--- |

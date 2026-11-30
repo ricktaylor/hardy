@@ -581,9 +581,24 @@ pub async fn meta_16_reset_service_queue(store: Arc<dyn MetadataStorage>) {
 }
 
 /// META-12: Recovery
+///
+/// Marking records unconfirmed changes none of them: each is still read back
+/// whole, and marking again is harmless.
 pub async fn meta_12_recovery(store: Arc<dyn MetadataStorage>) {
+    let bundle = fixtures::random_bundle();
+    assert!(store.insert(&bundle).await.unwrap());
+
     store.start_recovery().await;
-    // Should complete without panic or error
+    store.start_recovery().await;
+
+    let got = store
+        .get(bundle.id())
+        .await
+        .unwrap()
+        .expect("a marked record is still readable");
+    assert_eq!(got.id(), bundle.id());
+    assert_eq!(got.metadata, bundle.metadata, "metadata is unchanged");
+    assert_eq!(got.status, bundle.status, "status is unchanged");
 }
 
 /// META-13: Remove Unconfirmed
@@ -598,21 +613,23 @@ pub async fn meta_13_remove_unconfirmed(store: Arc<dyn MetadataStorage>) {
     assert!(store.insert(&confirmed).await.unwrap());
 
     store.start_recovery().await;
-    assert!(
-        store
-            .confirm_exists(confirmed.id())
-            .await
-            .unwrap()
-            .is_some()
-    );
+    store
+        .confirm_exists(confirmed.id())
+        .await
+        .unwrap()
+        .expect("a confirmed record survives recovery");
 
     let sink = super::VecSink::<bundle::Bundle>::new();
     store.remove_unconfirmed(&sink).await.unwrap();
-    let removed: Vec<_> = sink.into_inner().iter().map(|b| b.id().clone()).collect();
+    let removed: Vec<_> = sink
+        .into_inner()
+        .into_iter()
+        .map(|b| (b.id().clone(), b.status))
+        .collect();
     assert_eq!(
         removed,
-        [orphan.id().clone()],
-        "only the orphan is reported"
+        [(orphan.id().clone(), orphan.status.clone())],
+        "only the orphan is reported, with its stored status"
     );
 
     assert!(store.get(orphan.id()).await.unwrap().is_none());
@@ -620,13 +637,11 @@ pub async fn meta_13_remove_unconfirmed(store: Arc<dyn MetadataStorage>) {
 
     // The orphan is gone for good: a second recovery finds nothing to remove
     store.start_recovery().await;
-    assert!(
-        store
-            .confirm_exists(confirmed.id())
-            .await
-            .unwrap()
-            .is_some()
-    );
+    store
+        .confirm_exists(confirmed.id())
+        .await
+        .unwrap()
+        .expect("a confirmed record survives a second recovery");
     let sink = super::VecSink::<bundle::Bundle>::new();
     store.remove_unconfirmed(&sink).await.unwrap();
     assert!(sink.into_inner().is_empty());

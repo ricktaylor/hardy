@@ -123,7 +123,7 @@ SQLite uses Write-Ahead Logging (WAL) mode. All writes run on a single writer th
 |---|---|---|
 | During `start_recovery()` | Partially populated `unconfirmed_bundles` table | Safe to re-run (`INSERT OR IGNORE`) |
 | During `confirm_exists()` | Some bundles not yet confirmed | They remain in `unconfirmed_bundles` and will be cleaned up in the next cleanup phase |
-| During `remove_unconfirmed()` | Metadata may be deleted from the database while the bundle data still exists in the bundle store | The orphaned bundle data will be cleaned up on the next recovery walk |
+| During `remove_unconfirmed()` | The batches already committed are removed. A batch committed before the BPA was told of its orphans is removed without deletion reports | The records left unconfirmed are marked again by the next `start_recovery()` and removed then |
 
 **Operator actions:** None required. You can also use the `--upgrade-store` and `--recover-store` CLI flags to upgrade or repair the SQLite database:
 
