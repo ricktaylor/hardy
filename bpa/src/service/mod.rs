@@ -3,27 +3,23 @@ use core::fmt::{self, Display, Formatter};
 // `eid::Service` is the service number inside an EID, not the trait of the
 // same name this module defines; it is aliased to the word the code
 // already uses for it.
-use hardy_bpv7::{
-    bundle::Id,
-    eid::{Eid, Service as ServiceId},
-    status_report::ReasonCode,
-};
+use hardy_bpv7::{bundle::Id, eid::Eid, status_report::ReasonCode};
 use thiserror::Error;
 use time::OffsetDateTime;
 
 use crate::{
-    Arc, async_trait,
+    async_trait,
     stream::{BufferError, Receiver},
 };
 
 mod factory;
 mod sink;
 
-pub(crate) mod table;
+pub(crate) mod registry;
 
 pub use self::factory::{
-    ApplicationContext, ApplicationFactory, BoxApplicationFactory, BoxServiceFactory,
-    ServiceContext, ServiceFactory, application_factory_fn, service_factory_fn,
+    ApplicationContext, ApplicationFactory, ServiceContext, ServiceFactory, application_factory_fn,
+    service_factory_fn,
 };
 pub use self::sink::{ApplicationSink, SendOptions, ServiceSink};
 pub use crate::stream::Segment;
@@ -180,9 +176,9 @@ impl From<BufferError> for Error {
 /// build the bundle itself implements [`Service`].
 ///
 /// The BPA builds the service from a [`ApplicationFactory`], owns it, and drives its
-/// lifecycle: [`register`](Self::register) brings it up,
-/// [`deliver`](Self::deliver) hands it bundles addressed to its endpoint,
-/// and [`unregister`](Self::unregister) takes it down again. Traffic in the
+/// lifecycle: [`on_register`](Self::on_register) brings it up,
+/// [`on_deliver`](Self::on_deliver) hands it bundles addressed to its endpoint,
+/// and [`on_unregister`](Self::on_unregister) takes it down again. Traffic in the
 /// other direction goes through the [`ApplicationSink`] the [`ApplicationContext`] carries,
 /// which the service keeps for as long as it is registered.
 #[async_trait]
@@ -199,7 +195,7 @@ pub trait Application: Send + Sync {
     ///
     /// The default implementation does nothing, for a service that is
     /// live from the moment it is built.
-    async fn register(&self) -> Result<()> {
+    async fn on_register(&self) -> Result<()> {
         Ok(())
     }
 
@@ -212,7 +208,7 @@ pub trait Application: Send + Sync {
     /// continues regardless.
     ///
     /// The default implementation does nothing.
-    async fn unregister(&self) -> Result<()> {
+    async fn on_unregister(&self) -> Result<()> {
         Ok(())
     }
 
@@ -242,7 +238,7 @@ pub trait Application: Send + Sync {
     /// An implementation that needs the whole payload in memory buffers the
     /// stream with [`buffer_stream`](crate::stream::buffer_stream), whose
     /// errors convert into this module's [`enum@Error`] via `?`.
-    async fn deliver(
+    async fn on_deliver(
         &self,
         bundle_id: &Id,
         expiry: OffsetDateTime,
@@ -252,7 +248,7 @@ pub trait Application: Send + Sync {
     ) -> Result<()>;
 
     /// Reports a status report received for a bundle this service sent.
-    async fn report_status(
+    async fn on_status_notify(
         &self,
         bundle_id: &Id,
         from: &Eid,
@@ -271,9 +267,9 @@ pub trait Application: Send + Sync {
 /// if it has key access.
 ///
 /// The BPA builds the service from a [`ServiceFactory`], owns it, and drives its
-/// lifecycle: [`register`](Self::register) brings it up,
-/// [`deliver`](Self::deliver) hands it bundles addressed to its endpoint,
-/// and [`unregister`](Self::unregister) takes it down again. Traffic in the
+/// lifecycle: [`on_register`](Self::on_register) brings it up,
+/// [`on_deliver`](Self::on_deliver) hands it bundles addressed to its endpoint,
+/// and [`on_unregister`](Self::on_unregister) takes it down again. Traffic in the
 /// other direction goes through the [`ServiceSink`] the [`ServiceContext`] carries,
 /// which the service keeps for as long as it is registered.
 #[async_trait]
@@ -290,7 +286,7 @@ pub trait Service: Send + Sync {
     ///
     /// The default implementation does nothing, for a service that is
     /// live from the moment it is built.
-    async fn register(&self) -> Result<()> {
+    async fn on_register(&self) -> Result<()> {
         Ok(())
     }
 
@@ -303,7 +299,7 @@ pub trait Service: Send + Sync {
     /// is logged and teardown continues regardless.
     ///
     /// The default implementation does nothing.
-    async fn unregister(&self) -> Result<()> {
+    async fn on_unregister(&self) -> Result<()> {
         Ok(())
     }
 
@@ -332,7 +328,7 @@ pub trait Service: Send + Sync {
     /// stream with [`buffer_stream`](crate::stream::buffer_stream), whose
     /// errors convert into the parent module's
     /// [`Error`](enum@Error) via `?`.
-    async fn deliver(
+    async fn on_deliver(
         &self,
         bundle_id: &Id,
         expiry: OffsetDateTime,
@@ -341,7 +337,7 @@ pub trait Service: Send + Sync {
     ) -> Result<()>;
 
     /// Reports a status report received for a bundle this service sent.
-    async fn report_status(
+    async fn on_status_notify(
         &self,
         bundle_id: &Id,
         from: &Eid,
@@ -349,99 +345,6 @@ pub trait Service: Send + Sync {
         reason: ReasonCode,
         timestamp: Option<OffsetDateTime>,
     );
-}
-
-/// Somewhere a service can be registered: a local BPA, or a proxy
-/// standing in for a remote one.
-///
-/// This is the dyn-compatible half of the door, taking an erased
-/// [`BoxApplicationFactory`]. Callers use [`RegistrarExt`] instead, which keeps the
-/// concrete component type and hands it back.
-///
-/// `id` names the endpoint's service number, and `None` asks the BPA to
-/// allocate one. The key comes first because the embedder owns the
-/// namespace: two instances of the same service crate are told apart
-/// here, without the crate's cooperation.
-///
-/// An `Ok` return means the factory was built and the service started;
-/// the registrar may not report success without having done both.
-#[async_trait]
-pub trait Registrar: Send + Sync {
-    /// Builds the payload-only service `factory` makes, registers it at
-    /// `id`, and starts it.
-    async fn register_application_boxed(
-        &self,
-        id: Option<ServiceId>,
-        factory: BoxApplicationFactory<'_>,
-    ) -> Result<()>;
-
-    /// Builds the whole-bundle service `factory` makes, registers it at
-    /// `id`, and starts it.
-    async fn register_service_boxed(
-        &self,
-        id: Option<ServiceId>,
-        factory: BoxServiceFactory<'_>,
-    ) -> Result<()>;
-}
-
-/// The typed [`Registrar`] door.
-#[async_trait]
-pub trait RegistrarExt: Registrar {
-    /// Builds the payload-only service `factory` makes, registers it at
-    /// `id`, starts it, and hands back the component the registrar now
-    /// owns.
-    ///
-    /// The returned handle is for the embedder's own use: reading the
-    /// service's endpoint, driving it, reading its statistics. Holding it
-    /// does not keep the service registered, and dropping it does not
-    /// unregister it: the registrar owns the service until something
-    /// unregisters it.
-    async fn register_application<F: ApplicationFactory>(
-        &self,
-        id: Option<ServiceId>,
-        factory: F,
-    ) -> Result<Arc<F::Component>>;
-
-    /// Builds the whole-bundle service `factory` makes, registers it at
-    /// `id`, starts it, and hands back the component the registrar now
-    /// owns.
-    async fn register_service<F: ServiceFactory>(
-        &self,
-        id: Option<ServiceId>,
-        factory: F,
-    ) -> Result<Arc<F::Component>>;
-}
-
-#[async_trait]
-impl<T: Registrar + ?Sized> RegistrarExt for T {
-    async fn register_application<F: ApplicationFactory>(
-        &self,
-        id: Option<ServiceId>,
-        factory: F,
-    ) -> Result<Arc<F::Component>> {
-        let mut component = None;
-        self.register_application_boxed(
-            id,
-            BoxApplicationFactory::capturing(factory, &mut component),
-        )
-        .await?;
-
-        // `Registrar`'s contract: an `Ok` return means the factory was
-        // built, and building it fills the slot.
-        Ok(component.expect("Registrar reported success without building the factory"))
-    }
-
-    async fn register_service<F: ServiceFactory>(
-        &self,
-        id: Option<ServiceId>,
-        factory: F,
-    ) -> Result<Arc<F::Component>> {
-        let mut component = None;
-        self.register_service_boxed(id, BoxServiceFactory::capturing(factory, &mut component))
-            .await?;
-
-        Ok(component.expect("Registrar reported success without building the factory"))
-    }
 }
 
 #[cfg(test)]
@@ -452,7 +355,7 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl Service for NullService {
-        async fn deliver(
+        async fn on_deliver(
             &self,
             _: &Id,
             _: OffsetDateTime,
@@ -462,7 +365,7 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        async fn report_status(
+        async fn on_status_notify(
             &self,
             _: &Id,
             _: &Eid,

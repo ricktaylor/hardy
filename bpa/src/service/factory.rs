@@ -38,33 +38,38 @@ impl Debug for ApplicationContext {
     }
 }
 
-/// Builds a service against the endpoint the BPA settles on.
+/// Builds a payload-only service against the endpoint the BPA settles on.
 ///
 /// A service crate exposes its own factory, such as `Echo::factory()`, so
 /// what a service needs stays with the service that knows it. One with
 /// nothing to carry is written with [`application_factory_fn`].
 pub trait ApplicationFactory: Send {
-    /// The service this factory builds.
-    type Component: Application + 'static;
-
     /// Builds the service at the endpoint the BPA settled.
     ///
     /// Wiring only: no I/O, no spawned tasks, and no use of `cx.sink`.
-    /// Opening a file belongs in [`Application::register`], which the BPA
+    /// Opening a file belongs in [`Application::on_register`], which the BPA
     /// calls as soon as this returns.
     ///
     /// `Err` means the settled endpoint is one this service cannot work
     /// at: the service's half of the negotiation.
-    fn build(self, cx: ApplicationContext) -> Result<Arc<Self::Component>>;
+    fn build(self: Box<Self>, cx: ApplicationContext) -> Result<Arc<dyn Application>>;
 }
 
-/// A [`ApplicationFactory`] from a closure, for a service whose construction needs
-/// nothing but its context.
+// An erased factory is a factory, so a `Box<dyn ApplicationFactory>`
+// chosen at run time declares like a concrete one.
+impl<F: ApplicationFactory + ?Sized> ApplicationFactory for Box<F> {
+    fn build(self: Box<Self>, cx: ApplicationContext) -> Result<Arc<dyn Application>> {
+        (*self).build(cx)
+    }
+}
+
+/// An [`ApplicationFactory`] from a closure, for a service whose
+/// construction needs nothing but its context.
 ///
 /// ```ignore
-/// service::factory_fn(|cx| Ok(Arc::new(MyService::new(cx))))
+/// service::application_factory_fn(|cx| Ok(Arc::new(MyService::new(cx))))
 /// ```
-pub fn application_factory_fn<C, F>(build: F) -> impl ApplicationFactory<Component = C>
+pub fn application_factory_fn<C, F>(build: F) -> impl ApplicationFactory
 where
     C: Application + 'static,
     F: FnOnce(ApplicationContext) -> Result<Arc<C>> + Send,
@@ -79,59 +84,8 @@ where
     C: Application + 'static,
     F: FnOnce(ApplicationContext) -> Result<Arc<C>> + Send,
 {
-    type Component = C;
-
-    fn build(self, cx: ApplicationContext) -> Result<Arc<C>> {
-        (self.0)(cx)
-    }
-}
-
-/// A [`ApplicationFactory`] erased for [`Registrar`](super::Registrar), which is
-/// dyn-compatible and so cannot carry one.
-///
-/// A factory's one capability needs no dispatch once the associated type
-/// is gone: the constructor becomes a closure.
-/// [`RegistrarExt::register_application`] erases for the caller, so this type
-/// is only named by a `Registrar` implementation.
-///
-/// [`RegistrarExt::register_application`]: super::RegistrarExt::register_application
-pub struct BoxApplicationFactory<'a>(
-    Box<dyn FnOnce(ApplicationContext) -> Result<Arc<dyn Application>> + Send + 'a>,
-);
-
-impl<'a> BoxApplicationFactory<'a> {
-    /// Erases `factory`.
-    pub fn new<F: ApplicationFactory + 'a>(factory: F) -> Self {
-        Self(Box::new(|cx| {
-            factory
-                .build(cx)
-                .map(|service| service as Arc<dyn Application>)
-        }))
-    }
-
-    // Erases `factory`, leaving the service it builds in `slot` so
-    // `RegistrarExt::register_application` can hand the concrete type back
-    // without a downcast.
-    pub(crate) fn capturing<F: ApplicationFactory + 'a>(
-        factory: F,
-        slot: &'a mut Option<Arc<F::Component>>,
-    ) -> Self {
-        Self(Box::new(|cx| {
-            let service = factory.build(cx)?;
-            *slot = Some(service.clone());
-            Ok(service)
-        }))
-    }
-
-    /// Builds the service, as [`ApplicationFactory::build`] does.
-    pub fn build(self, cx: ApplicationContext) -> Result<Arc<dyn Application>> {
-        (self.0)(cx)
-    }
-}
-
-impl Debug for BoxApplicationFactory<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BoxFactory").finish_non_exhaustive()
+    fn build(self: Box<Self>, cx: ApplicationContext) -> Result<Arc<dyn Application>> {
+        (self.0)(cx).map(|service| service as Arc<dyn Application>)
     }
 }
 
@@ -172,27 +126,32 @@ impl Debug for ServiceContext {
 /// what a service needs stays with the service that knows it. One with
 /// nothing to carry is written with [`service_factory_fn`].
 pub trait ServiceFactory: Send {
-    /// The service this factory builds.
-    type Component: Service + 'static;
-
     /// Builds the service at the endpoint the BPA settled.
     ///
     /// Wiring only: no I/O, no spawned tasks, and no use of `cx.sink`.
-    /// Opening a file belongs in [`Service::register`], which the BPA
+    /// Opening a file belongs in [`Service::on_register`], which the BPA
     /// calls as soon as this returns.
     ///
     /// `Err` means the settled endpoint is one this service cannot work
     /// at: the service's half of the negotiation.
-    fn build(self, cx: ServiceContext) -> Result<Arc<Self::Component>>;
+    fn build(self: Box<Self>, cx: ServiceContext) -> Result<Arc<dyn Service>>;
 }
 
-/// A [`ServiceFactory`] from a closure, for a service whose construction needs
-/// nothing but its context.
+// An erased factory is a factory, so a `Box<dyn ServiceFactory>` chosen
+// at run time declares like a concrete one.
+impl<F: ServiceFactory + ?Sized> ServiceFactory for Box<F> {
+    fn build(self: Box<Self>, cx: ServiceContext) -> Result<Arc<dyn Service>> {
+        (*self).build(cx)
+    }
+}
+
+/// A [`ServiceFactory`] from a closure, for a service whose construction
+/// needs nothing but its context.
 ///
 /// ```ignore
-/// service_factory_fn(|cx| Ok(Arc::new(MyService::new(cx))))
+/// service::service_factory_fn(|cx| Ok(Arc::new(MyService::new(cx))))
 /// ```
-pub fn service_factory_fn<C, F>(build: F) -> impl ServiceFactory<Component = C>
+pub fn service_factory_fn<C, F>(build: F) -> impl ServiceFactory
 where
     C: Service + 'static,
     F: FnOnce(ServiceContext) -> Result<Arc<C>> + Send,
@@ -207,56 +166,7 @@ where
     C: Service + 'static,
     F: FnOnce(ServiceContext) -> Result<Arc<C>> + Send,
 {
-    type Component = C;
-
-    fn build(self, cx: ServiceContext) -> Result<Arc<C>> {
-        (self.0)(cx)
-    }
-}
-
-/// A [`ServiceFactory`] erased for [`Registrar`](crate::service::Registrar),
-/// which is dyn-compatible and so cannot carry one.
-///
-/// A factory's one capability needs no dispatch once the associated type
-/// is gone: the constructor becomes a closure.
-/// [`RegistrarExt::register_service`] erases for the caller, so this
-/// type is only named by a `Registrar` implementation.
-///
-/// [`RegistrarExt::register_service`]: crate::service::RegistrarExt::register_service
-pub struct BoxServiceFactory<'a>(
-    Box<dyn FnOnce(ServiceContext) -> Result<Arc<dyn Service>> + Send + 'a>,
-);
-
-impl<'a> BoxServiceFactory<'a> {
-    /// Erases `factory`.
-    pub fn new<F: ServiceFactory + 'a>(factory: F) -> Self {
-        Self(Box::new(|cx| {
-            factory.build(cx).map(|service| service as Arc<dyn Service>)
-        }))
-    }
-
-    // Erases `factory`, leaving the service it builds in `slot` so
-    // `RegistrarExt::register_service` can hand the concrete type back
-    // without a downcast.
-    pub(crate) fn capturing<F: ServiceFactory + 'a>(
-        factory: F,
-        slot: &'a mut Option<Arc<F::Component>>,
-    ) -> Self {
-        Self(Box::new(|cx| {
-            let service = factory.build(cx)?;
-            *slot = Some(service.clone());
-            Ok(service)
-        }))
-    }
-
-    /// Builds the service, as [`ServiceFactory::build`] does.
-    pub fn build(self, cx: ServiceContext) -> Result<Arc<dyn Service>> {
-        (self.0)(cx)
-    }
-}
-
-impl Debug for BoxServiceFactory<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BoxFactory").finish_non_exhaustive()
+    fn build(self: Box<Self>, cx: ServiceContext) -> Result<Arc<dyn Service>> {
+        (self.0)(cx).map(|service| service as Arc<dyn Service>)
     }
 }

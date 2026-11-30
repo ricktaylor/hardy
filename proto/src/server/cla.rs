@@ -1,10 +1,12 @@
 use core::num::{NonZeroU32, NonZeroU64};
 
 use hardy_bpa::{
-    cla::{Context, RegistrarExt, Request, Sink, Terms, factory_fn},
+    cla::{ClaInit, Context, Sink, Terms, factory_fn},
     node_ids::NodeIds,
 };
 use hardy_bpv7::eid::NodeId;
+
+use hardy_bpa::bpa::BpaRegistration;
 
 use super::*;
 use proto::cla::*;
@@ -16,6 +18,8 @@ struct Cla {
     node_ids: Arc<NodeIds>,
     terms: Terms,
     proxy: Arc<RpcProxy<Result<BpaToCla, tonic::Status>, ClaToBpa>>,
+    // The opening message's id, answered from `on_register`.
+    msg_id: u32,
 }
 
 impl Cla {
@@ -135,7 +139,30 @@ impl Handler {
 
 #[async_trait]
 impl hardy_bpa::cla::Cla for Cla {
-    async fn unregister(&self) -> hardy_bpa::cla::Result<()> {
+    // Registered: answer the opening message, which hands the far side its
+    // node ids and terms, and start proxying through the handler that
+    // forwards to the sink the BPA handed over.
+    async fn on_register(&self) -> hardy_bpa::cla::Result<()> {
+        let response = RegisterClaResponse {
+            node_ids: Vec::<NodeId>::from(self.node_ids.as_ref())
+                .into_iter()
+                .map(|node_id| node_id.to_string())
+                .collect(),
+            // Absent on the wire = no negotiated cap.
+            max_bundle_size: self.terms.max_bundle_size.map(NonZeroU64::get),
+        };
+        let handler = Handler {
+            sink: self.sink.clone(),
+        };
+        self.proxy.open(
+            self.msg_id,
+            bpa_to_cla::Msg::Register(response),
+            Box::new(handler),
+        );
+        Ok(())
+    }
+
+    async fn on_unregister(&self) -> hardy_bpa::cla::Result<()> {
         self.proxy.shutdown().await;
         Ok(())
     }
@@ -219,7 +246,7 @@ impl ProxyHandler for Handler {
 }
 
 pub struct Service {
-    bpa: Arc<dyn hardy_bpa::cla::Registrar>,
+    bpa: Arc<dyn BpaRegistration>,
     session_tasks: hardy_async::TaskPool,
     channel_size: usize,
 }
@@ -251,7 +278,7 @@ impl cla_server::Cla for Service {
 async fn run_cla_session(
     channel_sender: tokio::sync::mpsc::Sender<Result<BpaToCla, tonic::Status>>,
     channel_receiver: tonic::Streaming<ClaToBpa>,
-    bpa: Arc<dyn hardy_bpa::cla::Registrar>,
+    bpa: Arc<dyn BpaRegistration>,
 ) {
     let (proxy, msg_id, opening) = match RpcProxy::accept(channel_sender, channel_receiver).await {
         Ok(session) => session,
@@ -261,39 +288,20 @@ async fn run_cla_session(
         }
     };
 
-    match register(&*bpa, opening, &proxy).await {
-        Ok(cla) => {
-            let response = RegisterClaResponse {
-                node_ids: Vec::<NodeId>::from(cla.node_ids.as_ref())
-                    .into_iter()
-                    .map(|node_id| node_id.to_string())
-                    .collect(),
-                // Absent on the wire = no negotiated cap.
-                max_bundle_size: cla.terms.max_bundle_size.map(NonZeroU64::get),
-            };
-            let handler = Handler {
-                sink: cla.sink.clone(),
-            };
-            proxy.open(
-                msg_id,
-                bpa_to_cla::Msg::Register(response),
-                Box::new(handler),
-            );
-        }
-        Err(status) => {
-            warn!("CLA registration failed: {status}");
-            proxy.fail(status).await;
-        }
+    if let Err(status) = register(&*bpa, opening, &proxy, msg_id).await {
+        warn!("CLA registration failed: {status}");
+        proxy.fail(status).await;
     }
 }
 
 // Registers the CLA the opening message asks for, built around the proxy
 // the BPA forwards through.
 async fn register(
-    bpa: &dyn hardy_bpa::cla::Registrar,
+    bpa: &dyn BpaRegistration,
     opening: cla_to_bpa::Msg,
     proxy: &Arc<RpcProxy<Result<BpaToCla, tonic::Status>, ClaToBpa>>,
-) -> Result<Arc<Cla>, tonic::Status> {
+    msg_id: u32,
+) -> Result<(), tonic::Status> {
     let cla_to_bpa::Msg::Register(request) = opening else {
         warn!("CLA sent incorrect message: {opening:?}");
         return Err(tonic::Status::internal(format!(
@@ -329,22 +337,25 @@ async fn register(
         declared => declared.and_then(NonZeroU32::new),
     };
 
-    let cla_request = Request {
+    let init = ClaInit {
         address_type,
         lane_count,
         max_bundle_size,
     };
 
+    // The factory outlives this call, so it owns its share of the proxy.
+    let proxy = proxy.clone();
     bpa.register_cla(
         &request.name,
-        factory_fn(cla_request, |cx: Context| {
+        Box::new(factory_fn(init, move |cx: Context| {
             Ok(Arc::new(Cla {
                 sink: cx.sink,
                 node_ids: cx.node_ids,
                 terms: cx.terms,
-                proxy: proxy.clone(),
+                proxy,
+                msg_id,
             }))
-        }),
+        })),
     )
     .await
     .map_err(|e| tonic::Status::from_error(e.into()))
@@ -352,7 +363,7 @@ async fn register(
 
 /// Create a new CLA gRPC service.
 pub fn new_cla_service(
-    bpa: Arc<dyn hardy_bpa::cla::Registrar>,
+    bpa: Arc<dyn BpaRegistration>,
     tasks: &hardy_async::TaskPool,
 ) -> cla_server::ClaServer<Service> {
     cla_server::ClaServer::new(Service {

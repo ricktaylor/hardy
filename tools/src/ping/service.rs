@@ -1,9 +1,10 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
+use hardy_async::TaskPool;
 use hardy_bpa::{
     async_trait,
     service::{self, ServiceContext, ServiceFactory, StatusNotify, service_factory_fn},
@@ -16,6 +17,8 @@ use hardy_bpv7::{
     status_report::{AdministrativeRecord, ReasonCode},
 };
 use hardy_cbor::decode::parse_exact;
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use trace_err::*;
 
 use super::{Command, payload};
@@ -118,6 +121,16 @@ struct SharedState {
     return_journeys: HashMap<Id, Vec<ReturnHop>>,
 }
 
+// What the client's send loop runs with, handed over once, when the BPA
+// registers the service.
+struct Driver {
+    args: Command,
+    tasks: TaskPool,
+    // The summary the loop ends with, or why it stopped early; the
+    // command's exit code is derived from it.
+    done: oneshot::Sender<anyhow::Result<Statistics>>,
+}
+
 pub struct Service {
     // Communication channel back to the BPA, for the service's whole
     // active lifetime.
@@ -129,20 +142,36 @@ pub struct Service {
     semaphore: Option<Arc<tokio::sync::Semaphore>>,
     count: Option<u32>,
     state: Mutex<SharedState>,
+    driver: Mutex<Option<Driver>>,
+    // The service's own handle, so the send loop `on_register` spawns can
+    // outlive the call.
+    me: Weak<Self>,
 }
 
 impl Service {
     // A factory for a ping client that pings the destination `args` names,
-    // from whichever endpoint the BPA settles on.
-    pub fn factory(args: &Command) -> impl ServiceFactory<Component = Self> {
+    // from whichever endpoint the BPA settles on. The client starts
+    // pinging when the BPA registers it, on `tasks`, and reports its
+    // statistics through `done` once it has finished or `tasks` is
+    // cancelled.
+    pub fn factory(
+        args: &Command,
+        tasks: &TaskPool,
+        done: oneshot::Sender<anyhow::Result<Statistics>>,
+    ) -> impl ServiceFactory + use<> {
         let local_node = args.node_id().unwrap();
         let destination = args.destination.clone();
         let lifetime = args.lifetime();
         let quiet = args.quiet;
         let count = args.count;
+        let driver = Driver {
+            args: args.clone(),
+            tasks: tasks.clone(),
+            done,
+        };
 
         service_factory_fn(move |cx: ServiceContext| {
-            Ok(Arc::new(Self {
+            Ok(Arc::new_cyclic(|me| Self {
                 sink: cx.sink,
                 local_node,
                 destination,
@@ -159,8 +188,47 @@ impl Service {
                     resolved: HashSet::new(),
                     return_journeys: HashMap::new(),
                 }),
+                driver: Mutex::new(Some(driver)),
+                me: me.clone(),
             }))
         })
+    }
+
+    // Sends the pings, waits for their responses, and reports the
+    // statistics through the driver's channel.
+    async fn run(&self, args: &Command, cancel_token: &CancellationToken) -> anyhow::Result<()> {
+        for seq_no in 0..args.count.unwrap_or(u32::MAX) {
+            self.send(args, seq_no).await?;
+
+            if tokio::time::timeout(*args.interval, cancel_token.cancelled())
+                .await
+                .is_ok()
+            {
+                // Cancelled
+                break;
+            }
+        }
+
+        // Wait for responses after sending all pings
+        // Default wait time is one interval if not explicitly specified
+        if !cancel_token.is_cancelled() && args.count.is_some() {
+            let wait_time = args.wait.map(|w| *w).unwrap_or_else(|| *args.interval);
+
+            if !args.quiet {
+                eprintln!(
+                    "Waiting up to {} for responses...",
+                    humantime::format_duration(wait_time)
+                );
+            }
+            if tokio::time::timeout(wait_time, self.wait_for_responses(cancel_token))
+                .await
+                .is_err()
+                && !args.quiet
+            {
+                eprintln!("Timeout waiting for responses");
+            }
+        }
+        Ok(())
     }
 
     // Remove entries older than bundle lifetime to prevent unbounded memory growth.
@@ -243,7 +311,7 @@ impl Service {
     }
 
     // Get a copy of the current statistics.
-    pub fn statistics(&self) -> Statistics {
+    fn statistics(&self) -> Statistics {
         self.state
             .lock()
             .trace_expect("Failed to lock state mutex")
@@ -255,7 +323,7 @@ impl Service {
     //
     // Takes the snapshot the caller also derives the exit code from, so that a
     // response arriving mid-teardown cannot make the two disagree.
-    pub fn print_summary(&self, stats: &Statistics) {
+    fn print_summary(&self, stats: &Statistics) {
         let state = self.state.lock().trace_expect("Failed to lock state mutex");
 
         println!();
@@ -358,7 +426,7 @@ impl Service {
         }
     }
 
-    pub async fn send(&self, args: &Command, seq_no: u32) -> anyhow::Result<()> {
+    async fn send(&self, args: &Command, seq_no: u32) -> anyhow::Result<()> {
         let (bundle_bytes, payload_bytes) = payload::build_payload(args, seq_no)?;
 
         if !self.quiet {
@@ -395,7 +463,7 @@ impl Service {
         Ok(())
     }
 
-    pub async fn wait_for_responses(&self, cancel_token: &tokio_util::sync::CancellationToken) {
+    async fn wait_for_responses(&self, cancel_token: &CancellationToken) {
         if let Some(semaphore) = &self.semaphore
             && let Some(count) = self.count
         {
@@ -591,12 +659,45 @@ fn verb(kind: StatusNotify) -> &'static str {
 
 #[async_trait]
 impl service::Service for Service {
+    // Registration starts the client: the send loop runs on the driver's
+    // pool, so it stops with the pool's cancellation token, and the
+    // summary (printed here, where the loop ended) travels back through
+    // the driver's channel.
+    async fn on_register(&self) -> service::Result<()> {
+        let Some(driver) = self
+            .driver
+            .lock()
+            .trace_expect("Failed to lock driver mutex")
+            .take()
+        else {
+            return Ok(());
+        };
+        let Some(client) = self.me.upgrade() else {
+            return Ok(());
+        };
+        let Driver { args, tasks, done } = driver;
+        let cancel_token = tasks.cancel_token().clone();
+        hardy_async::spawn!(tasks, "ping_client", async move {
+            let result = match client.run(&args, &cancel_token).await {
+                Ok(()) => {
+                    let stats = client.statistics();
+                    client.print_summary(&stats);
+                    Ok(stats)
+                }
+                Err(e) => Err(e),
+            };
+            // The command may already have given up on the client
+            let _ = done.send(result);
+        });
+        Ok(())
+    }
+
     // INTERIM BUFFERING: the ping client parses the whole response bundle
     // with a whole-buffer codec, so it assembles the stream in memory via
     // `stream::buffer_stream` before checking the reflected payload. This
     // is a deliberate stepping stone toward the full streaming pipeline;
     // see bpa/docs/streaming_pipeline_design.md.
-    async fn deliver(
+    async fn on_deliver(
         &self,
         _bundle_id: &Id,
         _expiry: time::OffsetDateTime,
@@ -711,7 +812,7 @@ impl service::Service for Service {
         Ok(())
     }
 
-    async fn report_status(
+    async fn on_status_notify(
         &self,
         _bundle_id: &Id,
         _from: &Eid,

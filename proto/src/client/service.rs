@@ -1,6 +1,6 @@
 // `Sink` is this module's own proxy sink, so the BPA's trait of that
 // name is imported anonymously, for its methods alone.
-use hardy_bpa::service::{BoxServiceFactory, Service, ServiceContext, ServiceSink};
+use hardy_bpa::service::{Service, ServiceContext, ServiceFactory, ServiceSink};
 
 use super::*;
 use proto::service::*;
@@ -21,7 +21,7 @@ async fn receive(
     // reaches the service as a one-segment stream.
     let total_len = request.data.len() as u64;
     service
-        .deliver(&bundle_id, expiry, total_len, &mut request.data)
+        .on_deliver(&bundle_id, expiry, total_len, &mut request.data)
         .await
         .map_err(|e| tonic::Status::from_error(e.into()))?;
 
@@ -62,7 +62,7 @@ async fn status_notify(
         .map_err(|e| tonic::Status::invalid_argument(format!("Invalid from EID: {e}")))?;
 
     service
-        .report_status(&bundle_id, &from, kind, reason, timestamp)
+        .on_status_notify(&bundle_id, &from, kind, reason, timestamp)
         .await;
 
     Ok(())
@@ -190,7 +190,7 @@ impl ProxyHandler for Handler {
     async fn on_close(&self) {
         let service = self.service.lock().take();
         if let Some(service) = service
-            && let Err(e) = service.unregister().await
+            && let Err(e) = service.on_unregister().await
         {
             warn!("Service unregister failed: {e}");
         }
@@ -201,11 +201,20 @@ impl ProxyHandler for Handler {
 ///
 /// This connects to the BPA's Service gRPC endpoint and establishes a
 /// bidirectional streaming connection for the service lifecycle.
+// Closing the proxy ends the session, which unregisters the component
+// on the far side.
+#[async_trait]
+impl Session for Sink {
+    async fn close(&self) {
+        self.proxy.shutdown().await;
+    }
+}
+
 pub async fn register_service(
     grpc_addr: String,
     service_id: Option<eid::Service>,
-    factory: BoxServiceFactory<'_>,
-) -> hardy_bpa::service::Result<()> {
+    factory: Box<dyn ServiceFactory>,
+) -> hardy_bpa::service::Result<Arc<dyn Session>> {
     let mut svc_client = service_client::ServiceClient::connect(grpc_addr.clone())
         .await
         .map_err(|e| {
@@ -280,8 +289,8 @@ pub async fn register_service(
     // The service runs against the proxy from here, so a build or
     // registration failure takes the session down with it.
     let registered = async {
-        let service = factory.build(ServiceContext::new(sink.clone(), eid.clone()))?;
-        service.register().await?;
+        let service = Box::new(factory).build(ServiceContext::new(sink.clone(), eid.clone()))?;
+        service.on_register().await?;
         Ok(service)
     }
     .await;
@@ -290,7 +299,7 @@ pub async fn register_service(
         Ok(service) => {
             *session.lock() = Some(service);
             info!("Proxy Service {eid} registered");
-            Ok(())
+            Ok(sink)
         }
         Err(e) => {
             sink.unregister().await;

@@ -29,13 +29,13 @@ The package provides two main components:
 │  ├── server/        - BPA-side gRPC service implementations │
 │  │   ├── cla.rs     - Implements hardy_bpa::cla::{Cla,Sink} │
 │  │   ├── routing.rs - Implements routing::Agent             │
-│  │   ├── service.rs - Implements service::raw::Service      │
-│  │   └── application.rs - Implements service::Service       │
+│  │   ├── service.rs - Implements service::Service           │
+│  │   └── application.rs - Implements service::Application   │
 │  └── client/        - Remote-side proxy implementations     │
 │      ├── cla.rs     - register_cla()                        │
 │      ├── routing.rs - register_routing_agent()              │
-│      ├── service.rs - register_raw_service()                │
-│      └── application.rs - register_service()                │
+│      ├── service.rs - register_service()                    │
+│      └── application.rs - register_application()            │
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -210,9 +210,11 @@ The `.proto` files define the wire format for each interface:
 The `client` module provides Rust implementations of BPA traits that communicate over gRPC:
 
 - `register_cla()` - Connect a CLA implementation to a remote BPA
-- `register_routing_agent()` - Connect a RoutingAgent to a remote BPA
-- `register_application_service()` - Connect an Application to a remote BPA
-- `register_endpoint_service()` - Connect a Service to a remote BPA
+- `register_routing_agent()` - Connect a routing agent to a remote BPA
+- `register_application()` - Connect an Application to a remote BPA
+- `register_service()` - Connect a Service to a remote BPA
+
+Each takes a factory, as the local calls do: `RemoteBpa` implements `BpaRegistration`, so a component attaches to a remote BPA exactly as it does to one in process.
 
 Internal traits abstract over message handling:
 

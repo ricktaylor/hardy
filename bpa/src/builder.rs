@@ -9,17 +9,14 @@ use hardy_eid_patterns::EidPattern;
 use crate::{
     Arc, HashMap,
     bpa::{Bpa, Factories},
-    cla::{self, BoxFactory, Factory},
+    cla::{self, Factory},
     dispatcher::{Config as DispatcherConfig, Dispatcher},
     filter::pack::{FilterPack, chains::FilterChains},
     keys::KeyProvider,
     node_ids::NodeIds,
     policy::FlowControllerFactory,
     routing::{self, Rib},
-    service::{
-        self, ApplicationFactory, BoxApplicationFactory, BoxServiceFactory, ServiceFactory,
-        table::FactoryKind,
-    },
+    service::{self, ApplicationFactory, ServiceFactory, registry::FactoryKind},
     storage::{
         BundleMemStorage, BundleStorage, CachedBundleStorage, MetadataMemStorage, MetadataStorage,
         store::Store,
@@ -49,10 +46,10 @@ pub struct BpaBuilder {
     metadata_storage: Option<Arc<dyn MetadataStorage>>,
     bundle_storage: Option<Arc<dyn BundleStorage>>,
     key_provider: Arc<dyn KeyProvider>,
-    services: Vec<(Option<ServiceId>, FactoryKind<'static>)>,
-    clas: Vec<(String, BoxFactory<'static>)>,
+    services: Vec<(Option<ServiceId>, FactoryKind)>,
+    clas: Vec<(String, Box<dyn Factory>)>,
     cla_policies: HashMap<String, Arc<dyn FlowControllerFactory>>,
-    routing_agents: Vec<(String, routing::BoxFactory<'static>)>,
+    routing_agents: Vec<(String, Box<dyn routing::Factory>)>,
     service_priority: u32,
     filter_packs: Vec<FilterPack>,
     primary_block_integrity: bool,
@@ -168,21 +165,13 @@ impl BpaBuilder {
     /// Declares a CLA, registered at
     /// [`Bpa::start`](crate::bpa::Bpa::start).
     ///
-    /// The BPA settles the factory's [`Request`](crate::cla::Request)
+    /// The BPA settles the factory's [`ClaInit`](crate::cla::ClaInit)
     /// against its own configuration and builds the CLA from the
     /// [`Terms`](crate::cla::Terms). A name already declared, or a CLA
     /// that cannot run, fails `start` rather than this call, so
     /// declaration stays chainable.
-    pub fn cla<F: Factory + 'static>(self, name: impl Into<String>, factory: F) -> Self {
-        self.cla_boxed(name, BoxFactory::new(factory))
-    }
-
-    /// Declares a CLA from an erased factory, for an embedder choosing
-    /// among factory types of its own.
-    ///
-    /// [`cla`](Self::cla) is the typed door, and erases for the caller.
-    pub fn cla_boxed(mut self, name: impl Into<String>, factory: BoxFactory<'static>) -> Self {
-        self.clas.push((name.into(), factory));
+    pub fn cla<F: Factory + 'static>(mut self, name: impl Into<String>, factory: F) -> Self {
+        self.clas.push((name.into(), Box::new(factory)));
         self
     }
 
@@ -214,10 +203,8 @@ impl BpaBuilder {
         id: Option<ServiceId>,
         factory: F,
     ) -> Self {
-        self.services.push((
-            id,
-            FactoryKind::Application(BoxApplicationFactory::new(factory)),
-        ));
+        self.services
+            .push((id, FactoryKind::Application(Box::new(factory))));
         self
     }
 
@@ -229,7 +216,7 @@ impl BpaBuilder {
         factory: F,
     ) -> Self {
         self.services
-            .push((id, FactoryKind::Service(BoxServiceFactory::new(factory))));
+            .push((id, FactoryKind::Service(Box::new(factory))));
         self
     }
 
@@ -240,24 +227,11 @@ impl BpaBuilder {
     /// A name already declared, or an agent that cannot run, fails
     /// `start` rather than this call, so declaration stays chainable.
     pub fn routing_agent<F: routing::Factory + 'static>(
-        self,
+        mut self,
         name: impl Into<String>,
         factory: F,
     ) -> Self {
-        self.routing_agent_boxed(name, routing::BoxFactory::new(factory))
-    }
-
-    /// Declares a routing agent from an erased factory, for an embedder
-    /// choosing among factory types of its own.
-    ///
-    /// [`routing_agent`](Self::routing_agent) is the typed door, and
-    /// erases for the caller.
-    pub fn routing_agent_boxed(
-        mut self,
-        name: impl Into<String>,
-        factory: routing::BoxFactory<'static>,
-    ) -> Self {
-        self.routing_agents.push((name.into(), factory));
+        self.routing_agents.push((name.into(), Box::new(factory)));
         self
     }
 
@@ -367,8 +341,9 @@ impl BpaBuilder {
         // from one that registers while the BPA runs, so it waits for
         // the same door, which `Bpa::start` opens once the store is
         // quiescent.
-        let services = service::table::Table::new(node_ids.clone(), &dispatcher, rib.clone());
-        let clas = cla::table::Table::new(
+        let services =
+            service::registry::ServiceRegistry::new(node_ids.clone(), &dispatcher, rib.clone());
+        let clas = cla::registry::ClaRegistry::new(
             node_ids.clone(),
             &dispatcher,
             rib.clone(),
@@ -376,7 +351,7 @@ impl BpaBuilder {
             self.poll_channel_depth.into(),
             self.cla_policies,
         );
-        let agents = routing::agent::table::Table::new(node_ids, rib.clone());
+        let agents = routing::agent::registry::AgentRegistry::new(node_ids, rib.clone());
 
         // TODO: Dispatcher and the CLA table still reference each other:
         // the table holds the dispatcher, and the dispatcher late-binds the

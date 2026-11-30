@@ -17,9 +17,9 @@ use std::{
 
 use hardy_bpa::{
     Bytes, async_trait,
-    bpa::Bpa,
+    bpa::{Bpa, BpaRegistration as _},
     bundle::{Bundle, BundleMetadata, BundleStatus},
-    cla::{self, Context, Factory, RegistrarExt, Request, factory_fn},
+    cla::{self, ClaInit, Context, Factory, factory_fn},
     node_ids::NodeIds,
     storage::{self, MetadataMemStorage, MetadataStorage},
     stream::{Receiver, Segment, Sender},
@@ -30,6 +30,10 @@ use hardy_bpv7::{
     creation_timestamp::CreationTimestamp,
     eid::{Eid, IpnNodeId, NodeId},
 };
+
+mod common;
+
+use common::Registered;
 
 // ---------------------------------------------------------------------------
 // A metadata store that gates the unregister sweeps and one queue entry
@@ -232,20 +236,20 @@ struct StallCla {
 }
 
 impl StallCla {
-    fn factory() -> (
-        impl Factory<Component = Self>,
-        flume::Receiver<Id>,
-        flume::Sender<()>,
-    ) {
+    fn factory(
+        registered: Arc<Registered<Self>>,
+    ) -> (impl Factory, flume::Receiver<Id>, flume::Sender<()>) {
         let (forward_entered_tx, forward_entered_rx) = flume::unbounded();
         let (forward_release_tx, forward_release_rx) = flume::unbounded();
         (
-            factory_fn(Request::default(), |cx: Context| {
-                Ok(Arc::new(Self {
+            factory_fn(ClaInit::default(), move |cx: Context| {
+                let cla = Arc::new(Self {
                     sink: cx.sink,
                     forward_entered_tx,
                     forward_release_rx,
-                }))
+                });
+                registered.set(&cla);
+                Ok(cla)
             }),
             forward_entered_rx,
             forward_release_tx,
@@ -275,9 +279,11 @@ struct IngressCla {
 }
 
 impl IngressCla {
-    fn factory() -> impl Factory<Component = Self> {
-        factory_fn(Request::default(), |cx: Context| {
-            Ok(Arc::new(Self { sink: cx.sink }))
+    fn factory(registered: Arc<Registered<Self>>) -> impl Factory {
+        factory_fn(ClaInit::default(), move |cx: Context| {
+            let cla = Arc::new(Self { sink: cx.sink });
+            registered.set(&cla);
+            Ok(cla)
         })
     }
 }
@@ -334,10 +340,12 @@ async fn racing_forward_is_not_stranded_by_unregister() {
         .metadata_storage(metadata_store.clone())
         .poll_channel_depth(NonZeroUsize::new(1).unwrap())
         .build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (cla, forward_entered_rx, forward_release_tx) = StallCla::factory();
-    let cla = bpa.register_cla("stall", cla).await.unwrap();
+    let registered_stall = Registered::empty();
+    let (cla, forward_entered_rx, forward_release_tx) = StallCla::factory(registered_stall.clone());
+    bpa.register_cla("stall", Box::new(cla)).await.unwrap();
+    let cla = registered_stall.get();
     cla.sink
         .add_peer(
             cla::Address::Private("peer".as_bytes().into()),
@@ -349,8 +357,14 @@ async fn racing_forward_is_not_stranded_by_unregister() {
         .await
         .unwrap();
 
-    let ingress = IngressCla::factory();
-    let ingress = bpa.register_cla("ingress", ingress).await.unwrap();
+    let registered_ingress = Registered::empty();
+    bpa.register_cla(
+        "ingress",
+        Box::new(IngressCla::factory(registered_ingress.clone())),
+    )
+    .await
+    .unwrap();
+    let ingress = registered_ingress.get();
 
     // Bundle A occupies the egress consumer: it is claimed out of the queue
     // and parked inside the CLA's forward.

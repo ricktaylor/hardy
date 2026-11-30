@@ -2,7 +2,7 @@
 // name is imported anonymously, for its methods alone.
 use hardy_bpa::{
     node_ids::NodeIds,
-    routing::{Agent, BoxFactory, Context, Sink as _},
+    routing::{Agent, Context, Factory, Sink as _},
 };
 
 use super::*;
@@ -97,7 +97,7 @@ impl ProxyHandler for Handler {
     async fn on_close(&self) {
         let agent = self.agent.lock().take();
         if let Some(agent) = agent
-            && let Err(e) = agent.unregister().await
+            && let Err(e) = agent.on_unregister().await
         {
             warn!("Routing agent unregister failed: {e}");
         }
@@ -108,11 +108,20 @@ impl ProxyHandler for Handler {
 ///
 /// This connects to the BPA's RoutingAgent gRPC endpoint and establishes
 /// a bidirectional streaming connection for the agent lifecycle.
+// Closing the proxy ends the session, which unregisters the component
+// on the far side.
+#[async_trait]
+impl Session for Sink {
+    async fn close(&self) {
+        self.proxy.shutdown().await;
+    }
+}
+
 pub async fn register_routing_agent(
     grpc_addr: String,
     name: &str,
-    factory: BoxFactory<'_>,
-) -> hardy_bpa::routing::Result<()> {
+    factory: Box<dyn Factory>,
+) -> hardy_bpa::routing::Result<Arc<dyn Session>> {
     let mut client = routing_agent_client::RoutingAgentClient::connect(grpc_addr.clone())
         .await
         .map_err(|e| {
@@ -187,8 +196,8 @@ pub async fn register_routing_agent(
     // The agent runs against the proxy from here, so a build or
     // registration failure takes the session down with it.
     let registered = async {
-        let agent = factory.build(Context::new(sink.clone(), Arc::new(node_ids)))?;
-        agent.register().await?;
+        let agent = Box::new(factory).build(Context::new(sink.clone(), Arc::new(node_ids)))?;
+        agent.on_register().await?;
         Ok(agent)
     }
     .await;
@@ -197,7 +206,7 @@ pub async fn register_routing_agent(
         Ok(agent) => {
             *session.lock() = Some(agent);
             info!("Proxy routing agent {name} registered");
-            Ok(())
+            Ok(sink)
         }
         Err(e) => {
             sink.unregister().await;
@@ -252,9 +261,7 @@ mod tests {
     }
 
     impl MockRoutingAgent {
-        fn factory(
-            lifecycle: Arc<Lifecycle>,
-        ) -> impl hardy_bpa::routing::Factory<Component = Self> {
+        fn factory(lifecycle: Arc<Lifecycle>) -> impl hardy_bpa::routing::Factory {
             hardy_bpa::routing::factory_fn(move |cx: Context| {
                 Ok(Arc::new(Self {
                     lifecycle,
@@ -266,12 +273,12 @@ mod tests {
 
     #[async_trait]
     impl Agent for MockRoutingAgent {
-        async fn register(&self) -> hardy_bpa::routing::Result<()> {
+        async fn on_register(&self) -> hardy_bpa::routing::Result<()> {
             self.lifecycle.registered.store(true, Ordering::Relaxed);
             Ok(())
         }
 
-        async fn unregister(&self) -> hardy_bpa::routing::Result<()> {
+        async fn on_unregister(&self) -> hardy_bpa::routing::Result<()> {
             self.lifecycle.unregisters.fetch_add(1, Ordering::Relaxed);
             self.lifecycle.unregistered.notify_waiters();
             Ok(())
@@ -452,7 +459,7 @@ mod tests {
         let result = register_routing_agent(
             grpc_addr,
             "test-agent",
-            BoxFactory::new(MockRoutingAgent::factory(lifecycle.clone())),
+            Box::new(MockRoutingAgent::factory(lifecycle.clone())),
         )
         .await;
 
@@ -484,7 +491,7 @@ mod tests {
         let result = register_routing_agent(
             grpc_addr,
             "test-agent",
-            BoxFactory::new(MockRoutingAgent::factory(lifecycle.clone())),
+            Box::new(MockRoutingAgent::factory(lifecycle.clone())),
         )
         .await;
 
@@ -521,7 +528,7 @@ mod tests {
         let result = register_routing_agent(
             grpc_addr,
             "test-agent",
-            BoxFactory::new(MockRoutingAgent::factory(lifecycle.clone())),
+            Box::new(MockRoutingAgent::factory(lifecycle.clone())),
         )
         .await;
 

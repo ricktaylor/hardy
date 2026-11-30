@@ -7,7 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Changed
-- A file larger than the size cap negotiated at registration (when one exists, via the new `Cla::on_register` cap) is skipped with a warning instead of being read and offered to a certain rejection; the file is the operator's to clean up.
+- **BREAKING:** `Cla::factory(&Config)` is how a file CLA now reaches a BPA: it resolves the configuration into a factory — canonicalizing the outbox and every peer inbox against the current directory and creating whichever are missing, so a path that is not UTF-8 or cannot be created is reported here rather than at the first file operation — and that factory is what `register_cla` takes, leaving the BPA to build and own the CLA. The CLA is whole the moment it exists: the sink it dispatches through and the size cap the BPA settled arrive together in the `cla::Context` it is built from and are kept as ordinary fields, with nothing filled in afterwards. Announcing each configured inbox directory as a peer and installing the outbox watcher moved to `on_register`, which runs as soon as the BPA has the CLA, so a peer the BPA refuses fails the registration rather than leaving a half-attached CLA behind.
+- A file larger than the size cap negotiated at registration (when one exists: the `cla::Terms::max_bundle_size` the CLA is built against) is skipped with a warning instead of being read and offered to a certain rejection; the file is the operator's to clean up.
 - Adapted to the `hardy-bpa` deferred transfer-outcome CLA contract (new `Cla::forward` signature). Behaviour is unchanged: forwards remain terminal.
 
 ### Fixed

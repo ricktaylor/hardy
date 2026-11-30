@@ -1,10 +1,11 @@
-//! [`Tcpclv4Builder`]: the fluent constructor for a [`Tcpclv4`].
+//! [`Tcpclv4Builder`]: the fluent constructor for a [`Tcpclv4`], and the
+//! [`Tcpclv4Factory`] it produces.
 
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener};
 use std::sync::Arc;
 
-use hardy_bpa::cla::{AddressType, Context, Factory, Request, factory_fn};
+use hardy_bpa::cla::{self, AddressType, Cla, ClaInit, Context, Factory};
 use tracing::{debug, warn};
 
 use crate::{
@@ -12,7 +13,7 @@ use crate::{
     error::{Error, Result},
     otel_metrics,
     tcpclv4::Settings,
-    tls::TlsBuilder,
+    tls::{Tls, TlsBuilder},
 };
 
 /// Builder for a [`Tcpclv4`]. Obtain one from
@@ -22,6 +23,7 @@ use crate::{
 #[must_use = "a Tcpclv4Builder does nothing unless `build()` is called"]
 pub struct Tcpclv4Builder {
     listeners: Vec<SocketAddr>,
+    peers: Vec<String>,
     segment_mru: NonZeroU64,
     transfer_mru: NonZeroU64,
     max_idle_connections: usize,
@@ -50,6 +52,7 @@ impl Tcpclv4Builder {
     pub(crate) fn new() -> Self {
         Self {
             listeners: Vec::new(),
+            peers: Vec::new(),
             segment_mru: Self::DEFAULT_SEGMENT_MRU,
             transfer_mru: Self::DEFAULT_TRANSFER_MRU,
             max_idle_connections: Self::DEFAULT_MAX_IDLE_CONNECTIONS,
@@ -72,6 +75,14 @@ impl Tcpclv4Builder {
     /// Adds a passive listening element on the IANA-registered TCPCL address, `[::]:4556` on all interfaces (RFC 9174 Section 4.1).
     pub fn listen_default(self) -> Self {
         self.listen(Self::REGISTERED_LISTEN_ADDRESS)
+    }
+
+    /// Adds a peer the entity dials once a BPA has registered it (RFC 9174 Section 3): a `host:port` resolved when dialed.
+    ///
+    /// The entity keeps dialing a peer it cannot resolve or reach until a session is established or it is unregistered, so a peer that is not up yet is not an error. Chain this once per peer.
+    pub fn peer(mut self, peer: impl Into<String>) -> Self {
+        self.peers.push(peer.into());
+        self
     }
 
     /// Largest acceptable single-segment payload advertised in SESS_INIT, in bytes (RFC 9174 Section 4.6).
@@ -155,14 +166,12 @@ impl Tcpclv4Builder {
     /// Loads the TLS material, binds the listeners, and assembles the factory a BPA builds the [`Tcpclv4`] from.
     ///
     /// The transport is opened here, never inside the factory: a socket
-    /// that cannot be bound fails before the BPA is involved. A caller
-    /// that owns the entity itself, rather than handing it over, mints a
-    /// [`Context`] and calls [`Factory::build`] on the result.
+    /// that cannot be bound fails before the BPA is involved.
     ///
     /// # Errors
     ///
-    /// Returns an [`enum@Error`] when the TLS material fails to load, when a listener socket cannot be bound, or when listeners are combined with an identity-less required-TLS policy; a dial-only plaintext build cannot fail.
-    pub fn build(self) -> Result<impl Factory<Component = Tcpclv4>> {
+    /// Returns an [`enum@Error`] when the TLS material fails to load, when a listener socket cannot be bound, or when listeners are configured under a required-TLS policy without an identity to serve.
+    pub fn build(self) -> Result<Tcpclv4Factory> {
         // Register metric descriptions with the global recorder
         otel_metrics::init();
 
@@ -195,27 +204,56 @@ impl Tcpclv4Builder {
             listeners.push(listener);
         }
 
-        let settings = Settings {
-            contact_timeout: self.contact_timeout,
-            keepalive_interval: self.keepalive_interval,
-            connection_rate_limit: self.connection_rate_limit,
-            segment_mru: self.segment_mru,
-            transfer_mru: self.transfer_mru,
-            max_idle_connections: self.max_idle_connections,
-            max_outstanding_transfers: self.max_outstanding_transfers,
-        };
+        Ok(Tcpclv4Factory {
+            settings: Settings {
+                peers: self.peers,
+                contact_timeout: self.contact_timeout,
+                keepalive_interval: self.keepalive_interval,
+                connection_rate_limit: self.connection_rate_limit,
+                segment_mru: self.segment_mru,
+                transfer_mru: self.transfer_mru,
+                max_idle_connections: self.max_idle_connections,
+                max_outstanding_transfers: self.max_outstanding_transfers,
+            },
+            listeners,
+            tls,
+        })
+    }
+}
 
-        // The configured transfer MRU is this entity's receive limit; the
-        // BPA folds it with its own and settles the effective cap.
-        let request = Request {
+/// The factory [`Tcpclv4Builder::build`] returns: the validated settings,
+/// the bound listeners and the loaded TLS material, waiting for the
+/// context a BPA settles.
+///
+/// A BPA builds the entity through [`Factory`]. A caller that owns the
+/// entity itself, rather than handing it over, mints a [`Context`] and
+/// calls [`build`](Self::build).
+pub struct Tcpclv4Factory {
+    settings: Settings,
+    listeners: Vec<TcpListener>,
+    tls: Option<Arc<Tls>>,
+}
+
+impl Tcpclv4Factory {
+    /// Builds the entity under the terms `cx` carries.
+    pub fn build(self, cx: Context) -> Arc<Tcpclv4> {
+        Tcpclv4::new(self.settings, self.listeners, self.tls, cx)
+    }
+}
+
+impl Factory for Tcpclv4Factory {
+    // The configured transfer MRU is this entity's receive limit; the BPA
+    // folds it with its own and settles the effective cap.
+    fn init(&self) -> ClaInit {
+        ClaInit {
             address_type: Some(AddressType::Tcp),
-            max_bundle_size: Some(self.transfer_mru),
+            max_bundle_size: Some(self.settings.transfer_mru),
             ..Default::default()
-        };
+        }
+    }
 
-        Ok(factory_fn(request, move |cx: Context| {
-            Ok(Tcpclv4::new(settings, listeners, tls, cx))
-        }))
+    fn build(self: Box<Self>, cx: Context) -> cla::Result<Arc<dyn Cla>> {
+        Ok((*self).build(cx))
     }
 }
 

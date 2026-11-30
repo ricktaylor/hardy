@@ -5,7 +5,7 @@ use tracing::{error, info};
 // `routing::Agent` and `routing::Sink` are the traits this module's
 // table and `Sink` are built around, so both names are taken here; the
 // two traits stay module-qualified at their few use sites.
-use super::{BoxFactory, Context};
+use super::{Context, Factory};
 use crate::{
     Arc, HashMap, Weak, async_trait,
     hash_map::Entry,
@@ -48,13 +48,13 @@ impl Slot {
 
 /// The routing agents of one BPA: the only place an agent is built, and
 /// the authority on which ones are live.
-pub struct Table {
+pub struct AgentRegistry {
     node_ids: Arc<NodeIds>,
     rib: Arc<Rib>,
     agents: Mutex<HashMap<String, Slot>>,
 }
 
-impl Table {
+impl AgentRegistry {
     /// The empty table of one BPA.
     ///
     /// Every agent it ever holds arrives through
@@ -76,7 +76,7 @@ impl Table {
     /// runs outside the lock, against a reservation of the name. No one
     /// else can claim the name while the factory runs, and no one can
     /// reach an agent that is still being built.
-    pub async fn register(self: &Arc<Self>, name: &str, factory: BoxFactory<'_>) -> Result<()> {
+    pub async fn register(self: &Arc<Self>, name: &str, factory: Box<dyn Factory>) -> Result<()> {
         let reservation = self.reserve(name)?;
 
         // A build that fails drops the reservation, which releases the
@@ -93,7 +93,7 @@ impl Table {
         metrics::gauge!("bpa.routing.agents").increment(1.0);
         info!("Attached routing agent: {name}");
 
-        if let Err(e) = agent.register().await {
+        if let Err(e) = agent.on_register().await {
             self.unregister(name).await;
             return Err(e);
         }
@@ -126,7 +126,7 @@ impl Table {
             }
         };
 
-        if let Err(e) = agent.unregister().await {
+        if let Err(e) = agent.on_unregister().await {
             error!("Routing agent {name} failed to shut down cleanly: {e}");
         }
 
@@ -199,7 +199,7 @@ impl Table {
 // The gauge counts what the table holds: `unregister` takes agents out
 // one at a time, and dropping the table takes whatever is left, which
 // is how a BPA dropped without a shutdown is accounted for.
-impl Drop for Table {
+impl Drop for AgentRegistry {
     fn drop(&mut self) {
         let attached = self
             .agents
@@ -217,7 +217,7 @@ impl Drop for Table {
 // runs and given up when the registration ends, whichever way it ends.
 #[must_use = "an unused reservation releases its name immediately"]
 struct Reservation<'a> {
-    table: &'a Table,
+    table: &'a AgentRegistry,
     name: &'a str,
     claimed: bool,
 }
@@ -256,12 +256,12 @@ impl Drop for Reservation<'_> {
 // resolution is the condition the trait already names,
 // `Error::Disconnected`.
 struct Sink {
-    table: Weak<Table>,
+    table: Weak<AgentRegistry>,
     name: Arc<str>,
 }
 
 impl Sink {
-    fn resolve(&self) -> Result<Arc<Table>> {
+    fn resolve(&self) -> Result<Arc<AgentRegistry>> {
         let table = self.table.upgrade().ok_or(Error::Disconnected)?;
         if table.is_attached(&self.name) {
             Ok(table)
@@ -312,13 +312,13 @@ mod tests {
     use hardy_bpv7::eid::IpnNodeId;
     use hardy_eid_patterns::EidPattern;
 
-    use super::{Rib, Table};
+    use super::{AgentRegistry, Rib};
     use crate::{
         Arc,
+        bpa::tests::Registered,
         node_ids::NodeIds,
         routing::{
-            Agent, BoxFactory, Context, Error, Factory, Result, RouteAction, Sink, action::Action,
-            factory_fn,
+            Agent, Context, Error, Factory, Result, RouteAction, Sink, action::Action, factory_fn,
         },
         storage::{BundleMemStorage, MetadataMemStorage, store::Store},
     };
@@ -331,14 +331,18 @@ mod tests {
     }
 
     impl TestAgent {
-        fn factory() -> impl Factory<Component = Self> {
-            factory_fn(|cx: Context| Ok(Arc::new(Self { sink: cx.sink })))
+        fn factory(registered: Arc<Registered<Self>>) -> impl Factory {
+            factory_fn(move |cx: Context| {
+                let agent = Arc::new(Self { sink: cx.sink });
+                registered.set(&agent);
+                Ok(agent)
+            })
         }
     }
 
     impl Agent for TestAgent {}
 
-    fn make_table() -> (Arc<Rib>, Arc<Table>) {
+    fn make_table() -> (Arc<Rib>, Arc<AgentRegistry>) {
         let node_ids = Arc::new(NodeIds {
             ipn: Some(IpnNodeId {
                 allocator_id: 0,
@@ -352,21 +356,18 @@ mod tests {
             Arc::new(BundleMemStorage::new(None, None)),
         ));
         let rib = Arc::new(Rib::new(node_ids.clone(), store, 1));
-        let table = Table::new(node_ids, rib.clone());
+        let table = AgentRegistry::new(node_ids, rib.clone());
         (rib, table)
     }
 
     // Registers an agent and hands back the component the table now owns.
-    async fn register(table: &Arc<Table>, name: &str) -> Arc<TestAgent> {
-        let mut agent = None;
+    async fn register(table: &Arc<AgentRegistry>, name: &str) -> Arc<TestAgent> {
+        let registered = Registered::empty();
         table
-            .register(
-                name,
-                BoxFactory::capturing(TestAgent::factory(), &mut agent),
-            )
+            .register(name, Box::new(TestAgent::factory(registered.clone())))
             .await
             .expect("Registration should succeed");
-        agent.expect("Registration builds the factory")
+        registered.get()
     }
 
     // A name is exclusive: the second agent to claim one is refused.
@@ -376,7 +377,10 @@ mod tests {
         register(&table, "test-agent").await;
 
         let Err(err) = table
-            .register("test-agent", BoxFactory::new(TestAgent::factory()))
+            .register(
+                "test-agent",
+                Box::new(TestAgent::factory(Registered::empty())),
+            )
             .await
         else {
             panic!("A second agent claiming the name should be refused");
@@ -398,7 +402,7 @@ mod tests {
         table
             .register(
                 "probe",
-                BoxFactory::new(factory_fn(move |cx: Context| {
+                Box::new(factory_fn(move |cx: Context| {
                     let table = probe.upgrade().expect("The table outlives the build");
                     assert!(
                         table.agents.try_lock().is_some(),
@@ -425,7 +429,7 @@ mod tests {
         let Err(err) = table
             .register(
                 "flaky",
-                BoxFactory::new(factory_fn(|_cx: Context| -> Result<Arc<TestAgent>> {
+                Box::new(factory_fn(|_cx: Context| -> Result<Arc<TestAgent>> {
                     Err(Error::Internal("The factory refused".into()))
                 })),
             )

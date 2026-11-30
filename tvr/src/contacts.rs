@@ -1,7 +1,16 @@
-use crate::scheduler::SchedulerHandle;
-use hardy_bpa::routing::{Agent, Context, Factory, RouteAction, Sink, factory_fn};
-use std::sync::Arc;
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Weak},
+};
+
+use hardy_async::{TaskPool, async_trait, sync::spin::Mutex};
+use hardy_bpa::routing::{self, Agent, Context, Factory, RouteAction, Sink, factory_fn};
 use tracing::info;
+
+use crate::{
+    scheduler::{SchedulerHandle, SchedulerReceiver},
+    server,
+};
 
 // A scheduled contact — the canonical internal representation used by
 // both the file parser and gRPC session service.
@@ -41,27 +50,49 @@ pub enum Schedule {
     },
 }
 
+// What the agent starts once a BPA has registered it: the scheduler the
+// contacts flow through, and the gRPC server the sessions arrive on.
+// Taken by the first `on_register`.
+struct Driver {
+    receiver: SchedulerReceiver,
+    grpc_listen: SocketAddr,
+    tasks: TaskPool,
+}
+
 // The TVR routing agent. Manages the RIB and projects active contacts
 // into the BPA's FIB via the routing sink.
 pub struct TvrAgent {
     default_priority: u32,
     scheduler: SchedulerHandle,
     sink: Arc<dyn Sink>,
+    driver: Mutex<Option<Driver>>,
+    // The agent's own handle, for the gRPC server it hands itself to.
+    me: Weak<Self>,
 }
 
 impl TvrAgent {
-    // Builds the TVR agent with the given default contact priority and a
-    // handle to the scheduler.
+    // Builds the TVR agent with the given default contact priority, the
+    // two ends of the scheduler channel, the address its gRPC server
+    // listens on, and the pool both run on.
     pub fn factory(
         default_priority: u32,
         scheduler: SchedulerHandle,
-    ) -> impl Factory<Component = Self> {
+        receiver: SchedulerReceiver,
+        grpc_listen: SocketAddr,
+        tasks: TaskPool,
+    ) -> impl Factory {
         factory_fn(move |cx: Context| {
             info!("TVR agent registered with a BPA running as {}", cx.node_ids);
-            Ok(Arc::new(Self {
+            Ok(Arc::new_cyclic(|me| Self {
                 default_priority,
                 scheduler,
                 sink: cx.sink,
+                driver: Mutex::new(Some(Driver {
+                    receiver,
+                    grpc_listen,
+                    tasks,
+                })),
+                me: me.clone(),
             }))
         })
     }
@@ -75,16 +106,21 @@ impl TvrAgent {
     pub fn scheduler(&self) -> &SchedulerHandle {
         &self.scheduler
     }
-
-    // The channel the agent projects its active contacts through.
-    pub fn sink(&self) -> &Arc<dyn Sink> {
-        &self.sink
-    }
-
-    // Explicitly unregister from the BPA.
-    pub async fn unregister(&self) {
-        self.sink.unregister().await;
-    }
 }
 
-impl Agent for TvrAgent {}
+#[async_trait]
+impl Agent for TvrAgent {
+    async fn on_register(&self) -> routing::Result<()> {
+        let Some(driver) = self.driver.lock().take() else {
+            return Ok(());
+        };
+        let me = self
+            .me
+            .upgrade()
+            .expect("the registration holds the agent across this call");
+
+        crate::scheduler::start(driver.receiver, self.sink.clone(), &driver.tasks);
+        server::start(driver.grpc_listen, &me, &driver.tasks).await;
+        Ok(())
+    }
+}

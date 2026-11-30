@@ -11,10 +11,11 @@ use hardy_async::async_trait;
 use hardy_async::sync::spin::Mutex;
 use hardy_bpa::node_ids::NodeIds;
 use hardy_bpa::{
+    bpa::BpaRegistration,
     cla, routing,
     service::{
-        self, Application, ApplicationContext, BoxApplicationFactory, BoxServiceFactory, Service,
-        ServiceContext,
+        self, Application, ApplicationContext, ApplicationFactory, Service, ServiceContext,
+        ServiceFactory,
     },
 };
 // `eid::Service` is the service number inside an EID, not the service
@@ -24,6 +25,34 @@ use hardy_bpv7::eid::{Eid, NodeId, Service as ServiceId};
 use sinks::*;
 use std::collections::HashSet;
 use std::sync::Arc;
+
+// ── Registered component ──────────────────────�
+
+/// The component a factory built during registration.
+///
+/// A registration call answers with nothing, so the factory records what
+/// it built here and the test drives the component through this slot.
+pub struct Registered<T>(Mutex<Option<Arc<T>>>);
+
+impl<T> Registered<T> {
+    /// A slot for the component a registration is about to build.
+    pub fn empty() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(None)))
+    }
+
+    /// Records the component the factory just built.
+    pub fn set(&self, component: &Arc<T>) {
+        *self.0.lock() = Some(component.clone());
+    }
+
+    /// The component the registration built.
+    pub fn get(&self) -> Arc<T> {
+        self.0
+            .lock()
+            .clone()
+            .expect("the registration built the component")
+    }
+}
 
 // ── Mock BPA ──────────────────────────────────────────────────────────
 
@@ -35,9 +64,9 @@ pub struct MockBpa {
     node_ids: Arc<NodeIds>,
     /// This BPA's own receive limit, folded into the terms it settles.
     max_bundle_size: Option<NonZeroU64>,
-    /// What the last `register_cla_boxed` asked for.
-    pub declared_request: Mutex<Option<cla::Request>>,
-    /// The terms the last `register_cla_boxed` settled on.
+    /// What the last `register_cla` declared.
+    pub declared_init: Mutex<Option<cla::ClaInit>>,
+    /// The terms the last `register_cla` settled on.
     pub settled_terms: Mutex<Option<cla::Terms>>,
     /// The routing agent names already taken, so a second
     /// registration under one of them is refused as a real BPA
@@ -58,7 +87,7 @@ impl MockBpa {
         Self {
             node_ids: Arc::new(node_ids),
             max_bundle_size: None,
-            declared_request: Mutex::new(None),
+            declared_init: Mutex::new(None),
             settled_terms: Mutex::new(None),
             routing_names: Mutex::new(HashSet::new()),
             last_routing_sink: Mutex::new(None),
@@ -82,10 +111,10 @@ impl MockBpa {
     // Settles a request as the BPA does: the smaller receive limit wins,
     // a side that declared none defers to the other, and the lane count
     // passes through as asked.
-    fn negotiate(&self, request: &cla::Request) -> cla::Terms {
+    fn negotiate(&self, init: &cla::ClaInit) -> cla::Terms {
         cla::Terms {
-            lane_count: request.lane_count,
-            max_bundle_size: match (self.max_bundle_size, request.max_bundle_size) {
+            lane_count: init.lane_count,
+            max_bundle_size: match (self.max_bundle_size, init.max_bundle_size) {
                 (Some(bpa), Some(cla)) => Some(bpa.min(cla)),
                 (bpa, cla) => bpa.or(cla),
             },
@@ -98,76 +127,68 @@ impl MockBpa {
         let agent = self.last_routing_agent.lock().take();
         if let Some(agent) = agent {
             agent
-                .unregister()
+                .on_unregister()
                 .await
                 .expect("the agent unregisters cleanly");
         }
         let cla = self.last_cla.lock().take();
         if let Some(cla) = cla {
-            cla.unregister().await.expect("the CLA unregisters cleanly");
+            cla.on_unregister()
+                .await
+                .expect("the CLA unregisters cleanly");
         }
     }
 }
 
 #[async_trait]
-impl cla::Registrar for MockBpa {
-    async fn register_cla_boxed(
-        &self,
-        _name: &str,
-        factory: cla::BoxFactory<'_>,
-    ) -> cla::Result<()> {
-        let request = factory.request();
-        let terms = self.negotiate(&request);
-        *self.declared_request.lock() = Some(request);
+impl BpaRegistration for MockBpa {
+    async fn register_cla(&self, _name: &str, factory: Box<dyn cla::Factory>) -> cla::Result<()> {
+        let init = factory.init();
+        let terms = self.negotiate(&init);
+        *self.declared_init.lock() = Some(init);
         *self.settled_terms.lock() = Some(terms);
 
         let sink = Arc::new(MockClaSink::new());
         *self.last_cla_sink.lock() = Some(sink.clone());
 
-        let cla = factory.build(cla::Context::new(sink, self.node_ids.clone(), terms))?;
-        cla.register().await?;
+        let cla = Box::new(factory).build(cla::Context::new(sink, self.node_ids.clone(), terms))?;
+        cla.on_register().await?;
         *self.last_cla.lock() = Some(cla);
         Ok(())
     }
-}
 
-#[async_trait]
-impl service::Registrar for MockBpa {
-    async fn register_service_boxed(
+    async fn register_application(
         &self,
         _id: Option<ServiceId>,
-        factory: BoxServiceFactory<'_>,
-    ) -> service::Result<()> {
-        let endpoint: Eid = "ipn:1.42".parse().unwrap();
-        let sink = Arc::new(MockServiceSink::new());
-
-        let service = factory.build(ServiceContext::new(sink, endpoint))?;
-        service.register().await?;
-        *self.last_service.lock() = Some(service);
-        Ok(())
-    }
-
-    async fn register_application_boxed(
-        &self,
-        _id: Option<ServiceId>,
-        factory: BoxApplicationFactory<'_>,
+        factory: Box<dyn ApplicationFactory>,
     ) -> service::Result<()> {
         let endpoint: Eid = "ipn:1.42".parse().unwrap();
         let sink = Arc::new(MockApplicationSink::new());
 
-        let service = factory.build(ApplicationContext::new(sink, endpoint))?;
-        service.register().await?;
+        let service = Box::new(factory).build(ApplicationContext::new(sink, endpoint))?;
+        service.on_register().await?;
         *self.last_application.lock() = Some(service);
         Ok(())
     }
-}
 
-#[async_trait]
-impl routing::Registrar for MockBpa {
-    async fn register_routing_agent_boxed(
+    async fn register_service(
+        &self,
+        _id: Option<ServiceId>,
+        factory: Box<dyn ServiceFactory>,
+    ) -> service::Result<()> {
+        let endpoint: Eid = "ipn:1.42".parse().unwrap();
+        let sink = Arc::new(MockServiceSink::new());
+
+        let service = Box::new(factory).build(ServiceContext::new(sink, endpoint))?;
+        service.on_register().await?;
+        *self.last_service.lock() = Some(service);
+        Ok(())
+    }
+
+    async fn register_routing_agent(
         &self,
         name: &str,
-        factory: routing::BoxFactory<'_>,
+        factory: Box<dyn routing::Factory>,
     ) -> routing::Result<()> {
         if !self.routing_names.lock().insert(name.to_owned()) {
             return Err(routing::Error::DuplicateName(name.to_owned()));
@@ -176,8 +197,8 @@ impl routing::Registrar for MockBpa {
         let sink = Arc::new(MockRoutingSink::new());
         *self.last_routing_sink.lock() = Some(sink.clone());
 
-        let agent = factory.build(routing::Context::new(sink, self.node_ids.clone()))?;
-        agent.register().await?;
+        let agent = Box::new(factory).build(routing::Context::new(sink, self.node_ids.clone()))?;
+        agent.on_register().await?;
         *self.last_routing_agent.lock() = Some(agent);
         Ok(())
     }

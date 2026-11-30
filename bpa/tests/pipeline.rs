@@ -10,8 +10,8 @@ use core::{
 use hardy_bpa::{
     Bytes,
     async_trait,
-    bpa::Bpa,
-    cla::{self, Context, Factory, RegistrarExt, Request, factory_fn},
+    bpa::{Bpa, BpaRegistration as _},
+    cla::{self, ClaInit, Context, Factory, factory_fn},
     filter::{
         Classifier, ClassifyContext, RewriteContext, Rewriter, Verdict, pack::FilterPack,
         slots::MetadataDelta,
@@ -19,11 +19,11 @@ use hardy_bpa::{
     node_ids::NodeIds,
     // `routing::Sink` stays qualified: the bare `Sink` here is the service
     // sink imported below.
-    routing::{self, Agent, RegistrarExt as _, RouteAction, StaticAgent},
+    routing::{self, Agent, RouteAction, StaticAgent},
     service::{
-        self, Application, ApplicationContext, ApplicationFactory, ApplicationSink,
-        RegistrarExt as _, SendOptions, Service, ServiceContext, ServiceFactory, ServiceSink,
-        StatusNotify, application_factory_fn, service_factory_fn,
+        self, Application, ApplicationContext, ApplicationFactory, ApplicationSink, SendOptions,
+        Service, ServiceContext, ServiceFactory, ServiceSink, StatusNotify, application_factory_fn,
+        service_factory_fn,
     },
     storage::{BundleMemStorage, BundleStorage, MetadataMemStorage, MetadataStorage},
     stream::{Receiver, Segment, buffer_stream},
@@ -69,20 +69,26 @@ use std::{
     thread::available_parallelism,
 };
 
+mod common;
+
+use common::Registered;
+
 struct PipelineCla {
     sink: Arc<dyn cla::Sink>,
     forwarded_tx: flume::Sender<Bytes>,
 }
 
 impl PipelineCla {
-    fn factory() -> (impl Factory<Component = Self>, flume::Receiver<Bytes>) {
+    fn factory(registered: Arc<Registered<Self>>) -> (impl Factory, flume::Receiver<Bytes>) {
         let (tx, rx) = flume::bounded(16);
         (
-            factory_fn(Request::default(), |cx: Context| {
-                Ok(Arc::new(Self {
+            factory_fn(ClaInit::default(), move |cx: Context| {
+                let cla = Arc::new(Self {
                     sink: cx.sink,
                     forwarded_tx: tx,
-                }))
+                });
+                registered.set(&cla);
+                Ok(cla)
             }),
             rx,
         )
@@ -120,18 +126,19 @@ struct TestService {
 impl TestService {
     // `Context` and `factory_fn` name the CLA's here, so the service's
     // namesakes are qualified.
-    fn factory() -> (
-        impl ApplicationFactory<Component = Self>,
-        flume::Receiver<(Eid, Bytes)>,
-    ) {
+    fn factory(
+        registered: Arc<Registered<Self>>,
+    ) -> (impl ApplicationFactory, flume::Receiver<(Eid, Bytes)>) {
         let (tx, rx) = flume::bounded(16);
         (
             application_factory_fn(move |cx: ApplicationContext| {
-                Ok(Arc::new(Self {
+                let service = Arc::new(Self {
                     sink: cx.sink,
                     endpoint: cx.endpoint,
                     received_tx: tx,
-                }))
+                });
+                registered.set(&service);
+                Ok(service)
             }),
             rx,
         )
@@ -140,7 +147,7 @@ impl TestService {
 
 #[async_trait]
 impl Application for TestService {
-    async fn deliver(
+    async fn on_deliver(
         &self,
         bundle_id: &Id,
         _expiry: time::OffsetDateTime,
@@ -154,7 +161,7 @@ impl Application for TestService {
             .map_err(|e| service::Error::Internal(e.into()))
     }
 
-    async fn report_status(
+    async fn on_status_notify(
         &self,
         _bundle_id: &Id,
         _from: &Eid,
@@ -174,14 +181,18 @@ struct EchoService {
 }
 
 impl EchoService {
-    fn factory() -> impl ServiceFactory<Component = Self> {
-        service_factory_fn(|cx: ServiceContext| Ok(Arc::new(Self { sink: cx.sink })))
+    fn factory(registered: Arc<Registered<Self>>) -> impl ServiceFactory {
+        service_factory_fn(move |cx: ServiceContext| {
+            let service = Arc::new(Self { sink: cx.sink });
+            registered.set(&service);
+            Ok(service)
+        })
     }
 }
 
 #[async_trait]
 impl Service for EchoService {
-    async fn deliver(
+    async fn on_deliver(
         &self,
         _bundle_id: &Id,
         _expiry: time::OffsetDateTime,
@@ -210,7 +221,7 @@ impl Service for EchoService {
         self.sink.send(&mut reply).await.map(|_| ())
     }
 
-    async fn report_status(
+    async fn on_status_notify(
         &self,
         _bundle_id: &Id,
         _from: &Eid,
@@ -231,17 +242,18 @@ struct TimedCla {
 }
 
 impl TimedCla {
-    fn factory() -> (
-        impl Factory<Component = Self>,
-        flume::Receiver<tokio::time::Instant>,
-    ) {
+    fn factory(
+        registered: Arc<Registered<Self>>,
+    ) -> (impl Factory, flume::Receiver<tokio::time::Instant>) {
         let (tx, rx) = flume::bounded(4096);
         (
-            factory_fn(Request::default(), move |cx: Context| {
-                Ok(Arc::new(Self {
+            factory_fn(ClaInit::default(), move |cx: Context| {
+                let cla = Arc::new(Self {
                     sink: cx.sink,
                     arrival_tx: tx,
-                }))
+                });
+                registered.set(&cla);
+                Ok(cla)
             }),
             rx,
         )
@@ -347,11 +359,13 @@ fn build_bundle(source: &Eid, destination: &Eid, payload: &[u8]) -> Bytes {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn service_to_cla_routing() {
     let bpa = Bpa::builder().build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     // Register CLA and add a peer for the remote node (ipn:0.2)
-    let (cla, forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
 
     let peer_addr = cla::Address::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
@@ -361,11 +375,12 @@ async fn service_to_cla_routing() {
     cla.sink.add_peer(peer_addr, &[remote_node]).await.unwrap();
 
     // Register a service to send from
-    let (factory, _service_rx) = TestService::factory();
-    let service = bpa
-        .register_application(Some(ServiceId::Ipn(42)), factory)
+    let registered_service = Registered::empty();
+    let (factory, _service_rx) = TestService::factory(registered_service.clone());
+    bpa.register_application(Some(ServiceId::Ipn(42)), Box::new(factory))
         .await
         .unwrap();
+    let service = registered_service.get();
     let source_eid = service.endpoint.clone();
 
     // Send a bundle to the remote node
@@ -416,10 +431,12 @@ async fn deferred_removal_applied_at_egress() {
     };
     let node_ids = NodeIds::try_from([NodeId::Ipn(node_id)].as_slice()).unwrap();
     let bpa = Bpa::builder().node_ids(node_ids).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (cla, forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     let peer_addr = cla::Address::Private("peer".as_bytes().into());
     let remote = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
@@ -497,17 +514,16 @@ struct CapturingService {
 }
 
 impl CapturingService {
-    fn factory() -> (
-        impl ServiceFactory<Component = Self>,
-        flume::Receiver<Bytes>,
-    ) {
+    fn factory(registered: Arc<Registered<Self>>) -> (impl ServiceFactory, flume::Receiver<Bytes>) {
         let (delivered_tx, rx) = flume::unbounded();
         (
             service_factory_fn(move |cx: ServiceContext| {
-                Ok(Arc::new(Self {
+                let service = Arc::new(Self {
                     endpoint: cx.endpoint,
                     delivered_tx,
-                }))
+                });
+                registered.set(&service);
+                Ok(service)
             }),
             rx,
         )
@@ -516,7 +532,7 @@ impl CapturingService {
 
 #[async_trait]
 impl Service for CapturingService {
-    async fn deliver(
+    async fn on_deliver(
         &self,
         _bundle_id: &Id,
         _expiry: time::OffsetDateTime,
@@ -528,7 +544,7 @@ impl Service for CapturingService {
         Ok(())
     }
 
-    async fn report_status(
+    async fn on_status_notify(
         &self,
         _bundle_id: &Id,
         _from: &Eid,
@@ -551,18 +567,19 @@ async fn deferred_removal_applied_at_delivery() {
     };
     let node_ids = NodeIds::try_from([NodeId::Ipn(node_id)].as_slice()).unwrap();
     let bpa = Bpa::builder().node_ids(node_ids).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (factory, delivered_rx) = CapturingService::factory();
-    let endpoint = bpa
-        .register_service(Some(ServiceId::Ipn(7)), factory)
+    let registered_service = Registered::empty();
+    let (factory, delivered_rx) = CapturingService::factory(registered_service.clone());
+    bpa.register_service(Some(ServiceId::Ipn(7)), Box::new(factory))
         .await
-        .unwrap()
-        .endpoint
-        .clone();
+        .unwrap();
+    let endpoint = registered_service.get().endpoint.clone();
 
-    let (cla, _forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, _forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
 
     // A bundle to the local service, carrying an unrecognised block (type
     // 999, block 2) flagged delete_block_on_failure.
@@ -702,10 +719,12 @@ async fn deferred_removal_precedes_the_egress_rewriters() {
     )
     .unwrap();
     let bpa = Bpa::builder().node_ids(node_ids).add_filters(pack).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (cla, forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     cla.sink
         .add_peer(
             cla::Address::Private("peer".as_bytes().into()),
@@ -770,17 +789,18 @@ async fn deferred_removal_precedes_the_deliver_chain() {
     )
     .unwrap();
     let bpa = Bpa::builder().node_ids(node_ids).add_filters(pack).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (factory, delivered_rx) = CapturingService::factory();
-    let endpoint = bpa
-        .register_service(Some(ServiceId::Ipn(7)), factory)
+    let registered_service = Registered::empty();
+    let (factory, delivered_rx) = CapturingService::factory(registered_service.clone());
+    bpa.register_service(Some(ServiceId::Ipn(7)), Box::new(factory))
         .await
-        .unwrap()
-        .endpoint
-        .clone();
-    let (cla, _forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+        .unwrap();
+    let endpoint = registered_service.get().endpoint.clone();
+    let registered_cla = Registered::empty();
+    let (cla, _forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
 
     let inbound = with_deletable_unknown(&build_bundle(
         &"ipn:0.9.1".parse().unwrap(),
@@ -828,16 +848,21 @@ async fn echo_round_trip() {
     let node_ids = NodeIds::try_from([NodeId::Ipn(node_id)].as_slice()).unwrap();
 
     let bpa = Bpa::builder().node_ids(node_ids).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     // Register echo service on service number 7
-    bpa.register_service(Some(ServiceId::Ipn(7)), EchoService::factory())
-        .await
-        .unwrap();
+    bpa.register_service(
+        Some(ServiceId::Ipn(7)),
+        Box::new(EchoService::factory(Registered::empty())),
+    )
+    .await
+    .unwrap();
 
     // Register CLA with a peer for the "remote" node (ipn:0.2)
-    let (cla, forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
 
     let peer_addr = cla::Address::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
@@ -908,16 +933,22 @@ async fn streamed_originate_setup() -> (Bpa, Arc<EchoService>, flume::Receiver<B
     let node_ids = NodeIds::try_from([NodeId::Ipn(node_id)].as_slice()).unwrap();
 
     let bpa = Bpa::builder().node_ids(node_ids).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     // The service only captures its sink here; the test drives the sink itself.
-    let svc = bpa
-        .register_service(Some(ServiceId::Ipn(7)), EchoService::factory())
-        .await
-        .unwrap();
+    let registered_echo = Registered::empty();
+    bpa.register_service(
+        Some(ServiceId::Ipn(7)),
+        Box::new(EchoService::factory(registered_echo.clone())),
+    )
+    .await
+    .unwrap();
+    let svc = registered_echo.get();
 
-    let (cla, forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
 
     let peer_addr = cla::Address::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
@@ -1182,17 +1213,19 @@ async fn local_delivery() {
     let node_ids = NodeIds::try_from([NodeId::Ipn(node_id)].as_slice()).unwrap();
 
     let bpa = Bpa::builder().node_ids(node_ids).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     // Register a service on service number 42
-    let (factory, service_rx) = TestService::factory();
-    bpa.register_application(Some(ServiceId::Ipn(42)), factory)
+    let (factory, service_rx) = TestService::factory(Registered::empty());
+    bpa.register_application(Some(ServiceId::Ipn(42)), Box::new(factory))
         .await
         .unwrap();
 
     // Register CLA (needed for dispatch)
-    let (cla, _forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, _forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
 
     // Build an inbound bundle addressed to our local service
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
@@ -1283,13 +1316,15 @@ async fn reception_report_carries_unknown_security_operation() {
         .node_ids(node_ids)
         .status_reports(true)
         .build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     // Register CLA with a peer for the remote node (ipn:0.2) — the route for
     // both the forwarded bundle and the reception report (report-to defaults
     // to the source).
-    let (cla, forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     let peer_addr = cla::Address::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
@@ -1391,15 +1426,17 @@ async fn cla_streamed_ingress_delivers() {
     let node_ids = NodeIds::try_from([NodeId::Ipn(node_id)].as_slice()).unwrap();
 
     let bpa = Bpa::builder().node_ids(node_ids).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (factory, service_rx) = TestService::factory();
-    bpa.register_application(Some(ServiceId::Ipn(42)), factory)
+    let (factory, service_rx) = TestService::factory(Registered::empty());
+    bpa.register_application(Some(ServiceId::Ipn(42)), Box::new(factory))
         .await
         .unwrap();
 
-    let (cla, _forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, _forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
 
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
     let local_dest: Eid = "ipn:0.1.42".parse().unwrap();
@@ -1452,10 +1489,12 @@ async fn cla_unregister_cancels_parked_stream() {
     let node_ids = NodeIds::try_from([NodeId::Ipn(node_id)].as_slice()).unwrap();
 
     let bpa = Bpa::builder().node_ids(node_ids).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (cla, _forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, _forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
 
     // A producer that sends one segment then stalls — the sender stays
     // alive throughout, so only registration teardown can end the stream.
@@ -1507,15 +1546,17 @@ async fn cla_streamed_ingress_truncation_is_refused() {
     let node_ids = NodeIds::try_from([NodeId::Ipn(node_id)].as_slice()).unwrap();
 
     let bpa = Bpa::builder().node_ids(node_ids).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (factory, service_rx) = TestService::factory();
-    bpa.register_application(Some(ServiceId::Ipn(42)), factory)
+    let (factory, service_rx) = TestService::factory(Registered::empty());
+    bpa.register_application(Some(ServiceId::Ipn(42)), Box::new(factory))
         .await
         .unwrap();
 
-    let (cla, _forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, _forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
 
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
     let local_dest: Eid = "ipn:0.1.42".parse().unwrap();
@@ -1560,16 +1601,19 @@ async fn abandoned_transfer_setup() -> (
     let node_ids = NodeIds::try_from([NodeId::Ipn(node_id)].as_slice()).unwrap();
 
     let bpa = Bpa::builder().node_ids(node_ids).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (factory, service_rx) = TestService::factory();
-    let service = bpa
-        .register_application(Some(ServiceId::Ipn(42)), factory)
+    let registered_service = Registered::empty();
+    let (factory, service_rx) = TestService::factory(registered_service.clone());
+    bpa.register_application(Some(ServiceId::Ipn(42)), Box::new(factory))
         .await
         .unwrap();
+    let service = registered_service.get();
 
-    let (cla, _forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, _forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
 
     (bpa, service, service_rx, cla)
 }
@@ -1734,15 +1778,17 @@ async fn segmented_payload_local_delivery() {
     };
     let node_ids = NodeIds::try_from([NodeId::Ipn(node_id)].as_slice()).unwrap();
     let bpa = Bpa::builder().node_ids(node_ids).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (factory, service_rx) = TestService::factory();
-    bpa.register_application(Some(ServiceId::Ipn(42)), factory)
+    let (factory, service_rx) = TestService::factory(Registered::empty());
+    bpa.register_application(Some(ServiceId::Ipn(42)), Box::new(factory))
         .await
         .unwrap();
 
-    let (cla, _forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, _forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
 
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
     let local_dest: Eid = "ipn:0.1.42".parse().unwrap();
@@ -1785,15 +1831,17 @@ async fn duplicate_arrival_never_awaits_the_payload() {
     };
     let node_ids = NodeIds::try_from([NodeId::Ipn(node_id)].as_slice()).unwrap();
     let bpa = Bpa::builder().node_ids(node_ids).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (factory, service_rx) = TestService::factory();
-    bpa.register_application(Some(ServiceId::Ipn(42)), factory)
+    let (factory, service_rx) = TestService::factory(Registered::empty());
+    bpa.register_application(Some(ServiceId::Ipn(42)), Box::new(factory))
         .await
         .unwrap();
 
-    let (cla, _forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, _forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
 
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
     let local_dest: Eid = "ipn:0.1.42".parse().unwrap();
@@ -1877,15 +1925,17 @@ async fn segmented_gate_drops_before_draining_payload() {
     };
     let node_ids = NodeIds::try_from([NodeId::Ipn(node_id)].as_slice()).unwrap();
     let bpa = Bpa::builder().node_ids(node_ids).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (factory, service_rx) = TestService::factory();
-    bpa.register_application(Some(ServiceId::Ipn(42)), factory)
+    let (factory, service_rx) = TestService::factory(Registered::empty());
+    bpa.register_application(Some(ServiceId::Ipn(42)), Box::new(factory))
         .await
         .unwrap();
 
-    let (cla, _forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, _forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     let sink = || cla.sink.clone();
 
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
@@ -1965,12 +2015,14 @@ async fn gate_reports_hop_exhaustion_but_not_expiry() {
         .node_ids(node_ids)
         .status_reports(true)
         .build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     // A CLA with a peer for the remote node — the route for the reports
     // (report-to defaults to the source).
-    let (cla, forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     let peer_addr = cla::Address::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
@@ -2083,12 +2135,14 @@ async fn drain_failure_reports_reception_then_deletion() {
         .node_ids(node_ids)
         .status_reports(true)
         .build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     // A CLA with a peer for the remote node — the route for the reports
     // (report-to defaults to the source).
-    let (cla, forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     let peer_addr = cla::Address::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
@@ -2188,12 +2242,14 @@ async fn header_failure_reports_reception_then_deletion() {
         .node_ids(node_ids)
         .status_reports(true)
         .build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     // A CLA with a peer for the remote node — the route for the reports
     // (report-to defaults to the source).
-    let (cla, forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     let peer_addr = cla::Address::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
@@ -2302,10 +2358,12 @@ async fn step4_block_flag_report_survives_delete_bundle() {
         .node_ids(node_ids)
         .status_reports(true)
         .build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (cla, forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     let peer_addr = cla::Address::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
@@ -2402,10 +2460,12 @@ async fn reception_only_reject_carries_step4_reason() {
         .node_ids(node_ids)
         .status_reports(true)
         .build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (cla, forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     let peer_addr = cla::Address::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
@@ -2514,10 +2574,12 @@ async fn step4_block_flag_alone_forces_reception_report() {
         .node_ids(node_ids)
         .status_reports(true)
         .build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (cla, forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     let peer_addr = cla::Address::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
@@ -2625,10 +2687,12 @@ async fn step4_forced_report_suppressed_for_null_report_to() {
         .node_ids(node_ids)
         .status_reports(true)
         .build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (cla, forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     let peer_addr = cla::Address::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
@@ -2790,14 +2854,17 @@ async fn short_final_setup() -> (
         .node_ids(node_ids)
         .status_reports(true)
         .build();
-    bpa.start(false).await.unwrap();
-    let (factory, service_rx) = TestService::factory();
-    let service = bpa
-        .register_application(Some(ServiceId::Ipn(42)), factory)
+    bpa.start(false).await;
+    let registered_service = Registered::empty();
+    let (factory, service_rx) = TestService::factory(registered_service.clone());
+    bpa.register_application(Some(ServiceId::Ipn(42)), Box::new(factory))
         .await
         .unwrap();
-    let (cla, forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let service = registered_service.get();
+    let registered_cla = Registered::empty();
+    let (cla, forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -2926,9 +2993,11 @@ async fn ingress_size_cap_refuses_oversized_bundle() {
             .node_ids(node_ids.clone())
             .max_bundle_size(NonZeroU64::new(256).unwrap())
             .build();
-        bpa.start(false).await.unwrap();
-        let (cla, _fwd) = PipelineCla::factory();
-        let cla = bpa.register_cla("test", cla).await.unwrap();
+        bpa.start(false).await;
+        let registered_cla = Registered::empty();
+        let (cla, _fwd) = PipelineCla::factory(registered_cla.clone());
+        bpa.register_cla("test", Box::new(cla)).await.unwrap();
+        let cla = registered_cla.get();
         let mut stream = SegmentReceiver::new(&inbound, 1000);
         assert_eq!(
             cla.sink.dispatch(None, None, &mut stream).await.unwrap(),
@@ -2947,9 +3016,11 @@ async fn ingress_size_cap_refuses_oversized_bundle() {
             .node_ids(node_ids.clone())
             .max_bundle_size(NonZeroU64::new(10_000).unwrap())
             .build();
-        bpa.start(false).await.unwrap();
-        let (cla, _fwd) = PipelineCla::factory();
-        let cla = bpa.register_cla("test", cla).await.unwrap();
+        bpa.start(false).await;
+        let registered_cla = Registered::empty();
+        let (cla, _fwd) = PipelineCla::factory(registered_cla.clone());
+        bpa.register_cla("test", Box::new(cla)).await.unwrap();
+        let cla = registered_cla.get();
         let mut stream = ParkedReceiver::new(&inbound, 1000, 3);
         assert_eq!(
             tokio::time::timeout(
@@ -2981,9 +3052,11 @@ async fn ingress_disposes_of_a_payload_declared_to_u64_max() {
     )
     .unwrap();
     let bpa = Bpa::builder().node_ids(node_ids).build();
-    bpa.start(false).await.unwrap();
-    let (cla, _fwd) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    bpa.start(false).await;
+    let registered_cla = Registered::empty();
+    let (cla, _fwd) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
 
     // A built bundle with its payload block replaced by a CRC-32 payload
     // header (`86 01 01 04 02 5b` + an 8-byte length) whose extent ends at
@@ -3039,10 +3112,12 @@ async fn throughput() {
     let node_ids = NodeIds::try_from([NodeId::Ipn(node_id)].as_slice()).unwrap();
 
     let bpa = Bpa::builder().node_ids(node_ids).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (cla, arrival_rx) = TimedCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, arrival_rx) = TimedCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
 
     let peer_addr = cla::Address::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
@@ -3127,10 +3202,12 @@ async fn forwarding_latency() {
     let node_ids = NodeIds::try_from([NodeId::Ipn(node_id)].as_slice()).unwrap();
 
     let bpa = Bpa::builder().node_ids(node_ids).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (cla, arrival_rx) = TimedCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, arrival_rx) = TimedCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
 
     let peer_addr = cla::Address::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
@@ -3258,11 +3335,13 @@ async fn egress_filter_sees_consistent_extents() {
         },
     );
     let bpa = Bpa::builder().add_filters(pack).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     // Register CLA and add a peer for the remote node (ipn:0.2)
-    let (cla, forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
 
     let peer_addr = cla::Address::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
@@ -3274,11 +3353,12 @@ async fn egress_filter_sees_consistent_extents() {
     // Register a service and send a bundle to the remote node — a
     // locally-originated bundle has no Previous Node block, so the per-hop
     // rewrite inserts one after the Rewriter's insert
-    let (factory, _service_rx) = TestService::factory();
-    let service = bpa
-        .register_application(Some(ServiceId::Ipn(42)), factory)
+    let registered_service = Registered::empty();
+    let (factory, _service_rx) = TestService::factory(registered_service.clone());
+    bpa.register_application(Some(ServiceId::Ipn(42)), Box::new(factory))
         .await
         .unwrap();
+    let service = registered_service.get();
     let source = service.endpoint.clone();
     service
         .sink
@@ -3367,11 +3447,13 @@ async fn classifier_route_key_drives_the_lookup() {
     let mut pack = FilterPack::new("test");
     pack.originate_classifier("keyer", KeyingClassifier);
     let bpa = Bpa::builder().add_filters(pack).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     // A peer exists for ipn:0.2 only; ipn:0.3 has no route.
-    let (cla, forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -3384,11 +3466,12 @@ async fn classifier_route_key_drives_the_lookup() {
         .await
         .unwrap();
 
-    let (factory, _service_rx) = TestService::factory();
-    let service = bpa
-        .register_application(Some(ServiceId::Ipn(42)), factory)
+    let registered_service = Registered::empty();
+    let (factory, _service_rx) = TestService::factory(registered_service.clone());
+    bpa.register_application(Some(ServiceId::Ipn(42)), Box::new(factory))
         .await
         .unwrap();
+    let service = registered_service.get();
     service
         .sink
         .send(
@@ -3443,10 +3526,12 @@ async fn a_keyed_local_destination_waits_for_its_key_route() {
     let mut pack = FilterPack::new("test");
     pack.ingress_classifier("keyer", LocalKeyingClassifier);
     let bpa = Bpa::builder().node_ids(node_ids).add_filters(pack).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (cla, forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
 
     // A fresh arrival executes its routing decision before the CLA's
     // dispatch returns, so the bundle has parked once it does: nothing
@@ -3505,18 +3590,19 @@ struct FailingService {
 }
 
 impl FailingService {
-    fn factory() -> (
-        impl ApplicationFactory<Component = Self>,
-        flume::Receiver<()>,
-    ) {
+    fn factory(
+        registered: Arc<Registered<Self>>,
+    ) -> (impl ApplicationFactory, flume::Receiver<()>) {
         let (tx, rx) = flume::bounded(16);
         (
             application_factory_fn(move |cx: ApplicationContext| {
-                Ok(Arc::new(Self {
+                let service = Arc::new(Self {
                     sink: cx.sink,
                     endpoint: cx.endpoint,
                     completed_tx: tx,
-                }))
+                });
+                registered.set(&service);
+                Ok(service)
             }),
             rx,
         )
@@ -3525,7 +3611,7 @@ impl FailingService {
 
 #[async_trait]
 impl Application for FailingService {
-    async fn deliver(
+    async fn on_deliver(
         &self,
         _bundle_id: &Id,
         _expiry: time::OffsetDateTime,
@@ -3538,7 +3624,7 @@ impl Application for FailingService {
         Err(err)
     }
 
-    async fn report_status(
+    async fn on_status_notify(
         &self,
         _bundle_id: &Id,
         _from: &Eid,
@@ -3562,19 +3648,21 @@ impl Application for FailingService {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dispatcher_handles_deliver_err() {
     let bpa = Bpa::builder().build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (factory, _sender_rx) = TestService::factory();
-    let sender = bpa
-        .register_application(Some(ServiceId::Ipn(43)), factory)
+    let registered_service = Registered::empty();
+    let (factory, _sender_rx) = TestService::factory(registered_service.clone());
+    bpa.register_application(Some(ServiceId::Ipn(43)), Box::new(factory))
         .await
         .unwrap();
+    let sender = registered_service.get();
 
-    let (factory, completed_rx) = FailingService::factory();
-    let failing = bpa
-        .register_application(Some(ServiceId::Ipn(42)), factory)
+    let registered_failing = Registered::empty();
+    let (factory, completed_rx) = FailingService::factory(registered_failing.clone());
+    bpa.register_application(Some(ServiceId::Ipn(42)), Box::new(factory))
         .await
         .unwrap();
+    let failing = registered_failing.get();
     let receiver_eid = failing.endpoint.clone();
 
     sender
@@ -3603,8 +3691,8 @@ async fn dispatcher_handles_deliver_err() {
     // whether it lands before this registration's WaitingForService poll or
     // after it, the bundle re-enters dispatch and reaches the new receiver.
     failing.sink.unregister().await;
-    let (factory, received_rx) = TestService::factory();
-    bpa.register_application(Some(ServiceId::Ipn(42)), factory)
+    let (factory, received_rx) = TestService::factory(Registered::empty());
+    bpa.register_application(Some(ServiceId::Ipn(42)), Box::new(factory))
         .await
         .unwrap();
 
@@ -3633,15 +3721,20 @@ struct DeferringCla {
 }
 
 impl DeferringCla {
-    fn factory(accepts: usize) -> (impl Factory<Component = Self>, flume::Receiver<Id>) {
+    fn factory(
+        accepts: usize,
+        registered: Arc<Registered<Self>>,
+    ) -> (impl Factory, flume::Receiver<Id>) {
         let (tx, rx) = flume::bounded(16);
         (
-            factory_fn(Request::default(), move |cx: Context| {
-                Ok(Arc::new(Self {
+            factory_fn(ClaInit::default(), move |cx: Context| {
+                let cla = Arc::new(Self {
                     sink: cx.sink,
                     offers_tx: tx,
                     remaining_accepts: AtomicUsize::new(accepts),
-                }))
+                });
+                registered.set(&cla);
+                Ok(cla)
             }),
             rx,
         )
@@ -3689,13 +3782,14 @@ async fn deferring_setup(
     )
     .unwrap();
     let bpa = Bpa::builder().node_ids(node_ids).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (cla, offers_rx) = DeferringCla::factory(accepts);
-    let cla = bpa
-        .register_cla(&format!("deferring-{peer_node_number}"), cla)
+    let registered_cla = Registered::empty();
+    let (cla, offers_rx) = DeferringCla::factory(accepts, registered_cla.clone());
+    bpa.register_cla(&format!("deferring-{peer_node_number}"), Box::new(cla))
         .await
         .unwrap();
+    let cla = registered_cla.get();
     cla.sink()
         .add_peer(
             cla::Address::Private(format!("peer-{peer_node_number}").into_bytes().into()),
@@ -3880,8 +3974,12 @@ async fn deferred_outcome_ignores_wrong_cla() {
     let (bpa, cla_a, offers_a) = deferring_setup(1, 2).await;
 
     // A second CLA with its own peer on a different node
-    let (cla_b, offers_b) = DeferringCla::factory(0);
-    let cla_b = bpa.register_cla("deferring-b", cla_b).await.unwrap();
+    let registered_cla_b = Registered::empty();
+    let (cla_b, offers_b) = DeferringCla::factory(0, registered_cla_b.clone());
+    bpa.register_cla("deferring-b", Box::new(cla_b))
+        .await
+        .unwrap();
+    let cla_b = registered_cla_b.get();
     cla_b
         .sink()
         .add_peer(
@@ -3967,21 +4065,21 @@ struct BlockingCla {
 }
 
 impl BlockingCla {
-    fn factory() -> (
-        impl Factory<Component = Self>,
-        flume::Receiver<Id>,
-        flume::Sender<()>,
-    ) {
+    fn factory(
+        registered: Arc<Registered<Self>>,
+    ) -> (impl Factory, flume::Receiver<Id>, flume::Sender<()>) {
         let (offered_tx, offered_rx) = flume::bounded(16);
         let (release_tx, release_rx) = flume::bounded(1);
         (
-            factory_fn(Request::default(), move |cx: Context| {
-                Ok(Arc::new(Self {
+            factory_fn(ClaInit::default(), move |cx: Context| {
+                let cla = Arc::new(Self {
                     sink: cx.sink,
                     offered_tx,
                     release_rx,
                     first: AtomicBool::new(true),
-                }))
+                });
+                registered.set(&cla);
+                Ok(cla)
             }),
             offered_rx,
             release_tx,
@@ -4016,10 +4114,12 @@ impl cla::Cla for BlockingCla {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forward_failure_park_recheck_redispatches() {
     let bpa = Bpa::builder().build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (cla, offered_rx, release_tx) = BlockingCla::factory();
-    let cla = bpa.register_cla("blocking", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, offered_rx, release_tx) = BlockingCla::factory(registered_cla.clone());
+    bpa.register_cla("blocking", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -4032,11 +4132,12 @@ async fn forward_failure_park_recheck_redispatches() {
         .await
         .unwrap();
 
-    let (factory, _service_rx) = TestService::factory();
-    let service = bpa
-        .register_application(Some(ServiceId::Ipn(90)), factory)
+    let registered_service = Registered::empty();
+    let (factory, _service_rx) = TestService::factory(registered_service.clone());
+    bpa.register_application(Some(ServiceId::Ipn(90)), Box::new(factory))
         .await
         .unwrap();
+    let service = registered_service.get();
     let id = service
         .sink
         .send(
@@ -4089,10 +4190,12 @@ async fn forward_failure_never_resurrects_resolved_bundle() {
     let bpa = Bpa::builder()
         .metadata_storage(metadata_store.clone())
         .build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (cla, offered_rx, release_tx) = BlockingCla::factory();
-    let cla = bpa.register_cla("blocking", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, offered_rx, release_tx) = BlockingCla::factory(registered_cla.clone());
+    bpa.register_cla("blocking", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -4105,11 +4208,12 @@ async fn forward_failure_never_resurrects_resolved_bundle() {
         .await
         .unwrap();
 
-    let (factory, _service_rx) = TestService::factory();
-    let service = bpa
-        .register_application(Some(ServiceId::Ipn(91)), factory)
+    let registered_service = Registered::empty();
+    let (factory, _service_rx) = TestService::factory(registered_service.clone());
+    bpa.register_application(Some(ServiceId::Ipn(91)), Box::new(factory))
         .await
         .unwrap();
+    let service = registered_service.get();
     let id = service
         .sink
         .send(
@@ -4185,15 +4289,17 @@ async fn gate_fixture(
     )
     .unwrap();
     let bpa = configure(Bpa::builder().node_ids(node_ids)).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (factory, service_rx) = TestService::factory();
-    bpa.register_application(Some(ServiceId::Ipn(42)), factory)
+    let (factory, service_rx) = TestService::factory(Registered::empty());
+    bpa.register_application(Some(ServiceId::Ipn(42)), Box::new(factory))
         .await
         .unwrap();
 
-    let (cla, _forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, _forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
 
     (bpa, cla, service_rx)
 }
@@ -4355,10 +4461,12 @@ async fn peer_removed_mid_construction_is_withdrawn() {
             }),
         )
         .build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (cla, _forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, _forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
 
     let peer_addr = cla::Address::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
@@ -4424,12 +4532,14 @@ async fn early_route_drop_never_awaits_the_payload() {
         .node_ids(node_ids)
         .status_reports(true)
         .build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     // A peer for the report route (report-to defaults to the source), plus
     // Drop routes: reasoned for one destination, silent for another.
-    let (cla, forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     let peer_addr = cla::Address::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
@@ -4441,14 +4551,14 @@ async fn early_route_drop_never_awaits_the_payload() {
         .unwrap();
     bpa.register_routing_agent(
         "drop-routes",
-        StaticAgent::factory(&[
+        Box::new(StaticAgent::factory(&[
             (
                 "ipn:0.9.99".parse().unwrap(),
                 RouteAction::Drop(Some(ReasonCode::NoKnownRouteToDestinationFromHere)),
                 1,
             ),
             ("ipn:0.9.98".parse().unwrap(), RouteAction::Drop(None), 1),
-        ]),
+        ])),
     )
     .await
     .unwrap();
@@ -4537,8 +4647,12 @@ struct SinkAgent {
 }
 
 impl SinkAgent {
-    fn factory() -> impl routing::Factory<Component = Self> {
-        routing::factory_fn(|cx: routing::Context| Ok(Arc::new(Self { sink: cx.sink })))
+    fn factory(registered: Arc<Registered<Self>>) -> impl routing::Factory {
+        routing::factory_fn(move |cx: routing::Context| {
+            let agent = Arc::new(Self { sink: cx.sink });
+            registered.set(&agent);
+            Ok(agent)
+        })
     }
 }
 
@@ -4560,12 +4674,14 @@ async fn a_route_changed_during_the_drain_is_decided_again() {
     )
     .unwrap();
     let bpa = Bpa::builder().node_ids(node_ids).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     // Two CLAs with one peer each: ipn:0.2 behind the first, ipn:0.4 behind
     // the second.
-    let (old_cla, old_rx) = PipelineCla::factory();
-    let old_cla = bpa.register_cla("old", old_cla).await.unwrap();
+    let registered_old_cla = Registered::empty();
+    let (old_cla, old_rx) = PipelineCla::factory(registered_old_cla.clone());
+    bpa.register_cla("old", Box::new(old_cla)).await.unwrap();
+    let old_cla = registered_old_cla.get();
     old_cla
         .sink
         .add_peer(
@@ -4577,8 +4693,10 @@ async fn a_route_changed_during_the_drain_is_decided_again() {
         )
         .await
         .unwrap();
-    let (new_cla, new_rx) = PipelineCla::factory();
-    let new_cla = bpa.register_cla("new", new_cla).await.unwrap();
+    let registered_new_cla = Registered::empty();
+    let (new_cla, new_rx) = PipelineCla::factory(registered_new_cla.clone());
+    bpa.register_cla("new", Box::new(new_cla)).await.unwrap();
+    let new_cla = registered_new_cla.get();
     new_cla
         .sink
         .add_peer(
@@ -4591,10 +4709,14 @@ async fn a_route_changed_during_the_drain_is_decided_again() {
         .await
         .unwrap();
 
-    let agent = bpa
-        .register_routing_agent("swap", SinkAgent::factory())
-        .await
-        .unwrap();
+    let registered_agent = Registered::empty();
+    bpa.register_routing_agent(
+        "swap",
+        Box::new(SinkAgent::factory(registered_agent.clone())),
+    )
+    .await
+    .unwrap();
+    let agent = registered_agent.get();
     let routes = &agent.sink;
     let old_via = RouteAction::Via("ipn:0.2.0".parse().unwrap());
     let new_via = RouteAction::Via("ipn:0.4.0".parse().unwrap());
@@ -4678,7 +4800,7 @@ struct BlockingNotifyApp {
 
 #[async_trait]
 impl Application for BlockingNotifyApp {
-    async fn deliver(
+    async fn on_deliver(
         &self,
         _bundle_id: &Id,
         _expiry: time::OffsetDateTime,
@@ -4689,7 +4811,7 @@ impl Application for BlockingNotifyApp {
         Ok(())
     }
 
-    async fn report_status(
+    async fn on_status_notify(
         &self,
         _bundle_id: &Id,
         _from: &Eid,
@@ -4717,23 +4839,25 @@ async fn an_admin_record_does_not_hold_the_arriving_cla() {
     )
     .unwrap();
     let bpa = Bpa::builder().node_ids(node_ids).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     let (entered_tx, entered_rx) = flume::bounded(1);
     let (release_tx, release_rx) = flume::bounded(1);
     bpa.register_application(
         Some(ServiceId::Ipn(42)),
-        application_factory_fn(move |_| {
+        Box::new(application_factory_fn(move |_| {
             Ok(Arc::new(BlockingNotifyApp {
                 entered_tx,
                 release_rx,
             }))
-        }),
+        })),
     )
     .await
     .unwrap();
-    let (cla, _forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, _forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
 
     // A delivery report, from a remote node's admin endpoint to ours, about
     // a bundle the service sent.
@@ -4795,14 +4919,14 @@ async fn originate_route_drop_never_awaits_the_payload() {
     let (bpa, svc, forwarded_rx, source_eid) = streamed_originate_setup().await;
     bpa.register_routing_agent(
         "drop-routes",
-        StaticAgent::factory(&[
+        Box::new(StaticAgent::factory(&[
             (
                 "ipn:0.9.99".parse().unwrap(),
                 RouteAction::Drop(Some(ReasonCode::NoKnownRouteToDestinationFromHere)),
                 1,
             ),
             ("ipn:0.9.98".parse().unwrap(), RouteAction::Drop(None), 1),
-        ]),
+        ])),
     )
     .await
     .unwrap();
@@ -4865,11 +4989,12 @@ async fn originate_route_drop_never_awaits_the_payload() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adu_originate_refuses_a_zero_lifetime() {
     let (bpa, _svc, forwarded_rx, _) = streamed_originate_setup().await;
-    let (factory, _service_rx) = TestService::factory();
-    let service = bpa
-        .register_application(Some(ServiceId::Ipn(42)), factory)
+    let registered_service = Registered::empty();
+    let (factory, _service_rx) = TestService::factory(registered_service.clone());
+    bpa.register_application(Some(ServiceId::Ipn(42)), Box::new(factory))
         .await
         .unwrap();
+    let service = registered_service.get();
 
     let result = service
         .sink
@@ -5105,13 +5230,19 @@ async fn restart_setup(
         .metadata_storage(metadata)
         .bundle_storage(bundles)
         .build();
-    bpa.start(false).await.unwrap();
-    let svc = bpa
-        .register_service(Some(ServiceId::Ipn(7)), EchoService::factory())
-        .await
-        .unwrap();
-    let (cla, forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    bpa.start(false).await;
+    let registered_echo = Registered::empty();
+    bpa.register_service(
+        Some(ServiceId::Ipn(7)),
+        Box::new(EchoService::factory(registered_echo.clone())),
+    )
+    .await
+    .unwrap();
+    let svc = registered_echo.get();
+    let registered_cla = Registered::empty();
+    let (cla, forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     cla.sink
         .add_peer(
             cla::Address::Private("peer".as_bytes().into()),
@@ -5218,17 +5349,22 @@ async fn oversized_originate_refuses_before_the_payload() {
         .node_ids(node_ids)
         .max_bundle_size(NonZeroU64::new(2048).unwrap())
         .build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let svc = bpa
-        .register_service(Some(ServiceId::Ipn(7)), EchoService::factory())
+    let registered_echo = Registered::empty();
+    bpa.register_service(
+        Some(ServiceId::Ipn(7)),
+        Box::new(EchoService::factory(registered_echo.clone())),
+    )
+    .await
+    .unwrap();
+    let svc = registered_echo.get();
+    let registered_service = Registered::empty();
+    let (factory, _service_rx) = TestService::factory(registered_service.clone());
+    bpa.register_application(Some(ServiceId::Ipn(42)), Box::new(factory))
         .await
         .unwrap();
-    let (factory, _service_rx) = TestService::factory();
-    let service = bpa
-        .register_application(Some(ServiceId::Ipn(42)), factory)
-        .await
-        .unwrap();
+    let service = registered_service.get();
 
     // Raw: the headers declare the whole ~50 KB bundle. The timeout only
     // bounds a regression.
@@ -5298,13 +5434,14 @@ async fn adu_originate_refuses_headers_over_the_cap() {
         .node_ids(node_ids)
         .max_bundle_size(NonZeroU64::new(2048).unwrap())
         .build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (factory, _service_rx) = TestService::factory();
-    let service = bpa
-        .register_application(Some(ServiceId::Ipn(42)), factory)
+    let registered_service = Registered::empty();
+    let (factory, _service_rx) = TestService::factory(registered_service.clone());
+    bpa.register_application(Some(ServiceId::Ipn(42)), Box::new(factory))
         .await
         .unwrap();
+    let service = registered_service.get();
     let source = service.endpoint.clone();
     let destination: Eid = "ipn:0.2.1".parse().unwrap();
     let lifetime = Duration::from_secs(60);
@@ -5365,7 +5502,7 @@ async fn configured_endpoints_activate_at_start() {
 
     #[async_trait]
     impl cla::Cla for ProbeCla {
-        async fn register(&self) -> cla::Result<()> {
+        async fn on_register(&self) -> cla::Result<()> {
             let _ = self.started_tx.send(());
             Ok(())
         }
@@ -5386,7 +5523,7 @@ async fn configured_endpoints_activate_at_start() {
     let bpa = Bpa::builder()
         .cla(
             "probe",
-            factory_fn(Request::default(), |_cx: Context| {
+            factory_fn(ClaInit::default(), |_cx: Context| {
                 Ok(Arc::new(ProbeCla { started_tx }))
             }),
         )
@@ -5396,7 +5533,7 @@ async fn configured_endpoints_activate_at_start() {
         "a configured CLA must not go live before start"
     );
 
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
     assert!(
         started_rx.try_recv().is_ok(),
         "start activates the configured CLA"
@@ -5425,16 +5562,19 @@ async fn app_send_streamed_matches_whole_buffer_send() {
     )
     .unwrap();
     let bpa = Bpa::builder().node_ids(node_ids).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (factory, _service_rx) = TestService::factory();
-    let service = bpa
-        .register_application(Some(ServiceId::Ipn(42)), factory)
+    let registered_service = Registered::empty();
+    let (factory, _service_rx) = TestService::factory(registered_service.clone());
+    bpa.register_application(Some(ServiceId::Ipn(42)), Box::new(factory))
         .await
         .unwrap();
+    let service = registered_service.get();
 
-    let (cla, forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     let peer_addr = cla::Address::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
@@ -5535,15 +5675,18 @@ async fn app_send_streamed_producer_drop_cancels() {
     )
     .unwrap();
     let bpa = Bpa::builder().node_ids(node_ids).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (factory, _service_rx) = TestService::factory();
-    let service = bpa
-        .register_application(Some(ServiceId::Ipn(42)), factory)
+    let registered_service = Registered::empty();
+    let (factory, _service_rx) = TestService::factory(registered_service.clone());
+    bpa.register_application(Some(ServiceId::Ipn(42)), Box::new(factory))
         .await
         .unwrap();
-    let (cla, forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let service = registered_service.get();
+    let registered_cla = Registered::empty();
+    let (cla, forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     let peer_addr = cla::Address::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
@@ -5595,15 +5738,18 @@ async fn app_send_streamed_enforces_the_declared_length() {
     )
     .unwrap();
     let bpa = Bpa::builder().node_ids(node_ids).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (factory, _service_rx) = TestService::factory();
-    let service = bpa
-        .register_application(Some(ServiceId::Ipn(42)), factory)
+    let registered_service = Registered::empty();
+    let (factory, _service_rx) = TestService::factory(registered_service.clone());
+    bpa.register_application(Some(ServiceId::Ipn(42)), Box::new(factory))
         .await
         .unwrap();
-    let (cla, forwarded_rx) = PipelineCla::factory();
-    let cla = bpa.register_cla("test", cla).await.unwrap();
+    let service = registered_service.get();
+    let registered_cla = Registered::empty();
+    let (cla, forwarded_rx) = PipelineCla::factory(registered_cla.clone());
+    bpa.register_cla("test", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     let peer_addr = cla::Address::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,

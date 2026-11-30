@@ -5,7 +5,9 @@ use hardy_bpv7::{eid::Eid, status_report::ReasonCode};
 use hardy_eid_patterns::EidPattern;
 
 use super::*;
-use crate::{cla::table::Table, filter::pack::chains::FilterChains, service::table::Registration};
+use crate::{
+    cla::registry::ClaRegistry, filter::pack::chains::FilterChains, service::registry::Registration,
+};
 
 mod admin;
 mod deliver;
@@ -88,7 +90,7 @@ pub(crate) struct Dispatcher {
     rib: Arc<routing::Rib>,
     key_provider: Arc<dyn keys::KeyProvider>,
     filters: FilterChains,
-    clas: hardy_async::sync::spin::Once<Arc<Table>>,
+    clas: hardy_async::sync::spin::Once<Arc<ClaRegistry>>,
 
     // Dispatch queue
     dispatch_tx: storage::channel::Sender,
@@ -119,7 +121,7 @@ impl Dispatcher {
         rib: Arc<routing::Rib>,
         key_provider: Arc<dyn keys::KeyProvider>,
         filters: FilterChains,
-    ) -> (Arc<Self>, impl FnOnce(Arc<Table>)) {
+    ) -> (Arc<Self>, impl FnOnce(Arc<ClaRegistry>)) {
         if config.status_reports {
             warn!("Bundle status reports are enabled");
         }
@@ -193,7 +195,7 @@ impl Dispatcher {
             .trace_expect("cap clamped to the addressable bound at construction")
     }
 
-    fn clas(&self) -> &Arc<Table> {
+    fn clas(&self) -> &Arc<ClaRegistry> {
         // Other readers (poll_waiting, driven from Rib::start) cannot be
         // proven wired by the type system; this expect is the backstop.
         self.clas.get().trace_expect("CLA table not initialized")

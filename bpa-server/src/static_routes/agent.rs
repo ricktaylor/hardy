@@ -44,7 +44,7 @@ impl StaticRoutesAgent {
         routes_file: Option<PathBuf>,
         priority: Option<u32>,
         watch: Option<WatchMode>,
-    ) -> impl Factory<Component = Self> {
+    ) -> impl Factory {
         factory_fn(move |cx: Context| {
             Ok(Arc::new(Self {
                 routes_file: routes_file
@@ -143,7 +143,7 @@ async fn reload_routes(
 
 #[hardy_async::async_trait]
 impl Agent for StaticRoutesAgent {
-    async fn register(&self) -> routing::Result<()> {
+    async fn on_register(&self) -> routing::Result<()> {
         info!(
             "Loading static routes from '{}'",
             self.routes_file.display()
@@ -164,7 +164,7 @@ impl Agent for StaticRoutesAgent {
         Ok(())
     }
 
-    async fn unregister(&self) -> routing::Result<()> {
+    async fn on_unregister(&self) -> routing::Result<()> {
         self.tasks.shutdown().await;
         Ok(())
     }

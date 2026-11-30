@@ -14,9 +14,9 @@ mod factory;
 mod sink;
 mod static_agent;
 
-pub(crate) mod table;
+pub(crate) mod registry;
 
-pub use self::factory::{BoxFactory, Context, Factory, factory_fn};
+pub use self::factory::{Context, Factory, factory_fn};
 pub use self::sink::Sink;
 pub use self::static_agent::StaticAgent;
 
@@ -31,8 +31,8 @@ pub use self::static_agent::StaticAgent;
 /// work, unlike a [`Cla`](crate::cla::Cla), which is asked to forward, so
 /// the trait carries nothing but the lifecycle the BPA drives: the BPA
 /// builds the agent from a [`Factory`], owns it, brings it up with
-/// [`register`](Self::register) and takes it down with
-/// [`unregister`](Self::unregister), withdrawing every route the
+/// [`on_register`](Self::on_register) and takes it down with
+/// [`on_unregister`](Self::on_unregister), withdrawing every route the
 /// agent added.
 #[async_trait]
 pub trait Agent: Send + Sync {
@@ -48,7 +48,7 @@ pub trait Agent: Send + Sync {
     ///
     /// The default implementation does nothing, for an agent that is live
     /// from the moment it is built.
-    async fn register(&self) -> Result<()> {
+    async fn on_register(&self) -> Result<()> {
         Ok(())
     }
 
@@ -62,7 +62,7 @@ pub trait Agent: Send + Sync {
     /// The default implementation does nothing.
     ///
     /// [`Error::Disconnected`]: crate::routing::Error::Disconnected
-    async fn unregister(&self) -> Result<()> {
+    async fn on_unregister(&self) -> Result<()> {
         Ok(())
     }
 }

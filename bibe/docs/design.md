@@ -89,16 +89,16 @@ Tunnel destinations are encoded as CBOR-serialized EIDs within `cla::Address::Pr
 
 ### With hardy-bpa
 
-BIBE registers two components with the BPA:
+BIBE puts two components into the BPA, through one registration:
 
-- `BibeCla` registered as CLA named "bibe"
-- `DecapService` registered at a configured service endpoint
+- `BibeCla`, registered as the CLA named "bibe"
+- `DecapService`, which the CLA registers at the configured service endpoint from its own `on_register`, handing it the sink it dispatches through
 
-Virtual peers are registered via `add_tunnel()` which calls `sink.add_peer()`.
+The same `on_register` adds each configured tunnel destination as a virtual peer, via `sink.add_peer()`. Both happen before the CLA's registration returns, so the two halves come up together or not at all.
 
 ### With hardy-bpa-server
 
-hardy-bpa-server does not integrate BIBE: it has no `bibe` feature or configuration section. An embedder builds a `Bibe` from a `bibe::Config` (tunnel source, decap service id, tunnels) and calls `Bibe::register`.
+hardy-bpa-server does not integrate BIBE: it has no `bibe` feature or configuration section. An embedder writes a `bibe::Config` (tunnel source, decap service id, tunnels) and calls `bibe::register`, which hands the BPA a factory for the CLA; the CLA brings up its tunnels and its decapsulation service as the BPA registers it.
 
 ---
 
@@ -300,9 +300,12 @@ Register virtual peers at startup, then routes use standard `via` syntax:
 
 ```rust
 // Register virtual peers (in bpa-server initialization)
-bibe.add_tunnel(NodeId::new("dtn://tunnel-a"), Eid::new("ipn:200.12")).await?;
-bibe.add_tunnel(NodeId::new("dtn://tunnel-b"), Eid::new("ipn:201.12")).await?;
-bibe.add_tunnel(NodeId::new("dtn://tunnel-c"), Eid::new("ipn:202.12")).await?;
+let config = bibe::Config::new(Eid::new("ipn:1.0"))
+    .with_tunnel(NodeId::new("dtn://tunnel-a"), Eid::new("ipn:200.12"))
+    .with_tunnel(NodeId::new("dtn://tunnel-b"), Eid::new("ipn:201.12"))
+    .with_tunnel(NodeId::new("dtn://tunnel-c"), Eid::new("ipn:202.12"));
+
+bibe::register(&config, bpa.clone()).await?;
 ```
 
 ```

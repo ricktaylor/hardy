@@ -16,14 +16,17 @@ use crate::{
 /// # Example
 ///
 /// ```ignore
-/// use hardy_bpa::routing::{RegistrarExt, RouteAction, StaticAgent};
+/// use hardy_bpa::{
+///     bpa::BpaRegistration as _,
+///     routing::{RouteAction, StaticAgent},
+/// };
 ///
 /// bpa.register_routing_agent(
 ///     "my_routes",
-///     StaticAgent::factory(&[
+///     Box::new(StaticAgent::factory(&[
 ///         ("ipn:*.*".parse().unwrap(), RouteAction::Via("ipn:0.2.0".parse().unwrap()), 30),
 ///         ("dtn://drop/**".parse().unwrap(), RouteAction::Drop(None), 50),
-///     ]),
+///     ])),
 /// )
 /// .await?;
 /// ```
@@ -34,7 +37,7 @@ pub struct StaticAgent {
 
 impl StaticAgent {
     /// A factory for an agent installing `routes`.
-    pub fn factory(routes: &[(EidPattern, RouteAction, u32)]) -> impl Factory<Component = Self> {
+    pub fn factory(routes: &[(EidPattern, RouteAction, u32)]) -> impl Factory + use<> {
         let routes = routes.to_vec();
         factory_fn(move |cx: Context| {
             Ok(Arc::new(Self {
@@ -47,7 +50,7 @@ impl StaticAgent {
 
 #[async_trait]
 impl Agent for StaticAgent {
-    async fn register(&self) -> Result<()> {
+    async fn on_register(&self) -> Result<()> {
         // A route the RIB rejects is one route lost, not a reason to
         // strand the rest: each is reported and the agent runs on.
         for (pattern, action, priority) in &self.routes {

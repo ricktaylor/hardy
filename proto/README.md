@@ -33,10 +33,11 @@ The crate uses an `RpcProxy` pattern with split reader/writer tasks and a bounde
 
 ```rust
 // Client: connect to a remote BPA
+use hardy_bpa::bpa::BpaRegistration as _;
 use hardy_proto::client::RemoteBpa;
 
 let remote_bpa = RemoteBpa::new("http://[::1]:50051".to_string());
-cla.register(&remote_bpa, "tcp0".to_string(), None).await?;
+remote_bpa.register_cla("tcp0", Box::new(cla_factory)).await?;
 
 // Server: expose a local BPA over gRPC
 use hardy_proto::server;

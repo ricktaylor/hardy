@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **BREAKING:** `EchoService::factory()` replaces the service's constructor: it is handed to `BpaRegistration::register_application` or `register_service` and the BPA builds and owns the service from it. The service is complete the moment it is built — the sink it replies through arrives in the `ServiceContext` and is an ordinary field, so there is no late-filled cell behind `unregister()` — and the endpoint it answers on is whatever the BPA settles, which an echo service never needs to look at.
+
 ## [0.2.0]
 
 ### Changed

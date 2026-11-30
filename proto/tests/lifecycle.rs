@@ -5,9 +5,10 @@
 
 mod common;
 
-use common::MockBpa;
+use common::{MockBpa, Registered};
 use hardy_bpa::async_trait;
-use hardy_bpa::routing::{Agent, Context, Factory, RegistrarExt, Sink, factory_fn};
+use hardy_bpa::bpa::BpaRegistration as _;
+use hardy_bpa::routing::{Agent, Context, Factory, Sink, factory_fn};
 use hardy_proto::client::RemoteBpa;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,12 +20,14 @@ struct MockRoutingAgent {
 }
 
 impl MockRoutingAgent {
-    fn factory() -> impl Factory<Component = Self> {
-        factory_fn(|cx: Context| {
-            Ok(Arc::new(Self {
+    fn factory(registered: Arc<Registered<Self>>) -> impl Factory {
+        factory_fn(move |cx: Context| {
+            let agent = Arc::new(Self {
                 sink: cx.sink,
                 unregisters: AtomicUsize::new(0),
-            }))
+            });
+            registered.set(&agent);
+            Ok(agent)
         })
     }
 
@@ -39,7 +42,7 @@ impl MockRoutingAgent {
 
 #[async_trait]
 impl Agent for MockRoutingAgent {
-    async fn unregister(&self) -> hardy_bpa::routing::Result<()> {
+    async fn on_unregister(&self) -> hardy_bpa::routing::Result<()> {
         self.unregisters.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -56,10 +59,15 @@ async fn life_01_client_initiated_unregister() {
     let bpa = Arc::new(MockBpa::new());
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["routing"]).await;
 
-    let agent = RemoteBpa::new(grpc_addr)
-        .register_routing_agent("test-agent", MockRoutingAgent::factory())
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
+        .register_routing_agent(
+            "test-agent",
+            Box::new(MockRoutingAgent::factory(registered.clone())),
+        )
         .await
         .expect("registration should succeed");
+    let agent = registered.get();
 
     assert!(
         !agent.is_unregistered(),
@@ -103,10 +111,15 @@ async fn life_02_bpa_initiated_unregister() {
     let bpa = Arc::new(MockBpa::new());
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["routing"]).await;
 
-    let agent = RemoteBpa::new(grpc_addr)
-        .register_routing_agent("test-agent", MockRoutingAgent::factory())
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
+        .register_routing_agent(
+            "test-agent",
+            Box::new(MockRoutingAgent::factory(registered.clone())),
+        )
         .await
         .expect("registration should succeed");
+    let agent = registered.get();
 
     assert!(!agent.is_unregistered());
 
@@ -117,7 +130,7 @@ async fn life_02_bpa_initiated_unregister() {
         .clone()
         .expect("BPA should have the server-side agent");
     server_agent
-        .unregister()
+        .on_unregister()
         .await
         .expect("the agent unregisters cleanly");
 
@@ -143,10 +156,15 @@ async fn life_04_server_crash() {
     let bpa = Arc::new(MockBpa::new());
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["routing"]).await;
 
-    let agent = RemoteBpa::new(grpc_addr)
-        .register_routing_agent("test-agent", MockRoutingAgent::factory())
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
+        .register_routing_agent(
+            "test-agent",
+            Box::new(MockRoutingAgent::factory(registered.clone())),
+        )
         .await
         .expect("registration should succeed");
+    let agent = registered.get();
 
     assert!(!agent.is_unregistered());
 
@@ -175,10 +193,15 @@ async fn life_05_simultaneous_unregister() {
     let bpa = Arc::new(MockBpa::new());
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["routing"]).await;
 
-    let agent = RemoteBpa::new(grpc_addr)
-        .register_routing_agent("test-agent", MockRoutingAgent::factory())
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
+        .register_routing_agent(
+            "test-agent",
+            Box::new(MockRoutingAgent::factory(registered.clone())),
+        )
         .await
         .expect("registration should succeed");
+    let agent = registered.get();
 
     // Fire both unregister paths concurrently
     let bpa_clone = bpa.clone();
@@ -206,10 +229,15 @@ async fn life_06_exactly_once_unregister() {
     let bpa = Arc::new(MockBpa::new());
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["routing"]).await;
 
-    let agent = RemoteBpa::new(grpc_addr)
-        .register_routing_agent("test-agent", MockRoutingAgent::factory())
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
+        .register_routing_agent(
+            "test-agent",
+            Box::new(MockRoutingAgent::factory(registered.clone())),
+        )
         .await
         .expect("registration should succeed");
+    let agent = registered.get();
 
     assert_eq!(agent.unregister_count(), 0);
 

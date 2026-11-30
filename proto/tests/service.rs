@@ -5,11 +5,11 @@
 
 mod common;
 
-use common::MockBpa;
+use common::{MockBpa, Registered};
 use hardy_bpa::async_trait;
+use hardy_bpa::bpa::BpaRegistration as _;
 use hardy_bpa::service::{
-    RegistrarExt, Service, ServiceContext, ServiceFactory, ServiceSink, StatusNotify,
-    service_factory_fn,
+    Service, ServiceContext, ServiceFactory, ServiceSink, StatusNotify, service_factory_fn,
 };
 use hardy_bpv7::eid::Eid;
 use hardy_proto::client::RemoteBpa;
@@ -26,21 +26,23 @@ struct MockService {
 }
 
 impl MockService {
-    fn factory() -> impl ServiceFactory<Component = Self> {
-        service_factory_fn(|cx: ServiceContext| {
-            Ok(Arc::new(Self {
+    fn factory(registered: Arc<Registered<Self>>) -> impl ServiceFactory {
+        service_factory_fn(move |cx: ServiceContext| {
+            let service = Arc::new(Self {
                 sink: cx.sink,
                 endpoint: cx.endpoint,
                 received: AtomicBool::new(false),
                 status_notified: AtomicBool::new(false),
-            }))
+            });
+            registered.set(&service);
+            Ok(service)
         })
     }
 }
 
 #[async_trait]
 impl Service for MockService {
-    async fn deliver(
+    async fn on_deliver(
         &self,
         _bundle_id: &hardy_bpv7::bundle::Id,
         _expiry: time::OffsetDateTime,
@@ -51,7 +53,7 @@ impl Service for MockService {
         Ok(())
     }
 
-    async fn report_status(
+    async fn on_status_notify(
         &self,
         _bundle_id: &hardy_bpv7::bundle::Id,
         _from: &Eid,
@@ -69,13 +71,15 @@ async fn svc_cli_01_registration() {
     let bpa = Arc::new(MockBpa::new());
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["service"]).await;
 
-    let service = RemoteBpa::new(grpc_addr)
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
         .register_service(
             Some(hardy_bpv7::eid::Service::Ipn(42)),
-            MockService::factory(),
+            Box::new(MockService::factory(registered.clone())),
         )
         .await
         .expect("registration should succeed");
+    let service = registered.get();
 
     assert_eq!(service.endpoint.to_string(), "ipn:1.42");
 
@@ -90,13 +94,15 @@ async fn svc_cli_02_send_bundle() {
     let bpa = Arc::new(MockBpa::new());
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["service"]).await;
 
-    let service = RemoteBpa::new(grpc_addr)
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
         .register_service(
             Some(hardy_bpv7::eid::Service::Ipn(42)),
-            MockService::factory(),
+            Box::new(MockService::factory(registered.clone())),
         )
         .await
         .expect("registration should succeed");
+    let service = registered.get();
 
     // send() calls the mock BPA sink which is unimplemented — expect an error
     let result = service
@@ -116,13 +122,15 @@ async fn svc_cli_03_receive_bundle() {
     let bpa = Arc::new(MockBpa::new());
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["service"]).await;
 
-    let service = RemoteBpa::new(grpc_addr)
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
         .register_service(
             Some(hardy_bpv7::eid::Service::Ipn(42)),
-            MockService::factory(),
+            Box::new(MockService::factory(registered.clone())),
         )
         .await
         .expect("registration should succeed");
+    let service = registered.get();
 
     assert!(!service.received.load(Ordering::Relaxed));
 
@@ -138,7 +146,7 @@ async fn svc_cli_03_receive_bundle() {
     let bundle_id = hardy_bpv7::bundle::Id::default();
     let expiry = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
     server_service
-        .deliver(&bundle_id, expiry, total_len, &mut data)
+        .on_deliver(&bundle_id, expiry, total_len, &mut data)
         .await
         .expect("Delivery should succeed");
 
@@ -158,13 +166,15 @@ async fn svc_cli_04_status_notify() {
     let bpa = Arc::new(MockBpa::new());
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["service"]).await;
 
-    let service = RemoteBpa::new(grpc_addr)
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
         .register_service(
             Some(hardy_bpv7::eid::Service::Ipn(42)),
-            MockService::factory(),
+            Box::new(MockService::factory(registered.clone())),
         )
         .await
         .expect("registration should succeed");
+    let service = registered.get();
 
     assert!(!service.status_notified.load(Ordering::Relaxed));
 
@@ -182,7 +192,7 @@ async fn svc_cli_04_status_notify() {
     let from: Eid = "ipn:2.0".parse().unwrap();
 
     server_service
-        .report_status(
+        .on_status_notify(
             &bundle_id,
             &from,
             StatusNotify::Delivered,
@@ -209,19 +219,24 @@ struct ReplyingService {
 }
 
 impl ReplyingService {
-    fn factory(replied: Arc<AtomicUsize>) -> impl ServiceFactory<Component = Self> {
+    fn factory(
+        replied: Arc<AtomicUsize>,
+        registered: Arc<Registered<Self>>,
+    ) -> impl ServiceFactory {
         service_factory_fn(move |cx: ServiceContext| {
-            Ok(Arc::new(Self {
+            let service = Arc::new(Self {
                 sink: cx.sink,
                 replied,
-            }))
+            });
+            registered.set(&service);
+            Ok(service)
         })
     }
 }
 
 #[async_trait]
 impl Service for ReplyingService {
-    async fn deliver(
+    async fn on_deliver(
         &self,
         _bundle_id: &hardy_bpv7::bundle::Id,
         _expiry: time::OffsetDateTime,
@@ -238,7 +253,7 @@ impl Service for ReplyingService {
         Ok(())
     }
 
-    async fn report_status(
+    async fn on_status_notify(
         &self,
         _bundle_id: &hardy_bpv7::bundle::Id,
         _from: &Eid,
@@ -260,13 +275,18 @@ async fn svc_cli_06_concurrent_reply_from_deliver() {
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["service"]).await;
 
     let replied = Arc::new(AtomicUsize::new(0));
-    let service = RemoteBpa::new(grpc_addr)
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
         .register_service(
             Some(hardy_bpv7::eid::Service::Ipn(42)),
-            ReplyingService::factory(replied.clone()),
+            Box::new(ReplyingService::factory(
+                replied.clone(),
+                registered.clone(),
+            )),
         )
         .await
         .expect("registration should succeed");
+    let service = registered.get();
 
     let server_service = bpa
         .last_service
@@ -284,7 +304,7 @@ async fn svc_cli_06_concurrent_reply_from_deliver() {
             let mut data = hardy_bpa::Bytes::from_static(b"payload");
             let total_len = data.len() as u64;
             let _ = server_service
-                .deliver(
+                .on_deliver(
                     &hardy_bpv7::bundle::Id::default(),
                     expiry,
                     total_len,

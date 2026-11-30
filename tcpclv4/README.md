@@ -37,15 +37,18 @@ The `Tcpclv4` type registers with any `BpaRegistration` implementation (local or
 use hardy_tcpclv4::Tcpclv4;
 
 // Every builder setting has a documented default; TLS is described with
-// tls::Tls::builder(), attached with .tls(..) and loaded by build()
-let cla = Arc::new(Tcpclv4::builder().build()?);
+// tls::Tls::builder(), attached with .tls(..) and loaded by build().
+// The listeners bind and the TLS material loads as the factory is
+// assembled, so those errors surface before anything reaches the BPA
+let factory = Tcpclv4::builder().peer(peer_name).build()?;
 
-// Register with a BPA (local or remote), then dial a peer
-bpa.register_cla("tcp0".to_string(), cla.clone(), None).await?;
-cla.connect(&remote_addr).await?;
+// Register with a BPA, local or remote: the BPA builds the entity, which
+// opens its listeners and dials its configured peers from its own
+// on_register hook
+bpa.register_cla("tcp0", Box::new(factory)).await?;
 
 // Clean shutdown
-cla.unregister().await;
+bpa.shutdown().await;
 ```
 
 ## Documentation

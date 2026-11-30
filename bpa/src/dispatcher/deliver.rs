@@ -9,7 +9,7 @@ use hardy_bpv7::{
 };
 
 use super::*;
-use crate::service::table::{Kind, Registration};
+use crate::service::registry::{Kind, Registration};
 
 impl Dispatcher {
     #[cfg_attr(feature = "instrument", instrument(skip(self, bundle),fields(bundle.id = %bundle.id())))]
@@ -99,7 +99,7 @@ impl Dispatcher {
                 // bundle is in hand, so it travels as a single Final segment.
                 let total_len = data.len() as u64;
                 service
-                    .deliver(bundle.id(), bundle.expiry(), total_len, &mut data)
+                    .on_deliver(bundle.id(), bundle.expiry(), total_len, &mut data)
                     .await
             }
             Kind::Application(service) => {
@@ -170,7 +170,7 @@ impl Dispatcher {
                 // hand, so it travels as a single Final segment.
                 let total_len = payload.len() as u64;
                 service
-                    .deliver(
+                    .on_deliver(
                         bundle.id(),
                         bundle.expiry(),
                         bundle.primary().flags.app_ack_requested,

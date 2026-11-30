@@ -2,7 +2,7 @@ use hardy_bpv7::bundle::Id;
 use thiserror::Error;
 
 use crate::{
-    Arc, async_trait,
+    async_trait,
     stream::{BufferError, Receiver},
 };
 
@@ -12,11 +12,11 @@ mod queue;
 mod sink;
 
 pub(crate) mod peers;
-pub(crate) mod table;
+pub(crate) mod registry;
 
 pub use crate::stream::Segment;
 pub use address::{Address, AddressType};
-pub use factory::{BoxFactory, Context, Factory, Request, Terms, factory_fn};
+pub use factory::{ClaInit, Context, Factory, Terms, factory_fn};
 pub use sink::Sink;
 
 /// A specialized `Result` type for CLA operations.
@@ -166,9 +166,9 @@ pub enum Acceptance {
 ///
 /// A CLA transmits and receives bundles over its own medium. The BPA
 /// builds it from a [`Factory`], owns it, and drives its lifecycle:
-/// [`register`](Self::register) opens the transport,
+/// [`on_register`](Self::on_register) opens the transport,
 /// [`forward`](Self::forward) carries bundles out, and
-/// [`unregister`](Self::unregister) closes everything again. Traffic
+/// [`on_unregister`](Self::on_unregister) closes everything again. Traffic
 /// in the other direction goes through the [`Sink`] the [`Context`]
 /// carries, which the CLA keeps for as long as it is attached.
 ///
@@ -190,7 +190,7 @@ pub trait Cla: Send + Sync {
     ///
     /// The default implementation does nothing, for a CLA that is live
     /// from the moment it is built.
-    async fn register(&self) -> Result<()> {
+    async fn on_register(&self) -> Result<()> {
         Ok(())
     }
 
@@ -202,7 +202,7 @@ pub trait Cla: Send + Sync {
     /// from here; an `Err` is logged and teardown continues regardless.
     ///
     /// The default implementation does nothing.
-    async fn unregister(&self) -> Result<()> {
+    async fn on_unregister(&self) -> Result<()> {
         Ok(())
     }
 
@@ -250,48 +250,4 @@ pub trait Cla: Send + Sync {
         total_len: u64,
         stream: &mut dyn Receiver<Segment>,
     ) -> Result<ForwardOutcome>;
-}
-
-/// Somewhere a CLA can be registered: a local BPA, or a proxy standing in
-/// for a remote one.
-///
-/// This is the dyn-compatible half of the door, taking an erased
-/// [`BoxFactory`]. Callers use [`RegistrarExt::register_cla`] instead,
-/// which keeps the concrete component type and hands it back.
-///
-/// An `Ok` return means the factory was built and the CLA started; the
-/// registrar may not report success without having done both.
-#[async_trait]
-pub trait Registrar: Send + Sync {
-    /// Builds the CLA `factory` makes, files it under `name`, and starts
-    /// it.
-    async fn register_cla_boxed(&self, name: &str, factory: BoxFactory<'_>) -> Result<()>;
-}
-
-/// The typed [`Registrar`] door.
-#[async_trait]
-pub trait RegistrarExt: Registrar {
-    /// Builds the CLA `factory` makes, files it under `name`, starts it,
-    /// and hands back the component the registrar now owns.
-    ///
-    /// The returned handle is for the embedder's own use: reconfiguring
-    /// the CLA, reading its statistics. Holding it does not keep the CLA
-    /// registered, and dropping it does not unregister it: the registrar
-    /// owns the CLA until it leaves through
-    /// [`Sink::unregister`] or the BPA
-    /// shuts down.
-    async fn register_cla<F: Factory>(&self, name: &str, factory: F) -> Result<Arc<F::Component>>;
-}
-
-#[async_trait]
-impl<T: Registrar + ?Sized> RegistrarExt for T {
-    async fn register_cla<F: Factory>(&self, name: &str, factory: F) -> Result<Arc<F::Component>> {
-        let mut component = None;
-        self.register_cla_boxed(name, BoxFactory::capturing(factory, &mut component))
-            .await?;
-
-        // `Registrar`'s contract: an `Ok` return means the factory was
-        // built, and building it fills the slot.
-        Ok(component.expect("Registrar reported success without building the factory"))
-    }
 }

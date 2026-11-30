@@ -6,28 +6,22 @@ enabling bundles to be tunneled through intermediate DTN networks by wrapping an
 inner bundle inside the payload of an outer bundle. It uses a hybrid CLA/Service
 architecture: encapsulation is performed by a [`Cla`](hardy_bpa::cla::Cla)
 implementation that intercepts `forward()` calls, while decapsulation is handled by
-a [`Service`](Service) that receives outer bundles, extracts
+a [`Service`](hardy_bpa::service::Service) that receives outer bundles, extracts
 the inner bundle, and re-injects it into the BPA. Tunnel destinations are registered
-as virtual peers, making them routable via standard BPA forwarding.
+as virtual peers, making them routable via standard BPA forwarding. [`register`]
+hands the BPA the CLA, which stands the rest up as the BPA registers it.
 */
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
 extern crate alloc;
 
-use alloc::sync::Arc;
+use alloc::{boxed::Box, sync::Arc};
 
-// Both subsystems name their typed door `Registrar`, so each is
-// aliased to the subsystem it belongs to.
-use hardy_bpa::{
-    cla::{Registrar as ClaRegistrar, RegistrarExt as _},
-    service::{Registrar as ServiceRegistrar, RegistrarExt as _},
-};
-use hardy_bpv7::eid::{Eid, NodeId};
+use hardy_bpa::bpa::BpaRegistration;
 use thiserror::Error as ThisError;
-use tracing::debug;
 
-use crate::{cla::BibeCla, service::DecapService};
+use crate::cla::BibeCla;
 
 mod cla;
 mod config;
@@ -36,96 +30,39 @@ mod service;
 
 pub use config::{Config, Tunnel};
 
-/// BIBE tunnel endpoint manager.
+/// Registers the BIBE CLA `config` describes with `bpa`.
 ///
-/// Provides Bundle-in-Bundle Encapsulation for tunneling bundles
-/// through intermediate networks. Uses a hybrid architecture:
-/// - CLA for encapsulation (via `forward()`)
-/// - Service for decapsulation (via `deliver()`)
-pub struct Bibe {
-    cla: Arc<BibeCla>,
-    decap_service: Arc<DecapService>,
-}
+/// The BPA owns the CLA from here on. As the BPA registers it, the CLA
+/// adds every tunnel `config` lists as a virtual peer and registers the
+/// decapsulation service that re-injects what it decapsulates, so the
+/// two halves come up together or not at all.
+///
+/// # Example
+/// ```ignore
+/// let config = bibe::Config::new(Eid::new("ipn:1.0"))
+///     .with_decap_service_id(Service::Ipn(12))
+///     .with_tunnel(NodeId::new("dtn://tunnel1"), Eid::new("ipn:100.12"));
+///
+/// bibe::register(&config, bpa.clone()).await?;
+/// ```
+///
+/// # Errors
+///
+/// Returns an error if the registration is refused, if a configured
+/// tunnel destination cannot be added as a peer, or if the
+/// decapsulation service cannot be registered.
+pub async fn register<B>(config: &Config, bpa: Arc<B>) -> Result<(), Error>
+where
+    B: BpaRegistration + 'static,
+{
+    // The CLA needs the BPA to register its decapsulation half, and
+    // takes it as the trait object so nothing downstream is generic.
+    let registration: Arc<dyn BpaRegistration> = bpa.clone();
 
-impl Bibe {
-    /// Registers the CLA and the decapsulation service `config` describes
-    /// with `bpa`, and adds every tunnel destination it lists.
-    ///
-    /// The BPA owns both components from here on; the handle returned is
-    /// for adding further tunnels and for unregistering.
-    ///
-    /// # Example
-    /// ```ignore
-    /// let config = bibe::Config::new(Eid::new("ipn:1.0"))
-    ///     .with_decap_service_id(Service::Ipn(12))
-    ///     .with_tunnel(NodeId::new("dtn://tunnel1"), Eid::new("ipn:100.12"));
-    ///
-    /// let bibe = bibe::Bibe::register(&config, &bpa).await?;
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if either registration is refused, or if a
-    /// configured tunnel destination cannot be added as a peer.
-    pub async fn register<B>(config: &Config, bpa: &B) -> Result<Self, Error>
-    where
-        B: ClaRegistrar + ServiceRegistrar + ?Sized,
-    {
-        // The CLA carries `Address::Private` peers and declares no receive
-        // limit: the encapsulation overhead is per bundle, so the
-        // outer-vs-limit check happens per forward instead.
-        let cla = bpa
-            .register_cla("bibe", BibeCla::factory(config.tunnel_source.clone()))
-            .await?;
+    bpa.register_cla("bibe", Box::new(BibeCla::factory(config, registration)))
+        .await?;
 
-        let decap_service = bpa
-            .register_service(
-                config.decap_service_id.clone(),
-                DecapService::factory(cla.clone()),
-            )
-            .await?;
-
-        for tunnel in &config.tunnels {
-            cla.add_tunnel(tunnel.tunnel.clone(), tunnel.decap_endpoint.clone())
-                .await?;
-        }
-
-        debug!("BIBE initialized with {} tunnels", config.tunnels.len());
-
-        Ok(Self { cla, decap_service })
-    }
-
-    /// Unregisters this BIBE instance from the BPA.
-    pub async fn unregister(&self) {
-        self.cla.unregister().await;
-        self.decap_service.unregister().await;
-    }
-
-    /// Register a tunnel destination (creates virtual peer).
-    ///
-    /// This registers a "virtual peer" with the CLA, enabling routes
-    /// to use `via <tunnel_id>` to tunnel traffic through BIBE.
-    ///
-    /// The `tunnel_id` NodeId becomes routable, and bundles forwarded to it
-    /// will be encapsulated with `decap_endpoint` as the outer destination.
-    ///
-    /// # Example
-    /// ```ignore
-    /// // Register tunnel
-    /// bibe.add_tunnel(
-    ///     NodeId::new("dtn://tunnel1"),
-    ///     Eid::new("ipn:100.12")
-    /// ).await?;
-    ///
-    /// // Now routes can use: ipn:200.* via dtn://tunnel1
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the BPA refuses the virtual peer.
-    pub async fn add_tunnel(&self, tunnel_id: NodeId, decap_endpoint: Eid) -> Result<(), Error> {
-        self.cla.add_tunnel(tunnel_id, decap_endpoint).await
-    }
+    Ok(())
 }
 
 /// Errors from BIBE operations.
@@ -153,10 +90,7 @@ pub enum Error {
     /// The BPA refused the encapsulated bundle.
     #[error("the BPA refused the encapsulated bundle")]
     Refused,
-    /// Failed to dispatch bundle.
+    /// The CLA half failed: registering it, or dispatching through it.
     #[error(transparent)]
-    Dispatch(#[from] hardy_bpa::cla::Error),
-    /// Failed to register service with BPA.
-    #[error(transparent)]
-    ServiceRegistration(#[from] hardy_bpa::service::Error),
+    Cla(#[from] hardy_bpa::cla::Error),
 }

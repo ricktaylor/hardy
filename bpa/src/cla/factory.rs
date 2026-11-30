@@ -8,23 +8,23 @@ use core::{
 use super::{AddressType, Cla, Result, Sink};
 use crate::{Arc, node_ids::NodeIds};
 
-/// What a CLA asks of the BPA.
+/// A CLA's set-once declarations.
 ///
 /// Every field is a preference rather than a demand: `None` leaves the
-/// BPA's own value governing. The BPA reads the request once, before the
-/// CLA exists, and answers with the [`Terms`] it settles on.
+/// BPA's own value governing. The BPA reads the declarations once, before
+/// the CLA exists, and answers with the [`Terms`] it settles on.
 ///
 /// A CLA names the fields it cares about and defaults the rest:
 ///
 /// ```
-/// # use hardy_bpa::cla::{AddressType, Request};
-/// let request = Request {
+/// # use hardy_bpa::cla::{AddressType, ClaInit};
+/// let init = ClaInit {
 ///     address_type: Some(AddressType::Tcp),
 ///     ..Default::default()
 /// };
 /// ```
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Request {
+pub struct ClaInit {
     /// The address type this CLA handles.
     pub address_type: Option<AddressType>,
 
@@ -53,12 +53,12 @@ pub struct Request {
     pub max_bundle_size: Option<NonZeroU64>,
 }
 
-/// What the BPA settled against a CLA's [`Request`].
+/// What the BPA settled against a CLA's [`ClaInit`] declarations.
 ///
 /// Delivered in the [`Context`] and fixed for the life of the attachment:
 /// a CLA whose circumstances change unregisters and registers again,
 /// negotiating from scratch. A CLA's tests mint terms the way a CLA
-/// declares a request, to build the CLA under the terms they exercise.
+/// declares its `ClaInit`, to build the CLA under the terms they exercise.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Terms {
     /// The lanes the CLA transmits on, indexed `0..n`; `None` is the
@@ -77,14 +77,14 @@ pub struct Terms {
 }
 
 impl Terms {
-    // Settles a request against the BPA's own receive limit, the one
+    // Settles the declarations against the BPA's own receive limit, the one
     // value both sides declare. The smaller limit wins, and a side that
     // declared none defers to the other. Lanes are the CLA's own count,
     // so they pass through as asked.
-    pub(crate) fn negotiate(request: Request, max_bundle_size: Option<NonZeroU64>) -> Self {
+    pub(crate) fn negotiate(init: ClaInit, max_bundle_size: Option<NonZeroU64>) -> Self {
         Self {
-            lane_count: request.lane_count,
-            max_bundle_size: match (max_bundle_size, request.max_bundle_size) {
+            lane_count: init.lane_count,
+            max_bundle_size: match (max_bundle_size, init.max_bundle_size) {
                 (Some(bpa), Some(cla)) => Some(bpa.min(cla)),
                 (bpa, cla) => bpa.or(cla),
             },
@@ -101,7 +101,7 @@ pub struct Context {
     /// The BPA's own identities: a fact handed over, not a term agreed.
     pub node_ids: Arc<NodeIds>,
 
-    /// What the BPA settled against the CLA's request.
+    /// What the BPA settled against the CLA's declarations.
     pub terms: Terms,
 }
 
@@ -129,43 +129,52 @@ impl Debug for Context {
 ///
 /// A CLA crate exposes its own factory, such as `Tcpclv4::factory(&config)`,
 /// so what a CLA needs stays with the CLA that knows it. One with nothing
-/// to ask for is written with [`factory_fn`].
+/// to declare is written with [`factory_fn`].
 pub trait Factory: Send {
-    /// The CLA this factory builds.
-    type Component: Cla + 'static;
-
-    /// What this CLA needs from the BPA, read once, before construction.
-    fn request(&self) -> Request {
-        Request::default()
+    /// The CLA's set-once declarations, read once, before construction.
+    fn init(&self) -> ClaInit {
+        ClaInit::default()
     }
 
     /// Builds the CLA against the terms the BPA settled.
     ///
     /// Wiring only: no I/O, no spawned tasks, and no use of `cx.sink`.
-    /// Opening a listener belongs in [`Cla::register`], which the BPA
+    /// Opening a listener belongs in [`Cla::on_register`], which the BPA
     /// calls as soon as this returns.
     ///
     /// `Err` means the settled terms are ones this CLA cannot work under:
     /// the CLA's half of the negotiation.
-    fn build(self, cx: Context) -> Result<Arc<Self::Component>>;
+    fn build(self: Box<Self>, cx: Context) -> Result<Arc<dyn Cla>>;
 }
 
-/// A [`Factory`] from a request and a closure, for a CLA whose
-/// construction needs nothing but its context.
+// An erased factory is a factory, so a `Box<dyn Factory>` chosen at run
+// time declares like a concrete one.
+impl<F: Factory + ?Sized> Factory for Box<F> {
+    fn init(&self) -> ClaInit {
+        (**self).init()
+    }
+
+    fn build(self: Box<Self>, cx: Context) -> Result<Arc<dyn Cla>> {
+        (*self).build(cx)
+    }
+}
+
+/// A [`Factory`] from the CLA's declarations and a closure, for a CLA
+/// whose construction needs nothing but its context.
 ///
 /// ```ignore
-/// cla::factory_fn(cla::Request::default(), |cx| Ok(Arc::new(MyCla::new(cx))))
+/// cla::factory_fn(ClaInit::default(), |cx| Ok(Arc::new(MyCla::new(cx))))
 /// ```
-pub fn factory_fn<C, F>(request: Request, build: F) -> impl Factory<Component = C>
+pub fn factory_fn<C, F>(init: ClaInit, build: F) -> impl Factory
 where
     C: Cla + 'static,
     F: FnOnce(Context) -> Result<Arc<C>> + Send,
 {
-    FactoryFn { request, build }
+    FactoryFn { init, build }
 }
 
 struct FactoryFn<F> {
-    request: Request,
+    init: ClaInit,
     build: F,
 }
 
@@ -174,73 +183,11 @@ where
     C: Cla + 'static,
     F: FnOnce(Context) -> Result<Arc<C>> + Send,
 {
-    type Component = C;
-
-    fn request(&self) -> Request {
-        self.request
+    fn init(&self) -> ClaInit {
+        self.init
     }
 
-    fn build(self, cx: Context) -> Result<Arc<C>> {
-        (self.build)(cx)
-    }
-}
-
-/// A [`Factory`] erased for [`Registrar`](super::Registrar), which is
-/// dyn-compatible and so cannot carry one.
-///
-/// A factory has two capabilities, and neither needs dispatch once the
-/// associated type is gone: the request is answered at erasure, and the
-/// constructor becomes a closure. [`RegistrarExt::register_cla`] erases
-/// for the caller, so this type is only named by a `Registrar`
-/// implementation.
-///
-/// [`RegistrarExt::register_cla`]: super::RegistrarExt::register_cla
-pub struct BoxFactory<'a> {
-    request: Request,
-    build: Box<dyn FnOnce(Context) -> Result<Arc<dyn Cla>> + Send + 'a>,
-}
-
-impl<'a> BoxFactory<'a> {
-    /// Erases `factory`.
-    pub fn new<F: Factory + 'a>(factory: F) -> Self {
-        Self {
-            request: factory.request(),
-            build: Box::new(|cx| factory.build(cx).map(|cla| cla as Arc<dyn Cla>)),
-        }
-    }
-
-    // Erases `factory`, leaving the CLA it builds in `slot` so
-    // `RegistrarExt::register_cla` can hand the concrete type back without
-    // a downcast.
-    pub(crate) fn capturing<F: Factory + 'a>(
-        factory: F,
-        slot: &'a mut Option<Arc<F::Component>>,
-    ) -> Self {
-        Self {
-            request: factory.request(),
-            build: Box::new(|cx| {
-                let cla = factory.build(cx)?;
-                *slot = Some(cla.clone());
-                Ok(cla)
-            }),
-        }
-    }
-
-    /// What the erased factory asks of the BPA, read at erasure.
-    pub fn request(&self) -> Request {
-        self.request
-    }
-
-    /// Builds the CLA, as [`Factory::build`] does.
-    pub fn build(self, cx: Context) -> Result<Arc<dyn Cla>> {
-        (self.build)(cx)
-    }
-}
-
-impl Debug for BoxFactory<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BoxFactory")
-            .field("request", &self.request)
-            .finish_non_exhaustive()
+    fn build(self: Box<Self>, cx: Context) -> Result<Arc<dyn Cla>> {
+        (self.build)(cx).map(|cla| cla as Arc<dyn Cla>)
     }
 }

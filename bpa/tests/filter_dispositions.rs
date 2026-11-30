@@ -21,19 +21,19 @@ use std::{
 
 use hardy_bpa::{
     Bytes, async_trait,
-    bpa::Bpa,
+    bpa::{Bpa, BpaRegistration as _},
     builder::BpaBuilder,
     bundle::{Bundle, BundleMetadata, BundleStatus},
-    cla::{self, Context, RegistrarExt, Request, factory_fn},
+    cla::{self, ClaInit, Context, Factory, factory_fn},
     filter::{
         Classifier, ClassifyContext, RewriteContext, Rewriter, Verdict, Verifier, VerifyContext,
         pack::FilterPack, slots::MetadataDelta,
     },
     node_ids::NodeIds,
     service::{
-        self, Application, ApplicationContext, ApplicationFactory, ApplicationSink,
-        RegistrarExt as _, SendOptions, Service, ServiceContext, ServiceFactory, ServiceSink,
-        StatusNotify, application_factory_fn, service_factory_fn,
+        self, Application, ApplicationContext, ApplicationFactory, ApplicationSink, SendOptions,
+        Service, ServiceContext, ServiceFactory, ServiceSink, StatusNotify, application_factory_fn,
+        service_factory_fn,
     },
     storage::{
         BundleMemStorage, BundleStorage, MetadataMemStorage, MetadataStorage, RecoveryResponse,
@@ -60,6 +60,10 @@ use hardy_bpv7::{
     status_report::{AdministrativeRecord, BundleStatusReport, ReasonCode},
 };
 use hardy_cbor::encode::emit;
+
+mod common;
+
+use common::Registered;
 
 // The block type the inserting Rewriter adds.
 const INSERTED: Type = Type::Unrecognised(200);
@@ -306,14 +310,18 @@ struct SendingService {
 impl SendingService {
     // `Context` and `factory_fn` name the CLA's here, so the service's
     // namesakes are qualified.
-    fn factory() -> impl ApplicationFactory<Component = Self> {
-        application_factory_fn(|cx: ApplicationContext| Ok(Arc::new(Self { sink: cx.sink })))
+    fn factory(registered: Arc<Registered<Self>>) -> impl ApplicationFactory {
+        application_factory_fn(move |cx: ApplicationContext| {
+            let service = Arc::new(Self { sink: cx.sink });
+            registered.set(&service);
+            Ok(service)
+        })
     }
 }
 
 #[async_trait]
 impl Application for SendingService {
-    async fn deliver(
+    async fn on_deliver(
         &self,
         _bundle_id: &Id,
         _expiry: time::OffsetDateTime,
@@ -325,7 +333,7 @@ impl Application for SendingService {
         Ok(())
     }
 
-    async fn report_status(
+    async fn on_status_notify(
         &self,
         _bundle_id: &Id,
         _from: &Eid,
@@ -339,6 +347,22 @@ impl Application for SendingService {
 struct CapturingCla {
     sink: Arc<dyn cla::Sink>,
     forwarded_tx: flume::Sender<Bytes>,
+}
+
+impl CapturingCla {
+    fn factory(
+        forwarded_tx: flume::Sender<Bytes>,
+        registered: Arc<Registered<Self>>,
+    ) -> impl Factory {
+        factory_fn(ClaInit::default(), move |cx: Context| {
+            let cla = Arc::new(Self {
+                sink: cx.sink,
+                forwarded_tx,
+            });
+            registered.set(&cla);
+            Ok(cla)
+        })
+    }
 }
 
 #[async_trait]
@@ -364,19 +388,24 @@ struct CapturingService {
 }
 
 impl CapturingService {
-    fn factory(delivered_tx: flume::Sender<Bytes>) -> impl ServiceFactory<Component = Self> {
+    fn factory(
+        delivered_tx: flume::Sender<Bytes>,
+        registered: Arc<Registered<Self>>,
+    ) -> impl ServiceFactory {
         service_factory_fn(move |cx: ServiceContext| {
-            Ok(Arc::new(Self {
+            let service = Arc::new(Self {
                 sink: cx.sink,
                 delivered_tx,
-            }))
+            });
+            registered.set(&service);
+            Ok(service)
         })
     }
 }
 
 #[async_trait]
 impl Service for CapturingService {
-    async fn deliver(
+    async fn on_deliver(
         &self,
         _bundle_id: &Id,
         _expiry: time::OffsetDateTime,
@@ -388,7 +417,7 @@ impl Service for CapturingService {
         Ok(())
     }
 
-    async fn report_status(
+    async fn on_status_notify(
         &self,
         _bundle_id: &Id,
         _from: &Eid,
@@ -412,21 +441,17 @@ fn node(node_number: u32) -> NodeId {
 async fn setup(builder: BpaBuilder) -> (Bpa, Arc<CapturingCla>, flume::Receiver<Bytes>) {
     let node_ids = NodeIds::try_from([node(1)].as_slice()).unwrap();
     let bpa = builder.node_ids(node_ids).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     let (forwarded_tx, forwarded_rx) = flume::bounded(16);
-    let cla = bpa
-        .register_cla(
-            "test",
-            factory_fn(Request::default(), |cx: Context| {
-                Ok(Arc::new(CapturingCla {
-                    sink: cx.sink,
-                    forwarded_tx,
-                }))
-            }),
-        )
-        .await
-        .unwrap();
+    let registered = Registered::empty();
+    bpa.register_cla(
+        "test",
+        Box::new(CapturingCla::factory(forwarded_tx, registered.clone())),
+    )
+    .await
+    .unwrap();
+    let cla = registered.get();
     cla.sink
         .add_peer(
             cla::Address::Private("peer".as_bytes().into()),
@@ -440,14 +465,14 @@ async fn setup(builder: BpaBuilder) -> (Bpa, Arc<CapturingCla>, flume::Receiver<
 // Registers a capturing raw service at `LOCAL`.
 async fn register_capturing_service(bpa: &Bpa) -> (Arc<CapturingService>, flume::Receiver<Bytes>) {
     let (delivered_tx, delivered_rx) = flume::bounded(16);
-    let service = bpa
-        .register_service(
-            Some(ServiceId::Ipn(42)),
-            CapturingService::factory(delivered_tx),
-        )
-        .await
-        .unwrap();
-    (service, delivered_rx)
+    let registered = Registered::empty();
+    bpa.register_service(
+        Some(ServiceId::Ipn(42)),
+        Box::new(CapturingService::factory(delivered_tx, registered.clone())),
+    )
+    .await
+    .unwrap();
+    (registered.get(), delivered_rx)
 }
 
 // Hands a bundle to the BPA as an arrival from ipn:0.2, returning its id.
@@ -764,10 +789,14 @@ async fn per_hop_writes_supersede_an_egress_rewriter() {
 // Registers a sending service at `LOCAL` and sends one report-requesting
 // payload to `REMOTE`, returning the send's outcome.
 async fn originate(bpa: &Bpa) -> service::Result<Id> {
-    let service = bpa
-        .register_application(Some(ServiceId::Ipn(42)), SendingService::factory())
-        .await
-        .unwrap();
+    let registered = Registered::empty();
+    bpa.register_application(
+        Some(ServiceId::Ipn(42)),
+        Box::new(SendingService::factory(registered.clone())),
+    )
+    .await
+    .unwrap();
+    let service = registered.get();
     let options = SendOptions {
         notify_reception: true,
         notify_deletion: true,
@@ -1531,10 +1560,14 @@ async fn the_adu_doors_hold_the_declared_peek() {
         let mut pack = FilterPack::new("test");
         pack.originate_classifier_with_peek("peek", PeekWitness { peek_tx }, peek);
         let (bpa, _cla, forwarded_rx) = setup(Bpa::builder().add_filters(pack)).await;
-        let service = bpa
-            .register_application(Some(ServiceId::Ipn(42)), SendingService::factory())
-            .await
-            .unwrap();
+        let registered = Registered::empty();
+        bpa.register_application(
+            Some(ServiceId::Ipn(42)),
+            Box::new(SendingService::factory(registered.clone())),
+        )
+        .await
+        .unwrap();
+        let service = registered.get();
         let sink = &service.sink;
         // Each send is forwarded with the service's payload unchanged: the peek
         // never stands in for a bundle that went no further.

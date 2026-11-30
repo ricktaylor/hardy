@@ -1,32 +1,38 @@
-use alloc::{boxed::Box, sync::Arc};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::num::NonZeroU64;
 
 use hardy_bpa::{
     Bytes, async_trait,
+    bpa::BpaRegistration,
     cla::{
-        Acceptance, Address, AddressType, Cla, Context, Error as ClaError, Factory, ForwardOutcome,
-        Request, Result as ClaResult, Segment, Sink, factory_fn,
+        Acceptance, Address, AddressType, Cla, ClaInit, Context, Error as ClaError, Factory,
+        ForwardOutcome, Result as ClaResult, Segment, Sink, factory_fn,
     },
     stream::{Receiver, buffer_stream},
 };
 use hardy_bpv7::{
     bundle::Id,
-    eid::{Eid, NodeId},
+    eid::{Eid, NodeId, Service},
 };
 use hardy_cbor::{decode, encode};
 use tracing::{debug, warn};
 
-use crate::{Error, pdu};
+use crate::{Config, Error, Tunnel, pdu, service::DecapService};
 
 /// BIBE CLA for encapsulation.
 ///
 /// Implements `forward()` to encapsulate bundles and re-inject them into the BPA.
-/// Virtual peers are registered via `add_tunnel()` with an
-/// `Address::Private` carrying the CBOR-encoded destination EID of the
-/// outer bundle.
+/// Each tunnel destination is registered as a virtual peer when the BPA
+/// registers the CLA, with an `Address::Private` carrying the
+/// CBOR-encoded destination EID of the outer bundle.
 pub struct BibeCla {
     tunnel_source: Eid,
+    tunnels: Vec<Tunnel>,
     sink: Arc<dyn Sink>,
+    // The BPA this CLA is registered with, for standing up the
+    // decapsulation half once the sink it feeds exists.
+    bpa: Arc<dyn BpaRegistration>,
+    decap_service_id: Option<Service>,
     // The settled receive limit, if any: an encapsulated outer bundle
     // over the limit would be refused deterministically, so it is never
     // dispatched.
@@ -34,58 +40,80 @@ pub struct BibeCla {
 }
 
 impl BibeCla {
-    /// A factory for a BIBE CLA whose outer bundles are sourced at
-    /// `tunnel_source`.
-    pub fn factory(tunnel_source: Eid) -> impl Factory<Component = Self> {
+    /// A factory for the BIBE CLA `config` describes, which registers
+    /// its decapsulation service with `bpa` once the BPA has built it.
+    pub fn factory(config: &Config, bpa: Arc<dyn BpaRegistration>) -> impl Factory + use<> {
+        let tunnel_source = config.tunnel_source.clone();
+        let tunnels = config.tunnels.clone();
+        let decap_service_id = config.decap_service_id.clone();
+
         // Tunnel destinations are `Address::Private`, and no receive limit
         // is declared: encapsulation overhead is per bundle, so the outer
         // bundle is measured against the settled limit per forward.
-        let request = Request {
+        let init = ClaInit {
             address_type: Some(AddressType::Private),
             ..Default::default()
         };
 
-        factory_fn(request, move |cx: Context| {
+        factory_fn(init, move |cx: Context| {
             Ok(Arc::new(Self {
                 tunnel_source,
+                tunnels,
                 sink: cx.sink,
+                bpa,
+                decap_service_id,
                 max_bundle_size: cx.terms.max_bundle_size,
             }))
         })
     }
 
-    /// Unregisters this CLA from the BPA.
-    pub async fn unregister(&self) {
-        self.sink.unregister().await;
-    }
-
-    /// Register a tunnel destination as a virtual peer.
-    ///
-    /// The `tunnel_id` NodeId becomes routable, and bundles forwarded to it
-    /// will be encapsulated with `decap_endpoint` as the outer destination.
-    pub async fn add_tunnel(&self, tunnel_id: NodeId, decap_endpoint: Eid) -> Result<(), Error> {
+    // Registers a tunnel destination as a virtual peer: `tunnel_id`
+    // becomes routable, and bundles forwarded to it are encapsulated with
+    // `decap_endpoint` as the outer destination.
+    async fn add_tunnel(&self, tunnel_id: NodeId, decap_endpoint: Eid) -> ClaResult<()> {
         // Encode the decap endpoint as CBOR
         let cbor_bytes = encode::emit(&decap_endpoint).0;
         let cla_addr = Address::Private(cbor_bytes.into());
 
         // Register as a peer - this creates the local route entry
-        self.sink.add_peer(cla_addr, &[tunnel_id]).await?;
-
-        Ok(())
+        self.sink.add_peer(cla_addr, &[tunnel_id]).await.map(|_| ())
     }
 
-    /// Dispatch a bundle into the BPA (used by DecapService).
-    // INTERIM BUFFERING: both callers (decapsulation and encapsulation) hold
-    // a complete bundle in memory, so it enters the BPA as a one-segment
-    // stream (`Bytes` is a `stream::Receiver`). This is a deliberate stepping stone toward
-    // the full streaming pipeline; see bpa/docs/streaming_pipeline_design.md.
-    pub(crate) async fn dispatch(&self, mut bundle: Bytes) -> Result<Acceptance, Error> {
+    // Dispatch an outer bundle into the BPA.
+    // INTERIM BUFFERING: the caller holds a complete bundle in memory, so
+    // it enters the BPA as a one-segment stream (`Bytes` is a
+    // `stream::Receiver`). This is a deliberate stepping stone toward the
+    // full streaming pipeline; see bpa/docs/streaming_pipeline_design.md.
+    async fn dispatch(&self, mut bundle: Bytes) -> Result<Acceptance, Error> {
         Ok(self.sink.dispatch(None, None, &mut bundle).await?)
     }
 }
 
 #[async_trait]
 impl Cla for BibeCla {
+    async fn on_register(&self) -> ClaResult<()> {
+        for tunnel in &self.tunnels {
+            self.add_tunnel(tunnel.tunnel.clone(), tunnel.decap_endpoint.clone())
+                .await?;
+        }
+
+        // The decapsulation half comes up last, and through this CLA:
+        // a decapsulated inner bundle arrives from the tunnel, as a
+        // CLA's does, so it goes in through the sink this CLA holds.
+        // Failing here fails the registration, which takes the tunnels
+        // back down with it.
+        self.bpa
+            .register_service(
+                self.decap_service_id.clone(),
+                Box::new(DecapService::factory(self.sink.clone())),
+            )
+            .await
+            .map_err(|e| ClaError::Internal(Box::new(e)))?;
+
+        debug!("BIBE CLA registered with {} tunnels", self.tunnels.len());
+        Ok(())
+    }
+
     // INTERIM BUFFERING: encapsulation wraps the whole inner bundle in a
     // single BIBE-PDU byte string with a whole-buffer codec, so the stream
     // is assembled in memory via `stream::buffer_stream` first. This is a
@@ -148,8 +176,8 @@ impl Cla for BibeCla {
             // such so the dispatcher parks this bundle alone.
             Ok(Acceptance::Refused) => Err(ClaError::Internal(Box::new(Error::Refused))),
             // The sink is genuinely gone — the one link-scoped outcome.
-            Err(Error::Dispatch(ClaError::Disconnected)) => Ok(ForwardOutcome::NoNeighbour),
-            Err(Error::Dispatch(e)) => Err(e),
+            Err(Error::Cla(ClaError::Disconnected)) => Ok(ForwardOutcome::NoNeighbour),
+            Err(Error::Cla(e)) => Err(e),
             Err(e) => Err(ClaError::Internal(Box::new(e))),
         }
     }
@@ -212,6 +240,42 @@ mod tests {
         }
     }
 
+    /// Stands in for the BPA these tests never register with: they build
+    /// the CLA directly and drive `forward`, which never reaches
+    /// `on_register`.
+    struct UnusedBpa;
+
+    #[async_trait]
+    impl BpaRegistration for UnusedBpa {
+        async fn register_cla(&self, _name: &str, _factory: Box<dyn Factory>) -> ClaResult<()> {
+            unreachable!("these tests build the CLA rather than registering it")
+        }
+
+        async fn register_application(
+            &self,
+            _id: Option<Service>,
+            _factory: Box<dyn hardy_bpa::service::ApplicationFactory>,
+        ) -> hardy_bpa::service::Result<()> {
+            unreachable!("these tests build the CLA rather than registering it")
+        }
+
+        async fn register_service(
+            &self,
+            _id: Option<Service>,
+            _factory: Box<dyn hardy_bpa::service::ServiceFactory>,
+        ) -> hardy_bpa::service::Result<()> {
+            unreachable!("these tests build the CLA rather than registering it")
+        }
+
+        async fn register_routing_agent(
+            &self,
+            _name: &str,
+            _factory: Box<dyn hardy_bpa::routing::Factory>,
+        ) -> hardy_bpa::routing::Result<()> {
+            unreachable!("these tests build the CLA rather than registering it")
+        }
+    }
+
     fn inner_bundle() -> (Id, Bytes) {
         let (bundle, data) = Builder::new("ipn:2.1".parse().unwrap(), "ipn:3.1".parse().unwrap())
             .with_payload(Cow::Borrowed(b"BIBE cap test payload".as_slice()))
@@ -226,14 +290,15 @@ mod tests {
     fn registered_cla(
         cap: Option<NonZeroU64>,
         verdict: Acceptance,
-    ) -> (Arc<BibeCla>, Arc<AtomicUsize>) {
+    ) -> (Arc<dyn Cla>, Arc<AtomicUsize>) {
         let dispatched = Arc::new(AtomicUsize::new(0));
         let terms = Terms {
             max_bundle_size: cap,
             ..Default::default()
         };
 
-        let cla = BibeCla::factory("ipn:1.0".parse().unwrap())
+        let config = Config::new("ipn:1.0".parse().unwrap());
+        let cla = Box::new(BibeCla::factory(&config, Arc::new(UnusedBpa)))
             .build(Context::new(
                 Arc::new(MockSink {
                     verdict,

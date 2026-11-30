@@ -13,12 +13,12 @@ use std::sync::{
 use hardy_bpa::keys::KeyProvider;
 use hardy_bpa::{
     Bytes, async_trait,
-    bpa::Bpa,
-    cla::{self, Cla, Context, Factory, RegistrarExt, Request, Terms, factory_fn},
+    bpa::{Bpa, BpaRegistration as _},
+    cla::{self, Cla, ClaInit, Context, Factory, Terms, factory_fn},
     node_ids::NodeIds,
     service::{
-        self, Application, ApplicationContext, ApplicationFactory, ApplicationSink,
-        RegistrarExt as _, StatusNotify, application_factory_fn,
+        self, Application, ApplicationContext, ApplicationFactory, ApplicationSink, StatusNotify,
+        application_factory_fn,
     },
     stream::{Receiver, Segment},
 };
@@ -46,6 +46,10 @@ use hardy_bpv7::{
 };
 #[cfg(feature = "rfc9173")]
 use rand::{TryRng, rngs::SysRng};
+
+mod common;
+
+use common::Registered;
 
 // ---------------------------------------------------------------------------
 // Events observed by the mock CLAs
@@ -76,15 +80,20 @@ struct StreamingCla {
 }
 
 impl StreamingCla {
-    fn factory(flaky: bool) -> (impl Factory<Component = Self>, flume::Receiver<Event>) {
+    fn factory(
+        flaky: bool,
+        registered: Arc<Registered<Self>>,
+    ) -> (impl Factory, flume::Receiver<Event>) {
         let (tx, rx) = flume::bounded(16);
         (
-            factory_fn(Request::default(), move |cx: Context| {
-                Ok(Arc::new(Self {
+            factory_fn(ClaInit::default(), move |cx: Context| {
+                let cla = Arc::new(Self {
                     sink: cx.sink,
                     events_tx: tx,
                     flaky: AtomicBool::new(flaky),
-                }))
+                });
+                registered.set(&cla);
+                Ok(cla)
             }),
             rx,
         )
@@ -135,14 +144,16 @@ struct BufferedCla {
 }
 
 impl BufferedCla {
-    fn factory() -> (impl Factory<Component = Self>, flume::Receiver<Event>) {
+    fn factory(registered: Arc<Registered<Self>>) -> (impl Factory, flume::Receiver<Event>) {
         let (tx, rx) = flume::bounded(16);
         (
-            factory_fn(Request::default(), |cx: Context| {
-                Ok(Arc::new(Self {
+            factory_fn(ClaInit::default(), move |cx: Context| {
+                let cla = Arc::new(Self {
                     sink: cx.sink,
                     events_tx: tx,
-                }))
+                });
+                registered.set(&cla);
+                Ok(cla)
             }),
             rx,
         )
@@ -179,19 +190,21 @@ struct SendOnlyService {
 impl SendOnlyService {
     // `Context`, `Factory` and `factory_fn` name the CLA's here, so the
     // service's namesakes are qualified.
-    fn factory() -> impl ApplicationFactory<Component = Self> {
-        application_factory_fn(|cx: ApplicationContext| {
-            Ok(Arc::new(Self {
+    fn factory(registered: Arc<Registered<Self>>) -> impl ApplicationFactory {
+        application_factory_fn(move |cx: ApplicationContext| {
+            let service = Arc::new(Self {
                 sink: cx.sink,
                 endpoint: cx.endpoint,
-            }))
+            });
+            registered.set(&service);
+            Ok(service)
         })
     }
 }
 
 #[async_trait]
 impl Application for SendOnlyService {
-    async fn deliver(
+    async fn on_deliver(
         &self,
         _bundle_id: &hardy_bpv7::bundle::Id,
         _expiry: time::OffsetDateTime,
@@ -202,7 +215,7 @@ impl Application for SendOnlyService {
         Ok(())
     }
 
-    async fn report_status(
+    async fn on_status_notify(
         &self,
         _bundle_id: &hardy_bpv7::bundle::Id,
         _from: &Eid,
@@ -280,10 +293,12 @@ async fn originate(service: &SendOnlyService, payload: &'static [u8]) -> Eid {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn streaming_cla_receives_single_final_segment() {
     let bpa = Bpa::builder().build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (cla, events_rx) = StreamingCla::factory(false);
-    let cla = bpa.register_cla("stream", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, events_rx) = StreamingCla::factory(false, registered_cla.clone());
+    bpa.register_cla("stream", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     cla.sink
         .add_peer(
             cla::Address::Private("peer".as_bytes().into()),
@@ -292,10 +307,14 @@ async fn streaming_cla_receives_single_final_segment() {
         .await
         .unwrap();
 
-    let service = bpa
-        .register_application(Some(ServiceId::Ipn(42)), SendOnlyService::factory())
-        .await
-        .unwrap();
+    let registered_service = Registered::empty();
+    bpa.register_application(
+        Some(ServiceId::Ipn(42)),
+        Box::new(SendOnlyService::factory(registered_service.clone())),
+    )
+    .await
+    .unwrap();
+    let service = registered_service.get();
     let dest = originate(&service, b"Hello remote").await;
 
     let Event::Streamed {
@@ -324,10 +343,12 @@ async fn streaming_cla_receives_single_final_segment() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn buffered_cla_receives_whole_bundle() {
     let bpa = Bpa::builder().build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (cla, events_rx) = BufferedCla::factory();
-    let cla = bpa.register_cla("buffered", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, events_rx) = BufferedCla::factory(registered_cla.clone());
+    bpa.register_cla("buffered", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     cla.sink
         .add_peer(
             cla::Address::Private("peer".as_bytes().into()),
@@ -336,10 +357,14 @@ async fn buffered_cla_receives_whole_bundle() {
         .await
         .unwrap();
 
-    let service = bpa
-        .register_application(Some(ServiceId::Ipn(42)), SendOnlyService::factory())
-        .await
-        .unwrap();
+    let registered_service = Registered::empty();
+    bpa.register_application(
+        Some(ServiceId::Ipn(42)),
+        Box::new(SendOnlyService::factory(registered_service.clone())),
+    )
+    .await
+    .unwrap();
+    let service = registered_service.get();
     let dest = originate(&service, b"Hello adapter").await;
 
     let Event::Forward(data) = recv_event(&events_rx, 5).await else {
@@ -357,10 +382,12 @@ async fn buffered_cla_receives_whole_bundle() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_streamed_forward_is_requeued_and_retried() {
     let bpa = Bpa::builder().build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (cla, events_rx) = StreamingCla::factory(true);
-    let cla = bpa.register_cla("flaky", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, events_rx) = StreamingCla::factory(true, registered_cla.clone());
+    bpa.register_cla("flaky", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     cla.sink
         .add_peer(
             cla::Address::Private("peer-a".as_bytes().into()),
@@ -369,10 +396,14 @@ async fn failed_streamed_forward_is_requeued_and_retried() {
         .await
         .unwrap();
 
-    let service = bpa
-        .register_application(Some(ServiceId::Ipn(42)), SendOnlyService::factory())
-        .await
-        .unwrap();
+    let registered_service = Registered::empty();
+    bpa.register_application(
+        Some(ServiceId::Ipn(42)),
+        Box::new(SendOnlyService::factory(registered_service.clone())),
+    )
+    .await
+    .unwrap();
+    let service = registered_service.get();
     originate(&service, b"Try again").await;
 
     assert!(matches!(recv_event(&events_rx, 5).await, Event::Failed));
@@ -453,14 +484,16 @@ fn direct_call_fixture() -> (
     Bytes,
     cla::Address,
 ) {
-    let (factory, events_rx) = BufferedCla::factory();
-    let cla = factory
+    let registered_cla = Registered::empty();
+    let (factory, events_rx) = BufferedCla::factory(registered_cla.clone());
+    Box::new(factory)
         .build(Context::new(
             Arc::new(MockSink),
             Arc::new(NodeIds::default()),
             Terms::default(),
         ))
         .expect("a buffering CLA builds under any terms");
+    let cla = registered_cla.get();
     let (bundle, data) = build_bundle(
         &"ipn:0.1.1".parse().unwrap(),
         &"ipn:0.2.99".parse().unwrap(),
@@ -583,10 +616,12 @@ async fn legacy_fixture(patterns: &[&str]) -> (Bpa, Arc<SendOnlyService>, flume:
         .node_ids(node_ids)
         .ipn_legacy_peers(patterns.iter().map(|p| p.parse().unwrap()).collect())
         .build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let (cla, events_rx) = BufferedCla::factory();
-    let cla = bpa.register_cla("buffer", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (cla, events_rx) = BufferedCla::factory(registered_cla.clone());
+    bpa.register_cla("buffer", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     cla.sink
         .add_peer(
             cla::Address::Private("peer".as_bytes().into()),
@@ -598,10 +633,14 @@ async fn legacy_fixture(patterns: &[&str]) -> (Bpa, Arc<SendOnlyService>, flume:
         .await
         .unwrap();
 
-    let service = bpa
-        .register_application(Some(ServiceId::Ipn(42)), SendOnlyService::factory())
-        .await
-        .unwrap();
+    let registered_service = Registered::empty();
+    bpa.register_application(
+        Some(ServiceId::Ipn(42)),
+        Box::new(SendOnlyService::factory(registered_service.clone())),
+    )
+    .await
+    .unwrap();
+    let service = registered_service.get();
     (bpa, service, events_rx)
 }
 
@@ -680,9 +719,11 @@ async fn legacy_relay() -> (Bpa, Arc<BufferedCla>, flume::Receiver<Event>) {
         .ipn_legacy_peers(vec!["ipn:1.2.*".parse().unwrap()])
         .status_reports(true)
         .build();
-    bpa.start(false).await.unwrap();
-    let (cla, events_rx) = BufferedCla::factory();
-    let cla = bpa.register_cla("cla", cla).await.unwrap();
+    bpa.start(false).await;
+    let registered_cla = Registered::empty();
+    let (cla, events_rx) = BufferedCla::factory(registered_cla.clone());
+    bpa.register_cla("cla", Box::new(cla)).await.unwrap();
+    let cla = registered_cla.get();
     cla.sink
         .add_peer(
             cla::Address::Private("peer".as_bytes().into()),
@@ -1147,11 +1188,17 @@ async fn relay(received: &Bytes, keys: Vec<Key>) -> Parsed {
         .node_ids(NodeIds::try_from([NodeId::Ipn(relay_node(1))].as_slice()).unwrap())
         .key_provider(Arc::new(FixedKeys(keys)))
         .build();
-    bpa.start(false).await.unwrap();
-    let (ingress, _) = BufferedCla::factory();
-    let ingress = bpa.register_cla("ingress", ingress).await.unwrap();
-    let (egress, events_rx) = BufferedCla::factory();
-    let egress = bpa.register_cla("egress", egress).await.unwrap();
+    bpa.start(false).await;
+    let registered_ingress = Registered::empty();
+    let (ingress, _) = BufferedCla::factory(registered_ingress.clone());
+    bpa.register_cla("ingress", Box::new(ingress))
+        .await
+        .unwrap();
+    let ingress = registered_ingress.get();
+    let registered_egress = Registered::empty();
+    let (egress, events_rx) = BufferedCla::factory(registered_egress.clone());
+    bpa.register_cla("egress", Box::new(egress)).await.unwrap();
+    let egress = registered_egress.get();
     egress
         .sink
         .add_peer(

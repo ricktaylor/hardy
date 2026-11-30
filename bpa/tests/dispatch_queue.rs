@@ -16,12 +16,12 @@ use std::{
 
 use hardy_bpa::{
     Bytes, async_trait,
-    bpa::Bpa,
+    bpa::{Bpa, BpaRegistration as _},
     bundle::{Bundle, BundleMetadata, BundleStatus},
     node_ids::NodeIds,
     service::{
-        self, RegistrarExt as _, Service, ServiceContext, ServiceFactory, ServiceSink,
-        StatusNotify, service_factory_fn,
+        self, Service, ServiceContext, ServiceFactory, ServiceSink, StatusNotify,
+        service_factory_fn,
     },
     storage::{self, MetadataMemStorage, MetadataStorage},
     stream::{Receiver, Segment, SendError, Sender},
@@ -33,6 +33,10 @@ use hardy_bpv7::{
     eid::{Eid, IpnNodeId, NodeId, Service as ServiceId},
     status_report::ReasonCode,
 };
+
+mod common;
+
+use common::Registered;
 
 // ---------------------------------------------------------------------------
 // A metadata store that replays the poller-duplicate race
@@ -219,21 +223,21 @@ struct CountingHoldService {
 }
 
 impl CountingHoldService {
-    fn factory() -> (
-        impl ServiceFactory<Component = Self>,
-        flume::Receiver<()>,
-        flume::Sender<()>,
-    ) {
+    fn factory(
+        registered: Arc<Registered<Self>>,
+    ) -> (impl ServiceFactory, flume::Receiver<()>, flume::Sender<()>) {
         let (started_tx, started_rx) = flume::unbounded();
         let (release_tx, release_rx) = flume::bounded(1);
         (
             service_factory_fn(move |cx: ServiceContext| {
-                Ok(Arc::new(Self {
+                let service = Arc::new(Self {
                     sink: cx.sink,
                     deliveries: AtomicUsize::new(0),
                     started_tx,
                     release_rx,
-                }))
+                });
+                registered.set(&service);
+                Ok(service)
             }),
             started_rx,
             release_tx,
@@ -243,7 +247,7 @@ impl CountingHoldService {
 
 #[async_trait]
 impl Service for CountingHoldService {
-    async fn deliver(
+    async fn on_deliver(
         &self,
         _bundle_id: &Id,
         _expiry: time::OffsetDateTime,
@@ -264,7 +268,7 @@ impl Service for CountingHoldService {
         Ok(())
     }
 
-    async fn report_status(
+    async fn on_status_notify(
         &self,
         _bundle_id: &Id,
         _from: &Eid,
@@ -299,7 +303,7 @@ async fn stale_poller_duplicate_never_redelivers() {
         .node_ids(node_ids)
         .metadata_storage(metadata_store)
         .build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     // Both originate and fresh CLA arrivals now route at their doors and
     // execute directly, so the dispatch queue (and the DispatchPending
@@ -307,12 +311,14 @@ async fn stale_poller_duplicate_never_redelivers() {
     // here is the service-registration poll: bundles originated to a
     // not-yet-registered service park WaitingForService, and registering
     // the service pushes them through `dispatch_bundle` into the queue.
-    let (service, _originator_started_rx, originator_release_tx) = CountingHoldService::factory();
+    let registered_originator = Registered::empty();
+    let (service, _originator_started_rx, originator_release_tx) =
+        CountingHoldService::factory(registered_originator.clone());
     drop(originator_release_tx);
-    let originator = bpa
-        .register_service(Some(ServiceId::Ipn(9)), service)
+    bpa.register_service(Some(ServiceId::Ipn(9)), Box::new(service))
         .await
         .unwrap();
+    let originator = registered_originator.get();
 
     let (_, data) = Builder::new("ipn:0.1.9".parse().unwrap(), "ipn:0.1.7".parse().unwrap())
         .with_lifetime(Duration::from_secs(3600))
@@ -341,11 +347,12 @@ async fn stale_poller_duplicate_never_redelivers() {
     // slow path — the channel's initial recovery poll is still blocked on
     // the arm signal, keeping the fast path closed. (Every timeout below
     // only bounds a regression.)
-    let (service, started_rx, release_tx) = CountingHoldService::factory();
-    let svc = bpa
-        .register_service(Some(ServiceId::Ipn(7)), service)
+    let registered_svc = Registered::empty();
+    let (service, started_rx, release_tx) = CountingHoldService::factory(registered_svc.clone());
+    bpa.register_service(Some(ServiceId::Ipn(7)), Box::new(service))
         .await
         .unwrap();
+    let svc = registered_svc.get();
     tokio::time::timeout(tokio::time::Duration::from_secs(10), queued_rx.recv_async())
         .await
         .expect("Timed out waiting for the bundle to queue")
@@ -377,12 +384,14 @@ async fn stale_poller_duplicate_never_redelivers() {
     // task while the first delivery is verifiably still held; the claim's
     // resolution itself is enforced by the shutdown barrier below, which
     // joins the processing pool.
-    let (service, marker_started_rx, marker_release_tx) = CountingHoldService::factory();
+    let registered_marker = Registered::empty();
+    let (service, marker_started_rx, marker_release_tx) =
+        CountingHoldService::factory(registered_marker.clone());
     drop(marker_release_tx);
-    let marker_svc = bpa
-        .register_service(Some(ServiceId::Ipn(8)), service)
+    bpa.register_service(Some(ServiceId::Ipn(8)), Box::new(service))
         .await
         .unwrap();
+    let marker_svc = registered_marker.get();
     tokio::time::timeout(
         tokio::time::Duration::from_secs(10),
         marker_started_rx.recv_async(),
@@ -562,19 +571,21 @@ async fn slow_claim_does_not_serialize_dispatch() {
         .node_ids(node_ids)
         .metadata_storage(metadata_store.clone())
         .build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     // Originate and CLA arrivals route at their doors, so the dispatch
     // queue belongs to the re-dispatch paths: originate to not-yet-
     // registered services (parking WaitingForService), then register them
     // — each registration poll pushes its bundle through dispatch_bundle
     // into the queue.
-    let (service, _originator_started_rx, originator_release_tx) = CountingHoldService::factory();
+    let registered_originator = Registered::empty();
+    let (service, _originator_started_rx, originator_release_tx) =
+        CountingHoldService::factory(registered_originator.clone());
     drop(originator_release_tx);
-    let originator = bpa
-        .register_service(Some(ServiceId::Ipn(9)), service)
+    bpa.register_service(Some(ServiceId::Ipn(9)), Box::new(service))
         .await
         .unwrap();
+    let originator = registered_originator.get();
 
     let (bundle_a, data_a) =
         Builder::new("ipn:0.1.9".parse().unwrap(), "ipn:0.1.7".parse().unwrap())
@@ -601,12 +612,13 @@ async fn slow_claim_does_not_serialize_dispatch() {
 
     // Both services complete deliveries immediately. Registering A's
     // service queues A, whose dequeue claim parks at the gate.
-    let (service, a_started_rx, a_release_tx) = CountingHoldService::factory();
+    let registered_a = Registered::empty();
+    let (service, a_started_rx, a_release_tx) = CountingHoldService::factory(registered_a.clone());
     drop(a_release_tx);
-    let svc_a = bpa
-        .register_service(Some(ServiceId::Ipn(7)), service)
+    bpa.register_service(Some(ServiceId::Ipn(7)), Box::new(service))
         .await
         .unwrap();
+    let svc_a = registered_a.get();
     tokio::time::timeout(
         tokio::time::Duration::from_secs(10),
         claim_entered_rx.recv_async(),
@@ -619,12 +631,13 @@ async fn slow_claim_does_not_serialize_dispatch() {
     // its delivery starting is the proof that claims overlap. (The timeout
     // only bounds a regression — an inline claim would serialize B behind
     // A.)
-    let (service, b_started_rx, b_release_tx) = CountingHoldService::factory();
+    let registered_b = Registered::empty();
+    let (service, b_started_rx, b_release_tx) = CountingHoldService::factory(registered_b.clone());
     drop(b_release_tx);
-    let svc_b = bpa
-        .register_service(Some(ServiceId::Ipn(8)), service)
+    bpa.register_service(Some(ServiceId::Ipn(8)), Box::new(service))
         .await
         .unwrap();
+    let svc_b = registered_b.get();
     tokio::time::timeout(
         tokio::time::Duration::from_secs(10),
         b_started_rx.recv_async(),

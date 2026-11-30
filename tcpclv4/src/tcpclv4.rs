@@ -3,6 +3,7 @@
 use core::{
     fmt::{self, Debug, Formatter},
     num::{NonZeroU32, NonZeroU64, NonZeroUsize},
+    time::Duration,
 };
 use std::{
     net::{SocketAddr, TcpListener},
@@ -16,16 +17,17 @@ use hardy_bpa::{
     stream::{Receiver, buffer_stream},
 };
 use hardy_bpv7::{bundle::Id, eid::NodeId};
+use tokio::net::lookup_host;
 use tokio_util::sync::CancellationToken;
 use trace_err::TraceErrResult;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 #[cfg(feature = "instrument")]
 use tracing::instrument;
 
 use crate::{
     ContactTimeout, KeepaliveInterval,
-    builder::Tcpclv4Builder,
+    builder::{Tcpclv4Builder, Tcpclv4Factory},
     config::Config,
     connection::{
         self, ConnectionRegistry, connect::Connector, context::ConnectionContext, listen::Listener,
@@ -56,10 +58,15 @@ fn advertised_mrus(
     (folded, segment_mru.min(folded))
 }
 
+// How long a configured peer that could not be resolved or reached waits
+// before it is dialed again.
+const PEER_REDIAL_INTERVAL: Duration = Duration::from_secs(5);
+
 // The validated settings `Tcpclv4Builder::build` hands the entity, as
 // against the inputs the builder consumes itself: listen addresses
 // become bound listeners, and the TLS material is loaded.
 pub(crate) struct Settings {
+    pub peers: Vec<String>,
     pub contact_timeout: ContactTimeout,
     pub keepalive_interval: KeepaliveInterval,
     pub connection_rate_limit: NonZeroU32,
@@ -93,6 +100,9 @@ pub struct Tcpclv4 {
     // The listeners' bound addresses, kept for `Debug`: the sockets
     // themselves move to their tasks when the entity starts.
     listen_addresses: Vec<SocketAddr>,
+    // The peers dialed when the entity starts, as given: each is
+    // resolved when dialed.
+    peers: Vec<String>,
 
     // Computed at construction
     tls: Option<Arc<Tls>>,
@@ -138,6 +148,7 @@ impl Tcpclv4 {
             segment_mru,
             transfer_mru,
             listen_addresses,
+            peers: settings.peers,
             tls,
             registry: Arc::new(ConnectionRegistry::new(
                 settings.max_idle_connections,
@@ -160,13 +171,13 @@ impl Tcpclv4 {
     ///
     /// The shorthand for `Tcpclv4Builder::from(config).build()`; take the
     /// builder itself to adjust a setting the configuration file does not
-    /// carry.
+    /// carry, or to add peers.
     ///
     /// # Errors
     ///
     /// The errors of
     /// [`Tcpclv4Builder::build`].
-    pub fn factory(config: Config) -> Result<impl cla::Factory<Component = Self>, Error> {
+    pub fn factory(config: Config) -> Result<Tcpclv4Factory, Error> {
         Tcpclv4Builder::from(config).build()
     }
 
@@ -177,26 +188,51 @@ impl Tcpclv4 {
 
     /// Initiates a TCP connection to a remote peer (RFC 9174 Section 3).
     ///
-    /// Retries up to 5 times on timeout before returning an error.
+    /// Retries up to 5 times on timeout before returning an error. The
+    /// peers given to the builder are dialed this way when a BPA
+    /// registers the entity; this is for a caller that owns the entity
+    /// itself.
     pub async fn connect(&self, remote_addr: &SocketAddr) -> cla::Result<()> {
-        let ctx = self.connection_context();
+        dial(&self.tasks, &self.connection_context(), remote_addr).await
+    }
 
-        for _ in 0..5 {
-            let conn = Connector {
-                tasks: self.tasks.clone(),
-                ctx: ctx.clone(),
-            };
-            match conn.connect(remote_addr).await {
-                Ok(()) => return Ok(()),
-                Err(session::Error::PeerTimeout) => {}
-                Err(e) => {
-                    return Err(cla::Error::Internal(Error::from(e).into()));
+    // Dials every configured peer in its own task, until a session is
+    // established or the entity is unregistered. Resolution and
+    // connection failures are not fatal: a static peer may simply not be
+    // up yet, so it is redialed at a gentle pace.
+    fn dial_peers(&self) {
+        for peer in &self.peers {
+            let peer = peer.clone();
+            let tasks = self.tasks.clone();
+            let ctx = self.connection_context();
+            let cancel = self.tasks.cancel_token().clone();
+            self.tasks.spawn(async move {
+                loop {
+                    match lookup_host(&peer).await {
+                        Ok(mut addrs) => {
+                            if let Some(addr) = addrs.next() {
+                                info!("Connecting to peer {peer} ({addr})");
+                                match dial(&tasks, &ctx, &addr).await {
+                                    Ok(()) => {
+                                        info!("Connected to peer {peer}");
+                                        return;
+                                    }
+                                    Err(e) => warn!("Failed to connect to peer {peer}: {e}"),
+                                }
+                            } else {
+                                warn!("No addresses resolved for peer {peer}");
+                            }
+                        }
+                        Err(e) => warn!("Failed to resolve peer {peer}: {e}"),
+                    }
+
+                    tokio::select! {
+                        _ = tokio::time::sleep(PEER_REDIAL_INTERVAL) => {}
+                        _ = cancel.cancelled() => return,
+                    }
                 }
-            }
+            });
         }
-        Err(cla::Error::Internal(
-            Error::from(session::Error::PeerTimeout).into(),
-        ))
     }
 
     /// Creates a ConnectionContext for use in connect/forward operations.
@@ -235,6 +271,31 @@ impl Tcpclv4 {
     }
 }
 
+// One dial of `remote_addr`: a connector per attempt, up to 5 attempts
+// when the peer times out.
+async fn dial(
+    tasks: &Arc<TaskPool>,
+    ctx: &ConnectionContext,
+    remote_addr: &SocketAddr,
+) -> cla::Result<()> {
+    for _ in 0..5 {
+        let conn = Connector {
+            tasks: tasks.clone(),
+            ctx: ctx.clone(),
+        };
+        match conn.connect(remote_addr).await {
+            Ok(()) => return Ok(()),
+            Err(session::Error::PeerTimeout) => {}
+            Err(e) => {
+                return Err(cla::Error::Internal(Error::from(e).into()));
+            }
+        }
+    }
+    Err(cla::Error::Internal(
+        Error::from(session::Error::PeerTimeout).into(),
+    ))
+}
+
 // Every input that shapes the entity's behaviour; the runtime state
 // (sessions, the BPA sink) has no useful text form. TLS shows only
 // whether it is required: the material holds key bytes.
@@ -242,6 +303,7 @@ impl Debug for Tcpclv4 {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("Tcpclv4")
             .field("listen_addresses", &self.listen_addresses)
+            .field("peers", &self.peers)
             .field("segment_mru", &self.segment_mru)
             .field("transfer_mru", &self.transfer_mru)
             .field("connection_rate_limit", &self.connection_rate_limit)
@@ -259,13 +321,14 @@ impl Debug for Tcpclv4 {
 #[async_trait]
 impl Cla for Tcpclv4 {
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
-    async fn register(&self) -> cla::Result<()> {
+    async fn on_register(&self) -> cla::Result<()> {
         self.start_listeners();
+        self.dial_peers();
         Ok(())
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
-    async fn unregister(&self) -> cla::Result<()> {
+    async fn on_unregister(&self) -> cla::Result<()> {
         // Cancel sessions first so they exit promptly when channels close
         self.session_cancel_token.cancel();
 
@@ -427,7 +490,7 @@ mod tests {
     use hardy_bpv7::{bundle::Id, eid::NodeId};
 
     use super::Tcpclv4;
-    use crate::{KeepaliveInterval, error::Error, tls::Tls};
+    use crate::{KeepaliveInterval, builder::Tcpclv4Factory, error::Error, tls::Tls};
 
     struct MockSink;
 
@@ -463,21 +526,16 @@ mod tests {
 
     // Builds the entity under the receive limit a BPA settled on, as the
     // CLA table does.
-    fn build(
-        factory: impl cla::Factory<Component = Tcpclv4>,
-        max_bundle_size: Option<NonZeroU64>,
-    ) -> Arc<Tcpclv4> {
+    fn build(factory: Tcpclv4Factory, max_bundle_size: Option<NonZeroU64>) -> Arc<Tcpclv4> {
         let terms = Terms {
             max_bundle_size,
             ..Default::default()
         };
-        factory
-            .build(Context::new(
-                Arc::new(MockSink),
-                Arc::new(NodeIds::default()),
-                terms,
-            ))
-            .expect("a TCPCLv4 entity builds under any terms")
+        factory.build(Context::new(
+            Arc::new(MockSink),
+            Arc::new(NodeIds::default()),
+            terms,
+        ))
     }
 
     // The transfer MRU sessions advertise is the configured value folded
@@ -531,15 +589,15 @@ mod tests {
     // The entity declares the TCP address type and its configured
     // transfer MRU, which is all the BPA needs to settle terms for it.
     #[test]
-    fn the_request_declares_tcp_and_the_configured_transfer_mru() {
+    fn the_init_declares_tcp_and_the_configured_transfer_mru() {
         let configured = NonZeroU64::new(1024 * 1024).unwrap();
-        let request = Tcpclv4::builder()
+        let init = Tcpclv4::builder()
             .transfer_mru(configured)
             .build()
             .unwrap()
-            .request();
-        assert_eq!(request.address_type, Some(cla::AddressType::Tcp));
-        assert_eq!(request.max_bundle_size, Some(configured));
+            .init();
+        assert_eq!(init.address_type, Some(cla::AddressType::Tcp));
+        assert_eq!(init.max_bundle_size, Some(configured));
     }
 
     // RFC 9174 Section 2.1: an entity may support zero or more passive

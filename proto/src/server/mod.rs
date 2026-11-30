@@ -3,6 +3,8 @@
 //! This module provides gRPC server implementations that allow remote CLAs,
 //! services, and applications to connect to a BPA instance.
 
+use hardy_bpa::bpa::BpaRegistration;
+
 use super::*;
 use proxy::*;
 
@@ -67,10 +69,7 @@ impl GrpcServer {
         bpa: Arc<B>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>>
     where
-        B: hardy_bpa::cla::Registrar
-            + hardy_bpa::service::Registrar
-            + hardy_bpa::routing::Registrar
-            + 'static,
+        B: BpaRegistration + 'static,
     {
         if config.services.is_empty() {
             return Err("No gRPC services configured".into());

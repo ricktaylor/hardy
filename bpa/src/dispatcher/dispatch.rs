@@ -76,7 +76,7 @@ impl Dispatcher {
     ///
     /// See [Routing Design](../../docs/routing_subsystem_design.md) for RIB lookup details.
     #[cfg_attr(feature = "instrument", instrument(skip_all,fields(bundle.id = %bundle.id())))]
-    pub(super) async fn process_bundle(&self, bundle: bundle::Bundle, clas: &Table) {
+    pub(super) async fn process_bundle(&self, bundle: bundle::Bundle, clas: &ClaRegistry) {
         // The decision carries the table it was made against: the parks
         // re-check it to close the park-vs-poll window (see park_bundle). A
         // Forward result names the peer, whose egress queue carries the
@@ -130,7 +130,7 @@ impl Dispatcher {
         &self,
         bundle: bundle::Bundle,
         decision: routing::Decision,
-        clas: &Table,
+        clas: &ClaRegistry,
     ) {
         let routing::Decision { action, seen } = decision;
 

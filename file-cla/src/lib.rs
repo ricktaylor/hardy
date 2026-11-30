@@ -21,7 +21,7 @@ use core::num::NonZeroU64;
 use hardy_async::TaskPool;
 // `cla` is this crate's own module holding the trait impl, so the BPA's
 // `cla` items are imported by name; its `Error` is aliased against ours.
-use hardy_bpa::cla::{Context, Error as ClaError, Factory, Request, Sink, factory_fn};
+use hardy_bpa::cla::{ClaInit, Context, Error as ClaError, Factory, Sink, factory_fn};
 use hardy_bpv7::eid::NodeId;
 
 mod cla;
@@ -129,7 +129,7 @@ impl Cla {
     ///
     /// Returns an error if a configured path is not UTF-8, or cannot be
     /// created or canonicalized.
-    pub fn factory(config: &Config) -> Result<impl Factory<Component = Self> + use<>, Error> {
+    pub fn factory(config: &Config) -> Result<impl Factory + use<>, Error> {
         let cwd = env::current_dir().map_err(Error::CurrentDir)?;
 
         // Canonicalize all peer inbox paths eagerly
@@ -146,7 +146,7 @@ impl Cla {
             .map(|path| canonicalize_path(&cwd, path))
             .transpose()?;
 
-        Ok(factory_fn(Request::default(), move |cx: Context| {
+        Ok(factory_fn(ClaInit::default(), move |cx: Context| {
             Ok(Arc::new(Self {
                 inboxes,
                 outbox,

@@ -28,7 +28,7 @@ use super::{
 };
 use crate::{
     Arc, HashSet, bundle::Bundle, dispatcher::Dispatcher, node_ids::NodeIds,
-    service::table::Registration, storage::store::Store,
+    service::registry::Registration, storage::store::Store,
 };
 
 mod routes;
@@ -574,7 +574,7 @@ mod tests {
     use crate::bundle::tests::test_bundle;
     use crate::filter::slots::MetadataDelta;
     use crate::routing::Error;
-    use crate::service::{table::Kind, tests::NullService};
+    use crate::service::{registry::Kind, tests::NullService};
     use crate::storage::{BundleMemStorage, MetadataMemStorage};
 
     fn make_store() -> Arc<Store> {

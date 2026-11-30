@@ -12,7 +12,7 @@ use anyhow::Context;
 use hardy_async::TaskPool;
 use hardy_bpa::{
     bpa::Bpa,
-    cla::BoxFactory,
+    cla::Factory as ClaFactory,
     policy::FlowControllerFactory,
     storage::{BundleMemStorage, BundleStorage, MetadataMemStorage, MetadataStorage},
 };
@@ -272,14 +272,14 @@ impl BpaServer {
             // The factories have nothing in common but the trait, so the
             // match yields an erased one and the declaration is written
             // once. An unknown type is ignored whole, policy and all.
-            let factory = match cla_type {
+            let factory: Box<dyn ClaFactory> = match cla_type {
                 #[cfg(feature = "tcpclv4")]
-                ClaType::TcpClv4(tcpcl) => BoxFactory::new(
+                ClaType::TcpClv4(tcpcl) => Box::new(
                     Tcpclv4::factory(tcpcl)
                         .with_context(|| format!("Failed to create CLA '{name}'"))?,
                 ),
                 #[cfg(feature = "file-cla")]
-                ClaType::File(file) => BoxFactory::new(
+                ClaType::File(file) => Box::new(
                     FileCla::factory(&file)
                         .with_context(|| format!("Failed to create CLA '{name}'"))?,
                 ),
@@ -298,7 +298,7 @@ impl BpaServer {
                 builder = builder.egress_policy(&name, policy);
             }
 
-            builder = builder.cla_boxed(name, factory);
+            builder = builder.cla(name, factory);
         }
 
         let bpa = Arc::new(builder.build());
@@ -318,13 +318,10 @@ impl BpaServer {
     // it) and shut down gracefully.
     //
     // Every CLA, service and routing agent the configuration declares
-    // registers in that start, and one that cannot run takes the server
-    // down rather than leaving a transport silently missing.
+    // registers in that start; one the BPA cannot honour is logged and
+    // skipped, so the server runs with the components that did register.
     pub async fn run(self) -> anyhow::Result<()> {
-        self.bpa
-            .start(self.recover_storage)
-            .await
-            .map_err(anyhow::Error::from_boxed)?;
+        self.bpa.start(self.recover_storage).await;
 
         #[cfg(feature = "grpc")]
         if let Some(grpc_config) = &self.grpc_config {

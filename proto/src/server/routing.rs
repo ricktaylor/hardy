@@ -1,8 +1,10 @@
 use hardy_bpa::{
     node_ids::NodeIds,
-    routing::{Context, RegistrarExt, Sink, factory_fn},
+    routing::{Context, Sink, factory_fn},
 };
 use hardy_bpv7::eid::NodeId;
+
+use hardy_bpa::bpa::BpaRegistration;
 
 use super::*;
 use proto::routing::*;
@@ -27,11 +29,34 @@ struct Agent {
     sink: Arc<dyn Sink>,
     node_ids: Arc<NodeIds>,
     proxy: Arc<RpcProxy<Result<BpaToAgent, tonic::Status>, AgentToBpa>>,
+    // The opening message's id, answered from `on_register`.
+    msg_id: u32,
 }
 
 #[async_trait]
 impl hardy_bpa::routing::Agent for Agent {
-    async fn unregister(&self) -> hardy_bpa::routing::Result<()> {
+    // Registered: answer the opening message, which hands the far side its
+    // node ids and terms, and start proxying through the handler that
+    // forwards to the sink the BPA handed over.
+    async fn on_register(&self) -> hardy_bpa::routing::Result<()> {
+        let response = RegisterRoutingAgentResponse {
+            node_ids: Vec::<NodeId>::from(self.node_ids.as_ref())
+                .into_iter()
+                .map(|node_id| node_id.to_string())
+                .collect(),
+        };
+        let handler = Handler {
+            sink: self.sink.clone(),
+        };
+        self.proxy.open(
+            self.msg_id,
+            bpa_to_agent::Msg::Register(response),
+            Box::new(handler),
+        );
+        Ok(())
+    }
+
+    async fn on_unregister(&self) -> hardy_bpa::routing::Result<()> {
         self.proxy.shutdown().await;
         Ok(())
     }
@@ -125,7 +150,7 @@ impl ProxyHandler for Handler {
 }
 
 pub struct Service {
-    bpa: Arc<dyn hardy_bpa::routing::Registrar>,
+    bpa: Arc<dyn BpaRegistration>,
     session_tasks: hardy_async::TaskPool,
     channel_size: usize,
 }
@@ -157,7 +182,7 @@ impl routing_agent_server::RoutingAgent for Service {
 async fn run_routing_session(
     channel_sender: tokio::sync::mpsc::Sender<Result<BpaToAgent, tonic::Status>>,
     channel_receiver: tonic::Streaming<AgentToBpa>,
-    bpa: Arc<dyn hardy_bpa::routing::Registrar>,
+    bpa: Arc<dyn BpaRegistration>,
 ) {
     let (proxy, msg_id, opening) = match RpcProxy::accept(channel_sender, channel_receiver).await {
         Ok(session) => session,
@@ -167,37 +192,20 @@ async fn run_routing_session(
         }
     };
 
-    match register(&*bpa, opening, &proxy).await {
-        Ok(agent) => {
-            let response = RegisterRoutingAgentResponse {
-                node_ids: Vec::<NodeId>::from(agent.node_ids.as_ref())
-                    .into_iter()
-                    .map(|node_id| node_id.to_string())
-                    .collect(),
-            };
-            let handler = Handler {
-                sink: agent.sink.clone(),
-            };
-            proxy.open(
-                msg_id,
-                bpa_to_agent::Msg::Register(response),
-                Box::new(handler),
-            );
-        }
-        Err(status) => {
-            warn!("Routing agent registration failed: {status}");
-            proxy.fail(status).await;
-        }
+    if let Err(status) = register(&*bpa, opening, &proxy, msg_id).await {
+        warn!("Routing agent registration failed: {status}");
+        proxy.fail(status).await;
     }
 }
 
 // Registers the agent the opening message asks for, built around the
 // proxy the BPA reaches it through.
 async fn register(
-    bpa: &dyn hardy_bpa::routing::Registrar,
+    bpa: &dyn BpaRegistration,
     opening: agent_to_bpa::Msg,
     proxy: &Arc<RpcProxy<Result<BpaToAgent, tonic::Status>, AgentToBpa>>,
-) -> Result<Arc<Agent>, tonic::Status> {
+    msg_id: u32,
+) -> Result<(), tonic::Status> {
     let agent_to_bpa::Msg::Register(request) = opening else {
         warn!("Routing agent sent incorrect message: {opening:?}");
         return Err(tonic::Status::internal(format!(
@@ -205,15 +213,18 @@ async fn register(
         )));
     };
 
+    // The factory outlives this call, so it owns its share of the proxy.
+    let proxy = proxy.clone();
     bpa.register_routing_agent(
         &request.name,
-        factory_fn(|cx: Context| {
+        Box::new(factory_fn(move |cx: Context| {
             Ok(Arc::new(Agent {
                 sink: cx.sink,
                 node_ids: cx.node_ids,
-                proxy: proxy.clone(),
+                proxy,
+                msg_id,
             }))
-        }),
+        })),
     )
     .await
     .map_err(routing_error_to_status)
@@ -221,7 +232,7 @@ async fn register(
 
 /// Create a new routing agent gRPC service.
 pub fn new_routing_agent_service(
-    bpa: Arc<dyn hardy_bpa::routing::Registrar>,
+    bpa: Arc<dyn BpaRegistration>,
     tasks: &hardy_async::TaskPool,
 ) -> routing_agent_server::RoutingAgentServer<Service> {
     routing_agent_server::RoutingAgentServer::new(Service {

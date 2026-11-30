@@ -1,5 +1,7 @@
-use hardy_bpa::service::{RegistrarExt, Service, ServiceContext, ServiceSink, service_factory_fn};
+use hardy_bpa::service::{Service, ServiceContext, ServiceSink, service_factory_fn};
 use hardy_bpv7::eid::Eid;
+
+use hardy_bpa::bpa::BpaRegistration;
 
 use super::*;
 use proto::service::*;
@@ -11,6 +13,8 @@ struct LowLevelService {
     sink: Arc<dyn ServiceSink>,
     endpoint: Eid,
     proxy: Arc<RpcProxy<Result<BpaToService, tonic::Status>, ServiceToBpa>>,
+    // The opening message's id, answered from `on_register`.
+    msg_id: u32,
 }
 
 impl LowLevelService {
@@ -53,7 +57,25 @@ impl Handler {
 
 #[async_trait]
 impl Service for LowLevelService {
-    async fn unregister(&self) -> hardy_bpa::service::Result<()> {
+    // Registered: answer the opening message, which hands the far side its
+    // node ids and terms, and start proxying through the handler that
+    // forwards to the sink the BPA handed over.
+    async fn on_register(&self) -> hardy_bpa::service::Result<()> {
+        let response = RegisterResponse {
+            endpoint_id: self.endpoint.to_string(),
+        };
+        let handler = Handler {
+            sink: self.sink.clone(),
+        };
+        self.proxy.open(
+            self.msg_id,
+            bpa_to_service::Msg::Register(response),
+            Box::new(handler),
+        );
+        Ok(())
+    }
+
+    async fn on_unregister(&self) -> hardy_bpa::service::Result<()> {
         self.proxy.shutdown().await;
         Ok(())
     }
@@ -64,7 +86,7 @@ impl Service for LowLevelService {
     // before marshalling. This is a deliberate stepping stone toward the
     // full streaming pipeline (chunked wire messages are the blocker); see
     // bpa/docs/streaming_pipeline_design.md.
-    async fn deliver(
+    async fn on_deliver(
         &self,
         bundle_id: &hardy_bpv7::bundle::Id,
         expiry: time::OffsetDateTime,
@@ -90,7 +112,7 @@ impl Service for LowLevelService {
         }
     }
 
-    async fn report_status(
+    async fn on_status_notify(
         &self,
         bundle_id: &hardy_bpv7::bundle::Id,
         from: &hardy_bpv7::eid::Eid,
@@ -161,7 +183,7 @@ impl ProxyHandler for Handler {
 }
 
 pub struct GrpcService {
-    bpa: Arc<dyn hardy_bpa::service::Registrar>,
+    bpa: Arc<dyn BpaRegistration>,
     session_tasks: hardy_async::TaskPool,
     channel_size: usize,
 }
@@ -194,7 +216,7 @@ impl service_server::Service for GrpcService {
 async fn run_service_session(
     channel_sender: tokio::sync::mpsc::Sender<Result<BpaToService, tonic::Status>>,
     channel_receiver: tonic::Streaming<ServiceToBpa>,
-    bpa: Arc<dyn hardy_bpa::service::Registrar>,
+    bpa: Arc<dyn BpaRegistration>,
 ) {
     let (proxy, msg_id, opening) = match RpcProxy::accept(channel_sender, channel_receiver).await {
         Ok(session) => session,
@@ -204,34 +226,20 @@ async fn run_service_session(
         }
     };
 
-    match register(&*bpa, opening, &proxy).await {
-        Ok(svc) => {
-            let response = RegisterResponse {
-                endpoint_id: svc.endpoint.to_string(),
-            };
-            let handler = Handler {
-                sink: svc.sink.clone(),
-            };
-            proxy.open(
-                msg_id,
-                bpa_to_service::Msg::Register(response),
-                Box::new(handler),
-            );
-        }
-        Err(status) => {
-            warn!("Service registration failed: {status}");
-            proxy.fail(status).await;
-        }
+    if let Err(status) = register(&*bpa, opening, &proxy, msg_id).await {
+        warn!("Service registration failed: {status}");
+        proxy.fail(status).await;
     }
 }
 
 // Registers the service the opening message asks for, built around the
 // proxy the BPA delivers through.
 async fn register(
-    bpa: &dyn hardy_bpa::service::Registrar,
+    bpa: &dyn BpaRegistration,
     opening: service_to_bpa::Msg,
     proxy: &Arc<RpcProxy<Result<BpaToService, tonic::Status>, ServiceToBpa>>,
-) -> Result<Arc<LowLevelService>, tonic::Status> {
+    msg_id: u32,
+) -> Result<(), tonic::Status> {
     let service_to_bpa::Msg::Register(request) = opening else {
         warn!("Service sent incorrect message: {opening:?}");
         return Err(tonic::Status::internal(format!(
@@ -248,15 +256,18 @@ async fn register(
         })
         .ok_or_else(|| tonic::Status::invalid_argument("service_id is required"))?;
 
+    // The factory outlives this call, so it owns its share of the proxy.
+    let proxy = proxy.clone();
     bpa.register_service(
         Some(service_id),
-        service_factory_fn(|cx: ServiceContext| {
+        Box::new(service_factory_fn(move |cx: ServiceContext| {
             Ok(Arc::new(LowLevelService {
                 sink: cx.sink,
                 endpoint: cx.endpoint,
-                proxy: proxy.clone(),
+                proxy,
+                msg_id,
             }))
-        }),
+        })),
     )
     .await
     .map_err(|e| tonic::Status::from_error(e.into()))
@@ -264,7 +275,7 @@ async fn register(
 
 /// Create a new low-level Service gRPC service.
 pub fn new_endpoint_service(
-    bpa: Arc<dyn hardy_bpa::service::Registrar>,
+    bpa: Arc<dyn BpaRegistration>,
     tasks: &hardy_async::TaskPool,
 ) -> service_server::ServiceServer<GrpcService> {
     service_server::ServiceServer::new(GrpcService {

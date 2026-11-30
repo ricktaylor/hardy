@@ -146,11 +146,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        bpa::Bpa,
-        cla::{Context, Factory, RegistrarExt, Request, factory_fn},
-        service::{
-            RegistrarExt as ServiceRegistrarExt, Service, ServiceFactory, service_factory_fn,
-        },
+        bpa::{Bpa, BpaRegistration as _, tests::Registered},
+        cla::{ClaInit, Context, Factory, factory_fn},
+        service::{Service, ServiceFactory, service_factory_fn},
         storage::{
             BundleMemStorage, BundleStorage, ConfirmResponse, MetadataMemStorage, MetadataStorage,
             Result as StorageResult,
@@ -164,14 +162,16 @@ mod tests {
     }
 
     impl RecordingCla {
-        fn factory() -> (impl Factory<Component = Self>, flume::Receiver<Id>) {
+        fn factory(registered: Arc<Registered<Self>>) -> (impl Factory, flume::Receiver<Id>) {
             let (offers_tx, offers_rx) = flume::bounded(16);
             (
-                factory_fn(Request::default(), move |cx: Context| {
-                    Ok(Arc::new(Self {
+                factory_fn(ClaInit::default(), move |cx: Context| {
+                    let cla = Arc::new(Self {
                         sink: cx.sink,
                         offers_tx,
-                    }))
+                    });
+                    registered.set(&cla);
+                    Ok(cla)
                 }),
                 offers_rx,
             )
@@ -342,7 +342,7 @@ mod tests {
             .metadata_storage(metadata_store.clone())
             .bundle_storage(data_store)
             .build();
-        bpa.start(true).await.unwrap();
+        bpa.start(true).await;
 
         // start(true) awaits recovery to completion, so the reset is
         // visible the moment it returns — no wait is involved.
@@ -358,8 +358,12 @@ mod tests {
         );
 
         // A route to the destination appears; the bundle is re-offered
-        let (factory, offers_rx) = RecordingCla::factory();
-        let cla = bpa.register_cla("recording-2", factory).await.unwrap();
+        let registered = Registered::empty();
+        let (factory, offers_rx) = RecordingCla::factory(registered.clone());
+        bpa.register_cla("recording-2", Box::new(factory))
+            .await
+            .unwrap();
+        let cla = registered.get();
         cla.sink
             .add_peer(
                 cla::Address::Private("peer-2".as_bytes().into()),
@@ -428,13 +432,17 @@ mod tests {
             .metadata_storage(metadata_store.clone())
             .bundle_storage(data_store)
             .build();
-        bpa.start(true).await.unwrap();
+        bpa.start(true).await;
 
         // A route to the destination: the recovered bundle is dispatched to
         // it, whether recovery raced ahead of the peer (parked Waiting, then
         // re-dispatched on the route event) or found it in place.
-        let (factory, offers_rx) = RecordingCla::factory();
-        let cla = bpa.register_cla("recording-3", factory).await.unwrap();
+        let registered = Registered::empty();
+        let (factory, offers_rx) = RecordingCla::factory(registered.clone());
+        bpa.register_cla("recording-3", Box::new(factory))
+            .await
+            .unwrap();
+        let cla = registered.get();
         cla.sink
             .add_peer(
                 cla::Address::Private("peer-3".as_bytes().into()),
@@ -463,14 +471,14 @@ mod tests {
     }
 
     impl CapturingService {
-        fn factory(delivered_tx: flume::Sender<Id>) -> impl ServiceFactory<Component = Self> {
+        fn factory(delivered_tx: flume::Sender<Id>) -> impl ServiceFactory {
             service_factory_fn(move |_| Ok(Arc::new(Self { delivered_tx })))
         }
     }
 
     #[async_trait]
     impl Service for CapturingService {
-        async fn deliver(
+        async fn on_deliver(
             &self,
             bundle_id: &Id,
             _expiry: time::OffsetDateTime,
@@ -487,7 +495,7 @@ mod tests {
             Ok(())
         }
 
-        async fn report_status(
+        async fn on_status_notify(
             &self,
             _bundle_id: &Id,
             _from: &Eid,
@@ -560,7 +568,7 @@ mod tests {
             .metadata_storage(metadata_store.clone())
             .bundle_storage(data_store)
             .build();
-        bpa.start(true).await.unwrap();
+        bpa.start(true).await;
 
         // start(true) awaits recovery to completion, so both re-parks are
         // visible the moment it returns — no wait is involved.
@@ -583,7 +591,7 @@ mod tests {
         let (delivered_tx, delivered_rx) = flume::bounded(16);
         bpa.register_service(
             Some(ServiceId::Ipn(7)),
-            CapturingService::factory(delivered_tx),
+            Box::new(CapturingService::factory(delivered_tx)),
         )
         .await
         .unwrap();

@@ -15,7 +15,7 @@ use crate::{
         Error, Result,
         action::{Action, InternalAction, RouteAction},
     },
-    service::table::Registration,
+    service::registry::Registration,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

@@ -5,11 +5,10 @@
 
 mod common;
 
-use common::MockBpa;
+use common::{MockBpa, Registered};
+use hardy_bpa::bpa::BpaRegistration as _;
 use hardy_bpa::node_ids::NodeIds;
-use hardy_bpa::routing::{
-    Agent, Context, Error, Factory, RegistrarExt, RouteAction, Sink, factory_fn,
-};
+use hardy_bpa::routing::{Agent, Context, Error, Factory, RouteAction, Sink, factory_fn};
 use hardy_bpv7::eid::NodeId;
 use hardy_proto::client::RemoteBpa;
 use std::sync::Arc;
@@ -21,12 +20,14 @@ struct MockRoutingAgent {
 }
 
 impl MockRoutingAgent {
-    fn factory() -> impl Factory<Component = Self> {
-        factory_fn(|cx: Context| {
-            Ok(Arc::new(Self {
+    fn factory(registered: Arc<Registered<Self>>) -> impl Factory {
+        factory_fn(move |cx: Context| {
+            let agent = Arc::new(Self {
                 sink: cx.sink,
                 node_ids: cx.node_ids,
-            }))
+            });
+            registered.set(&agent);
+            Ok(agent)
         })
     }
 }
@@ -43,10 +44,15 @@ async fn rte_cli_01_registration() {
     let bpa = Arc::new(MockBpa::new());
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["routing"]).await;
 
-    let agent = RemoteBpa::new(grpc_addr)
-        .register_routing_agent("test-agent", MockRoutingAgent::factory())
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
+        .register_routing_agent(
+            "test-agent",
+            Box::new(MockRoutingAgent::factory(registered.clone())),
+        )
         .await
         .expect("registration should succeed");
+    let agent = registered.get();
 
     assert!(
         !Vec::<NodeId>::from(agent.node_ids.as_ref()).is_empty(),
@@ -68,10 +74,15 @@ async fn rte_cli_02_add_route() {
     let bpa = Arc::new(MockBpa::new());
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["routing"]).await;
 
-    let agent = RemoteBpa::new(grpc_addr)
-        .register_routing_agent("test-agent", MockRoutingAgent::factory())
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
+        .register_routing_agent(
+            "test-agent",
+            Box::new(MockRoutingAgent::factory(registered.clone())),
+        )
         .await
         .expect("registration should succeed");
+    let agent = registered.get();
 
     let pattern = "ipn:2.*.*".parse().expect("valid pattern");
     let action = RouteAction::Via("ipn:2.1.0".parse().expect("valid EID"));
@@ -98,10 +109,15 @@ async fn rte_cli_03_remove_route() {
     let bpa = Arc::new(MockBpa::new());
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["routing"]).await;
 
-    let agent = RemoteBpa::new(grpc_addr)
-        .register_routing_agent("test-agent", MockRoutingAgent::factory())
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
+        .register_routing_agent(
+            "test-agent",
+            Box::new(MockRoutingAgent::factory(registered.clone())),
+        )
         .await
         .expect("registration should succeed");
+    let agent = registered.get();
 
     let pattern = "ipn:2.*.*".parse().expect("valid pattern");
     let action = RouteAction::Via("ipn:2.1.0".parse().expect("valid EID"));
@@ -129,13 +145,21 @@ async fn rte_cli_04_refused_registration_reports_its_status() {
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["routing"]).await;
     let remote_bpa = RemoteBpa::new(grpc_addr);
 
-    let agent = remote_bpa
-        .register_routing_agent("test-agent", MockRoutingAgent::factory())
+    let registered = Registered::empty();
+    remote_bpa
+        .register_routing_agent(
+            "test-agent",
+            Box::new(MockRoutingAgent::factory(registered.clone())),
+        )
         .await
         .expect("the first registration should succeed");
+    let agent = registered.get();
 
     let Err(error) = remote_bpa
-        .register_routing_agent("test-agent", MockRoutingAgent::factory())
+        .register_routing_agent(
+            "test-agent",
+            Box::new(MockRoutingAgent::factory(Registered::empty())),
+        )
         .await
     else {
         panic!("a name already taken should be refused");

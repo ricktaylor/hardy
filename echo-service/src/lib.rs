@@ -46,7 +46,7 @@ pub struct EchoService {
 impl EchoService {
     /// A factory for an echo service at whichever endpoint the BPA
     /// settles on.
-    pub fn factory() -> impl ServiceFactory<Component = Self> {
+    pub fn factory() -> impl ServiceFactory {
         service_factory_fn(|cx: ServiceContext| Ok(Arc::new(Self { sink: cx.sink })))
     }
 
@@ -138,7 +138,7 @@ impl EchoService {
 #[async_trait]
 impl Service for EchoService {
     /// No-op; the echo service does not act on status reports.
-    async fn report_status(
+    async fn on_status_notify(
         &self,
         _bundle_id: &Id,
         _from: &Eid,
@@ -154,7 +154,7 @@ impl Service for EchoService {
     // `stream::buffer_stream` before reflecting the payload. This is a
     // deliberate stepping stone toward the full streaming pipeline; see
     // bpa/docs/streaming_pipeline_design.md.
-    async fn deliver(
+    async fn on_deliver(
         &self,
         _bundle_id: &Id,
         _expiry: time::OffsetDateTime,

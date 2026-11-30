@@ -1,9 +1,5 @@
 use super::*;
-use hardy_bpa::{
-    cla::RegistrarExt,
-    routing::RegistrarExt as _,
-    service::{Registrar, RegistrarExt as _},
-};
+use hardy_bpa::bpa::BpaRegistration as _;
 
 // Exit codes matching Linux/BSD ping conventions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,20 +46,18 @@ async fn exec_async(args: &Command) -> anyhow::Result<ExitCode> {
     // Add a default 'drop' route, we don't want to cache locally
     bpa.register_routing_agent(
         "ping",
-        hardy_bpa::routing::StaticAgent::factory(&[(
+        Box::new(hardy_bpa::routing::StaticAgent::factory(&[(
             "*:**".parse().unwrap(),
             hardy_bpa::routing::RouteAction::Drop(Some(
                 hardy_bpv7::status_report::ReasonCode::NoKnownRouteToDestinationFromHere,
             )),
             1000,
-        )]),
+        )])),
     )
     .await
     .map_err(|e| anyhow::anyhow!("Failed to register default routes: {e}"))?;
 
-    bpa.start(false)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to start BPA: {e}"))?;
+    bpa.start(false).await;
 
     if is_external_cla(&args.cla) {
         exec_external_cla(args, &bpa).await
@@ -102,30 +96,22 @@ async fn exec_builtin_cla(
         );
     }
 
+    // The CLA dials the peer once the BPA has registered it
+    let Some(peer) = &args.peer else {
+        return Err(anyhow::anyhow!(
+            "No peer address specified for destination EID"
+        ));
+    };
     let factory = builder
+        .peer(peer.clone())
         .build()
         .map_err(|e| anyhow::anyhow!("Failed to create CLA '{}': {e}", args.cla))?;
 
-    let cla = bpa
-        .register_cla(&args.cla, factory)
+    bpa.register_cla(&args.cla, Box::new(factory))
         .await
         .map_err(|e| anyhow::anyhow!("Failed to start CLA '{}': {e}", args.cla))?;
 
-    let peer_addr = if let Some(peer) = &args.peer {
-        peer.parse()
-            .map_err(|e| anyhow::anyhow!("Failed to parse peer address '{}': {e}", peer))?
-    } else {
-        return Err(anyhow::anyhow!(
-            "No peer address specified for destination EID, and no DNS support currently available"
-        ));
-    };
-
-    cla.connect(&peer_addr)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to connect to {peer_addr}: {e}"))?;
-    drop(cla);
-
-    // Wait for session registration to complete (async task spawned by connect)
+    // Wait for the session the CLA dials to come up and announce the peer
     // TODO: This should be a proper wait/notification mechanism
     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
@@ -140,11 +126,11 @@ async fn exec_builtin_cla(
     if args.destination.service().is_some() {
         bpa.register_routing_agent(
             "ping-target",
-            hardy_bpa::routing::StaticAgent::factory(&[(
+            Box::new(hardy_bpa::routing::StaticAgent::factory(&[(
                 args.destination.clone().into(),
                 hardy_bpa::routing::RouteAction::Via(peer.into()),
                 1,
-            )]),
+            )])),
         )
         .await
         .map_err(|e| anyhow::anyhow!("Failed to add route: {e}"))?;
@@ -229,11 +215,11 @@ async fn exec_external_cla(
 
         bpa.register_routing_agent(
             "ping-target",
-            hardy_bpa::routing::StaticAgent::factory(&[(
+            Box::new(hardy_bpa::routing::StaticAgent::factory(&[(
                 args.destination.clone().into(),
                 hardy_bpa::routing::RouteAction::Via(peer.into()),
                 1,
-            )]),
+            )])),
         )
         .await
         .map_err(|e| anyhow::anyhow!("Failed to add route: {e}"))?;
@@ -280,10 +266,19 @@ async fn run_ping(
         });
     }
 
-    let service = exec_inner(args, bpa.as_ref(), tasks.cancel_token()).await?;
+    // The client runs on `tasks` from the moment the BPA registers it, and
+    // reports here once it has finished or the pool is cancelled
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    bpa.register_service(
+        args.source.as_ref().and_then(|eid| eid.service()),
+        Box::new(service::Service::factory(args, &tasks, done_tx)),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("Failed to register service: {e}"))?;
 
-    let stats = service.statistics();
-    service.print_summary(&stats);
+    let stats = done_rx
+        .await
+        .map_err(|_| anyhow::anyhow!("The ping client stopped without reporting"))??;
     tasks.shutdown().await;
 
     bpa.shutdown().await;
@@ -299,53 +294,6 @@ async fn run_ping(
     } else {
         Ok(ExitCode::NoResponse)
     }
-}
-
-async fn exec_inner(
-    args: &Command,
-    bpa: &dyn Registrar,
-    cancel_token: &tokio_util::sync::CancellationToken,
-) -> anyhow::Result<alloc::sync::Arc<service::Service>> {
-    let service = bpa
-        .register_service(
-            args.source.as_ref().and_then(|eid| eid.service()),
-            service::Service::factory(args),
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to register service: {e}"))?;
-
-    for seq_no in 0..args.count.unwrap_or(u32::MAX) {
-        service.send(args, seq_no).await?;
-
-        if tokio::time::timeout(*args.interval, cancel_token.cancelled())
-            .await
-            .is_ok()
-        {
-            // Cancelled
-            break;
-        }
-    }
-
-    // Wait for responses after sending all pings
-    // Default wait time is one interval if not explicitly specified
-    if !cancel_token.is_cancelled() && args.count.is_some() {
-        let wait_time = args.wait.map(|w| *w).unwrap_or_else(|| *args.interval);
-
-        if !args.quiet {
-            eprintln!(
-                "Waiting up to {} for responses...",
-                humantime::format_duration(wait_time)
-            );
-        }
-        if tokio::time::timeout(wait_time, service.wait_for_responses(cancel_token))
-            .await
-            .is_err()
-            && !args.quiet
-        {
-            eprintln!("Timeout waiting for responses");
-        }
-    }
-    Ok(service)
 }
 
 pub fn exec(args: Command) -> ! {

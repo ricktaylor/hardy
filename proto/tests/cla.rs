@@ -5,11 +5,12 @@
 
 mod common;
 
-use common::MockBpa;
+use common::{MockBpa, Registered};
 use core::num::{NonZeroU32, NonZeroU64};
 use hardy_bpa::async_trait;
+use hardy_bpa::bpa::BpaRegistration as _;
 use hardy_bpa::cla::{
-    self, Address, Context, Factory, ForwardOutcome, RegistrarExt, Request, Sink, Terms, factory_fn,
+    self, Address, ClaInit, Context, Factory, ForwardOutcome, Sink, Terms, factory_fn,
 };
 use hardy_bpa::node_ids::NodeIds;
 use hardy_bpv7::eid::NodeId;
@@ -30,30 +31,32 @@ struct MockCla {
 
 impl MockCla {
     // A mock answering every forward terminally.
-    fn factory() -> impl Factory<Component = Self> {
-        Self::build(Request::default(), false)
+    fn factory(registered: Arc<Registered<Self>>) -> impl Factory {
+        Self::build(ClaInit::default(), false, registered)
     }
 
-    // A mock declaring `request`, for the registration round trip.
-    fn declaring(request: Request) -> impl Factory<Component = Self> {
-        Self::build(request, false)
+    // A mock declaring `init`, for the registration round trip.
+    fn declaring(init: ClaInit, registered: Arc<Registered<Self>>) -> impl Factory {
+        Self::build(init, false, registered)
     }
 
     // A mock answering every forward Accepted, resolving the transfer
     // later through the sink.
-    fn deferring() -> impl Factory<Component = Self> {
-        Self::build(Request::default(), true)
+    fn deferring(registered: Arc<Registered<Self>>) -> impl Factory {
+        Self::build(ClaInit::default(), true, registered)
     }
 
-    fn build(request: Request, defer: bool) -> impl Factory<Component = Self> {
-        factory_fn(request, move |cx: Context| {
-            Ok(Arc::new(Self {
+    fn build(init: ClaInit, defer: bool, registered: Arc<Registered<Self>>) -> impl Factory {
+        factory_fn(init, move |cx: Context| {
+            let cla = Arc::new(Self {
                 sink: cx.sink,
                 node_ids: cx.node_ids,
                 terms: cx.terms,
                 forwarded: AtomicBool::new(false),
                 defer,
-            }))
+            });
+            registered.set(&cla);
+            Ok(cla)
         })
     }
 
@@ -87,10 +90,12 @@ async fn cla_cli_01_registration() {
     let bpa = Arc::new(MockBpa::new());
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["cla"]).await;
 
-    let cla = RemoteBpa::new(grpc_addr)
-        .register_cla("test-cla", MockCla::factory())
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
+        .register_cla("test-cla", Box::new(MockCla::factory(registered.clone())))
         .await
         .expect("registration should succeed");
+    let cla = registered.get();
 
     assert!(
         !Vec::<NodeId>::from(cla.node_ids.as_ref()).is_empty(),
@@ -108,10 +113,12 @@ async fn cla_cli_02_dispatch_bundle() {
     let bpa = Arc::new(MockBpa::new());
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["cla"]).await;
 
-    let cla = RemoteBpa::new(grpc_addr)
-        .register_cla("test-cla", MockCla::factory())
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
+        .register_cla("test-cla", Box::new(MockCla::factory(registered.clone())))
         .await
         .expect("registration should succeed");
+    let cla = registered.get();
 
     let mut bundle_data = hardy_bpa::Bytes::from_static(b"\x9f\x89\x07\x00\x00\x82\x01\x00");
     assert_eq!(
@@ -136,10 +143,12 @@ async fn cla_cli_03_forward_bundle() {
     let bpa = Arc::new(MockBpa::new());
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["cla"]).await;
 
-    let cla = RemoteBpa::new(grpc_addr)
-        .register_cla("test-cla", MockCla::factory())
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
+        .register_cla("test-cla", Box::new(MockCla::factory(registered.clone())))
         .await
         .expect("registration should succeed");
+    let cla = registered.get();
 
     assert!(!cla.is_forwarded());
 
@@ -183,10 +192,12 @@ async fn cla_cli_04_add_peer() {
     let bpa = Arc::new(MockBpa::new());
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["cla"]).await;
 
-    let cla = RemoteBpa::new(grpc_addr)
-        .register_cla("test-cla", MockCla::factory())
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
+        .register_cla("test-cla", Box::new(MockCla::factory(registered.clone())))
         .await
         .expect("registration should succeed");
+    let cla = registered.get();
 
     let addr = Address::Tcp("192.168.1.1:4556".parse().unwrap());
     let peer_node: NodeId = "ipn:2.0".parse().unwrap();
@@ -209,10 +220,12 @@ async fn cla_cli_05_remove_peer() {
     let bpa = Arc::new(MockBpa::new());
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["cla"]).await;
 
-    let cla = RemoteBpa::new(grpc_addr)
-        .register_cla("test-cla", MockCla::factory())
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
+        .register_cla("test-cla", Box::new(MockCla::factory(registered.clone())))
         .await
         .expect("registration should succeed");
+    let cla = registered.get();
 
     let addr = Address::Tcp("192.168.1.1:4556".parse().unwrap());
     let removed = cla
@@ -236,10 +249,12 @@ async fn cla_cli_06_deferred_outcome() {
     let bpa = Arc::new(MockBpa::new());
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["cla"]).await;
 
-    let cla = RemoteBpa::new(grpc_addr)
-        .register_cla("test-cla", MockCla::deferring())
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
+        .register_cla("test-cla", Box::new(MockCla::deferring(registered.clone())))
         .await
         .expect("registration should succeed");
+    let cla = registered.get();
 
     let server_cla = bpa
         .last_cla
@@ -294,7 +309,7 @@ async fn cla_cli_06_deferred_outcome() {
 }
 
 // CLA-CLI-07: the registration declarations round-trip the wire: the whole
-// `Request` (address type, lane count, and declared limit) reaches the
+// `ClaInit` (address type, lane count, and declared limit) reaches the
 // BPA's registrar, and the terms the BPA settles come back in the response
 // and reach the CLA's context. Declared and settled limits are distinct
 // values, so a relay that echoes the wrong side cannot pass.
@@ -307,22 +322,27 @@ async fn cla_cli_07_declarations_round_trip() {
     let bpa = Arc::new(MockBpa::with_max_bundle_size(settled));
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["cla"]).await;
 
-    let cla = RemoteBpa::new(grpc_addr)
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
         .register_cla(
             "test-cla",
-            MockCla::declaring(Request {
-                address_type: Some(cla::AddressType::Tcp),
-                lane_count: Some(lanes),
-                max_bundle_size: Some(declared),
-            }),
+            Box::new(MockCla::declaring(
+                ClaInit {
+                    address_type: Some(cla::AddressType::Tcp),
+                    lane_count: Some(lanes),
+                    max_bundle_size: Some(declared),
+                },
+                registered.clone(),
+            )),
         )
         .await
         .expect("registration should succeed");
+    let cla = registered.get();
 
-    let request = (*bpa.declared_request.lock()).expect("The BPA should have seen a request");
-    assert_eq!(request.address_type, Some(cla::AddressType::Tcp));
-    assert_eq!(request.lane_count, Some(lanes));
-    assert_eq!(request.max_bundle_size, Some(declared));
+    let init = (*bpa.declared_init.lock()).expect("The BPA should have seen a declaration");
+    assert_eq!(init.address_type, Some(cla::AddressType::Tcp));
+    assert_eq!(init.lane_count, Some(lanes));
+    assert_eq!(init.max_bundle_size, Some(declared));
 
     assert_eq!(
         cla.terms,
@@ -338,7 +358,7 @@ async fn cla_cli_07_declarations_round_trip() {
     server_tasks.shutdown().await;
 }
 
-// CLA-CLI-08: an empty `Request` round-trips as absent in both directions:
+// CLA-CLI-08: an empty `ClaInit` round-trips as absent in both directions:
 // every declaration reaches the BPA as None, and a BPA that settles no
 // limit reaches the CLA as None (the same decode an old, pre-field BPA's
 // response produces).
@@ -347,15 +367,17 @@ async fn cla_cli_08_absent_declarations_round_trip_as_none() {
     let bpa = Arc::new(MockBpa::new());
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["cla"]).await;
 
-    let cla = RemoteBpa::new(grpc_addr)
-        .register_cla("test-cla", MockCla::factory())
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
+        .register_cla("test-cla", Box::new(MockCla::factory(registered.clone())))
         .await
         .expect("registration should succeed");
+    let cla = registered.get();
 
-    let request = (*bpa.declared_request.lock()).expect("The BPA should have seen a request");
-    assert_eq!(request.address_type, None);
-    assert_eq!(request.lane_count, None);
-    assert_eq!(request.max_bundle_size, None);
+    let init = (*bpa.declared_init.lock()).expect("The BPA should have seen a declaration");
+    assert_eq!(init.address_type, None);
+    assert_eq!(init.lane_count, None);
+    assert_eq!(init.max_bundle_size, None);
 
     assert_eq!(
         cla.terms,

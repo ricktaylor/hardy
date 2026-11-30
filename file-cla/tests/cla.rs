@@ -4,8 +4,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+// `Cla` here is this crate's concrete CLA, so the BPA's trait of the same
+// name is aliased: these tests drive its hooks directly, with no BPA.
 use hardy_bpa::{
-    cla::{Address, Cla as _, Context, Factory as _, ForwardOutcome, Terms},
+    cla::{Address, Cla as BpaCla, Context, Factory as _, ForwardOutcome, Terms},
     node_ids::NodeIds,
 };
 use hardy_bpv7::{bundle::FragmentInfo, eid::NodeId};
@@ -52,7 +54,7 @@ impl hardy_bpa::cla::Sink for StubSink {
 
 // A registered CLA with a single peer inbox, paired with the `Address` it
 // announced for that inbox.
-async fn registered_cla(inbox: &Path) -> (Arc<Cla>, Address) {
+async fn registered_cla(inbox: &Path) -> (Arc<dyn BpaCla>, Address) {
     let peer: NodeId = "ipn:9.0".parse::<NodeId>().unwrap();
     let factory = Cla::factory(&Config {
         outbox: None,
@@ -61,14 +63,16 @@ async fn registered_cla(inbox: &Path) -> (Arc<Cla>, Address) {
     .unwrap();
 
     let peers = Arc::new(Mutex::new(Vec::new()));
-    let cla = factory
+    let cla = Box::new(factory)
         .build(Context::new(
             Arc::new(StubSink(peers.clone())),
             Arc::new(NodeIds::default()),
             Terms::default(),
         ))
         .expect("a file CLA builds under any terms");
-    cla.register().await.expect("the peer inbox is announced");
+    cla.on_register()
+        .await
+        .expect("the peer inbox is announced");
 
     let addr = peers
         .lock()

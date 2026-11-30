@@ -7,11 +7,14 @@ use std::{net::SocketAddr, sync::Arc};
 
 use hardy_bpa::{
     async_trait,
-    cla::{self, Cla as _, Context, Factory, Terms},
+    cla::{self, Cla as _, Context, Terms},
     node_ids::NodeIds,
 };
 use hardy_bpv7::eid::{IpnNodeId, NodeId};
-use hardy_tcpclv4::{ContactTimeout, Tcpclv4, builder::Tcpclv4Builder};
+use hardy_tcpclv4::{
+    ContactTimeout, Tcpclv4,
+    builder::{Tcpclv4Builder, Tcpclv4Factory},
+};
 
 // A mock CLA Sink that accepts everything and discards it.
 //
@@ -75,7 +78,7 @@ fn fuzz_builder() -> Tcpclv4Builder {
 }
 
 // Build and start the CLA on a mock sink, as the BPA would.
-async fn start(factory: impl Factory<Component = Tcpclv4>) -> Arc<Tcpclv4> {
+async fn start(factory: Tcpclv4Factory) -> Arc<Tcpclv4> {
     let node_ids = NodeIds::try_from(
         [NodeId::Ipn(IpnNodeId {
             allocator_id: 0,
@@ -85,14 +88,12 @@ async fn start(factory: impl Factory<Component = Tcpclv4>) -> Arc<Tcpclv4> {
     )
     .expect("ipn:0.1 is a valid node identifier");
 
-    let cla = factory
-        .build(Context::new(
-            Arc::new(MockSink),
-            Arc::new(node_ids),
-            Terms::default(),
-        ))
-        .expect("a TCPCLv4 entity builds under the default terms");
-    cla.register().await.expect("the fuzz CLA registers");
+    let cla = factory.build(Context::new(
+        Arc::new(MockSink),
+        Arc::new(node_ids),
+        Terms::default(),
+    ));
+    cla.on_register().await.expect("the fuzz CLA registers");
     cla
 }
 

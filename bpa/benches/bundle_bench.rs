@@ -3,13 +3,13 @@
 //! Uses criterion to measure bundle forwarding throughput through the
 //! full BPA pipeline with in-memory storage.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use criterion::*;
 use hardy_bpa::{
     Bytes, async_trait,
-    bpa::Bpa,
-    cla::{self, Context, Factory, RegistrarExt, Request, factory_fn},
+    bpa::{Bpa, BpaRegistration as _},
+    cla::{self, ClaInit, Context, Factory, factory_fn},
     node_ids::NodeIds,
 };
 use hardy_bpv7::eid::{IpnNodeId, NodeId};
@@ -22,17 +22,20 @@ struct BenchCla {
 }
 
 impl BenchCla {
-    fn factory() -> (
-        impl Factory<Component = Self>,
-        flume::Receiver<std::time::Instant>,
-    ) {
+    // The registration answers with nothing, so the CLA the factory
+    // builds is recorded in `registered` for the benchmark to drive.
+    fn factory(
+        registered: Arc<OnceLock<Arc<Self>>>,
+    ) -> (impl Factory, flume::Receiver<std::time::Instant>) {
         let (arrival_tx, arrival_rx) = flume::bounded(4096);
         (
-            factory_fn(Request::default(), move |cx: Context| {
-                Ok(Arc::new(Self {
+            factory_fn(ClaInit::default(), move |cx: Context| {
+                let cla = Arc::new(Self {
                     sink: cx.sink,
                     arrival_tx,
-                }))
+                });
+                let _ = registered.set(cla.clone());
+                Ok(cla)
             }),
             arrival_rx,
         )
@@ -62,7 +65,7 @@ struct BenchState {
 }
 
 fn get_runtime() -> &'static tokio::runtime::Runtime {
-    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -72,7 +75,7 @@ fn get_runtime() -> &'static tokio::runtime::Runtime {
 }
 
 fn get_state() -> &'static BenchState {
-    static STATE: std::sync::OnceLock<BenchState> = std::sync::OnceLock::new();
+    static STATE: OnceLock<BenchState> = OnceLock::new();
     STATE.get_or_init(|| {
         let rt = get_runtime();
 
@@ -87,10 +90,15 @@ fn get_state() -> &'static BenchState {
             .unwrap();
 
             let bpa = Bpa::builder().node_ids(node_ids).build();
-            bpa.start(false).await.unwrap();
+            bpa.start(false).await;
 
-            let (factory, arrival_rx) = BenchCla::factory();
-            let cla = bpa.register_cla("bench", factory).await.unwrap();
+            let registered = Arc::new(OnceLock::new());
+            let (factory, arrival_rx) = BenchCla::factory(registered.clone());
+            bpa.register_cla("bench", Box::new(factory)).await.unwrap();
+            let cla = registered
+                .get()
+                .expect("The registration built the CLA")
+                .clone();
 
             let remote_node = NodeId::Ipn(IpnNodeId {
                 allocator_id: 0,

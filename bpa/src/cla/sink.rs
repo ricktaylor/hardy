@@ -20,7 +20,7 @@ use crate::{async_trait, stream::Receiver};
 pub trait Sink: Send + Sync {
     /// Unregisters the CLA from the BPA.
     ///
-    /// The BPA calls [`Cla::unregister`](super::Cla::unregister) and
+    /// The BPA calls [`Cla::on_unregister`](super::Cla::on_unregister) and
     /// withdraws every peer the CLA published; this sink is dead from then
     /// on.
     /// Typically called when the CLA hits a fault it cannot recover from.

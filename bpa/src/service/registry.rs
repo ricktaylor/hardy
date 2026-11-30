@@ -20,8 +20,8 @@ use tracing::{error, info};
 
 // This module's own `Sink` implements both service sink traits.
 use super::{
-    Application, ApplicationContext, ApplicationSink, BoxApplicationFactory, BoxServiceFactory,
-    Error, Result, Segment, SendOptions, Service, ServiceContext, ServiceSink, StatusNotify,
+    Application, ApplicationContext, ApplicationFactory, ApplicationSink, Error, Result, Segment,
+    SendOptions, Service, ServiceContext, ServiceFactory, ServiceSink, StatusNotify,
 };
 use crate::{
     Arc, Bytes, HashMap, Weak,
@@ -145,14 +145,14 @@ impl core::fmt::Debug for Registration {
 // failed upgrade is the condition the trait already names,
 // `Error::Disconnected`.
 struct Sink {
-    table: Weak<Table>,
+    table: Weak<ServiceRegistry>,
     service_id: ServiceId,
     // The registration EID, and the source of every bundle sent here.
     eid: Eid,
 }
 
 impl Sink {
-    fn new(table: Weak<Table>, service_id: ServiceId, eid: Eid) -> Arc<Self> {
+    fn new(table: Weak<ServiceRegistry>, service_id: ServiceId, eid: Eid) -> Arc<Self> {
         Arc::new(Self {
             table,
             service_id,
@@ -162,7 +162,7 @@ impl Sink {
 
     // The registration behind this sink, gone once the service has been
     // unregistered.
-    fn record(&self) -> Result<(Arc<Table>, Arc<Registration>)> {
+    fn record(&self) -> Result<(Arc<ServiceRegistry>, Arc<Registration>)> {
         let table = self.table.upgrade().ok_or(Error::Disconnected)?;
         let record = table.record(&self.service_id).ok_or(Error::Disconnected)?;
         Ok((table, record))
@@ -252,14 +252,14 @@ impl ApplicationSink for Sink {
 ///
 /// The doors differ in the factory they carry and in nothing else, so a
 /// declared service is this and its service number.
-pub enum FactoryKind<'a> {
+pub enum FactoryKind {
     /// A service that receives payloads only.
-    Application(BoxApplicationFactory<'a>),
+    Application(Box<dyn ApplicationFactory>),
     /// A service that receives whole bundles.
-    Service(BoxServiceFactory<'a>),
+    Service(Box<dyn ServiceFactory>),
 }
 
-impl FactoryKind<'_> {
+impl FactoryKind {
     // Calls the factory this carries, under the contract it names.
     fn build(self, sink: Arc<Sink>, eid: Eid) -> Result<Kind> {
         match self {
@@ -287,22 +287,22 @@ pub enum Kind {
 }
 
 impl Kind {
-    async fn register(&self) -> Result<()> {
+    async fn on_register(&self) -> Result<()> {
         match self {
-            Self::Application(service) => service.register().await,
-            Self::Service(service) => service.register().await,
+            Self::Application(service) => service.on_register().await,
+            Self::Service(service) => service.on_register().await,
         }
     }
 
-    async fn unregister(&self) -> Result<()> {
+    async fn on_unregister(&self) -> Result<()> {
         match self {
-            Self::Application(service) => service.unregister().await,
-            Self::Service(service) => service.unregister().await,
+            Self::Application(service) => service.on_unregister().await,
+            Self::Service(service) => service.on_unregister().await,
         }
     }
 
     /// Passes a status report on to the service it was raised for.
-    pub async fn report_status(
+    pub async fn on_status_notify(
         &self,
         bundle_id: &Id,
         from: &Eid,
@@ -313,12 +313,12 @@ impl Kind {
         match self {
             Self::Application(service) => {
                 service
-                    .report_status(bundle_id, from, kind, reason, timestamp)
+                    .on_status_notify(bundle_id, from, kind, reason, timestamp)
                     .await
             }
             Self::Service(service) => {
                 service
-                    .report_status(bundle_id, from, kind, reason, timestamp)
+                    .on_status_notify(bundle_id, from, kind, reason, timestamp)
                     .await
             }
         }
@@ -358,7 +358,7 @@ impl Slot {
 
 /// The services of one BPA: the only place a service is built, and the
 /// authority on which ones are live.
-pub struct Table {
+pub struct ServiceRegistry {
     node_ids: Arc<NodeIds>,
     // The dispatcher owns the BPA's delivery machinery and outlives this
     // table, so the edge back is weak; a failed upgrade is
@@ -370,7 +370,7 @@ pub struct Table {
     tasks: TaskPool,
 }
 
-impl Table {
+impl ServiceRegistry {
     /// The empty table of one BPA.
     ///
     /// Every service it ever holds arrives through
@@ -434,7 +434,7 @@ impl Table {
     pub async fn register(
         self: &Arc<Self>,
         id: Option<ServiceId>,
-        factory: FactoryKind<'_>,
+        factory: FactoryKind,
     ) -> Result<()> {
         // An allocated service number collides with nothing by
         // construction; an explicit one may name the administrative
@@ -534,7 +534,7 @@ impl Table {
         // The service runs before anything can reach it: its queue was
         // opened at attachment, and may already hold bundles the
         // channel's creation-time poll recovered.
-        if let Err(e) = record.kind.register().await {
+        if let Err(e) = record.kind.on_register().await {
             self.unregister(&record.service_id).await;
             return Err(e);
         }
@@ -577,7 +577,7 @@ impl Table {
 
         self.rib.remove_service(&record.eid, record.clone()).await;
 
-        if let Err(e) = record.kind.unregister().await {
+        if let Err(e) = record.kind.on_unregister().await {
             error!("Service {} failed to shut down cleanly: {e}", record.eid);
         }
 
@@ -588,7 +588,7 @@ impl Table {
 // The gauge counts what the table holds: `unregister` takes services
 // out one at a time, and dropping the table takes whatever is left,
 // which is how a BPA dropped without a shutdown is accounted for.
-impl Drop for Table {
+impl Drop for ServiceRegistry {
     fn drop(&mut self) {
         let attached = self
             .services
@@ -607,7 +607,7 @@ impl Drop for Table {
 // it ends.
 #[must_use = "an unused reservation releases its id immediately"]
 struct Reservation<'a> {
-    table: &'a Table,
+    table: &'a ServiceRegistry,
     service_id: &'a ServiceId,
     claimed: bool,
 }

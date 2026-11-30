@@ -1,6 +1,6 @@
 // `Sink` is this module's own proxy sink, so the BPA's trait of that
 // name is imported anonymously, for its methods alone.
-use hardy_bpa::service::{Application, ApplicationContext, ApplicationSink, BoxApplicationFactory};
+use hardy_bpa::service::{Application, ApplicationContext, ApplicationFactory, ApplicationSink};
 
 use super::*;
 use proto::service::*;
@@ -22,7 +22,7 @@ async fn receive(
     // reaches the application as a one-segment stream.
     let total_len = request.payload.len() as u64;
     service
-        .deliver(
+        .on_deliver(
             &bundle_id,
             expiry,
             request.ack_requested,
@@ -69,7 +69,7 @@ async fn status_notify(
         .map_err(|e| tonic::Status::invalid_argument(format!("Invalid from EID: {e}")))?;
 
     service
-        .report_status(&bundle_id, &from, kind, reason, timestamp)
+        .on_status_notify(&bundle_id, &from, kind, reason, timestamp)
         .await;
 
     Ok(())
@@ -223,18 +223,27 @@ impl ProxyHandler for Handler {
     async fn on_close(&self) {
         let service = self.service.lock().take();
         if let Some(service) = service
-            && let Err(e) = service.unregister().await
+            && let Err(e) = service.on_unregister().await
         {
             warn!("Application unregister failed: {e}");
         }
     }
 }
 
+// Closing the proxy ends the session, which unregisters the component
+// on the far side.
+#[async_trait]
+impl Session for Sink {
+    async fn close(&self) {
+        self.proxy.shutdown().await;
+    }
+}
+
 pub async fn register_application(
     grpc_addr: String,
     service_id: Option<eid::Service>,
-    factory: BoxApplicationFactory<'_>,
-) -> hardy_bpa::service::Result<()> {
+    factory: Box<dyn ApplicationFactory>,
+) -> hardy_bpa::service::Result<Arc<dyn Session>> {
     let mut app_client = application_client::ApplicationClient::connect(grpc_addr.clone())
         .await
         .map_err(|e| {
@@ -309,8 +318,9 @@ pub async fn register_application(
     // The application runs against the proxy from here, so a build or
     // registration failure takes the session down with it.
     let registered = async {
-        let service = factory.build(ApplicationContext::new(sink.clone(), eid.clone()))?;
-        service.register().await?;
+        let service =
+            Box::new(factory).build(ApplicationContext::new(sink.clone(), eid.clone()))?;
+        service.on_register().await?;
         Ok(service)
     }
     .await;
@@ -319,7 +329,7 @@ pub async fn register_application(
         Ok(service) => {
             *session.lock() = Some(service);
             info!("Proxy Application service {eid} registered");
-            Ok(())
+            Ok(sink)
         }
         Err(e) => {
             sink.unregister().await;

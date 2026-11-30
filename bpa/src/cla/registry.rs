@@ -11,7 +11,7 @@ use tracing::{debug, error, info};
 // `Sink` are built around, so both names are taken here; the two traits
 // stay module-qualified at their few use sites.
 use super::{
-    Acceptance, Address, BoxFactory, Context, Error, Result, Segment, Terms, TransferOutcome,
+    Acceptance, Address, Context, Error, Factory, Result, Segment, Terms, TransferOutcome,
     peers::{Peer, PeerTable},
 };
 use crate::{
@@ -98,7 +98,7 @@ impl Slot {
 
 /// The CLAs of one BPA: the only place a CLA is built, and the authority
 /// on which ones are live.
-pub struct Table {
+pub struct ClaRegistry {
     node_ids: Arc<NodeIds>,
     // The dispatcher owns this table through its own late-bound cell, so
     // the edge back is weak; a failed upgrade is `Error::Disconnected`.
@@ -116,7 +116,7 @@ pub struct Table {
     tasks: TaskPool,
 }
 
-impl Table {
+impl ClaRegistry {
     /// The empty table of one BPA.
     ///
     /// Every CLA it ever holds arrives through
@@ -154,8 +154,8 @@ impl Table {
     /// outside the lock, against a reservation of the name. No one else
     /// can claim the name while the factory runs, and no one can reach a
     /// CLA that is still being built.
-    pub async fn register(self: &Arc<Self>, name: &str, factory: BoxFactory<'_>) -> Result<()> {
-        let terms = Terms::negotiate(factory.request(), self.max_bundle_size);
+    pub async fn register(self: &Arc<Self>, name: &str, factory: Box<dyn Factory>) -> Result<()> {
+        let terms = Terms::negotiate(factory.init(), self.max_bundle_size);
         let policy = self
             .policies
             .get(name)
@@ -187,7 +187,7 @@ impl Table {
         metrics::gauge!("bpa.cla.registered").increment(1.0);
         info!("Attached CLA: {name}");
 
-        if let Err(e) = cla.register().await {
+        if let Err(e) = cla.on_register().await {
             self.unregister(&name).await;
             return Err(e);
         }
@@ -223,7 +223,7 @@ impl Table {
         // First: wake every in-flight stream of this attachment.
         record.cancel.cancel();
 
-        if let Err(e) = record.cla.unregister().await {
+        if let Err(e) = record.cla.on_unregister().await {
             error!("CLA {name} failed to shut down cleanly: {e}");
         }
 
@@ -398,7 +398,7 @@ impl Table {
 // The gauge counts what the table holds: `unregister` takes CLAs out
 // one at a time, and dropping the table takes whatever is left, which
 // is how a BPA dropped without a shutdown is accounted for.
-impl Drop for Table {
+impl Drop for ClaRegistry {
     fn drop(&mut self) {
         let attached = self
             .clas
@@ -416,7 +416,7 @@ impl Drop for Table {
 // runs and given up when the registration ends, whichever way it ends.
 #[must_use = "an unused reservation releases its name immediately"]
 struct Reservation<'a> {
-    table: &'a Table,
+    table: &'a ClaRegistry,
     name: &'a str,
     claimed: bool,
 }
@@ -455,18 +455,18 @@ impl Drop for Reservation<'_> {
 // table is then the single authority on liveness, and a failed resolution
 // is the condition the trait already names, `Error::Disconnected`.
 struct Sink {
-    table: Weak<Table>,
+    table: Weak<ClaRegistry>,
     name: Arc<str>,
 }
 
 impl Sink {
-    fn resolve(&self) -> Result<(Arc<Table>, Arc<Registration>)> {
+    fn resolve(&self) -> Result<(Arc<ClaRegistry>, Arc<Registration>)> {
         let table = self.table.upgrade().ok_or(Error::Disconnected)?;
         let record = table.record(&self.name).ok_or(Error::Disconnected)?;
         Ok((table, record))
     }
 
-    fn dispatcher(table: &Table) -> Result<Arc<Dispatcher>> {
+    fn dispatcher(table: &ClaRegistry) -> Result<Arc<Dispatcher>> {
         table.dispatcher.upgrade().ok_or(Error::Disconnected)
     }
 }
@@ -543,10 +543,10 @@ mod tests {
     use super::{Claim, Slot};
     use crate::{
         Arc, async_trait,
-        bpa::Bpa,
+        bpa::{Bpa, BpaRegistration as _, tests::Registered},
         cla::{
-            self, Address, Context, Error, Factory, ForwardOutcome, RegistrarExt, Request, Result,
-            Segment, Sink, factory_fn,
+            self, Address, ClaInit, Context, Error, Factory, ForwardOutcome, Result, Segment, Sink,
+            factory_fn,
         },
         stream::Receiver,
     };
@@ -558,9 +558,11 @@ mod tests {
     }
 
     impl TestCla {
-        fn factory() -> impl Factory<Component = Self> {
-            factory_fn(Request::default(), |cx: Context| {
-                Ok(Arc::new(Self { sink: cx.sink }))
+        fn factory(registered: Arc<Registered<Self>>) -> impl Factory {
+            factory_fn(ClaInit::default(), move |cx: Context| {
+                let cla = Arc::new(Self { sink: cx.sink });
+                registered.set(&cla);
+                Ok(cla)
             })
         }
     }
@@ -583,13 +585,16 @@ mod tests {
     #[tokio::test]
     async fn duplicate_name_is_refused() {
         let bpa = Bpa::builder().build();
-        bpa.start(false).await.unwrap();
+        bpa.start(false).await;
 
-        bpa.register_cla("test-cla", TestCla::factory())
+        bpa.register_cla("test-cla", Box::new(TestCla::factory(Registered::empty())))
             .await
             .expect("First CLA registration should succeed");
 
-        let Err(err) = bpa.register_cla("test-cla", TestCla::factory()).await else {
+        let Err(err) = bpa
+            .register_cla("test-cla", Box::new(TestCla::factory(Registered::empty())))
+            .await
+        else {
             panic!("A second CLA claiming the name should be refused");
         };
         assert!(matches!(err, Error::DuplicateName(ref name) if name == "test-cla"));
@@ -603,12 +608,12 @@ mod tests {
     #[tokio::test]
     async fn the_factory_runs_outside_the_table_lock() {
         let bpa = Bpa::builder().build();
-        bpa.start(false).await.unwrap();
+        bpa.start(false).await;
 
-        let probe = Arc::downgrade(bpa.cla_table());
+        let probe = Arc::downgrade(bpa.cla_registry());
         bpa.register_cla(
             "probe-cla",
-            factory_fn(Request::default(), move |cx: Context| {
+            Box::new(factory_fn(ClaInit::default(), move |cx: Context| {
                 let table = probe.upgrade().expect("The table outlives the build");
                 let reserved = {
                     let clas = table
@@ -621,7 +626,7 @@ mod tests {
                 // can claim it while this runs.
                 assert!(reserved, "The name is not reserved while the factory runs");
                 Ok(Arc::new(TestCla { sink: cx.sink }))
-            }),
+            })),
         )
         .await
         .expect("Registration should succeed");
@@ -634,14 +639,17 @@ mod tests {
     #[tokio::test]
     async fn a_failed_build_releases_the_name() {
         let bpa = Bpa::builder().build();
-        bpa.start(false).await.unwrap();
+        bpa.start(false).await;
 
         let Err(err) = bpa
             .register_cla(
                 "flaky-cla",
-                factory_fn(Request::default(), |_cx: Context| -> Result<Arc<TestCla>> {
-                    Err(Error::Internal("The factory refused".into()))
-                }),
+                Box::new(factory_fn(
+                    ClaInit::default(),
+                    |_cx: Context| -> Result<Arc<TestCla>> {
+                        Err(Error::Internal("The factory refused".into()))
+                    },
+                )),
             )
             .await
         else {
@@ -649,7 +657,7 @@ mod tests {
         };
         assert!(matches!(err, Error::Internal(_)));
 
-        bpa.register_cla("flaky-cla", TestCla::factory())
+        bpa.register_cla("flaky-cla", Box::new(TestCla::factory(Registered::empty())))
             .await
             .expect("The refused name should be free again");
 
@@ -660,12 +668,16 @@ mod tests {
     #[tokio::test]
     async fn peer_lifecycle() {
         let bpa = Bpa::builder().build();
-        bpa.start(false).await.unwrap();
+        bpa.start(false).await;
 
-        let cla = bpa
-            .register_cla("lifecycle-cla", TestCla::factory())
-            .await
-            .unwrap();
+        let registered = Registered::empty();
+        bpa.register_cla(
+            "lifecycle-cla",
+            Box::new(TestCla::factory(registered.clone())),
+        )
+        .await
+        .unwrap();
+        let cla = registered.get();
 
         let peer_addr = Address::Private("peer1".as_bytes().into());
         let peer_node = NodeId::Ipn(IpnNodeId {
@@ -693,12 +705,16 @@ mod tests {
     #[tokio::test]
     async fn detaching_releases_peers_and_name() {
         let bpa = Bpa::builder().build();
-        bpa.start(false).await.unwrap();
+        bpa.start(false).await;
 
-        let cla = bpa
-            .register_cla("cascade-cla", TestCla::factory())
-            .await
-            .unwrap();
+        let registered = Registered::empty();
+        bpa.register_cla(
+            "cascade-cla",
+            Box::new(TestCla::factory(registered.clone())),
+        )
+        .await
+        .unwrap();
+        let cla = registered.get();
 
         let addr1 = Address::Private("p1".as_bytes().into());
         let addr2 = Address::Private("p2".as_bytes().into());
@@ -716,7 +732,12 @@ mod tests {
 
         cla.sink.unregister().await;
 
-        let result = bpa.register_cla("cascade-cla", TestCla::factory()).await;
+        let result = bpa
+            .register_cla(
+                "cascade-cla",
+                Box::new(TestCla::factory(Registered::empty())),
+            )
+            .await;
         assert!(
             result.is_ok(),
             "Re-registration after detaching should succeed, got: {}",

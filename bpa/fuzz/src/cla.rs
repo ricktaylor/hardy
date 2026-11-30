@@ -3,10 +3,7 @@ use core::num::NonZeroU8;
 use super::*;
 use hardy_bpa::{
     async_trait,
-    cla::{
-        self, Acceptance, Address, Context, Factory, ForwardOutcome, Request, Segment, Sink,
-        factory_fn,
-    },
+    cla::{self, Address, ClaInit, Context, Factory, ForwardOutcome, Segment, Sink, factory_fn},
 };
 use hardy_bpv7::eid::{IpnNodeId, NodeId};
 
@@ -63,14 +60,11 @@ pub struct NullCla {
 }
 
 impl NullCla {
-    pub fn factory() -> impl Factory<Component = Self> {
-        factory_fn(Request::default(), |cx: Context| {
+    pub fn factory(sink_slot: Arc<SinkSlot<dyn Sink>>) -> impl Factory {
+        factory_fn(ClaInit::default(), move |cx: Context| {
+            sink_slot.fill(&cx.sink);
             Ok(Arc::new(Self { sink: cx.sink }))
         })
-    }
-
-    pub async fn dispatch(&self, mut bundle: hardy_bpa::Bytes) -> cla::Result<Acceptance> {
-        self.sink.dispatch(None, None, &mut bundle).await
     }
 
     fn peer_addr() -> Address {
@@ -80,7 +74,7 @@ impl NullCla {
 
 #[async_trait]
 impl cla::Cla for NullCla {
-    async fn register(&self) -> cla::Result<()> {
+    async fn on_register(&self) -> cla::Result<()> {
         self.sink
             .add_peer(
                 Self::peer_addr(),

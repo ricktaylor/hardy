@@ -36,7 +36,7 @@ The BPA is constructed via `BpaBuilder` and exposes a `BpaRegistration` trait th
 ## Usage
 
 ```rust
-use hardy_bpa::bpa::Bpa;
+use hardy_bpa::bpa::{Bpa, BpaRegistration as _};
 use hardy_bpa::node_ids::NodeIds;
 
 // Build a BPA with default in-memory storage
@@ -46,12 +46,13 @@ let bpa = Bpa::builder()
     .build();
 
 // Start processing, registering every declared component
-bpa.start(false).await?;
+bpa.start(false).await;
 
-// Register components via the BpaRegistration trait
-bpa.register_cla(name, cla, policy).await?;
-bpa.register_routing_agent(name, agent).await?;
-bpa.register_application(service_id, app).await?;
+// Register components by factory: the BPA builds each one with its sink
+// in hand, then calls its `on_register` hook
+bpa.register_cla(name, Box::new(cla_factory)).await?;
+bpa.register_routing_agent(name, Box::new(agent_factory)).await?;
+bpa.register_application(service_id, Box::new(application_factory)).await?;
 
 // Clean shutdown
 bpa.shutdown().await;

@@ -7,11 +7,38 @@ mod test;
 
 use arbitrary::Arbitrary;
 use core::num::NonZeroUsize;
-use hardy_bpa::{
-    cla::RegistrarExt, routing::RegistrarExt as RoutingRegistrarExt,
-    service::RegistrarExt as ServiceRegistrarExt,
-};
-use std::sync::Arc;
+use hardy_bpa::bpa::BpaRegistration as _;
+use std::sync::{Arc, Mutex};
+
+/// Where a component's factory leaves the sink the BPA hands it.
+///
+/// Registration answers with nothing, so this is how the driver reaches
+/// the way into the BPA that the component it registered was given: the
+/// factory fills the slot as the BPA builds the component, and the driver
+/// empties it as soon as registration returns.
+pub struct SinkSlot<T: ?Sized>(Mutex<Option<Arc<T>>>);
+
+impl<T: ?Sized> SinkSlot<T> {
+    pub fn empty() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(None)))
+    }
+
+    pub fn fill(&self, sink: &Arc<T>) {
+        *self.0.lock().expect("no task panics holding this") = Some(sink.clone());
+    }
+
+    /// # Panics
+    ///
+    /// Panics unless the factory has run, which a successful registration
+    /// does before it returns.
+    pub fn take(&self) -> Arc<T> {
+        self.0
+            .lock()
+            .expect("no task panics holding this")
+            .take()
+            .expect("the registration built the component")
+    }
+}
 
 #[derive(Arbitrary)]
 enum Msg {
@@ -123,7 +150,7 @@ async fn new_bpa(testname: &str) -> hardy_bpa::bpa::Bpa {
             peers: [("ipn:0.3.0".parse().unwrap(), path.join("inbox"))].into(),
         })
         .expect("Failed to create file CLA");
-        bpa.register_cla("file-cla", factory)
+        bpa.register_cla("file-cla", Box::new(factory))
             .await
             .expect("Failed to register CLA");
     }
@@ -140,15 +167,16 @@ impl Msg {
             get_runtime().spawn(async move {
                 let bpa = new_bpa("fuzz").await;
 
-                let cla = bpa
-                    .register_cla("fuzz", cla::NullCla::factory())
+                let cla_slot = SinkSlot::empty();
+                bpa.register_cla("fuzz", Box::new(cla::NullCla::factory(cla_slot.clone())))
                     .await
                     .expect("Failed to register CLA");
+                let cla = cla_slot.take();
 
                 // Load static routes
                 bpa.register_routing_agent(
                     "fuzz",
-                    hardy_bpa::routing::StaticAgent::factory(&[
+                    Box::new(hardy_bpa::routing::StaticAgent::factory(&[
                         (
                             "ipn:*.*".parse().unwrap(),
                             hardy_bpa::routing::RouteAction::Via("ipn:0.2.0".parse().unwrap()),
@@ -171,29 +199,31 @@ impl Msg {
                             hardy_bpa::routing::RouteAction::Reflect,
                             100,
                         ),
-                    ]),
+                    ])),
                 )
                 .await
                 .expect("Failed to register routing agent");
 
-                let service = bpa
-                    .register_application(
-                        Some(hardy_bpv7::eid::Service::Ipn(1)),
-                        service::PipeService::factory(),
-                    )
-                    .await
-                    .expect("Failed to register service");
+                let service_slot = SinkSlot::empty();
+                bpa.register_application(
+                    Some(hardy_bpv7::eid::Service::Ipn(1)),
+                    Box::new(service::PipeService::factory(service_slot.clone())),
+                )
+                .await
+                .expect("Failed to register service");
+                let service = service_slot.take();
 
                 // Now pull from the channel
                 while let Ok(msg) = rx.recv_async().await {
                     match msg {
                         Msg::Cla(bundle) => {
-                            if let Ok(b) = bundle.into_bundle() {
-                                _ = cla.dispatch(b).await;
+                            if let Ok(mut b) = bundle.into_bundle() {
+                                _ = cla.dispatch(None, None, &mut b).await;
                             }
                         }
                         Msg::ClaBytes(bytes) => {
-                            _ = cla.dispatch(bytes.into()).await;
+                            let mut b: hardy_bpa::Bytes = bytes.into();
+                            _ = cla.dispatch(None, None, &mut b).await;
                         }
                         Msg::Service(msg) => {
                             _ = service

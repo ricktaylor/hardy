@@ -112,11 +112,13 @@ The poller re-opens the fast path only when a drain cycle finds nothing more in 
 
 A `FlowControllerFactory` is code linked in by the embedder; configuration only selects among the factories a build contains. Following the Linux `tc` model, it is bound per CLA — a queuing discipline attached to an interface — and instantiated per peer.
 
-- **At build time**, `BpaBuilder::cla(name, cla, policy, init)` binds a configured CLA's factory. bpa-server resolves each CLA's `policy` key against its named `policies` table; it compiles in no policy types, so every entry is ignored with a warning and a CLA naming one fails startup.
-- **At runtime**, `BpaRegistration::register_cla(name, cla, policy, init)` takes the factory from the caller, so an in-process CLA brings its own.
-- **With no factory**, the registry binds the null policy. A CLA registered over gRPC always takes this path, since the wire carries no policy.
+The binding is the BPA's own half of the attachment, so it is made against the name a CLA attaches under rather than handed over by the CLA itself.
 
-This registration shape is interim, and the model is still being designed. The intended one registers policies by name once, when the BPA is constructed, and has each CLA register with a named reference to one — the shape bpa-server's configuration already has, with its named `policies` table — so the binding stays configuration, and a CLA registered over gRPC is no longer confined to the null policy ([Policy Subsystem Redesign](policy_subsystem_redesign.md)).
+- **When the BPA is built**, `BpaBuilder::egress_policy(name, policy)` shapes the egress queues feeding the CLA that attaches under `name`. bpa-server resolves each CLA's `policy` key against its named `policies` table and binds the result here; it compiles in no policy types, so every entry is ignored with a warning and a CLA naming one fails startup.
+- **When a CLA attaches**, the registry looks its name up in that table, whether it was declared on the builder or registered at run time, in process or over gRPC. A CLA brings a factory for itself and nothing for its queues, so no registration path is confined to a policy the others cannot have.
+- **With no entry under that name**, the registry binds the null policy. A name no CLA ever attaches under shapes nothing.
+
+Binding by name is what keeps the policy configuration rather than code a component carries: the embedder names the discipline, the CLA names only itself, and the two meet in the registry ([Policy Subsystem Redesign](policy_subsystem_redesign.md)).
 
 The null policy (`policy::null_policy`), the only factory `bpa` ships, declares one queue and hands every bundle to `next_free` without rate limiting. It leaves the pinned queues idle on purpose: applying no policy means imposing no lane constraint, so a multi-lane CLA spreads transfers across whichever lanes are free.
 

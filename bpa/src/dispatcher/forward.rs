@@ -3,7 +3,7 @@
 use hardy_bpv7::editor::Error as EditorError;
 
 use super::*;
-use crate::cla::table::Registration;
+use crate::cla::registry::Registration;
 
 impl Dispatcher {
     #[cfg_attr(feature = "instrument", instrument(skip(self,cla,bundle),fields(bundle.id = %bundle.id())))]

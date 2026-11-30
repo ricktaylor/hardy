@@ -1,16 +1,24 @@
-//! Integration tests for `Service::deliver`, the streamed delivery
+//! Integration tests for `Service::on_deliver`, the streamed delivery
 //! door, and `stream::buffer_stream`, the whole-buffer convenience used
 //! by services that need a contiguous bundle.
 
 use core::time::Duration;
+use std::{
+    borrow::Cow,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
 use hardy_bpa::{
     Bytes, async_trait,
-    bpa::Bpa,
-    cla::{self, Context, Factory, RegistrarExt, Request, factory_fn},
+    bpa::{Bpa, BpaRegistration as _},
+    cla::{self, ClaInit, Context, Factory, factory_fn},
     node_ids::NodeIds,
     service::{
-        self, RegistrarExt as _, Service, ServiceContext, ServiceFactory, ServiceSink,
-        StatusNotify, service_factory_fn,
+        self, Service, ServiceContext, ServiceFactory, ServiceSink, StatusNotify,
+        service_factory_fn,
     },
     storage::{MetadataMemStorage, MetadataStorage},
     stream::{Receiver, Segment, buffer_stream},
@@ -23,13 +31,11 @@ use hardy_bpv7::{
     parse::parse,
     status_report::{AdministrativeRecord, BundleStatusReport, ReasonCode},
 };
-use std::{
-    borrow::Cow,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+
+mod common;
+
+use common::Registered;
+
 // ---------------------------------------------------------------------------
 
 enum Event {
@@ -58,20 +64,26 @@ struct StreamingService {
 }
 
 impl StreamingService {
-    fn factory(
+    /// For the tests that only watch the service's events.
+    fn factory(failing: bool) -> (impl ServiceFactory, flume::Receiver<Event>) {
+        Self::recorded_factory(failing, Registered::empty())
+    }
+
+    /// For the tests that also drive the service's sink.
+    fn recorded_factory(
         failing: bool,
-    ) -> (
-        impl ServiceFactory<Component = Self>,
-        flume::Receiver<Event>,
-    ) {
+        registered: Arc<Registered<Self>>,
+    ) -> (impl ServiceFactory, flume::Receiver<Event>) {
         let (tx, rx) = flume::bounded(16);
         (
             service_factory_fn(move |cx: ServiceContext| {
-                Ok(Arc::new(Self {
+                let service = Arc::new(Self {
                     sink: cx.sink,
                     events_tx: tx,
                     failing: AtomicBool::new(failing),
-                }))
+                });
+                registered.set(&service);
+                Ok(service)
             }),
             rx,
         )
@@ -80,7 +92,7 @@ impl StreamingService {
 
 #[async_trait]
 impl Service for StreamingService {
-    async fn deliver(
+    async fn on_deliver(
         &self,
         bundle_id: &Id,
         _expiry: time::OffsetDateTime,
@@ -113,7 +125,7 @@ impl Service for StreamingService {
         Ok(())
     }
 
-    async fn report_status(
+    async fn on_status_notify(
         &self,
         _bundle_id: &Id,
         _from: &Eid,
@@ -138,10 +150,7 @@ impl BufferedService {
         (Arc::new(Self { events_tx: tx }), rx)
     }
 
-    fn factory() -> (
-        impl ServiceFactory<Component = Self>,
-        flume::Receiver<Event>,
-    ) {
+    fn factory() -> (impl ServiceFactory, flume::Receiver<Event>) {
         let (service, rx) = Self::new();
         (service_factory_fn(move |_| Ok(service)), rx)
     }
@@ -149,7 +158,7 @@ impl BufferedService {
 
 #[async_trait]
 impl Service for BufferedService {
-    async fn deliver(
+    async fn on_deliver(
         &self,
         bundle_id: &Id,
         _expiry: time::OffsetDateTime,
@@ -163,7 +172,7 @@ impl Service for BufferedService {
         Ok(())
     }
 
-    async fn report_status(
+    async fn on_status_notify(
         &self,
         _bundle_id: &Id,
         _from: &Eid,
@@ -184,13 +193,7 @@ struct HoldingService {
 }
 
 impl HoldingService {
-    fn factory(
-        failing: bool,
-    ) -> (
-        impl ServiceFactory<Component = Self>,
-        flume::Receiver<()>,
-        flume::Sender<()>,
-    ) {
+    fn factory(failing: bool) -> (impl ServiceFactory, flume::Receiver<()>, flume::Sender<()>) {
         let (started_tx, started_rx) = flume::bounded(1);
         let (release_tx, release_rx) = flume::bounded(1);
         (
@@ -209,7 +212,7 @@ impl HoldingService {
 
 #[async_trait]
 impl Service for HoldingService {
-    async fn deliver(
+    async fn on_deliver(
         &self,
         _bundle_id: &Id,
         _expiry: time::OffsetDateTime,
@@ -236,7 +239,7 @@ impl Service for HoldingService {
         Ok(())
     }
 
-    async fn report_status(
+    async fn on_status_notify(
         &self,
         _bundle_id: &Id,
         _from: &Eid,
@@ -256,9 +259,11 @@ struct IngressCla {
 }
 
 impl IngressCla {
-    fn factory() -> impl Factory<Component = Self> {
-        factory_fn(Request::default(), |cx: Context| {
-            Ok(Arc::new(Self { sink: cx.sink }))
+    fn factory(registered: Arc<Registered<Self>>) -> impl Factory {
+        factory_fn(ClaInit::default(), move |cx: Context| {
+            let cla = Arc::new(Self { sink: cx.sink });
+            registered.set(&cla);
+            Ok(cla)
         })
     }
 }
@@ -331,7 +336,7 @@ async fn bpa_with_inbound(payload: &[u8]) -> (Bpa, Bytes) {
     )
     .unwrap();
     let bpa = Bpa::builder().node_ids(node_ids).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     let inbound = build_bundle(
         &"ipn:0.2.1".parse().unwrap(),
@@ -339,10 +344,17 @@ async fn bpa_with_inbound(payload: &[u8]) -> (Bpa, Bytes) {
         payload,
     );
 
-    let cla = IngressCla::factory();
-    let cla = bpa.register_cla("ingress", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    bpa.register_cla(
+        "ingress",
+        Box::new(IngressCla::factory(registered_cla.clone())),
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        cla.sink
+        registered_cla
+            .get()
+            .sink
             .dispatch(None, None, &mut inbound.clone())
             .await
             .unwrap(),
@@ -369,17 +381,24 @@ async fn streaming_service_receives_single_final_segment() {
     )
     .unwrap();
     let bpa = Bpa::builder().node_ids(node_ids).build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     let (service, events_rx) = StreamingService::factory(false);
-    bpa.register_service(Some(ServiceId::Ipn(7)), service)
+    bpa.register_service(Some(ServiceId::Ipn(7)), Box::new(service))
         .await
         .unwrap();
 
-    let cla = IngressCla::factory();
-    let cla = bpa.register_cla("ingress", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    bpa.register_cla(
+        "ingress",
+        Box::new(IngressCla::factory(registered_cla.clone())),
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        cla.sink
+        registered_cla
+            .get()
+            .sink
             .dispatch(
                 None,
                 None,
@@ -430,7 +449,7 @@ async fn buffered_service_receives_whole_bundle() {
     let (bpa, _inbound) = bpa_with_inbound(b"pong").await;
 
     let (service, events_rx) = BufferedService::factory();
-    bpa.register_service(Some(ServiceId::Ipn(7)), service)
+    bpa.register_service(Some(ServiceId::Ipn(7)), Box::new(service))
         .await
         .unwrap();
 
@@ -453,14 +472,15 @@ async fn buffered_service_receives_whole_bundle() {
 async fn failed_streamed_delivery_parks_and_redelivers() {
     let (bpa, _inbound) = bpa_with_inbound(b"park me").await;
 
-    let (service, failing_rx) = StreamingService::factory(true);
-    let failing_svc = bpa
-        .register_service(Some(ServiceId::Ipn(7)), service)
+    let registered_failing = Registered::empty();
+    let (service, failing_rx) =
+        StreamingService::recorded_factory(true, registered_failing.clone());
+    bpa.register_service(Some(ServiceId::Ipn(7)), Box::new(service))
         .await
         .unwrap();
     assert!(matches!(recv_event(&failing_rx, 5).await, Event::Failed));
 
-    failing_svc.sink.unregister().await;
+    registered_failing.get().sink.unregister().await;
 
     // A single fresh registration suffices: the failed delivery's park
     // re-checks the routing snapshot, so whichever side the park lands on —
@@ -469,7 +489,7 @@ async fn failed_streamed_delivery_parks_and_redelivers() {
     // dispatch and reaches the new service. The timeout only bounds a
     // regression.
     let (service, events_rx) = StreamingService::factory(false);
-    bpa.register_service(Some(ServiceId::Ipn(7)), service)
+    bpa.register_service(Some(ServiceId::Ipn(7)), Box::new(service))
         .await
         .unwrap();
     let Event::Streamed { segments, .. } = recv_event(&events_rx, 10).await else {
@@ -533,20 +553,21 @@ async fn expiry_mid_delivery_rig(
         .status_reports(true)
         .metadata_storage(metadata_store.clone())
         .build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     // Deletion reports are addressed to ipn:0.1.9: a local capture service.
     let (reports, reports_rx) = StreamingService::factory(false);
-    bpa.register_service(Some(ServiceId::Ipn(9)), reports)
+    bpa.register_service(Some(ServiceId::Ipn(9)), Box::new(reports))
         .await
         .unwrap();
 
     // A first delivery attempt fails, parking bundle A as
     // WaitingForService — which is also what places it on the reaper's
     // expiry watch list.
-    let (service, failing_rx) = StreamingService::factory(true);
-    let failing_svc = bpa
-        .register_service(Some(ServiceId::Ipn(7)), service)
+    let registered_failing = Registered::empty();
+    let (service, failing_rx) =
+        StreamingService::recorded_factory(true, registered_failing.clone());
+    bpa.register_service(Some(ServiceId::Ipn(7)), Box::new(service))
         .await
         .unwrap();
 
@@ -561,8 +582,14 @@ async fn expiry_mid_delivery_rig(
         .build(CreationTimestamp::now())
         .expect("Failed to build bundle");
 
-    let cla = IngressCla::factory();
-    let cla = bpa.register_cla("ingress", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    bpa.register_cla(
+        "ingress",
+        Box::new(IngressCla::factory(registered_cla.clone())),
+    )
+    .await
+    .unwrap();
+    let cla = registered_cla.get();
     assert_eq!(
         cla.sink
             .dispatch(None, None, &mut Bytes::from(data))
@@ -574,9 +601,9 @@ async fn expiry_mid_delivery_rig(
 
     // Re-register with a service that holds the redelivery open across
     // the bundle's expiry.
-    failing_svc.sink.unregister().await;
+    registered_failing.get().sink.unregister().await;
     let (service, started_rx, release_tx) = HoldingService::factory(holding_fails);
-    bpa.register_service(Some(ServiceId::Ipn(7)), service)
+    bpa.register_service(Some(ServiceId::Ipn(7)), Box::new(service))
         .await
         .unwrap();
 
@@ -724,7 +751,7 @@ async fn buffering_service_concats_multi_segment_stream() {
     let (head, tail) = (data.slice(..10), data.slice(10..));
     let mut rx = feed(vec![Segment::Next(head), Segment::Final(tail)]).await;
 
-    Service::deliver(
+    Service::on_deliver(
         &*svc,
         &bundle_id_of(&data),
         expiry(),
@@ -752,7 +779,7 @@ async fn buffering_service_is_zero_copy_for_single_final() {
     );
     let mut rx = feed(vec![Segment::Final(data.clone())]).await;
 
-    Service::deliver(
+    Service::on_deliver(
         &*svc,
         &bundle_id_of(&data),
         expiry(),
@@ -781,7 +808,7 @@ async fn buffering_service_truncated_stream_is_cancelled() {
     );
     let mut rx = feed(vec![Segment::Next(data.slice(..4))]).await;
 
-    let Err(err) = Service::deliver(
+    let Err(err) = Service::on_deliver(
         &*svc,
         &bundle_id_of(&data),
         expiry(),
@@ -809,7 +836,7 @@ async fn buffering_service_rejects_under_delivering_stream() {
     let short = data.slice(..data.len() - 1);
     let mut rx = feed(vec![Segment::Final(short.clone())]).await;
 
-    let Err(err) = Service::deliver(
+    let Err(err) = Service::on_deliver(
         &*svc,
         &bundle_id_of(&data),
         expiry(),
@@ -839,7 +866,8 @@ async fn buffering_service_rejects_stream_exceeding_total_len() {
     );
     let mut rx = feed(vec![Segment::Final(data.clone())]).await;
 
-    let Err(err) = Service::deliver(&*svc, &bundle_id_of(&data), expiry(), 4, &mut rx).await else {
+    let Err(err) = Service::on_deliver(&*svc, &bundle_id_of(&data), expiry(), 4, &mut rx).await
+    else {
         panic!("Expected an oversize stream to fail");
     };
     assert!(matches!(

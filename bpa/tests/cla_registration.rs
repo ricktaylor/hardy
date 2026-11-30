@@ -8,11 +8,15 @@ use std::sync::Arc;
 
 use hardy_bpa::{
     async_trait,
-    bpa::Bpa,
+    bpa::{Bpa, BpaRegistration as _},
     builder::BpaBuilder,
-    cla::{self, Cla, Context, Factory, RegistrarExt, Request, Terms, factory_fn},
+    cla::{self, Cla, ClaInit, Context, Factory, Terms, factory_fn},
     stream::{Receiver, Segment},
 };
+
+mod common;
+
+use common::Registered;
 
 /// Keeps the terms it was built under.
 struct CapCla {
@@ -20,13 +24,15 @@ struct CapCla {
 }
 
 impl CapCla {
-    fn factory(declared: Option<NonZeroU64>) -> impl Factory<Component = Self> {
-        let request = Request {
+    fn factory(declared: Option<NonZeroU64>, registered: Arc<Registered<Self>>) -> impl Factory {
+        let init = ClaInit {
             max_bundle_size: declared,
             ..Default::default()
         };
-        factory_fn(request, |cx: Context| {
-            Ok(Arc::new(Self { terms: cx.terms }))
+        factory_fn(init, move |cx: Context| {
+            let cla = Arc::new(Self { terms: cx.terms });
+            registered.set(&cla);
+            Ok(cla)
         })
     }
 }
@@ -49,13 +55,16 @@ impl Cla for CapCla {
 // the negotiated one.
 async fn negotiate(builder: BpaBuilder, declared: Option<NonZeroU64>) -> (Bpa, Option<NonZeroU64>) {
     let bpa = builder.build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
-    let cla = bpa
-        .register_cla("cap", CapCla::factory(declared))
-        .await
-        .unwrap();
-    let effective = cla.terms.max_bundle_size;
+    let registered = Registered::empty();
+    bpa.register_cla(
+        "cap",
+        Box::new(CapCla::factory(declared, registered.clone())),
+    )
+    .await
+    .unwrap();
+    let effective = registered.get().terms.max_bundle_size;
     (bpa, effective)
 }
 

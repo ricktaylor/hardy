@@ -26,16 +26,16 @@ pub struct Cla {
 
 impl Cla {
     /// A factory for an MTCP CLA configured by `config`.
-    pub fn factory(config: config::ClaConfig) -> impl Factory<Component = Self> {
+    pub fn factory(config: config::ClaConfig) -> impl Factory {
         // The configured inbound framing bound doubles as the declared
         // receive limit (0 = unbounded, declared as no limit).
-        let request = Request {
+        let init = ClaInit {
             address_type: Some(AddressType::Tcp),
             max_bundle_size: NonZeroU64::new(config.max_bundle_size),
             ..Default::default()
         };
 
-        factory_fn(request, move |cx: Context| {
+        factory_fn(init, move |cx: Context| {
             let max_bundle_size = match (config.max_bundle_size, cx.terms.max_bundle_size) {
                 (0, Some(cap)) => cap.get(),
                 (configured, Some(cap)) => configured.min(cap.get()),
@@ -50,17 +50,11 @@ impl Cla {
             }))
         })
     }
-
-    /// Unregisters this CLA from the BPA.
-    pub async fn unregister(&self) {
-        self.tasks.shutdown().await;
-        self.sink.unregister().await;
-    }
 }
 
 #[async_trait]
 impl cla::Cla for Cla {
-    async fn register(&self) -> ClaResult<()> {
+    async fn on_register(&self) -> ClaResult<()> {
         info!("CLA starting, node IDs: {:?}", self.node_ids);
 
         // Register static peer if configured
@@ -98,7 +92,7 @@ impl cla::Cla for Cla {
         Ok(())
     }
 
-    async fn unregister(&self) -> ClaResult<()> {
+    async fn on_unregister(&self) -> ClaResult<()> {
         self.tasks.shutdown().await;
         Ok(())
     }

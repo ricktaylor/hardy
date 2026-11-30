@@ -9,10 +9,10 @@ use std::{borrow::Cow, sync::Arc};
 
 use hardy_bpa::{
     Bytes, async_trait,
-    bpa::Bpa,
-    cla::{self, Context, Factory, RegistrarExt, Request, factory_fn},
+    bpa::{Bpa, BpaRegistration as _},
+    cla::{self, ClaInit, Context, Factory, factory_fn},
     node_ids::NodeIds,
-    service::{self, RegistrarExt as _, Service, ServiceFactory, StatusNotify, service_factory_fn},
+    service::{self, Service, ServiceFactory, StatusNotify, service_factory_fn},
     storage::{MetadataMemStorage, MetadataStorage},
     stream::{Receiver, Segment, buffer_stream},
 };
@@ -24,6 +24,10 @@ use hardy_bpv7::{
     parse::parse,
     status_report::{AdministrativeRecord, BundleStatusReport, ReasonCode},
 };
+
+mod common;
+
+use common::Registered;
 
 // ---------------------------------------------------------------------------
 
@@ -41,10 +45,7 @@ struct CaptureService {
 }
 
 impl CaptureService {
-    fn factory() -> (
-        impl ServiceFactory<Component = Self>,
-        flume::Receiver<Event>,
-    ) {
+    fn factory() -> (impl ServiceFactory, flume::Receiver<Event>) {
         let (tx, rx) = flume::bounded(16);
         (
             service_factory_fn(|_| Ok(Arc::new(Self { events_tx: tx }))),
@@ -55,7 +56,7 @@ impl CaptureService {
 
 #[async_trait]
 impl Service for CaptureService {
-    async fn deliver(
+    async fn on_deliver(
         &self,
         _bundle_id: &Id,
         _expiry: time::OffsetDateTime,
@@ -77,7 +78,7 @@ impl Service for CaptureService {
         Ok(())
     }
 
-    async fn report_status(
+    async fn on_status_notify(
         &self,
         _bundle_id: &Id,
         _from: &Eid,
@@ -101,14 +102,16 @@ struct AcceptingCla {
 }
 
 impl AcceptingCla {
-    fn factory() -> (impl Factory<Component = Self>, flume::Receiver<Id>) {
+    fn factory(registered: Arc<Registered<Self>>) -> (impl Factory, flume::Receiver<Id>) {
         let (tx, rx) = flume::bounded(1);
         (
-            factory_fn(Request::default(), |cx: Context| {
-                Ok(Arc::new(Self {
+            factory_fn(ClaInit::default(), move |cx: Context| {
+                let cla = Arc::new(Self {
                     sink: cx.sink,
                     accepted_tx: tx,
-                }))
+                });
+                registered.set(&cla);
+                Ok(cla)
             }),
             rx,
         )
@@ -137,9 +140,11 @@ struct IngressCla {
 }
 
 impl IngressCla {
-    fn factory() -> impl Factory<Component = Self> {
-        factory_fn(Request::default(), |cx: Context| {
-            Ok(Arc::new(Self { sink: cx.sink }))
+    fn factory(registered: Arc<Registered<Self>>) -> impl Factory {
+        factory_fn(ClaInit::default(), move |cx: Context| {
+            let cla = Arc::new(Self { sink: cx.sink });
+            registered.set(&cla);
+            Ok(cla)
         })
     }
 }
@@ -220,17 +225,21 @@ async fn expiry_mid_transfer_rig() -> (
         .status_reports(true)
         .metadata_storage(metadata_store.clone())
         .build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     // Deletion reports are addressed to ipn:0.1.9: a local capture service.
     let (reports, reports_rx) = CaptureService::factory();
-    bpa.register_service(Some(ServiceId::Ipn(9)), reports)
+    bpa.register_service(Some(ServiceId::Ipn(9)), Box::new(reports))
         .await
         .unwrap();
 
     // The egress CLA owns transfers to node ipn:0.3 without resolving them.
-    let (cla, accepted_rx) = AcceptingCla::factory();
-    let cla = bpa.register_cla("accepting", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (factory, accepted_rx) = AcceptingCla::factory(registered_cla.clone());
+    bpa.register_cla("accepting", Box::new(factory))
+        .await
+        .unwrap();
+    let cla = registered_cla.get();
     cla.sink
         .add_peer(
             cla::Address::Private("peer".as_bytes().into()),
@@ -242,8 +251,14 @@ async fn expiry_mid_transfer_rig() -> (
         .await
         .unwrap();
 
-    let ingress = IngressCla::factory();
-    let ingress = bpa.register_cla("ingress", ingress).await.unwrap();
+    let registered_ingress = Registered::empty();
+    bpa.register_cla(
+        "ingress",
+        Box::new(IngressCla::factory(registered_ingress.clone())),
+    )
+    .await
+    .unwrap();
+    let ingress = registered_ingress.get();
 
     let (bundle_a, data) = Builder::new("ipn:0.2.1".parse().unwrap(), "ipn:0.3.1".parse().unwrap())
         .with_report_to("ipn:0.1.9".parse().unwrap())
@@ -408,15 +423,19 @@ async fn deferred_handoffs_do_not_starve_expiry() {
         .status_reports(true)
         .poll_channel_depth(NonZeroUsize::new(2).unwrap())
         .build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     let (reports, reports_rx) = CaptureService::factory();
-    bpa.register_service(Some(ServiceId::Ipn(9)), reports)
+    bpa.register_service(Some(ServiceId::Ipn(9)), Box::new(reports))
         .await
         .unwrap();
 
-    let (cla, accepted_rx) = AcceptingCla::factory();
-    let cla = bpa.register_cla("accepting", cla).await.unwrap();
+    let registered_cla = Registered::empty();
+    let (factory, accepted_rx) = AcceptingCla::factory(registered_cla.clone());
+    bpa.register_cla("accepting", Box::new(factory))
+        .await
+        .unwrap();
+    let cla = registered_cla.get();
     cla.sink
         .add_peer(
             cla::Address::Private("peer".as_bytes().into()),
@@ -428,8 +447,14 @@ async fn deferred_handoffs_do_not_starve_expiry() {
         .await
         .unwrap();
 
-    let ingress = IngressCla::factory();
-    let ingress = bpa.register_cla("ingress", ingress).await.unwrap();
+    let registered_ingress = Registered::empty();
+    bpa.register_cla(
+        "ingress",
+        Box::new(IngressCla::factory(registered_ingress.clone())),
+    )
+    .await
+    .unwrap();
+    let ingress = registered_ingress.get();
 
     // Two transfers with the earliest expiries, accepted by the CLA and
     // never resolved: expired-but-deferred hand-offs filling the cache.

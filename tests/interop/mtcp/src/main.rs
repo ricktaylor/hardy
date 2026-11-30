@@ -6,7 +6,8 @@ mod listen;
 
 use hardy_async::TaskPool;
 use hardy_bpa::{
-    cla::{AddressType, Context, RegistrarExt, Request},
+    bpa::BpaRegistration as _,
+    cla::{AddressType, ClaInit, Context},
     node_ids::NodeIds,
 };
 use hardy_bpv7::eid::NodeId;
@@ -54,8 +55,8 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
 
     let remote_bpa = hardy_proto::client::RemoteBpa::new(config.bpa_address);
 
-    let cla = remote_bpa
-        .register_cla(&config.cla_name, cla::Cla::factory(config.cla))
+    remote_bpa
+        .register_cla(&config.cla_name, Box::new(cla::Cla::factory(config.cla)))
         .await
         .map_err(|e| anyhow::anyhow!("CLA registration failed: {e}"))?;
 
@@ -69,7 +70,7 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
     tasks.cancel_token().cancelled().await;
 
     // Gracefully unregister from the BPA before shutting down
-    cla.unregister().await;
+    remote_bpa.shutdown().await;
 
     tasks.shutdown().await;
 

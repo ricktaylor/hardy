@@ -5,11 +5,12 @@
 
 mod common;
 
-use common::MockBpa;
+use common::{MockBpa, Registered};
 use hardy_bpa::async_trait;
+use hardy_bpa::bpa::BpaRegistration as _;
 use hardy_bpa::service::{
-    Application, ApplicationContext, ApplicationFactory, ApplicationSink, RegistrarExt,
-    StatusNotify, application_factory_fn,
+    Application, ApplicationContext, ApplicationFactory, ApplicationSink, StatusNotify,
+    application_factory_fn,
 };
 use hardy_bpv7::eid::Eid;
 use hardy_proto::client::RemoteBpa;
@@ -27,22 +28,24 @@ struct MockService {
 }
 
 impl MockService {
-    fn factory() -> impl ApplicationFactory<Component = Self> {
-        application_factory_fn(|cx: ApplicationContext| {
-            Ok(Arc::new(Self {
+    fn factory(registered: Arc<Registered<Self>>) -> impl ApplicationFactory {
+        application_factory_fn(move |cx: ApplicationContext| {
+            let service = Arc::new(Self {
                 sink: cx.sink,
                 endpoint: cx.endpoint,
                 received: AtomicBool::new(false),
                 received_id: hardy_async::sync::spin::Mutex::new(None),
                 status_notified: AtomicBool::new(false),
-            }))
+            });
+            registered.set(&service);
+            Ok(service)
         })
     }
 }
 
 #[async_trait]
 impl Application for MockService {
-    async fn deliver(
+    async fn on_deliver(
         &self,
         bundle_id: &hardy_bpv7::bundle::Id,
         _expiry: time::OffsetDateTime,
@@ -55,7 +58,7 @@ impl Application for MockService {
         Ok(())
     }
 
-    async fn report_status(
+    async fn on_status_notify(
         &self,
         _bundle_id: &hardy_bpv7::bundle::Id,
         _from: &Eid,
@@ -73,13 +76,15 @@ async fn app_cli_01_registration_ipn() {
     let bpa = Arc::new(MockBpa::new());
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["application"]).await;
 
-    let service = RemoteBpa::new(grpc_addr)
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
         .register_application(
             Some(hardy_bpv7::eid::Service::Ipn(42)),
-            MockService::factory(),
+            Box::new(MockService::factory(registered.clone())),
         )
         .await
         .expect("registration should succeed");
+    let service = registered.get();
 
     assert_eq!(service.endpoint.to_string(), "ipn:1.42");
 
@@ -95,13 +100,15 @@ async fn app_cli_02_registration_dtn() {
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["application"]).await;
 
     // MockBpa always returns ipn:1.42 regardless of service_id
-    let service = RemoteBpa::new(grpc_addr)
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
         .register_application(
             Some(hardy_bpv7::eid::Service::Dtn("sensor".into())),
-            MockService::factory(),
+            Box::new(MockService::factory(registered.clone())),
         )
         .await
         .expect("registration should succeed");
+    let service = registered.get();
 
     assert!(!service.endpoint.to_string().is_empty());
 
@@ -116,13 +123,15 @@ async fn app_cli_03_send_payload() {
     let bpa = Arc::new(MockBpa::new());
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["application"]).await;
 
-    let service = RemoteBpa::new(grpc_addr)
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
         .register_application(
             Some(hardy_bpv7::eid::Service::Ipn(42)),
-            MockService::factory(),
+            Box::new(MockService::factory(registered.clone())),
         )
         .await
         .expect("registration should succeed");
+    let service = registered.get();
 
     // send() calls the mock BPA sink which returns an error
     let result = service
@@ -147,13 +156,15 @@ async fn app_cli_04_receive_payload() {
     let bpa = Arc::new(MockBpa::new());
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["application"]).await;
 
-    let service = RemoteBpa::new(grpc_addr)
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
         .register_application(
             Some(hardy_bpv7::eid::Service::Ipn(42)),
-            MockService::factory(),
+            Box::new(MockService::factory(registered.clone())),
         )
         .await
         .expect("registration should succeed");
+    let service = registered.get();
 
     assert!(!service.received.load(Ordering::Relaxed));
 
@@ -172,7 +183,7 @@ async fn app_cli_04_receive_payload() {
     let mut payload = hardy_bpa::Bytes::from_static(b"hello");
     let total_len = payload.len() as u64;
     server_service
-        .deliver(&bundle_id, expiry, false, total_len, &mut payload)
+        .on_deliver(&bundle_id, expiry, false, total_len, &mut payload)
         .await
         .expect("Delivery should succeed");
 
@@ -199,13 +210,15 @@ async fn app_cli_05_status_notify() {
     let bpa = Arc::new(MockBpa::new());
     let (grpc_addr, server_tasks) = common::start_server(&bpa, &["application"]).await;
 
-    let service = RemoteBpa::new(grpc_addr)
+    let registered = Registered::empty();
+    RemoteBpa::new(grpc_addr)
         .register_application(
             Some(hardy_bpv7::eid::Service::Ipn(42)),
-            MockService::factory(),
+            Box::new(MockService::factory(registered.clone())),
         )
         .await
         .expect("registration should succeed");
+    let service = registered.get();
 
     assert!(!service.status_notified.load(Ordering::Relaxed));
 
@@ -223,7 +236,7 @@ async fn app_cli_05_status_notify() {
     let from: Eid = "ipn:2.0".parse().unwrap();
 
     server_service
-        .report_status(
+        .on_status_notify(
             &bundle_id,
             &from,
             StatusNotify::Delivered,

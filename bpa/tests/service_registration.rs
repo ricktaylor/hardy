@@ -10,9 +10,9 @@ use std::sync::{
 
 use hardy_bpa::{
     async_trait,
-    bpa::Bpa,
+    bpa::{Bpa, BpaRegistration as _},
     service::{
-        self, Application, ApplicationContext, ApplicationFactory, RegistrarExt, StatusNotify,
+        self, Application, ApplicationContext, ApplicationFactory, StatusNotify,
         application_factory_fn,
     },
     stream::{Receiver, Segment},
@@ -28,7 +28,7 @@ use hardy_bpv7::{
 struct TestService;
 
 impl TestService {
-    fn factory(built: Arc<AtomicBool>) -> impl ApplicationFactory<Component = Self> {
+    fn factory(built: Arc<AtomicBool>) -> impl ApplicationFactory {
         application_factory_fn(move |_cx: ApplicationContext| {
             built.store(true, Ordering::Relaxed);
             Ok(Arc::new(Self))
@@ -38,7 +38,7 @@ impl TestService {
 
 #[async_trait]
 impl Application for TestService {
-    async fn deliver(
+    async fn on_deliver(
         &self,
         _bundle_id: &Id,
         _expiry: time::OffsetDateTime,
@@ -49,7 +49,7 @@ impl Application for TestService {
         Ok(())
     }
 
-    async fn report_status(
+    async fn on_status_notify(
         &self,
         _bundle_id: &Id,
         _from: &Eid,
@@ -65,12 +65,12 @@ impl Application for TestService {
 #[tokio::test]
 async fn a_taken_service_id_is_not_built() {
     let bpa = Bpa::builder().build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     let first = Arc::new(AtomicBool::new(false));
     bpa.register_application(
         Some(ServiceId::Ipn(42)),
-        TestService::factory(first.clone()),
+        Box::new(TestService::factory(first.clone())),
     )
     .await
     .expect("The first registration should succeed");
@@ -80,7 +80,7 @@ async fn a_taken_service_id_is_not_built() {
     let Err(err) = bpa
         .register_application(
             Some(ServiceId::Ipn(42)),
-            TestService::factory(second.clone()),
+            Box::new(TestService::factory(second.clone())),
         )
         .await
     else {
@@ -100,16 +100,16 @@ async fn a_taken_service_id_is_not_built() {
 #[tokio::test]
 async fn a_failed_build_releases_the_service_id() {
     let bpa = Bpa::builder().build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     let Err(err) = bpa
         .register_application(
             Some(ServiceId::Ipn(42)),
-            application_factory_fn(
+            Box::new(application_factory_fn(
                 |_cx: ApplicationContext| -> service::Result<Arc<TestService>> {
                     Err(service::Error::Internal("The factory refused".into()))
                 },
-            ),
+            )),
         )
         .await
     else {
@@ -118,9 +118,12 @@ async fn a_failed_build_releases_the_service_id() {
     assert!(matches!(err, service::Error::Internal(_)));
 
     let built = Arc::new(AtomicBool::new(false));
-    bpa.register_application(Some(ServiceId::Ipn(42)), TestService::factory(built))
-        .await
-        .expect("The refused id should be free again");
+    bpa.register_application(
+        Some(ServiceId::Ipn(42)),
+        Box::new(TestService::factory(built)),
+    )
+    .await
+    .expect("The refused id should be free again");
 
     bpa.shutdown().await;
 }

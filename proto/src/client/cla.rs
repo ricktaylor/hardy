@@ -3,7 +3,7 @@ use core::num::{NonZeroU32, NonZeroU64};
 // `Sink` is this module's own proxy sink, so the BPA's trait of that
 // name is imported anonymously, for its methods alone.
 use hardy_bpa::{
-    cla::{BoxFactory, Cla, Context, Sink as _, Terms},
+    cla::{Cla, Context, Factory, Sink as _, Terms},
     node_ids::NodeIds,
 };
 
@@ -220,18 +220,27 @@ impl ProxyHandler for Handler {
     async fn on_close(&self) {
         let cla = self.cla.lock().take();
         if let Some(cla) = cla
-            && let Err(e) = cla.unregister().await
+            && let Err(e) = cla.on_unregister().await
         {
             warn!("CLA unregister failed: {e}");
         }
     }
 }
 
+// Closing the proxy ends the session, which unregisters the component
+// on the far side.
+#[async_trait]
+impl Session for Sink {
+    async fn close(&self) {
+        self.proxy.shutdown().await;
+    }
+}
+
 pub async fn register_cla(
     grpc_addr: String,
     name: &str,
-    factory: BoxFactory<'_>,
-) -> hardy_bpa::cla::Result<()> {
+    factory: Box<dyn Factory>,
+) -> hardy_bpa::cla::Result<Arc<dyn Session>> {
     let mut cla_client = cla_client::ClaClient::connect(grpc_addr.clone())
         .await
         .map_err(|e| {
@@ -256,7 +265,7 @@ pub async fn register_cla(
 
     // Send the initial registration message, carrying what the CLA asks
     // of the BPA.
-    let request = factory.request();
+    let request = factory.init();
     let response = match RpcProxy::send(
         &mut channel_sender,
         &mut channel_receiver,
@@ -329,8 +338,8 @@ pub async fn register_cla(
     // The CLA runs against the proxy from here, so a build or
     // registration failure takes the session down with it.
     let registered = async {
-        let cla = factory.build(Context::new(sink.clone(), Arc::new(node_ids), terms))?;
-        cla.register().await?;
+        let cla = Box::new(factory).build(Context::new(sink.clone(), Arc::new(node_ids), terms))?;
+        cla.on_register().await?;
         Ok(cla)
     }
     .await;
@@ -339,7 +348,7 @@ pub async fn register_cla(
         Ok(cla) => {
             *session.lock() = Some(cla);
             info!("Proxy CLA {name} registered");
-            Ok(())
+            Ok(sink)
         }
         Err(e) => {
             sink.unregister().await;

@@ -9,13 +9,13 @@ use std::{borrow::Cow, sync::Arc};
 
 use hardy_bpa::{
     Bytes, async_trait,
-    bpa::Bpa,
+    bpa::{Bpa, BpaRegistration as _},
     bundle::{Bundle, BundleMetadata, BundleStatus},
-    cla::{self, Context, Factory, RegistrarExt, Request, factory_fn},
+    cla::{self, ClaInit, Context, Factory, factory_fn},
     node_ids::NodeIds,
     service::{
-        self, RegistrarExt as ServiceRegistrarExt, Service, ServiceContext, ServiceFactory,
-        ServiceSink, StatusNotify, service_factory_fn,
+        self, Service, ServiceContext, ServiceFactory, ServiceSink, StatusNotify,
+        service_factory_fn,
     },
     storage::{self, MetadataMemStorage, MetadataStorage},
     stream::{Receiver, Segment, Sender},
@@ -28,6 +28,10 @@ use hardy_bpv7::{
     status_report::ReasonCode,
 };
 
+mod common;
+
+use common::Registered;
+
 /// Records each delivered bundle id; holds the first delivery open until
 /// the release sender fires (or is dropped).
 struct HoldService {
@@ -38,9 +42,11 @@ struct HoldService {
 }
 
 impl HoldService {
-    /// The factory, with the channels each delivery reports through.
+    /// The factory, with the slot it records itself in and the channels
+    /// each delivery reports through.
     fn factory() -> (
-        impl ServiceFactory<Component = Self>,
+        impl ServiceFactory,
+        Arc<Registered<Self>>,
         flume::Receiver<Id>,
         flume::Receiver<()>,
         flume::Sender<()>,
@@ -48,15 +54,22 @@ impl HoldService {
         let (delivered_tx, delivered_rx) = flume::unbounded();
         let (started_tx, started_rx) = flume::unbounded();
         let (release_tx, release_rx) = flume::bounded(1);
+        let registered = Registered::empty();
         (
-            service_factory_fn(move |cx: ServiceContext| {
-                Ok(Arc::new(Self {
-                    sink: cx.sink,
-                    delivered_tx,
-                    started_tx,
-                    release_rx,
-                }))
+            service_factory_fn({
+                let registered = registered.clone();
+                move |cx: ServiceContext| {
+                    let service = Arc::new(Self {
+                        sink: cx.sink,
+                        delivered_tx,
+                        started_tx,
+                        release_rx,
+                    });
+                    registered.set(&service);
+                    Ok(service)
+                }
             }),
+            registered,
             delivered_rx,
             started_rx,
             release_tx,
@@ -66,7 +79,7 @@ impl HoldService {
 
 #[async_trait]
 impl Service for HoldService {
-    async fn deliver(
+    async fn on_deliver(
         &self,
         bundle_id: &Id,
         _expiry: time::OffsetDateTime,
@@ -85,7 +98,7 @@ impl Service for HoldService {
         Ok(())
     }
 
-    async fn report_status(
+    async fn on_status_notify(
         &self,
         _bundle_id: &Id,
         _from: &Eid,
@@ -101,9 +114,11 @@ struct IngressCla {
 }
 
 impl IngressCla {
-    fn factory() -> impl Factory<Component = Self> {
-        factory_fn(Request::default(), |cx: Context| {
-            Ok(Arc::new(Self { sink: cx.sink }))
+    fn factory(registered: Arc<Registered<Self>>) -> impl Factory {
+        factory_fn(ClaInit::default(), move |cx: Context| {
+            let cla = Arc::new(Self { sink: cx.sink });
+            registered.set(&cla);
+            Ok(cla)
         })
     }
 }
@@ -160,19 +175,24 @@ async fn unregister_sweeps_queued_deliveries() {
         .node_ids(node_ids)
         .metadata_storage(metadata_store.clone())
         .build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     let service_eid: Eid = "ipn:0.1.7".parse().unwrap();
-    let (factory, delivered_a_rx, started_rx, release_tx) = HoldService::factory();
-    let svc_a = bpa
-        .register_service(Some(ServiceId::Ipn(7)), factory)
+    let (factory, registered_service, delivered_a_rx, started_rx, release_tx) =
+        HoldService::factory();
+    bpa.register_service(Some(ServiceId::Ipn(7)), Box::new(factory))
         .await
         .unwrap();
+    let svc_a = registered_service.get();
 
-    let cla = bpa
-        .register_cla("ingress", IngressCla::factory())
-        .await
-        .unwrap();
+    let registered_cla = Registered::empty();
+    bpa.register_cla(
+        "ingress",
+        Box::new(IngressCla::factory(registered_cla.clone())),
+    )
+    .await
+    .unwrap();
+    let cla = registered_cla.get();
 
     let dispatch = |payload: &'static [u8]| {
         let (_, data) = Builder::new("ipn:0.2.1".parse().unwrap(), "ipn:0.1.7".parse().unwrap())
@@ -240,9 +260,10 @@ async fn unregister_sweeps_queued_deliveries() {
     assert_ne!(delivered, id2, "the swept bundle must not reach service A");
 
     // A later registration on the same EID recovers the swept bundle.
-    let (factory, delivered_b_rx, _started_b_rx, release_b_tx) = HoldService::factory();
+    let (factory, _registered_b, delivered_b_rx, _started_b_rx, release_b_tx) =
+        HoldService::factory();
     drop(release_b_tx); // complete deliveries immediately
-    bpa.register_service(Some(ServiceId::Ipn(7)), factory)
+    bpa.register_service(Some(ServiceId::Ipn(7)), Box::new(factory))
         .await
         .unwrap();
     let delivered = tokio::time::timeout(
@@ -395,14 +416,18 @@ async fn registration_does_not_await_the_post_registration_poll() {
         .node_ids(node_ids)
         .metadata_storage(store.clone())
         .build();
-    bpa.start(false).await.unwrap();
+    bpa.start(false).await;
 
     // Park a bundle as WaitingForService: destined to a local service that
     // is not yet registered.
-    let cla = bpa
-        .register_cla("ingress", IngressCla::factory())
-        .await
-        .unwrap();
+    let registered_cla = Registered::empty();
+    bpa.register_cla(
+        "ingress",
+        Box::new(IngressCla::factory(registered_cla.clone())),
+    )
+    .await
+    .unwrap();
+    let cla = registered_cla.get();
     let service_eid: Eid = "ipn:0.1.9".parse().unwrap();
     let (_, data) = Builder::new("ipn:0.2.1".parse().unwrap(), service_eid.clone())
         .with_lifetime(Duration::from_secs(3600))
@@ -433,11 +458,12 @@ async fn registration_does_not_await_the_post_registration_poll() {
     // Registration must return while the poll is parked in storage. The
     // generous timeout only bounds a regression: an inline await would
     // never return.
-    let (factory, delivered_rx, _started_rx, svc_release_tx) = HoldService::factory();
+    let (factory, _registered_service, delivered_rx, _started_rx, svc_release_tx) =
+        HoldService::factory();
     drop(svc_release_tx); // complete deliveries immediately
     tokio::time::timeout(
         tokio::time::Duration::from_secs(5),
-        bpa.register_service(Some(ServiceId::Ipn(9)), factory),
+        bpa.register_service(Some(ServiceId::Ipn(9)), Box::new(factory)),
     )
     .await
     .expect("registration awaited the parked poll — the spawn regressed")

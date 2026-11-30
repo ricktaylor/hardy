@@ -11,7 +11,7 @@ use crate::Cla;
 
 #[async_trait]
 impl cla::Cla for Cla {
-    async fn register(&self) -> cla::Result<()> {
+    async fn on_register(&self) -> cla::Result<()> {
         // Announce every configured peer: each inbox directory is an
         // address this CLA can write to.
         for (eid, path) in &self.inboxes {
@@ -32,7 +32,7 @@ impl cla::Cla for Cla {
         Ok(())
     }
 
-    async fn unregister(&self) -> cla::Result<()> {
+    async fn on_unregister(&self) -> cla::Result<()> {
         self.tasks.shutdown().await;
         Ok(())
     }

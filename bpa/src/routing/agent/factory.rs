@@ -38,18 +38,23 @@ impl Debug for Context {
 /// so what an agent needs stays with the agent that knows it. One with
 /// nothing to carry is written with [`factory_fn`].
 pub trait Factory: Send {
-    /// The agent this factory builds.
-    type Component: Agent + 'static;
-
     /// Builds the agent from its context.
     ///
     /// Wiring only: no I/O, no spawned tasks, and no use of `cx.sink`.
-    /// Reading a routes file belongs in [`Agent::register`], which the
+    /// Reading a routes file belongs in [`Agent::on_register`], which the
     /// BPA calls as soon as this returns.
     ///
     /// `Err` means the node the BPA runs as is one this agent cannot
     /// route for.
-    fn build(self, cx: Context) -> Result<Arc<Self::Component>>;
+    fn build(self: Box<Self>, cx: Context) -> Result<Arc<dyn Agent>>;
+}
+
+// An erased factory is a factory, so a `Box<dyn Factory>` chosen at run
+// time declares like a concrete one.
+impl<F: Factory + ?Sized> Factory for Box<F> {
+    fn build(self: Box<Self>, cx: Context) -> Result<Arc<dyn Agent>> {
+        (*self).build(cx)
+    }
 }
 
 /// A [`Factory`] from a closure, for an agent whose construction needs
@@ -58,7 +63,7 @@ pub trait Factory: Send {
 /// ```ignore
 /// routing::factory_fn(|cx| Ok(Arc::new(MyAgent::new(cx))))
 /// ```
-pub fn factory_fn<C, F>(build: F) -> impl Factory<Component = C>
+pub fn factory_fn<C, F>(build: F) -> impl Factory
 where
     C: Agent + 'static,
     F: FnOnce(Context) -> Result<Arc<C>> + Send,
@@ -73,54 +78,7 @@ where
     C: Agent + 'static,
     F: FnOnce(Context) -> Result<Arc<C>> + Send,
 {
-    type Component = C;
-
-    fn build(self, cx: Context) -> Result<Arc<C>> {
-        (self.0)(cx)
-    }
-}
-
-/// A [`Factory`] erased for [`Registrar`](crate::routing::Registrar), which is
-/// dyn-compatible and so cannot carry one.
-///
-/// A factory's one capability needs no dispatch once the associated type
-/// is gone: the constructor becomes a closure.
-/// [`RegistrarExt::register_routing_agent`] erases for the caller, so
-/// this type is only named by a `Registrar` implementation.
-///
-/// [`RegistrarExt::register_routing_agent`]: crate::routing::RegistrarExt::register_routing_agent
-pub struct BoxFactory<'a>(Box<dyn FnOnce(Context) -> Result<Arc<dyn Agent>> + Send + 'a>);
-
-impl<'a> BoxFactory<'a> {
-    /// Erases `factory`.
-    pub fn new<F: Factory + 'a>(factory: F) -> Self {
-        Self(Box::new(|cx| {
-            factory.build(cx).map(|agent| agent as Arc<dyn Agent>)
-        }))
-    }
-
-    // Erases `factory`, leaving the agent it builds in `slot` so
-    // `RegistrarExt::register_routing_agent` can hand the concrete type
-    // back without a downcast.
-    pub(crate) fn capturing<F: Factory + 'a>(
-        factory: F,
-        slot: &'a mut Option<Arc<F::Component>>,
-    ) -> Self {
-        Self(Box::new(|cx| {
-            let agent = factory.build(cx)?;
-            *slot = Some(agent.clone());
-            Ok(agent)
-        }))
-    }
-
-    /// Builds the agent, as [`Factory::build`] does.
-    pub fn build(self, cx: Context) -> Result<Arc<dyn Agent>> {
-        (self.0)(cx)
-    }
-}
-
-impl Debug for BoxFactory<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BoxFactory").finish_non_exhaustive()
+    fn build(self: Box<Self>, cx: Context) -> Result<Arc<dyn Agent>> {
+        (self.0)(cx).map(|agent| agent as Arc<dyn Agent>)
     }
 }

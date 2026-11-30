@@ -1,6 +1,6 @@
 use clap::Parser;
 use hardy_async::TaskPool;
-use hardy_bpa::routing::RegistrarExt as _;
+use hardy_bpa::bpa::BpaRegistration as _;
 use std::path::PathBuf;
 use tracing::{error, info};
 
@@ -90,24 +90,26 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
 
     let remote_bpa = hardy_proto::client::RemoteBpa::new(config.bpa_address);
 
-    let agent = remote_bpa
+    // The agent starts the scheduler and its gRPC server as it registers,
+    // so both ends of the channel and the pool go in with it.
+    let tasks = TaskPool::new();
+    hardy_async::signal::listen_for_cancel(&tasks);
+
+    remote_bpa
         .register_routing_agent(
             &config.agent_name,
-            contacts::TvrAgent::factory(config.priority, scheduler_handle.clone()),
+            Box::new(contacts::TvrAgent::factory(
+                config.priority,
+                scheduler_handle.clone(),
+                scheduler_rx,
+                config.grpc_listen,
+                tasks.clone(),
+            )),
         )
         .await
         .map_err(|e| anyhow::anyhow!("Routing agent registration failed: {e}"))?;
 
     info!("Routing agent '{}' registered", config.agent_name);
-
-    let tasks = TaskPool::new();
-    hardy_async::signal::listen_for_cancel(&tasks);
-
-    // Start scheduler task (the agent holds the sink it was built with)
-    scheduler::start(scheduler_rx, agent.sink().clone(), &tasks);
-
-    // Start TVR gRPC session server
-    server::start(config.grpc_listen, &agent, &tasks).await;
 
     // Load contact plan file if configured
     if let Some(contact_plan) = &config.contact_plan {
@@ -194,7 +196,7 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
     tasks.cancel_token().cancelled().await;
 
     // Gracefully unregister from the BPA
-    agent.unregister().await;
+    remote_bpa.shutdown().await;
 
     tasks.shutdown().await;
 

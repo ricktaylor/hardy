@@ -113,7 +113,7 @@ impl Dispatcher {
                     if let Some(assertion) = report.received {
                         record
                             .kind
-                            .report_status(
+                            .on_status_notify(
                                 &report.bundle_id,
                                 &bundle.id().source,
                                 service::StatusNotify::Received,
@@ -125,7 +125,7 @@ impl Dispatcher {
                     if let Some(assertion) = report.forwarded {
                         record
                             .kind
-                            .report_status(
+                            .on_status_notify(
                                 &report.bundle_id,
                                 &bundle.id().source,
                                 service::StatusNotify::Forwarded,
@@ -137,7 +137,7 @@ impl Dispatcher {
                     if let Some(assertion) = report.delivered {
                         record
                             .kind
-                            .report_status(
+                            .on_status_notify(
                                 &report.bundle_id,
                                 &bundle.id().source,
                                 service::StatusNotify::Delivered,
@@ -149,7 +149,7 @@ impl Dispatcher {
                     if let Some(assertion) = report.deleted {
                         record
                             .kind
-                            .report_status(
+                            .on_status_notify(
                                 &report.bundle_id,
                                 &bundle.id().source,
                                 service::StatusNotify::Deleted,

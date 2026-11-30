@@ -1,10 +1,9 @@
-use core::time::Duration;
 use std::sync::Arc;
 
 // This module's `SendOptions` is an `Arbitrary` mirror of the BPA type,
 // so the BPA's own stays qualified.
 use hardy_bpa::{
-    Bytes, async_trait,
+    async_trait,
     service::{
         self, Application, ApplicationContext, ApplicationFactory, ApplicationSink, StatusNotify,
         application_factory_fn,
@@ -50,28 +49,21 @@ pub struct Msg {
 }
 
 pub struct PipeService {
-    sink: Arc<dyn ApplicationSink>,
+    _sink: Arc<dyn ApplicationSink>,
 }
 
 impl PipeService {
-    pub fn factory() -> impl ApplicationFactory<Component = Self> {
-        application_factory_fn(|cx: ApplicationContext| Ok(Arc::new(Self { sink: cx.sink })))
-    }
-
-    pub async fn send(
-        &self,
-        destination: Eid,
-        data: Bytes,
-        lifetime: Duration,
-        options: Option<service::SendOptions>,
-    ) -> service::Result<Id> {
-        self.sink.send(destination, data, lifetime, options).await
+    pub fn factory(sink_slot: Arc<SinkSlot<dyn ApplicationSink>>) -> impl ApplicationFactory {
+        application_factory_fn(move |cx: ApplicationContext| {
+            sink_slot.fill(&cx.sink);
+            Ok(Arc::new(Self { _sink: cx.sink }))
+        })
     }
 }
 
 #[async_trait]
 impl Application for PipeService {
-    async fn deliver(
+    async fn on_deliver(
         &self,
         _bundle_id: &Id,
         _expiry: OffsetDateTime,
@@ -83,7 +75,7 @@ impl Application for PipeService {
         Ok(())
     }
 
-    async fn report_status(
+    async fn on_status_notify(
         &self,
         _bundle_id: &Id,
         _from: &Eid,
