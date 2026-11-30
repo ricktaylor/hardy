@@ -360,6 +360,9 @@ fn contacts<'a>() -> impl Parser<'a, &'a str, Vec<Contact>, Extra<'a>> {
 
 // ── Error formatting ────────────────────────────────────────────────
 
+// The characters of the source line shown either side of the caret.
+const CONTEXT_CHARS: usize = 60;
+
 // The characters `text::newline()` ends a line on.
 fn is_line_terminator(c: char) -> bool {
     matches!(
@@ -387,7 +390,9 @@ fn line_starts(input: &str) -> Vec<usize> {
     starts
 }
 
-// Format a parse error with line number, column, source context, and a caret.
+// Renders a diagnostic: the line number and message, then the source line,
+// cut to a window around the error, with a caret under the error's first
+// character.
 fn format_error(input: &str, starts: &[usize], error: &Rich<'_, char, Span>) -> String {
     let offset = error.span().start;
     let line = starts.partition_point(|&start| start <= offset);
@@ -397,11 +402,17 @@ fn format_error(input: &str, starts: &[usize], error: &Rich<'_, char, Span>) -> 
         .map_or(input.len(), |&next| next)
         .max(line_start);
     let source_line = input[line_start..line_end].trim_end_matches(is_line_terminator);
-    let col = offset - line_start + 1;
+    // An error on the line's terminator sits just past its last character
+    let column = (offset - line_start).min(source_line.len());
 
-    let caret = format!("{:>width$}", "^", width = col);
+    let before: Vec<char> = source_line[..column].chars().collect();
+    let skip = before.len().saturating_sub(CONTEXT_CHARS);
+    let shown_before: String = before[skip..].iter().collect();
+    let shown_after: String = source_line[column..].chars().take(CONTEXT_CHARS).collect();
+    let lead = if skip > 0 { "..." } else { "" };
+    let caret = " ".repeat(lead.len() + before.len() - skip);
 
-    format!("line {line}: {error}\n  {source_line}\n  {caret}")
+    format!("line {line}: {error}\n  {lead}{shown_before}{shown_after}\n  {caret}^")
 }
 
 // ── Public API ──────────────────────────────────────────────────────
@@ -448,12 +459,14 @@ mod test {
         let (body, caret) = errors[0].rsplit_once('\n').unwrap();
         let (message, _source) = body.rsplit_once('\n').unwrap();
         let message = message.strip_prefix("line 1: ").unwrap().to_string();
-        (message, caret.len() - "  ".len())
+        (message, caret.chars().count() - "  ".len())
     }
 
-    // The column (from 1) where `needle` starts in `input`.
+    // The column (from 1, in characters) where `needle` starts in `input`,
+    // which must hold it once.
     fn column_of(input: &str, needle: &str) -> usize {
-        input.find(needle).unwrap() + 1
+        assert_eq!(input.matches(needle).count(), 1, "{needle:?} in {input:?}");
+        input[..input.find(needle).unwrap()].chars().count() + 1
     }
 
     // ── Static route compatibility ──────────────────────────────────
@@ -966,6 +979,37 @@ ipn:3.*.* via ipn:3.1.0 priority 10
             "Should include caret indicator, got: {}",
             errors[0]
         );
+    }
+
+    // An error past column 65,535, which a format width cannot reach, is
+    // still reported: the source line is cut to a window around the caret.
+    #[test]
+    fn an_error_far_along_a_long_line_is_reported() {
+        let input = format!(
+            "ipn:2.*.* via ipn:2.1.0{} bandwidth 10X",
+            " ".repeat(70_000)
+        );
+        let errors = parse_contacts(&input).unwrap_err();
+        assert_eq!(errors.len(), 1);
+        let lines: Vec<_> = errors[0].lines().collect();
+        assert_eq!(
+            lines[0],
+            "line 1: invalid bandwidth: '10X' is not a valid bandwidth"
+        );
+        let caret = lines[2].chars().count() - 1;
+        assert_eq!(lines[1].chars().nth(caret), Some('1'));
+        assert!(lines[1].len() < 200, "{}", lines[1].len());
+    }
+
+    // The caret counts characters, so a multibyte character before the
+    // error does not move it.
+    #[test]
+    fn the_caret_counts_characters() {
+        let input = "ipn:2.*.* via ipn:2.1.0 bandwidth é10 delay 1X";
+        let errors = parse_contacts(input).unwrap_err();
+        let lines: Vec<_> = errors[1].lines().collect();
+        let caret = lines[2].chars().count() - "  ".len();
+        assert_eq!(caret, column_of(input, "1X"), "{errors:#?}");
     }
 
     // Lines end where the grammar ends them: a CR-only plan reports the

@@ -148,6 +148,9 @@ fn routes<'a>(default_priority: u32) -> impl Parser<'a, &'a str, Vec<StaticRoute
         .then_ignore(end())
 }
 
+// The characters of the source line shown either side of the caret.
+const CONTEXT_CHARS: usize = 60;
+
 // The characters `text::newline()` ends a line on.
 fn is_line_terminator(c: char) -> bool {
     matches!(
@@ -175,7 +178,9 @@ fn line_starts(input: &str) -> Vec<usize> {
     starts
 }
 
-// Format a parse error with line number, column, source context, and a caret.
+// Renders a parse error: the line number and message, then the source line,
+// cut to a window around the error, with a caret under the error's first
+// character.
 //
 // Example output:
 //   line 3: expected action
@@ -190,12 +195,17 @@ fn format_error(input: &str, starts: &[usize], error: &Rich<'_, char, Span>) -> 
         .map_or(input.len(), |&next| next)
         .max(line_start);
     let source_line = input[line_start..line_end].trim_end_matches(is_line_terminator);
-    let col = offset - line_start + 1;
+    // An error on the line's terminator sits just past its last character
+    let column = (offset - line_start).min(source_line.len());
 
-    // Build the caret indicator
-    let caret = format!("{:>width$}", "^", width = col);
+    let before: Vec<char> = source_line[..column].chars().collect();
+    let skip = before.len().saturating_sub(CONTEXT_CHARS);
+    let shown_before: String = before[skip..].iter().collect();
+    let shown_after: String = source_line[column..].chars().take(CONTEXT_CHARS).collect();
+    let lead = if skip > 0 { "..." } else { "" };
+    let caret = " ".repeat(lead.len() + before.len() - skip);
 
-    format!("line {line}: {error}\n  {source_line}\n  {caret}")
+    format!("line {line}: {error}\n  {lead}{shown_before}{shown_after}\n  {caret}^")
 }
 
 #[derive(Debug, Error)]
@@ -434,6 +444,27 @@ mod test {
             formatted.contains("Broken line here"),
             "Should show the offending line, got: {formatted}"
         );
+    }
+
+    // An error past column 65,535, which a format width cannot reach, is
+    // rendered with the source line cut to a window around the caret.
+    #[test]
+    fn an_error_far_along_a_long_line_is_rendered() {
+        let input = format!("ipn:*.*.* via ipn:0.1.0{}priority x", " ".repeat(70_000));
+        let errors = routes(DEFAULT_PRIORITY)
+            .parse(input.as_str())
+            .into_result()
+            .unwrap_err();
+        assert!(errors[0].span().start > 65_535);
+        let formatted = format_error(&input, &line_starts(&input), &errors[0]);
+        let lines: Vec<_> = formatted.lines().collect();
+        let caret = lines[2].chars().count() - 1;
+        assert_eq!(
+            lines[1].chars().nth(caret),
+            input[errors[0].span().start..].chars().next(),
+            "{formatted}"
+        );
+        assert!(lines[1].len() < 200, "{}", lines[1].len());
     }
 
     // Lines end where the grammar ends them, so a CR-only file reports the
