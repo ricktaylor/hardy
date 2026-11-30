@@ -18,19 +18,19 @@ type Extra<'a> = extra::Err<Rich<'a, char, Span>>;
 
 // ── Shared primitives ───────────────────────────────────────────────
 
-fn keyword<'a>(word: &'a str) -> impl Parser<'a, &'a str, (), Extra<'a>> {
-    any()
-        .filter(|c: &char| c.is_ascii_alphabetic())
-        .repeated()
-        .exactly(word.len())
-        .to_slice()
-        .try_map(move |s: &str, span| {
-            if s.eq_ignore_ascii_case(word) {
-                Ok(())
-            } else {
-                Err(Rich::custom(span, format!("expected '{word}'")))
-            }
-        })
+// A keyword matched whatever its case.
+#[derive(Clone, Copy, Debug)]
+struct AnyCase(&'static str);
+
+impl PartialEq<&str> for AnyCase {
+    fn eq(&self, other: &&str) -> bool {
+        self.0.eq_ignore_ascii_case(other)
+    }
+}
+
+// A whole keyword, so `dropx` is not `drop` followed by `x`.
+fn keyword<'a>(word: &'static str) -> impl Parser<'a, &'a str, (), Extra<'a>> {
+    text::ascii::keyword(AnyCase(word)).ignored()
 }
 
 // A non-whitespace token (used for EIDs, patterns, etc.)
@@ -1214,6 +1214,22 @@ ipn:3.*.* via ipn:3.1.0 priority 10
             errors[0].contains("Broken line here"),
             "Should show the offending line, got: {}",
             errors[0]
+        );
+    }
+
+    // A keyword is matched whole: a longer word is reported as the word it
+    // is, not as `drop` with a stray tail.
+    #[test]
+    fn a_keyword_is_matched_whole() {
+        let (message, column) = only_error("ipn:1.*.* dropped");
+        assert_eq!(
+            column,
+            column_of("ipn:1.*.* dropped", "dropped"),
+            "{message}"
+        );
+        assert_eq!(
+            drop_action().parse("DROP").into_output(),
+            Some(Some(RouteAction::Drop(None)))
         );
     }
 
