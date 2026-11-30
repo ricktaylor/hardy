@@ -1,39 +1,46 @@
-use core::{fmt::Display, time::Duration};
+use core::{num::ParseIntError, time::Duration};
 
 use chumsky::prelude::*;
-use hardy_bpv7::{eid::Eid, status_report::ReasonCode};
+use hardy_bpv7::{eid, status_report};
 use hardy_eid_patterns::EidPattern;
 use thiserror::Error;
-use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
+use time::{OffsetDateTime, UtcOffset, error::Parse, format_description::well_known::Rfc3339};
 use tracing::warn;
 
 use super::Extra;
-use crate::{cron::CronExpr, duration::parse_duration};
+use crate::{
+    cron::CronExpr,
+    duration::{DurationError, parse_duration},
+};
 
 // Why a contact-plan field value was refused. Each message names the
-// field, so the diagnostic says which value on the line is wrong.
+// field, so the diagnostic says which value on the line is wrong; the
+// cause is kept as the error's source.
 #[derive(Debug, Error)]
 pub enum ValueError {
     #[error("invalid EID pattern: {0}")]
-    Pattern(String),
+    Pattern(#[source] hardy_eid_patterns::Error),
 
     #[error("invalid next-hop EID: {0}")]
-    NextHop(String),
+    NextHop(#[source] eid::Error),
 
     #[error("invalid reason code: {0}")]
-    ReasonCode(String),
+    ReasonCodeNumber(#[source] ParseIntError),
+
+    #[error("invalid reason code: {0}")]
+    ReasonCode(#[source] status_report::Error),
 
     #[error("invalid priority: {0}")]
-    Priority(String),
+    Priority(#[source] ParseIntError),
 
     #[error("invalid RFC 3339 timestamp: {0}")]
-    Timestamp(String),
+    Timestamp(#[source] Parse),
 
     #[error("invalid cron expression: {0}")]
     Cron(String),
 
     #[error("invalid duration: {0}")]
-    Duration(String),
+    Duration(#[source] DurationError),
 
     #[error("duration must be greater than zero")]
     ZeroDuration,
@@ -42,15 +49,10 @@ pub enum ValueError {
     Bandwidth(String),
 
     #[error("invalid delay: {0}")]
-    Delay(String),
+    Delay(#[source] DurationError),
 
     #[error("delay too large: {0}us exceeds u32 range")]
     DelayTooLarge(u128),
-}
-
-// Wraps a conversion error's text in a `ValueError` variant.
-fn wrap<E: Display>(variant: fn(String) -> ValueError) -> impl Fn(E) -> ValueError {
-    move |e| variant(e.to_string())
 }
 
 // Converts a parsed token into a field value. A token the conversion refuses
@@ -71,26 +73,26 @@ where
     })
 }
 
-pub fn eid_pattern(token: &str) -> Result<EidPattern, ValueError> {
-    token.parse().map_err(wrap(ValueError::Pattern))
+pub fn pattern(token: &str) -> Result<EidPattern, ValueError> {
+    token.parse().map_err(ValueError::Pattern)
 }
 
-pub fn next_hop(token: &str) -> Result<Eid, ValueError> {
-    token.parse().map_err(wrap(ValueError::NextHop))
+pub fn next_hop(token: &str) -> Result<eid::Eid, ValueError> {
+    token.parse().map_err(ValueError::NextHop)
 }
 
-pub fn reason_code(token: &str) -> Result<ReasonCode, ValueError> {
-    let code: u64 = token.parse().map_err(wrap(ValueError::ReasonCode))?;
-    code.try_into().map_err(wrap(ValueError::ReasonCode))
+pub fn reason_code(token: &str) -> Result<status_report::ReasonCode, ValueError> {
+    let code: u64 = token.parse().map_err(ValueError::ReasonCodeNumber)?;
+    code.try_into().map_err(ValueError::ReasonCode)
 }
 
 pub fn priority(token: &str) -> Result<u32, ValueError> {
-    token.parse().map_err(wrap(ValueError::Priority))
+    token.parse().map_err(ValueError::Priority)
 }
 
 // An RFC 3339 timestamp, converted to UTC (schedule evaluation uses UTC).
 pub fn timestamp(token: &str) -> Result<OffsetDateTime, ValueError> {
-    let dt = OffsetDateTime::parse(token, &Rfc3339).map_err(wrap(ValueError::Timestamp))?;
+    let dt = OffsetDateTime::parse(token, &Rfc3339).map_err(ValueError::Timestamp)?;
     if dt.offset() != UtcOffset::UTC {
         warn!("timestamp '{token}' is not UTC — converting to UTC (schedule evaluation uses UTC)");
     }
@@ -102,7 +104,7 @@ pub fn cron(token: &str) -> Result<CronExpr, ValueError> {
 }
 
 pub fn duration(token: &str) -> Result<Duration, ValueError> {
-    let d = parse_duration(token).map_err(wrap(ValueError::Duration))?;
+    let d = parse_duration(token).map_err(ValueError::Duration)?;
     if d.is_zero() {
         return Err(ValueError::ZeroDuration);
     }
@@ -116,7 +118,7 @@ pub fn bandwidth(token: &str) -> Result<u64, ValueError> {
 // A one-way delay in microseconds.
 pub fn delay(token: &str) -> Result<u32, ValueError> {
     let us = parse_duration(token)
-        .map_err(wrap(ValueError::Delay))?
+        .map_err(ValueError::Delay)?
         .as_micros();
     u32::try_from(us).map_err(|_| ValueError::DelayTooLarge(us))
 }
@@ -159,7 +161,7 @@ mod tests {
     #[test]
     fn refused_values_name_their_field() {
         assert!(matches!(
-            eid_pattern("not-a-pattern"),
+            pattern("not-a-pattern"),
             Err(ValueError::Pattern(_))
         ));
         assert!(matches!(
