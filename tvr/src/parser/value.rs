@@ -18,10 +18,10 @@ use crate::{
 // cause is kept as the error's source.
 #[derive(Debug, Error)]
 pub enum ValueError {
-    #[error("invalid EID pattern: {0}")]
+    #[error("invalid EID pattern: {}", first_line(.0))]
     Pattern(#[source] hardy_eid_patterns::Error),
 
-    #[error("invalid next-hop EID: {0}")]
+    #[error("invalid next-hop EID: {}", first_line(.0))]
     NextHop(#[source] eid::Error),
 
     #[error("invalid reason code: {0}")]
@@ -53,6 +53,17 @@ pub enum ValueError {
 
     #[error("delay too large: {0}us exceeds u32 range")]
     DelayTooLarge(u128),
+}
+
+// The first line of an error's text. An EID parser's error renders its own
+// caret under the token on the lines after; the diagnostic draws its own.
+fn first_line(e: &impl ToString) -> String {
+    let text = e.to_string();
+    text.lines()
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_owned()
 }
 
 // Converts a parsed token into a field value. A token the conversion refuses

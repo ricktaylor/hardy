@@ -1216,4 +1216,13 @@ ipn:3.*.* via ipn:3.1.0 priority 10
             errors[0]
         );
     }
+
+    // An EID's own diagnostic is cut to its first line, so the diagnostic
+    // shows one caret, on the plan line.
+    #[test]
+    fn an_eid_diagnostic_has_one_caret() {
+        let errors = parse_contacts("notapattern via ipn:2.1.0").unwrap_err();
+        assert_eq!(errors[0].matches('^').count(), 1, "{}", errors[0]);
+        assert_eq!(errors[0].lines().count(), 3, "{}", errors[0]);
+    }
 }
