@@ -214,13 +214,16 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 | **Multiple Contacts** | Multi-line file. | `src/parser/mod.rs` | Two contact lines | Two parsed contacts. |
 | **Mixed with Comments** | Realistic file layout. | `src/parser/mod.rs` | Comments, blanks, contacts | Only contacts parsed. |
 | **Duplicate Priority** | Repeated field. | `src/parser/mod.rs` | `... priority 10 priority 20` | `duplicate 'priority' field`, caret on the second. |
-| **Duplicate Start** | Repeated field. | `src/parser/mod.rs` | `... start <t1> start <t2>` | Error. |
+| **Duplicate Start** | Repeated field. | `src/parser/mod.rs` | `... start <t1> start <t2>` | `duplicate 'start' field`, caret on the second. |
+| **Duplicate Bandwidth** | Repeated field named by its keyword. | `src/parser/mod.rs` | `... bandwidth 1M bandwidth 2M` | `duplicate 'bandwidth' field`. |
+| **Repeat Reported Once** | Repeats with a refused value. | `src/parser/mod.rs` | `priority 10 priority 99999999999` | The refusal and one duplicate. |
 | **Invalid Inputs** | Various malformed lines. | `src/parser/mod.rs` | Empty pattern, bad EID, etc. | Error. |
 | **Useful Error Messages** | Error includes line:column. | `src/parser/mod.rs` | Various invalid inputs | Caret-annotated error. |
 | **Multiline Error Location** | Error on line > 1. | `src/parser/mod.rs` | Error on second line | Correct line number. |
 | **Field Value Diagnostics** | Each refused value names its field. | `src/parser/mod.rs` | Bad pattern, next hop, reason code, priority, timestamp, cron, duration, bandwidth, delay | The field's own message, caret on the value. |
 | **Every Refusal Reported** | Several bad values in one plan. | `src/parser/mod.rs` | Two bad fields on line 1, one on line 2 | One error per value, in order. |
 | **Schedule Rule Diagnostics** | Rules broken by valid values. | `src/parser/mod.rs` | `cron` without `duration`; `end` before `start` | The rule's own message. |
+| **Link Refusal Keeps Schedule Rules** | A refused bandwidth beside a broken schedule. | `src/parser/mod.rs` | `bandwidth 10X cron "…"` | The refusal and the schedule rule. |
 | **Long Line** | An error past column 65,535. | `src/parser/mod.rs` | A 70,000-character line with a bad bandwidth | One diagnostic, the line cut to a window, the caret on the value. |
 | **Caret in Characters** | A multibyte character before the error. | `src/parser/mod.rs` | `bandwidth é10 delay 1X` | The caret under the delay's value. |
 | **CR-Only Plan** | Lines ended by CR alone. | `src/parser/mod.rs` | Two CR-ended lines, the second bad | `line 2`, showing that line alone. |
