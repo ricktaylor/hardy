@@ -224,6 +224,7 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 | **Long Line** | An error past column 65,535. | `src/parser/mod.rs` | A 70,000-character line with a bad bandwidth | One diagnostic, the line cut to a window, the caret on the value. |
 | **Caret in Characters** | A multibyte character before the error. | `src/parser/mod.rs` | `bandwidth é10 delay 1X` | The caret under the delay's value. |
 | **CR-Only Plan** | Lines ended by CR alone. | `src/parser/mod.rs` | Two CR-ended lines, the second bad | `line 2`, showing that line alone. |
+| **Diagnostics Capped** | More refusals than the cap. | `src/parser/mod.rs` | 25 bad lines | 20 diagnostics and `... and 5 more`. |
 | **Value Conversions** | Typed refusal per field. | `src/parser/value.rs` | One bad value per field; a non-UTC timestamp | The field's `ValueError` variant; the timestamp in UTC. |
 
 ### 3.15 Scheduler — Permanent Contacts (REQ-6.1)

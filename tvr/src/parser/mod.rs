@@ -360,6 +360,9 @@ fn contacts<'a>() -> impl Parser<'a, &'a str, Vec<Contact>, Extra<'a>> {
 
 // ── Error formatting ────────────────────────────────────────────────
 
+// The most diagnostics a plan reports; the rest are counted.
+const MAX_DIAGNOSTICS: usize = 20;
+
 // The characters of the source line shown either side of the caret.
 const CONTEXT_CHARS: usize = 60;
 
@@ -417,14 +420,21 @@ fn format_error(input: &str, starts: &[usize], error: &Rich<'_, char, Span>) -> 
 
 // ── Public API ──────────────────────────────────────────────────────
 
-// Parse a contact plan string into a list of contacts.
+// Parse a contact plan string into a list of contacts. On failure, the
+// rendered diagnostics, at most `MAX_DIAGNOSTICS` of them, and a count of
+// any more.
 pub fn parse_contacts(input: &str) -> Result<Vec<Contact>, Vec<String>> {
     contacts().parse(input).into_result().map_err(|errors| {
         let starts = line_starts(input);
-        errors
+        let mut rendered: Vec<String> = errors
             .iter()
+            .take(MAX_DIAGNOSTICS)
             .map(|e| format_error(input, &starts, e))
-            .collect()
+            .collect();
+        if errors.len() > MAX_DIAGNOSTICS {
+            rendered.push(format!("... and {} more", errors.len() - MAX_DIAGNOSTICS));
+        }
+        rendered
     })
 }
 
@@ -1024,6 +1034,16 @@ ipn:3.*.* via ipn:3.1.0 priority 10
             "line 2: invalid bandwidth: '10X' is not a valid bandwidth"
         );
         assert_eq!(lines[1], "  ipn:3.*.* via ipn:3.1.0 bandwidth 10X");
+    }
+
+    // A plan reports at most `MAX_DIAGNOSTICS` diagnostics, then counts the
+    // rest.
+    #[test]
+    fn diagnostics_are_capped() {
+        let input = "ipn:2.*.* via ipn:2.1.0 bandwidth 10X\n".repeat(MAX_DIAGNOSTICS + 5);
+        let errors = parse_contacts(&input).unwrap_err();
+        assert_eq!(errors.len(), MAX_DIAGNOSTICS + 1);
+        assert_eq!(errors[MAX_DIAGNOSTICS], "... and 5 more");
     }
 
     #[test]
