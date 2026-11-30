@@ -1076,6 +1076,40 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         );
     }
 
+    // The messages the user sees, as text: the table test above compares
+    // each against the conversion's own error, so it would pass whatever
+    // the messages said.
+    #[test]
+    fn field_messages_name_the_field() {
+        let cases = [
+            ("ipn:2.*.* drop 255", "invalid reason code: "),
+            (
+                "ipn:2.*.* via ipn:2.1.0 priority 99999999999",
+                "invalid priority: ",
+            ),
+            (
+                "ipn:2.*.* via ipn:2.1.0 start notatime",
+                "invalid RFC 3339 timestamp: ",
+            ),
+            (
+                "ipn:2.*.* via ipn:2.1.0 bandwidth 10X",
+                "invalid bandwidth: '10X' is not a valid bandwidth",
+            ),
+            (
+                "ipn:2.*.* via ipn:2.1.0 delay 2h",
+                "delay too large: 7200000000us exceeds u32 range",
+            ),
+            (
+                "ipn:2.*.* via ipn:2.1.0 cron \"0 8 * * *\" duration 0m",
+                "duration must be greater than zero",
+            ),
+        ];
+        for (input, expected) in cases {
+            let (message, _) = only_error(input);
+            assert!(message.starts_with(expected), "{input:?}: {message:?}");
+        }
+    }
+
     // A schedule rule broken by values that all parsed is still reported.
     #[test]
     fn schedule_rules_are_reported() {
