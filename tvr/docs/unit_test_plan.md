@@ -230,6 +230,7 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 | **Caret in Characters** | A multibyte character before the error. | `src/parser/mod.rs` | `bandwidth é10 delay 1X` | The caret under the delay's value. |
 | **CR-Only Plan** | Lines ended by CR alone. | `src/parser/mod.rs` | Two CR-ended lines, the second bad | `line 2`, showing that line alone. |
 | **Diagnostics Capped** | More refusals than the cap. | `src/parser/mod.rs` | 25 bad lines | 20 diagnostics and `... and 5 more`. |
+| **Whole Keyword** | A word that starts with a keyword. | `src/parser/mod.rs` | `ipn:1.*.* dropped`; `DROP` | The caret on the word's start; the keyword in any case. |
 | **One Caret per EID Diagnostic** | A bad EID pattern. | `src/parser/mod.rs` | `notapattern via ipn:2.1.0` | Three lines, one caret. |
 | **Value Conversions** | Typed refusal per field. | `src/parser/value.rs` | One bad value per field; a non-UTC timestamp | The field's `ValueError` variant; the timestamp in UTC. |
 
