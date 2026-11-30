@@ -580,12 +580,24 @@ pub async fn meta_16_reset_service_queue(store: Arc<dyn MetadataStorage>) {
     assert_eq!(store.reset_service_queue(&service_a).await.unwrap(), 0);
 }
 
+/// A status with parameters, so a round trip through every status column
+/// is checked.
+fn forward_pending() -> BundleStatus {
+    BundleStatus::ForwardPending {
+        peer: 7,
+        queue: 2,
+        next_hop: "ipn:100.0".parse().unwrap(),
+    }
+}
+
 /// META-12: Recovery
 ///
-/// Marking records unconfirmed changes none of them: each is still read back
-/// whole, and marking again is harmless.
+/// Marking records unconfirmed changes none of them, and marks each once:
+/// after two marks, the record reads back whole, and a sweep with nothing
+/// confirmed reports it exactly once. Only applicable to persistent
+/// backends.
 pub async fn meta_12_recovery(store: Arc<dyn MetadataStorage>) {
-    let bundle = fixtures::random_bundle();
+    let bundle = fixtures::bundle_with_status(forward_pending(), time::OffsetDateTime::now_utc());
     assert!(store.insert(&bundle).await.unwrap());
 
     store.start_recovery().await;
@@ -599,6 +611,11 @@ pub async fn meta_12_recovery(store: Arc<dyn MetadataStorage>) {
     assert_eq!(got.id(), bundle.id());
     assert_eq!(got.metadata, bundle.metadata, "metadata is unchanged");
     assert_eq!(got.status, bundle.status, "status is unchanged");
+
+    let sink = super::VecSink::<bundle::Bundle>::new();
+    store.remove_unconfirmed(&sink).await.unwrap();
+    let removed: Vec<_> = sink.into_inner().iter().map(|b| b.id().clone()).collect();
+    assert_eq!(removed, [bundle.id().clone()], "marked once, reported once");
 }
 
 /// META-13: Remove Unconfirmed
@@ -607,7 +624,7 @@ pub async fn meta_12_recovery(store: Arc<dyn MetadataStorage>) {
 /// orphan: `remove_unconfirmed()` reports it to the stream and removes it.
 /// Only applicable to persistent backends.
 pub async fn meta_13_remove_unconfirmed(store: Arc<dyn MetadataStorage>) {
-    let orphan = fixtures::random_bundle();
+    let orphan = fixtures::bundle_with_status(forward_pending(), time::OffsetDateTime::now_utc());
     let confirmed = fixtures::random_bundle();
     assert!(store.insert(&orphan).await.unwrap());
     assert!(store.insert(&confirmed).await.unwrap());

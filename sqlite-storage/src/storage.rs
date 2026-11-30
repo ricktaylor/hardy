@@ -253,7 +253,8 @@ fn to_status(
     }
 }
 
-// Decodes a stored record's blob, or logs it as garbage and gives `None`.
+// Decodes a stored record's blob, or logs it as garbage and returns `None`;
+// the caller decides what becomes of the row.
 fn decode_stored(blob: &[u8]) -> Option<StoredBundle> {
     serde_json::from_slice(blob)
         .inspect_err(|e| warn!("Garbage bundle found in metadata: {e}"))
@@ -480,70 +481,96 @@ impl MetadataStorage for SqliteStorage {
 
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
     async fn remove_unconfirmed(&self, stream: &dyn Sender<Bundle>) -> storage::Result<()> {
-        loop {
-            // `None` once no marks remain. A claimed batch can hold no live
-            // record, when every row in it was tombstoned after it was
-            // marked, and later batches can still hold orphans.
-            let Some(orphans) = self
-                .write(move |conn| {
-                    let ids = conn
-                        .prepare_cached(
-                            "DELETE FROM unconfirmed_bundles
-                            WHERE id IN (SELECT id FROM unconfirmed_bundles ORDER BY id LIMIT ?1)
-                            RETURNING id",
-                        )?
-                        .query_map([PAGE_SIZE as i64], |row| row.get(0))?
-                        .map(|id| id.map(Value::Integer))
-                        .collect::<Result<Vec<_>, _>>()?;
-
-                    if ids.is_empty() {
-                        return Ok(None);
-                    }
-                    let ids: Array = Rc::new(ids);
-
-                    // Read the records before tombstoning them: RETURNING on
-                    // an UPDATE yields the updated (NULL) column values.
-                    let orphans = conn
-                        .prepare_cached(
-                            "SELECT bundle, status_code, status_param1, status_param2, status_param3 FROM bundles WHERE id IN rarray(?1) AND bundle IS NOT NULL",
-                        )?
-                        .query_map([&ids], |row| {
-                            Ok((
-                                row.get::<_, Vec<u8>>(0)?,
-                                row.get::<_, i64>(1)?,
-                                row.get::<_, Option<i64>>(2)?,
-                                row.get::<_, Option<i64>>(3)?,
-                                row.get::<_, Option<String>>(4)?,
-                            ))
-                        })?
-                        .collect::<Result<Vec<_>, _>>()?;
-
-                    conn.prepare_cached(
-                        "UPDATE bundles SET bundle = NULL, status_code = NULL, status_param1 = NULL, status_param2 = NULL, status_param3 = NULL WHERE id IN rarray(?1) AND bundle IS NOT NULL",
+        // The sweep walks the marks in id order, a page at a time, from just
+        // past the last page. A page can hold no live record, when its rows
+        // were tombstoned after they were marked, so it ends only when no
+        // marks remain past the cursor.
+        let mut after = i64::MIN;
+        while let Some((last, orphans)) = self
+            .write(move |conn| {
+                let marked = conn
+                    .prepare_cached(
+                        "SELECT id FROM unconfirmed_bundles WHERE id > ?1 ORDER BY id LIMIT ?2",
                     )?
-                    .execute([&ids])?;
-
-                    Ok(Some(orphans))
-                })
-                .await?
-            else {
-                return Ok(());
-            };
-
-            for (bundle, status_code, p1, p2, p3) in orphans {
-                let Some(stored) = decode_stored(&bundle) else {
-                    continue;
+                    .query_map((after, PAGE_SIZE as i64), |row| row.get::<_, i64>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let Some(&last) = marked.last() else {
+                    return Ok(None);
                 };
-                let Some(status) = to_status(status_code, p1, p2, p3) else {
-                    warn!("Failed to unpack orphaned metadata status: code = {status_code}");
-                    continue;
-                };
-                if stream.send(stored.into_bundle(status)).await.is_err() {
-                    // The other end is shutting down - get out
+                let marked: Array = Rc::new(marked.into_iter().map(Value::Integer).collect());
+
+                // Read the records before tombstoning them: RETURNING on an
+                // UPDATE yields the updated (NULL) column values.
+                let rows = conn
+                    .prepare_cached(
+                        "SELECT id, bundle_id, bundle, status_code, status_param1, status_param2, status_param3 FROM bundles WHERE id IN rarray(?1) AND bundle IS NOT NULL",
+                    )?
+                    .query_map([&marked], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, Vec<u8>>(1)?,
+                            row.get::<_, Vec<u8>>(2)?,
+                            // A NULL status code is a status that cannot be
+                            // read, not a failure of the whole batch
+                            row.get::<_, Option<i64>>(3)?.and_then(|code| {
+                                to_status(code, row.get(4).ok()?, row.get(5).ok()?, row.get(6).ok()?)
+                            }),
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+
+                // An orphan whose status this build cannot read keeps its
+                // record and its mark, so it is not lost unreported; a later
+                // build may read it. One whose bundle cannot be read is
+                // removed: nothing can report it.
+                let mut orphans = Vec::with_capacity(rows.len());
+                let mut kept = Vec::new();
+                for (id, bundle_id, blob, status) in rows {
+                    let bundle_id = String::from_utf8_lossy(&bundle_id).into_owned();
+                    let Some(status) = status else {
+                        warn!(
+                            "Orphaned record {id} ({bundle_id}) has a status this build cannot read; leaving it marked"
+                        );
+                        kept.push(id);
+                        continue;
+                    };
+                    match serde_json::from_slice::<StoredBundle>(&blob) {
+                        Ok(stored) => orphans.push(stored.into_bundle(status)),
+                        Err(e) => warn!(
+                            "Orphaned record {id} ({bundle_id}) removed without a report: its bundle cannot be read: {e}"
+                        ),
+                    }
+                }
+                let removed: Array = Rc::new(
+                    marked
+                        .iter()
+                        .filter(|id| !matches!(id, Value::Integer(id) if kept.contains(id)))
+                        .cloned()
+                        .collect(),
+                );
+
+                conn.prepare_cached("DELETE FROM unconfirmed_bundles WHERE id IN rarray(?1)")?
+                    .execute([&removed])?;
+                conn.prepare_cached(
+                    "UPDATE bundles SET bundle = NULL, status_code = NULL, status_param1 = NULL, status_param2 = NULL, status_param3 = NULL WHERE id IN rarray(?1) AND bundle IS NOT NULL",
+                )?
+                .execute([&removed])?;
+
+                Ok(Some((last, orphans)))
+            })
+            .await?
+        {
+            after = last;
+            for orphan in orphans {
+                if stream.send(orphan).await.is_err() {
+                    warn!(
+                        "Recovery consumer closed mid-batch; remaining orphaned bundles will not receive deletion reports"
+                    );
                     return Ok(());
                 }
             }
         }
+        Ok(())
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
@@ -629,7 +656,7 @@ impl MetadataStorage for SqliteStorage {
                 .read(move |conn| {
                     let (expiry, rowid) = page_cursor.unwrap_or_else(|| (String::new(), 0));
                     conn.prepare_cached(POLL_EXPIRY_SQL)?
-                        .query_map((expiry, rowid, PAGE_SIZE as isize, new_code), |row| {
+                        .query_map((expiry, rowid, PAGE_SIZE as i64, new_code), |row| {
                             Ok((
                                 row.get::<_, i64>(0)?,
                                 row.get::<_, String>(1)?,
@@ -680,41 +707,35 @@ impl MetadataStorage for SqliteStorage {
             .map_err(Into::into)
         }).await?;
 
-        loop {
-            // `None` once the queue is empty. A claimed page can hold no live
-            // record, when every row in it was tombstoned after it was
-            // queued, and later pages can still hold waiting bundles.
-            let Some(bundles) = self
-                .write(move |conn| {
-                    let ids = conn
-                        .prepare_cached(
-                            "DELETE FROM waiting_queue
-                            WHERE id IN (SELECT id FROM waiting_queue ORDER BY received_at ASC LIMIT ?1)
-                            RETURNING id",
-                        )?
-                        .query_map([PAGE_SIZE as i64], |row| row.get(0))?
-                        .map(|id| id.map(Value::Integer))
-                        .collect::<Result<Vec<_>, _>>()?;
+        // Same early exit as `remove_unconfirmed`'s, on this queue: a claimed
+        // page can hold only tombstoned rows, so the poll ends on an empty
+        // queue, not an empty page.
+        while let Some(bundles) = self
+            .write(move |conn| {
+                let ids = conn
+                    .prepare_cached(
+                        "DELETE FROM waiting_queue
+                        WHERE id IN (SELECT id FROM waiting_queue ORDER BY received_at ASC LIMIT ?1)
+                        RETURNING id",
+                    )?
+                    .query_map([PAGE_SIZE as i64], |row| row.get::<_, i64>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                if ids.is_empty() {
+                    return Ok(None);
+                }
+                let ids: Array = Rc::new(ids.into_iter().map(Value::Integer).collect());
 
-                    if ids.is_empty() {
-                        return Ok(None);
-                    }
-                    let ids: Array = Rc::new(ids);
-
-                    conn.prepare_cached("SELECT bundle FROM bundles WHERE id IN rarray(?1) AND bundle IS NOT NULL ORDER BY received_at ASC")?
-                        .query_map([&ids], |row| row.get::<_, Vec<u8>>(0))?
-                        .collect::<Result<Vec<_>, _>>()
-                        .map(Some)
-                        .map_err(Into::into)
-                })
-                .await?
-            else {
-                return Ok(());
-            };
-
-            for bundle in bundles.iter().filter_map(|b| decode_stored(b)) {
+                let bundles = conn
+                    .prepare_cached("SELECT bundle FROM bundles WHERE id IN rarray(?1) AND bundle IS NOT NULL ORDER BY received_at ASC")?
+                    .query_map([&ids], |row| row.get::<_, Vec<u8>>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Some(bundles))
+            })
+            .await?
+        {
+            for stored in bundles.iter().filter_map(|b| decode_stored(b)) {
                 if stream
-                    .send(bundle.into_bundle(BundleStatus::Waiting))
+                    .send(stored.into_bundle(BundleStatus::Waiting))
                     .await
                     .is_err()
                 {
@@ -723,6 +744,7 @@ impl MetadataStorage for SqliteStorage {
                 }
             }
         }
+        Ok(())
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip(self, stream)))]
@@ -1503,7 +1525,7 @@ mod tests {
         let plan: Vec<String> = conn
             .prepare(&format!("EXPLAIN QUERY PLAN {POLL_EXPIRY_SQL}"))
             .unwrap()
-            .query_map(rusqlite::params!["", 0i64, 64isize, 0i64], |row| {
+            .query_map(rusqlite::params!["", 0i64, PAGE_SIZE as i64, 0i64], |row| {
                 row.get::<_, String>(3)
             })
             .unwrap()
@@ -1556,6 +1578,93 @@ mod tests {
         assert!(storage.get(orphan.id()).await.unwrap().is_none());
     }
 
+    // An orphan whose status this build cannot read is left in place and
+    // still marked, so it is not destroyed unreported; one whose bundle
+    // cannot be read is removed. The sweep goes on past both.
+    #[tokio::test]
+    async fn remove_unconfirmed_keeps_an_orphan_whose_status_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage =
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+
+        let unreadable_status = make_bundle(1);
+        let unreadable_bundle = make_bundle(2);
+        let orphan = make_bundle(3);
+        for bundle in [&unreadable_status, &unreadable_bundle, &orphan] {
+            assert!(storage.insert(bundle).await.unwrap());
+        }
+        {
+            let conn = rusqlite::Connection::open(dir.path().join("test.db")).unwrap();
+            let id = |b: &hardy_bpa::bundle::Bundle| serde_json::to_vec(b.id()).unwrap();
+            conn.execute(
+                "UPDATE bundles SET status_code = 99 WHERE bundle_id = ?1",
+                [id(&unreadable_status)],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE bundles SET bundle = X'DEADBEEF' WHERE bundle_id = ?1",
+                [id(&unreadable_bundle)],
+            )
+            .unwrap();
+        }
+
+        storage.start_recovery().await;
+        let sink = VecSink::new();
+        storage.remove_unconfirmed(&sink).await.unwrap();
+        let reported: Vec<_> = sink
+            .into_inner()
+            .into_iter()
+            .map(|b| b.id().clone())
+            .collect();
+        assert_eq!(reported, [orphan.id().clone()]);
+
+        // The unreadable status is still a record, and still marked: a second
+        // sweep finds it again and still leaves it
+        let conn = rusqlite::Connection::open(dir.path().join("test.db")).unwrap();
+        let live: Vec<i64> = conn
+            .prepare("SELECT status_code FROM bundles WHERE bundle IS NOT NULL")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(live, [99]);
+        let marked: i64 = conn
+            .query_row("SELECT count(*) FROM unconfirmed_bundles", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(marked, 1);
+        let sink = VecSink::new();
+        storage.remove_unconfirmed(&sink).await.unwrap();
+        assert!(sink.into_inner().is_empty());
+    }
+
+    // A sweep over more orphans than one page reports every one, in the
+    // order they were stored.
+    #[tokio::test]
+    async fn remove_unconfirmed_reports_every_page_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage =
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+
+        let orphans: Vec<_> = (0..PAGE_SIZE as u64 + 3).map(make_bundle).collect();
+        for bundle in &orphans {
+            assert!(storage.insert(bundle).await.unwrap());
+        }
+
+        storage.start_recovery().await;
+        let sink = VecSink::new();
+        storage.remove_unconfirmed(&sink).await.unwrap();
+        let reported: Vec<_> = sink
+            .into_inner()
+            .into_iter()
+            .map(|b| b.id().clone())
+            .collect();
+        let stored: Vec<_> = orphans.iter().map(|b| b.id().clone()).collect();
+        assert_eq!(reported, stored);
+    }
+
     // A claimed page of the waiting queue whose records were all tombstoned
     // after they were queued holds no bundle, and the poll goes on to the
     // next page: the bundle waiting behind it is still returned.
@@ -1597,6 +1706,11 @@ mod tests {
             assert!(storage.insert(bundle).await.unwrap());
         }
         storage.poll_waiting(&Gone).await.unwrap();
+        let queued: i64 = rusqlite::Connection::open(dir.path().join("test.db"))
+            .unwrap()
+            .query_row("SELECT count(*) FROM waiting_queue", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(queued, PAGE_SIZE as i64 + 1);
 
         // The second page and the last bundle are still queued. Tombstone
         // both pages, so the next poll's first claimed page holds nothing

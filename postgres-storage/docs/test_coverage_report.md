@@ -9,7 +9,7 @@
 
 ## 1. LLR Coverage Summary (Requirements Verification Matrix)
 
-The `MetadataStorage` trait contract is verified by the shared storage harness (16 tests, all pass when a PostgreSQL instance is available). Recovery is verified end to end: the harness checks that `MetadataStorage::start_recovery()` leaves every record unchanged (META-12), that `confirm_exists()` returns a marked record (META-05), and that `remove_unconfirmed()` reports and removes only the records nobody confirmed, with their stored status (META-13). The BPA's `storage/recover.rs` orchestrates these trait methods during restart.
+The `MetadataStorage` trait contract is verified by the shared storage harness (16 tests, all pass when a PostgreSQL instance is available). Recovery is verified end to end: the harness checks that `MetadataStorage::start_recovery()` leaves every record unchanged and marks it once (META-12), that `confirm_exists()` returns a marked record (META-05), and that `remove_unconfirmed()` reports and removes only the records nobody confirmed, with their stored status (META-13). The BPA's `storage/recover.rs` orchestrates these trait methods during restart.
 
 | Part 4 Ref | Requirement | Result | Verified By |
 | :--- | :--- | :--- | :--- |
@@ -20,7 +20,7 @@ The `MetadataStorage` trait contract is verified by the shared storage harness (
 
 ### Generic harness tests (via `tests/storage/`)
 
-16 integration tests run against PostgreSQL: 14 via `storage_meta_tests_async!(postgres, ...)` plus the dedicated `meta_05_confirm_exists` and `meta_13_remove_unconfirmed` recovery tests. See [`PLAN-STORE-01`](../../tests/storage/docs/test_plan.md) §3.5 for registration details and §4 for test scenarios.
+16 integration tests run against PostgreSQL: 13 via `storage_meta_tests_async!(postgres, ...)` and the three recovery tests (META-05, META-12, META-13) via `storage_recovery_tests!`. See [`PLAN-STORE-01`](../../tests/storage/docs/test_plan.md) §3.2 for registration details and §4 for test scenarios.
 
 Each test creates an isolated database with a random name (`hardy_test_{uuid}`) and drops it on completion. All 16 pass. No failures or skips.
 
@@ -34,10 +34,10 @@ Coverage is measured against [`PLAN-PG-01`](test_plan.md) and [`PLAN-STORE-01`](
 
 | Source | Scope | Planned | Implemented | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| `PLAN-STORE-01` Suite A (META-01..04, 15, 17) | CRUD & tombstone semantics | 6 | 6 | Complete |
+| `PLAN-STORE-01` Suite A (META-01..04, 15) | CRUD & tombstone semantics | 5 | 5 | Complete |
 | `PLAN-STORE-01` Suite B (META-06..10, 14) | Polling & ordering | 6 | 6 | Complete |
 | `PLAN-STORE-01` Suite C (META-05, 11..13, 16) | State transitions & bulk ops | 5 | 5 | Complete |
-| **Total** | | **17** | **17** | **100%** |
+| **Total** | | **16** | **16** | **100%** |
 
 ## 4. Line Coverage
 

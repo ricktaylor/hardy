@@ -25,7 +25,7 @@ Trait-level contract testing (CRUD, polling, ordering, state transitions, recove
 
 ## 3. Generic Harness Coverage
 
-This backend is registered in the storage harness with `storage_meta_tests_async!(postgres, ...)` plus the dedicated `meta_05_confirm_exists` and `meta_13_remove_unconfirmed` recovery tests. The following suites run against PostgreSQL:
+This backend is registered in the storage harness with `storage_meta_tests_async!(postgres, ...)` and `storage_recovery_tests!`, which runs the recovery tests META-05, META-12 and META-13. The following suites run against PostgreSQL:
 
 - Suite A: Basic CRUD Operations (META-01..04, META-15)
 - Suite B: Polling & Ordering (META-06..10, META-14)

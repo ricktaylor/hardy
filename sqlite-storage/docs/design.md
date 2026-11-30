@@ -180,6 +180,10 @@ The MetadataStorage trait requires a recovery protocol to synchronise metadata w
 
 This protocol handles the case where a crash occurred after writing bundle data but before updating metadata, or vice versa.
 
+A tombstone is an `UPDATE` that sets the row's bundle and status to NULL, not a `DELETE`, so the `ON DELETE CASCADE` on `unconfirmed_bundles` and `waiting_queue` never fires: a mark or a queue entry outlives its row's tombstone. `remove_unconfirmed` and `poll_waiting` therefore page through their tables until no entries remain, rather than stopping at a page that holds no live record. PostgreSQL tombstones with a `DELETE`, so its cascade removes the mark with the row, and its sweep can stop at an empty page.
+
+An orphan whose status this build cannot decode, such as one written by a newer build, keeps its record and its mark, with a warning naming it, so a recovery never removes a record without reporting it. An orphan whose bundle cannot be decoded is removed with a warning: there is nothing to report.
+
 ## Configuration
 
 | Option | Default | Purpose |

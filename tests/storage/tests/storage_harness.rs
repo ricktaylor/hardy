@@ -18,7 +18,7 @@ storage_recovery_tests!(sqlite_recovery, storage_tests::sqlite_meta_setup);
 storage_meta_tests_async!(postgres, storage_tests::postgres_meta_setup);
 
 #[cfg(feature = "postgres")]
-storage_recovery_tests_async!(postgres_recovery, storage_tests::postgres_meta_setup);
+storage_recovery_tests!(postgres_recovery, async storage_tests::postgres_meta_setup);
 
 // S3-compatible bundle storage (requires --features s3 + a running MinIO/S3 instance)
 // Default endpoint: http://localhost:9000, bucket: hardy-test

@@ -283,7 +283,6 @@ macro_rules! storage_meta_tests {
             meta_test!(meta_11_reset_peer_queue);
             meta_test!(meta_14_poll_service_waiting);
             meta_test!(meta_16_reset_service_queue);
-            meta_test!(meta_12_recovery);
         }
     };
 }
@@ -343,56 +342,36 @@ macro_rules! storage_meta_tests_async {
             meta_test!(meta_11_reset_peer_queue);
             meta_test!(meta_14_poll_service_waiting);
             meta_test!(meta_16_reset_service_queue);
-            meta_test!(meta_12_recovery);
         }
     };
 }
 
-/// The recovery protocol's tests, for a persistent backend: a memory backend
-/// treats recovery as a no-op, so they could never fail against one.
+/// The recovery protocol's tests (META-05, META-12, META-13), for a
+/// persistent backend: a memory backend treats recovery as a no-op, so they
+/// could never fail against one. Pass `async` for an async setup function.
 #[macro_export]
 macro_rules! storage_recovery_tests {
+    ($mod_name:ident, async $setup:path) => {
+        $crate::storage_recovery_tests!(@tests $mod_name, $setup, $setup().await);
+    };
     ($mod_name:ident, $setup:path) => {
+        $crate::storage_recovery_tests!(@tests $mod_name, $setup, $setup());
+    };
+    (@tests $mod_name:ident, $setup:path, $store:expr) => {
         mod $mod_name {
             use super::*;
-
-            macro_rules! meta_test {
-                ($name:ident) => {
-                    #[tokio::test]
-                    async fn $name() {
-                        let (_cleanup, store) = $setup();
-                        storage_tests::metadata_suite::$name(store).await;
-                    }
-                };
-            }
-
-            meta_test!(meta_05_confirm_exists);
-            meta_test!(meta_13_remove_unconfirmed);
+            $crate::storage_recovery_tests!(@test $store,
+                meta_05_confirm_exists, meta_12_recovery, meta_13_remove_unconfirmed);
         }
     };
-}
-
-/// Like [`storage_recovery_tests!`] but for async setup functions (e.g.
-/// postgres).
-#[macro_export]
-macro_rules! storage_recovery_tests_async {
-    ($mod_name:ident, $setup:path) => {
-        mod $mod_name {
-            use super::*;
-
-            macro_rules! meta_test {
-                ($name:ident) => {
-                    #[tokio::test]
-                    async fn $name() {
-                        let (_cleanup, store) = $setup().await;
-                        storage_tests::metadata_suite::$name(store).await;
-                    }
-                };
+    (@test $store:expr, $($name:ident),+) => {
+        $(
+            #[tokio::test]
+            async fn $name() {
+                let (_cleanup, store) = $store;
+                storage_tests::metadata_suite::$name(store).await;
             }
-
-            meta_test!(meta_05_confirm_exists);
-            meta_test!(meta_13_remove_unconfirmed);
-        }
+        )+
     };
 }
 
