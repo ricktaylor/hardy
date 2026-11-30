@@ -360,42 +360,61 @@ fn contacts<'a>() -> impl Parser<'a, &'a str, Vec<Contact>, Extra<'a>> {
 
 // ── Error formatting ────────────────────────────────────────────────
 
-// Format a parse error with line number, column, source context, and a caret.
-fn format_error(input: &str, error: &Rich<'_, char, Span>) -> String {
-    let offset = error.span().start;
+// The characters `text::newline()` ends a line on.
+fn is_line_terminator(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r' | '\x0B' | '\x0C' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
+}
 
-    let mut line_num = 1;
-    let mut line_start = 0;
-    for (i, ch) in input.char_indices() {
-        if i >= offset {
-            break;
-        }
-        if ch == '\n' {
-            line_num += 1;
-            line_start = i + 1;
-        }
+// The byte offset each line of `input` starts at, splitting on the same
+// terminators as the grammar's `text::newline()`, CR LF counted once.
+fn line_starts(input: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    let mut chars = input.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let end = match c {
+            '\r' => match chars.next_if(|&(_, c)| c == '\n') {
+                Some((j, _)) => j + 1,
+                None => i + 1,
+            },
+            c if is_line_terminator(c) => i + c.len_utf8(),
+            _ => continue,
+        };
+        starts.push(end);
     }
-    let col = offset - line_start + 1;
+    starts
+}
 
-    let line_end = input[line_start..]
-        .find('\n')
-        .map(|i| line_start + i)
-        .unwrap_or(input.len());
-    let source_line = &input[line_start..line_end];
+// Format a parse error with line number, column, source context, and a caret.
+fn format_error(input: &str, starts: &[usize], error: &Rich<'_, char, Span>) -> String {
+    let offset = error.span().start;
+    let line = starts.partition_point(|&start| start <= offset);
+    let line_start = starts[line - 1];
+    let line_end = starts
+        .get(line)
+        .map_or(input.len(), |&next| next)
+        .max(line_start);
+    let source_line = input[line_start..line_end].trim_end_matches(is_line_terminator);
+    let col = offset - line_start + 1;
 
     let caret = format!("{:>width$}", "^", width = col);
 
-    format!("line {line_num}: {error}\n  {source_line}\n  {caret}")
+    format!("line {line}: {error}\n  {source_line}\n  {caret}")
 }
 
 // ── Public API ──────────────────────────────────────────────────────
 
 // Parse a contact plan string into a list of contacts.
 pub fn parse_contacts(input: &str) -> Result<Vec<Contact>, Vec<String>> {
-    contacts()
-        .parse(input)
-        .into_result()
-        .map_err(|errors| errors.iter().map(|e| format_error(input, e)).collect())
+    contacts().parse(input).into_result().map_err(|errors| {
+        let starts = line_starts(input);
+        errors
+            .iter()
+            .map(|e| format_error(input, &starts, e))
+            .collect()
+    })
 }
 
 #[cfg(test)]
@@ -947,6 +966,20 @@ ipn:3.*.* via ipn:3.1.0 priority 10
             "Should include caret indicator, got: {}",
             errors[0]
         );
+    }
+
+    // Lines end where the grammar ends them: a CR-only plan reports the
+    // line the error is on, and shows that line alone.
+    #[test]
+    fn a_cr_only_plan_reports_the_right_line() {
+        let input = "ipn:1.*.* via ipn:2.1.0\ripn:3.*.* via ipn:3.1.0 bandwidth 10X\r";
+        let errors = parse_contacts(input).unwrap_err();
+        let lines: Vec<_> = errors[0].lines().collect();
+        assert_eq!(
+            lines[0],
+            "line 2: invalid bandwidth: '10X' is not a valid bandwidth"
+        );
+        assert_eq!(lines[1], "  ipn:3.*.* via ipn:3.1.0 bandwidth 10X");
     }
 
     #[test]
