@@ -13,6 +13,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **BREAKING:** `signal::listen_for_cancel` now requires the `signal` feature; callers must enable it. The `tokio` feature no longer enables tokio's `signal` feature, so builds without `signal` no longer pull in tokio's signal driver and mio.
 - A build with no runtime backend feature enabled now reports a `compile_error!` naming the missing feature ahead of the unresolved-item errors. The API does not vary with the backend: every module is declared whenever any backend is.
 
+### Fixed
+- The file watcher calls back when the watched file is created or deleted, whichever `notify` backend reports it. Previously it accepted only the `File` create and remove kinds that inotify reports, so the poll backend (`WatchMode::Poll`) and Windows, which report `Any`, missed a file created or restored after startup and a deletion, and kqueue (macOS) missed the deletion of a file it found after startup. Under those backends a deletion now calls back, as it already did under inotify, and static routes and TVR log it and keep what is installed. Each debounced batch of events triggers at most one callback, so a file deleted and written again within one debouncer tick reloads once rather than once per event.
+- The file watcher makes a relative path absolute against the current directory. Previously a relative path never matched the absolute paths that inotify, kqueue and Windows report, so under `WatchMode::Native` a BPSec key file or TVR contact plan configured by a relative path was never reloaded. A bare file name, whose parent is the empty path, was reloaded under neither mode, since the poll backend cannot watch the empty path. Static routes were unaffected: the server makes their path absolute before watching it.
+- The file watcher calls back when the backend reports that it has dropped events, as inotify does when its queue overflows. Previously such a rescan event counted as no change, so a change among the dropped events was never reloaded.
+
 ## [0.2.0]
 
 ### Added

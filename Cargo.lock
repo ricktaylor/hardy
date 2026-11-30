@@ -1852,6 +1852,7 @@ dependencies = [
  "notify",
  "notify-debouncer-full",
  "spin 0.12.3",
+ "tempfile",
  "time",
  "tokio",
  "tokio-util",
