@@ -16,9 +16,6 @@ mod value;
 type Span = SimpleSpan<usize>;
 type Extra<'a> = extra::Err<Rich<'a, char, Span>>;
 
-// ── Shared primitives ───────────────────────────────────────────────
-
-// A keyword matched whatever its case.
 #[derive(Clone, Copy)]
 struct AnyCase(&'static str);
 
@@ -41,10 +38,10 @@ fn keyword<'a>(word: &'static str) -> impl Parser<'a, &'a str, (), Extra<'a>> {
     text::ascii::keyword(AnyCase(word)).ignored()
 }
 
-// Converts a parsed token into a field value. A token the conversion
-// refuses still counts as parsed, so the line keeps its place and the
-// refusal is reported at the token with the field's own message; the value
-// is then `None`, and the emitted error refuses the plan.
+// A token the conversion refuses still counts as parsed, so the line keeps
+// its place and the refusal is reported at the token with the field's own
+// message. The value is then `None`, and since its error is already out, the
+// plan is refused: every `None` field value below means this.
 fn converted<'a, P, T>(
     parser: P,
     convert: impl Fn(&str) -> Result<T, ValueError>,
@@ -59,7 +56,6 @@ where
     })
 }
 
-// A non-whitespace token (used for EIDs, patterns, etc.)
 fn non_ws_token<'a>() -> impl Parser<'a, &'a str, &'a str, Extra<'a>> {
     any()
         .filter(|c: &char| !c.is_whitespace())
@@ -68,16 +64,11 @@ fn non_ws_token<'a>() -> impl Parser<'a, &'a str, &'a str, Extra<'a>> {
         .to_slice()
 }
 
-// ── Pattern ─────────────────────────────────────────────────────────
-
 fn pattern<'a>() -> impl Parser<'a, &'a str, Option<EidPattern>, Extra<'a>> {
     converted(non_ws_token(), value::pattern).labelled("EID pattern")
 }
 
-// ── Actions (via / drop — no reflect) ───────────────────────────────
-
-// The action is `None` when its reason code was refused, as for a refused
-// next hop; `Drop(None)` is a drop with no reason given.
+// `Drop(None)` is a drop with no reason given, not a refused one.
 fn drop_action<'a>() -> impl Parser<'a, &'a str, Option<RouteAction>, Extra<'a>> {
     keyword("drop")
         .ignore_then(
@@ -105,8 +96,6 @@ fn action<'a>() -> impl Parser<'a, &'a str, Option<RouteAction>, Extra<'a>> {
     choice((drop_action(), via_action())).labelled("action")
 }
 
-// ── Named fields (keyword-value pairs) ──────────────────────────────
-
 // A keyword-value field. Its keyword is the field's one spelling: matched
 // here, and naming the field in a diagnostic.
 fn named_field<'a, T>(
@@ -121,7 +110,6 @@ fn named_field<'a, T>(
         .labelled(name)
 }
 
-// RFC 3339 timestamp (e.g. "2026-03-27T08:00:00Z"), converted to UTC.
 fn rfc3339_timestamp<'a>() -> impl Parser<'a, &'a str, Option<OffsetDateTime>, Extra<'a>> {
     converted(non_ws_token(), value::timestamp).labelled("RFC 3339 timestamp")
 }
@@ -140,14 +128,10 @@ fn quoted_string<'a>() -> impl Parser<'a, &'a str, &'a str, Extra<'a>> {
         .labelled("quoted string")
 }
 
-// ── Contact fields (order-independent keyword fields) ───────────────
-
-// One field's value on a contact line.
 #[derive(Default)]
 enum Slot<T> {
     #[default]
     Absent,
-    // The value was refused, and its error emitted.
     Refused,
     Set(T),
 }
@@ -161,7 +145,6 @@ impl<T> Slot<T> {
         matches!(self, Self::Refused)
     }
 
-    // The value, if one was given and accepted.
     fn into_value(self) -> Option<T> {
         match self {
             Self::Set(value) => Some(value),
@@ -169,8 +152,7 @@ impl<T> Slot<T> {
         }
     }
 
-    // Fills the slot, refused or not, and reports whether it was filled
-    // already.
+    // Returns whether the slot was filled already.
     fn fill(&mut self, value: Option<T>) -> bool {
         let repeated = !self.is_absent();
         *self = value.map_or(Self::Refused, Self::Set);
@@ -206,7 +188,6 @@ impl ScheduleSlots {
     }
 }
 
-// All optional fields that can appear after the action, in any order.
 #[derive(Default)]
 struct ContactFields {
     priority: Slot<u32>,
@@ -215,8 +196,6 @@ struct ContactFields {
     delay: Slot<u32>,
 }
 
-// A single optional field, parsed one at a time and accumulated into
-// ContactFields. Each value is `None` when it was refused.
 enum Field {
     Priority(Option<u32>),
     Start(Option<OffsetDateTime>),
@@ -228,7 +207,6 @@ enum Field {
     Delay(Option<u32>),
 }
 
-// A field and where it sits on the line.
 fn field<'a>() -> impl Parser<'a, &'a str, (&'static str, Field, Span), Extra<'a>> {
     choice((
         named_field(
@@ -299,10 +277,6 @@ fn contact_fields<'a>() -> impl Parser<'a, &'a str, ContactFields, Extra<'a>> {
         })
 }
 
-// ── Contact line ────────────────────────────────────────────────────
-
-// A contact line, or `None` when any part of it was refused; every refusal
-// has been emitted, so the plan as a whole is refused.
 fn contact<'a>() -> impl Parser<'a, &'a str, Option<Contact>, Extra<'a>> {
     pattern()
         .then(
@@ -338,8 +312,6 @@ fn contact<'a>() -> impl Parser<'a, &'a str, Option<Contact>, Extra<'a>> {
         .labelled("contact")
 }
 
-// ── File structure ──────────────────────────────────────────────────
-
 fn line<'a>() -> impl Parser<'a, &'a str, Option<Contact>, Extra<'a>> {
     text::inline_whitespace()
         .ignore_then(choice((
@@ -361,8 +333,6 @@ fn contacts<'a>() -> impl Parser<'a, &'a str, Vec<Contact>, Extra<'a>> {
         .map(|v| v.into_iter().flatten().collect())
         .then_ignore(end())
 }
-
-// ── Error formatting ────────────────────────────────────────────────
 
 // The most diagnostics a plan reports; the rest are counted.
 const MAX_DIAGNOSTICS: usize = 20;
@@ -397,9 +367,6 @@ fn line_starts(input: &str) -> Vec<usize> {
     starts
 }
 
-// Renders a diagnostic: the line number and message, then the source line,
-// cut to a window around the error, with a caret under the error's first
-// character.
 fn format_error(input: &str, starts: &[usize], error: &Rich<'_, char, Span>) -> String {
     let offset = error.span().start;
     let line = starts.partition_point(|&start| start <= offset);
@@ -422,11 +389,8 @@ fn format_error(input: &str, starts: &[usize], error: &Rich<'_, char, Span>) -> 
     format!("line {line}: {error}\n  {lead}{shown_before}{shown_after}\n  {caret}^")
 }
 
-// ── Public API ──────────────────────────────────────────────────────
-
-// Parse a contact plan string into a list of contacts. On failure, the
-// rendered diagnostics, at most `MAX_DIAGNOSTICS` of them, and a count of
-// any more.
+// On failure, the rendered diagnostics, at most `MAX_DIAGNOSTICS` of them,
+// and a count of any more.
 pub fn parse_contacts(input: &str) -> Result<Vec<Contact>, Vec<String>> {
     contacts().parse(input).into_result().map_err(|errors| {
         let starts = line_starts(input);
@@ -483,8 +447,6 @@ mod test {
         input[..input.find(needle).unwrap()].chars().count() + 1
     }
 
-    // ── Static route compatibility ──────────────────────────────────
-
     #[test]
     fn simple_via() {
         let c = parse_ok("ipn:*.*.* via ipn:0.1.0");
@@ -522,8 +484,6 @@ mod test {
     fn reflect_not_supported() {
         parse_err("dtn://**/** reflect");
     }
-
-    // ── One-shot schedule ───────────────────────────────────────────
 
     #[test]
     fn oneshot_start_end() {
@@ -581,8 +541,6 @@ mod test {
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].bandwidth_bps, Some(256000));
     }
-
-    // ── Recurring schedule ──────────────────────────────────────────
 
     #[test]
     fn recurring_cron_duration() {
@@ -669,8 +627,6 @@ mod test {
         }
     }
 
-    // ── Duration parsing ────────────────────────────────────────────
-
     #[test]
     fn duration_minutes() {
         let c = parse_ok("ipn:2.*.* via ipn:2.1.0 cron \"0 8 * * *\" duration 90m");
@@ -729,8 +685,6 @@ mod test {
         assert_eq!(message, value::ValueError::DurationZero.to_string());
         assert_eq!(column, column_of(input, "0m"));
     }
-
-    // ── Link properties ─────────────────────────────────────────────
 
     #[test]
     fn bandwidth_bare_number() {
@@ -794,24 +748,18 @@ mod test {
         assert_eq!(c[0].priority, Some(10));
     }
 
-    // ── Field ordering ──────────────────────────────────────────────
-
     #[test]
     fn fields_any_order() {
-        // priority before schedule
         let c = parse_ok(
             "ipn:2.*.* via ipn:2.1.0 priority 10 start 2026-03-27T08:00:00Z end 2026-03-27T09:30:00Z",
         );
         assert_eq!(c[0].priority, Some(10));
         assert!(matches!(c[0].schedule, Schedule::OneShot { .. }));
 
-        // bandwidth before cron
         let c = parse_ok("ipn:2.*.* via ipn:2.1.0 bandwidth 256K cron \"0 8 * * *\" duration 90m");
         assert_eq!(c[0].bandwidth_bps, Some(256000));
         assert!(matches!(c[0].schedule, Schedule::Recurring { .. }));
     }
-
-    // ── Comments and blank lines ────────────────────────────────────
 
     #[test]
     fn comments() {
@@ -829,8 +777,6 @@ mod test {
         parse_ok("      \n");
         parse_ok("   \n   \n   ");
     }
-
-    // ── Multiple contacts ───────────────────────────────────────────
 
     #[test]
     fn multiple_contacts() {
@@ -856,8 +802,6 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         assert_eq!(c.len(), 3);
     }
 
-    // ── Duplicate fields ────────────────────────────────────────────
-
     #[test]
     fn duplicate_priority() {
         let input = "ipn:2.*.* via ipn:2.1.0 priority 10 priority 20";
@@ -882,8 +826,6 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         assert_eq!(column, column_of(input, "bandwidth 2M"));
     }
 
-    // A repeat is reported whether or not either value was refused, and a
-    // field repeated several times on one line is reported once.
     #[test]
     fn a_repeated_field_is_reported_once_whatever_its_values() {
         let input = "ipn:2.*.* via ipn:2.1.0 priority 10 priority 99999999999";
@@ -900,8 +842,6 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         let (message, _) = only_error("ipn:2.*.* via ipn:2.1.0 priority 1 priority 2 priority 3");
         assert_eq!(message, "duplicate 'priority' field");
     }
-
-    // ── Scheduled drop ──────────────────────────────────────────────
 
     #[test]
     fn scheduled_drop() {
@@ -922,8 +862,6 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         assert!(matches!(c[0].schedule, Schedule::OneShot { .. }));
     }
 
-    // ── Invalid inputs ──────────────────────────────────────────────
-
     #[test]
     fn invalid_inputs() {
         parse_err("Broken");
@@ -931,10 +869,7 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         parse_err("ipn:*.*.* via Broken");
     }
 
-    // ── Field diagnostics ───────────────────────────────────────────
-
-    // Each refused value is reported with its field's own message, with the
-    // caret on the value rather than at the start of the line.
+    // The caret is on the value, not at the start of the line.
     #[test]
     fn refused_values_report_their_own_message() {
         let cases = [
@@ -996,7 +931,6 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         }
     }
 
-    // Every refused value in a plan is reported, across fields and lines.
     #[test]
     fn every_refused_value_is_reported() {
         let input = "ipn:2.*.* via ipn:2.1.0 bandwidth 10X delay 30\nipn:3.*.* drop 255";
@@ -1012,8 +946,6 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         );
     }
 
-    // A refused value that is not a schedule field leaves the schedule rules
-    // to run: a broken schedule on the same line is still reported.
     #[test]
     fn a_refused_link_value_does_not_hide_a_schedule_rule() {
         let input = "ipn:2.*.* via ipn:2.1.0 bandwidth 10X cron \"0 8 * * *\"";
@@ -1028,8 +960,6 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         );
     }
 
-    // A refused reason code makes the action, and so the contact, refused:
-    // the plan is refused rather than holding a drop with no reason.
     #[test]
     fn a_refused_reason_code_refuses_the_action() {
         assert_eq!(drop_action().parse("drop 255").into_output(), Some(None));
@@ -1073,7 +1003,6 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         }
     }
 
-    // A schedule rule broken by values that all parsed is still reported.
     #[test]
     fn schedule_rules_are_reported() {
         let (message, _) = only_error("ipn:2.*.* via ipn:2.1.0 cron \"0 8 * * *\"");
@@ -1083,8 +1012,6 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         );
         assert_eq!(message, "'end' must be after 'start'");
     }
-
-    // ── Error formatting ────────────────────────────────────────────
 
     #[test]
     fn error_messages_are_useful() {
@@ -1108,8 +1035,7 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         );
     }
 
-    // An error past column 65,535, which a format width cannot reach, is
-    // still reported: the source line is cut to a window around the caret.
+    // Column 65,535 is as far as a format width reaches.
     #[test]
     fn an_error_far_along_a_long_line_is_reported() {
         let input = format!(
@@ -1128,8 +1054,6 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         assert!(lines[1].len() < 200, "{}", lines[1].len());
     }
 
-    // The caret counts characters, so a multibyte character before the
-    // error does not move it.
     #[test]
     fn the_caret_counts_characters() {
         let input = "ipn:2.*.* via ipn:2.1.0 bandwidth é10 delay 1X";
@@ -1139,8 +1063,7 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         assert_eq!(caret, column_of(input, "1X"), "{errors:#?}");
     }
 
-    // Lines end where the grammar ends them: a CR-only plan reports the
-    // line the error is on, and shows that line alone.
+    // Lines end where the grammar ends them.
     #[test]
     fn a_cr_only_plan_reports_the_right_line() {
         let input = "ipn:1.*.* via ipn:2.1.0\ripn:3.*.* via ipn:3.1.0 bandwidth 10X\r";
@@ -1153,8 +1076,6 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         assert_eq!(lines[1], "  ipn:3.*.* via ipn:3.1.0 bandwidth 10X");
     }
 
-    // A plan reports at most `MAX_DIAGNOSTICS` diagnostics, then counts the
-    // rest.
     #[test]
     fn diagnostics_are_capped() {
         let input = "ipn:2.*.* via ipn:2.1.0 bandwidth 10X\n".repeat(MAX_DIAGNOSTICS + 5);
@@ -1180,8 +1101,6 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         );
     }
 
-    // A keyword is matched whole: a longer word is reported as the word it
-    // is, not as `drop` with a stray tail.
     #[test]
     fn a_keyword_is_matched_whole() {
         let (message, column) = only_error("ipn:1.*.* dropped");
@@ -1196,8 +1115,6 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         );
     }
 
-    // An EID's own diagnostic is cut to its first line, so the diagnostic
-    // shows one caret, on the plan line.
     #[test]
     fn an_eid_diagnostic_has_one_caret() {
         let errors = parse_contacts("notapattern via ipn:2.1.0").unwrap_err();

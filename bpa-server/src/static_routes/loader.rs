@@ -178,14 +178,6 @@ fn line_starts(input: &str) -> Vec<usize> {
     starts
 }
 
-// Renders a parse error: the line number and message, then the source line,
-// cut to a window around the error, with a caret under the error's first
-// character.
-//
-// Example output:
-//   line 3: expected action
-//     ipn:*.*.* Broken
-//               ^
 fn format_error(input: &str, starts: &[usize], error: &Rich<'_, char, Span>) -> String {
     let offset = error.span().start;
     let line = starts.partition_point(|&start| start <= offset);
@@ -346,7 +338,6 @@ mod test {
 
     #[test]
     fn case_insensitive_keywords() {
-        // All-caps
         let routes = parse_ok("ipn:*.*.* VIA ipn:0.1.0");
         assert!(matches!(routes[0].action, RouteAction::Via(_)));
 
@@ -359,7 +350,6 @@ mod test {
         let routes = parse_ok("ipn:*.*.* via ipn:0.1.0 PRIORITY 42");
         assert_eq!(routes[0].priority, 42);
 
-        // Mixed case
         let routes = parse_ok("ipn:*.*.* Via ipn:0.1.0");
         assert!(matches!(routes[0].action, RouteAction::Via(_)));
 
@@ -414,7 +404,6 @@ mod test {
         let errors = result.unwrap_err();
         let formatted = format_error(input, &line_starts(input), &errors[0]);
 
-        // Should include line number, source context, and caret
         assert!(
             formatted.contains("line 1"),
             "Should include line number, got: {formatted}"
@@ -446,8 +435,7 @@ mod test {
         );
     }
 
-    // An error past column 65,535, which a format width cannot reach, is
-    // rendered with the source line cut to a window around the caret.
+    // Column 65,535 is as far as a format width reaches.
     #[test]
     fn an_error_far_along_a_long_line_is_rendered() {
         let input = format!("ipn:*.*.* via ipn:0.1.0{}priority x", " ".repeat(70_000));
@@ -467,8 +455,7 @@ mod test {
         assert!(lines[1].len() < 200, "{}", lines[1].len());
     }
 
-    // Lines end where the grammar ends them, so a CR-only file reports the
-    // line the error is on.
+    // Lines end where the grammar ends them.
     #[test]
     fn a_cr_only_file_reports_the_right_line() {
         let input = "ipn:*.*.* via ipn:0.1.0\ripn:*.*.* Broken\r";
