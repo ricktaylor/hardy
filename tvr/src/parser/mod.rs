@@ -937,53 +937,57 @@ ipn:3.*.* via ipn:3.1.0 priority 10
             (
                 "notapattern via ipn:2.1.0",
                 "notapattern",
-                value::pattern("notapattern").err(),
+                value::pattern("notapattern").unwrap_err(),
             ),
             (
                 "ipn:2.*.* via notaneid",
                 "notaneid",
-                value::next_hop("notaneid").err(),
+                value::next_hop("notaneid").unwrap_err(),
             ),
-            ("ipn:2.*.* drop 255", "255", value::reason_code("255").err()),
+            (
+                "ipn:2.*.* drop 255",
+                "255",
+                value::reason_code("255").unwrap_err(),
+            ),
             (
                 "ipn:2.*.* via ipn:2.1.0 priority 99999999999",
                 "99999999999",
-                value::priority("99999999999").err(),
+                value::priority("99999999999").unwrap_err(),
             ),
             (
                 "ipn:2.*.* via ipn:2.1.0 start notatime",
                 "notatime",
-                value::timestamp("notatime").err(),
+                value::timestamp("notatime").unwrap_err(),
             ),
             (
                 "ipn:2.*.* via ipn:2.1.0 cron \"bogus\" duration 1h",
                 "\"bogus\"",
-                value::cron("bogus").err(),
+                value::cron("bogus").unwrap_err(),
             ),
             (
                 "ipn:2.*.* via ipn:2.1.0 cron \"0 8 * * *\" duration 1month",
                 "1month",
-                value::duration("1month").err(),
+                value::duration("1month").unwrap_err(),
             ),
             (
                 "ipn:2.*.* via ipn:2.1.0 bandwidth 10X",
                 "10X",
-                value::bandwidth("10X").err(),
+                value::bandwidth("10X").unwrap_err(),
             ),
             (
                 "ipn:2.*.* via ipn:2.1.0 delay 30",
                 "30",
-                value::delay("30").err(),
+                value::delay("30").unwrap_err(),
             ),
             (
                 "ipn:2.*.* via ipn:2.1.0 delay 2h",
                 "2h",
-                value::delay("2h").err(),
+                value::delay("2h").unwrap_err(),
             ),
         ];
         for (input, token, expected) in cases {
             let (message, column) = only_error(input);
-            assert_eq!(message, expected.unwrap().to_string(), "{input:?}");
+            assert_eq!(message, expected.to_string(), "{input:?}");
             assert_eq!(column, column_of(input, token), "{input:?}");
         }
     }
