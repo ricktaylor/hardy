@@ -52,15 +52,20 @@ pub enum ValueError {
     DelayTooLarge(u128),
 }
 
-// The first line of an error's text. An EID parser's error renders its own
-// caret under the token on the lines after; the diagnostic draws its own.
+// The most characters of an EID parser's message a diagnostic keeps: the
+// message can quote the token, and the token can be any length.
+const EID_MESSAGE_CHARS: usize = 80;
+
+// The first line of an error's text, cut to `EID_MESSAGE_CHARS`. An EID
+// parser's error renders its own caret under the token on the lines after;
+// the diagnostic draws its own.
 fn first_line(e: &impl ToString) -> String {
     let text = e.to_string();
-    text.lines()
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_owned()
+    let line = text.lines().next().unwrap_or_default().trim_end();
+    match line.char_indices().nth(EID_MESSAGE_CHARS) {
+        Some((cut, _)) => format!("{}...", &line[..cut]),
+        None => line.to_owned(),
+    }
 }
 
 // Why a bandwidth value was refused.
@@ -195,5 +200,15 @@ mod tests {
         let dt = timestamp("2026-03-27T10:00:00+02:00").unwrap();
         assert_eq!(dt, timestamp("2026-03-27T08:00:00Z").unwrap());
         assert_eq!(dt.offset(), UtcOffset::UTC);
+    }
+
+    #[test]
+    fn a_long_eid_message_is_cut() {
+        let token = format!("ipn:{}", "9".repeat(1000));
+        let message = next_hop(&token).unwrap_err().to_string();
+        assert!(
+            message.chars().count() <= "invalid next-hop EID: ".len() + EID_MESSAGE_CHARS + 3,
+            "{message}"
+        );
     }
 }
