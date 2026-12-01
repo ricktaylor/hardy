@@ -234,6 +234,7 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 | **Whole Keyword** | A word that starts with a keyword. | `src/parser/mod.rs` | `ipn:1.*.* dropped`; `DROP` | The caret on the word's start; the keyword in any case. |
 | **One Caret per EID Diagnostic** | A bad EID pattern. | `src/parser/mod.rs` | `notapattern via ipn:2.1.0` | Three lines, one caret. |
 | **Value Conversions** | Typed refusal per field. | `src/parser/value.rs` | One bad value per field; a non-UTC timestamp | The field's `ValueError` variant; the timestamp in UTC. |
+| **Quoted String Line End** | A cron string with a CR inside it. | `src/parser/mod.rs` | `cron "0 8\r* * *"` | A parse error at the CR, not a cron error. |
 
 ### 3.15 Scheduler — Permanent Contacts (REQ-6.1)
 

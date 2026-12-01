@@ -119,12 +119,13 @@ fn rfc3339_timestamp<'a>() -> impl Parser<'a, &'a str, Option<OffsetDateTime>, E
     converted(non_ws_token(), value::timestamp).labelled("RFC 3339 timestamp")
 }
 
-// Quoted string (for cron expressions): `"0 8 * * *"`
+// Ends at any line terminator the grammar ends a line on, so a quote left
+// open cannot run into the next line.
 fn quoted_string<'a>() -> impl Parser<'a, &'a str, &'a str, Extra<'a>> {
     just('"')
         .ignore_then(
             any()
-                .filter(|c: &char| *c != '"' && *c != '\n')
+                .filter(|&c: &char| c != '"' && !is_line_terminator(c))
                 .repeated()
                 .to_slice(),
         )
@@ -1263,5 +1264,13 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         let errors = parse_contacts("notapattern via ipn:2.1.0").unwrap_err();
         assert_eq!(errors[0].matches('^').count(), 1, "{}", errors[0]);
         assert_eq!(errors[0].lines().count(), 3, "{}", errors[0]);
+    }
+
+    #[test]
+    fn a_quoted_string_ends_at_any_line_terminator() {
+        let input = "ipn:2.*.* via ipn:2.1.0 cron \"0 8\r* * *\" duration 1h";
+        let errors = parse_contacts(input).unwrap_err();
+        let first = errors[0].lines().next().unwrap();
+        assert_eq!(first, "line 1: found '\r' expected something else, or '\"'");
     }
 }
