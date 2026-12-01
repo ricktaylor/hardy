@@ -103,22 +103,34 @@ async fn reload_routes(
     };
     let new_routes = with_resolved_priority(new_routes, priority);
 
-    let (to_remove, to_add) = {
+    let (to_remove, to_add, unchanged) = {
         let routes = routes.lock().unwrap();
         let to_remove: Vec<_> = routes
             .iter()
             .filter(|r| !new_routes.iter().any(|r2| *r == r2))
             .cloned()
             .collect();
+        if new_routes.is_empty() && !to_remove.is_empty() {
+            info!(
+                "The routes file is empty: withdrawing all {} static routes",
+                to_remove.len()
+            );
+        }
         let to_add: Vec<_> = new_routes
             .into_iter()
             .filter(|r| !routes.iter().any(|r2| r == r2))
             .collect();
-        (to_remove, to_add)
+        let unchanged = routes.len() - to_remove.len();
+        (to_remove, to_add, unchanged)
     };
 
     let withdrawn = withdraw_routes(sink, &to_remove).await;
     let accepted = install_routes(sink, to_add).await;
+    info!(
+        "Static routes loaded: {} added, {} removed, {unchanged} unchanged",
+        accepted.len(),
+        withdrawn.len()
+    );
 
     let mut routes = routes.lock().unwrap();
     routes.retain(|r| !withdrawn.contains(r));
