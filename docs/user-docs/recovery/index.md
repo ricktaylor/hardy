@@ -115,7 +115,7 @@ SQLite uses Write-Ahead Logging (WAL) mode. All writes run on a single writer th
 
 1. `start_recovery()` inserts all active bundle IDs into an `unconfirmed_bundles` table. This uses `INSERT OR IGNORE`, so it is safe to re-run if the process crashes during this step.
 2. `confirm_exists()` is called for each bundle found in the bundle data store. It removes the bundle from the `unconfirmed_bundles` table and returns its metadata.
-3. `remove_unconfirmed()` deletes any remaining entries from `unconfirmed_bundles` in batches. Each batch reads the orphaned records and then tombstones them in one transaction, so a crash mid-batch leaves the batch either untouched or fully removed. Every orphan is reported to the BPA, which counts it and sends a deletion status report where one was requested.
+3. `remove_unconfirmed()` deletes any remaining entries from `unconfirmed_bundles` a page at a time. Each page's orphaned records are read and then tombstoned in one transaction, so a crash mid-page leaves the page either untouched or fully removed. Every orphan is reported to the BPA, which counts it and sends a deletion status report where one was requested.
 
 **What happens if the system crashes during recovery:**
 
@@ -123,7 +123,7 @@ SQLite uses Write-Ahead Logging (WAL) mode. All writes run on a single writer th
 |---|---|---|
 | During `start_recovery()` | Partially populated `unconfirmed_bundles` table | Safe to re-run (`INSERT OR IGNORE`) |
 | During `confirm_exists()` | Some bundles not yet confirmed | They remain in `unconfirmed_bundles` and will be cleaned up in the next cleanup phase |
-| During `remove_unconfirmed()`, or a shutdown during it | The batches already committed are removed. For a batch committed before the BPA was told of its orphans, any deletion reports those orphans would have produced are not sent | The records left unconfirmed are marked again by the next `start_recovery()` and removed then |
+| During `remove_unconfirmed()`, or a shutdown during it | The pages already committed are removed. For a page committed before the BPA was told of its orphans, any deletion reports those orphans would have produced are not sent | The records left unconfirmed are marked again by the next `start_recovery()` and removed then |
 
 **Operator actions:** None required. You can also use the `--upgrade-store` and `--recover-store` CLI flags to upgrade or repair the SQLite database:
 
@@ -156,7 +156,7 @@ Same three-phase protocol as SQLite:
 
 ### A Record That Cannot Be Read
 
-If a metadata record's stored bundle or status cannot be decoded, the database is damaged, and Hardy stops rather than guess. Every read that meets the record fails, recovery's included, with an error naming it, such as `Metadata record 42 cannot be read: its status does not decode (status code 99)`. The record is left exactly as it was, and so is the rest of its recovery batch. The same applies if recovery cannot mark the records it is to check: the node stops instead of finishing a recovery that removed nothing.
+If a metadata record's stored bundle or status cannot be decoded, the database is damaged, and Hardy stops rather than guess. Every read that meets the record fails, recovery's included, with an error naming it, such as `Metadata record 42 cannot be read: its status does not decode (status code 99)`. The record is left exactly as it was, and so is every other record recovery was removing alongside it. The same applies if recovery cannot mark the records it is to check: the node stops instead of finishing a recovery that removed nothing.
 
 Restore the metadata database from a backup, or remove the record by hand and let recovery rebuild it from the bundle data. The number in the error is the record's `id`. For SQLite, stop the node and run:
 

@@ -602,7 +602,7 @@ impl MetadataStorage for SqliteStorage {
             for bundle in bundles {
                 if stream.send(bundle).await.is_err() {
                     warn!(
-                        "Recovery consumer closed mid-batch; remaining orphaned bundles will not receive deletion reports"
+                        "Recovery consumer closed mid-page; remaining orphaned bundles will not receive deletion reports"
                     );
                     return Ok(());
                 }
@@ -1589,16 +1589,16 @@ mod tests {
         );
     }
 
-    // A claimed batch whose records were all tombstoned after they were
-    // marked holds no orphan, and the sweep goes on to the next batch: the
+    // A claimed page whose records were all tombstoned after they were
+    // marked holds no orphan, and the sweep goes on to the next page: the
     // orphans behind it are still reported and removed.
     #[tokio::test]
-    async fn remove_unconfirmed_sweeps_past_a_batch_tombstoned_since_marking() {
+    async fn remove_unconfirmed_sweeps_past_a_page_tombstoned_since_marking() {
         let dir = tempfile::tempdir().unwrap();
         let storage =
             SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
 
-        // One full claim batch, inserted first so it holds the lowest row ids
+        // One full page, inserted first so it holds the lowest row ids
         // and is claimed first, then one orphan behind it
         let tombstoned: Vec<_> = (0..PAGE_SIZE as u64).map(make_bundle).collect();
         for bundle in &tombstoned {

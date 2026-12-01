@@ -75,7 +75,7 @@ All 16 pass. No failures or skips.
 | `an_unrecoverable_failure_is_not_retried` | SQL-24 | A failure that will not clear runs once |
 | `a_failed_sync_is_unrecoverable` | SQL-24 | Which failures may clear |
 | `a_batch_that_fails_until_the_failure_clears_runs_again` | SQL-24 | The batch runs again; each write takes effect once |
-| `remove_unconfirmed_sweeps_past_a_batch_tombstoned_since_marking` | SQL-25 | The orphan behind a tombstoned batch is still reported, with its status |
+| `remove_unconfirmed_sweeps_past_a_page_tombstoned_since_marking` | SQL-25 | The orphan behind a tombstoned page is still reported, with its status |
 | `poll_waiting_reads_past_a_page_tombstoned_since_queueing` | SQL-26 | The bundle queued behind a tombstoned page is still returned |
 | `remove_unconfirmed_fails_on_a_status_it_cannot_read_and_changes_nothing` | SQL-27 | An orphan with an unreadable status fails the sweep; nothing is reported or removed |
 | `remove_unconfirmed_reports_every_page_in_order` | SQL-28 | A sweep over several pages reports every orphan in order and removes it |
