@@ -19,8 +19,7 @@ enum Slot<V> {
 // built, and the factory runs outside the lock.
 //
 // The lock is a spin lock: every critical section is an O(1) lookup,
-// insert or swap, so the lock is never held long enough to repay an OS
-// mutex's park.
+// insert or swap, too short for an OS mutex to pay off.
 pub struct ClaimTable<K, V> {
     slots: Mutex<HashMap<K, Slot<V>>>,
 }

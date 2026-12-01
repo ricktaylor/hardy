@@ -13,10 +13,9 @@ pub struct Cla {
     // Cancelled at unregistration; every in-flight stream of this
     // registration races it and fails immediately.
     pub(super) cancel: hardy_async::CancellationToken,
-    // sync::spin::Mutex for O(1) peer HashMap operations
-    // Key: ClaAddress (primary key for a link-layer adjacency)
-    // Value: (known EIDs for the peer, peer_id in PeerTable)
-    // An empty EID vec means a Neighbour (EID not yet known; no RIB entry installed)
+    // Keyed by the link-layer adjacency. The value pairs the peer's known
+    // node ids with its id in the `PeerTable`; an empty list is a neighbour
+    // whose EID is not yet known, with no RIB entry.
     pub(super) peers: hardy_async::sync::spin::Mutex<HashMap<ClaAddress, (Vec<NodeId>, u32)>>,
 }
 

@@ -23,8 +23,7 @@ pub struct AgentContext {
 }
 
 impl AgentContext {
-    /// Mints a context. The BPA does this; an agent's tests mint one to
-    /// build the agent for the node they exercise.
+    /// Makes a context, as an agent's tests do to build it for a chosen node.
     pub fn new(sink: Arc<dyn RoutingSink>, node_ids: Arc<NodeIds>) -> Self {
         Self { sink, node_ids }
     }
@@ -53,16 +52,12 @@ pub trait AgentFactory: Send {
 }
 
 impl<A: RoutingAgent + 'static> AgentFactory for Arc<A> {
-    /// Returns the agent, which takes its sink in
-    /// [`RoutingAgent::on_register`].
     fn build(self, _cx: AgentContext) -> Result<Arc<dyn RoutingAgent>> {
         Ok(self)
     }
 }
 
 impl AgentFactory for Arc<dyn RoutingAgent> {
-    /// Returns the agent, which takes its sink in
-    /// [`RoutingAgent::on_register`].
     fn build(self, _cx: AgentContext) -> Result<Arc<dyn RoutingAgent>> {
         Ok(self)
     }

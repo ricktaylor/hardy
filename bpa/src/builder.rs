@@ -59,14 +59,12 @@ pub enum Error {
     Routing(#[from] routing::Error),
 }
 
-// A configured CLA, its name validated at build().
 struct PendingCla {
     name: String,
     factory: BoxClaFactory,
     policy: Option<Arc<dyn FlowControllerFactory>>,
 }
 
-// A configured service or application, its service id validated at build().
 struct PendingService {
     service_id: ServiceId,
     factory: BoxServiceFactory,
@@ -231,10 +229,8 @@ impl BpaBuilder {
     /// `service_id` when the BPA starts.
     ///
     /// `factory` builds the service: a service crate's own factory, or an
-    /// already built `Arc<S>`. At [`Bpa::start`] the BPA resolves the
-    /// endpoint and builds the service there with its sink in the
-    /// [`ServiceContext`](services::ServiceContext). A refused service id is
-    /// returned by [`build()`](Self::build) as [`Error::Service`].
+    /// already built `Arc<S>`. A refused service id is returned by
+    /// [`build()`](Self::build) as [`Error::Service`].
     pub fn service<F: ServiceFactory + 'static>(
         mut self,
         service_id: ServiceId,
@@ -266,10 +262,8 @@ impl BpaBuilder {
     /// the BPA is built.
     ///
     /// `factory` builds the agent: an agent crate's own factory, or an
-    /// already built `Arc<A>`, handed its sink and the node ids in the
-    /// [`AgentContext`](routing::AgentContext). A duplicate name, or a
-    /// factory refusing to build, is returned by [`build()`](Self::build)
-    /// as [`Error::Routing`].
+    /// already built `Arc<A>`. A duplicate name, or a factory refusing to
+    /// build, is returned by [`build()`](Self::build) as [`Error::Routing`].
     pub fn routing_agent<F: AgentFactory + 'static>(
         mut self,
         name: impl Into<String>,
@@ -411,8 +405,6 @@ impl BpaBuilder {
     }
 }
 
-// Parks the configured CLAs, in configuration order, in the registry
-// builder, which refuses a duplicate name.
 fn build_clas(clas: Vec<PendingCla>) -> Result<ClaRegistryBuilder> {
     let mut builder = ClaRegistryBuilder::new();
     for PendingCla {
@@ -428,9 +420,6 @@ fn build_clas(clas: Vec<PendingCla>) -> Result<ClaRegistryBuilder> {
     Ok(builder)
 }
 
-// Parks the configured services and applications, in configuration order,
-// in the registry builder, which refuses a taken, administrative, or
-// unresolvable service id.
 fn build_services(
     services: Vec<PendingService>,
     node_ids: &NodeIds,

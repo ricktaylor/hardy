@@ -16,7 +16,6 @@ use crate::{
 mod record;
 mod sink;
 
-// Runs a factory at its resolved endpoint, handing it the shared sink.
 fn build(factory: BoxFactory, sink: &Arc<Sink>, eid: &Eid) -> services::Result<ServiceImpl> {
     Ok(match factory {
         BoxFactory::Service(build) => {
@@ -28,7 +27,6 @@ fn build(factory: BoxFactory, sink: &Arc<Sink>, eid: &Eid) -> services::Result<S
     })
 }
 
-// A configured service or application, built when the registry starts.
 type PendingService = (hardy_bpv7::eid::Service, BoxFactory);
 
 pub struct ServiceRegistryBuilder {
@@ -42,12 +40,10 @@ impl ServiceRegistryBuilder {
         }
     }
 
-    // Parks a configured registration, refusing every service id that
-    // activation would: the administrative endpoint, one already taken, and
-    // one whose scheme has no node id. Activation happens in
-    // [`ServiceRegistry::start`], after storage recovery — registrations
-    // must not race the consistency check — so configuration errors are
-    // surfaced here, where the build can fail.
+    // Refuses every service id that activation would refuse (the
+    // administrative endpoint, a taken id, a scheme with no node id), so a
+    // configuration error fails the build instead of surfacing in `start`,
+    // after storage recovery.
     pub fn insert(
         &mut self,
         service_id: hardy_bpv7::eid::Service,
@@ -68,7 +64,6 @@ impl ServiceRegistryBuilder {
         Ok(())
     }
 
-    // Constructs the registry with the configured registrations parked.
     pub fn build(self) -> Arc<ServiceRegistry> {
         Arc::new(ServiceRegistry {
             services: ClaimTable::new(),
@@ -85,8 +80,6 @@ const DYNAMIC_SERVICE_BASE: u32 = 0x8000_0000;
 
 pub struct ServiceRegistry {
     services: ClaimTable<hardy_bpv7::eid::Service, Arc<Service>>,
-    // Builder-configured registrations, parked until `start` builds and
-    // activates them after storage recovery.
     pending: hardy_async::sync::spin::Mutex<Vec<PendingService>>,
     next_dynamic: AtomicU32,
     tasks: hardy_async::TaskPool,
@@ -199,13 +192,7 @@ impl ServiceRegistry {
         hardy_bpv7::eid::Service::Ipn(id)
     }
 
-    // Claims the service id, builds the component at its resolved
-    // endpoint, publishes it, and activates it. Configured and runtime
-    // registrations all arrive here.
-    //
-    // The id is claimed before the factory runs, so a taken id is refused
-    // before anything is built, and the factory runs outside the registry's
-    // lock.
+    // Configured and runtime registrations both arrive here.
     async fn register(
         self: &Arc<Self>,
         service_id: &hardy_bpv7::eid::Service,
@@ -264,12 +251,10 @@ impl ServiceRegistry {
         Ok(eid)
     }
 
-    // Constructs the service complete — the delivery queue and canonical
-    // EID are constructor arguments — then files it against the claim on
-    // its id: nothing reachable is ever half-built, and the RIB only ever
-    // sees a deliverable service. The channel's creation-time poll recovers
-    // any DeliverPending bundles left over from a previous registration
-    // under the same EID.
+    // Nothing reachable is ever half-built: the service is constructed
+    // complete and only then filed against its claim, so the RIB only sees a
+    // deliverable service. The channel's creation-time poll recovers any
+    // DeliverPending bundles left by an earlier registration at the same EID.
     fn publish(
         &self,
         service: ServiceImpl,
@@ -499,7 +484,6 @@ mod tests {
 
     const ID: hardy_bpv7::eid::Service = hardy_bpv7::eid::Service::Ipn(42);
 
-    // Registers a probe at `ID`, answering the result and what the probe saw.
     async fn register_probe(bpa: &Bpa) -> (services::Result<Eid>, Option<Option<bool>>) {
         let (registry, node_ids, rib, dispatcher) = bpa.service_registry();
         let (seen_tx, seen_rx) = flume::bounded(1);
@@ -513,8 +497,6 @@ mod tests {
         (result, seen_rx.try_recv().ok())
     }
 
-    // The factory runs against a claim on its service id, outside the
-    // registry's lock.
     #[tokio::test]
     async fn the_factory_runs_against_a_claim_outside_the_lock() {
         let bpa = Bpa::builder().build().await.unwrap();
@@ -525,7 +507,6 @@ mod tests {
         bpa.shutdown().await;
     }
 
-    // A service id already registered is refused before its factory runs.
     #[tokio::test]
     async fn a_taken_service_id_is_refused_before_the_build() {
         let bpa = Bpa::builder().build().await.unwrap();

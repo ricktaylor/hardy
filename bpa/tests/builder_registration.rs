@@ -1,7 +1,4 @@
-//! `BpaBuilder`'s configured registrations: a CLA is configured as a
-//! `cla::Factory` and built when the BPA starts, with its sink in the
-//! `Context`; a duplicate name or a refused service id fails `build()` as a
-//! typed `builder::Error` naming the component.
+//! `BpaBuilder`'s configured registrations.
 
 use core::num::NonZeroU64;
 use std::sync::Arc;
@@ -89,7 +86,6 @@ impl Factory for ContextFactory {
     }
 }
 
-/// Refuses whatever terms it is offered.
 struct RefusingFactory;
 
 impl Factory for RefusingFactory {
@@ -251,9 +247,6 @@ fn ipn_node_ids() -> NodeIds {
     .unwrap()
 }
 
-// A configured factory runs at start(), not at build(): it receives the
-// terms settled from its declarations against the BPA's cap, and the BPA's
-// node ids, and on_register receives the same cap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn factory_builds_at_start_against_the_settled_terms() {
     let (built_tx, built_rx) = flume::bounded(1);
@@ -290,8 +283,8 @@ async fn factory_builds_at_start_against_the_settled_terms() {
     bpa.shutdown().await;
 }
 
-// The sink in the Context is live once the CLA is registered, and the
-// registration survives on_register's handle being the only other owner.
+// The registration survives on_register's handle being the only other
+// owner of the sink.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn context_sink_reaches_the_registration() {
     let (built_tx, _built_rx) = flume::bounded(1);
@@ -351,8 +344,6 @@ async fn a_prebuilt_cla_registers_with_its_declarations() {
     bpa.shutdown().await;
 }
 
-// A factory refusing its terms leaves its name free: the next registration
-// under it succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refused_terms_leave_the_name_free() {
     let (cap_tx, cap_rx) = flume::bounded(1);
@@ -397,8 +388,6 @@ async fn duplicate_cla_name_is_an_error_not_a_panic() {
     );
 }
 
-// A service and an application both go live at start(), on the EIDs their
-// service ids resolve to.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn service_and_application_register_at_start() {
     let (service, service_rx) = service();
@@ -425,7 +414,6 @@ async fn service_and_application_register_at_start() {
     bpa.shutdown().await;
 }
 
-/// Refuses whatever endpoint it is offered.
 struct RefusingServiceFactory;
 
 impl ServiceFactory for RefusingServiceFactory {
@@ -434,8 +422,6 @@ impl ServiceFactory for RefusingServiceFactory {
     }
 }
 
-// A service factory refusing its endpoint at start() leaves the service id
-// free: the next registration on it succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refused_endpoint_leaves_the_service_id_free() {
     let (service, service_rx) = service();
@@ -519,7 +505,6 @@ async fn service_id_without_a_node_id_for_its_scheme_is_refused() {
     assert!(matches!(**source, services::Error::NodeId(_)), "{source:?}");
 }
 
-// The dtn scheme resolves once a dtn node id is configured.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dtn_service_id_resolves_against_a_dtn_node_id() {
     let (service, service_rx) = service();
@@ -544,8 +529,6 @@ async fn dtn_service_id_resolves_against_a_dtn_node_id() {
     bpa.shutdown().await;
 }
 
-// A service factory runs at start(), at the endpoint its service id
-// resolves to, and the context's sink sends once the service is live.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn service_factory_builds_at_start_at_its_endpoint() {
     let (built_tx, built_rx) = flume::bounded(1);
@@ -578,7 +561,6 @@ async fn service_factory_builds_at_start_at_its_endpoint() {
     );
 }
 
-// An application factory runs at start(), at its resolved endpoint.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn application_factory_builds_at_start_at_its_endpoint() {
     let (built_tx, built_rx) = flume::bounded(1);
@@ -601,8 +583,6 @@ async fn application_factory_builds_at_start_at_its_endpoint() {
     bpa.shutdown().await;
 }
 
-// A routing agent factory is handed the node ids and a sink that installs
-// routes once the agent is registered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_factory_sink_installs_routes() {
     let (built_tx, built_rx) = flume::bounded(1);
@@ -637,8 +617,6 @@ async fn agent_factory_sink_installs_routes() {
     bpa.shutdown().await;
 }
 
-// A name already taken is refused before the second factory runs: build()
-// fails, and nothing is built under the holder's name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn duplicate_agent_name_is_refused_before_the_build() {
     let (first_built_tx, _first_built_rx) = flume::bounded(1);

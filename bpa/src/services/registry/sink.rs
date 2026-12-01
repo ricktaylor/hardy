@@ -42,11 +42,10 @@ impl services::ServiceSink for Sink {
     ) -> services::Result<hardy_bpv7::bundle::Id> {
         let service = self.service().ok_or(services::Error::Disconnected)?;
 
-        // A service that unregisters mid-send must not originate its bundle:
-        // the registration's token races every pull, so teardown wakes this
-        // stream immediately — even parked behind a stalled producer — and
-        // the send surfaces as cancelled. Sink-side, so the dispatcher's
-        // stream consumers stay registration-agnostic.
+        // A service that unregisters mid-send must not originate its bundle.
+        // The registration's token races every pull, so teardown wakes the
+        // stream even behind a stalled producer. Doing it here keeps the
+        // dispatcher's stream consumers registration-agnostic.
         let mut stream = crate::stream::CancellableReceiver {
             inner: stream,
             token: service.cancel.clone(),
@@ -85,8 +84,7 @@ impl services::ApplicationSink for Sink {
     ) -> services::Result<hardy_bpv7::bundle::Id> {
         let service = self.service().ok_or(services::Error::Disconnected)?;
 
-        // Registration teardown wakes an in-flight send exactly as on the
-        // raw door: the token races every pull, sink-side.
+        // Teardown wakes an in-flight send as on the raw door above.
         let mut stream = crate::stream::CancellableReceiver {
             inner: stream,
             token: service.cancel.clone(),

@@ -25,8 +25,7 @@ pub struct ServiceContext {
 }
 
 impl ServiceContext {
-    /// Mints a context. The BPA does this; a service's tests mint one to
-    /// build the service at the endpoint they exercise.
+    /// Makes a context, as a service's tests do to build it at a chosen endpoint.
     pub fn new(sink: Arc<dyn ServiceSink>, endpoint: Eid) -> Self {
         Self { sink, endpoint }
     }
@@ -54,8 +53,8 @@ pub struct ApplicationContext {
 }
 
 impl ApplicationContext {
-    /// Mints a context. The BPA does this; an application's tests mint one
-    /// to build the application at the endpoint they exercise.
+    /// Makes a context, as an application's tests do to build it at a chosen
+    /// endpoint.
     pub fn new(sink: Arc<dyn ApplicationSink>, endpoint: Eid) -> Self {
         Self { sink, endpoint }
     }
@@ -85,16 +84,12 @@ pub trait ServiceFactory: Send {
 }
 
 impl<S: Service + 'static> ServiceFactory for Arc<S> {
-    /// Returns the service, which takes its sink in
-    /// [`Service::on_register`].
     fn build(self, _cx: ServiceContext) -> Result<Arc<dyn Service>> {
         Ok(self)
     }
 }
 
 impl ServiceFactory for Arc<dyn Service> {
-    /// Returns the service, which takes its sink in
-    /// [`Service::on_register`].
     fn build(self, _cx: ServiceContext) -> Result<Arc<dyn Service>> {
         Ok(self)
     }
@@ -111,16 +106,12 @@ pub trait ApplicationFactory: Send {
 }
 
 impl<A: Application + 'static> ApplicationFactory for Arc<A> {
-    /// Returns the application, which takes its sink in
-    /// [`Application::on_register`].
     fn build(self, _cx: ApplicationContext) -> Result<Arc<dyn Application>> {
         Ok(self)
     }
 }
 
 impl ApplicationFactory for Arc<dyn Application> {
-    /// Returns the application, which takes its sink in
-    /// [`Application::on_register`].
     fn build(self, _cx: ApplicationContext) -> Result<Arc<dyn Application>> {
         Ok(self)
     }

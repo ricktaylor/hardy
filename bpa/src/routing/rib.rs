@@ -578,10 +578,7 @@ impl Rib {
         .await
     }
 
-    // Claims `name`, builds the agent, files it under the claim, and
-    // activates it. Configured and runtime registrations all arrive here.
-    // The name is claimed before the factory runs, so a taken name is
-    // refused before anything is built.
+    // Configured and runtime registrations both arrive here.
     pub(crate) async fn register_agent(
         self: &Arc<Self>,
         name: String,

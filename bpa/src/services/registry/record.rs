@@ -1,10 +1,8 @@
 use super::*;
 
-/// Distinguishes between low-level Service and high-level Application registrations
+// Which of the two service contracts the registration was made against.
 pub enum ServiceImpl {
-    /// Low-level service with full bundle access
     LowLevel(Arc<dyn services::Service>),
-    /// High-level application receiving only payload
     Application(Arc<dyn services::Application>),
 }
 
@@ -41,12 +39,9 @@ impl Service {
         })
     }
 
-    /// Queue a bundle into this service's delivery channel.
-    ///
-    /// `Err(bundle)` hands ownership back for parking (the mirror of
-    /// `Peer::forward`): the queue has closed (unregistration).
-    // Err(bundle) deliberately hands ownership back to the caller; boxing
-    // the bundle to shrink the Err variant would tax every call site.
+    // `Err(bundle)` hands the bundle back for parking when the queue has
+    // closed (unregistration), as `Peer::forward` does. Boxing it to shrink
+    // the `Err` variant would tax every call site.
     #[allow(clippy::result_large_err)]
     pub async fn deliver(
         &self,
@@ -58,7 +53,6 @@ impl Service {
             .map_err(|storage::channel::SendError(b)| b)
     }
 
-    /// The canonical registration EID.
     pub fn eid(&self) -> &Eid {
         &self.eid
     }
