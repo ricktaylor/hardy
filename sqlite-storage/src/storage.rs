@@ -27,23 +27,17 @@ use tracing::{debug, info, warn};
 
 use super::{migrate::migrate, reader_pool::ReaderPool, writer::Writer};
 
-// Filename of the SQLite database.
 const DEFAULT_DB_NAME: &str = "metadata.db";
 
-// The prepared statements the writing connection keeps: twice the write
-// statements the store has.
+// Twice the write statements the store prepares, so none is ever evicted
+// and prepared again.
 const WRITER_STATEMENTS: usize = 32;
 
-// The rows a paged poll reads, or a sweep claims, per round trip to SQLite.
 const PAGE_SIZE: usize = 64;
 
 // A page of nothing would end every paged loop at once.
 const _: () = assert!(PAGE_SIZE > 0);
 
-// Directory in which the database file is stored: the platform-specific
-// cache directory for the project (e.g. `~/.cache/hardy-sqlite-storage` on
-// Linux), or `/var/spool/<pkg>` on Unix when no project directory can be
-// determined.
 fn default_db_dir() -> PathBuf {
     directories::ProjectDirs::from("dtn", "Hardy", env!("CARGO_PKG_NAME")).map_or_else(
         || cfg_select! {
@@ -85,13 +79,11 @@ impl SqliteStorage {
         let db_dir = db_dir.unwrap_or_else(default_db_dir);
         let db_name = db_name.as_deref().unwrap_or(DEFAULT_DB_NAME);
 
-        // Ensure directory exists
         create_dir_all(&db_dir).trace_expect(&format!(
             "Failed to create metadata store directory {}",
             db_dir.display()
         ));
 
-        // Compose DB name
         let path = db_dir.join(db_name);
 
         info!("Using database: {}", path.display());
@@ -120,14 +112,10 @@ impl SqliteStorage {
     }
 }
 
-// Opens the store's writing connection, creating the database if it does
-// not exist (which forces `upgrade`), and migrates it to the latest schema.
 fn open_write_connection(path: &Path, mut upgrade: bool) -> Connection {
-    // Attempt to open existing database first
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let mut connection = match Connection::open_with_flags(path, flags) {
         Err(e) if e.sqlite_error_code() == Some(ErrorCode::CannotOpen) => {
-            // Create database
             upgrade = true;
             Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_CREATE)
         }
@@ -158,30 +146,15 @@ fn open_write_connection(path: &Path, mut upgrade: bool) -> Connection {
 
     load_module(&connection).trace_expect("Failed to load array module");
 
-    // Every write statement is prepared once and kept: the store has nearly
-    // as many as the default cache of 16 holds, and one past it would evict
-    // and re-prepare on every call.
     connection.set_prepared_statement_cache_capacity(WRITER_STATEMENTS);
 
-    // Migrate the database to the latest schema
     migrate(&mut connection, upgrade).trace_expect("Failed to migrate metadata store database");
 
     connection
 }
 
-// status_code layout:
-//
-// 0 = New
-// 1 = Waiting
-// 2 = ForwardPending(peer, queue)
-// 3 = AduFragment(timestamp, seq, source)
-// 4 = Dispatching
-// 5 = WaitingForService(service)
-// 6 = ForwardAckPending(peer)
-// 7 = DispatchPending
-// 8 = DeliverPending(service)
-// 9 = DeliveryAckPending(service)
-// A status as its stored columns: the status code and three parameters.
+// Status codes are stored: they are append-only, never renumbered
+// (`status_codec_numbering_is_frozen` pins them).
 type StatusColumns = (i64, Option<i64>, Option<i64>, Option<String>);
 
 fn from_status(status: &BundleStatus) -> StatusColumns {
@@ -263,8 +236,9 @@ fn to_status(
 
 /// A stored record that cannot be read. A change to how a status or a
 /// bundle is stored comes with a migration, which stops an older build
-/// opening the store, so an unreadable record means the store is damaged. The read fails, and the BPA stops rather than act on a
-/// guess; the record is left as it is for the operator to repair.
+/// opening the store, so an unreadable record means the store is damaged.
+/// The read fails, and the BPA stops rather than act on a guess; the record
+/// is left as it is for the operator to repair.
 #[derive(Debug, Error)]
 enum UnreadableError {
     /// The record's stored bundle does not decode.
@@ -283,15 +257,12 @@ enum UnreadableError {
     NoStatus { record: i64 },
 }
 
-// Decodes the stored bundle of the record whose `id` is `record`.
 fn decode_stored(record: i64, blob: &[u8]) -> Result<StoredBundle, UnreadableError> {
     serde_json::from_slice(blob).map_err(|source| UnreadableError::Bundle { record, source })
 }
 
-// Reads the four status columns starting at `first`, returning the status
-// code and the status, `None` when it does not decode. An undecodable value
-// is a status of `None`, not a column error, so the caller's error can name
-// the record.
+// An undecodable status is `None`, not a column error, so the caller's
+// error can name the record.
 fn read_status(
     row: &Row<'_>,
     first: usize,
@@ -344,15 +315,12 @@ impl RecordRow {
     }
 }
 
-// The live record for a bundle id, as `RecordRow` reads it.
 const SELECT_RECORD_SQL: &str = "SELECT id, bundle, status_code, status_param1, status_param2, status_param3 FROM bundles WHERE bundle_id = ?1 AND bundle IS NOT NULL LIMIT 1";
 
 // A row of a pending poll's page: the record's id, its stored bundle, and
 // for a ForwardPending queue the row's own adjacency.
 type PendingRow = (i64, Vec<u8>, Option<String>);
 
-// Reads up to `limit` rows of the pending queue whose stored status is
-// `key`, in received order.
 fn read_pending_page(
     conn: &Connection,
     key: &StatusColumns,
@@ -366,9 +334,6 @@ fn read_pending_page(
         .collect()
 }
 
-// Reads a page as `read_pending_page` does, for a ForwardPending queue:
-// each row's adjacency is selected back, since the queue key cannot name
-// it.
 fn read_forward_pending_page(
     conn: &Connection,
     key: &StatusColumns,
@@ -397,10 +362,9 @@ const POLL_PENDING_SQL: &str = "SELECT id, bundle FROM bundles
     ORDER BY received_at ASC
     LIMIT ?5";
 
-// The ForwardPending poll leaves status_param3 unconstrained (each row's
-// param3 carries its own resolved adjacency, selected back to the caller);
-// the status index orders received_at before status_param3 precisely so
-// this shape is still served in index order.
+// The status index orders received_at before status_param3 so that this
+// shape, which leaves status_param3 unconstrained, is still served in index
+// order.
 const POLL_FORWARD_PENDING_SQL: &str = "SELECT id, bundle, status_param3 FROM bundles
     WHERE bundle IS NOT NULL AND status_code = ?1 AND status_param1 IS ?2 AND status_param2 IS ?3
     ORDER BY received_at ASC
@@ -434,7 +398,6 @@ impl MetadataStorage for SqliteStorage {
         let id = serde_json::to_vec(bundle.id())?;
         let bundle = serde_json::to_vec(&StoredBundleRef::from(bundle))?;
         self.write(move |conn| {
-            // Insert bundle
             conn.prepare_cached(
                 "INSERT OR IGNORE INTO bundles (bundle_id,bundle,expiry,received_at,status_code,status_param1,status_param2,status_param3) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
             )?
@@ -559,10 +522,9 @@ impl MetadataStorage for SqliteStorage {
 
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
     async fn remove_unconfirmed(&self, stream: &dyn Sender<Bundle>) -> storage::Result<()> {
-        // Each write claims a page of marks by deleting them, reads their
-        // records and tombstones them. A claimed page can hold no live
-        // record, when its rows were tombstoned after they were marked, so
-        // the sweep ends when no marks remain, not at the first empty page.
+        // A claimed page can hold no live record, when its rows were
+        // tombstoned after they were marked, so the sweep ends when no marks
+        // remain, not at the first empty page.
         while let Some(bundles) = self
             .write(move |conn| {
                 let ids = conn
@@ -613,10 +575,8 @@ impl MetadataStorage for SqliteStorage {
 
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
     async fn reset_peer_queue(&self, peer: u32) -> storage::Result<u64> {
-        // Both statuses bind through the codec: the values in the SQL are
-        // from_status's own output, so codec/SQL drift is unrepresentable.
-        // The sweep matches by peer alone — any queue, any resolved
-        // adjacency (param3) — and the park clears all three params.
+        // Both statuses bind through the codec, so the SQL can't drift from
+        // it.
         let (from_code, from_p1, _, _) = from_status(&BundleStatus::ForwardPending {
             peer,
             queue: 0,
@@ -653,8 +613,6 @@ impl MetadataStorage for SqliteStorage {
 
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
     async fn reset_service_queue(&self, service: &Eid) -> storage::Result<u64> {
-        // The service EID string (param3) is the same in both statuses, so
-        // only the code changes; all three values bind through the codec.
         let (from_code, _, _, from_p3) = from_status(&BundleStatus::DeliverPending {
             service: service.clone(),
         });
@@ -677,16 +635,11 @@ impl MetadataStorage for SqliteStorage {
     async fn poll_expiry(&self, stream: &dyn Sender<Bundle>) -> storage::Result<()> {
         let (new_code, _, _, _) = from_status(&BundleStatus::New);
 
-        // Keyset pages: the consumer closes the stream once it has what it
-        // needs, so each page is fetched only if the previous one was
-        // consumed whole. The `(expiry, rowid) > (?1, ?2)` cursor and the
-        // ORDER BY compare the TEXT `expiry` column lexicographically,
-        // which is chronological order because every write site normalizes
-        // the value to UTC before binding (rusqlite encodes the value's
-        // own offset, so a mixed-offset table would sort wrong) — see
-        // `insert`. This keeps both the cursor and the sort on
-        // `idx_bundles_expiry`; an expression like `datetime(expiry)`
-        // would forfeit the index and truncate sub-second precision.
+        // Keyset pages, fetched only while the consumer takes each one whole.
+        // The cursor compares the TEXT `expiry` lexicographically, which is
+        // chronological because `insert` normalizes it to UTC; an expression
+        // like `datetime(expiry)` would forfeit `idx_bundles_expiry` and
+        // truncate sub-second precision.
         let mut cursor: Option<(String, i64)> = None;
         loop {
             let page_cursor = cursor.clone();
@@ -706,7 +659,6 @@ impl MetadataStorage for SqliteStorage {
             for (expiry, record) in bundles {
                 cursor = Some((expiry, record.id));
                 if stream.send(record.decode()?).await.is_err() {
-                    // The other end is shutting down - get out
                     return Ok(());
                 }
             }
@@ -720,7 +672,6 @@ impl MetadataStorage for SqliteStorage {
     async fn poll_waiting(&self, stream: &dyn Sender<Bundle>) -> storage::Result<()> {
         let (waiting_code, _, _, _) = from_status(&BundleStatus::Waiting);
 
-        // Refresh the waiting queue
         self.write(move |conn| {
             conn.prepare_cached(
                 "INSERT OR IGNORE INTO waiting_queue (id,received_at) SELECT id,received_at FROM bundles WHERE status_code = ?1",
@@ -730,9 +681,8 @@ impl MetadataStorage for SqliteStorage {
             .map_err(Into::into)
         }).await?;
 
-        // Same early exit as `remove_unconfirmed`'s, on this queue: a claimed
-        // page can hold only tombstoned rows, so the poll ends on an empty
-        // queue, not an empty page.
+        // As in `remove_unconfirmed`, a claimed page can hold only tombstoned
+        // rows, so the poll ends on an empty queue, not an empty page.
         while let Some(bundles) = self
             .write(move |conn| {
                 let ids = conn
@@ -759,7 +709,6 @@ impl MetadataStorage for SqliteStorage {
             for (record, blob) in bundles {
                 let bundle = decode_stored(record, &blob)?.into_bundle(BundleStatus::Waiting);
                 if stream.send(bundle).await.is_err() {
-                    // The other end is shutting down - get out
                     return Ok(());
                 }
             }
@@ -830,7 +779,6 @@ impl MetadataStorage for SqliteStorage {
         for (record, blob) in bundles {
             let bundle = decode_stored(record, &blob)?.into_bundle(status.clone());
             if stream.send(bundle).await.is_err() {
-                // The other end is shutting down - get out
                 break;
             }
         }
@@ -849,10 +797,9 @@ impl MetadataStorage for SqliteStorage {
         let (status_code, status_param1, status_param2) = (key.0, key.1, key.2);
         let limit = limit as i64;
 
-        // Queue-identity match (`BundleStatus::same_queue`): a ForwardPending
-        // record's param3 carries its own resolved adjacency, which the
-        // caller's queue key cannot name — so it is selected back rather
-        // than filtered on, and each bundle's own record is emitted.
+        // A ForwardPending record's param3 is its own resolved adjacency,
+        // which the caller's queue key can't name, so it is selected back,
+        // not filtered on (`BundleStatus::same_queue`).
         let forward_pending = matches!(status, BundleStatus::ForwardPending { .. });
         let bundles = self
             .read(move |conn| {
@@ -866,8 +813,6 @@ impl MetadataStorage for SqliteStorage {
             .await?;
 
         for (record, blob, row_param3) in bundles {
-            // The status key was encoded once above; only the row-carried
-            // adjacency varies per row.
             let row_status = if forward_pending {
                 to_status(status_code, status_param1, status_param2, row_param3).ok_or(
                     UnreadableError::Status {
@@ -880,7 +825,6 @@ impl MetadataStorage for SqliteStorage {
             };
             let bundle = decode_stored(record, &blob)?.into_bundle(row_status);
             if stream.send(bundle).await.is_err() {
-                // The other end is shutting down - get out
                 break;
             }
         }
@@ -904,7 +848,6 @@ mod tests {
         UnreadableError, from_status, to_status,
     };
 
-    /// Test sink that collects items into a `Vec` for assertions.
     struct VecSink<T>(std::sync::Mutex<Vec<T>>);
 
     impl<T> VecSink<T> {
@@ -946,8 +889,6 @@ mod tests {
         }
     }
 
-    // Database runs in WAL journal mode (set at connection setup; the schema
-    // copy of the pragma cannot take effect inside the migration transaction).
     #[test]
     fn test_journal_mode_is_wal() {
         let dir = tempfile::tempdir().unwrap();
@@ -961,9 +902,6 @@ mod tests {
         assert_eq!(mode, "wal");
     }
 
-    // ForwardAckPending round-trips through the status columns, and
-    // reset_peer_ack_pending flips exactly the matching peer's transfers to
-    // Waiting.
     #[tokio::test]
     async fn test_forward_ack_pending_roundtrip_and_reset() {
         let dir = tempfile::tempdir().unwrap();
@@ -977,7 +915,6 @@ mod tests {
         let got = storage.get(bundle.id()).await.unwrap().unwrap();
         assert_eq!(got.status, BundleStatus::ForwardAckPending { peer: 7 });
 
-        // A different peer's transfer is untouched by the reset
         let mut other = make_bundle(2);
         other.status = BundleStatus::ForwardAckPending { peer: 8 };
         assert!(storage.insert(&other).await.unwrap());
@@ -990,8 +927,6 @@ mod tests {
         assert_eq!(got.status, BundleStatus::ForwardAckPending { peer: 8 });
     }
 
-    // swap_status applies only when every status column matches the expected
-    // status, making it the arbiter for outcome-resolution races.
     #[tokio::test]
     async fn test_swap_status_is_conditional() {
         let dir = tempfile::tempdir().unwrap();
@@ -1002,7 +937,6 @@ mod tests {
         bundle.status = BundleStatus::ForwardAckPending { peer: 7 };
         assert!(storage.insert(&bundle).await.unwrap());
 
-        // Wrong peer in the expectation: no swap
         assert!(
             !storage
                 .swap_status(
@@ -1014,7 +948,6 @@ mod tests {
                 .unwrap()
         );
 
-        // Matching expectation: swap applies
         assert!(
             storage
                 .swap_status(
@@ -1030,7 +963,6 @@ mod tests {
             BundleStatus::Dispatching
         );
 
-        // A duplicate resolution loses
         assert!(
             !storage
                 .swap_status(
@@ -1042,7 +974,6 @@ mod tests {
                 .unwrap()
         );
 
-        // A deleted bundle swaps nothing
         storage.tombstone(bundle.id()).await.unwrap();
         assert!(
             !storage
@@ -1056,8 +987,6 @@ mod tests {
         );
     }
 
-    // tombstone_if removes the bundle only when every status column matches
-    // the expected status: the terminal arbiter for outcome-resolution races.
     #[tokio::test]
     async fn test_tombstone_if_is_conditional() {
         let dir = tempfile::tempdir().unwrap();
@@ -1068,7 +997,6 @@ mod tests {
         bundle.status = BundleStatus::ForwardAckPending { peer: 7 };
         assert!(storage.insert(&bundle).await.unwrap());
 
-        // Wrong peer in the expectation: not tombstoned
         assert!(
             !storage
                 .tombstone_if(bundle.id(), &BundleStatus::ForwardAckPending { peer: 8 })
@@ -1077,7 +1005,6 @@ mod tests {
         );
         assert!(storage.get(bundle.id()).await.unwrap().is_some());
 
-        // Matching expectation: tombstoned
         assert!(
             storage
                 .tombstone_if(bundle.id(), &BundleStatus::ForwardAckPending { peer: 7 })
@@ -1086,7 +1013,6 @@ mod tests {
         );
         assert!(storage.get(bundle.id()).await.unwrap().is_none());
 
-        // A duplicate resolution loses
         assert!(
             !storage
                 .tombstone_if(bundle.id(), &BundleStatus::ForwardAckPending { peer: 7 })
@@ -1119,7 +1045,6 @@ mod tests {
             true,
         ));
 
-        // Create all bundles upfront so we can capture their IDs for verification
         let bundles: Vec<_> = (0..10).map(make_bundle).collect();
         let ids: Vec<_> = bundles.iter().map(|b| b.id().clone()).collect();
 
@@ -1135,7 +1060,6 @@ mod tests {
             handle.await.unwrap();
         }
 
-        // Verify all 10 were inserted by reading them back
         for (i, id) in ids.iter().enumerate() {
             let result = store.get(id).await.unwrap();
             assert!(result.is_some(), "bundle {i} should exist");
@@ -1160,7 +1084,6 @@ mod tests {
         .unwrap()
     }
 
-    // The unreadable record a store call failed on.
     fn unreadable(e: storage::Error) -> UnreadableError {
         *e.downcast::<UnreadableError>()
             .expect("the call fails on an unreadable record")
@@ -1196,7 +1119,6 @@ mod tests {
         assert_eq!(live_and_marked(dir.path()), (1, 1));
     }
 
-    // A live record with no status code fails the read that meets it.
     #[tokio::test]
     async fn get_fails_on_a_record_with_no_status_code() {
         let dir = tempfile::tempdir().unwrap();
@@ -1214,7 +1136,6 @@ mod tests {
         ));
     }
 
-    // A record whose status does not decode fails the poll that meets it.
     #[tokio::test]
     async fn poll_expiry_fails_on_a_status_it_cannot_read() {
         let dir = tempfile::tempdir().unwrap();
@@ -1242,17 +1163,15 @@ mod tests {
         let store =
             SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
 
-        // Insert a bundle with Waiting status
         let mut bundle = make_bundle(0);
         bundle.status = BundleStatus::Waiting;
         assert!(store.insert(&bundle).await.unwrap());
 
-        // Poll waiting — should return the bundle (populates waiting_queue)
+        // Fills the waiting queue
         let sink = VecSink::new();
         store.poll_waiting(&sink).await.unwrap();
         assert_eq!(sink.into_inner().len(), 1, "should poll 1 waiting bundle");
 
-        // Claim the bundle to Dispatching
         assert!(
             store
                 .swap_status(
@@ -1264,7 +1183,6 @@ mod tests {
                 .unwrap()
         );
 
-        // Poll waiting again — should return nothing
         let sink = VecSink::new();
         store.poll_waiting(&sink).await.unwrap();
         assert_eq!(
@@ -1274,8 +1192,6 @@ mod tests {
         );
     }
 
-    // DispatchPending survives a store/load round-trip and is polled by
-    // poll_pending, but a bundle claimed on to Dispatching no longer is.
     #[tokio::test]
     async fn test_dispatch_pending_round_trip_and_poll() {
         let dir = tempfile::tempdir().unwrap();
@@ -1321,12 +1237,6 @@ mod tests {
         );
     }
 
-    // DeliverPending and DeliveryAckPending round-trip through the status
-    // columns; the delivery channel's poll_pending recovers only queued
-    // (DeliverPending) bundles for exactly the matching service; and
-    // reset_service_queue re-parks exactly that service's queued bundles to
-    // WaitingForService, leaving the in-flight (DeliveryAckPending) one
-    // alone.
     #[tokio::test]
     async fn test_delivery_statuses_roundtrip_poll_and_reset() {
         let dir = tempfile::tempdir().unwrap();
@@ -1368,8 +1278,6 @@ mod tests {
         };
         assert!(storage.insert(&other).await.unwrap());
 
-        // The channel poller recovers exactly the one queued bundle for the
-        // service — never the in-flight one, never another service's.
         let sink = VecSink::new();
         storage
             .poll_pending(
@@ -1385,8 +1293,6 @@ mod tests {
         assert_eq!(polled.len(), 1, "exactly the queued bundle is recoverable");
         assert_eq!(polled[0].id(), queued.id());
 
-        // Unregistration sweep: queued → WaitingForService (same service
-        // key), in-flight and other-service bundles untouched.
         assert_eq!(storage.reset_service_queue(&service).await.unwrap(), 1);
         assert_eq!(
             storage.get(queued.id()).await.unwrap().unwrap().status,
@@ -1522,7 +1428,6 @@ mod tests {
         }
     }
 
-    // The entries `index` holds, counted from the index's own pages.
     fn index_entries(conn: &rusqlite::Connection, index: &str) -> i64 {
         conn.query_row(
             "SELECT sum(ncell) FROM dbstat WHERE name = ?1 AND pagetype = 'leaf'",
@@ -1556,7 +1461,6 @@ mod tests {
         assert_eq!(index_entries(&conn, "idx_bundles_expiry"), 1);
         assert_eq!(index_entries(&conn, "idx_bundles_status_received"), 1);
 
-        // The row itself stays, and refuses the bundle's replay.
         let rows: i64 = conn
             .query_row("SELECT count(*) FROM bundles", [], |row| row.get(0))
             .unwrap();
@@ -1589,9 +1493,6 @@ mod tests {
         );
     }
 
-    // A claimed page whose records were all tombstoned after they were
-    // marked holds no orphan, and the sweep goes on to the next page: the
-    // orphans behind it are still reported and removed.
     #[tokio::test]
     async fn remove_unconfirmed_sweeps_past_a_page_tombstoned_since_marking() {
         let dir = tempfile::tempdir().unwrap();
@@ -1641,9 +1542,6 @@ mod tests {
         )
     }
 
-    // An orphan whose status does not decode fails the sweep before anything
-    // in its page is claimed or tombstoned: no orphan is reported, none is
-    // removed, and every mark remains.
     #[tokio::test]
     async fn remove_unconfirmed_fails_on_a_status_it_cannot_read_and_changes_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -1671,8 +1569,6 @@ mod tests {
         assert_eq!(live_and_marked(dir.path()), (2, 2));
     }
 
-    // A record whose status does not decode fails its confirmation and is
-    // left as it was: its status unchanged and its mark in place.
     #[tokio::test]
     async fn confirm_exists_fails_on_a_status_it_cannot_read_and_keeps_the_mark() {
         let dir = tempfile::tempdir().unwrap();
@@ -1705,8 +1601,6 @@ mod tests {
         assert_eq!(live_and_marked(dir.path()), (1, 1));
     }
 
-    // A sweep over more orphans than one page reports every one, in the
-    // order they were stored, and removes them all.
     #[tokio::test]
     async fn remove_unconfirmed_reports_every_page_in_order() {
         let dir = tempfile::tempdir().unwrap();
@@ -1731,9 +1625,6 @@ mod tests {
         assert_eq!(live_and_marked(dir.path()), (0, 0));
     }
 
-    // A claimed page of the waiting queue whose records were all tombstoned
-    // after they were queued holds no bundle, and the poll goes on to the
-    // next page: the bundle waiting behind it is still returned.
     #[tokio::test]
     async fn poll_waiting_reads_past_a_page_tombstoned_since_queueing() {
         use time::{Duration, OffsetDateTime};

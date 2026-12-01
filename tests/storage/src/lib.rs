@@ -12,12 +12,7 @@ pub mod bundle_suite;
 pub mod fixtures;
 pub mod metadata_suite;
 
-// ---------------------------------------------------------------------------
-// Test sink: collects items into a Vec for assertions.
-// ---------------------------------------------------------------------------
-
-/// A `Sender<T>` implementation that collects items into a `Vec` for
-/// the test suites to assert against.
+/// A `Sender<T>` that collects what it is sent, for the suites to assert on.
 pub struct VecSink<T>(std::sync::Mutex<Vec<T>>);
 
 impl<T> VecSink<T> {
@@ -76,10 +71,6 @@ impl<T: Send + Sync + 'static> Sender<T> for CappedSink<T> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Backend setup functions
-// ---------------------------------------------------------------------------
-
 pub fn memory_meta_setup() -> ((), Arc<dyn MetadataStorage>) {
     (
         (),
@@ -114,14 +105,7 @@ pub fn localdisk_blob_setup() -> (tempfile::TempDir, Arc<dyn BundleStorage>) {
     (dir, store)
 }
 
-// ---------------------------------------------------------------------------
-// PostgreSQL backend setup (feature = "postgres")
-// ---------------------------------------------------------------------------
-//
-// Each call creates a fresh database with a random name so tests are fully
-// isolated and can run in parallel. The returned guard drops the database
-// when the test completes (even on panic).
-
+/// Drops its test database when dropped, even when the test panics.
 #[cfg(feature = "postgres")]
 pub struct PostgresTestGuard {
     maintenance_url: String,
@@ -209,13 +193,6 @@ pub async fn postgres_meta_setup() -> (PostgresTestGuard, Arc<dyn MetadataStorag
     )
 }
 
-// ---------------------------------------------------------------------------
-// S3-compatible backend setup (feature = "s3")
-// ---------------------------------------------------------------------------
-//
-// Each call uses a unique key prefix so tests are isolated within the bucket
-// and can run in parallel. Credentials are read from the standard AWS env vars.
-
 /// Creates an S3 bundle storage backed by a unique key prefix.
 ///
 /// Reads:
@@ -249,10 +226,6 @@ pub async fn s3_blob_setup() -> ((), Arc<dyn BundleStorage>) {
     }));
     ((), store)
 }
-
-// ---------------------------------------------------------------------------
-// Test generation macros
-// ---------------------------------------------------------------------------
 
 #[macro_export]
 macro_rules! storage_meta_tests {

@@ -106,8 +106,9 @@ async fn begin_snapshot(
 
 /// A stored record that cannot be read. A change to how a status or a
 /// bundle is stored comes with a migration, which stops an older build
-/// opening the store, so an unreadable record means the store is damaged. The read fails, and the BPA stops rather than act on a guess;
-/// the record is left as it is for the operator to repair.
+/// opening the store, so an unreadable record means the store is damaged.
+/// The read fails, and the BPA stops rather than act on a guess; the record
+/// is left as it is for the operator to repair.
 #[derive(Debug, Error)]
 enum UnreadableError {
     /// The record's stored bundle does not decode.
@@ -121,8 +122,6 @@ enum UnreadableError {
     Status { record: i64 },
 }
 
-/// Projection of the `metadata` table with its `id`, joined with `bundles`
-/// for point lookups. Used by: `get`, `confirm_exists`, `remove_unconfirmed`.
 #[derive(FromRow)]
 struct MetadataRowWithId {
     id: i64,
@@ -131,8 +130,8 @@ struct MetadataRowWithId {
     status_fields: status::StatusFields,
 }
 
-/// Keyset cursor on `received_at`; status is fixed by the WHERE clause.
-/// Used by `poll_waiting`, `poll_service_waiting`.
+/// No status columns: the polls that read it fix the status in their WHERE
+/// clause.
 #[derive(FromRow)]
 struct WaitingRow {
     id: i64,
@@ -146,8 +145,6 @@ impl WaitingRow {
     }
 }
 
-/// Keyset cursor on `expiry` with full status breakdown.
-/// Used by `poll_expiry`.
 #[derive(FromRow)]
 struct ExpiryRow {
     id: i64,
@@ -157,8 +154,6 @@ struct ExpiryRow {
     status_fields: status::StatusFields,
 }
 
-/// Keyset cursor on `received_at` with full status breakdown.
-/// Used by `poll_adu_fragments`, `poll_pending`.
 #[derive(FromRow)]
 struct PendingRow {
     id: i64,
@@ -198,10 +193,7 @@ impl PendingRow {
     }
 }
 
-// Deserializes the stored bundle of the record whose `id` is `record` and
-// recomposes it with the status decoded from the typed columns, `None` when
-// they do not decode. The blob has no status field, so the typed columns are
-// its only source.
+// The blob has no status field: the typed columns are its only source.
 fn decode_record(
     record: i64,
     bundle: &[u8],
@@ -534,8 +526,6 @@ impl storage::MetadataStorage for PostgresStorage {
 
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
     async fn reset_service_queue(&self, service: &Eid) -> storage::Result<u64> {
-        // The service EID column is the same in both statuses, so only the
-        // status changes.
         let rows = sqlx::query(
             "UPDATE metadata
              SET status = $2
@@ -588,7 +578,6 @@ impl storage::MetadataStorage for PostgresStorage {
                 last_expiry = r.expiry;
                 last_id = r.id;
                 if stream.send(r.decode()?).await.is_err() {
-                    // conn dropped here; sqlx issues implicit ROLLBACK on return to pool
                     return Ok(());
                 }
             }
@@ -628,14 +617,11 @@ impl storage::MetadataStorage for PostgresStorage {
             for r in rows {
                 last_received_at = r.received_at;
                 last_id = r.id;
-                // The WHERE clause guarantees status 'waiting', so that is the
-                // status the stored blob is rematerialized under.
                 if stream
                     .send(r.decode(&BundleStatus::Waiting)?)
                     .await
                     .is_err()
                 {
-                    // conn dropped here; sqlx issues implicit ROLLBACK on return to pool
                     return Ok(());
                 }
             }
@@ -652,7 +638,6 @@ impl storage::MetadataStorage for PostgresStorage {
         stream: &dyn Sender<Bundle>,
     ) -> storage::Result<()> {
         let source_str = source.to_string();
-        // Construct once; all bundles on this poll share the same WaitingForService status.
         let bundle_status = BundleStatus::WaitingForService { service: source };
 
         let mut conn = begin_snapshot(&self.pool).await?;
@@ -686,7 +671,6 @@ impl storage::MetadataStorage for PostgresStorage {
                 last_received_at = r.received_at;
                 last_id = r.id;
                 if stream.send(r.decode(&bundle_status)?).await.is_err() {
-                    // conn dropped here; sqlx issues implicit ROLLBACK on return to pool
                     return Ok(());
                 }
             }
@@ -741,7 +725,6 @@ impl storage::MetadataStorage for PostgresStorage {
                 last_id = r.id;
                 let bundle = r.decode()?;
                 if stream.send(bundle).await.is_err() {
-                    // conn dropped here; sqlx issues implicit ROLLBACK on return to pool
                     return Ok(());
                 }
             }
@@ -768,13 +751,11 @@ impl storage::MetadataStorage for PostgresStorage {
 
         loop {
             let page_limit = (limit.saturating_sub(sent) as i64).min(self.poll_page_size);
-            // Queue-identity match (`BundleStatus::same_queue`): `next_hop`
-            // is deliberately absent from the WHERE list — a ForwardPending
-            // record's adjacency is its own per-bundle payload, which the
-            // caller's queue key cannot name — so it is selected back and
-            // each bundle's own record is emitted. Adding a `next_hop`
-            // predicate here would strand every spilled egress bundle whose
-            // stored adjacency differs from the caller's placeholder.
+            // `next_hop` stays out of the WHERE list (`BundleStatus::same_queue`):
+            // a ForwardPending record's adjacency is its own, which the
+            // caller's queue key can't name. Filtering on it would strand every
+            // spilled egress bundle whose adjacency differs from the caller's
+            // placeholder.
             let rows = sqlx::query_as::<_, PendingRow>(
                 "SELECT id, received_at, bundle, status, peer_id, queue_id,
                         adu_source, adu_ts_ms, adu_ts_seq, service_eid, next_hop
@@ -812,7 +793,6 @@ impl storage::MetadataStorage for PostgresStorage {
                 last_id = r.id;
                 let bundle = r.decode()?;
                 if stream.send(bundle).await.is_err() {
-                    // conn dropped here; sqlx issues implicit ROLLBACK on return to pool
                     return Ok(());
                 }
                 sent += 1;

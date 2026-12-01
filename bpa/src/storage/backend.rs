@@ -29,23 +29,12 @@ pub type ConfirmResponse = (BundleMetadata, BundleStatus);
 
 /// The `MetadataStorage` trait defines the interface for storing and managing bundle metadata.
 ///
-/// This trait provides a set of asynchronous methods for interacting with the metadata storage,
-/// including inserting, retrieving, and updating bundle metadata. It also includes methods for
-/// more complex operations such as recovering unconfirmed bundles, polling for bundles in
-/// various states, and managing the lifecycle of bundles within the storage system.
-///
-/// Implementers of this trait are expected to provide a thread-safe and efficient implementation
-/// of these methods.
-///
 /// # Streaming Results
 ///
 /// Polling methods (`poll_*`, `remove_unconfirmed`) deliver results to the caller via a
-/// [`Sender<Bundle>`] sink rather than returning them as a collection. This decouples the
-/// trait from any specific channel implementation: the BPA passes a `hardy_async::channel::Sender`
-/// directly (it implements [`Sender`] via a blanket impl), localdisk-storage builds an adapter
-/// over its internal flume channel, and tests use a `Vec`-collecting mock — all implementing the
-/// same [`Sender`] trait. Implementors should stop iterating when `stream.send` returns
-/// `Err(SendError(_))` — the consumer has gone away.
+/// [`Sender<Bundle>`] sink rather than returning them as a collection, so the trait depends on
+/// no particular channel. Implementors stop iterating when `stream.send` returns
+/// `Err(SendError(_))`: the consumer has gone away.
 ///
 /// # Unreadable Records
 ///
@@ -212,13 +201,6 @@ pub trait MetadataStorage: Send + Sync {
 pub type RecoveryResponse = (Arc<str>, OffsetDateTime);
 
 /// The `BundleStorage` trait defines the interface for storing and managing the binary data of bundles.
-///
-/// This trait provides a set of asynchronous methods for interacting with the bundle storage,
-/// including saving, loading, and deleting bundle data. It also includes a method for recovering
-/// bundles from the storage.
-///
-/// Implementers of this trait are expected to provide a thread-safe and efficient implementation
-/// of these methods.
 ///
 /// # Streaming Results
 ///
