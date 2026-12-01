@@ -170,7 +170,7 @@ service.
 | `priority` | Non-negative integer | `100` | Default priority for routes from this file. Lower values are preferred; `10` takes precedence over `100`. |
 | `protocol-id` | String | `static_routes` | Protocol identifier used when registering routes with the RIB. |
 
-A missing routes file at startup installs no routes. While the file is watched, a change that leaves it missing, unreadable or unparseable is logged and the installed routes are kept. To withdraw every route the file installed, empty it. Each load logs `Static routes loaded: N added, M removed, K unchanged`.
+A missing routes file at startup installs no routes. While the file is watched, a change that leaves it missing, unreadable or unparseable is logged as an error beginning `Keeping the installed static routes`, and the installed routes are kept. To withdraw every route the file installed, empty it. Each load logs `Static routes loaded: N added, M removed, K unchanged`.
 
 ### Route File Format
 

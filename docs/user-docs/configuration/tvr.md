@@ -118,8 +118,10 @@ EOF
 Unless `watch` is `none`, hardy-tvr monitors the contact plan file for changes, with a 1-second debounce window. A contact plan missing at startup installs no contacts.
 
 - **File modified**: re-parse and compute the difference. New contacts are scheduled, removed contacts are withdrawn, and unchanged contacts are left alone. A contact that names the default priority is the same contact as one that leaves it out.
-- **File deleted, unreadable or unparseable**: logged, existing contacts kept.
+- **File deleted, unreadable or unparseable**: logged as an error beginning `Keeping the current contacts`, and the existing contacts are kept.
 - **File emptied**: all contacts from the file source are withdrawn.
+
+Each load logs `Contact plan loaded: N added, M removed, K unchanged`, and a reload increments `tvr_file_reloads` with `outcome` set to `success` or `error`.
 
 ## Metrics
 
@@ -134,4 +136,4 @@ following metrics are available:
 | `tvr_route_installs` | counter | Route install operations |
 | `tvr_route_withdrawals` | counter | Route withdrawal operations |
 | `tvr_sessions` | gauge | Active gRPC sessions |
-| `tvr_file_reloads` | counter | File reload attempts (label: `outcome`) |
+| `tvr_file_reloads` | counter | File reload attempts (label `outcome`: `success` or `error`) |
