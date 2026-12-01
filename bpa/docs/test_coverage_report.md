@@ -124,7 +124,7 @@ All LLRs assigned to this module pass (8 pass, 3 pass via bpv7).
 | :--- | :--- |
 | `factory_builds_at_start_against_the_settled_terms` | A CLA factory runs at `start()`, not `build()`, with the node ids and the cap folded from its declarations; `on_register` receives the same cap |
 | `context_sink_reaches_the_registration` | The `Context` sink adds and removes a peer once the CLA is registered, and is `Disconnected` after shutdown |
-| `registration_is_a_factory_for_a_built_cla` | A built CLA paired with its declarations as a `Registration` registers at `start()` with them |
+| `a_prebuilt_cla_registers_with_its_declarations` | A built CLA paired with its declarations as a `Prebuilt` registers at `start()` with them |
 | `refused_terms_leave_the_name_free` | A factory refusing its terms leaves the name free for the next registration |
 | `refused_endpoint_leaves_the_service_id_free` | A service factory refusing its endpoint at `start()` leaves the service id free |
 | `duplicate_cla_name_is_an_error_not_a_panic` | A repeated name is `Error::Cla` with `cla::Error::AlreadyExists` |

@@ -211,13 +211,8 @@ impl BpaBuilder {
     /// starts.
     ///
     /// `factory` builds the CLA: a CLA crate's own factory, such as a built
-    /// `Tcpclv4`, or any built CLA paired with its declarations as a
-    /// [`Registration`](cla::Registration). At [`Bpa::start`] the BPA reads
-    /// the factory's declarations, folds their `max_bundle_size` with its
-    /// own configured cap, and builds the CLA against those
-    /// [`Terms`](cla::Terms); [`Cla::on_register`](cla::Cla::on_register)
-    /// then receives the same cap. A duplicate name is returned by
-    /// [`build()`](Self::build) as [`Error::Cla`].
+    /// `Tcpclv4`, or a [`Prebuilt`](cla::Prebuilt). A duplicate name is
+    /// returned by [`build()`](Self::build) as [`Error::Cla`].
     pub fn cla<F: Factory + 'static>(
         mut self,
         name: impl Into<String>,

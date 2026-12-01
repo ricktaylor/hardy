@@ -8,8 +8,7 @@ use crate::{
     Arc,
     builder::BpaBuilder,
     cla::{
-        self, Cla, ClaInit, Registration, factory::BoxFactory as ClaBoxFactory,
-        registry::ClaRegistry,
+        self, Cla, ClaInit, Prebuilt, factory::BoxFactory as ClaBoxFactory, registry::ClaRegistry,
     },
     dispatcher::Dispatcher,
     node_ids::NodeIds,
@@ -379,7 +378,7 @@ impl BpaRegistration for Bpa {
         policy: Option<Arc<dyn FlowControllerFactory>>,
         init: ClaInit,
     ) -> cla::Result<Vec<NodeId>> {
-        let factory = ClaBoxFactory::new(Registration::new(cla, init));
+        let factory = ClaBoxFactory::new(Prebuilt::new(cla, init));
         self.cla_registry
             .register(name, factory, &self.dispatcher, policy)
             .await
