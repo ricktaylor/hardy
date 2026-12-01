@@ -736,7 +736,7 @@ mod test {
     fn duration_zero() {
         let input = "ipn:2.*.* via ipn:2.1.0 cron \"0 8 * * *\" duration 0m";
         let (message, column) = only_error(input);
-        assert_eq!(message, value::ValueError::ZeroDuration.to_string());
+        assert_eq!(message, value::ValueError::DurationZero.to_string());
         assert_eq!(column, column_of(input, "0m"));
     }
 
