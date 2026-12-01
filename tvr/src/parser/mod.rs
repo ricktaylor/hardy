@@ -1219,4 +1219,17 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         let first = errors[0].lines().next().unwrap();
         assert_eq!(first, "line 1: found '\r' expected something else, or '\"'");
     }
+
+    #[test]
+    fn a_diagnostic_renders_as_three_lines() {
+        let input = "ipn:2.*.* via ipn:2.1.0 start 2026-03-27T08:00:00Z end 2026-03-27T09:30:00Z bandwidth 10X priority 1";
+        assert_eq!(
+            parse_contacts(input).unwrap_err(),
+            [concat!(
+                "line 1: invalid bandwidth: not a number with an optional SI suffix\n",
+                "  ...art 2026-03-27T08:00:00Z end 2026-03-27T09:30:00Z bandwidth 10X priority 1\n",
+                "                                                                 ^",
+            )]
+        );
+    }
 }
