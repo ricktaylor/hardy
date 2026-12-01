@@ -4,7 +4,7 @@ use super::*;
 use hardy_bpv7::bundle::Id;
 use thiserror::Error;
 
-pub use self::factory::{Context, Factory, Registration, Terms};
+pub use self::factory::{Context, Factory, Prebuilt, Terms};
 pub use crate::stream::Segment;
 
 pub(crate) mod factory;

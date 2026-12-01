@@ -5940,7 +5940,7 @@ async fn configured_endpoints_activate_at_start() {
     let bpa = Bpa::builder()
         .cla(
             "probe",
-            cla::Registration::new(probe.clone(), cla::ClaInit::default()),
+            cla::Prebuilt::new(probe.clone(), cla::ClaInit::default()),
             None,
         )
         .build()

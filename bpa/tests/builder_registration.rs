@@ -10,7 +10,7 @@ use hardy_bpa::{
     async_trait,
     bpa::{Bpa, BpaRegistration},
     builder::Error,
-    cla::{self, Cla, ClaAddress, ClaInit, Context, Factory, Registration, Terms},
+    cla::{self, Cla, ClaAddress, ClaInit, Context, Factory, Prebuilt, Terms},
     node_ids::NodeIds,
     routing::{self, AgentContext, AgentFactory, RouteAction, RoutingAgent, RoutingSink},
     services::{
@@ -332,15 +332,12 @@ async fn context_sink_reaches_the_registration() {
     );
 }
 
-// An already-built CLA is a factory through Registration: its declarations
-// are folded the same way and reach on_register.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn registration_is_a_factory_for_a_built_cla() {
+async fn a_prebuilt_cla_registers_with_its_declarations() {
     let (cap_tx, cap_rx) = flume::bounded(1);
-    let registration =
-        Registration::new(RecordingCla::new(cap_tx), declaring(NonZeroU64::new(4096)));
+    let prebuilt = Prebuilt::new(RecordingCla::new(cap_tx), declaring(NonZeroU64::new(4096)));
     let bpa = Bpa::builder()
-        .cla("built", registration, None)
+        .cla("built", prebuilt, None)
         .build()
         .await
         .unwrap();
@@ -381,8 +378,8 @@ async fn refused_terms_leave_the_name_free() {
 #[tokio::test]
 async fn duplicate_cla_name_is_an_error_not_a_panic() {
     let (cap_tx, _) = flume::bounded(2);
-    let first = Registration::new(RecordingCla::new(cap_tx.clone()), ClaInit::default());
-    let second = Registration::new(RecordingCla::new(cap_tx), ClaInit::default());
+    let first = Prebuilt::new(RecordingCla::new(cap_tx.clone()), ClaInit::default());
+    let second = Prebuilt::new(RecordingCla::new(cap_tx), ClaInit::default());
     let Err(err) = Bpa::builder()
         .cla("same", first, None)
         .cla("same", second, None)
