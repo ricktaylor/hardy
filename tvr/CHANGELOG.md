@@ -11,7 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - A watched contact plan that is deleted, or fails to read or parse, on reload keeps the current contacts. Previously the error became an empty plan, so one bad edit withdrew every contact, and so did a file absent for longer than the watcher's debounce. Emptying the file withdraws every contact. A plan missing at startup is logged as a warning, not an error.
-- An edit that only names the default priority on a contact, or drops it, no longer withdraws and re-adds the contact's route.
+- An edit that only names the default priority on a contact, or drops it, no longer withdraws and re-adds the contact's route, and a reload that finds the scheduler stopped is not counted as a success.
 
 ## [0.2.0]
 

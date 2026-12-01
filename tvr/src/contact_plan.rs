@@ -4,7 +4,7 @@ use std::{
 };
 
 use thiserror::Error;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{contacts::Contact, parser, scheduler::SchedulerHandle};
 
@@ -82,12 +82,14 @@ pub async fn reload(
         }
     };
 
-    if let Some(result) = scheduler.replace_contacts(source, contacts, priority).await {
-        info!(
-            "Contact plan loaded: {} added, {} removed, {} unchanged",
-            result.added, result.removed, result.unchanged
-        );
-    }
+    let Some(result) = scheduler.replace_contacts(source, contacts, priority).await else {
+        debug!("Contact plan not applied: the scheduler has stopped");
+        return;
+    };
+    info!(
+        "Contact plan loaded: {} added, {} removed, {} unchanged",
+        result.added, result.removed, result.unchanged
+    );
     if load == Load::Reload {
         metrics::counter!("tvr_file_reloads", "outcome" => "success").increment(1);
     }
