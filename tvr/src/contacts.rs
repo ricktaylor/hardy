@@ -1,8 +1,12 @@
-use crate::scheduler::SchedulerHandle;
+use std::{sync::Arc, time::Duration};
+
 use hardy_bpa::routing::{RouteAction, RoutingAgent, RoutingSink};
 use hardy_bpv7::eid::NodeId;
-use std::sync::Arc;
+use thiserror::Error;
+use time::OffsetDateTime;
 use tracing::{debug, info};
+
+use crate::{cron::CronExpr, scheduler::SchedulerHandle};
 
 // A scheduled contact — the canonical internal representation used by
 // both the file parser and gRPC session service.
@@ -30,16 +34,78 @@ pub enum Schedule {
 
     // Active during a single time window.
     OneShot {
-        start: Option<time::OffsetDateTime>,
-        end: Option<time::OffsetDateTime>,
+        start: Option<OffsetDateTime>,
+        end: Option<OffsetDateTime>,
     },
 
     // Recurring via cron expression.
     Recurring {
-        cron: crate::cron::CronExpr,
-        duration: std::time::Duration,
-        until: Option<time::OffsetDateTime>,
+        cron: CronExpr,
+        duration: Duration,
+        until: Option<OffsetDateTime>,
     },
+}
+
+// The schedule fields a contact gives, before they are checked against each
+// other.
+#[derive(Debug, Default)]
+pub struct ScheduleFields {
+    pub start: Option<OffsetDateTime>,
+    pub end: Option<OffsetDateTime>,
+    pub cron: Option<CronExpr>,
+    pub duration: Option<Duration>,
+    pub until: Option<OffsetDateTime>,
+}
+
+// Why a contact's schedule fields do not form a schedule.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ScheduleError {
+    #[error("cannot mix one-shot (start/end) and recurring (cron/duration) fields")]
+    MixedOneShotAndRecurring,
+
+    #[error("'cron' requires a 'duration' field")]
+    CronWithoutDuration,
+
+    #[error("'duration' requires a 'cron' field")]
+    DurationWithoutCron,
+
+    #[error("'until' requires a 'cron' field")]
+    UntilWithoutCron,
+
+    #[error("'end' must be after 'start'")]
+    EndBeforeStart,
+}
+
+impl TryFrom<ScheduleFields> for Schedule {
+    type Error = ScheduleError;
+
+    fn try_from(fields: ScheduleFields) -> Result<Self, ScheduleError> {
+        let ScheduleFields {
+            start,
+            end,
+            cron,
+            duration,
+            until,
+        } = fields;
+        match (start, end, cron, duration, until) {
+            (None, None, None, None, None) => Ok(Self::Permanent),
+            (None, None, Some(cron), Some(duration), until) => Ok(Self::Recurring {
+                cron,
+                duration,
+                until,
+            }),
+            (None, None, Some(_), None, _) => Err(ScheduleError::CronWithoutDuration),
+            (None, None, None, Some(_), _) => Err(ScheduleError::DurationWithoutCron),
+            // Before the one-shot arms, so `start` with `until` names the
+            // rule it breaks rather than a mix the user never wrote
+            (_, _, None, None, Some(_)) => Err(ScheduleError::UntilWithoutCron),
+            (Some(start), Some(end), None, None, None) if end <= start => {
+                Err(ScheduleError::EndBeforeStart)
+            }
+            (start, end, None, None, None) => Ok(Self::OneShot { start, end }),
+            _ => Err(ScheduleError::MixedOneShotAndRecurring),
+        }
+    }
 }
 
 // The TVR routing agent. Manages the RIB and projects active contacts
@@ -97,5 +163,105 @@ impl RoutingAgent for TvrAgent {
 
     async fn on_unregister(&self) {
         debug!("TVR agent unregistered");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(seconds: i64) -> Option<OffsetDateTime> {
+        Some(OffsetDateTime::from_unix_timestamp(seconds).unwrap())
+    }
+
+    fn cron() -> Option<CronExpr> {
+        Some(CronExpr::parse("0 8 * * *").unwrap())
+    }
+
+    const HOUR: Option<Duration> = Some(Duration::from_secs(3600));
+
+    #[test]
+    fn schedule_rules() {
+        assert_eq!(
+            Schedule::try_from(ScheduleFields::default()),
+            Ok(Schedule::Permanent)
+        );
+        assert_eq!(
+            Schedule::try_from(ScheduleFields {
+                cron: cron(),
+                ..Default::default()
+            }),
+            Err(ScheduleError::CronWithoutDuration)
+        );
+        assert_eq!(
+            Schedule::try_from(ScheduleFields {
+                duration: HOUR,
+                ..Default::default()
+            }),
+            Err(ScheduleError::DurationWithoutCron)
+        );
+        assert_eq!(
+            Schedule::try_from(ScheduleFields {
+                until: at(2000),
+                ..Default::default()
+            }),
+            Err(ScheduleError::UntilWithoutCron)
+        );
+        assert_eq!(
+            Schedule::try_from(ScheduleFields {
+                start: at(1000),
+                until: at(2000),
+                ..Default::default()
+            }),
+            Err(ScheduleError::UntilWithoutCron)
+        );
+        assert_eq!(
+            Schedule::try_from(ScheduleFields {
+                end: at(1000),
+                until: at(2000),
+                ..Default::default()
+            }),
+            Err(ScheduleError::UntilWithoutCron)
+        );
+        assert_eq!(
+            Schedule::try_from(ScheduleFields {
+                start: at(2000),
+                end: at(1000),
+                ..Default::default()
+            }),
+            Err(ScheduleError::EndBeforeStart)
+        );
+        assert_eq!(
+            Schedule::try_from(ScheduleFields {
+                start: at(1000),
+                cron: cron(),
+                duration: HOUR,
+                ..Default::default()
+            }),
+            Err(ScheduleError::MixedOneShotAndRecurring)
+        );
+    }
+
+    #[test]
+    fn schedules_that_keep_the_rules() {
+        assert_eq!(
+            Schedule::try_from(ScheduleFields {
+                start: at(1000),
+                end: at(2000),
+                ..Default::default()
+            }),
+            Ok(Schedule::OneShot {
+                start: at(1000),
+                end: at(2000)
+            })
+        );
+        assert!(matches!(
+            Schedule::try_from(ScheduleFields {
+                cron: cron(),
+                duration: HOUR,
+                ..Default::default()
+            }),
+            Ok(Schedule::Recurring { until: None, .. })
+        ));
     }
 }
