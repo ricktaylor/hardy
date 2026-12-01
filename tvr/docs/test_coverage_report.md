@@ -16,7 +16,7 @@ All functional areas verified (7 pass). The TVR crate implements REQ-6 (Time-Var
 | **—** | Cron parsing, matching, next/prev, display | Pass | `cron.rs::every_minute` .. `cron.rs::display_preserves_shortcut` (43 tests) | 6.1 |
 | **—** | Contact plan parser (actions, schedules, link properties, file format) | Pass | `parser.rs::simple_via` .. `parser.rs::multiline_error_shows_correct_line` (42 tests) | 6.2 |
 | **—** | Scheduler (permanent, one-shot, recurring, ordering, diffing, isolation, refcounting) | Pass | `scheduler.rs::permanent_activates_immediately` .. `scheduler.rs::remove_matches_by_content` (18 tests) | 6.3 |
-| **—** | Contact plan reload (a missing or bad file keeps contacts, an empty file withdraws) | Pass | `contact_plan.rs::a_reload_that_fails_to_parse_keeps_the_contacts` .. `contact_plan.rs::a_plan_that_fails_to_parse_at_startup_installs_nothing` (6 tests) | 6.6 |
+| **—** | Contact plan reload (a missing or bad file keeps contacts, an empty file withdraws) | Pass | `contact_plan.rs::a_reload_that_fails_to_parse_keeps_the_contacts` .. `contact_plan.rs::a_plan_that_fails_to_parse_at_startup_installs_nothing` (7 tests) | 6.6 |
 | **—** | Proto conversion (timestamps, durations, contacts) | Pass | `server.rs::timestamp_valid_utc` .. `server.rs::contact_with_link_properties` (24 tests) | 6.4 |
 | **—** | gRPC session lifecycle | Pass | `test_tvr.sh` TEST 5..10 (6 of 12 scenarios; 3 deferred, 1 unit-covered, 1 implicit, 1 untestable) | 6.5 |
 | **—** | System integration (file → BPA → ping) | Pass | `test_tvr.sh` TEST 1..4 | 6.6 |
@@ -141,7 +141,7 @@ All functional areas verified (7 pass). The TVR crate implements REQ-6 (Time-Var
 | `refcount_dedup_same_route` | 3.21 | Route deduplication |
 | `remove_matches_by_content` | 3.21 | Content-based matching |
 
-### Contact Plan Reload (`src/contact_plan.rs` — 6 tests)
+### Contact Plan Reload (`src/contact_plan.rs` — 7 tests)
 
 | Test Function | Plan Ref | Scope |
 | :--- | :--- | :--- |
@@ -149,6 +149,7 @@ All functional areas verified (7 pass). The TVR crate implements REQ-6 (Time-Var
 | `a_reload_that_fails_to_read_keeps_the_contacts` | 3.26 | Read error keeps contacts |
 | `a_deleted_plan_keeps_the_contacts` | 3.26 | Deletion keeps contacts |
 | `an_empty_plan_withdraws_the_contacts` | 3.26 | An empty plan withdraws contacts |
+| `naming_the_default_priority_leaves_the_contact_installed` | 3.26 | Naming the default priority changes nothing |
 | `a_missing_plan_at_startup_installs_nothing` | 3.26 | A missing plan at startup installs nothing |
 | `a_plan_that_fails_to_parse_at_startup_installs_nothing` | 3.26 | A parse error at startup installs nothing |
 
@@ -201,9 +202,9 @@ All functional areas verified (7 pass). The TVR crate implements REQ-6 (Time-Var
 | COMP 3 | gRPC session lifecycle | 12 | 6 | Partial (6 via grpcurl; 3 deferred, 1 unit-covered, 1 implicit, 1 untestable) |
 | UTP 3.25 | Configuration loading | 13 | 13 | Complete |
 | UTP 3.12 | Duration values (`src/duration.rs`) | 4 | 4 | Complete |
-| UTP 3.26 | Contact plan reload | 6 | 6 | Complete |
+| UTP 3.26 | Contact plan reload | 7 | 7 | Complete |
 | COMP 4 | System integration (test_tvr.sh) | 4 | 4 | Complete |
-| | **Total** | **166** | **160** | **96%** |
+| | **Total** | **167** | **161** | **96%** |
 
 ### System & Component Integration Tests
 
@@ -271,4 +272,4 @@ Six of twelve gRPC session scenarios are tested via `grpcurl` in `test_tvr.sh`. 
 
 ## 6. Conclusion
 
-The TVR crate has comprehensive test coverage: cron engine (43 tests), contact plan parser (42 tests), scheduler (18 tests), proto conversion (24 tests), configuration loading (13 tests), contact plan reload (6 tests) and duration values (4 tests) are all fully covered at the unit level. The gRPC session protocol is verified by 6 `grpcurl`-based component tests covering open, add, close cleanup, duplicate name rejection, missing open, and name reuse. System integration is verified by 4 end-to-end tests using `bp ping`. Overall coverage is 160/166 scenarios (96%), 78.1% line coverage, with only 3 low-risk deferred gRPC scenarios remaining.
+The TVR crate has comprehensive test coverage: cron engine (43 tests), contact plan parser (42 tests), scheduler (18 tests), proto conversion (24 tests), configuration loading (13 tests), contact plan reload (7 tests) and duration values (4 tests) are all fully covered at the unit level. The gRPC session protocol is verified by 6 `grpcurl`-based component tests covering open, add, close cleanup, duplicate name rejection, missing open, and name reuse. System integration is verified by 4 end-to-end tests using `bp ping`. Overall coverage is 161/167 scenarios (96%), 78.1% line coverage, with only 3 low-risk deferred gRPC scenarios remaining.

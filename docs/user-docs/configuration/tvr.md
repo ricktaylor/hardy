@@ -117,9 +117,7 @@ EOF
 
 Unless `watch` is `none`, hardy-tvr monitors the contact plan file for changes, with a 1-second debounce window. A contact plan missing at startup installs no contacts.
 
-- **File modified**: re-parse and compute diff — new contacts are
-  scheduled, removed contacts are withdrawn, unchanged contacts are
-  unaffected.
+- **File modified**: re-parse and compute the difference. New contacts are scheduled, removed contacts are withdrawn, and unchanged contacts are left alone. A contact that names the default priority is the same contact as one that leaves it out.
 - **File deleted, unreadable or unparseable**: logged, existing contacts kept.
 - **File emptied**: all contacts from the file source are withdrawn.
 

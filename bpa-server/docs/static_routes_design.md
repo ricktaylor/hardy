@@ -89,6 +89,7 @@ Errors in the routes file don't crash the server:
 - Read or parse error at startup: log an error and install no routes.
 - Read or parse error on a reload: log an error and keep the routes already installed.
 - Empty file: withdraws every route this protocol installed.
+- A route's priority is resolved against the configured default when the file is loaded, so a route that names the default priority and one that leaves it out are the same route, and an edit from one to the other changes nothing.
 
 ## Future Work
 

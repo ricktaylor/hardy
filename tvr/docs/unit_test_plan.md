@@ -353,6 +353,7 @@ Additional validation tests cover: missing config file → error, invalid log le
 | **Read Error Keeps Contacts** | Reload a plan that cannot be read. | `src/contact_plan.rs` | Installed contact, then non-UTF-8 bytes | No route withdrawn. |
 | **Deleted Plan Keeps Contacts** | Reload after the file is deleted. | `src/contact_plan.rs` | Installed contact, then file removed | No route withdrawn. |
 | **Empty Plan Withdraws** | Reload an empty file. | `src/contact_plan.rs` | Installed contact, then an empty file | Route withdrawn; restoring the file re-installs it. |
+| **Default Priority Named** | Reload a plan that names the default priority the contact used. | `src/contact_plan.rs` | Installed contact, then the same contact with `priority` set to the default | No route withdrawn or re-added. |
 | **Missing Plan At Startup** | Load at startup with no file. | `src/contact_plan.rs` | No file | No route installed. |
 | **Parse Error At Startup** | Load at startup a plan that fails to parse. | `src/contact_plan.rs` | `via Broken` | No route installed. |
 

@@ -101,6 +101,7 @@ async fn reload_routes(
     let Some(new_routes) = load_routes(routes_file, load).await else {
         return;
     };
+    let new_routes = with_resolved_priority(new_routes, priority);
 
     let (to_remove, to_add) = {
         let routes = routes.lock().unwrap();
@@ -116,8 +117,8 @@ async fn reload_routes(
         (to_remove, to_add)
     };
 
-    withdraw_routes(sink, &to_remove, priority).await;
-    let accepted = install_routes(sink, to_add, priority).await;
+    withdraw_routes(sink, &to_remove).await;
+    let accepted = install_routes(sink, to_add).await;
 
     let mut routes = routes.lock().unwrap();
     routes.retain(|r| !to_remove.contains(r));
@@ -150,10 +151,24 @@ async fn load_routes(routes_file: &Path, load: Load) -> Option<Vec<StaticRoute>>
     }
 }
 
+// Resolves each route's priority against the agent's default as the file is
+// loaded, so a route that names the default and one that leaves it out
+// compare equal, and an edit from one to the other changes nothing.
+fn with_resolved_priority(routes: Vec<StaticRoute>, priority: u32) -> Vec<StaticRoute> {
+    routes
+        .into_iter()
+        .map(|r| StaticRoute {
+            priority: Some(r.priority.unwrap_or(priority)),
+            ..r
+        })
+        .collect()
+}
+
 // Withdraws `routes` from the RIB.
-async fn withdraw_routes(sink: &dyn RoutingSink, routes: &[StaticRoute], priority: u32) {
+async fn withdraw_routes(sink: &dyn RoutingSink, routes: &[StaticRoute]) {
     for r in routes {
-        sink.remove_route(&r.pattern, &r.action, r.priority.unwrap_or(priority))
+        let priority = r.priority.expect("priorities are resolved at load");
+        sink.remove_route(&r.pattern, &r.action, priority)
             .await
             .ok();
     }
@@ -162,19 +177,12 @@ async fn withdraw_routes(sink: &dyn RoutingSink, routes: &[StaticRoute], priorit
 // Installs `routes` in the RIB, returning those accepted. A rejected route
 // stays out of the tracked set, so each reload tries it again and warns
 // again, instead of treating a route the RIB refused as installed.
-async fn install_routes(
-    sink: &dyn RoutingSink,
-    routes: Vec<StaticRoute>,
-    priority: u32,
-) -> Vec<StaticRoute> {
+async fn install_routes(sink: &dyn RoutingSink, routes: Vec<StaticRoute>) -> Vec<StaticRoute> {
     let mut accepted = Vec::new();
     for r in routes {
+        let priority = r.priority.expect("priorities are resolved at load");
         match sink
-            .add_route(
-                r.pattern.clone(),
-                r.action.clone(),
-                r.priority.unwrap_or(priority),
-            )
+            .add_route(r.pattern.clone(), r.action.clone(), priority)
             .await
         {
             Ok(_) => accepted.push(r),
@@ -223,7 +231,9 @@ mod tests {
 
     use super::*;
 
-    const PRIORITY: u32 = 100;
+    // The agent's configured priority: not the built-in default, so a test
+    // can tell which of the two a route was installed at.
+    const PRIORITY: u32 = 7;
     const ROUTES: &str = "ipn:2.*.* via ipn:2.1.0\n";
 
     #[derive(Debug, PartialEq, Eq)]
@@ -270,12 +280,16 @@ mod tests {
         }
     }
 
-    fn add() -> Call {
+    fn add_at(priority: u32) -> Call {
         Call::Add(
             "ipn:2.*.*".parse().unwrap(),
             RouteAction::Via("ipn:2.1.0".parse().unwrap()),
-            PRIORITY,
+            priority,
         )
+    }
+
+    fn add() -> Call {
+        add_at(PRIORITY)
     }
 
     fn remove() -> Call {
@@ -396,5 +410,30 @@ mod tests {
 
         assert_eq!(fixture.calls(), vec![]);
         assert!(fixture.routes.into_inner().unwrap().is_empty());
+    }
+
+    // Naming the default priority, or leaving it out, is the same route:
+    // an edit from one to the other withdraws and re-adds nothing.
+    #[tokio::test]
+    async fn naming_the_default_priority_leaves_the_route_installed() {
+        let fixture = Fixture::installed().await;
+
+        fs::write(
+            &fixture.path,
+            format!("ipn:2.*.* via ipn:2.1.0 priority {PRIORITY}\n"),
+        )
+        .unwrap();
+        fixture.reload().await;
+
+        assert_eq!(fixture.restore().await, vec![add()]);
+    }
+
+    #[tokio::test]
+    async fn a_route_with_its_own_priority_is_installed_at_it() {
+        let fixture = Fixture::with_file("ipn:2.*.* via ipn:2.1.0 priority 3\n");
+
+        fixture.load(Load::Startup).await;
+
+        assert_eq!(fixture.calls(), vec![add_at(3)]);
     }
 }

@@ -27,7 +27,7 @@
 
 ## 2. Test Inventory
 
-### Unit Tests (79 tests)
+### Unit Tests (81 tests)
 
 The tables below list 59 of them by name. The configuration table predates 11 of the 34 configuration tests, and still names three that have since been renamed or removed.
 
@@ -71,9 +71,9 @@ The `PatternKeySource` resolution logic: EID pattern matching (wildcard, specifi
 
 Parser tests for the static routes file format: via/drop/reflect actions, priority, comments, blank lines, CRLF, multi-line, error messages.
 
-#### Static Routes Reload (`static_routes/agent.rs` — 6 tests)
+#### Static Routes Reload (`static_routes/agent.rs` — 8 tests)
 
-`reload_routes` through a recording `RoutingSink`: a routes file that is deleted, or fails to parse or to read, keeps the installed routes (no `remove_route`); an empty file withdraws them; a file missing or failing to parse at startup installs nothing.
+`reload_routes` through a recording `RoutingSink`: a routes file that is deleted, or fails to parse or to read, keeps the installed routes (no `remove_route`); an empty file withdraws them; a file missing or failing to parse at startup installs nothing. A route that names the default priority is the same route as one that leaves it out, and a route with its own priority is installed at it.
 
 #### Static Routes Integration (`tests/test_static_routes.sh` — 7 tests)
 
@@ -101,7 +101,7 @@ Lifecycle scenarios (startup, registration, shutdown) are exercised by:
 | Configuration (CFG-01..06) | Defaults, parsing, env, validation, storage, CLA | 6 | 6 | Complete (34 tests) |
 | BPSec key configuration & resolution | Config validation + `PatternKeySource` | — | 24 | Complete |
 | Static routes parser | Parser unit tests | — | 15 | Complete |
-| Static routes reload | A missing or bad file keeps routes; an empty file withdraws | — | 6 | Complete |
+| Static routes reload | A missing or bad file keeps routes; an empty file withdraws | — | 8 | Complete |
 | Lifecycle (SYS-01..03) | Startup, registration, shutdown | 3 | 3 | Exercised by interop + CI (implicit) |
 | Lifecycle (SYS-04) | Crash recovery | — | — | Delegated to bpa + storage harness |
 | Lifecycle (SYS-05) | Config reload (static routes) | 1 | 1 | Complete (`test_static_routes.sh`, 7 tests) |
@@ -123,7 +123,7 @@ lcov --summary lcov.info
   functions..: 72.0% (134 of 186 functions)
 ```
 
-Unit tests (79) exercise configuration loading and validation, BPSec key configuration and resolution, and static routes parsing and reload.
+Unit tests (81) exercise configuration loading and validation, BPSec key configuration and resolution, and static routes parsing and reload.
 
 ## 5. Key Gaps
 
@@ -133,4 +133,4 @@ Unit tests (79) exercise configuration loading and validation, BPSec key configu
 
 ## 6. Conclusion
 
-79 unit tests cover configuration loading (34 tests across YAML, TOML, JSON, env overrides, validation, and error handling), BPSec key configuration and pattern-based key resolution (24 tests), static routes parsing (15 tests), and static routes reload (6 tests). All 6 configuration test scenarios (CFG-01..06) from the test plan are covered. Lifecycle scenarios (startup, registration, shutdown) are verified implicitly by interop and CI tests. 27 of 37 planned scenarios implemented (73%). Crash recovery (SYS-04) is delegated to the bpa and storage harness. OTEL export (OTEL-01..03) is delegated to the hardy-otel crate — all binaries use the same `hardy_otel::init()`. Remaining gap is performance — Full Activity scope.
+81 unit tests cover configuration loading (34 tests across YAML, TOML, JSON, env overrides, validation, and error handling), BPSec key configuration and pattern-based key resolution (24 tests), static routes parsing (15 tests), and static routes reload (8 tests). All 6 configuration test scenarios (CFG-01..06) from the test plan are covered. Lifecycle scenarios (startup, registration, shutdown) are verified implicitly by interop and CI tests. 27 of 37 planned scenarios implemented (73%). Crash recovery (SYS-04) is delegated to the bpa and storage harness. OTEL export (OTEL-01..03) is delegated to the hardy-otel crate — all binaries use the same `hardy_otel::init()`. Remaining gap is performance — Full Activity scope.

@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - A watched static-routes file that is deleted, or fails to read or parse, on reload keeps the installed routes. Previously the error became an empty route list, so one bad edit withdrew every static route, operator `drop` routes included, and so did a file absent for longer than the watcher's debounce. Emptying the file withdraws every route. A file missing at startup is logged as a warning, not an error.
+- An edit that only names the default priority on a static route, or drops it, no longer withdraws and re-adds the route.
 
 ## [0.2.0]
 

@@ -62,7 +62,7 @@ pub async fn reload(
 ) {
     info!("Loading contact plan from '{}'", path.display());
     let contacts = match (self::load(path).await, load) {
-        (Ok(contacts), _) => contacts,
+        (Ok(contacts), _) => with_resolved_priority(contacts, priority),
         (Err(e @ LoadError::NotFound(_)), Load::Startup) => {
             warn!("No contacts installed: {e}");
             return;
@@ -91,6 +91,19 @@ pub async fn reload(
     if load == Load::Reload {
         metrics::counter!("tvr_file_reloads", "outcome" => "success").increment(1);
     }
+}
+
+// Resolves each contact's priority against the default as the plan is
+// loaded, so a contact that names the default and one that leaves it out
+// compare equal, and an edit from one to the other changes nothing.
+fn with_resolved_priority(contacts: Vec<Contact>, priority: u32) -> Vec<Contact> {
+    contacts
+        .into_iter()
+        .map(|c| Contact {
+            priority: Some(c.priority.unwrap_or(priority)),
+            ..c
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -274,6 +287,22 @@ mod tests {
         fixture.reload().await;
 
         assert_eq!(fixture.restore().await, vec![add(), remove(), add()]);
+    }
+
+    // Naming the default priority, or leaving it out, is the same contact:
+    // an edit from one to the other withdraws and re-adds nothing.
+    #[tokio::test]
+    async fn naming_the_default_priority_leaves_the_contact_installed() {
+        let fixture = Fixture::installed().await;
+
+        fs::write(
+            &fixture.path,
+            format!("ipn:2.*.* via ipn:2.1.0 priority {PRIORITY}\n"),
+        )
+        .unwrap();
+        fixture.reload().await;
+
+        assert_eq!(fixture.restore().await, vec![add()]);
     }
 
     #[tokio::test]
