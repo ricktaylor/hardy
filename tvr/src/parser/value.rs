@@ -10,10 +10,9 @@ use crate::{
     duration::{DurationError, parse_duration},
 };
 
-// Why a contact-plan field value was refused. Each message names the
-// field, so the diagnostic says which value on the line is wrong; the
-// cause is kept as the error's source. None repeats the token: the caret
-// already points at it, and a token can be any length.
+// Each message names the field, so the diagnostic says which value on the
+// line is wrong. None repeats the token: the caret already points at it, and
+// a token can be any length.
 #[derive(Debug, Error)]
 pub enum ValueError {
     #[error("invalid EID pattern: {}", first_line(.0))]
@@ -57,9 +56,8 @@ pub enum ValueError {
 // message can quote the token, and the token can be any length.
 const EID_MESSAGE_CHARS: usize = 80;
 
-// The first line of an error's text, cut to `EID_MESSAGE_CHARS`. An EID
-// parser's error renders its own caret under the token on the lines after;
-// the diagnostic draws its own.
+// An EID parser's error renders its own caret under the token on the lines
+// after the first; the diagnostic draws its own.
 fn first_line(e: &impl ToString) -> String {
     let text = e.to_string();
     let line = text.lines().next().unwrap_or_default().trim_end();
@@ -69,7 +67,6 @@ fn first_line(e: &impl ToString) -> String {
     }
 }
 
-// Why a bandwidth value was refused.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum BandwidthError {
     #[error("not a number with an optional SI suffix")]
@@ -120,7 +117,7 @@ pub fn bandwidth(token: &str) -> Result<u64, ValueError> {
     parse_bandwidth(token).map_err(ValueError::Bandwidth)
 }
 
-// A one-way delay in microseconds.
+// In microseconds.
 pub fn delay(token: &str) -> Result<u32, ValueError> {
     let us = parse_duration(token)
         .map_err(ValueError::Delay)?
@@ -142,10 +139,8 @@ const BANDWIDTH_UNITS: [(&str, u64); 9] = [
     ("K", 1_000),
 ];
 
-// Parse a bandwidth value in bits per second, with an optional SI suffix.
-//
-// Accepts: `10G`, `256K`, `1M`, `9600` (bare = bps), and the same with `bps`
-// (`256Kbps`). Suffixes are case-insensitive.
+// Bits per second, with an optional SI suffix in any case, with or without
+// `bps`: `10G`, `256Kbps`, `9600`.
 fn parse_bandwidth(s: &str) -> Result<u64, BandwidthError> {
     let upper = s.to_ascii_uppercase();
     let (number, multiplier) = BANDWIDTH_UNITS
@@ -161,7 +156,6 @@ fn parse_bandwidth(s: &str) -> Result<u64, BandwidthError> {
 mod tests {
     use super::*;
 
-    // Each refused value maps to the variant naming its field.
     #[test]
     fn refused_values_name_their_field() {
         assert!(matches!(
@@ -192,7 +186,6 @@ mod tests {
         ));
     }
 
-    // A non-UTC timestamp is accepted and converted to UTC.
     #[test]
     fn timestamps_convert_to_utc() {
         let dt = timestamp("2026-03-27T10:00:00+02:00").unwrap();
