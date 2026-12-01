@@ -189,12 +189,10 @@ pub enum LoadError {
     #[error("'{0}' not found")]
     NotFound(PathBuf),
 
-    #[error("failed to read '{path}': {source}")]
-    Io {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
+    // The cause is in the message, which is what the logs print, so it is
+    // not also a `#[source]`, which would print it twice in a chain.
+    #[error("failed to read '{path}': {error}")]
+    Io { path: PathBuf, error: io::Error },
 
     #[error("failed to parse '{path}':\n{errors}")]
     Parse { path: PathBuf, errors: String },
@@ -205,11 +203,11 @@ pub enum LoadError {
 pub async fn load_routes(routes_file: &Path) -> Result<Vec<StaticRoute>, LoadError> {
     let input = tokio::fs::read_to_string(routes_file)
         .await
-        .map_err(|source| match source.kind() {
+        .map_err(|error| match error.kind() {
             ErrorKind::NotFound => LoadError::NotFound(routes_file.to_path_buf()),
             _ => LoadError::Io {
                 path: routes_file.to_path_buf(),
-                source,
+                error,
             },
         })?;
     routes()
