@@ -116,15 +116,26 @@ pub trait MetadataStorage: Send + Sync {
     /// that set when `remove_unconfirmed()` is called are metadata records
     /// whose corresponding bundle data was lost.
     ///
+    /// A record whose status the backend cannot read, such as one written by
+    /// a newer build, is reset to [`BundleStatus::Waiting`] in storage and
+    /// returned with that status, so the bundle is dispatched again rather
+    /// than lost.
+    ///
     /// Non-persistent backends (e.g. in-memory) have nothing to recover, so
     /// this returns `Ok(None)`.
     async fn confirm_exists(&self, bundle_id: &Id) -> Result<Option<ConfirmResponse>>;
 
     /// Final step of the startup recovery protocol. Removes all metadata
     /// entries that were not confirmed via `confirm_exists()` since the last
-    /// `start_recovery()` call, and pushes the removed bundles to `stream` so
-    /// the BPA can perform any necessary cleanup (e.g. deleting bundle data).
-    /// Stops early if `stream.send` returns `Err(SendError(_))`.
+    /// `start_recovery()` call, and pushes each removed record to `stream` so
+    /// the BPA can count it and send its deletion report. Stops early if
+    /// `stream.send` returns `Err(SendError(_))`.
+    ///
+    /// The deletion report reads only the wire bundle, so a record whose
+    /// status the backend cannot read is pushed with
+    /// [`BundleStatus::Waiting`] standing in for it. A record whose stored
+    /// bundle cannot be read is removed without being pushed: there is
+    /// nothing to report.
     ///
     /// Non-persistent backends should treat this as a no-op.
     async fn remove_unconfirmed(&self, stream: &dyn Sender<Bundle>) -> Result<()>;

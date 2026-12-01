@@ -111,7 +111,7 @@ struct MetadataRow {
     status_fields: status::StatusFields,
 }
 
-/// Like `MetadataRow` but includes `id`. Used by: `confirm_exists`.
+/// Like `MetadataRow` but includes `id`. Used by: `confirm_exists`, `remove_unconfirmed`.
 #[derive(FromRow)]
 struct MetadataRowWithId {
     id: i64,
@@ -164,11 +164,34 @@ impl MetadataRow {
 }
 
 impl MetadataRowWithId {
-    fn decode(self) -> (i64, Option<Bundle>) {
-        (
+    // The record and its status, `None` when this build cannot read the
+    // status; `None` overall, with a warning, when the bundle cannot be read.
+    fn decode_parts(self) -> Option<(i64, Bundle, Option<BundleStatus>)> {
+        let stored = serde_json::from_slice::<StoredBundle>(&self.bundle)
+            .inspect_err(|e| warn!("Record {} has a bundle that cannot be read: {e}", self.id))
+            .ok()?;
+        // Callers replace this status with the stored one when it reads
+        Some((
             self.id,
-            decode_bundle(self.bundle, self.status_fields.into_bundle_status()),
-        )
+            stored.into_bundle(BundleStatus::Waiting),
+            self.status_fields.into_bundle_status(),
+        ))
+    }
+
+    // An orphan as a record for the BPA's deletion report. The report reads
+    // only the wire bundle, so an orphan whose status this build cannot read
+    // is reported with `Waiting` standing in for it. `None` when the bundle
+    // itself cannot be read: there is nothing to report.
+    fn into_orphan(self) -> Option<Bundle> {
+        let (_, mut bundle, status) = self.decode_parts()?;
+        match status {
+            Some(status) => bundle.status = status,
+            None => warn!(
+                "Orphaned record {} has a status this build cannot read; reporting it as Waiting",
+                bundle.id()
+            ),
+        }
+        Some(bundle)
     }
 }
 
@@ -422,12 +445,40 @@ impl storage::MetadataStorage for PostgresStorage {
             return Ok(None);
         };
 
-        let (id, bundle) = r.decode();
-
-        let Some(bundle) = bundle else {
+        let Some((id, bundle, status)) = r.decode_parts() else {
             // Corrupt blob: leave the unconfirmed entry so remove_unconfirmed
             // tombstones the metadata row during recovery cleanup.
             return Ok(None);
+        };
+
+        // The bundle's data is on disk, so a status this build cannot read is
+        // reset to Waiting and the bundle dispatched again, as restart does
+        // with every in-flight status.
+        let status = match status {
+            Some(status) => status,
+            None => {
+                warn!(
+                    "Record {} has a status this build cannot read; resetting it to Waiting",
+                    bundle.id()
+                );
+                sqlx::query(
+                    "UPDATE metadata
+                     SET status      = $2,
+                         peer_id     = NULL,
+                         queue_id    = NULL,
+                         adu_source  = NULL,
+                         adu_ts_ms   = NULL,
+                         adu_ts_seq  = NULL,
+                         service_eid = NULL,
+                         next_hop    = NULL
+                     WHERE id = $1",
+                )
+                .bind(id)
+                .bind(status::BundleStatusKind::Waiting)
+                .execute(&mut *txn)
+                .await?;
+                BundleStatus::Waiting
+            }
         };
 
         sqlx::query("DELETE FROM unconfirmed WHERE id = $1")
@@ -436,7 +487,7 @@ impl storage::MetadataStorage for PostgresStorage {
             .await?;
 
         txn.commit().await?;
-        Ok(Some((bundle.metadata, bundle.status)))
+        Ok(Some((bundle.metadata, status)))
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
@@ -445,14 +496,14 @@ impl storage::MetadataStorage for PostgresStorage {
             // One atomic CTE: delete a batch from unconfirmed, snapshot the bundle blobs,
             // then tombstone the metadata rows. PostgreSQL evaluates all CTEs against the
             // same pre-statement snapshot, so snapshot sees rows that del then removes.
-            let rows = sqlx::query_as::<_, MetadataRow>(
+            let rows = sqlx::query_as::<_, MetadataRowWithId>(
                 "WITH batch AS (
                      DELETE FROM unconfirmed
                      WHERE id IN (SELECT id FROM unconfirmed ORDER BY id LIMIT $1)
                      RETURNING id
                  ),
                  snapshot AS (
-                     SELECT m.bundle, m.status, m.peer_id, m.queue_id,
+                     SELECT m.id, m.bundle, m.status, m.peer_id, m.queue_id,
                             m.adu_source, m.adu_ts_ms, m.adu_ts_seq, m.service_eid, m.next_hop
                      FROM metadata m
                      JOIN batch ON m.id = batch.id
@@ -460,7 +511,7 @@ impl storage::MetadataStorage for PostgresStorage {
                  del AS (
                      DELETE FROM metadata WHERE id IN (SELECT id FROM batch)
                  )
-                 SELECT * FROM snapshot",
+                 SELECT * FROM snapshot ORDER BY id",
             )
             .bind(self.poll_page_size)
             .fetch_all(&self.pool)
@@ -470,10 +521,7 @@ impl storage::MetadataStorage for PostgresStorage {
                 return Ok(());
             }
 
-            for r in rows {
-                let Some(bundle) = r.decode() else {
-                    continue;
-                };
+            for bundle in rows.into_iter().filter_map(MetadataRowWithId::into_orphan) {
                 if stream.send(bundle).await.is_err() {
                     // Consumer closed before the batch was fully delivered.
                     // The CTE already deleted these rows from the DB; log so

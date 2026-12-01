@@ -19,6 +19,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **BREAKING:** the persisted record format changed in `hardy-bpa` (the wire-bundle key rename `bundle` → `bpv7` and the new required `origin` provenance key). Records written by earlier versions no longer deserialize: recovery treats each as corrupt and tombstones it, and the restart re-ingest then discards the orphaned bundle data as duplicates against the permanent `bundles` identity anchor. The schema-checksum validation cannot catch this — the blob inside the schema is unversioned. Wipe the metadata database when upgrading a node with a populated store — restart then re-ingests the bundle store cleanly.
 - **BREAKING:** the serde `Config` struct and the free `new()` function are replaced by `PostgresStorage::builder()`, with the pool defaults owned privately by the builder; config-file schemas belong to the server crates. Timeouts are `Duration`s, `poll_page_size` and `max_connections` are `NonZeroU32` (a zero-connection pool is unrepresentable), and a missing database URL is the dedicated `Error::NoDatabaseUrl`.
 
+### Fixed
+- `remove_unconfirmed` reports an orphan whose status this build cannot read, with `Waiting` standing in for it, since the deletion report reads only the wire bundle. It used to delete the record and skip it, so the bundle was removed without being counted or reported. The orphans of each batch are reported in row order.
+- `confirm_exists` resets a status this build cannot read to `Waiting` and confirms the record, so the bundle is dispatched again. It used to leave the record unconfirmed, so the re-ingest of the bundle's data lost to it as a duplicate, the data was deleted, and the sweep then removed the record unreported.
+
 ## [0.2.0]
 
 ### Changed

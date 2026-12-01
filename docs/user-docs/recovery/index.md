@@ -114,8 +114,8 @@ SQLite uses Write-Ahead Logging (WAL) mode. All writes run on a single writer th
 **Recovery protocol:**
 
 1. `start_recovery()` inserts all active bundle IDs into an `unconfirmed_bundles` table. This uses `INSERT OR IGNORE`, so it is safe to re-run if the process crashes during this step.
-2. `confirm_exists()` is called for each bundle found in the bundle data store. It removes the bundle from the `unconfirmed_bundles` table and returns its metadata.
-3. `remove_unconfirmed()` deletes any remaining entries from `unconfirmed_bundles` in batches. Each batch reads the orphaned records and then tombstones them in one transaction, so a crash mid-batch leaves the batch either untouched or fully removed.
+2. `confirm_exists()` is called for each bundle found in the bundle data store. It removes the bundle from the `unconfirmed_bundles` table and returns its metadata. A bundle whose stored status this version cannot read, such as one written by a newer version, is reset to waiting for a route and dispatched again.
+3. `remove_unconfirmed()` deletes any remaining entries from `unconfirmed_bundles` in batches. Each batch reads the orphaned records and then tombstones them in one transaction, so a crash mid-batch leaves the batch either untouched or fully removed. Every orphan whose bundle can be read is reported to the BPA, which counts it and sends a deletion status report where one was requested; an orphan whose stored bundle cannot be read is removed with a warning.
 
 **What happens if the system crashes during recovery:**
 
@@ -123,7 +123,7 @@ SQLite uses Write-Ahead Logging (WAL) mode. All writes run on a single writer th
 |---|---|---|
 | During `start_recovery()` | Partially populated `unconfirmed_bundles` table | Safe to re-run (`INSERT OR IGNORE`) |
 | During `confirm_exists()` | Some bundles not yet confirmed | They remain in `unconfirmed_bundles` and will be cleaned up in the next cleanup phase |
-| During `remove_unconfirmed()` | The batches already committed are removed. For a batch committed before the BPA was told of its orphans, any deletion reports those orphans would have produced are not sent | The records left unconfirmed are marked again by the next `start_recovery()` and removed then |
+| During `remove_unconfirmed()`, or a shutdown during it | The batches already committed are removed. For a batch committed before the BPA was told of its orphans, any deletion reports those orphans would have produced are not sent | The records left unconfirmed are marked again by the next `start_recovery()` and removed then |
 
 **Operator actions:** None required. You can also use the `--upgrade-store` and `--recover-store` CLI flags to upgrade or repair the SQLite database:
 

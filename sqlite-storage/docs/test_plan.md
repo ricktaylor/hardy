@@ -8,7 +8,7 @@
 | **Requirements Ref** | [REQ-7](../../docs/requirements.md#req-7-support-for-local-filesystem-for-bundle-and-metadata-storage), [LLR 7.2.x](../../docs/requirements.md#sqlite-storage-72) |
 | **Parent Plan** | [`PLAN-STORE-01`](../../tests/storage/docs/test_plan.md) |
 | **Test Suite ID** | PLAN-SQLITE-01 |
-| **Version** | 1.7 |
+| **Version** | 1.8 |
 
 ## 1. Introduction
 
@@ -65,8 +65,9 @@ Persistence across restart (META-05) is explicitly tested — the harness insert
 | **SQL-24** | **Retry of a failure that may clear** | `retry.rs`, `writer.rs` | 1. Run steps that fail with a full disk until it clears, keep failing with a full disk, and fail with corruption.<br>2. Classify a full disk, a shortage of memory, a file that cannot be opened, I/O errors, a failed sync, a lock held by another connection, a protocol failure, a read-only database, corruption and a constraint violation.<br>3. Queue three writes, one failing once with an I/O error. | A recoverable failure is retried until it clears or the budget is spent; an unrecoverable one runs once. Only a full disk, a shortage of memory, a file that cannot be opened and non-sync I/O errors are recoverable. The batch runs again and every write takes effect once, each caller getting its own result. |
 | **SQL-25** | **Unconfirmed sweep past a dead batch** | `storage.rs` | 1. Insert a full claim batch of records, then one more.<br>2. Start recovery.<br>3. Tombstone every record in the first batch.<br>4. Remove unconfirmed records. | The last record is reported once, with its stored status, and removed. |
 | **SQL-26** | **Waiting poll past a dead page** | `storage.rs` | 1. Insert two pages of waiting records, then one more, received in that order.<br>2. Poll waiting with a consumer that takes nothing: the poll claims the first page, leaving the second page and the last record queued.<br>3. Tombstone both pages.<br>4. Poll waiting. | The last record is returned. |
-| **SQL-27** | **Orphan with an unreadable status** | `storage.rs` | 1. Insert three records; give one a status code this build does not know and another a garbage bundle.<br>2. Start recovery and remove unconfirmed records.<br>3. Remove unconfirmed records again. | Only the third is reported. The unknown-status record is still live and still marked, and the second sweep reports nothing. |
-| **SQL-28** | **Sweep over several pages** | `storage.rs` | 1. Insert one page of records and three more.<br>2. Start recovery and remove unconfirmed records. | Every record is reported, in the order stored. |
+| **SQL-27** | **Orphan with an unreadable status** | `storage.rs` | 1. Insert three records; give one a status code this build does not know and another a garbage bundle.<br>2. Start recovery and remove unconfirmed records.<br>3. Remove unconfirmed records again. | The unknown-status record is reported as `Waiting` and the readable one with its own status; the garbage one is not reported. No live record or mark remains, and the second sweep reports nothing. |
+| **SQL-28** | **Sweep over several pages** | `storage.rs` | 1. Insert one page of records and three more.<br>2. Start recovery and remove unconfirmed records. | Every record is reported, in the order stored, and removed. |
+| **SQL-29** | **Confirmed record with an unreadable status** | `storage.rs` | 1. Insert a record and give it a status code this build does not know.<br>2. Start recovery and confirm the record. | The record is confirmed as `Waiting`, its stored status reads back as `Waiting`, and its mark is gone. |
 
 ## 5. Execution
 

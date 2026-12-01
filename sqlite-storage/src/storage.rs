@@ -1,7 +1,9 @@
 use std::{
+    fmt::Display,
     fs::create_dir_all,
     path::{Path, PathBuf},
     rc::Rc,
+    str,
     sync::Arc,
 };
 
@@ -11,10 +13,10 @@ use hardy_bpa::{
     storage::{self, ConfirmResponse, MetadataStorage},
     stream::Sender,
 };
-use hardy_bpv7::eid::Eid;
+use hardy_bpv7::{bundle::Id, eid::Eid};
 use rusqlite::{
-    Connection, ErrorCode, OpenFlags, OptionalExtension,
-    types::Value,
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Row,
+    types::{Value, ValueRef},
     vtab::array::{Array, load_module},
 };
 use time::UtcOffset;
@@ -34,6 +36,9 @@ const WRITER_STATEMENTS: usize = 32;
 
 // The rows a paged poll reads, or a sweep claims, per round trip to SQLite.
 const PAGE_SIZE: usize = 64;
+
+// A page of nothing would end every paged loop at once.
+const _: () = assert!(PAGE_SIZE > 0);
 
 // Directory in which the database file is stored: the platform-specific
 // cache directory for the project (e.g. `~/.cache/hardy-sqlite-storage` on
@@ -261,10 +266,97 @@ fn decode_stored(blob: &[u8]) -> Option<StoredBundle> {
         .ok()
 }
 
+// Reads the four status columns starting at `first`, returning the status
+// code for messages and the status, `None` when this build cannot read it.
+// An unreadable value is a status of `None`, not an error: an error here
+// fails the whole read, and in recovery that is a crash on every start.
+fn read_status(
+    row: &Row<'_>,
+    first: usize,
+) -> rusqlite::Result<(Option<i64>, Option<BundleStatus>)> {
+    let code = row.get::<_, Option<i64>>(first)?;
+    let param1 = row.get::<_, Option<i64>>(first + 1)?;
+    let param2 = row.get::<_, Option<i64>>(first + 2)?;
+    // TEXT in a STRICT table is not necessarily valid UTF-8
+    let param3 = match row.get_ref(first + 3)? {
+        ValueRef::Null => Some(None),
+        ValueRef::Text(text) => str::from_utf8(text).ok().map(|s| Some(s.to_owned())),
+        _ => None,
+    };
+    let status = code
+        .zip(param3)
+        .and_then(|(code, param3)| to_status(code, param1, param2, param3));
+    Ok((code, status))
+}
+
+// The start of every log line about a record whose status this build cannot
+// read.
+fn unreadable_status(id: impl Display, code: Option<i64>) -> String {
+    match code {
+        Some(code) => {
+            format!("Record {id} has a status this build cannot read (status code {code})")
+        }
+        None => format!("Record {id} has no status code"),
+    }
+}
+
+// A bundle id from its stored key, for a log line: the id's own form, or the
+// key's text when it does not parse, as for an EID scheme this build does
+// not know.
+fn display_key(key: &[u8]) -> String {
+    serde_json::from_slice::<Id>(key)
+        .map(|id| id.to_string())
+        .unwrap_or_else(|_| String::from_utf8_lossy(key).into_owned())
+}
+
+// A record the recovery sweep found unconfirmed, read in the write that
+// tombstones it.
+struct Orphan {
+    key: Vec<u8>,
+    blob: Vec<u8>,
+    code: Option<i64>,
+    status: Option<BundleStatus>,
+}
+
+impl Orphan {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        let (code, status) = read_status(row, 2)?;
+        Ok(Self {
+            key: row.get(0)?,
+            blob: row.get(1)?,
+            code,
+            status,
+        })
+    }
+
+    // The orphan as a record for the BPA's deletion report. The report reads
+    // only the wire bundle, so an orphan whose status this build cannot read
+    // is reported with `Waiting` standing in for it. `None` when the bundle
+    // itself cannot be read: there is nothing to report.
+    fn into_bundle(self) -> Option<Bundle> {
+        let stored = serde_json::from_slice::<StoredBundle>(&self.blob)
+            .inspect_err(|e| {
+                warn!(
+                    "Orphaned record {} removed without a report: its bundle cannot be read: {e}",
+                    display_key(&self.key)
+                )
+            })
+            .ok()?;
+        let status = self.status.unwrap_or_else(|| {
+            warn!(
+                "{}; reporting it as Waiting",
+                unreadable_status(display_key(&self.key), self.code)
+            );
+            BundleStatus::Waiting
+        });
+        Some(stored.into_bundle(status))
+    }
+}
+
 // The poll_expiry page, hoisted so the plan pin test below EXPLAINs the
 // exact production SQL. Its `bundle IS NOT NULL` term is what lets the
 // planner use idx_bundles_expiry, which holds live rows only.
-const POLL_EXPIRY_SQL: &str = "SELECT rowid, expiry, bundle, status_code, status_param1, status_param2, status_param3 FROM bundles
+const POLL_EXPIRY_SQL: &str = "SELECT rowid, expiry, bundle_id, bundle, status_code, status_param1, status_param2, status_param3 FROM bundles
     WHERE bundle IS NOT NULL AND status_code != ?4 AND (expiry, rowid) > (?1, ?2)
     ORDER BY expiry ASC, rowid ASC
     LIMIT ?3";
@@ -290,21 +382,13 @@ impl MetadataStorage for SqliteStorage {
     #[cfg_attr(feature = "instrument", instrument(skip_all,fields(bundle.id = %bundle_id)))]
     async fn get(&self, bundle_id: &hardy_bpv7::bundle::Id) -> storage::Result<Option<Bundle>> {
         let id = serde_json::to_vec(bundle_id)?;
-        let Some((bundle, status_code, p1, p2, p3)) = self
+        let Some((bundle, (code, status))) = self
             .read(move |conn| {
                 conn
                     .prepare_cached(
                         "SELECT bundle, status_code, status_param1, status_param2, status_param3 FROM bundles WHERE bundle_id = ?1 AND bundle IS NOT NULL LIMIT 1",
                     )?
-                    .query_row((&id,), |row| {
-                        Ok((
-                            row.get::<_, Vec<u8>>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, Option<i64>>(2)?,
-                            row.get::<_, Option<i64>>(3)?,
-                            row.get::<_, Option<String>>(4)?,
-                        ))
-                    })
+                    .query_row((&id,), |row| Ok((row.get::<_, Vec<u8>>(0)?, read_status(row, 1)?)))
                     .optional().map_err(Into::into)
             })
             .await?
@@ -313,12 +397,14 @@ impl MetadataStorage for SqliteStorage {
         };
 
         let stored: StoredBundle = serde_json::from_slice(&bundle)?;
-        if let Some(status) = to_status(status_code, p1, p2, p3) {
-            Ok(Some(stored.into_bundle(status)))
-        } else {
-            warn!("Failed to unpack metadata status: code = {status_code}");
-            Ok(None)
-        }
+        let Some(status) = status else {
+            warn!(
+                "{}; treating it as absent",
+                unreadable_status(bundle_id, code)
+            );
+            return Ok(None);
+        };
+        Ok(Some(stored.into_bundle(status)))
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip_all,fields(bundle.id = %bundle.id())))]
@@ -442,127 +528,98 @@ impl MetadataStorage for SqliteStorage {
         bundle_id: &hardy_bpv7::bundle::Id,
     ) -> storage::Result<Option<ConfirmResponse>> {
         let id = serde_json::to_vec(bundle_id)?;
-        let Some((bundle, status_code, p1, p2, p3))  = self
+        let (waiting_code, waiting_p1, waiting_p2, waiting_p3) =
+            from_status(&BundleStatus::Waiting);
+        let Some((bundle, code, status)) = self
             .write(move |conn| {
                 conn.prepare_cached(
                     "DELETE FROM unconfirmed_bundles WHERE id = (SELECT id FROM bundles WHERE bundle_id = ?1)",
                 )?
                 .execute((&id,))?;
 
-                conn.prepare_cached(
-                    "SELECT bundle, status_code, status_param1, status_param2, status_param3 FROM bundles WHERE bundle_id = ?1 AND bundle IS NOT NULL LIMIT 1",
-                )?
-                .query_row((&id,), |row| {
-                     Ok((
-                            row.get::<_, Vec<u8>>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, Option<i64>>(2)?,
-                            row.get::<_, Option<i64>>(3)?,
-                            row.get::<_, Option<String>>(4)?,
-                        ))
-                })
-                .optional()
-                .map_err(Into::into)
+                let Some((bundle, (code, status))) = conn
+                    .prepare_cached(
+                        "SELECT bundle, status_code, status_param1, status_param2, status_param3 FROM bundles WHERE bundle_id = ?1 AND bundle IS NOT NULL LIMIT 1",
+                    )?
+                    .query_row((&id,), |row| Ok((row.get::<_, Vec<u8>>(0)?, read_status(row, 1)?)))
+                    .optional()?
+                else {
+                    return Ok(None);
+                };
+
+                // The bundle's data is on disk, so a status this build cannot
+                // read is reset to Waiting and the bundle dispatched again,
+                // as restart does with every in-flight status. Tombstoning it
+                // instead would make the re-ingest of its data lose to the
+                // tombstone, deleting the data unreported.
+                if status.is_none() {
+                    conn.prepare_cached(
+                        "UPDATE bundles SET status_code = ?2, status_param1 = ?3, status_param2 = ?4, status_param3 = ?5 WHERE bundle_id = ?1",
+                    )?
+                    .execute((&id, waiting_code, waiting_p1, waiting_p2, &waiting_p3))?;
+                }
+                Ok(Some((bundle, code, status)))
             })
-            .await? else {
+            .await?
+        else {
             return Ok(None);
         };
 
         let Some(stored) = decode_stored(&bundle) else {
             return self.tombstone(bundle_id).await.map(|_| None);
         };
-        let Some(status) = to_status(status_code, p1, p2, p3) else {
-            error!("Failed to unpack metadata status: code = {status_code}");
-            return self.tombstone(bundle_id).await.map(|_| None);
-        };
+        let status = status.unwrap_or_else(|| {
+            warn!(
+                "{}; resetting it to Waiting",
+                unreadable_status(bundle_id, code)
+            );
+            BundleStatus::Waiting
+        });
         let bundle = stored.into_bundle(status);
         Ok(Some((bundle.metadata, bundle.status)))
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
     async fn remove_unconfirmed(&self, stream: &dyn Sender<Bundle>) -> storage::Result<()> {
-        // The sweep walks the marks in id order, a page at a time, from just
-        // past the last page. A page can hold no live record, when its rows
-        // were tombstoned after they were marked, so it ends only when no
-        // marks remain past the cursor.
-        let mut after = i64::MIN;
-        while let Some((last, orphans)) = self
+        // Each write claims a page of marks by deleting them, reads their
+        // records and tombstones them. A claimed page can hold no live
+        // record, when its rows were tombstoned after they were marked, so
+        // the sweep ends when no marks remain, not at the first empty page.
+        while let Some(orphans) = self
             .write(move |conn| {
-                let marked = conn
+                let ids = conn
                     .prepare_cached(
-                        "SELECT id FROM unconfirmed_bundles WHERE id > ?1 ORDER BY id LIMIT ?2",
+                        "DELETE FROM unconfirmed_bundles
+                        WHERE id IN (SELECT id FROM unconfirmed_bundles ORDER BY id LIMIT ?1)
+                        RETURNING id",
                     )?
-                    .query_map((after, PAGE_SIZE as i64), |row| row.get::<_, i64>(0))?
+                    .query_map([PAGE_SIZE as i64], |row| row.get::<_, i64>(0))?
                     .collect::<Result<Vec<_>, _>>()?;
-                let Some(&last) = marked.last() else {
+                if ids.is_empty() {
                     return Ok(None);
-                };
-                let marked: Array = Rc::new(marked.into_iter().map(Value::Integer).collect());
+                }
+                let page: Array = Rc::new(ids.into_iter().map(Value::Integer).collect());
 
                 // Read the records before tombstoning them: RETURNING on an
                 // UPDATE yields the updated (NULL) column values.
-                let rows = conn
+                let orphans = conn
                     .prepare_cached(
-                        "SELECT id, bundle_id, bundle, status_code, status_param1, status_param2, status_param3 FROM bundles WHERE id IN rarray(?1) AND bundle IS NOT NULL",
+                        "SELECT bundle_id, bundle, status_code, status_param1, status_param2, status_param3 FROM bundles WHERE id IN rarray(?1) AND bundle IS NOT NULL ORDER BY id",
                     )?
-                    .query_map([&marked], |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, Vec<u8>>(1)?,
-                            row.get::<_, Vec<u8>>(2)?,
-                            // A NULL status code is a status that cannot be
-                            // read, not a failure of the whole batch
-                            row.get::<_, Option<i64>>(3)?.and_then(|code| {
-                                to_status(code, row.get(4).ok()?, row.get(5).ok()?, row.get(6).ok()?)
-                            }),
-                        ))
-                    })?
+                    .query_map([&page], Orphan::from_row)?
                     .collect::<Result<Vec<_>, _>>()?;
 
-                // An orphan whose status this build cannot read keeps its
-                // record and its mark, so it is not lost unreported; a later
-                // build may read it. One whose bundle cannot be read is
-                // removed: nothing can report it.
-                let mut orphans = Vec::with_capacity(rows.len());
-                let mut kept = Vec::new();
-                for (id, bundle_id, blob, status) in rows {
-                    let bundle_id = String::from_utf8_lossy(&bundle_id).into_owned();
-                    let Some(status) = status else {
-                        warn!(
-                            "Orphaned record {id} ({bundle_id}) has a status this build cannot read; leaving it marked"
-                        );
-                        kept.push(id);
-                        continue;
-                    };
-                    match serde_json::from_slice::<StoredBundle>(&blob) {
-                        Ok(stored) => orphans.push(stored.into_bundle(status)),
-                        Err(e) => warn!(
-                            "Orphaned record {id} ({bundle_id}) removed without a report: its bundle cannot be read: {e}"
-                        ),
-                    }
-                }
-                let removed: Array = Rc::new(
-                    marked
-                        .iter()
-                        .filter(|id| !matches!(id, Value::Integer(id) if kept.contains(id)))
-                        .cloned()
-                        .collect(),
-                );
-
-                conn.prepare_cached("DELETE FROM unconfirmed_bundles WHERE id IN rarray(?1)")?
-                    .execute([&removed])?;
                 conn.prepare_cached(
                     "UPDATE bundles SET bundle = NULL, status_code = NULL, status_param1 = NULL, status_param2 = NULL, status_param3 = NULL WHERE id IN rarray(?1) AND bundle IS NOT NULL",
                 )?
-                .execute([&removed])?;
+                .execute([&page])?;
 
-                Ok(Some((last, orphans)))
+                Ok(Some(orphans))
             })
             .await?
         {
-            after = last;
-            for orphan in orphans {
-                if stream.send(orphan).await.is_err() {
+            for bundle in orphans.into_iter().filter_map(Orphan::into_bundle) {
+                if stream.send(bundle).await.is_err() {
                     warn!(
                         "Recovery consumer closed mid-batch; remaining orphaned bundles will not receive deletion reports"
                     );
@@ -661,10 +718,8 @@ impl MetadataStorage for SqliteStorage {
                                 row.get::<_, i64>(0)?,
                                 row.get::<_, String>(1)?,
                                 row.get::<_, Vec<u8>>(2)?,
-                                row.get::<_, i64>(3)?,
-                                row.get::<_, Option<i64>>(4)?,
-                                row.get::<_, Option<i64>>(5)?,
-                                row.get::<_, Option<String>>(6)?,
+                                row.get::<_, Vec<u8>>(3)?,
+                                read_status(row, 4)?,
                             ))
                         })?
                         .collect::<Result<Vec<_>, _>>()
@@ -673,13 +728,16 @@ impl MetadataStorage for SqliteStorage {
                 .await?;
 
             let full_page = bundles.len() == PAGE_SIZE;
-            for (rowid, expiry, bundle, status_code, p1, p2, p3) in bundles {
+            for (rowid, expiry, key, bundle, (code, status)) in bundles {
                 cursor = Some((expiry, rowid));
                 let Some(stored) = decode_stored(&bundle) else {
                     continue;
                 };
-                let Some(status) = to_status(status_code, p1, p2, p3) else {
-                    warn!("Failed to unpack metadata status: code = {status_code}");
+                let Some(status) = status else {
+                    warn!(
+                        "{}; skipping it",
+                        unreadable_status(display_key(&key), code)
+                    );
                     continue;
                 };
                 if stream.send(stored.into_bundle(status)).await.is_err() {
@@ -837,7 +895,7 @@ impl MetadataStorage for SqliteStorage {
                 if forward_pending {
                     conn.prepare_cached(POLL_FORWARD_PENDING_SQL)?
                         .query_map(
-                            (status_code, status_param1, status_param2, limit as isize),
+                            (status_code, status_param1, status_param2, limit as i64),
                             |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<String>>(1)?)),
                         )?
                         .collect::<Result<Vec<(Vec<u8>, Option<String>)>, _>>()
@@ -850,7 +908,7 @@ impl MetadataStorage for SqliteStorage {
                                 status_param1,
                                 status_param2,
                                 status_param3,
-                                limit as isize,
+                                limit as i64,
                             ),
                             |row| Ok((row.get::<_, Vec<u8>>(0)?, None)),
                         )?
@@ -892,7 +950,7 @@ mod tests {
     use std::sync::Arc;
 
     use hardy_bpa::{
-        bundle::BundleStatus,
+        bundle::{Bundle, BundleMetadata, BundleStatus, Origin},
         storage::MetadataStorage,
         stream::{SendError, Sender},
     };
@@ -923,7 +981,7 @@ mod tests {
         }
     }
 
-    fn make_bundle(dest_service: u64) -> hardy_bpa::bundle::Bundle {
+    fn make_bundle(dest_service: u64) -> Bundle {
         use hardy_bpv7::{builder::Builder, creation_timestamp::CreationTimestamp, eid::Eid};
 
         let source: Eid = "ipn:1.0".parse().unwrap();
@@ -937,9 +995,9 @@ mod tests {
         // skip the parse round-trip and use Builder's structural output
         // directly. (Editor-touching tests still need to re-parse for
         // wire-aligned block numbers.)
-        hardy_bpa::bundle::Bundle {
+        Bundle {
             bpv7: raw,
-            metadata: hardy_bpa::bundle::BundleMetadata::originated(),
+            metadata: BundleMetadata::originated(),
             status: BundleStatus::New,
         }
     }
@@ -1578,16 +1636,28 @@ mod tests {
         assert!(storage.get(orphan.id()).await.unwrap().is_none());
     }
 
-    // An orphan whose status this build cannot read is left in place and
-    // still marked, so it is not destroyed unreported; one whose bundle
-    // cannot be read is removed. The sweep goes on past both.
+    // Counts the records still holding a bundle, and the marks, in the
+    // database under `dir`.
+    fn live_and_marked(dir: &std::path::Path) -> (i64, i64) {
+        let conn = rusqlite::Connection::open(dir.join("test.db")).unwrap();
+        let count = |sql| conn.query_row(sql, [], |row| row.get(0)).unwrap();
+        (
+            count("SELECT count(*) FROM bundles WHERE bundle IS NOT NULL"),
+            count("SELECT count(*) FROM unconfirmed_bundles"),
+        )
+    }
+
+    // An orphan whose status this build cannot read is still reported, with
+    // Waiting standing in for its status, and removed; one whose bundle
+    // cannot be read is removed unreported. The sweep goes on past both.
     #[tokio::test]
-    async fn remove_unconfirmed_keeps_an_orphan_whose_status_cannot_be_read() {
+    async fn remove_unconfirmed_reports_an_orphan_whose_status_cannot_be_read() {
         let dir = tempfile::tempdir().unwrap();
         let storage =
             SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
 
-        let unreadable_status = make_bundle(1);
+        let mut unreadable_status = make_bundle(1);
+        unreadable_status.status = BundleStatus::ForwardAckPending { peer: 3 };
         let unreadable_bundle = make_bundle(2);
         let orphan = make_bundle(3);
         for bundle in [&unreadable_status, &unreadable_bundle, &orphan] {
@@ -1595,7 +1665,7 @@ mod tests {
         }
         {
             let conn = rusqlite::Connection::open(dir.path().join("test.db")).unwrap();
-            let id = |b: &hardy_bpa::bundle::Bundle| serde_json::to_vec(b.id()).unwrap();
+            let id = |b: &Bundle| serde_json::to_vec(b.id()).unwrap();
             conn.execute(
                 "UPDATE bundles SET status_code = 99 WHERE bundle_id = ?1",
                 [id(&unreadable_status)],
@@ -1614,34 +1684,58 @@ mod tests {
         let reported: Vec<_> = sink
             .into_inner()
             .into_iter()
-            .map(|b| b.id().clone())
+            .map(|b| (b.id().clone(), b.status))
             .collect();
-        assert_eq!(reported, [orphan.id().clone()]);
+        assert_eq!(
+            reported,
+            [
+                (unreadable_status.id().clone(), BundleStatus::Waiting),
+                (orphan.id().clone(), BundleStatus::New),
+            ]
+        );
+        assert_eq!(live_and_marked(dir.path()), (0, 0));
 
-        // The unreadable status is still a record, and still marked: a second
-        // sweep finds it again and still leaves it
-        let conn = rusqlite::Connection::open(dir.path().join("test.db")).unwrap();
-        let live: Vec<i64> = conn
-            .prepare("SELECT status_code FROM bundles WHERE bundle IS NOT NULL")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(live, [99]);
-        let marked: i64 = conn
-            .query_row("SELECT count(*) FROM unconfirmed_bundles", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(marked, 1);
         let sink = VecSink::new();
         storage.remove_unconfirmed(&sink).await.unwrap();
         assert!(sink.into_inner().is_empty());
     }
 
+    // A record whose status this build cannot read, and whose data is on
+    // disk, is confirmed as Waiting and its stored status reset to Waiting,
+    // so the bundle is dispatched again rather than destroyed.
+    #[tokio::test]
+    async fn confirm_exists_resets_a_status_it_cannot_read_to_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage =
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+
+        let mut bundle = make_bundle(1);
+        bundle.status = BundleStatus::ForwardAckPending { peer: 3 };
+        assert!(storage.insert(&bundle).await.unwrap());
+        rusqlite::Connection::open(dir.path().join("test.db"))
+            .unwrap()
+            .execute(
+                "UPDATE bundles SET status_code = 99 WHERE bundle_id = ?1",
+                [serde_json::to_vec(bundle.id()).unwrap()],
+            )
+            .unwrap();
+
+        storage.start_recovery().await;
+        let (_, status) = storage
+            .confirm_exists(bundle.id())
+            .await
+            .unwrap()
+            .expect("the record is confirmed, not tombstoned");
+        assert_eq!(status, BundleStatus::Waiting);
+        assert_eq!(
+            storage.get(bundle.id()).await.unwrap().map(|b| b.status),
+            Some(BundleStatus::Waiting)
+        );
+        assert_eq!(live_and_marked(dir.path()), (1, 0));
+    }
+
     // A sweep over more orphans than one page reports every one, in the
-    // order they were stored.
+    // order they were stored, and removes them all.
     #[tokio::test]
     async fn remove_unconfirmed_reports_every_page_in_order() {
         let dir = tempfile::tempdir().unwrap();
@@ -1659,10 +1753,11 @@ mod tests {
         let reported: Vec<_> = sink
             .into_inner()
             .into_iter()
-            .map(|b| b.id().clone())
+            .map(|b| b.id().to_string())
             .collect();
-        let stored: Vec<_> = orphans.iter().map(|b| b.id().clone()).collect();
+        let stored: Vec<_> = orphans.iter().map(|b| b.id().to_string()).collect();
         assert_eq!(reported, stored);
+        assert_eq!(live_and_marked(dir.path()), (0, 0));
     }
 
     // A claimed page of the waiting queue whose records were all tombstoned
@@ -1670,7 +1765,6 @@ mod tests {
     // next page: the bundle waiting behind it is still returned.
     #[tokio::test]
     async fn poll_waiting_reads_past_a_page_tombstoned_since_queueing() {
-        use hardy_bpa::bundle::{BundleMetadata, Origin};
         use time::{Duration, OffsetDateTime};
 
         let dir = tempfile::tempdir().unwrap();
@@ -1681,11 +1775,8 @@ mod tests {
         // claims the first page, and stops at its first send
         struct Gone;
         #[hardy_bpa::async_trait]
-        impl Sender<hardy_bpa::bundle::Bundle> for Gone {
-            async fn send(
-                &self,
-                item: hardy_bpa::bundle::Bundle,
-            ) -> Result<(), SendError<hardy_bpa::bundle::Bundle>> {
+        impl Sender<Bundle> for Gone {
+            async fn send(&self, item: Bundle) -> Result<(), SendError<Bundle>> {
                 Err(SendError(item))
             }
         }

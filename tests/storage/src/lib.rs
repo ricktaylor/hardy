@@ -265,7 +265,7 @@ macro_rules! storage_meta_tests {
                     #[tokio::test]
                     async fn $name() {
                         let (_cleanup, store) = $setup();
-                        storage_tests::metadata_suite::$name(store).await;
+                        $crate::metadata_suite::$name(store).await;
                     }
                 };
             }
@@ -298,7 +298,7 @@ macro_rules! storage_blob_tests {
                     #[tokio::test]
                     async fn $name() {
                         let (_cleanup, store) = $setup();
-                        storage_tests::bundle_suite::$name(store).await;
+                        $crate::bundle_suite::$name(store).await;
                     }
                 };
             }
@@ -324,7 +324,7 @@ macro_rules! storage_meta_tests_async {
                     #[tokio::test]
                     async fn $name() {
                         let (_cleanup, store) = $setup().await;
-                        storage_tests::metadata_suite::$name(store).await;
+                        $crate::metadata_suite::$name(store).await;
                     }
                 };
             }
@@ -352,12 +352,12 @@ macro_rules! storage_meta_tests_async {
 #[macro_export]
 macro_rules! storage_recovery_tests {
     ($mod_name:ident, async $setup:path) => {
-        $crate::storage_recovery_tests!(@tests $mod_name, $setup, $setup().await);
+        $crate::storage_recovery_tests!(@tests $mod_name, $setup().await);
     };
     ($mod_name:ident, $setup:path) => {
-        $crate::storage_recovery_tests!(@tests $mod_name, $setup, $setup());
+        $crate::storage_recovery_tests!(@tests $mod_name, $setup());
     };
-    (@tests $mod_name:ident, $setup:path, $store:expr) => {
+    (@tests $mod_name:ident, $store:expr) => {
         mod $mod_name {
             use super::*;
             $crate::storage_recovery_tests!(@test $store,
@@ -369,7 +369,7 @@ macro_rules! storage_recovery_tests {
             #[tokio::test]
             async fn $name() {
                 let (_cleanup, store) = $store;
-                storage_tests::metadata_suite::$name(store).await;
+                $crate::metadata_suite::$name(store).await;
             }
         )+
     };
@@ -387,7 +387,7 @@ macro_rules! storage_blob_tests_async {
                     #[tokio::test]
                     async fn $name() {
                         let (_cleanup, store) = $setup().await;
-                        storage_tests::bundle_suite::$name(store).await;
+                        $crate::bundle_suite::$name(store).await;
                     }
                 };
             }

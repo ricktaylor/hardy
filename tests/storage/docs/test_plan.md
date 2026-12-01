@@ -7,7 +7,7 @@
 | **Interfaces** | `crate::storage::MetadataStorage`, `crate::storage::BundleStorage` |
 | **Requirements Ref** | [REQ-7](../../../docs/requirements.md#req-7-support-for-local-filesystem-for-bundle-and-metadata-storage), [REQ-8](../../../docs/requirements.md#req-8-support-for-postgresql-for-bundle-metadata-storage), [REQ-9](../../../docs/requirements.md#req-9-support-for-amazon-s3-storage-for-bundle-storage) |
 | **Test Suite ID** | PLAN-STORE-01 |
-| **Version** | 1.2 |
+| **Version** | 1.3 |
 
 ## 1. Introduction
 
@@ -90,8 +90,8 @@ Backends requiring external infrastructure are gated behind Cargo features to ke
 | Backend | Suite | Setup | Feature flag |
 | :--- | :--- | :--- | :--- |
 | Memory | MetadataStorage | `memory_meta_setup` | default |
-| SQLite | MetadataStorage + META-05, META-13 | `sqlite_meta_setup` | default |
-| PostgreSQL | MetadataStorage + META-05, META-13 | `postgres_meta_setup` (async) | `postgres` |
+| SQLite | MetadataStorage + recovery (META-05, META-12, META-13) | `sqlite_meta_setup` | default |
+| PostgreSQL | MetadataStorage + recovery (META-05, META-12, META-13) | `postgres_meta_setup` (async) | `postgres` |
 | Memory | BundleStorage | `memory_blob_setup` | default |
 | Local disk | BundleStorage | `localdisk_blob_setup` | default |
 | S3/MinIO | BundleStorage | `s3_blob_setup` (async) | `s3` |
