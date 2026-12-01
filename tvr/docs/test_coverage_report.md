@@ -83,7 +83,7 @@ All functional areas verified (7 pass). The TVR crate implements REQ-6 (Time-Var
 | `oneshot_start_end` | 3.10 | Full time window |
 | `oneshot_start_only` | 3.10 | Open-ended start |
 | `oneshot_end_only` | 3.10 | Open-ended end |
-| `oneshot_end_before_start` | 3.10 | Invalid window rejection |
+| `oneshot_end_before_start` | 3.10 | Invalid window, with its message |
 | `oneshot_with_bps` | 3.10 | One-shot + bandwidth |
 | `recurring_cron_duration` | 3.11 | Basic recurring |
 | `recurring_with_until` | 3.11 | Bounded recurrence |
@@ -92,7 +92,7 @@ All functional areas verified (7 pass). The TVR crate implements REQ-6 (Time-Var
 | `cron_without_duration` | 3.11 | Missing required duration |
 | `duration_without_cron` | 3.11 | Orphaned duration |
 | `mixed_oneshot_and_recurring` | 3.11 | Conflicting schedule types |
-| `until_without_cron` | 3.11 | Orphaned until |
+| `until_without_cron` | 3.11 | Orphaned until, alone or beside start or end |
 | `duration_minutes` | 3.12 | Plain minutes |
 | `duration_hours` | 3.12 | Plain hours |
 | `duration_compound` | 3.12 | Compound `1h30m` |
