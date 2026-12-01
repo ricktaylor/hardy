@@ -239,6 +239,7 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 | **Bandwidth Message** | A bandwidth refusal. | `src/parser/value.rs` | `10X`; a value that overflows | `Invalid` and `Overflow`, without the token. |
 | **Unlabelled Keyword** | A keyword parser with no label. | `src/parser/mod.rs` | `xyz` for `drop` | `found end of input expected 'drop'`. |
 | **Quoted String Line End** | A cron string with a CR inside it. | `src/parser/mod.rs` | `cron "0 8\r* * *"` | A parse error at the CR, not a cron error. |
+| **Rendered Diagnostic** | The whole rendering of one diagnostic. | `src/parser/mod.rs` | A line whose bad value is past the window | Three lines: the message, the line cut on the left with `...`, the caret. |
 
 ### 3.15 Scheduler — Permanent Contacts (REQ-6.1)
 
