@@ -12,7 +12,8 @@ use crate::{
 
 // Why a contact-plan field value was refused. Each message names the
 // field, so the diagnostic says which value on the line is wrong; the
-// cause is kept as the error's source.
+// cause is kept as the error's source. None repeats the token: the caret
+// already points at it, and a token can be any length.
 #[derive(Debug, Error)]
 pub enum ValueError {
     #[error("invalid EID pattern: {}", first_line(.0))]
@@ -69,13 +70,13 @@ fn first_line(e: &impl ToString) -> String {
 }
 
 // Why a bandwidth value was refused.
-#[derive(Debug, Error)]
+#[derive(Debug, Error, PartialEq, Eq)]
 pub enum BandwidthError {
-    #[error("'{0}' is not a valid bandwidth")]
-    Invalid(String),
+    #[error("not a number with an optional SI suffix")]
+    Invalid,
 
-    #[error("'{0}' overflows u64")]
-    Overflow(String),
+    #[error("overflows u64")]
+    Overflow,
 }
 
 pub fn pattern(token: &str) -> Result<EidPattern, ValueError> {
@@ -152,11 +153,8 @@ fn parse_bandwidth(s: &str) -> Result<u64, BandwidthError> {
         .find_map(|&(unit, multiplier)| Some((upper.strip_suffix(unit)?, multiplier)))
         .unwrap_or((upper.as_str(), 1));
 
-    let n: u64 = number
-        .parse()
-        .map_err(|_| BandwidthError::Invalid(s.to_owned()))?;
-    n.checked_mul(multiplier)
-        .ok_or_else(|| BandwidthError::Overflow(s.to_owned()))
+    let n: u64 = number.parse().map_err(|_| BandwidthError::Invalid)?;
+    n.checked_mul(multiplier).ok_or(BandwidthError::Overflow)
 }
 
 #[cfg(test)]
@@ -209,6 +207,15 @@ mod tests {
         assert!(
             message.chars().count() <= "invalid next-hop EID: ".len() + EID_MESSAGE_CHARS + 3,
             "{message}"
+        );
+    }
+
+    #[test]
+    fn a_bandwidth_error_does_not_repeat_the_token() {
+        assert_eq!(parse_bandwidth("10X"), Err(BandwidthError::Invalid));
+        assert_eq!(
+            parse_bandwidth("18446744073709551615K"),
+            Err(BandwidthError::Overflow)
         );
     }
 }
