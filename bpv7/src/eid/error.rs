@@ -33,6 +33,12 @@ pub enum Error {
     #[error("unknown-scheme SSP is not a single CBOR data item")]
     InvalidSsp,
 
+    #[error("unknown-scheme SSP is not hex")]
+    InvalidSspHex,
+
+    #[error("scheme {0} has a text form of its own, not the unknown-scheme one")]
+    KnownSchemeAsUnknown(u64),
+
     /// Indicates a violation of the canonical CBOR encoding requirements
     /// from RFC 9171 §4.1 — non-shortest scalar encoding, non-shortest
     /// array head, or unexpected tags in an EID field (refused from the

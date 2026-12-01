@@ -1,4 +1,4 @@
-use hardy_bpv7::eid::{DtnNodeId, Eid, Error, IpnNodeId};
+use hardy_bpv7::eid::{DtnNodeId, Eid, Error, IpnNodeId, UnknownSsp};
 // Aliased: collides with the eid `Error` imported above.
 use hardy_cbor::{
     decode::{Error as CborError, parse},
@@ -65,29 +65,97 @@ fn unknown_scheme_cbor_roundtrip() {
         input,
         "re-emit must reproduce the wire form exactly"
     );
-    assert!(eid.to_string().starts_with("unknown(3):"));
+    assert_eq!(eid.to_string(), "unknown(3):h'43010203'");
 }
 
-// An unknown-scheme SSP is only skip-validated at construction: it must be
-// well-formed CBOR, but need not be decodable. Display must stay total on
-// such an SSP — returning `fmt::Error` from a healthy stream aborts
-// `format!` (and `to_string`).
-//
-// Byte layout: 82 = array(2), 05 = scheme 5, 61 FF = text(1) with an
-// invalid UTF-8 byte: skip-clean, decode-dirty.
+fn unknown(scheme: u64, ssp: &[u8]) -> Eid {
+    Eid::Unknown {
+        scheme,
+        ssp: UnknownSsp::new(ssp.into()).expect("one CBOR item"),
+    }
+}
+
+// SSPs of every shape survive the text form: an integer, an array, a byte
+// string, a text string that is not valid UTF-8, and one long enough to
+// need a two-byte length.
+fn unknown_ssps() -> [Vec<u8>; 5] {
+    let mut long = hex!("59 012c").to_vec();
+    long.extend((0..300u16).map(|n| n as u8));
+    [
+        hex!("05").to_vec(),
+        hex!("82 01 02").to_vec(),
+        hex!("43 010203").to_vec(),
+        hex!("61 FF").to_vec(),
+        long,
+    ]
+}
+
 #[test]
-fn unknown_scheme_display_is_total_for_undecodable_ssp() {
-    let (eid, _) = parse::<(Eid, bool)>(&hex!("82 05 61 FF")).expect("should parse");
-    let Eid::Unknown { scheme: 5, .. } = &eid else {
-        panic!("expected Eid::Unknown with scheme 5, got {eid:?}");
-    };
-    // Only the crate-owned prefix is pinned: the tail is the `Debug` of
-    // `core::str::Utf8Error`, which is std's to change.
-    let rendered = eid.to_string();
-    assert!(
-        rendered.starts_with("unknown(5):error: InvalidUtf8"),
-        "Display must stay total and name the decode failure, got {rendered:?}"
-    );
+fn unknown_scheme_text_roundtrip() {
+    for ssp in unknown_ssps() {
+        let eid = unknown(5, &ssp);
+        assert_eq!(eid.to_string().parse::<Eid>().unwrap(), eid);
+    }
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn unknown_scheme_serde_roundtrip() {
+    for ssp in unknown_ssps() {
+        let eid = unknown(5, &ssp);
+        let json = serde_json::to_string(&eid).unwrap();
+        assert_eq!(serde_json::from_str::<Eid>(&json).unwrap(), eid);
+    }
+}
+
+// The text form needs no decodable SSP: a text string that is not valid
+// UTF-8 is still one well-formed CBOR item.
+#[test]
+fn unknown_scheme_display_of_undecodable_ssp() {
+    assert_eq!(unknown(5, &hex!("61 FF")).to_string(), "unknown(5):h'61ff'");
+}
+
+// A wire EID with an unknown scheme comes back to the same bytes after a
+// trip through its text form.
+#[test]
+fn unknown_scheme_wire_text_wire() {
+    let input = hex!("82 07 82 01 63 616263");
+    let (eid, _) = parse::<(Eid, bool)>(&input).expect("should parse");
+    let text = eid.to_string();
+    assert_eq!(text, "unknown(7):h'820163616263'");
+    assert_eq!(emit(&text.parse::<Eid>().unwrap()).0, input);
+}
+
+#[test]
+fn unknown_scheme_text_refusals() {
+    assert!(matches!(
+        "unknown(0):h'00'".parse::<Eid>(),
+        Err(Error::UnsupportedScheme(0))
+    ));
+    for scheme in [1, 2] {
+        assert!(matches!(
+            format!("unknown({scheme}):h'00'").parse::<Eid>(),
+            Err(Error::KnownSchemeAsUnknown(s)) if s == scheme
+        ));
+    }
+    for hex in ["4", "zz", "+0"] {
+        assert!(matches!(
+            format!("unknown(3):h'{hex}'").parse::<Eid>(),
+            Err(Error::InvalidSspHex)
+        ));
+    }
+    assert!(matches!(
+        "unknown(3):h'0102'".parse::<Eid>(),
+        Err(Error::InvalidSsp)
+    ));
+    assert!(matches!(
+        "unknown(3):h'43'".parse::<Eid>(),
+        Err(Error::InvalidCBOR(_))
+    ));
+    assert!(matches!(
+        "unknown(3):43".parse::<Eid>(),
+        Err(Error::ParseError(_))
+    ));
 }
 
 fn ipn(allocator_id: u32, node_number: u32, service_number: u32) -> Eid {

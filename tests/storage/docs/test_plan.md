@@ -109,6 +109,7 @@ Backends requiring external infrastructure are gated behind Cargo features to ke
 | **META-03** | **Update Status (Compare-and-Swap)** | 1. Insert a bundle (Status=`Waiting`).<br>2. Call `swap_status(id, Waiting, Dispatching)`.<br>3. Call `get()`. | 1. `swap_status` returns `true` (a swap from the live snapshot wins).<br>2. `get` returns bundle with `Dispatching` status. |
 | **META-04** | **Tombstone** | 1. Insert a bundle.<br>2. Call `tombstone()`.<br>3. Call `get()`.<br>4. Call `insert()` again. | 1. `tombstone` returns `Ok`.<br>2. `get` returns `None`.<br>3. `insert` returns `false` (prevents resurrection). |
 | **META-15** | **Metadata Round-Trip** | 1. Insert a bundle with every persisted metadata group populated (`Origin::Ingress` provenance, decoded extension fields).<br>2. Call `get()`. | 1. The whole record round-trips: wire bundle, metadata body (origin, received_at, extension fields), and status all match the original. |
+| **META-17** | **Unknown-Scheme EIDs Round-Trip** | 1. Insert a bundle whose destination and report-to use schemes this build does not know, one SSP an array and one a text string that is not valid UTF-8.<br>2. Call `get()`. | 1. The wire bundle reads back unchanged. |
 
 ### Suite B: Polling & Ordering
 
@@ -158,7 +159,7 @@ This section defines the boundary between generic harness coverage and backend-s
 
 | Area | Test IDs | What is verified |
 | :--- | :--- | :--- |
-| CRUD lifecycle | META-01..04, META-15, BLOB-01..03 | Insert, get, status update, tombstone, save, load, delete |
+| CRUD lifecycle | META-01..04, META-15, META-17, BLOB-01..03 | Insert, get, status update, tombstone, save, load, delete |
 | Polling & ordering | META-06..10, META-14 | FIFO ordering, expiry filtering, pending limits, peer matching, fragment ordering, service filtering |
 | State transitions | META-05, META-11..13, META-16 | Recovery confirmation, peer queue reset, recovery replay, unconfirmed cleanup, service queue sweep |
 | Recovery scan | BLOB-04 | Discovers all stored bundles on restart |

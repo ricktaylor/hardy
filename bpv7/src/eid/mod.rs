@@ -8,7 +8,7 @@ use core::fmt;
 
 use hardy_cbor::{
     // Aliased: collides with this module's own `Error`.
-    decode::{Error as CborError, parse_value, skip_value},
+    decode::skip_value,
     encode::{Encoder, Raw, ToCbor},
 };
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_encode};
@@ -166,7 +166,8 @@ impl fmt::Display for Service {
 
 /// The scheme-specific part of an unrecognised-scheme EID: guaranteed to
 /// be exactly one well-formed CBOR data item, so it can be re-emitted
-/// verbatim and always displayed.
+/// verbatim. Its text form is those bytes in CBOR diagnostic notation, as
+/// lowercase hex: `h'43010203'`.
 #[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UnknownSsp(Box<[u8]>);
 
@@ -223,6 +224,10 @@ pub enum Eid {
         service_name: DtnServiceName,
     },
     /// An EID with an unrecognised scheme code, preserved as raw CBOR bytes.
+    ///
+    /// Its text form is `unknown(<scheme>):h'<hex>'`, the SSP's CBOR bytes in
+    /// lowercase hex, for example `unknown(3):h'43010203'`. The form is
+    /// lossless, so the text parses back to the same EID.
     Unknown {
         /// The numeric scheme code.
         scheme: u64,
@@ -401,18 +406,11 @@ impl fmt::Display for Eid {
                 )
             }
             Eid::Unknown { scheme, ssp } => {
-                match parse_value(ssp.as_cbor(), |mut value, _, _| {
-                    let r = write!(f, "unknown({scheme}):{value:?}");
-                    value.skip(16)?;
-                    Ok::<_, CborError>(r)
-                }) {
-                    Ok((r, _)) => r,
-                    // The SSP is well-formed CBOR by construction, but need
-                    // not be decodable (e.g. a text string that is not valid
-                    // UTF-8). Display must stay total: returning `fmt::Error`
-                    // on a healthy stream aborts `format!`.
-                    Err(e) => write!(f, "unknown({scheme}):error: {e:?}"),
+                write!(f, "unknown({scheme}):h'")?;
+                for byte in ssp.as_cbor() {
+                    write!(f, "{byte:02x}")?;
                 }
+                f.write_str("'")
             }
         }
     }

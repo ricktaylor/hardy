@@ -1,3 +1,5 @@
+use hardy_bpv7::eid::{Eid, UnknownSsp};
+
 use super::*;
 use fixtures;
 
@@ -138,6 +140,31 @@ pub async fn meta_15_metadata_roundtrip(store: Arc<dyn MetadataStorage>) {
         "metadata body (origin, received_at, extension fields) should round-trip"
     );
     assert_eq!(got.status, bundle.status, "status should round-trip");
+}
+
+/// META-17: Unknown-Scheme EIDs Round-Trip
+///
+/// A peer can send a bundle whose destination and report-to use a scheme
+/// this build does not know; the record must still read back.
+pub async fn meta_17_unknown_scheme_eids_roundtrip(store: Arc<dyn MetadataStorage>) {
+    let mut bundle = fixtures::random_bundle();
+    bundle.bpv7.primary.destination = unknown_eid(7, &[0x82, 0x01, 0x02]);
+    bundle.bpv7.primary.report_to = unknown_eid(9, &[0x61, 0xFF]);
+    assert!(store.insert(&bundle).await.unwrap());
+
+    let got = store
+        .get(bundle.id())
+        .await
+        .unwrap()
+        .expect("get should return Some after insert");
+    assert_eq!(got.bpv7, bundle.bpv7, "wire bundle should round-trip");
+}
+
+fn unknown_eid(scheme: u64, ssp: &[u8]) -> Eid {
+    Eid::Unknown {
+        scheme,
+        ssp: UnknownSsp::new(ssp.into()).unwrap(),
+    }
 }
 
 /// META-06: Poll Waiting (FIFO)

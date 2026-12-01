@@ -256,6 +256,7 @@ macro_rules! storage_meta_tests {
             meta_test!(meta_11_reset_peer_queue);
             meta_test!(meta_14_poll_service_waiting);
             meta_test!(meta_16_reset_service_queue);
+            meta_test!(meta_17_unknown_scheme_eids_roundtrip);
         }
     };
 }
@@ -315,6 +316,7 @@ macro_rules! storage_meta_tests_async {
             meta_test!(meta_11_reset_peer_queue);
             meta_test!(meta_14_poll_service_waiting);
             meta_test!(meta_16_reset_service_queue);
+            meta_test!(meta_17_unknown_scheme_eids_roundtrip);
         }
     };
 }
