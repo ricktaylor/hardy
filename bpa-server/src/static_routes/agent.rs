@@ -98,26 +98,8 @@ async fn reload_routes(
     routes: &Mutex<Vec<StaticRoute>>,
     load: Load,
 ) {
-    let new_routes = match (loader::load_routes(routes_file).await, load) {
-        (Ok(routes), _) => routes,
-        (Err(e @ LoadError::NotFound(_)), Load::Startup) => {
-            warn!("No static routes installed: {e}");
-            return;
-        }
-        (Err(e @ LoadError::NotFound(_)), Load::Reload) => {
-            error!(
-                "Keeping the installed static routes: {e}. Write an empty file to withdraw them"
-            );
-            return;
-        }
-        (Err(e), Load::Startup) => {
-            error!("No static routes installed: {e}");
-            return;
-        }
-        (Err(e), Load::Reload) => {
-            error!("Keeping the installed static routes: {e}");
-            return;
-        }
+    let Some(new_routes) = load_routes(routes_file, load).await else {
+        return;
     };
 
     let (to_remove, to_add) = {
@@ -134,17 +116,59 @@ async fn reload_routes(
         (to_remove, to_add)
     };
 
-    for r in &to_remove {
+    withdraw_routes(sink, &to_remove, priority).await;
+    let accepted = install_routes(sink, to_add, priority).await;
+
+    let mut routes = routes.lock().unwrap();
+    routes.retain(|r| !to_remove.contains(r));
+    routes.extend(accepted);
+}
+
+// Loads the routes file, or logs why it could not be loaded and returns
+// `None`, leaving the installed routes as they are.
+async fn load_routes(routes_file: &Path, load: Load) -> Option<Vec<StaticRoute>> {
+    match (loader::load_routes(routes_file).await, load) {
+        (Ok(routes), _) => Some(routes),
+        (Err(e @ LoadError::NotFound(_)), Load::Startup) => {
+            warn!("No static routes installed: {e}");
+            None
+        }
+        (Err(e @ LoadError::NotFound(_)), Load::Reload) => {
+            error!(
+                "Keeping the installed static routes: {e}. Write an empty file to withdraw them"
+            );
+            None
+        }
+        (Err(e), Load::Startup) => {
+            error!("No static routes installed: {e}");
+            None
+        }
+        (Err(e), Load::Reload) => {
+            error!("Keeping the installed static routes: {e}");
+            None
+        }
+    }
+}
+
+// Withdraws `routes` from the RIB.
+async fn withdraw_routes(sink: &dyn RoutingSink, routes: &[StaticRoute], priority: u32) {
+    for r in routes {
         sink.remove_route(&r.pattern, &r.action, r.priority.unwrap_or(priority))
             .await
             .ok();
     }
+}
 
-    // Rejected routes are deliberately kept out of the tracked set so each
-    // reload re-attempts and re-warns, instead of silently treating a route
-    // the RIB refused as installed.
+// Installs `routes` in the RIB, returning those accepted. A rejected route
+// stays out of the tracked set, so each reload tries it again and warns
+// again, instead of treating a route the RIB refused as installed.
+async fn install_routes(
+    sink: &dyn RoutingSink,
+    routes: Vec<StaticRoute>,
+    priority: u32,
+) -> Vec<StaticRoute> {
     let mut accepted = Vec::new();
-    for r in to_add {
+    for r in routes {
         match sink
             .add_route(
                 r.pattern.clone(),
@@ -157,19 +181,14 @@ async fn reload_routes(
             Err(e) => warn!("Rejected static route {} => {}: {e}", r.pattern, r.action),
         }
     }
-
-    {
-        let mut routes = routes.lock().unwrap();
-        routes.retain(|r| !to_remove.contains(r));
-        routes.extend(accepted);
-    }
+    accepted
 }
 
 #[hardy_async::async_trait]
 impl RoutingAgent for StaticRoutesAgent {
     async fn on_register(&self, sink: Box<dyn RoutingSink>, _node_ids: &[NodeId]) {
         let sink: Arc<dyn RoutingSink> = sink.into();
-        self.sink.call_once(|| sink);
+        let sink = self.sink.call_once(|| sink);
 
         info!(
             "Loading static routes from '{}'",
@@ -179,7 +198,7 @@ impl RoutingAgent for StaticRoutesAgent {
         reload_routes(
             &self.routes_file,
             self.priority,
-            &**self.sink.get().unwrap(),
+            &**sink,
             &self.routes,
             Load::Startup,
         )
