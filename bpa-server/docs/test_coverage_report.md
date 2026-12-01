@@ -9,7 +9,7 @@
 
 ## 1. LLR Coverage Summary (Requirements Verification Matrix)
 
-9 of 12 server-specific scenarios pass (3 config + 3 lifecycle implicit + 3 static routes). No formal LLRs are assigned to this crate — configuration requirements (3.1.5, 7.1.x, 7.2.x) are passthrough concerns verified by the respective backend crates. Protocol correctness is verified by `hardy-bpa`, `hardy-proto`, and `hardy-tcpclv4` test suites.
+All 13 server-specific scenarios pass: 8 configuration, 2 static routes, and 3 lifecycle scenarios verified implicitly. No formal LLRs are assigned to this crate — configuration requirements (3.1.5, 7.1.x, 7.2.x) are passthrough concerns verified by the respective backend crates. Protocol correctness is verified by `hardy-bpa`, `hardy-proto`, and `hardy-tcpclv4` test suites.
 
 | Part 4 Ref | Requirement | Result | Verified By |
 | :--- | :--- | :--- | :--- |
@@ -21,6 +21,8 @@
 | — | CLA config | **Pass** | `cla_list_parsing`, `empty_cla_list` |
 | — | BPSec key store & bindings configuration | **Pass** | `bpsec.rs` `load_tests` (8 tests), `bpsec_config_parses`, `no_bpsec_config` |
 | — | BPSec pattern-based key resolution | **Pass** | `bpsec.rs` `tests` (16 tests) |
+| — | Static routes file parsing | **Pass** | `static_routes/loader.rs` (15 tests) |
+| — | Static routes reload | **Pass** | `static_routes/agent.rs` (10 tests), `test_static_routes.sh` (7 tests) |
 | 3.2 | Process startup | **Pass** | Interop + CI (implicit) |
 | 3.2 | BPA gRPC registration | **Pass** | Interop + CI (implicit) |
 | 3.2 | Graceful shutdown | **Pass** | Interop + CI (implicit) |
