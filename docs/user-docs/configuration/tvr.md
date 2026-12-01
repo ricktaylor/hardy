@@ -121,7 +121,7 @@ Unless `watch` is `none`, hardy-tvr monitors the contact plan file for changes, 
 - **File deleted, unreadable or unparseable**: logged as an error beginning `Keeping the current contacts`, and the existing contacts are kept.
 - **File emptied**: all contacts from the file source are withdrawn.
 
-Each load logs `Contact plan loaded: N added, M removed, K unchanged`, and a reload increments `tvr_file_reloads` with `outcome` set to `success` or `error`.
+Each load logs `Contact plan loaded: N added, M removed, K unchanged`, and a reload increments `tvr_file_reloads` with `outcome` set to `success` or `error`. To replace the plan, write the new one to a temporary file in the same directory and rename it over the plan, so the watcher never reads a half-written file.
 
 ## Metrics
 
