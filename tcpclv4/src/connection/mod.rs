@@ -10,7 +10,7 @@ pub mod listen;
 use super::*;
 use rand::seq::IteratorRandom;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     net::SocketAddr,
     slice,
     sync::{Arc, Mutex},
@@ -134,7 +134,7 @@ impl ConnectionPool {
 
     // Report the pool's adjacency for `node` to the BPA, returning whether
     // the BPA holds it. Called under the registry's membership lock.
-    #[cfg_attr(feature = "instrument", instrument(skip(self)))]
+    #[cfg_attr(feature = "instrument", instrument(skip(self), fields(addr = %self.remote_addr)))]
     async fn advertise(&self, node: &NodeId) -> bool {
         let added = match self
             .sink
@@ -164,24 +164,29 @@ impl ConnectionPool {
         added
     }
 
-    // Withdraw the pool's adjacency from the BPA. The pool counts as
-    // advertised until the BPA has answered, so a pool still in the
-    // registry whose withdrawal failed is withdrawn again at the node's
-    // next membership change. Called under the
-    // registry's membership lock.
-    #[cfg_attr(feature = "instrument", instrument(skip(self)))]
-    async fn withdraw(&self) {
-        let withdrawn = self
-            .sink
-            .remove_peer(&self.remote_addr)
-            .await
-            .inspect_err(|e| {
-                warn!(
-                    "Failed to withdraw the adjacency at {}: {e}",
+    // Withdraw the pool's adjacency for `node` from the BPA. The pool
+    // counts as advertised until the BPA has answered, so a pool still in
+    // the registry whose withdrawal failed is withdrawn again at the node's
+    // next membership change. Called under the registry's membership lock.
+    #[cfg_attr(feature = "instrument", instrument(skip(self), fields(addr = %self.remote_addr)))]
+    async fn withdraw(&self, node: &NodeId) {
+        let withdrawn = match self.sink.remove_peer(&self.remote_addr).await {
+            Ok(true) => true,
+            Ok(false) => {
+                debug!(
+                    "The BPA held no adjacency for {node} at {} to withdraw",
                     self.remote_addr
-                )
-            })
-            .is_ok();
+                );
+                true
+            }
+            Err(e) => {
+                warn!(
+                    "Failed to withdraw the adjacency for {node} at {}: {e}",
+                    self.remote_addr
+                );
+                false
+            }
+        };
         self.inner
             .lock()
             .trace_expect("Failed to lock mutex")
@@ -312,15 +317,11 @@ enum NodeAdjacency {
 
 pub struct ConnectionRegistry {
     pools: Mutex<HashMap<SocketAddr, Arc<connection::ConnectionPool>>>,
-    // Serializes membership: session registration and unregistration take
-    // it first and hold it across the pool decision, the change to `pools`
-    // and the BPA's add_peer/remove_peer, so a session registering at an
-    // address whose pool is being torn down waits for the teardown and
-    // starts a fresh pool, and an adjacency is never withdrawn while it is
-    // still being added. One lock for the whole registry: membership
-    // changes are rare (a session coming or going). A forward over an
-    // existing session never takes it; a forward that dials waits for its
-    // session's registration.
+    // Serializes membership: registration and unregistration hold it across
+    // the change to `pools` and the BPA's add_peer/remove_peer, so a session
+    // registering at an address whose pool is being torn down waits for the
+    // teardown, and an adjacency is never withdrawn while it is still being
+    // added. A forward over an existing session never takes it.
     membership: tokio::sync::Mutex<()>,
     // Woken whenever a pool leaves the registry, for waiters on an
     // address losing its last session.
@@ -388,11 +389,11 @@ impl ConnectionRegistry {
     // The per-address dial lock, `None` for an address no dialled session
     // has reached. Callers re-check the pool after acquisition: the previous
     // holder's session may already be registered.
-    pub fn dial_lock(&self, remote_addr: &SocketAddr) -> Option<Arc<tokio::sync::Mutex<()>>> {
+    pub fn dial_lock(&self, remote_addr: SocketAddr) -> Option<Arc<tokio::sync::Mutex<()>>> {
         self.dial_locks
             .lock()
             .trace_expect("Failed to lock mutex")
-            .get(remote_addr)
+            .get(&remote_addr)
             .cloned()
     }
 
@@ -441,26 +442,18 @@ impl ConnectionRegistry {
     ) {
         let _membership = self.membership.lock().await;
 
-        if origin == Origin::Dialled {
-            self.dial_locks
-                .lock()
-                .trace_expect("Failed to lock mutex")
-                .entry(remote_addr)
-                .or_default();
-        }
-
         let pool = match self
             .pools
             .lock()
             .trace_expect("Failed to lock mutex")
             .entry(remote_addr)
         {
-            std::collections::hash_map::Entry::Occupied(mut e) => {
-                let pool = e.get_mut();
+            Entry::Occupied(e) => {
+                let pool = e.get();
                 pool.add(conn, origin);
                 pool.clone()
             }
-            std::collections::hash_map::Entry::Vacant(e) => e
+            Entry::Vacant(e) => e
                 .insert(Arc::new(connection::ConnectionPool::new(
                     conn,
                     origin,
@@ -471,8 +464,24 @@ impl ConnectionRegistry {
                 .clone(),
         };
 
-        if let Some(node) = pool.name_node(node_id) {
-            self.reconcile(&node).await;
+        if origin == Origin::Dialled {
+            self.dial_locks
+                .lock()
+                .trace_expect("Failed to lock mutex")
+                .entry(remote_addr)
+                .or_default();
+        }
+
+        let Some(node) = pool.name_node(node_id) else {
+            return;
+        };
+        let held = self.reconcile(&node).await;
+        let (_, dialable, advertised) = pool.adjacency();
+        if !dialable && !advertised && held == NodeAdjacency::Held {
+            info!(
+                "Withholding {} for {node}: another pool holds the adjacency",
+                pool.remote_addr
+            );
         }
     }
 
@@ -503,34 +512,39 @@ impl ConnectionRegistry {
             .trace_expect("Failed to lock mutex")
             .remove(remote_addr);
 
+        let (node, _, advertised) = pool.adjacency();
+        let Some(node) = node else {
+            return;
+        };
         // Reconcile the node's other pools before withdrawing this one, so
         // a withheld pool of accepted sessions takes over the node without
         // a gap when its last dialable pool goes
-        let (node, _, advertised) = pool.adjacency();
-        if let Some(node) = node
-            && self.reconcile(&node).await == NodeAdjacency::NotHeld
-            && advertised
-        {
-            warn!(
+        let held = self.reconcile(&node).await;
+        if !advertised {
+            return;
+        }
+        match held {
+            NodeAdjacency::Held => info!(
+                "The adjacency for {node} has moved off {}: its last session ended",
+                pool.remote_addr
+            ),
+            NodeAdjacency::NotHeld => warn!(
                 "No pool took over the adjacency for {node} from {}: the node is unreachable until its next session",
                 pool.remote_addr
-            );
+            ),
+            NodeAdjacency::NoPool => {}
         }
-        if advertised {
-            pool.withdraw().await;
-        }
+        pool.withdraw(&node).await;
     }
 
     // Bring the BPA's adjacencies for `node` in line with its pools: every
     // dialable pool naming the node is advertised, and a pool of accepted
     // sessions is advertised only while no dialable pool's adjacency is
-    // held. An accepted session's pool is keyed by the peer's source port:
-    // it cannot grow, so it carries one transfer at a time, while a
-    // dialled pool grows to `max_idle` sessions; and the BPA's ECMP would
-    // pick between them per flow. The withheld pool's sessions still
-    // deliver what the peer sends, and still carry transfers already
-    // handed to them. Returns what the node's pools are left holding.
-    // Called under the membership lock.
+    // held (see Peer identity in the design doc). A withheld pool's
+    // sessions still deliver what the peer sends, and still carry transfers
+    // already handed to them. Returns what the node's pools are left
+    // holding. Called under the membership lock.
+    #[cfg_attr(feature = "instrument", instrument(skip(self)))]
     async fn reconcile(&self, node: &NodeId) -> NodeAdjacency {
         let (dialable, accepted): (Vec<_>, Vec<_>) = self
             .pools
@@ -561,7 +575,7 @@ impl ConnectionRegistry {
             match (preferred, *advertised) {
                 (false, false) => {
                     if pool.advertise(node).await {
-                        info!(
+                        debug!(
                             "Advertising {} for {node}: no dialled pool holds the adjacency",
                             pool.remote_addr
                         );
@@ -574,7 +588,7 @@ impl ConnectionRegistry {
                         "Withholding {} for {node}: a dialled pool holds the adjacency",
                         pool.remote_addr
                     );
-                    pool.withdraw().await;
+                    pool.withdraw(node).await;
                 }
                 (true, false) => {}
             }
@@ -623,7 +637,7 @@ impl ConnectionRegistry {
 mod tests {
     use std::pin::pin;
 
-    use futures::{future::maybe_done, poll};
+    use futures::poll;
     use hardy_bpa::async_trait;
 
     use super::*;
@@ -748,8 +762,8 @@ mod tests {
                 return Err(hardy_bpa::cla::Error::Internal("armed to fail".into()));
             }
             Ok(match self.claims.lock().unwrap().entry(cla_addr.clone()) {
-                std::collections::hash_map::Entry::Occupied(_) => false,
-                std::collections::hash_map::Entry::Vacant(e) => {
+                Entry::Occupied(_) => false,
+                Entry::Vacant(e) => {
                     e.insert(node_ids.to_vec());
                     self.calls.lock().unwrap().push(Call::Add(cla_addr));
                     true
@@ -875,7 +889,7 @@ mod tests {
         let r = pool
             .try_send(hardy_bpa::Bytes::from_static(b"bundle"), OnBusy::Dial)
             .await;
-        assert!(matches!(r, Ok(hardy_bpa::cla::TransferOutcome::Completed)));
+        assert_eq!(r, Ok(hardy_bpa::cla::TransferOutcome::Completed));
     }
 
     #[tokio::test]
@@ -890,7 +904,7 @@ mod tests {
         let r = pool
             .try_send(hardy_bpa::Bytes::from_static(b"bundle"), OnBusy::Queue)
             .await;
-        assert!(matches!(r, Ok(hardy_bpa::cla::TransferOutcome::Completed)));
+        assert_eq!(r, Ok(hardy_bpa::cla::TransferOutcome::Completed));
     }
 
     // A pool of accepted sessions is keyed by the peer's source address,
@@ -907,7 +921,7 @@ mod tests {
         let r = pool
             .try_send(hardy_bpa::Bytes::from_static(b"bundle"), OnBusy::Dial)
             .await;
-        assert!(matches!(r, Ok(hardy_bpa::cla::TransferOutcome::Completed)));
+        assert_eq!(r, Ok(hardy_bpa::cla::TransferOutcome::Completed));
     }
 
     // A dialled session joining a pool of accepted sessions at the same
@@ -938,7 +952,7 @@ mod tests {
     // dialled addresses.
     #[tokio::test]
     async fn only_dialled_addresses_get_a_dial_lock() {
-        let registry = ConnectionRegistry::new(6, core::num::NonZeroUsize::new(16).unwrap());
+        let registry = registry();
         let (accepted, _rx1) = conn(1);
         let (dialled, _rx2) = conn(2);
 
@@ -963,8 +977,8 @@ mod tests {
         registry.unregister_session(&addr(1), &addr(50000)).await;
         registry.unregister_session(&addr(2), &addr(4556)).await;
 
-        assert!(registry.dial_lock(&addr(50000)).is_none());
-        assert!(registry.dial_lock(&addr(4556)).is_some());
+        assert!(registry.dial_lock(addr(50000)).is_none());
+        assert!(registry.dial_lock(addr(4556)).is_some());
     }
 
     // A session that registers at an address while the address's last
@@ -998,15 +1012,16 @@ mod tests {
         let mut teardown = pin!(registry.unregister_session(&local, &remote));
         assert!(poll!(teardown.as_mut()).is_pending());
 
-        // A new session from the same address registers meanwhile
-        let mut registration = pin!(maybe_done(registry.register_session(
+        // A new session from the same address registers meanwhile, and
+        // waits for the teardown
+        let mut registration = pin!(registry.register_session(
             sink.clone(),
             second,
             addr(50000),
             Origin::Accepted,
             Some(node(2)),
-        )));
-        _ = poll!(registration.as_mut());
+        ));
+        assert!(poll!(registration.as_mut()).is_pending());
 
         _ = release_remove.send(());
         teardown.await;
@@ -1141,6 +1156,7 @@ mod tests {
         let _d = register(&registry, &sink, 1, 4556, Origin::Dialled, node(2)).await;
         let rx = register(&registry, &sink, 2, 50000, Origin::Accepted, node(2)).await;
         serve_completed(rx);
+        assert_eq!(sink.claims(), HashMap::from([(tcp(4556), vec![node(2)])]));
 
         let r = registry
             .forward(
@@ -1150,6 +1166,60 @@ mod tests {
             )
             .await;
         assert_eq!(r, Ok(hardy_bpa::cla::TransferOutcome::Completed));
+    }
+
+    // With two dialled pools for a node, the one that goes takes only its
+    // own adjacency with it: the other keeps the node, and the accepted
+    // pool stays withheld.
+    #[tokio::test]
+    async fn a_dialled_pool_leaving_leaves_the_nodes_other_dialled_pool() {
+        let sink = Arc::new(ClaimingSink::default());
+        let registry = registry();
+        let _d = register(&registry, &sink, 1, 4556, Origin::Dialled, node(2)).await;
+        let _e = register(&registry, &sink, 2, 4557, Origin::Dialled, node(2)).await;
+        let _a = register(&registry, &sink, 3, 50000, Origin::Accepted, node(2)).await;
+        sink.take_calls();
+
+        registry.unregister_session(&addr(1), &addr(4556)).await;
+        assert_eq!(sink.take_calls(), vec![Call::Remove(tcp(4556))]);
+        assert_eq!(sink.claims(), HashMap::from([(tcp(4557), vec![node(2)])]));
+    }
+
+    // A session naming a different node from its pool's joins the pool
+    // without an adjacency of its own: the pool's adjacency keeps naming
+    // the first node.
+    #[tokio::test]
+    async fn a_pool_keeps_the_first_node_its_sessions_name() {
+        let sink = Arc::new(ClaimingSink::default());
+        let registry = registry();
+        let _d = register(&registry, &sink, 1, 4556, Origin::Dialled, node(2)).await;
+        let _e = register(&registry, &sink, 2, 4556, Origin::Dialled, node(3)).await;
+
+        assert_eq!(sink.take_calls(), vec![Call::Add(tcp(4556))]);
+        assert_eq!(sink.claims(), HashMap::from([(tcp(4556), vec![node(2)])]));
+    }
+
+    // When the last dialled pool goes and the BPA refuses the accepted
+    // pool's takeover, the dialled adjacency is still withdrawn, and the
+    // node's next membership change tries the accepted pool again.
+    #[tokio::test]
+    async fn a_refused_takeover_is_tried_again_at_the_next_membership_change() {
+        let sink = Arc::new(ClaimingSink::default());
+        let registry = registry();
+        let _d = register(&registry, &sink, 1, 4556, Origin::Dialled, node(2)).await;
+        let _a = register(&registry, &sink, 2, 50000, Origin::Accepted, node(2)).await;
+        sink.take_calls();
+
+        sink.fail_next_add(tcp(50000));
+        registry.unregister_session(&addr(1), &addr(4556)).await;
+        assert_eq!(sink.take_calls(), vec![Call::Remove(tcp(4556))]);
+        assert!(sink.claims().is_empty());
+
+        let _b = register(&registry, &sink, 3, 50001, Origin::Accepted, node(2)).await;
+        assert_eq!(
+            sink.claims(),
+            HashMap::from([(tcp(50000), vec![node(2)]), (tcp(50001), vec![node(2)])])
+        );
     }
 
     // A wait for an address's sessions to close returns once the last one
@@ -1183,7 +1253,7 @@ mod tests {
         let r = pool
             .try_send(hardy_bpa::Bytes::from_static(b"bundle"), OnBusy::Dial)
             .await;
-        assert!(matches!(r, Ok(hardy_bpa::cla::TransferOutcome::Completed)));
+        assert_eq!(r, Ok(hardy_bpa::cla::TransferOutcome::Completed));
 
         let inner = pool.inner.lock().unwrap();
         assert_eq!(inner.idle.len(), 1);

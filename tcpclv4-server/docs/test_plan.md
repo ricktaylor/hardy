@@ -6,7 +6,7 @@
 | **Module** | `hardy-tcpclv4-server` |
 | **Requirements Ref** | [REQ-3](../../docs/requirements.md#req-3-full-compliance-with-rfc9174), [REQ-13](../../docs/requirements.md#req-13-performance), [REQ-15](../../docs/requirements.md#req-15-independent-component-packaging), [REQ-16](../../docs/requirements.md#req-16-kubernetes-packaging), [REQ-19](../../docs/requirements.md#req-19-a-well-featured-suite-of-management-and-monitoring-tools), [LLR 3.x](../../docs/requirements.md#tcpclv4-31) |
 | **Test Suite ID** | PLAN-TCPCL-SERVER-01 |
-| **Version** | 1.2 |
+| **Version** | 1.3 |
 
 ## 1. Introduction
 
@@ -47,7 +47,7 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 | ----- | ----- | ----- | ----- | ----- |
 | **Keep-up (PEER-01)** | Verify a static peer is dialled again when its session ends. | `src/server.rs` | A peer behind a TCP relay; the relayed connection is cut after the session is up. | A second session is dialled and registered at both ends; cancellation stops the loop. |
 | **Cancelled mid-dial (PEER-03)** | Verify cancellation stops a dial in progress. | `src/server.rs` | A peer that accepts the TCP connection and never answers. | `connect_peer` returns at once on cancellation. |
-| **Unregistered (PEER-02)** | Verify dialling stops once the entity has unregistered. | `src/server.rs` | An unregistered entity. | `connect_peer` returns after the refused dial. |
+| **Unregistered (PEER-02)** | Verify dialling stops once the entity has unregistered. | `src/server.rs` | An unregistered entity and a listening peer. | `connect_peer` returns after the refused dial, and no connection reached the peer. |
 
 Additional validation tests cover: missing config file → error, invalid log level, negative or zero MRU, invalid listener address, an empty listener list (dial-only), keepalive zero (disabled) and `null` refused, the TLS section (full parse, key-file alias, lone identity half, contradictions named at build, insecure-skip-verify precedence), malformed TOML/YAML, unknown fields ignored, and large MRU values.
 

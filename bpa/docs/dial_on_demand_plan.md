@@ -80,7 +80,7 @@ Once `forward` stops dialling, the peer of a plan-less static route is probed by
 
 ## Relationship to peer identity
 
-- A dialled session makes a dialable pool; an inbound one does not.
+- A dialled session makes a dialable pool; an inbound one does not. Which of a node's pools the BPA sees stays a rule local to `tcpclv4` (its registry's `reconcile`), and a subsystem dial must go through `Tcpclv4::connect`, which gives the address the dial lock that pool growth needs.
 - Demand for a node is met only by an adjacency announcing one of its EIDs; a session that announces another node is that node's adjacency, whichever node the dial intended.
 - **Neighbour to peer (BP-ARP).** A dial can produce an adjacency whose node ID is not known until the convergence layer learns it, and a node's IDs can change. The `cla::Sink` lacks that seam: `add_peer` with an empty node-ID list records a neighbour, but nothing promotes it, because `add_peer` on an address that is already claimed is refused and an adjacency's node IDs cannot be updated.
 

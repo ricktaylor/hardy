@@ -340,8 +340,7 @@ impl Connector {
         node_id: Option<NodeId>,
     ) -> Result<(), Error>
     where
-        // `Sync` because the session's task holds `&Session` across awaits
-        R: Stream<Item = Result<codec::Message, codec::Error>> + Unpin + Send + Sync + 'static,
+        R: Stream<Item = Result<codec::Message, codec::Error>> + Unpin + Send + 'static,
     {
         let registry = self.ctx.registry.clone();
         let sink = self.ctx.sink.clone();

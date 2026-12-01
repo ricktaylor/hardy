@@ -53,6 +53,14 @@ The schema is strict: an unknown key in a TCPCLv4 section (including its `tls` b
 | `contact-timeout` | `1` to `60` (seconds) | `15` | Time to wait for a CONTACT header from a connecting peer. Increase to `30` for high-latency links. RFC 9174 caps the recommendation at 60 seconds; values outside the range are a startup error. |
 | `keepalive-interval` | Non-negative integer (seconds) | `60` | Interval for keepalive signals on idle connections. `0` disables; `null` is not accepted. Use `120` for satellite links. |
 
+### Which Sessions Carry Traffic
+
+A TCPCLv4 entity forwards to a peer node over the sessions it dialled whenever it holds one. A session the peer opened then carries no outbound bundles, although it still delivers everything the peer sends. This is expected, not a fault: the BPA is shown only the dialled sessions for that node, and the peer's session takes over if the dialled ones go.
+
+Throughput can differ by direction. A pool of sessions this node dialled grows to `max-idle-connections`, while a session the peer opened carries one transfer at a time. A node that cannot dial its peer, through configuration or a firewall, sends to it only over the peer's sessions, so it sends more slowly than a peer that dials.
+
+The TCPCLv4 CLA embedded in `bpa-server` never dials, so it sends only over the sessions its peers open. The standalone `tcpclv4-server` redials each of its `peers` at a fixed interval of 5 seconds, with no backoff.
+
 ### `tls` — TLS Configuration
 
 When a `tls` block is present on a CLA entry, TLS is offered to peers; a

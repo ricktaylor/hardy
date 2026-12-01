@@ -62,7 +62,7 @@ The tcpclv4-server wraps the `hardy-tcpclv4` library. Protocol-level verificatio
 | Test Function | Scope |
 | :--- | :--- |
 | `static_peer_is_redialled_when_its_session_ends` | PEER-01: a cut session to a static peer is dialled again, and cancellation stops the loop |
-| `static_peer_dialling_stops_once_unregistered` | PEER-02: an unregistered entity stops dialling |
+| `static_peer_dialling_stops_once_unregistered` | PEER-02: an unregistered entity's dial is refused before it reaches the peer, and dialling stops |
 | `static_peer_dialling_stops_when_cancelled_mid_dial` | PEER-03: cancellation stops a dial in progress |
 
 ### Cross-Coverage from Other Test Suites

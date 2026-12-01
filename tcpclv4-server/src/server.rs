@@ -2,7 +2,7 @@
 // loaded `Config`, registers it with the BPA, dials the static peers, and
 // runs until cancelled.
 
-use core::time::Duration;
+use core::{ops::ControlFlow, time::Duration};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -10,7 +10,10 @@ use hardy_async::{CancellationToken, TaskPool};
 use hardy_bpa::{bpa::BpaRegistration, cla};
 use hardy_proto::client::RemoteBpa;
 use hardy_tcpclv4::Tcpclv4;
-use tokio::{net::lookup_host, time::Instant};
+use tokio::{
+    net::lookup_host,
+    time::{Instant, sleep_until},
+};
 use tracing::{info, warn};
 
 use crate::config::Config;
@@ -106,64 +109,71 @@ impl Tcpclv4Server {
     // Keeps `peer` connected until the server is cancelled or the entity
     // unregisters: dials it, waits until the entity holds no session to the
     // dialled address (the peer restarted, or the link went away), and dials
-    // again. Resolution and
-    // connection failures are not fatal: a static peer may simply not be up
-    // yet. Dials of one peer start at least `redial_interval` apart.
+    // again. Resolution and connection failures are not fatal: a static peer
+    // may simply not be up yet. Dials of one peer start at least
+    // `redial_interval` apart. Cancellation stops it at any await, a name
+    // lookup or a dial in progress included.
     //
-    // This is the minimal keep-up target; the BPA's dial subsystem
-    // (bpa/docs/dial_on_demand_plan.md) is planned to take it over.
+    // The BPA's dial subsystem (bpa/docs/dial_on_demand_plan.md) is planned
+    // to take this over.
     async fn connect_peer(
         cla: &Tcpclv4,
         peer: &str,
         redial_interval: Duration,
         cancel: CancellationToken,
     ) {
-        loop {
-            let dialled_at = Instant::now();
-            match lookup_host(peer).await {
-                Ok(mut addrs) => {
-                    if let Some(addr) = addrs.next() {
-                        info!("Connecting to peer {peer} ({addr})");
-                        // A dial to an unreachable peer can retry for several
-                        // contact timeouts; shutdown does not wait for it
-                        let connected = tokio::select! {
-                            r = cla.connect(&addr) => r,
-                            _ = cancel.cancelled() => return,
-                        };
-                        match connected {
-                            Ok(()) => {
-                                info!("Connected to peer {peer}");
-                                tokio::select! {
-                                    _ = cla.disconnected(&addr) => {
-                                        info!("No session left to peer {peer} ({addr})");
-                                    }
-                                    _ = cancel.cancelled() => return,
-                                }
-                            }
-                            Err(cla::Error::Disconnected) => {
-                                info!("Unregistered from the BPA: no longer dialling peer {peer}");
-                                return;
-                            }
-                            Err(e) => warn!("Failed to connect to peer {peer}: {e}"),
-                        }
-                    } else {
-                        warn!("No addresses resolved for peer {peer}");
+        cancel
+            .run_until_cancelled(async {
+                loop {
+                    let dialled_at = Instant::now();
+                    if Self::dial_and_hold(cla, peer).await.is_break() {
+                        return;
                     }
+                    sleep_until(dialled_at + redial_interval).await;
                 }
-                Err(e) => warn!("Failed to resolve peer {peer}: {e}"),
-            }
+            })
+            .await;
+    }
 
-            tokio::select! {
-                _ = tokio::time::sleep_until(dialled_at + redial_interval) => {}
-                _ = cancel.cancelled() => return,
+    // Resolves and dials `peer` once and, when the dial succeeds, waits
+    // until the entity holds no session to the dialled address. Breaks when
+    // the entity has unregistered.
+    async fn dial_and_hold(cla: &Tcpclv4, peer: &str) -> ControlFlow<()> {
+        let addr = match lookup_host(peer).await.map(|mut addrs| addrs.next()) {
+            Ok(Some(addr)) => addr,
+            Ok(None) => {
+                warn!("No addresses resolved for peer {peer}");
+                return ControlFlow::Continue(());
             }
+            Err(e) => {
+                warn!("Failed to resolve peer {peer}: {e}");
+                return ControlFlow::Continue(());
+            }
+        };
+        info!("Connecting to peer {peer} ({addr})");
+        match cla.connect(&addr).await {
+            Ok(()) => {
+                info!("Connected to peer {peer}");
+                cla.disconnected(addr).await;
+                info!("No session left to peer {peer} ({addr})");
+            }
+            Err(cla::Error::Disconnected) => {
+                info!("Unregistered from the BPA: no longer dialling peer {peer}");
+                return ControlFlow::Break(());
+            }
+            Err(e) => warn!("Failed to connect to peer {peer}: {e}"),
         }
+        ControlFlow::Continue(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
+    // Aliased: this module's `TcpListener` is tokio's
+    use std::{
+        io::ErrorKind,
+        net::{SocketAddr, TcpListener as BlockingTcpListener},
+    };
 
     use hardy_bpa::{
         async_trait,
@@ -355,11 +365,13 @@ mod tests {
     }
 
     // An entity that has unregistered from the BPA cannot carry sessions,
-    // so the server stops dialling its static peers instead of retrying
-    // forever.
+    // so the server's dial is refused before it reaches the peer, and the
+    // server stops dialling instead of retrying forever.
     #[tokio::test]
     async fn static_peer_dialling_stops_once_unregistered() {
-        let (peer, peer_listen, _peer_adjacencies) = listening_entity().await;
+        let peer = BlockingTcpListener::bind("127.0.0.1:0").unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let peer_listen = peer.local_addr().unwrap();
         let cla = Tcpclv4::builder().build().unwrap();
         let (tx, _rx) = mpsc::unbounded_channel();
         cla.on_register(Box::new(AddPeerSink(tx)), &[ipn(1)], None)
@@ -378,7 +390,10 @@ mod tests {
         )
         .await
         .expect("connect_peer kept dialling for an unregistered entity");
-
-        peer.on_unregister().await;
+        assert_eq!(
+            peer.accept().map_err(|e| e.kind()).err(),
+            Some(ErrorKind::WouldBlock),
+            "an unregistered entity dialled its static peer"
+        );
     }
 }

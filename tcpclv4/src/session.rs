@@ -370,7 +370,7 @@ where
     }
 
     async fn reject_msg(
-        &self,
+        &mut self,
         reason_code: codec::MessageRejectionReasonCode,
         rejected_message: u8,
     ) -> Result<(), Error> {
@@ -386,7 +386,7 @@ where
         Ok(())
     }
 
-    async fn unexpected_msg(&self, rejected_message: codec::MessageType) -> Result<(), Error> {
+    async fn unexpected_msg(&mut self, rejected_message: codec::MessageType) -> Result<(), Error> {
         self.reject_msg(
             codec::MessageRejectionReasonCode::Unexpected,
             rejected_message as u8,
@@ -1374,7 +1374,7 @@ mod tests {
         let (writer_tx, writer_rx) = tokio::sync::mpsc::channel(16);
         drop(writer_rx);
         let (_sink_tx, from_sink) = tokio::sync::mpsc::channel(1);
-        let (session, _ingest_rx) = Session::new(
+        let (mut session, _ingest_rx) = Session::new(
             futures::stream::empty::<Result<codec::Message, codec::Error>>(),
             writer::WriterHandle::new(writer_tx),
             MockSink::new(false, None),

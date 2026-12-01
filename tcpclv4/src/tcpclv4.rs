@@ -84,11 +84,13 @@ impl Tcpclv4 {
         max_outstanding_transfers: NonZeroUsize,
         tls: Option<Arc<tls::Tls>>,
     ) -> Self {
-        // A bound socket has a local address; one that cannot report it
-        // is left out rather than failing construction
         let listen_addresses = listeners
             .iter()
-            .filter_map(|listener| listener.local_addr().ok())
+            .map(|listener| {
+                listener
+                    .local_addr()
+                    .trace_expect("A bound listener has a local address")
+            })
             .collect();
         Self {
             contact_timeout,
@@ -142,7 +144,7 @@ impl Tcpclv4 {
 
     /// Initiates a TCP connection to a remote peer (RFC 9174 Section 3).
     ///
-    /// Retries up to 5 times on timeout before returning an error. A dial started before registration, or after the entity has unregistered, is refused with [`cla::Error::Disconnected`]. The check is made once, as the dial starts, so a dial already under way when the entity unregisters is not refused this way.
+    /// Makes up to 5 attempts, trying again only after an attempt times out. A dial started before registration, or after the entity has unregistered, is refused with [`cla::Error::Disconnected`]. The check is made once, as the dial starts: a dial already under way when the entity unregisters runs on, and can return `Ok` for a session that ends as soon as it starts.
     ///
     /// Dropping the returned future abandons the dial. A session it had already negotiated stays up, registered like any other, and [`disconnected`](Self::disconnected) waits for it.
     pub async fn connect(&self, remote_addr: &SocketAddr) -> cla::Result<()> {
@@ -175,8 +177,8 @@ impl Tcpclv4 {
     /// Waits until this entity holds no session to `remote_addr`, dialled or accepted.
     ///
     /// Returns at once when there is none. An embedder that keeps a peer connected waits on this after [`connect`](Self::connect) succeeds, then dials again.
-    pub async fn disconnected(&self, remote_addr: &SocketAddr) {
-        self.registry.sessions_closed(remote_addr).await
+    pub async fn disconnected(&self, remote_addr: SocketAddr) {
+        self.registry.sessions_closed(&remote_addr).await
     }
 
     /// Creates a ConnectionContext for use in connect/forward operations.
@@ -395,7 +397,7 @@ async fn transmit(
         // An address no dialled session has reached belongs to a pool of
         // accepted sessions, the peer's source address: there is nothing to
         // dial, so queue on whatever session remains
-        let Some(dial_lock) = ctx.registry.dial_lock(&remote_addr) else {
+        let Some(dial_lock) = ctx.registry.dial_lock(remote_addr) else {
             return ctx
                 .registry
                 .forward(&remote_addr, bundle, connection::OnBusy::Queue)
@@ -735,7 +737,7 @@ mod tests {
     // forwarding over the dialled pool alone, and the withheld session
     // still delivers what the peer sends.
     #[tokio::test]
-    async fn peers_session_withholds_its_adjacency_from_an_own_dial() {
+    async fn peers_session_is_withheld_while_the_own_dial_holds_the_adjacency() {
         let (a, a_sink, mut a_events, a_listen) = entity(1).await;
         let (b, _b_sink, mut b_events, b_listen) = entity(2).await;
 
@@ -791,7 +793,8 @@ mod tests {
             r = &mut dial => panic!("connect returned {r:?} before its session registered"),
             // the timeout only bounds a regression; the dial follows at once
             r = timeout(Duration::from_secs(10), registering) => {
-                r.expect("the dial never reached registration").unwrap()
+                r.expect("the dial never reached registration")
+                    .expect("the sink dropped the held call");
             }
         }
         drop(dial);
@@ -800,7 +803,7 @@ mod tests {
         // The peer goes away, and the session with it
         b.on_unregister().await;
         // the timeout only bounds a regression; the session ends at once
-        timeout(Duration::from_secs(10), a.disconnected(&b_listen))
+        timeout(Duration::from_secs(10), a.disconnected(b_listen))
             .await
             .expect("the abandoned dial's session was never unregistered");
 
@@ -808,6 +811,23 @@ mod tests {
         // adjacency its registration claimed
         a.on_unregister().await;
         assert!(a_sink.claims.lock().unwrap().is_empty());
+    }
+
+    // An entity that has not registered has no BPA to hand sessions to,
+    // so a dial is refused before it reaches the peer.
+    #[tokio::test]
+    async fn connect_before_registration_is_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let cla = Tcpclv4::builder().build().unwrap();
+
+        let r = cla.connect(&listener.local_addr().unwrap()).await;
+        assert!(matches!(r, Err(cla::Error::Disconnected)), "{r:?}");
+        assert_eq!(
+            listener.accept().map_err(|e| e.kind()).err(),
+            Some(std::io::ErrorKind::WouldBlock),
+            "an unregistered entity dialled"
+        );
     }
 
     // The transfer MRU sessions advertise is the configured value folded
@@ -872,7 +892,7 @@ mod tests {
     // `transmit` returning is the barrier after which a dial would be
     // sitting in its accept queue.
     #[tokio::test]
-    async fn transmit_never_dials_an_address_no_dialled_session_reached() {
+    async fn transmit_never_dials_an_address_only_accepted_sessions_reached() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
@@ -911,8 +931,8 @@ mod tests {
         assert!(cla.tls.is_none());
 
         let cla = Tcpclv4::builder()
-            .listen("[::1]:0".parse().unwrap())
-            .listen("[::1]:0".parse().unwrap())
+            .listen("127.0.0.1:0".parse().unwrap())
+            .listen("127.0.0.1:0".parse().unwrap())
             .build()
             .unwrap();
         let listeners = cla.listeners.lock().unwrap();
@@ -933,7 +953,7 @@ mod tests {
     // background accept task.
     #[test]
     fn bind_failures_surface_at_build() {
-        let occupied = std::net::TcpListener::bind("[::1]:0").unwrap();
+        let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = occupied.local_addr().unwrap();
         let Err(err) = Tcpclv4::builder().listen(address).build() else {
             panic!("binding an occupied port must fail");
@@ -946,7 +966,7 @@ mod tests {
     #[test]
     fn required_tls_listeners_need_an_identity() {
         let Err(err) = Tcpclv4::builder()
-            .listen("[::1]:0".parse().unwrap())
+            .listen("127.0.0.1:0".parse().unwrap())
             .tls(
                 tls::Tls::builder()
                     .dangerous()
