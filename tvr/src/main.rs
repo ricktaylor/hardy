@@ -52,7 +52,6 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn inner_main(config: config::Config) -> anyhow::Result<()> {
-    // Describe metrics
     metrics::describe_gauge!(
         "tvr_contacts",
         metrics::Unit::Count,
@@ -85,16 +84,14 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
         "Contact plan file reload attempts"
     );
 
-    // Create scheduler channel (handle available immediately, task starts after registration)
+    // The handle works at once; the task starts after registration.
     let (scheduler_handle, scheduler_rx) = scheduler::channel();
 
-    // Create the routing agent
     let agent = Arc::new(contacts::TvrAgent::new(
         config.priority,
         scheduler_handle.clone(),
     ));
 
-    // Connect to BPA and register as a RoutingAgent
     info!("Connecting to BPA at {}", config.bpa_address);
 
     let remote_bpa = hardy_proto::client::RemoteBpa::new(config.bpa_address);
@@ -113,16 +110,14 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
     let tasks = TaskPool::new();
     hardy_async::signal::listen_for_cancel(&tasks);
 
-    // Start scheduler task (sink is now available after registration)
+    // The sink exists only once registration has completed.
     {
         let sink = agent.sink().expect("sink should be set after registration");
         scheduler::start(scheduler_rx, sink, &tasks);
     }
 
-    // Start TVR gRPC session server
     server::start(config.grpc_listen, &agent, &tasks).await;
 
-    // Load contact plan file if configured
     if let Some(contact_plan) = &config.contact_plan {
         let source = format!("file:{}", contact_plan.display());
         contact_plan::reload(
@@ -170,7 +165,6 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
 
     tasks.cancel_token().cancelled().await;
 
-    // Gracefully unregister from the BPA
     agent.unregister().await;
 
     tasks.shutdown().await;

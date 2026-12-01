@@ -8,7 +8,6 @@ use tracing::{debug, error, info, warn};
 
 use crate::{contacts::Contact, parser, scheduler::SchedulerHandle};
 
-// Why a contact plan file could not be loaded.
 #[derive(Debug, Error)]
 pub enum LoadError {
     #[error("'{0}' not found")]
@@ -23,15 +22,13 @@ pub enum LoadError {
     Parse { path: PathBuf, errors: String },
 }
 
-// Whether a load is the first, at startup, or a watched reload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Load {
     Startup,
     Reload,
 }
 
-// Reads and parses a contact plan file. What a missing or bad file means is
-// the caller's to decide.
+// What a missing or bad file means is the caller's to decide.
 pub async fn load(path: &Path) -> Result<Vec<Contact>, LoadError> {
     let input = tokio::fs::read_to_string(path)
         .await
@@ -132,7 +129,6 @@ mod tests {
         Remove(EidPattern, RouteAction, u32),
     }
 
-    // Records every route change the scheduler makes, in order.
     #[derive(Default)]
     struct RecordingSink {
         calls: Mutex<Vec<Call>>,
@@ -186,7 +182,6 @@ mod tests {
         )
     }
 
-    // A running scheduler over a recording sink, and a contact plan file.
     struct Fixture {
         _dir: TempDir,
         path: PathBuf,
@@ -196,7 +191,6 @@ mod tests {
     }
 
     impl Fixture {
-        // A contact plan file holding `contents`, not yet loaded.
         fn with_plan(contents: &str) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("contact_plan");
@@ -216,7 +210,6 @@ mod tests {
             }
         }
 
-        // A contact plan file whose contact is already installed.
         async fn installed() -> Self {
             let fixture = Self::with_plan(PLAN);
             fixture.reload().await;
@@ -231,16 +224,14 @@ mod tests {
             self.load(Load::Reload).await;
         }
 
-        // Stops the scheduler and returns the route changes it made. It
-        // answers a replace only after every earlier command and its route
-        // changes, so the calls are complete once a load has returned.
+        // The scheduler answers a replace only after every earlier command
+        // and its route changes, so the calls are complete once a load has
+        // returned.
         async fn finish(self) -> Vec<Call> {
             self.tasks.shutdown().await;
             self.sink.calls.lock().unwrap().drain(..).collect()
         }
 
-        // Restores the original plan, reloads it, and returns every route
-        // change made.
         async fn restore(self) -> Vec<Call> {
             fs::write(&self.path, PLAN).unwrap();
             self.reload().await;
@@ -289,8 +280,6 @@ mod tests {
         assert_eq!(fixture.restore().await, vec![add(), remove(), add()]);
     }
 
-    // Naming the default priority, or leaving it out, is the same contact:
-    // an edit from one to the other withdraws and re-adds nothing.
     #[tokio::test]
     async fn naming_the_default_priority_leaves_the_contact_installed() {
         let fixture = Fixture::installed().await;

@@ -15,7 +15,6 @@ use tracing::{error, info, warn};
 
 use super::loader::{self, LoadError};
 
-// Default route priority when not specified per-route.
 const DEFAULT_PRIORITY: u32 = 100;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -81,7 +80,6 @@ impl StaticRoutesAgent {
     }
 }
 
-// Whether a load is the first, at registration, or a watched reload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Load {
     Startup,
@@ -137,8 +135,6 @@ async fn reload_routes(
     routes.extend(accepted);
 }
 
-// Loads the routes file, or logs why it could not be loaded and returns
-// `None`, leaving the installed routes as they are.
 async fn load_routes(routes_file: &Path, load: Load) -> Option<Vec<StaticRoute>> {
     match (loader::load_routes(routes_file).await, load) {
         (Ok(routes), _) => Some(routes),
@@ -176,8 +172,7 @@ fn with_resolved_priority(routes: Vec<StaticRoute>, priority: u32) -> Vec<Static
         .collect()
 }
 
-// Withdraws `routes` from the RIB, returning those withdrawn. A route whose
-// withdrawal fails stays tracked as installed, so the next reload tries it
+// A route whose withdrawal fails stays tracked, so the next reload tries it
 // again.
 async fn withdraw_routes(sink: &dyn RoutingSink, routes: &[StaticRoute]) -> Vec<StaticRoute> {
     let mut withdrawn = Vec::new();
@@ -194,9 +189,8 @@ async fn withdraw_routes(sink: &dyn RoutingSink, routes: &[StaticRoute]) -> Vec<
     withdrawn
 }
 
-// Installs `routes` in the RIB, returning those accepted. A rejected route
-// stays out of the tracked set, so each reload tries it again and warns
-// again, instead of treating a route the RIB refused as installed.
+// A rejected route stays untracked, so each reload tries it and warns again
+// instead of treating a route the RIB refused as installed.
 async fn install_routes(sink: &dyn RoutingSink, routes: Vec<StaticRoute>) -> Vec<StaticRoute> {
     let mut accepted = Vec::new();
     for r in routes {
@@ -265,8 +259,6 @@ mod tests {
         Remove(EidPattern, RouteAction, u32),
     }
 
-    // Records every route change the agent asks for, in order, and refuses
-    // adds or withdrawals while told to.
     #[derive(Default)]
     struct RecordingSink {
         calls: Mutex<Vec<Call>>,
@@ -332,7 +324,6 @@ mod tests {
         )
     }
 
-    // A routes file and the agent's state, over a recording sink.
     struct Fixture {
         _dir: TempDir,
         path: PathBuf,
@@ -341,7 +332,6 @@ mod tests {
     }
 
     impl Fixture {
-        // A routes file holding `contents`, not yet loaded.
         fn with_file(contents: &str) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("static_routes");
@@ -354,7 +344,6 @@ mod tests {
             }
         }
 
-        // A routes file whose route is already installed.
         async fn installed() -> Self {
             let fixture = Self::with_file(ROUTES);
             fixture.reload().await;
@@ -444,8 +433,6 @@ mod tests {
         assert!(fixture.routes.into_inner().unwrap().is_empty());
     }
 
-    // Naming the default priority, or leaving it out, is the same route:
-    // an edit from one to the other withdraws and re-adds nothing.
     #[tokio::test]
     async fn naming_the_default_priority_leaves_the_route_installed() {
         let fixture = Fixture::installed().await;
@@ -469,8 +456,6 @@ mod tests {
         assert_eq!(fixture.calls(), vec![add_at(3)]);
     }
 
-    // A route the RIB rejects is not tracked as installed, so the next
-    // reload adds it again.
     #[tokio::test]
     async fn a_rejected_route_is_tried_again_at_the_next_reload() {
         let fixture = Fixture::with_file(ROUTES);
@@ -483,8 +468,6 @@ mod tests {
         assert_eq!(fixture.calls(), vec![add(), add()]);
     }
 
-    // A route whose withdrawal fails stays tracked as installed, so the
-    // next reload withdraws it again.
     #[tokio::test]
     async fn a_failed_withdrawal_is_tried_again_at_the_next_reload() {
         let fixture = Fixture::installed().await;
