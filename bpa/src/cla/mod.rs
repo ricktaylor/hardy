@@ -222,10 +222,9 @@ pub enum TransferOutcome {
 ///
 /// Returned by [`Factory::request`], or passed to
 /// [`BpaRegistration::register_cla`](crate::bpa::BpaRegistration::register_cla)
-/// alongside the CLA, and sampled exactly once: the BPA snapshots every
-/// field at registration, so none of them can change — or be re-read —
-/// for the lifetime of the registration. A CLA with nothing to declare
-/// registers with `ClaInit::default()`.
+/// with the CLA. The BPA reads it once, at registration, and holds it for
+/// the life of the registration. A CLA with nothing to declare registers
+/// with `ClaInit::default()`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ClaInit {
     /// The address type this CLA handles, if any. The BPA records it

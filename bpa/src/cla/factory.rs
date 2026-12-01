@@ -31,9 +31,6 @@ pub struct Terms {
 }
 
 impl Terms {
-    // Settles a CLA's declarations against the BPA's own receive limit:
-    // the smaller limit wins, and a side that declared none defers to the
-    // other. Lanes are the CLA's own count, so they pass through.
     pub(crate) fn negotiate(init: &ClaInit, max_bundle_size: Option<NonZeroU64>) -> Self {
         Self {
             lane_count: init.lane_count,
@@ -63,8 +60,7 @@ pub struct Context {
 }
 
 impl Context {
-    /// Mints a context. The BPA does this; a CLA's tests mint one to build
-    /// the CLA under the terms they exercise.
+    /// Makes a context, as a CLA's tests do to build it under chosen terms.
     pub fn new(sink: Arc<dyn Sink>, node_ids: Arc<NodeIds>, terms: Terms) -> Self {
         Self {
             sink,

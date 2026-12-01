@@ -26,7 +26,6 @@ impl Sink {
         }
     }
 
-    // Marks the agent as filed under the sink's name.
     pub fn file(&self) {
         self.filed.call_once(|| ());
     }
@@ -130,7 +129,6 @@ mod tests {
         routing::{AgentContext, AgentFactory, RoutingAgent, agent::factory::BoxFactory},
     };
 
-    /// Keeps its sink once registered.
     struct TestAgent {
         sink: Once<Box<dyn RoutingSink>>,
     }
@@ -156,8 +154,6 @@ mod tests {
         }
     }
 
-    // A factory that fails releases its name, and the sink it kept never
-    // acts for, or unregisters, the agent registered under the name next.
     #[tokio::test]
     async fn a_failed_build_frees_the_name_and_its_sink_stays_dead() {
         let bpa = Bpa::builder().build().await.unwrap();
