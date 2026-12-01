@@ -95,7 +95,7 @@ impl Debug for Context {
 /// or loading TLS material, happens before the factory is handed over, so
 /// the embedder sees the error where it configures the CLA. An already
 /// built CLA is therefore a factory whose `build` returns it: `Tcpclv4`
-/// and the file CLA are, and [`Registration`] pairs any other built CLA
+/// and the file CLA are, and [`Prebuilt`] pairs any other built CLA
 /// with its declarations.
 pub trait Factory: Send {
     /// The CLA's set-once declarations, read once, before the build.
@@ -116,27 +116,23 @@ pub trait Factory: Send {
 /// There is deliberately no conversion from a bare CLA, which would
 /// register it with `ClaInit::default()` and silently drop whatever it
 /// declares.
-pub struct Registration {
-    /// The CLA implementation.
-    pub cla: Arc<dyn Cla>,
-
-    /// The CLA's declarations, snapshotted at registration.
-    pub init: ClaInit,
+pub struct Prebuilt {
+    cla: Arc<dyn Cla>,
+    init: ClaInit,
 }
 
-impl Registration {
-    /// A registration with explicit declarations.
+impl Prebuilt {
+    /// Pairs a built CLA with its declarations.
     pub fn new(cla: Arc<dyn Cla>, init: ClaInit) -> Self {
         Self { cla, init }
     }
 }
 
-impl Factory for Registration {
+impl Factory for Prebuilt {
     fn request(&self) -> ClaInit {
         self.init
     }
 
-    /// Returns the CLA, which takes its sink in [`Cla::on_register`].
     fn build(self, _cx: Context) -> Result<Arc<dyn Cla>> {
         Ok(self.cla)
     }
