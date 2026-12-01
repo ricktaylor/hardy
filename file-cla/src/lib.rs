@@ -156,11 +156,9 @@ impl Cla {
     }
 }
 
-/// A built CLA is the factory
-/// [`BpaBuilder::cla`](hardy_bpa::builder::BpaBuilder::cla) takes: its
-/// directories are resolved by [`Cla::new`]. It declares nothing (no
-/// address type, lanes, or receive limit) and takes its sink in
-/// `on_register`.
+/// A built CLA is its own factory: [`Cla::new`] has already resolved its
+/// directories. It declares nothing (no address type, lanes, or receive
+/// limit).
 impl Factory for Cla {
     fn build(self, _cx: Context) -> ClaResult<Arc<dyn BpaCla>> {
         Ok(Arc::new(self))

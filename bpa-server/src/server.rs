@@ -330,10 +330,8 @@ impl BpaServer {
     }
 }
 
-// Builds one configured CLA and hands it to the builder as its factory.
-// Building binds the CLA's listeners and loads its files here, so an
-// environment error names the CLA before the BPA is constructed. An
-// unknown type is skipped with a warning.
+// Building here binds the CLA's listeners and loads its files, so an
+// environment error names the CLA before the BPA is constructed.
 #[allow(
     unused_variables,
     reason = "`policy` is used only with the `tcpclv4` or `file-cla` feature"

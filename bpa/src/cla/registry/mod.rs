@@ -14,7 +14,6 @@ use crate::claim_table::ClaimTable;
 mod record;
 mod sink;
 
-// A configured CLA, built when the registry starts.
 struct PendingCla {
     name: String,
     factory: BoxFactory,
@@ -31,8 +30,6 @@ impl ClaRegistryBuilder {
         Self { clas: Vec::new() }
     }
 
-    // Parks a configured CLA, in configuration order, refusing a name
-    // already configured.
     pub fn insert(
         &mut self,
         name: String,
@@ -51,10 +48,6 @@ impl ClaRegistryBuilder {
         Ok(())
     }
 
-    // Transition to the running registry with the configured CLAs parked.
-    // Building and activation happen in [`ClaRegistry::start`], after
-    // storage recovery: `Cla::on_register` opens listeners (tcpclv4), and
-    // registrations must not race the consistency check.
     pub fn build(
         self,
         node_ids: &Arc<node_ids::NodeIds>,
@@ -80,8 +73,6 @@ impl ClaRegistryBuilder {
 pub struct ClaRegistry {
     node_ids: Arc<node_ids::NodeIds>,
     clas: ClaimTable<String, Arc<Cla>>,
-    // Builder-configured CLAs, parked until `start` builds and activates
-    // them after storage recovery.
     pending: hardy_async::sync::spin::Mutex<Vec<PendingCla>>,
     rib: Arc<routing::Rib>,
     store: Arc<storage::store::Store>,
@@ -140,14 +131,8 @@ impl ClaRegistry {
         self.tasks.shutdown().await;
     }
 
-    // Full registration in one step: claims `name`, builds the CLA against
-    // the settled terms, files it under the claim, and activates it.
     // Configured CLAs and runtime registrations (in-process or via gRPC)
     // all arrive here.
-    //
-    // The name is claimed before the factory runs, so a taken name is
-    // refused before anything is built, and the factory runs outside the
-    // registry's lock.
     pub async fn register(
         self: &Arc<Self>,
         name: String,
@@ -415,9 +400,8 @@ mod tests {
         (factory, seen_rx)
     }
 
-    // The factory runs against a claim on its name, outside the registry's
-    // lock: a factory may log, allocate or reach back into the registry,
-    // any of which would spin against a lock still held.
+    // A factory may log, allocate or reach back into the registry, any of
+    // which would spin against a lock still held.
     #[tokio::test]
     async fn the_factory_runs_against_a_claim_outside_the_lock() {
         let bpa = Bpa::builder().build().await.unwrap();
@@ -438,7 +422,6 @@ mod tests {
         bpa.shutdown().await;
     }
 
-    // A name already registered is refused before its factory runs.
     #[tokio::test]
     async fn a_taken_name_is_refused_before_the_build() {
         let bpa = Bpa::builder().build().await.unwrap();

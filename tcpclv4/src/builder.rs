@@ -203,12 +203,9 @@ impl Tcpclv4Builder {
     }
 }
 
-/// A built entity is the factory
-/// [`BpaBuilder::cla`](hardy_bpa::builder::BpaBuilder::cla) takes: the
-/// listeners are bound and the TLS material is loaded by
-/// [`Tcpclv4Builder::build`], so registering it cannot fail on the
-/// environment. It declares its [`Tcpclv4::cla_init`] and takes its sink
-/// in `on_register`.
+/// A built entity is its own factory: [`Tcpclv4Builder::build`] has already
+/// bound the listeners and loaded the TLS material, so registering it
+/// cannot fail on the environment. It declares its [`Tcpclv4::cla_init`].
 impl Factory for Tcpclv4 {
     fn request(&self) -> ClaInit {
         self.cla_init()

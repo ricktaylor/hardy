@@ -32,11 +32,10 @@ impl cla::Sink for Sink {
     ) -> Result<cla::Acceptance> {
         let cla = self.cla().ok_or(cla::Error::Disconnected)?;
 
-        // A CLA that unregisters mid-stream must not land its bundle: the
-        // registration's token races every pull, so teardown wakes this
-        // stream immediately — even parked behind a stalled producer — and
-        // the transfer surfaces as cancelled. Sink-side, so the dispatcher's
-        // stream consumers stay registration-agnostic.
+        // A CLA that unregisters mid-stream must not land its bundle. The
+        // registration's token races every pull, so teardown wakes the stream
+        // even behind a stalled producer. Doing it here keeps the dispatcher's
+        // stream consumers registration-agnostic.
         let mut stream = crate::stream::CancellableReceiver {
             inner: stream,
             token: cla.cancel.clone(),
