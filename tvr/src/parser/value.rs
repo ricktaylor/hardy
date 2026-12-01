@@ -40,7 +40,7 @@ pub enum ValueError {
     Duration(#[source] DurationError),
 
     #[error("duration must be greater than zero")]
-    ZeroDuration,
+    DurationZero,
 
     #[error("invalid bandwidth: {0}")]
     Bandwidth(#[source] BandwidthError),
@@ -105,7 +105,7 @@ pub fn cron(token: &str) -> Result<CronExpr, ValueError> {
 pub fn duration(token: &str) -> Result<Duration, ValueError> {
     let d = parse_duration(token).map_err(ValueError::Duration)?;
     if d.is_zero() {
-        return Err(ValueError::ZeroDuration);
+        return Err(ValueError::DurationZero);
     }
     Ok(d)
 }
@@ -180,7 +180,7 @@ mod tests {
         ));
         assert!(matches!(cron("0 8 *"), Err(ValueError::Cron(_))));
         assert!(matches!(duration("1month"), Err(ValueError::Duration(_))));
-        assert!(matches!(duration("0m"), Err(ValueError::ZeroDuration)));
+        assert!(matches!(duration("0m"), Err(ValueError::DurationZero)));
         assert!(matches!(bandwidth("10X"), Err(ValueError::Bandwidth(_))));
         assert!(matches!(delay("30"), Err(ValueError::Delay(_))));
         assert!(matches!(
