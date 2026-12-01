@@ -28,7 +28,7 @@ struct Args {
     #[arg(short = 'u', long = "upgrade-store")]
     upgrade_storage: bool,
 
-    /// Attempt to recover any damaged records in the store
+    /// Reconcile the metadata store with the bundle store at startup
     #[arg(short = 'r', long = "recover-store")]
     recover_storage: bool,
 }

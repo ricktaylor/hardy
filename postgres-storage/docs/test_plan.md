@@ -20,7 +20,7 @@ Trait-level contract testing (CRUD, polling, ordering, state transitions, recove
 
 | Ref | Description | Verified By |
 | :--- | :--- | :--- |
-| **8.1** | Store additional metadata in a remote PostgreSQL database instance | [`PLAN-STORE-01`](../../tests/storage/docs/test_plan.md) Suite A–C (META-01..16) |
+| **8.1** | Store additional metadata in a remote PostgreSQL database instance | [`PLAN-STORE-01`](../../tests/storage/docs/test_plan.md) Suite A–C (META-01..17) |
 | **8.2** | Restart the system and recover state from a remote PostgreSQL instance | [`PLAN-STORE-01`](../../tests/storage/docs/test_plan.md) META-05, META-12, META-13 |
 
 ## 3. Generic Harness Coverage

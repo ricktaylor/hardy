@@ -76,7 +76,7 @@ CREATE TYPE bundle_status AS ENUM (
     'waiting_for_service'
 );
 
--- Added by migrations 0002 and 0004
+-- Added by migration 0002
 ALTER TYPE bundle_status ADD VALUE 'forward_ack_pending';
 ALTER TYPE bundle_status ADD VALUE 'dispatch_pending';
 ALTER TYPE bundle_status ADD VALUE 'deliver_pending';
@@ -156,7 +156,7 @@ CREATE TYPE bundle_status AS ENUM (
     'waiting_for_service'
 );
 
--- Added by migrations 0002 and 0004
+-- Added by migration 0002
 ALTER TYPE bundle_status ADD VALUE 'forward_ack_pending';
 ALTER TYPE bundle_status ADD VALUE 'dispatch_pending';
 ALTER TYPE bundle_status ADD VALUE 'deliver_pending';
@@ -347,39 +347,37 @@ The three-phase recovery protocol follows the BPA's `MetadataStorage` contract. 
    ON CONFLICT DO NOTHING
    ```
 
-2. **`confirm_exists(bundle_id)`** — Called by the BPA for each bundle found in storage. Reads the metadata and removes the unconfirmed marker:
+2. **`confirm_exists(bundle_id)`** — Called by the BPA for each bundle found in storage. In one transaction, reads the record, decodes it, and removes its mark:
    ```sql
-   -- Look up by bundle identity
-   SELECT m.id, m.bundle
+   SELECT m.id, m.bundle, m.status, m.peer_id, m.queue_id,
+          m.adu_source, m.adu_ts_ms, m.adu_ts_seq, m.service_eid, m.next_hop
    FROM metadata m
    JOIN bundles b ON m.id = b.id
-   WHERE b.bundle_id = $1
-   LIMIT 1;
+   WHERE b.bundle_id = $1;
 
-   -- Remove from unconfirmed if present
    DELETE FROM unconfirmed WHERE id = $id;
    ```
-   Returns the bundle metadata if the row exists, or `None` if absent.
+   Returns the record's metadata and status, or `None` if there is no record. A record that does not decode fails the call before the delete, and the transaction, dropped uncommitted, keeps its mark.
 
-3. **`remove_unconfirmed(tx)`** — Stream and tombstone unconfirmed rows in batches. The loop terminates when the batch is empty:
+3. **`remove_unconfirmed(tx)`** — Takes the marks a page at a time, `poll_page_size` of them in id order, each page in one transaction:
    ```sql
-   -- One atomic statement per batch.
-   WITH batch AS (
+   WITH page AS (
        DELETE FROM unconfirmed
-       WHERE id IN (SELECT id FROM unconfirmed LIMIT 64)
+       WHERE id IN (SELECT id FROM unconfirmed ORDER BY id LIMIT $1)
        RETURNING id
    ),
    snapshot AS (
-       SELECT m.id, m.bundle
+       SELECT m.id, m.bundle, m.status, m.peer_id, m.queue_id,
+              m.adu_source, m.adu_ts_ms, m.adu_ts_seq, m.service_eid, m.next_hop
        FROM metadata m
-       JOIN batch ON m.id = batch.id
+       JOIN page ON m.id = page.id
    ),
-   clear_meta AS (
-       DELETE FROM metadata WHERE id IN (SELECT id FROM batch)
+   del AS (
+       DELETE FROM metadata WHERE id IN (SELECT id FROM page)
    )
-   SELECT bundle FROM snapshot
+   SELECT * FROM snapshot ORDER BY id
    ```
-   Break when the result set is empty; send each bundle to `tx` before the next batch.
+   Every record in the page is decoded before the transaction commits, so one that does not decode fails the sweep with the page and its marks untouched. Once the page commits, each record goes to `tx`; the loop ends at an empty page.
 
 ## Configuration
 
@@ -405,7 +403,12 @@ All PostgreSQL connection parameters (SSL modes, client certificates, applicatio
 
 Migration files live in `migrations/` and are embedded at compile time using `sqlx::migrate!`. Each file is named `{version}_{description}.sql` (e.g. `0001_setup.sql`). `sqlx` stores migration history and checksums in `_sqlx_migrations`.
 
-If a checksum mismatches on startup, the storage refuses to open. The `upgrade` option gates migration application: when `false`, the storage refuses to open if unapplied migrations exist. This prevents accidental schema changes during rolling restarts.
+If a checksum mismatches on startup, or the database has applied a migration this build does not have, the storage refuses to open, and the error says to wipe the store or run the build that wrote it. The `upgrade` option gates migration application: when `false`, the storage refuses to open if unapplied migrations exist. This prevents accidental schema changes during rolling restarts.
+
+| Migration | Change |
+|---|---|
+| `0001_setup` | The tables, the status enum and the first indexes, as v0.2.0 shipped them |
+| `0002_reingest_and_statuses` | Adds the statuses after `waiting_for_service`, committed first so the indexes can name them; removes every live record with its identity row, for recovery to rebuild, and keeps the tombstones; adds the indexes for the new statuses and drops the `dispatching` one; adds `next_hop` |
 
 ## Concurrency Model
 
@@ -456,4 +459,4 @@ The server instantiates the storage via `PostgresStorage::builder()` and injects
 
 ## Testing
 
-- [Test Plan](test_plan.md) — backend scope: no PostgreSQL-specific suite is planned; the `MetadataStorage` contract (insert, `swap_status`, tombstones, recovery, polling) is covered by the shared storage harness ([`tests/storage`](../../tests/storage/docs/test_plan.md), META-01..16), run against PostgreSQL.
+- [Test Plan](test_plan.md) — backend scope: the status codec has unit tests; the `MetadataStorage` contract (insert, `swap_status`, tombstones, recovery, polling) is covered by the shared storage harness ([`tests/storage`](../../tests/storage/docs/test_plan.md), META-01..17), run against PostgreSQL.

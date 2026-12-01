@@ -44,9 +44,8 @@ pub type ConfirmResponse = (BundleMetadata, BundleStatus);
 /// status for it, or tombstones it: the record stays as it is for the operator to repair.
 ///
 /// A change to how a backend stores a status or a bundle must come with a schema migration, so
-/// that a build too old to decode a record refuses the store when it opens it. The exception is
-/// the record format change after Hardy v0.2.0, which came without one: a store written by
-/// v0.2.0 or earlier holds records this build cannot decode, and has to be wiped on upgrade.
+/// that a build too old to decode a record refuses the store when it opens it, and a build that
+/// can no longer read an older store's records removes or rewrites them as it upgrades it.
 #[async_trait]
 pub trait MetadataStorage: Send + Sync {
     /// Retrieves the metadata for the bundle with the given `bundle_id`, or

@@ -152,7 +152,12 @@ Schema migrations follow the pattern established by Flyway: numbered SQL files a
 
 Migration files are embedded at compile time, so there's no risk of missing migration scripts at runtime. Each migration's hash is stored in the database; if a hash doesn't match on startup, the storage refuses to open (indicating the schema was modified outside the migration system).
 
-The `upgrade` argument to `SqliteStorage::new` (hardy-bpa-server's `--upgrade-store` flag) allows administrators to control when migrations run. In production, this prevents unexpected schema changes during routine restarts.
+The `upgrade` argument to `SqliteStorage::new` (hardy-bpa-server's `--upgrade-store` flag) allows administrators to control when migrations run. In production, this prevents unexpected schema changes during routine restarts. A store whose history does not match this build's, such as one an unreleased build migrated, is refused before anything changes, and the error says to wipe the store or run the build that wrote it.
+
+| Migration | Change |
+|---|---|
+| `01_setup` | The tables and the first indexes, as v0.2.0 shipped them |
+| `02_reingest_and_live_row_indexes` | Removes every live record, with its mark and queue entry, for recovery to rebuild, and keeps the tombstones; replaces the indexes on `bundles` with the live-row expiry and status indexes |
 
 ## Performance
 
@@ -184,7 +189,7 @@ A tombstone is an `UPDATE` that sets the row's bundle and status to NULL, not a 
 
 A record whose stored bundle or status does not decode means the database is damaged. Every read that meets one, recovery's included, fails with an error naming the record's `id` and the cause: the bundle's decode error, or which status column is missing, out of range, not UTF-8 or not an EID, or an unknown status code. The BPA stops on it. Nothing skips such a record, invents a status for it, or tombstones it: skipping strands the bundle, and tombstoning a record whose data is on disk makes the re-ingest of that data lose to the tombstone, deleting it unreported. `confirm_exists` decodes the record before it deletes the mark, and `remove_unconfirmed` decodes a whole page before it tombstones any of it, so a failed call leaves the store as it was. If the mark step itself fails, `start_recovery` panics, since a sweep without marks would leave every orphan in place.
 
-An undecodable record means damage only if no build writes a record that another build cannot read. So a change to how a status or a bundle is stored must ship with a schema migration, even one that changes no table: the migration check then refuses the store to an older build with a clear error, instead of that build failing on the first record it reads. The exception is the record format change after Hardy v0.2.0 (the wire bundle's key renamed to `bpv7`, and the new required `origin`), which came without one: a store written by v0.2.0 or earlier holds records this build cannot decode, and has to be wiped on upgrade. Status codes are append-only. The store keeps no codec version of its own: the migration list already versions the format, and a separate gate on the codec would only repeat the migration check.
+An undecodable record means damage only if no build writes a record that another build cannot read. So a change to how a status or a bundle is stored must ship with a schema migration, even one that changes no table: the migration check then refuses the store to an older build with a clear error, instead of that build failing on the first record it reads. A migration that leaves records this build cannot decode removes them, and the recovery that follows an upgrade rebuilds them from the bundle data: migration 02 does so for a store written by v0.2.0, whose records predate the current format. Status codes are append-only. The store keeps no codec version of its own: the migration list already versions the format, and a separate gate on the codec would only repeat the migration check.
 
 ## Configuration
 

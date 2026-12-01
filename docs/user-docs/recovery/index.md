@@ -6,7 +6,7 @@ Hardy is designed to recover gracefully from crashes, power failures, and unexpe
 
 Hardy separates **metadata storage** (bundle state, timestamps, status) from **bundle data storage** (the raw bytes). These two stores can become inconsistent if the process crashes between writing to one and the other.
 
-On every startup, Hardy runs a three-phase recovery protocol to bring them back into sync:
+When started with `--recover-store`, or with `--upgrade-store`, which implies it, Hardy runs a three-phase recovery protocol to bring them back into sync:
 
 1. **Mark** -- all metadata entries are marked as _unconfirmed_.
 2. **Confirm** -- the bundle data store is walked. For each bundle found, the corresponding metadata entry is confirmed.
@@ -14,7 +14,7 @@ On every startup, Hardy runs a three-phase recovery protocol to bring them back 
 
 After recovery completes, every metadata entry is guaranteed to have matching bundle data. The server then begins normal operation.
 
-This protocol is idempotent. If the server crashes during recovery itself, the next startup will simply run the protocol again from the beginning.
+This protocol is idempotent. If the server crashes during recovery itself, the next start with `--recover-store` runs the protocol again from the beginning.
 
 ## Bundle Data Backends
 
@@ -127,8 +127,8 @@ SQLite uses Write-Ahead Logging (WAL) mode. All writes run on a single writer th
 
 **Operator actions:** None required. You can also use the `--upgrade-store` and `--recover-store` CLI flags to upgrade or repair the SQLite database:
 
-- `--upgrade-store` (`-u`): upgrades the database schema to the current format.
-- `--recover-store` (`-r`): attempts to recover damaged records.
+- `--upgrade-store` (`-u`): upgrades the database schema in place to this build's, then runs recovery. An upgrade cannot be undone, so back up the database first. Upgrading a store written by v0.2.0 removes its live records, and recovery rebuilds them from the bundle data as newly received bundles: their statuses start again, so bundles are routed again, and a service may receive a delivery it already had.
+- `--recover-store` (`-r`): reconciles the metadata store with the bundle store at startup.
 
 ### PostgreSQL
 
@@ -144,7 +144,7 @@ Same three-phase protocol as SQLite:
 
 1. `start_recovery()` populates an `unconfirmed` table with `ON CONFLICT DO NOTHING`.
 2. `confirm_exists()` runs within an explicit transaction to atomically select the metadata and delete the unconfirmed entry.
-3. `remove_unconfirmed()` deletes unconfirmed entries in batches using atomic CTEs. The `unconfirmed` table uses `ON DELETE CASCADE` from `metadata`, so deleting a metadata row automatically removes the corresponding unconfirmed entry.
+3. `remove_unconfirmed()` deletes unconfirmed entries a page at a time using atomic CTEs. The `unconfirmed` table uses `ON DELETE CASCADE` from `metadata`, so deleting a metadata row automatically removes the corresponding unconfirmed entry.
 
 **What happens if the system crashes during recovery:** Same as SQLite. `start_recovery` is idempotent, `confirm_exists` leaves unconfirmed entries for cleanup, and `remove_unconfirmed` uses atomic CTEs.
 
@@ -156,24 +156,35 @@ Same three-phase protocol as SQLite:
 
 ### A Record That Cannot Be Read
 
-If a metadata record's stored bundle or status cannot be decoded, the database is damaged, and Hardy stops rather than guess. Every read that meets the record fails, recovery's included, with an error naming it and what failed, such as `metadata record 42 cannot be read: status code 99 is unknown`. The record is left exactly as it was, and so is every other record recovery was removing alongside it. The same applies if recovery cannot mark the records it is to check: the node stops instead of finishing a recovery that removed nothing.
+If a metadata record's stored bundle or status cannot be decoded, the database is damaged, and Hardy stops rather than guess. Any call that meets the record, recovery's included, fails, and the node stops with a message that names the record's `id` and what failed to decode, after what the node was doing at the time, such as:
 
-Restore the metadata database from a backup, or remove the record by hand and let recovery rebuild it from the bundle data. The number in the error is the record's `id`. For SQLite, stop the node and run:
+```text
+Failed to get metadata: metadata record 42 cannot be read: status code 99 is unknown
+```
+
+The record is left as it was, with its recovery mark. If recovery's cleanup meets it, the rest of the page being removed with it is left too; pages removed before it stay removed. The same applies if recovery cannot mark the records it is to check: the node stops instead of finishing a recovery that removed nothing.
+
+Restore the metadata database from a backup, or remove the record by hand and let recovery rebuild it from the bundle data. For SQLite, stop the node and run, with the record's `id`:
 
 ```sql
+PRAGMA foreign_keys = ON;
+BEGIN;
 DELETE FROM unconfirmed_bundles WHERE id = 42;
 DELETE FROM waiting_queue WHERE id = 42;
 DELETE FROM bundles WHERE id = 42;
+COMMIT;
 ```
 
 For PostgreSQL:
 
 ```sql
+BEGIN;
 DELETE FROM metadata WHERE id = 42;
 DELETE FROM bundles WHERE id = 42;
+COMMIT;
 ```
 
-Then start the node with `--recover-store`. If the bundle's data is still in the bundle store, recovery finds it with no metadata and processes it again as a newly received bundle; if not, nothing of it remains. Delete the record rather than tombstoning it: a tombstone keeps the bundle's id, so recovery would discard the data as a duplicate.
+Then start the node with `--recover-store`. If the bundle's data is still in the bundle store, recovery finds it with no metadata and processes it again as a newly received bundle; if not, nothing of it remains. Delete the record rather than tombstoning it: a tombstone keeps the bundle's id, so recovery would discard the data as a duplicate. If the same failure comes back after recovery, the bundle's data is what rebuilt the record: delete its file from the bundle store too.
 
 ## Cross-Store Failures
 
@@ -189,10 +200,10 @@ Since metadata and bundle data live in separate stores, three inconsistent state
 
 - The recovery walk finds the bundle data.
 - `confirm_exists` finds no matching metadata.
-- The bundle data is reported as orphaned and deleted.
+- Recovery processes the data again as a newly received bundle.
 
 **Both exist and are consistent:**
 
 - `confirm_exists` succeeds, the entry is removed from the unconfirmed set, and normal operation resumes.
 
-In all cases, no manual intervention is required. The recovery protocol handles every combination automatically.
+The recovery protocol handles every combination automatically.

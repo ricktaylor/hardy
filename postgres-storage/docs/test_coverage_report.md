@@ -9,24 +9,24 @@
 
 ## 1. LLR Coverage Summary (Requirements Verification Matrix)
 
-The `MetadataStorage` trait contract is verified by the shared storage harness (16 tests, all pass when a PostgreSQL instance is available). Recovery is verified end to end: the harness checks that `MetadataStorage::start_recovery()` leaves every record unchanged and marks it once (META-12), that `confirm_exists()` returns a marked record (META-05), and that `remove_unconfirmed()` reports and removes only the records nobody confirmed, with their stored status (META-13). The BPA's `storage/recover.rs` orchestrates these trait methods during restart.
+The `MetadataStorage` trait contract is verified by the shared storage harness (17 tests, all pass when a PostgreSQL instance is available). Recovery is verified end to end: the harness checks that `MetadataStorage::start_recovery()` leaves every record unchanged and marks it once (META-12), that `confirm_exists()` returns a marked record (META-05), and that `remove_unconfirmed()` reports and removes only the records nobody confirmed, with their stored status (META-13). The BPA's `storage/recover.rs` orchestrates these trait methods during restart.
 
 | Part 4 Ref | Requirement | Result | Verified By |
 | :--- | :--- | :--- | :--- |
-| 8.1 | Metadata storage | **Pass** | META-01..16 ([`PLAN-STORE-01`](../../tests/storage/docs/test_plan.md) §4) |
+| 8.1 | Metadata storage | **Pass** | META-01..17 ([`PLAN-STORE-01`](../../tests/storage/docs/test_plan.md) §4) |
 | 8.2 | Recovery after restart | **Pass** | META-05 (confirm_exists) + META-12 (start_recovery) + META-13 (remove_unconfirmed) |
 
 ## 2. Test Inventory
 
 ### Generic harness tests (via `tests/storage/`)
 
-16 integration tests run against PostgreSQL: 13 via `storage_meta_tests_async!(postgres, ...)` and the three recovery tests (META-05, META-12, META-13) via `storage_recovery_tests!`. See [`PLAN-STORE-01`](../../tests/storage/docs/test_plan.md) §3.2 for registration details and §4 for test scenarios.
+17 integration tests run against PostgreSQL: 14 via `storage_meta_tests_async!(postgres, ...)` and the three recovery tests (META-05, META-12, META-13) via `storage_recovery_tests!`. See [`PLAN-STORE-01`](../../tests/storage/docs/test_plan.md) §3.2 for registration details and §4 for test scenarios.
 
-Each test creates an isolated database with a random name (`hardy_test_{uuid}`) and drops it on completion. All 16 pass. No failures or skips.
+Each test creates an isolated database with a random name (`hardy_test_{uuid}`) and drops it on completion. All 17 pass. No failures or skips.
 
 ### Backend-specific tests
 
-No unit tests planned — backend-specific scenarios would test `sqlx`/PostgreSQL behaviour rather than Hardy code. See [`PLAN-PG-01` §4](test_plan.md) for rationale.
+Two unit tests cover the status codec, which needs no database: `every_status_round_trips` (PG-01), and `a_status_that_does_not_decode_names_the_record_and_the_column` (PG-02), which decodes four statuses that don't and expects each error to name the record and the column. Other backend-specific scenarios would test `sqlx`/PostgreSQL behaviour rather than Hardy code; see [`PLAN-PG-01` §4](test_plan.md).
 
 ## 3. Coverage vs Plan
 
@@ -34,10 +34,11 @@ Coverage is measured against [`PLAN-PG-01`](test_plan.md) and [`PLAN-STORE-01`](
 
 | Source | Scope | Planned | Implemented | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| `PLAN-STORE-01` Suite A (META-01..04, 15) | CRUD & tombstone semantics | 5 | 5 | Complete |
+| `PLAN-STORE-01` Suite A (META-01..04, 15, 17) | CRUD & tombstone semantics | 6 | 6 | Complete |
 | `PLAN-STORE-01` Suite B (META-06..10, 14) | Polling & ordering | 6 | 6 | Complete |
 | `PLAN-STORE-01` Suite C (META-05, 11..13, 16) | State transitions & bulk ops | 5 | 5 | Complete |
-| **Total** | | **16** | **16** | **100%** |
+| `PLAN-PG-01` §4 (PG-01..02) | Status codec | 2 | 2 | Complete (5 tests) |
+| **Total** | | **19** | **19** | **100%** |
 
 ## 4. Line Coverage
 
