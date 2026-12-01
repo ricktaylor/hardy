@@ -117,11 +117,11 @@ async fn reload_routes(
         (to_remove, to_add)
     };
 
-    withdraw_routes(sink, &to_remove).await;
+    let withdrawn = withdraw_routes(sink, &to_remove).await;
     let accepted = install_routes(sink, to_add).await;
 
     let mut routes = routes.lock().unwrap();
-    routes.retain(|r| !to_remove.contains(r));
+    routes.retain(|r| !withdrawn.contains(r));
     routes.extend(accepted);
 }
 
@@ -164,14 +164,22 @@ fn with_resolved_priority(routes: Vec<StaticRoute>, priority: u32) -> Vec<Static
         .collect()
 }
 
-// Withdraws `routes` from the RIB.
-async fn withdraw_routes(sink: &dyn RoutingSink, routes: &[StaticRoute]) {
+// Withdraws `routes` from the RIB, returning those withdrawn. A route whose
+// withdrawal fails stays tracked as installed, so the next reload tries it
+// again.
+async fn withdraw_routes(sink: &dyn RoutingSink, routes: &[StaticRoute]) -> Vec<StaticRoute> {
+    let mut withdrawn = Vec::new();
     for r in routes {
         let priority = r.priority.expect("priorities are resolved at load");
-        sink.remove_route(&r.pattern, &r.action, priority)
-            .await
-            .ok();
+        match sink.remove_route(&r.pattern, &r.action, priority).await {
+            Ok(_) => withdrawn.push(r.clone()),
+            Err(e) => warn!(
+                "Failed to withdraw static route {} => {}: {e}",
+                r.pattern, r.action
+            ),
+        }
     }
+    withdrawn
 }
 
 // Installs `routes` in the RIB, returning those accepted. A rejected route
@@ -224,9 +232,12 @@ impl RoutingAgent for StaticRoutesAgent {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{
+        fs,
+        sync::atomic::{AtomicBool, Ordering},
+    };
 
-    use hardy_bpa::routing::Result;
+    use hardy_bpa::routing::{Error, Result};
     use tempfile::TempDir;
 
     use super::*;
@@ -242,10 +253,13 @@ mod tests {
         Remove(EidPattern, RouteAction, u32),
     }
 
-    // Records every route change the agent makes, in order.
+    // Records every route change the agent asks for, in order, and refuses
+    // adds or withdrawals while told to.
     #[derive(Default)]
     struct RecordingSink {
         calls: Mutex<Vec<Call>>,
+        refuse_adds: AtomicBool,
+        refuse_removes: AtomicBool,
     }
 
     #[hardy_async::async_trait]
@@ -262,6 +276,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(Call::Add(pattern, action, priority));
+            if self.refuse_adds.load(Ordering::Relaxed) {
+                return Err(Error::Disconnected);
+            }
             Ok(true)
         }
 
@@ -276,6 +293,9 @@ mod tests {
                 action.clone(),
                 priority,
             ));
+            if self.refuse_removes.load(Ordering::Relaxed) {
+                return Err(Error::Disconnected);
+            }
             Ok(true)
         }
     }
@@ -435,5 +455,34 @@ mod tests {
         fixture.load(Load::Startup).await;
 
         assert_eq!(fixture.calls(), vec![add_at(3)]);
+    }
+
+    // A route the RIB rejects is not tracked as installed, so the next
+    // reload adds it again.
+    #[tokio::test]
+    async fn a_rejected_route_is_tried_again_at_the_next_reload() {
+        let fixture = Fixture::with_file(ROUTES);
+        fixture.sink.refuse_adds.store(true, Ordering::Relaxed);
+        fixture.reload().await;
+        fixture.sink.refuse_adds.store(false, Ordering::Relaxed);
+
+        fixture.reload().await;
+
+        assert_eq!(fixture.calls(), vec![add(), add()]);
+    }
+
+    // A route whose withdrawal fails stays tracked as installed, so the
+    // next reload withdraws it again.
+    #[tokio::test]
+    async fn a_failed_withdrawal_is_tried_again_at_the_next_reload() {
+        let fixture = Fixture::installed().await;
+        fs::write(&fixture.path, "").unwrap();
+        fixture.sink.refuse_removes.store(true, Ordering::Relaxed);
+        fixture.reload().await;
+        fixture.sink.refuse_removes.store(false, Ordering::Relaxed);
+
+        fixture.reload().await;
+
+        assert_eq!(fixture.calls(), vec![add(), remove(), remove()]);
     }
 }
