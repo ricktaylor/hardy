@@ -234,7 +234,8 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 | **Schedules Within the Rules** | Fields that form a schedule, without a parser. | `src/contacts.rs` | start and end; cron and duration | `OneShot`; `Recurring`. |
 | **Whole Keyword** | A word that starts with a keyword. | `src/parser/mod.rs` | `ipn:1.*.* dropped`; `DROP` | The caret on the word's start; the keyword in any case. |
 | **One Caret per EID Diagnostic** | A bad EID pattern. | `src/parser/mod.rs` | `notapattern via ipn:2.1.0` | Three lines, one caret. |
-| **Value Conversions** | Typed refusal per field. | `src/parser/value.rs` | One bad value per field; a non-UTC timestamp | The field's `ValueError` variant; the timestamp in UTC. |
+| **Value Variants** | Typed refusal per field. | `src/parser/value.rs` | One bad value per field | The field's `ValueError` variant. |
+| **UTC Timestamps** | A timestamp with an offset. | `src/parser/value.rs` | `2026-03-27T10:00:00+02:00` | The same instant, in UTC. |
 | **Long EID Message** | An EID parser's message that quotes a long token. | `src/parser/value.rs` | A next hop of 1,000 digits | The message cut to 80 characters and `...`. |
 | **Bandwidth Message** | A bandwidth refusal. | `src/parser/value.rs` | `10X`; a value that overflows | `Invalid` and `Overflow`, without the token. |
 | **Unlabelled Keyword** | A keyword parser with no label. | `src/parser/mod.rs` | `xyz` for `drop` | `found end of input expected 'drop'`. |
