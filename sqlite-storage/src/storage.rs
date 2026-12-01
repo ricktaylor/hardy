@@ -3,7 +3,6 @@ use std::{
     fs::create_dir_all,
     path::{Path, PathBuf},
     rc::Rc,
-    str,
     sync::Arc,
 };
 
@@ -409,8 +408,8 @@ fn read_forward_pending_page(
 // exact production SQL. Its `bundle IS NOT NULL` term is what lets the
 // planner use idx_bundles_expiry, which holds live rows only.
 const POLL_EXPIRY_SQL: &str = "SELECT expiry, id, bundle, status_code, status_param1, status_param2, status_param3 FROM bundles
-    WHERE bundle IS NOT NULL AND status_code != ?4 AND (expiry, rowid) > (?1, ?2)
-    ORDER BY expiry ASC, rowid ASC
+    WHERE bundle IS NOT NULL AND status_code IS NOT ?4 AND (expiry, id) > (?1, ?2)
+    ORDER BY expiry ASC, id ASC
     LIMIT ?3";
 
 // The poll_pending page shapes, hoisted so the plan pin test below EXPLAINs
@@ -592,12 +591,12 @@ impl MetadataStorage for SqliteStorage {
                         WHERE id IN (SELECT id FROM unconfirmed_bundles ORDER BY id LIMIT ?1)
                         RETURNING id",
                     )?
-                    .query_map([PAGE_SIZE as i64], |row| row.get::<_, i64>(0))?
+                    .query_map([PAGE_SIZE as i64], |row| row.get(0).map(Value::Integer))?
                     .collect::<Result<Vec<_>, _>>()?;
                 if ids.is_empty() {
                     return Ok(None);
                 }
-                let page: Array = Rc::new(ids.into_iter().map(Value::Integer).collect());
+                let page: Array = Rc::new(ids);
 
                 // Read the records before tombstoning them, since RETURNING
                 // on an UPDATE yields the updated (NULL) column values, and
@@ -704,9 +703,9 @@ impl MetadataStorage for SqliteStorage {
             let page_cursor = cursor.clone();
             let bundles = self
                 .read(move |conn| {
-                    let (expiry, rowid) = page_cursor.unwrap_or_else(|| (String::new(), 0));
+                    let (expiry, id) = page_cursor.unwrap_or_default();
                     conn.prepare_cached(POLL_EXPIRY_SQL)?
-                        .query_map((expiry, rowid, PAGE_SIZE as i64, new_code), |row| {
+                        .query_map((expiry, id, PAGE_SIZE as i64, new_code), |row| {
                             Ok((row.get::<_, String>(0)?, RecordRow::read(row, 1)?))
                         })?
                         .collect::<Result<Vec<_>, _>>()
@@ -740,8 +739,9 @@ impl MetadataStorage for SqliteStorage {
             .map_err(Into::into)
         }).await?;
 
-        // As in `remove_unconfirmed`, a claimed page can hold only tombstoned
-        // rows, so the poll ends on an empty queue, not an empty page.
+        // As in `remove_unconfirmed`, a claimed page can hold no waiting
+        // record, when its rows were tombstoned or moved on since they were
+        // queued, so the poll ends on an empty queue, not an empty page.
         while let Some(bundles) = self
             .write(move |conn| {
                 let ids = conn
@@ -750,16 +750,16 @@ impl MetadataStorage for SqliteStorage {
                         WHERE id IN (SELECT id FROM waiting_queue ORDER BY received_at ASC LIMIT ?1)
                         RETURNING id",
                     )?
-                    .query_map([PAGE_SIZE as i64], |row| row.get::<_, i64>(0))?
+                    .query_map([PAGE_SIZE as i64], |row| row.get(0).map(Value::Integer))?
                     .collect::<Result<Vec<_>, _>>()?;
                 if ids.is_empty() {
                     return Ok(None);
                 }
-                let ids: Array = Rc::new(ids.into_iter().map(Value::Integer).collect());
+                let page: Array = Rc::new(ids);
 
                 let bundles = conn
-                    .prepare_cached("SELECT id, bundle FROM bundles WHERE id IN rarray(?1) AND bundle IS NOT NULL ORDER BY received_at ASC")?
-                    .query_map([&ids], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))?
+                    .prepare_cached("SELECT id, bundle FROM bundles WHERE id IN rarray(?1) AND bundle IS NOT NULL AND status_code = ?2 ORDER BY received_at ASC")?
+                    .query_map((&page, waiting_code), |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))?
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(Some(bundles))
             })
@@ -853,7 +853,7 @@ impl MetadataStorage for SqliteStorage {
         limit: usize,
     ) -> storage::Result<()> {
         let key = from_status(status);
-        let limit = limit as i64;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
 
         // A ForwardPending record's param3 is its own resolved adjacency,
         // which the caller's queue key can't name, so it is not filtered on
@@ -1973,6 +1973,33 @@ mod tests {
             .map(|b| b.id().clone())
             .collect();
         assert_eq!(polled, [waiting[2 * PAGE_SIZE].id().clone()]);
+    }
+
+    // A queue row an earlier poll left behind, its consumer gone, can name a
+    // record whose status has moved on since.
+    #[tokio::test]
+    async fn poll_waiting_skips_a_queued_record_that_is_no_longer_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage =
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+
+        let mut bundle = make_bundle(0);
+        bundle.status = BundleStatus::Dispatching;
+        assert!(storage.insert(&bundle).await.unwrap());
+        let conn = rusqlite::Connection::open(dir.path().join("test.db")).unwrap();
+        conn.execute(
+            "INSERT INTO waiting_queue (id, received_at) SELECT id, received_at FROM bundles",
+            [],
+        )
+        .unwrap();
+
+        let sink = VecSink::new();
+        within_timeout(storage.poll_waiting(&sink)).await.unwrap();
+        assert!(sink.into_inner().is_empty());
+        let queued: i64 = conn
+            .query_row("SELECT count(*) FROM waiting_queue", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(queued, 0);
     }
 
     // The secondary indexes on `bundles` are exactly the two live-row

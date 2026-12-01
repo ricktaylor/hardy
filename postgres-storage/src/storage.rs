@@ -104,7 +104,7 @@ async fn begin_snapshot(
 }
 
 #[derive(FromRow)]
-struct MetadataRowWithId {
+struct MetadataRow {
     id: i64,
     bundle: Vec<u8>,
     #[sqlx(flatten)]
@@ -144,7 +144,7 @@ struct PendingRow {
     status_fields: status::StatusFields,
 }
 
-impl MetadataRowWithId {
+impl MetadataRow {
     fn decode(self) -> Result<Bundle, UnreadableError> {
         let status = self.status_fields.into_bundle_status(self.id)?;
         decode_record(self.id, &self.bundle, status)
@@ -182,7 +182,7 @@ impl storage::MetadataStorage for PostgresStorage {
     async fn get(&self, bundle_id: &hardy_bpv7::bundle::Id) -> storage::Result<Option<Bundle>> {
         let bundle_key = bundle_id.to_key();
 
-        let row = sqlx::query_as::<_, MetadataRowWithId>(
+        let row = sqlx::query_as::<_, MetadataRow>(
             "SELECT m.id, m.bundle, m.status, m.peer_id, m.queue_id,
                     m.adu_source, m.adu_ts_ms, m.adu_ts_seq, m.service_eid, m.next_hop
              FROM metadata m
@@ -193,7 +193,7 @@ impl storage::MetadataStorage for PostgresStorage {
         .fetch_optional(&self.pool)
         .await?;
 
-        Ok(row.map(MetadataRowWithId::decode).transpose()?)
+        Ok(row.map(MetadataRow::decode).transpose()?)
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip_all, fields(bundle.id = %bundle.id())))]
@@ -371,7 +371,7 @@ impl storage::MetadataStorage for PostgresStorage {
         // remove_unconfirmed cannot race between the two operations.
         let mut txn = self.pool.begin().await?;
 
-        let row = sqlx::query_as::<_, MetadataRowWithId>(
+        let row = sqlx::query_as::<_, MetadataRow>(
             "SELECT m.id, m.bundle, m.status, m.peer_id, m.queue_id,
                     m.adu_source, m.adu_ts_ms, m.adu_ts_seq, m.service_eid, m.next_hop
              FROM metadata m
@@ -404,14 +404,14 @@ impl storage::MetadataStorage for PostgresStorage {
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
     async fn remove_unconfirmed(&self, stream: &dyn Sender<Bundle>) -> storage::Result<()> {
         loop {
-            // One atomic CTE: delete a batch from unconfirmed, snapshot the bundle blobs,
+            // One atomic CTE: delete a page from unconfirmed, snapshot the bundle blobs,
             // then tombstone the metadata rows. PostgreSQL evaluates all CTEs against the
             // same pre-statement snapshot, so snapshot sees rows that del then removes.
             // Every record is decoded before the transaction commits, so one that
-            // cannot be read fails the sweep with its batch untouched.
+            // cannot be read fails the sweep with its page untouched.
             let mut txn = self.pool.begin().await?;
-            let rows = sqlx::query_as::<_, MetadataRowWithId>(
-                "WITH batch AS (
+            let rows = sqlx::query_as::<_, MetadataRow>(
+                "WITH page AS (
                      DELETE FROM unconfirmed
                      WHERE id IN (SELECT id FROM unconfirmed ORDER BY id LIMIT $1)
                      RETURNING id
@@ -420,10 +420,10 @@ impl storage::MetadataStorage for PostgresStorage {
                      SELECT m.id, m.bundle, m.status, m.peer_id, m.queue_id,
                             m.adu_source, m.adu_ts_ms, m.adu_ts_seq, m.service_eid, m.next_hop
                      FROM metadata m
-                     JOIN batch ON m.id = batch.id
+                     JOIN page ON m.id = page.id
                  ),
                  del AS (
-                     DELETE FROM metadata WHERE id IN (SELECT id FROM batch)
+                     DELETE FROM metadata WHERE id IN (SELECT id FROM page)
                  )
                  SELECT * FROM snapshot ORDER BY id",
             )
@@ -437,17 +437,17 @@ impl storage::MetadataStorage for PostgresStorage {
 
             let bundles = rows
                 .into_iter()
-                .map(MetadataRowWithId::decode)
+                .map(MetadataRow::decode)
                 .collect::<Result<Vec<_>, _>>()?;
             txn.commit().await?;
 
             for bundle in bundles {
                 if stream.send(bundle).await.is_err() {
-                    // Consumer closed before the batch was fully delivered.
+                    // Consumer closed before the page was fully delivered.
                     // The CTE already deleted these rows from the DB; log so
                     // the operator knows deletion reports may be missing.
                     warn!(
-                        "Recovery consumer closed mid-batch; remaining orphaned bundles will not receive deletion reports"
+                        "Recovery consumer closed mid-page; remaining orphaned bundles will not receive deletion reports"
                     );
                     return Ok(());
                 }

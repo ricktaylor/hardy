@@ -78,6 +78,7 @@ Persistence across restart (META-05) is explicitly tested — the harness insert
 | **SQL-37** | **Orphan whose bundle does not decode** | `storage.rs` | As SQL-27, overwriting the stored bundle instead of the status. | The sweep fails with an error naming the record and the decode error. Nothing is reported, both records stay live, and both marks remain. |
 | **SQL-38** | **Confirming a record whose bundle does not decode** | `storage.rs` | As SQL-29, overwriting the stored bundle instead of the status. | Confirmation fails with an error naming the record and the decode error. The record stays live, and the mark remains. |
 | **SQL-39** | **Status or bundle that does not decode** | `storage.rs` | Decode, as record 7: a status with no code, an unknown code, a missing parameter, a parameter out of range, a missing EID, an EID that is not UTF-8, an EID that does not parse, and a stored bundle that is not JSON. | Each fails with an error naming record 7 and that cause, and its `Debug` reads as its `Display`. |
+| **SQL-40** | **Queued record no longer waiting** | `storage.rs` | 1. Insert a record pending dispatch.<br>2. Add a waiting-queue entry for it, as a poll whose consumer went away leaves behind.<br>3. Poll waiting. | The record is not returned, and its queue entry is gone. |
 
 ## 5. Execution
 
