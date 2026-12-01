@@ -74,6 +74,10 @@ The `MetadataStorage` trait manages bundle lifecycle state with indexed queries.
 - **Queue management**: reset_peer_queue (ForwardPending → Waiting)
 - **Polling**: poll_expiry, poll_waiting, poll_pending for background processing
 
+### Failures
+
+A storage call succeeds or the process stops. A store the BPA can no longer read or write is not one it can route around, so the BPA treats every error a backend returns as fatal, and a backend method that returns nothing, such as `start_recovery`, panics on failure itself: recovery without its marks would leave every orphan in place and say nothing. Giving `start_recovery` a `Result` is rejected for the same reason, since a caller given the error could only stop. A record a backend cannot decode is a failure of this kind too (the `MetadataStorage` rustdoc's Unreadable Records section).
+
 ### Streaming results via `Sender<T>`
 
 Polling methods on both traits stream results back to the caller via a `Sender<T>` sink rather than returning a collection. The trait describes *what* is communicated — a sequence of bundles or recovery responses — without committing to any particular channel type for *how* they are delivered.
