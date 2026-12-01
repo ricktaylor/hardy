@@ -235,6 +235,7 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 | **One Caret per EID Diagnostic** | A bad EID pattern. | `src/parser/mod.rs` | `notapattern via ipn:2.1.0` | Three lines, one caret. |
 | **Value Conversions** | Typed refusal per field. | `src/parser/value.rs` | One bad value per field; a non-UTC timestamp | The field's `ValueError` variant; the timestamp in UTC. |
 | **Long EID Message** | An EID parser's message that quotes a long token. | `src/parser/value.rs` | A next hop of 1,000 digits | The message cut to 80 characters and `...`. |
+| **Bandwidth Message** | A bandwidth refusal. | `src/parser/value.rs` | `10X`; a value that overflows | `Invalid` and `Overflow`, without the token. |
 | **Unlabelled Keyword** | A keyword parser with no label. | `src/parser/mod.rs` | `xyz` for `drop` | `found end of input expected 'drop'`. |
 | **Quoted String Line End** | A cron string with a CR inside it. | `src/parser/mod.rs` | `cron "0 8\r* * *"` | A parse error at the CR, not a cron error. |
 

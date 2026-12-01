@@ -1037,7 +1037,7 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         assert_eq!(
             firsts,
             [
-                "line 1: invalid bandwidth: '10X' is not a valid bandwidth",
+                "line 1: invalid bandwidth: not a number with an optional SI suffix",
                 "line 1: 'cron' requires a 'duration' field",
             ]
         );
@@ -1071,7 +1071,7 @@ ipn:3.*.* via ipn:3.1.0 priority 10
             ),
             (
                 "ipn:2.*.* via ipn:2.1.0 bandwidth 10X",
-                "invalid bandwidth: '10X' is not a valid bandwidth",
+                "invalid bandwidth: not a number with an optional SI suffix",
             ),
             (
                 "ipn:2.*.* via ipn:2.1.0 delay 2h",
@@ -1136,7 +1136,7 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         let lines: Vec<_> = errors[0].lines().collect();
         assert_eq!(
             lines[0],
-            "line 1: invalid bandwidth: '10X' is not a valid bandwidth"
+            "line 1: invalid bandwidth: not a number with an optional SI suffix"
         );
         let caret = lines[2].chars().count() - 1;
         assert_eq!(lines[1].chars().nth(caret), Some('1'));
@@ -1163,7 +1163,7 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         let lines: Vec<_> = errors[0].lines().collect();
         assert_eq!(
             lines[0],
-            "line 2: invalid bandwidth: '10X' is not a valid bandwidth"
+            "line 2: invalid bandwidth: not a number with an optional SI suffix"
         );
         assert_eq!(lines[1], "  ipn:3.*.* via ipn:3.1.0 bandwidth 10X");
     }
