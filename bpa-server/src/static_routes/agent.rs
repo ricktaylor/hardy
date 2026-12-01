@@ -207,7 +207,7 @@ mod tests {
     const PRIORITY: u32 = 100;
     const ROUTES: &str = "ipn:2.*.* via ipn:2.1.0\n";
 
-    #[derive(Debug, PartialEq)]
+    #[derive(Debug, PartialEq, Eq)]
     enum Call {
         Add(EidPattern, RouteAction, u32),
         Remove(EidPattern, RouteAction, u32),
@@ -267,7 +267,7 @@ mod tests {
         )
     }
 
-    // A routes file whose route is already installed through a recording sink.
+    // A routes file and the agent's state, over a recording sink.
     struct Fixture {
         _dir: TempDir,
         path: PathBuf,
@@ -276,22 +276,36 @@ mod tests {
     }
 
     impl Fixture {
-        async fn installed() -> Self {
+        // A routes file holding `contents`, not yet loaded.
+        fn with_file(contents: &str) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("static_routes");
-            fs::write(&path, ROUTES).unwrap();
-            let fixture = Self {
+            fs::write(&path, contents).unwrap();
+            Self {
                 _dir: dir,
                 path,
                 sink: RecordingSink::default(),
                 routes: Mutex::new(Vec::new()),
-            };
+            }
+        }
+
+        // A routes file whose route is already installed.
+        async fn installed() -> Self {
+            let fixture = Self::with_file(ROUTES);
             fixture.reload().await;
             fixture
         }
 
+        async fn load(&self, load: Load) {
+            reload_routes(&self.path, PRIORITY, &self.sink, &self.routes, load).await;
+        }
+
         async fn reload(&self) {
-            reload_routes(&self.path, PRIORITY, &self.sink, &self.routes, Load::Reload).await;
+            self.load(Load::Reload).await;
+        }
+
+        fn calls(&self) -> Vec<Call> {
+            self.sink.calls.lock().unwrap().drain(..).collect()
         }
 
         // Restores the original file and reloads it: a route still tracked as
@@ -299,7 +313,7 @@ mod tests {
         async fn restore(self) -> Vec<Call> {
             fs::write(&self.path, ROUTES).unwrap();
             self.reload().await;
-            self.sink.calls.into_inner().unwrap()
+            self.calls()
         }
     }
 
@@ -346,20 +360,22 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_routes_file_at_startup_installs_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let sink = RecordingSink::default();
-        let routes = Mutex::new(Vec::new());
+        let fixture = Fixture::with_file("");
+        fs::remove_file(&fixture.path).unwrap();
 
-        reload_routes(
-            &dir.path().join("static_routes"),
-            PRIORITY,
-            &sink,
-            &routes,
-            Load::Startup,
-        )
-        .await;
+        fixture.load(Load::Startup).await;
 
-        assert_eq!(sink.calls.into_inner().unwrap(), vec![]);
-        assert!(routes.into_inner().unwrap().is_empty());
+        assert_eq!(fixture.calls(), vec![]);
+        assert!(fixture.routes.into_inner().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_routes_file_that_fails_to_parse_at_startup_installs_nothing() {
+        let fixture = Fixture::with_file("ipn:2.*.* via Broken\n");
+
+        fixture.load(Load::Startup).await;
+
+        assert_eq!(fixture.calls(), vec![]);
+        assert!(fixture.routes.into_inner().unwrap().is_empty());
     }
 }

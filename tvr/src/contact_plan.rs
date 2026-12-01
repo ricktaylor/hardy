@@ -113,7 +113,7 @@ mod tests {
     const PRIORITY: u32 = 100;
     const PLAN: &str = "ipn:2.*.* via ipn:2.1.0\n";
 
-    #[derive(Debug, PartialEq)]
+    #[derive(Debug, PartialEq, Eq)]
     enum Call {
         Add(EidPattern, RouteAction, u32),
         Remove(EidPattern, RouteAction, u32),
@@ -173,8 +173,7 @@ mod tests {
         )
     }
 
-    // A running scheduler over a recording sink, and a contact plan file
-    // whose contact is already installed.
+    // A running scheduler over a recording sink, and a contact plan file.
     struct Fixture {
         _dir: TempDir,
         path: PathBuf,
@@ -184,39 +183,55 @@ mod tests {
     }
 
     impl Fixture {
-        async fn installed() -> Self {
+        // A contact plan file holding `contents`, not yet loaded.
+        fn with_plan(contents: &str) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("contact_plan");
-            fs::write(&path, PLAN).unwrap();
+            fs::write(&path, contents).unwrap();
 
             let sink = Arc::new(RecordingSink::default());
             let tasks = TaskPool::new();
             let (scheduler, rx) = scheduler::channel();
             scheduler::start(rx, sink.clone(), &tasks);
 
-            let fixture = Self {
+            Self {
                 _dir: dir,
                 path,
                 sink,
                 scheduler,
                 tasks,
-            };
+            }
+        }
+
+        // A contact plan file whose contact is already installed.
+        async fn installed() -> Self {
+            let fixture = Self::with_plan(PLAN);
             fixture.reload().await;
             fixture
         }
 
-        async fn reload(&self) {
-            reload(&self.path, SOURCE, PRIORITY, &self.scheduler, Load::Reload).await;
+        async fn load(&self, load: Load) {
+            reload(&self.path, SOURCE, PRIORITY, &self.scheduler, load).await;
         }
 
-        // Restores the original plan and reloads it. The scheduler answers
-        // the replace only after every earlier command and its route changes,
-        // so the recorded calls are complete once this returns.
+        async fn reload(&self) {
+            self.load(Load::Reload).await;
+        }
+
+        // Stops the scheduler and returns the route changes it made. It
+        // answers a replace only after every earlier command and its route
+        // changes, so the calls are complete once a load has returned.
+        async fn finish(self) -> Vec<Call> {
+            self.tasks.shutdown().await;
+            self.sink.calls.lock().unwrap().drain(..).collect()
+        }
+
+        // Restores the original plan, reloads it, and returns every route
+        // change made.
         async fn restore(self) -> Vec<Call> {
             fs::write(&self.path, PLAN).unwrap();
             self.reload().await;
-            self.tasks.shutdown().await;
-            self.sink.calls.lock().unwrap().drain(..).collect()
+            self.finish().await
         }
     }
 
@@ -259,5 +274,24 @@ mod tests {
         fixture.reload().await;
 
         assert_eq!(fixture.restore().await, vec![add(), remove(), add()]);
+    }
+
+    #[tokio::test]
+    async fn a_missing_plan_at_startup_installs_nothing() {
+        let fixture = Fixture::with_plan("");
+        fs::remove_file(&fixture.path).unwrap();
+
+        fixture.load(Load::Startup).await;
+
+        assert_eq!(fixture.finish().await, vec![]);
+    }
+
+    #[tokio::test]
+    async fn a_plan_that_fails_to_parse_at_startup_installs_nothing() {
+        let fixture = Fixture::with_plan("ipn:2.*.* via Broken\n");
+
+        fixture.load(Load::Startup).await;
+
+        assert_eq!(fixture.finish().await, vec![]);
     }
 }
