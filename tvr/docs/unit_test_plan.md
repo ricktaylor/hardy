@@ -156,7 +156,7 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 | **Start and End** | Full time window. | `src/parser/mod.rs` | `... start <t1> end <t2>` | `Schedule::OneShot { start, end }`. |
 | **Start Only** | Open-ended start. | `src/parser/mod.rs` | `... start <t1>` | `Schedule::OneShot { start, end: None }`. |
 | **End Only** | Open-ended end. | `src/parser/mod.rs` | `... end <t2>` | `Schedule::OneShot { start: None, end }`. |
-| **End Before Start** | Invalid window. | `src/parser/mod.rs` | `... start <t2> end <t1>` | Error. |
+| **End Before Start** | Invalid window. | `src/parser/mod.rs` | `... start <t2> end <t1>` | `'end' must be after 'start'`. |
 | **With Bandwidth** | One-shot with link properties. | `src/parser/mod.rs` | `... start <t> end <t> bandwidth 256K` | Parsed bandwidth. |
 | **Scheduled Drop** | Drop action with time window. | `src/parser/mod.rs` | `... drop start <t1> end <t2>` | `Action::Drop` + `Schedule::OneShot`. |
 | **Drop with Reason and Schedule** | Full drop specification. | `src/parser/mod.rs` | `... drop 6 start <t1> end <t2>` | Both reason and schedule. |
@@ -171,10 +171,10 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 | **With Until** | Bounded recurrence. | `src/parser/mod.rs` | `... cron "..." duration 90m until <t>` | `until` field set. |
 | **With Bandwidth and Priority** | Full recurring specification. | `src/parser/mod.rs` | `... cron "..." duration 90m bandwidth 1G priority 50` | All fields parsed. |
 | **Invalid Cron** | Malformed cron expression. | `src/parser/mod.rs` | `... cron "bad"` | Error. |
-| **Cron Without Duration** | Missing required duration. | `src/parser/mod.rs` | `... cron "0 8 * * *"` | Error. |
-| **Duration Without Cron** | Orphaned duration field. | `src/parser/mod.rs` | `... duration 90m` | Error. |
-| **Mixed Oneshot/Recurring** | Conflicting schedule types. | `src/parser/mod.rs` | `... start <t> cron "..." duration 90m` | Error. |
-| **Until Without Cron** | Orphaned until field. | `src/parser/mod.rs` | `... until <t>` | Error. |
+| **Cron Without Duration** | Missing required duration. | `src/parser/mod.rs` | `... cron "0 8 * * *"` | `'cron' requires a 'duration' field`. |
+| **Duration Without Cron** | Orphaned duration field. | `src/parser/mod.rs` | `... duration 90m` | `'duration' requires a 'cron' field`. |
+| **Mixed Oneshot/Recurring** | Conflicting schedule types. | `src/parser/mod.rs` | `... start <t> cron "..." duration 90m` | `cannot mix one-shot (start/end) and recurring (cron/duration) fields`. |
+| **Until Without Cron** | Orphaned until field, alone or beside `start` or `end`. | `src/parser/mod.rs` | `... until <t>`; `... start <t> until <t>`; `... end <t> until <t>` | `'until' requires a 'cron' field` each time. |
 
 ### 3.12 Contact Plan Parser — Duration Formats (REQ-6.2)
 

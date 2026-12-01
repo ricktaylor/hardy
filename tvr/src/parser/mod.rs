@@ -563,7 +563,10 @@ mod test {
 
     #[test]
     fn oneshot_end_before_start() {
-        parse_err("ipn:2.*.* via ipn:2.1.0 start 2026-03-27T09:30:00Z end 2026-03-27T08:00:00Z");
+        let (message, _) = only_error(
+            "ipn:2.*.* via ipn:2.1.0 start 2026-03-27T09:30:00Z end 2026-03-27T08:00:00Z",
+        );
+        assert_eq!(message, "'end' must be after 'start'");
     }
 
     #[test]
@@ -627,24 +630,39 @@ mod test {
 
     #[test]
     fn cron_without_duration() {
-        parse_err("ipn:2.*.* via ipn:2.1.0 cron \"0 8 * * *\"");
+        let (message, _) = only_error("ipn:2.*.* via ipn:2.1.0 cron \"0 8 * * *\"");
+        assert_eq!(message, "'cron' requires a 'duration' field");
     }
 
     #[test]
     fn duration_without_cron() {
-        parse_err("ipn:2.*.* via ipn:2.1.0 duration 90m");
+        let (message, _) = only_error("ipn:2.*.* via ipn:2.1.0 duration 90m");
+        assert_eq!(message, "'duration' requires a 'cron' field");
     }
 
     #[test]
     fn mixed_oneshot_and_recurring() {
-        parse_err(
+        let (message, _) = only_error(
             "ipn:2.*.* via ipn:2.1.0 start 2026-03-27T08:00:00Z cron \"0 8 * * *\" duration 90m",
+        );
+        assert_eq!(
+            message,
+            "cannot mix one-shot (start/end) and recurring (cron/duration) fields"
         );
     }
 
+    // With `start` or `end` beside it, `until` still names the rule it
+    // breaks, not a mix of schedules.
     #[test]
     fn until_without_cron() {
-        parse_err("ipn:2.*.* via ipn:2.1.0 until 2026-06-30T00:00:00Z");
+        for input in [
+            "ipn:2.*.* via ipn:2.1.0 until 2026-06-30T00:00:00Z",
+            "ipn:2.*.* via ipn:2.1.0 start 2026-03-27T08:00:00Z until 2026-06-30T00:00:00Z",
+            "ipn:2.*.* via ipn:2.1.0 end 2026-03-27T08:00:00Z until 2026-06-30T00:00:00Z",
+        ] {
+            let (message, _) = only_error(input);
+            assert_eq!(message, "'until' requires a 'cron' field", "{input:?}");
+        }
     }
 
     // ── Duration parsing ────────────────────────────────────────────
