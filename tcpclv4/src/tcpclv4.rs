@@ -38,7 +38,6 @@ struct Inner {
 /// roles, optional TLS, keepalive, and transfer segmentation. Implements
 /// the BPA CLA trait so it can be registered with a BPA instance.
 pub struct Tcpclv4 {
-    // Builder inputs
     contact_timeout: ContactTimeout,
     keepalive_interval: KeepaliveInterval,
     listeners: Mutex<Vec<TcpListener>>,
@@ -51,15 +50,12 @@ pub struct Tcpclv4 {
     // sockets themselves move to their accept tasks at registration
     listen_addresses: Vec<SocketAddr>,
 
-    // Computed at construction
     tls: Option<Arc<tls::Tls>>,
     registry: Arc<connection::ConnectionRegistry>,
     session_cancel_token: tokio_util::sync::CancellationToken,
 
-    // Late-init from registration (single atomic)
     inner: Once<Inner>,
 
-    // Task management
     tasks: Arc<hardy_async::TaskPool>,
 }
 
@@ -69,9 +65,6 @@ impl Tcpclv4 {
         builder::Tcpclv4Builder::new()
     }
 
-    // Assembles the entity from the builder's inputs and the loaded TLS
-    // material; the runtime skeleton (registry, cancellation token, task
-    // pool) is constructed here, next to the fields it initialises.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         contact_timeout: ContactTimeout,
@@ -181,7 +174,6 @@ impl Tcpclv4 {
         self.registry.sessions_closed(&remote_addr).await
     }
 
-    /// Creates a ConnectionContext for use in connect/forward operations.
     fn connection_context(&self) -> Option<connection::context::ConnectionContext> {
         let inner = self.inner.get()?;
 
@@ -199,8 +191,6 @@ impl Tcpclv4 {
         })
     }
 
-    // Registration consumes the entity's sink slot and its bound listener
-    // sockets, so it succeeds exactly once.
     fn start_listeners(&self) {
         let listeners = std::mem::take(
             &mut *self
@@ -297,10 +287,8 @@ impl Cla for Tcpclv4 {
         // Cancel sessions first so they exit promptly when channels close
         self.session_cancel_token.cancel();
 
-        // Shutdown all pooled connections (drops tx senders)
         self.registry.shutdown();
 
-        // Wait for all session tasks to complete
         self.tasks.shutdown().await;
     }
 
@@ -366,10 +354,8 @@ impl Cla for Tcpclv4 {
 // times before falling back to a last try on a busy session.
 const DIAL_ATTEMPTS: usize = 5;
 
-// Transmit a bundle to `remote_addr` over a pooled session, dialing new
-// connections as the pool allows (only to an address a dialled session has
-// reached), and return the terminal outcome of the transfer: `Completed`
-// only once the peer has fully acknowledged it.
+// Returns the transfer's terminal outcome: `Completed` only once the peer
+// has acknowledged all of it.
 async fn transmit(
     tasks: Arc<hardy_async::TaskPool>,
     ctx: &connection::context::ConnectionContext,
@@ -377,8 +363,6 @@ async fn transmit(
     mut bundle: hardy_bpa::Bytes,
 ) -> TransferOutcome {
     for _ in 0..DIAL_ATTEMPTS {
-        // Use a pooled session, dialing a new connection when the
-        // pool has capacity and no session is free
         bundle = match ctx
             .registry
             .forward(&remote_addr, bundle, connection::OnBusy::Dial)
@@ -394,9 +378,7 @@ async fn transmit(
             }
         };
 
-        // An address no dialled session has reached belongs to a pool of
-        // accepted sessions, the peer's source address: there is nothing to
-        // dial, so queue on whatever session remains
+        // No dial lock means an accepted pool's address: queue, never dial
         let Some(dial_lock) = ctx.registry.dial_lock(remote_addr) else {
             return ctx
                 .registry
@@ -405,10 +387,7 @@ async fn transmit(
                 .unwrap_or(TransferOutcome::Failed);
         };
 
-        // One dial at a time per peer: concurrent forwards coalesce here
-        // rather than racing parallel dials, and the pool is re-checked
-        // under the lock — the previous holder's session may already be
-        // registered
+        // The previous holder's session may already be registered
         let _dialing = dial_lock.lock().await;
         bundle = match ctx
             .registry
@@ -419,7 +398,6 @@ async fn transmit(
             Err(bundle) => bundle,
         };
 
-        // Do a new active connect
         let conn = connection::connect::Connector {
             tasks: tasks.clone(),
             ctx: ctx.clone(),
@@ -689,10 +667,8 @@ mod tests {
         }
     }
 
-    // Both entities dial each other, the peer first: the inbound pool at A
-    // gets the adjacency for B's node, then A's own dial takes it over, so
-    // A forwards to B over the pool that can grow. The inbound session
-    // still delivers what B sends.
+    // The peer dials first, so A's inbound pool holds the adjacency until A's
+    // own dial takes it over. The inbound session still delivers what B sends.
     #[tokio::test]
     async fn own_dial_takes_the_adjacency_from_the_peers_session() {
         let (a, a_sink, mut a_events, a_listen) = entity(1).await;
@@ -732,10 +708,8 @@ mod tests {
         b.on_unregister().await;
     }
 
-    // Both entities dial each other, this one first: the peer's later
-    // session joins a pool that withholds its adjacency, so the BPA keeps
-    // forwarding over the dialled pool alone, and the withheld session
-    // still delivers what the peer sends.
+    // This entity dials first; the withheld session still delivers what the
+    // peer sends.
     #[tokio::test]
     async fn peers_session_is_withheld_while_the_own_dial_holds_the_adjacency() {
         let (a, a_sink, mut a_events, a_listen) = entity(1).await;
@@ -777,11 +751,8 @@ mod tests {
         b.on_unregister().await;
     }
 
-    // A dial abandoned while its session registers leaves that session
-    // whole: it stays registered, and unregisters when it ends, so the
-    // entity is not left holding a pool that no session will ever empty.
-    // The sink parks the registration's add_peer, by which point the
-    // session is already in its pool.
+    // The sink parks the registration's add_peer, by which point the session
+    // is already in its pool.
     #[tokio::test]
     async fn dial_abandoned_while_registering_leaves_no_orphaned_pool() {
         let (a, a_sink, _a_events, _a_listen) = entity(1).await;
@@ -800,7 +771,6 @@ mod tests {
         drop(dial);
         _ = release.send(());
 
-        // The peer goes away, and the session with it
         b.on_unregister().await;
         // the timeout only bounds a regression; the session ends at once
         timeout(Duration::from_secs(10), a.disconnected(b_listen))
@@ -813,8 +783,6 @@ mod tests {
         assert!(a_sink.claims.lock().unwrap().is_empty());
     }
 
-    // An entity that has not registered has no BPA to hand sessions to,
-    // so a dial is refused before it reaches the peer.
     #[tokio::test]
     async fn connect_before_registration_is_refused() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -830,9 +798,8 @@ mod tests {
         );
     }
 
-    // The transfer MRU sessions advertise is the configured value folded
-    // with the cap negotiated at registration: a smaller negotiated cap
-    // clamps it, a larger or absent one leaves it alone.
+    // A smaller negotiated cap clamps it; a larger or absent one leaves it
+    // alone.
     #[tokio::test]
     async fn registration_folds_transfer_mru_with_negotiated_cap() {
         let configured = NonZeroU64::new(1024 * 1024).unwrap();
@@ -853,17 +820,12 @@ mod tests {
         assert_eq!(cla.inner.get().unwrap().transfer_mru, configured);
     }
 
-    // The segment MRU sessions advertise is clamped to the folded transfer
-    // MRU: a SESS_INIT never invites a single segment larger than any
-    // completable transfer.
     #[tokio::test]
     async fn registration_clamps_segment_mru_to_folded_transfer_mru() {
         let segment = NonZeroU64::new(16 * 1024).unwrap();
         let transfer = NonZeroU64::new(1024 * 1024).unwrap();
         let below_segment = NonZeroU64::new(segment.get() / 2).unwrap();
 
-        // A negotiated cap below the segment MRU drags the segment MRU
-        // down along with the transfer MRU.
         let cla = Tcpclv4::builder()
             .segment_mru(segment)
             .transfer_mru(transfer)
@@ -875,7 +837,6 @@ mod tests {
         assert_eq!(inner.transfer_mru, below_segment);
         assert_eq!(inner.segment_mru, below_segment);
 
-        // A transfer MRU above the segment MRU leaves it alone.
         let cla = Tcpclv4::builder()
             .segment_mru(segment)
             .transfer_mru(transfer)
@@ -885,12 +846,8 @@ mod tests {
         assert_eq!(cla.inner.get().unwrap().segment_mru, segment);
     }
 
-    // A forward whose pool has gone dials only an address a dialled
-    // session has reached: the address of a pool of accepted sessions is
-    // the peer's source port, so the transfer fails back to the BPA rather
-    // than dialling it. A listener stands in for that port, and
-    // `transmit` returning is the barrier after which a dial would be
-    // sitting in its accept queue.
+    // A listener stands in for the peer's source port, and `transmit`
+    // returning is the barrier after which a dial would be in its accept queue.
     #[tokio::test]
     async fn transmit_never_dials_an_address_only_accepted_sessions_reached() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -940,8 +897,6 @@ mod tests {
         for listener in listeners.iter() {
             assert_ne!(listener.local_addr().unwrap().port(), 0);
         }
-        // The entity reports the addresses the sockets were bound to, in
-        // the order the listeners were added
         let bound: Vec<_> = listeners
             .iter()
             .map(|listener| listener.local_addr().unwrap())
@@ -949,8 +904,6 @@ mod tests {
         assert_eq!(cla.listen_addresses(), bound);
     }
 
-    // A socket that cannot be bound fails the build instead of a
-    // background accept task.
     #[test]
     fn bind_failures_surface_at_build() {
         let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -961,8 +914,7 @@ mod tests {
         assert!(matches!(err, error::Error::BindListener { .. }));
     }
 
-    // Requiring TLS without an identity leaves listeners nothing they
-    // could serve, rejected before any socket is bound.
+    // Rejected before any socket is bound.
     #[test]
     fn required_tls_listeners_need_an_identity() {
         let Err(err) = Tcpclv4::builder()

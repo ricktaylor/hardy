@@ -53,7 +53,6 @@ impl Connector {
             .local_addr()
             .trace_expect("Failed to get socket local address");
 
-        // Send contact header
         stream
             .write_all(&self.ctx.dialing_contact_header())
             .await
@@ -61,7 +60,6 @@ impl Connector {
                 |e| debug!(%local_addr, %remote_addr, "Failed to send contact header: {e}"),
             )?;
 
-        // Receive contact header
         let mut buffer = [0u8; 6];
         tokio::time::timeout(
             self.ctx.contact_timeout_duration(),
@@ -72,7 +70,6 @@ impl Connector {
         .inspect_err(|_| debug!(%local_addr, %remote_addr, "Connection timed out"))?
         .inspect_err(|e| debug!(%local_addr, %remote_addr, "Read failed: {e}"))?;
 
-        // Parse contact header
         if buffer[0..4] != *b"dtn!" {
             debug!(%local_addr, %remote_addr, "Contact header isn't: 'dtn!'");
             return Err(Error::InvalidProtocol);
@@ -86,13 +83,11 @@ impl Connector {
             if buffer[4] == 3 {
                 debug!(%local_addr, %remote_addr, "Sending TCPCLv3 SHUTDOWN message");
 
-                // Send a TCPCLv3 SHUTDOWN message
                 stream.write_all(&[0x45, 0x01]).await.inspect_err(
                     |e| debug!(%local_addr, %remote_addr, "Failed to send TCPv3 SHUTDOWN message: {e}"),
                 )?;
                 stream.shutdown().await?;
             } else {
-                // Terminate session
                 transport::terminate(
                     codec::MessageCodec::new_framed(stream),
                     codec::SessionTermReasonCode::VersionMismatch,
@@ -152,19 +147,17 @@ impl Connector {
     ) -> Result<(), Error> {
         // Priority: configured name > localhost (loopback) > IP address
         let server_name = if let Some(configured_name) = tls_config.server_name() {
-            // Use the configured server name (for certificates issued to domain names)
             rustls::pki_types::ServerName::try_from(configured_name.to_string()).map_err(|e| {
                 error!("Invalid configured server name for TLS: {e}");
                 Error::InvalidProtocol
             })?
         } else if remote_addr.ip().is_loopback() {
-            // Fallback: localhost for loopback connections
             rustls::pki_types::ServerName::try_from("localhost").map_err(|e| {
                 error!("Invalid server name for TLS: {e}");
                 Error::InvalidProtocol
             })?
         } else {
-            // Fallback: IP address (may fail if certificate is for a domain name)
+            // May fail if the certificate names a domain
             rustls::pki_types::ServerName::from(remote_addr.ip())
         };
 
@@ -204,7 +197,6 @@ impl Connector {
     {
         debug!(%local_addr, %remote_addr, "Sending SESS_INIT");
 
-        // Send our SESS_INIT message
         transport
             .send(codec::Message::SessionInit(codec::SessionInitMessage {
                 keepalive_interval: self.ctx.keepalive_interval.get(),
@@ -220,7 +212,6 @@ impl Connector {
 
         debug!(%local_addr, %remote_addr, "Reading SESS_INIT");
 
-        // Read the SESS_INIT message with timeout
         let peer_init = loop {
             match transport::next_with_timeout(
                 &mut transport,
@@ -235,7 +226,6 @@ impl Connector {
                 msg => {
                     debug!(%local_addr, %remote_addr, "Unexpected message while waiting for SESS_INIT: {msg:?}");
 
-                    // Send a MSG_REJECT/Unexpected message
                     transport
                         .send(codec::Message::Reject(codec::MessageRejectMessage {
                             reason_code: codec::MessageRejectionReasonCode::Unexpected,
@@ -258,10 +248,9 @@ impl Connector {
             .negotiate(peer_init.keepalive_interval)
             .get();
 
-        // Check peer init
         for i in &peer_init.session_extensions {
             if i.flags.critical {
-                // We just don't support extensions!
+                // No extension is supported, so a critical one ends the session
                 transport::terminate(
                     transport,
                     codec::SessionTermReasonCode::ContactFailure,
@@ -280,12 +269,10 @@ impl Connector {
         let keepalive_duration =
             context::ConnectionContext::keepalive_as_duration(keepalive_interval);
 
-        // Split the transport into reader and writer halves
-        // This allows the writer task to send keepalives independently of the
-        // session loop, preventing session timeout when dispatch() blocks.
+        // Split, so the writer task can send keepalives while dispatch() blocks
+        // the session loop.
         let (transport_writer, transport_reader) = transport.split();
 
-        // Create the writer task (handles keepalives independently)
         let (writer_handle, writer_task) =
             writer::create_writer(transport_writer, keepalive_duration, cancel_token.clone());
 
@@ -306,7 +293,6 @@ impl Connector {
             cancel_token,
         );
 
-        // Spawn the writer task first
         hardy_async::spawn!(self.tasks, "active_session_writer", async move {
             writer_task.run().await;
         });
@@ -363,7 +349,6 @@ impl Connector {
 
             debug!(%local_addr, %remote_addr, "Session closed");
 
-            // Unregister the session for addr, whatever happens
             registry.unregister_session(&local_addr, &remote_addr).await
         });
 

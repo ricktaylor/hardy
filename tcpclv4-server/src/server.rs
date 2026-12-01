@@ -1,7 +1,3 @@
-// The TCPCLv4 CLA server: builds the `hardy_tcpclv4` entity from the
-// loaded `Config`, registers it with the BPA, dials the static peers, and
-// runs until cancelled.
-
 use core::{ops::ControlFlow, time::Duration};
 use std::sync::Arc;
 
@@ -18,14 +14,9 @@ use tracing::{info, warn};
 
 use crate::config::Config;
 
-// The least time between two dials of one static peer: a peer that cannot
-// be resolved or connected, or whose sessions keep ending, is re-dialled
-// at this pace.
+// The least time between two dials of one static peer.
 const PEER_REDIAL_INTERVAL: Duration = Duration::from_secs(5);
 
-// The standalone server around a [`hardy_tcpclv4::Tcpclv4`] entity: the
-// entity plus what running it needs, with everything between "constructed"
-// and "stopped" inside [`run`](Self::run).
 pub struct Tcpclv4Server {
     cla: Arc<Tcpclv4>,
     bpa_address: String,
@@ -35,13 +26,9 @@ pub struct Tcpclv4Server {
 }
 
 impl Tcpclv4Server {
-    // Builds the TCPCLv4 entity from the loaded configuration: the TLS
-    // material is loaded and the listeners are bound here, so their errors
-    // surface before the server runs.
-    //
-    // `tasks` hosts the server's background tasks; it comes from the
-    // composition root, which owns process policy (wiring SIGINT/SIGTERM
-    // to the pool's cancellation token via `signal::listen_for_cancel`).
+    // TLS material is loaded and listeners bound here, so their errors surface
+    // before the server runs. `tasks` comes from the composition root, which
+    // owns process policy (signals to the pool's cancellation token).
     pub fn new(config: Config, tasks: TaskPool) -> anyhow::Result<Self> {
         let cla = Tcpclv4::try_from(config.cla).context("Failed to create the TCPCLv4 CLA")?;
         Ok(Self {
@@ -53,10 +40,6 @@ impl Tcpclv4Server {
         })
     }
 
-    // Runs the server to completion: register with the BPA, keep the
-    // static peers connected, then wait for the pool's cancellation token
-    // (the composition root wires signals to it) and unregister
-    // gracefully.
     pub async fn run(self) -> anyhow::Result<()> {
         info!("Connecting to BPA at {}", self.bpa_address);
 
@@ -98,24 +81,17 @@ impl Tcpclv4Server {
         Ok(())
     }
 
-    // Leaves the network gracefully, in dependency order: unregister from
-    // the BPA first, so it stops offering bundles and sweeps this CLA's
-    // queues, then wait for the server's remaining tasks to finish.
+    // Unregister first, so the BPA stops offering bundles and sweeps this CLA's
+    // queues, then wait for the remaining tasks.
     async fn shutdown(&self) {
         self.cla.unregister().await;
         self.tasks.shutdown().await;
     }
 
-    // Keeps `peer` connected until the server is cancelled or the entity
-    // unregisters: dials it, waits until the entity holds no session to the
-    // dialled address (the peer restarted, or the link went away), and dials
-    // again. Resolution and connection failures are not fatal: a static peer
-    // may simply not be up yet. Dials of one peer start at least
-    // `redial_interval` apart. Cancellation stops it at any await, a name
-    // lookup or a dial in progress included.
-    //
-    // The BPA's dial subsystem (bpa/docs/dial_on_demand_plan.md) is planned
-    // to take this over.
+    // Resolution and connection failures are not fatal: a static peer may not
+    // be up yet. Cancellation stops it at any await, a name lookup or a dial in
+    // progress included. The BPA's dial subsystem
+    // (bpa/docs/dial_on_demand_plan.md) is planned to take this over.
     async fn connect_peer(
         cla: &Tcpclv4,
         peer: &str,
@@ -135,9 +111,7 @@ impl Tcpclv4Server {
             .await;
     }
 
-    // Resolves and dials `peer` once and, when the dial succeeds, waits
-    // until the entity holds no session to the dialled address. Breaks when
-    // the entity has unregistered.
+    // Breaks when the entity has unregistered.
     async fn dial_and_hold(cla: &Tcpclv4, peer: &str) -> ControlFlow<()> {
         let addr = match lookup_host(peer).await.map(|mut addrs| addrs.next()) {
             Ok(Some(addr)) => addr,
@@ -273,9 +247,7 @@ mod tests {
             .unwrap()
     }
 
-    // A static peer is kept connected: when the session to it ends (the
-    // peer restarted, or the link went away), the server dials it again
-    // without waiting for anything else, and stops when cancelled.
+    // It also stops when cancelled.
     #[tokio::test]
     async fn static_peer_is_redialled_when_its_session_ends() {
         let (peer, peer_listen, mut peer_adjacencies) = listening_entity().await;
@@ -318,9 +290,8 @@ mod tests {
         peer.on_unregister().await;
     }
 
-    // Cancellation stops a dial in progress: a peer that accepts the TCP
-    // connection but never answers holds `connect` for up to five contact
-    // timeouts, and shutdown must not wait for that.
+    // A peer that accepts the TCP connection but never answers holds `connect`
+    // for up to five contact timeouts.
     #[tokio::test]
     async fn static_peer_dialling_stops_when_cancelled_mid_dial() {
         let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -364,9 +335,6 @@ mod tests {
         cla.on_unregister().await;
     }
 
-    // An entity that has unregistered from the BPA cannot carry sessions,
-    // so the server's dial is refused before it reaches the peer, and the
-    // server stops dialling instead of retrying forever.
     #[tokio::test]
     async fn static_peer_dialling_stops_once_unregistered() {
         let peer = BlockingTcpListener::bind("127.0.0.1:0").unwrap();
