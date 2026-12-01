@@ -27,7 +27,19 @@ pub enum Error {
     /// indicating the schema is newer than the code (downgrade scenario).
     #[error("database has migration version {0} not known to this binary; binary may be too old")]
     Downgrade(i64),
-    /// A schema migration failed or a checksum/version mismatch was detected.
+    /// The database lacks a migration this binary needs, and upgrading
+    /// was not enabled.
+    #[error(
+        "database schema needs migration {0}, which has not been applied; open the store with upgrading enabled"
+    )]
+    UpgradeRequired(i64),
+    /// The migrations the database has applied do not match this binary's:
+    /// one it applied is missing here, or its checksum differs.
+    #[error(
+        "database schema history does not match this build ({0}); wipe the metadata store, or run the build that wrote it"
+    )]
+    History(sqlx::migrate::MigrateError),
+    /// A schema migration failed.
     #[error(transparent)]
     Migration(#[from] sqlx::migrate::MigrateError),
     /// An underlying `sqlx` database error.

@@ -1501,7 +1501,8 @@ mod tests {
     // The poll_pending page query must be served in index order: a plan
     // with a TEMP B-TREE re-sorts the whole backlog per drain page, an
     // O(B^2) drain in exactly the overload regime the poller exists for
-    // (see schemas/02_poll_pending_index.sql for the index rationale).
+    // (see schemas/02_reingest_and_live_row_indexes.sql for the index
+    // rationale).
     #[test]
     fn poll_pending_plan_has_no_temp_btree() {
         let dir = tempfile::tempdir().unwrap();

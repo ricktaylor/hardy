@@ -5,7 +5,10 @@ use hardy_bpa::{
     stream::Sender,
 };
 use hardy_bpv7::eid::Eid;
-use sqlx::{FromRow, PgPool, migrate::Migrate};
+use sqlx::{
+    FromRow, PgPool,
+    migrate::{Migrate, MigrateError},
+};
 use trace_err::*;
 #[cfg(feature = "instrument")]
 use tracing::instrument;
@@ -38,7 +41,15 @@ impl PostgresStorage {
         let pool = pool_options.connect(database_url).await?;
 
         if upgrade {
-            sqlx::migrate!("./migrations").run(&pool).await?;
+            sqlx::migrate!("./migrations")
+                .run(&pool)
+                .await
+                .map_err(|e| match e {
+                    MigrateError::VersionMissing(_) | MigrateError::VersionMismatch(_) => {
+                        super::Error::History(e)
+                    }
+                    e => super::Error::Migration(e),
+                })?;
         } else {
             // Non-upgrade path (rolling restarts): validate that every expected migration
             // is already applied with a matching checksum, and fail if any are pending.
@@ -56,14 +67,12 @@ impl PostgresStorage {
             for migration in migrator.migrations.iter() {
                 match applied.get(&migration.version) {
                     None => {
-                        return Err(super::Error::Migration(
-                            sqlx::migrate::MigrateError::VersionMissing(migration.version),
-                        ));
+                        return Err(super::Error::UpgradeRequired(migration.version));
                     }
                     Some(checksum) if checksum.as_ref() != migration.checksum.as_ref() => {
-                        return Err(super::Error::Migration(
-                            sqlx::migrate::MigrateError::VersionMismatch(migration.version),
-                        ));
+                        return Err(super::Error::History(MigrateError::VersionMismatch(
+                            migration.version,
+                        )));
                     }
                     _ => {}
                 }

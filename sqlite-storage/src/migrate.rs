@@ -9,13 +9,19 @@ pub enum Error {
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
 
-    #[error("Database does not contain historic migration '{0}'")]
+    #[error(
+        "Database schema history does not match this build: it lacks migration '{0}'; wipe the metadata store, or run the build that wrote it"
+    )]
     MissingHistoric(String),
 
-    #[error("Database contains unexpected historic migration '{0}'")]
+    #[error(
+        "Database schema history does not match this build: it has unknown migration '{0}'; wipe the metadata store, or run the build that wrote it"
+    )]
     ExtraHistoric(String),
 
-    #[error("Historic migration '{0}' has a different hash")]
+    #[error(
+        "Database schema history does not match this build: migration '{0}' differs; wipe the metadata store, or run the build that wrote it"
+    )]
     AlteredHistoric(String),
 
     #[error("Database schema requires updating")]
@@ -351,6 +357,115 @@ mod tests {
 
         let all: Vec<isize> = MIGRATIONS.iter().map(|m| m.seq).collect();
         assert_eq!(applied(&conn), all);
+    }
+
+    // The schema objects a store holds, apart from its migration record.
+    fn schema(conn: &rusqlite::Connection) -> Vec<(String, String, Option<String>)> {
+        conn.prepare(
+            "SELECT type, name, sql FROM sqlite_master WHERE name != 'schema_versions' ORDER BY type, name",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    // SQL-41: A store ends with migration 01's tables and the two live-row
+    // indexes, the schema the earlier migrations 02 to 04 left.
+    #[test]
+    fn a_migrated_store_has_the_live_row_schema() {
+        let setup = store_behind_by(MIGRATIONS.len() - 1);
+        let mut expected = schema(&setup);
+        expected.retain(|(_, name, _)| !name.starts_with("idx_bundles_"));
+        expected.extend([
+            (
+                "idx_bundles_expiry",
+                "CREATE INDEX idx_bundles_expiry ON bundles(expiry ASC) WHERE bundle IS NOT NULL",
+            ),
+            (
+                "idx_bundles_status_received",
+                "CREATE INDEX idx_bundles_status_received ON bundles(status_code, status_param1, status_param2, received_at ASC, status_param3) WHERE status_code IS NOT NULL",
+            ),
+        ]
+        .map(|(name, sql)| ("index".to_owned(), name.to_owned(), Some(sql.to_owned()))));
+        expected.sort();
+
+        assert_eq!(schema(&store_behind_by(0)), expected);
+    }
+
+    // SQL-42: Upgrading a store written by v0.2.0 removes its live records,
+    // with their marks and queue entries, for recovery to re-ingest, and
+    // keeps its tombstones.
+    #[test]
+    fn upgrading_a_v0_2_0_store_keeps_only_its_tombstones() {
+        let mut conn = store_behind_by(MIGRATIONS.len() - 1);
+        // Shaped as v0.2.0 wrote a record, with the wire bundle under
+        // `bundle` and no `origin`: the migration never reads it.
+        conn.execute_batch(
+            r#"
+            INSERT INTO bundles (id, bundle_id, expiry, received_at, status_code, bundle)
+                VALUES (1, X'01', '2026-01-01 00:00:00Z', '2025-12-31 00:00:00Z', 1,
+                    CAST('{"bundle":{},"metadata":{"received_at":"2025-12-31T00:00:00Z"}}' AS BLOB));
+            INSERT INTO bundles (id, bundle_id, expiry, received_at)
+                VALUES (2, X'02', '2026-01-01 00:00:00Z', '2025-12-31 00:00:00Z');
+            INSERT INTO unconfirmed_bundles (id) VALUES (1);
+            INSERT INTO waiting_queue (id, received_at) VALUES (1, '2025-12-31 00:00:00Z');
+            "#,
+        )
+        .unwrap();
+
+        migrate(&mut conn, true).unwrap();
+
+        let ids: Vec<i64> = conn
+            .prepare("SELECT id FROM bundles ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(ids, [2]);
+        let count = |table: &str| -> i64 {
+            conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            (count("unconfirmed_bundles"), count("waiting_queue")),
+            (0, 0)
+        );
+        assert_eq!(schema(&conn), schema(&store_behind_by(0)));
+    }
+
+    // SQL-43: A store that recorded migrations this build no longer has,
+    // as an unreleased build's 02 to 04, is refused before anything
+    // changes, with the operator told what to do.
+    #[test]
+    fn a_store_with_a_foreign_history_is_refused_unchanged() {
+        let mut conn = store_behind_by(MIGRATIONS.len() - 1);
+        conn.execute_batch(
+            "INSERT INTO schema_versions (seq_no, file_name, hash, timestamp) VALUES
+                (2, 'schemas/02_poll_pending_index.sql', 'x', datetime('now')),
+                (3, 'schemas/03_forward_pending_repark.sql', 'x', datetime('now')),
+                (4, 'schemas/04_live_row_indexes.sql', 'x', datetime('now'));",
+        )
+        .unwrap();
+        let (history, objects) = (applied(&conn), schema(&conn));
+
+        let error = migrate(&mut conn, true).expect_err("the history does not match");
+
+        let Error::MissingHistoric(name) = &error else {
+            panic!("expected MissingHistoric, got {error:?}");
+        };
+        assert_eq!(name, MIGRATIONS[1].file_name);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Database schema history does not match this build: it lacks migration '{name}'; wipe the metadata store, or run the build that wrote it"
+            )
+        );
+        assert_eq!((applied(&conn), schema(&conn)), (history, objects));
     }
 
     // SQL-21: Without `upgrade`, a store one migration behind is refused,
