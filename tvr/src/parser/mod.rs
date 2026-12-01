@@ -1,4 +1,4 @@
-use std::{mem, time::Duration};
+use std::{fmt, mem, time::Duration};
 
 use chumsky::prelude::*;
 use hardy_bpa::routing::RouteAction;
@@ -20,8 +20,16 @@ type Extra<'a> = extra::Err<Rich<'a, char, Span>>;
 // ── Shared primitives ───────────────────────────────────────────────
 
 // A keyword matched whatever its case.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 struct AnyCase(&'static str);
+
+// chumsky shows an expected keyword through `Debug`, so this prints the
+// keyword itself rather than the wrapper.
+impl fmt::Debug for AnyCase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
 
 impl PartialEq<&str> for AnyCase {
     fn eq(&self, other: &&str) -> bool {
@@ -1268,6 +1276,17 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         let errors = parse_contacts("notapattern via ipn:2.1.0").unwrap_err();
         assert_eq!(errors[0].matches('^').count(), 1, "{}", errors[0]);
         assert_eq!(errors[0].lines().count(), 3, "{}", errors[0]);
+    }
+
+    // Every keyword here is labelled, so this shows the keyword's own text
+    // reaching a diagnostic should a label ever go.
+    #[test]
+    fn an_unlabelled_keyword_error_names_the_keyword() {
+        let errors = keyword("drop")
+            .then_ignore(end())
+            .parse("xyz")
+            .into_errors();
+        assert_eq!(errors[0].to_string(), "found end of input expected 'drop'");
     }
 
     #[test]
