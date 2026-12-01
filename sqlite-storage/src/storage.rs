@@ -1,5 +1,4 @@
 use std::{
-    fmt::Display,
     fs::create_dir_all,
     path::{Path, PathBuf},
     rc::Rc,
@@ -19,11 +18,12 @@ use rusqlite::{
     types::{Value, ValueRef},
     vtab::array::{Array, load_module},
 };
+use thiserror::Error;
 use time::UtcOffset;
 use trace_err::*;
 #[cfg(feature = "instrument")]
 use tracing::instrument;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 use super::{migrate::migrate, reader_pool::ReaderPool, writer::Writer};
 
@@ -181,7 +181,10 @@ fn open_write_connection(path: &Path, mut upgrade: bool) -> Connection {
 // 7 = DispatchPending
 // 8 = DeliverPending(service)
 // 9 = DeliveryAckPending(service)
-fn from_status(status: &BundleStatus) -> (i64, Option<i64>, Option<i64>, Option<String>) {
+// A status as its stored columns: the status code and three parameters.
+type StatusColumns = (i64, Option<i64>, Option<i64>, Option<String>);
+
+fn from_status(status: &BundleStatus) -> StatusColumns {
     match status {
         BundleStatus::New => (0, None, None, None),
         BundleStatus::Waiting => (1, None, None, None),
@@ -229,7 +232,7 @@ fn to_status(
             next_hop: param3?.parse().ok()?,
         }),
         3 => {
-            let source: hardy_bpv7::eid::Eid = param3?.parse().ok()?;
+            let source: Eid = param3?.parse().ok()?;
             let creation_time = param1
                 .filter(|&ms| ms != 0)
                 .map(|ms| hardy_bpv7::dtn_time::DtnTime::new(ms as u64));
@@ -258,18 +261,37 @@ fn to_status(
     }
 }
 
-// Decodes a stored record's blob, or logs it as garbage and returns `None`;
-// the caller decides what becomes of the row.
-fn decode_stored(blob: &[u8]) -> Option<StoredBundle> {
-    serde_json::from_slice(blob)
-        .inspect_err(|e| warn!("Garbage bundle found in metadata: {e}"))
-        .ok()
+/// A stored record that cannot be read. A change to how a status or a
+/// bundle is stored comes with a migration, which stops an older build
+/// opening the store, so an unreadable record means the store is damaged. The read fails, and the BPA stops rather than act on a
+/// guess; the record is left as it is for the operator to repair.
+#[derive(Debug, Error)]
+enum UnreadableError {
+    /// The record's stored bundle does not decode.
+    #[error("Metadata record {record} cannot be read: its stored bundle does not decode")]
+    Bundle {
+        record: i64,
+        source: serde_json::Error,
+    },
+    /// The record's status columns do not decode.
+    #[error(
+        "Metadata record {record} cannot be read: its status does not decode (status code {code})"
+    )]
+    Status { record: i64, code: i64 },
+    /// The record holds a bundle but no status code.
+    #[error("Metadata record {record} cannot be read: it has no status code")]
+    NoStatus { record: i64 },
+}
+
+// Decodes the stored bundle of the record whose `id` is `record`.
+fn decode_stored(record: i64, blob: &[u8]) -> Result<StoredBundle, UnreadableError> {
+    serde_json::from_slice(blob).map_err(|source| UnreadableError::Bundle { record, source })
 }
 
 // Reads the four status columns starting at `first`, returning the status
-// code for messages and the status, `None` when this build cannot read it.
-// An unreadable value is a status of `None`, not an error: an error here
-// fails the whole read, and in recovery that is a crash on every start.
+// code and the status, `None` when it does not decode. An undecodable value
+// is a status of `None`, not a column error, so the caller's error can name
+// the record.
 fn read_status(
     row: &Row<'_>,
     first: usize,
@@ -289,81 +311,88 @@ fn read_status(
     Ok((code, status))
 }
 
-// The start of every log line about a record whose status this build cannot
-// read.
-fn unreadable_status(id: impl Display, code: Option<i64>) -> String {
-    match code {
-        Some(code) => {
-            format!("Record {id} has a status this build cannot read (status code {code})")
-        }
-        None => format!("Record {id} has no status code"),
-    }
-}
-
-// A bundle id from its stored key, for a log line: the id's own form, or the
-// key's text when it does not parse, as for an EID scheme this build does
-// not know.
-fn display_key(key: &[u8]) -> String {
-    serde_json::from_slice::<Id>(key)
-        .map(|id| id.to_string())
-        .unwrap_or_else(|_| String::from_utf8_lossy(key).into_owned())
-}
-
-// A record the recovery sweep found unconfirmed, read in the write that
-// tombstones it.
-struct Orphan {
-    key: Vec<u8>,
+// A record as read from the columns `id, bundle, status_code,
+// status_param1, status_param2, status_param3`, in that order from `first`.
+struct RecordRow {
+    id: i64,
     blob: Vec<u8>,
     code: Option<i64>,
     status: Option<BundleStatus>,
 }
 
-impl Orphan {
-    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
-        let (code, status) = read_status(row, 2)?;
+impl RecordRow {
+    fn read(row: &Row<'_>, first: usize) -> rusqlite::Result<Self> {
+        let (code, status) = read_status(row, first + 2)?;
         Ok(Self {
-            key: row.get(0)?,
-            blob: row.get(1)?,
+            id: row.get(first)?,
+            blob: row.get(first + 1)?,
             code,
             status,
         })
     }
 
-    // The orphan as a record for the BPA's deletion report. The report reads
-    // only the wire bundle, so an orphan whose status this build cannot read
-    // is reported with `Waiting` standing in for it. `None` when the bundle
-    // itself cannot be read: there is nothing to report.
-    fn into_bundle(self) -> Option<Bundle> {
-        let stored = serde_json::from_slice::<StoredBundle>(&self.blob)
-            .inspect_err(|e| {
-                warn!(
-                    "Orphaned record {} removed without a report: its bundle cannot be read: {e}",
-                    display_key(&self.key)
-                )
-            })
-            .ok()?;
-        let status = self.status.unwrap_or_else(|| {
-            warn!(
-                "{}; reporting it as Waiting",
-                unreadable_status(display_key(&self.key), self.code)
-            );
-            BundleStatus::Waiting
-        });
-        Some(stored.into_bundle(status))
+    fn decode(self) -> Result<Bundle, UnreadableError> {
+        let stored = decode_stored(self.id, &self.blob)?;
+        match (self.status, self.code) {
+            (Some(status), _) => Ok(stored.into_bundle(status)),
+            (None, Some(code)) => Err(UnreadableError::Status {
+                record: self.id,
+                code,
+            }),
+            (None, None) => Err(UnreadableError::NoStatus { record: self.id }),
+        }
     }
+}
+
+// The live record for a bundle id, as `RecordRow` reads it.
+const SELECT_RECORD_SQL: &str = "SELECT id, bundle, status_code, status_param1, status_param2, status_param3 FROM bundles WHERE bundle_id = ?1 AND bundle IS NOT NULL LIMIT 1";
+
+// A row of a pending poll's page: the record's id, its stored bundle, and
+// for a ForwardPending queue the row's own adjacency.
+type PendingRow = (i64, Vec<u8>, Option<String>);
+
+// Reads up to `limit` rows of the pending queue whose stored status is
+// `key`, in received order.
+fn read_pending_page(
+    conn: &Connection,
+    key: &StatusColumns,
+    limit: i64,
+) -> rusqlite::Result<Vec<PendingRow>> {
+    let (code, param1, param2, param3) = key;
+    conn.prepare_cached(POLL_PENDING_SQL)?
+        .query_map((code, param1, param2, param3, limit), |row| {
+            Ok((row.get(0)?, row.get(1)?, None))
+        })?
+        .collect()
+}
+
+// Reads a page as `read_pending_page` does, for a ForwardPending queue:
+// each row's adjacency is selected back, since the queue key cannot name
+// it.
+fn read_forward_pending_page(
+    conn: &Connection,
+    key: &StatusColumns,
+    limit: i64,
+) -> rusqlite::Result<Vec<PendingRow>> {
+    let (code, param1, param2, _) = key;
+    conn.prepare_cached(POLL_FORWARD_PENDING_SQL)?
+        .query_map((code, param1, param2, limit), |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
+        .collect()
 }
 
 // The poll_expiry page, hoisted so the plan pin test below EXPLAINs the
 // exact production SQL. Its `bundle IS NOT NULL` term is what lets the
 // planner use idx_bundles_expiry, which holds live rows only.
-const POLL_EXPIRY_SQL: &str = "SELECT rowid, expiry, bundle_id, bundle, status_code, status_param1, status_param2, status_param3 FROM bundles
+const POLL_EXPIRY_SQL: &str = "SELECT expiry, id, bundle, status_code, status_param1, status_param2, status_param3 FROM bundles
     WHERE bundle IS NOT NULL AND status_code != ?4 AND (expiry, rowid) > (?1, ?2)
     ORDER BY expiry ASC, rowid ASC
     LIMIT ?3";
 
 // The poll_pending page shapes, hoisted so the plan pin test below EXPLAINs
 // the exact production SQL.
-const POLL_PENDING_SQL: &str = "SELECT bundle FROM bundles
+const POLL_PENDING_SQL: &str = "SELECT id, bundle FROM bundles
     WHERE bundle IS NOT NULL AND status_code = ?1 AND status_param1 IS ?2 AND status_param2 IS ?3 AND status_param3 IS ?4
     ORDER BY received_at ASC
     LIMIT ?5";
@@ -372,7 +401,7 @@ const POLL_PENDING_SQL: &str = "SELECT bundle FROM bundles
 // param3 carries its own resolved adjacency, selected back to the caller);
 // the status index orders received_at before status_param3 precisely so
 // this shape is still served in index order.
-const POLL_FORWARD_PENDING_SQL: &str = "SELECT bundle, status_param3 FROM bundles
+const POLL_FORWARD_PENDING_SQL: &str = "SELECT id, bundle, status_param3 FROM bundles
     WHERE bundle IS NOT NULL AND status_code = ?1 AND status_param1 IS ?2 AND status_param2 IS ?3
     ORDER BY received_at ASC
     LIMIT ?4";
@@ -380,31 +409,17 @@ const POLL_FORWARD_PENDING_SQL: &str = "SELECT bundle, status_param3 FROM bundle
 #[async_trait]
 impl MetadataStorage for SqliteStorage {
     #[cfg_attr(feature = "instrument", instrument(skip_all,fields(bundle.id = %bundle_id)))]
-    async fn get(&self, bundle_id: &hardy_bpv7::bundle::Id) -> storage::Result<Option<Bundle>> {
+    async fn get(&self, bundle_id: &Id) -> storage::Result<Option<Bundle>> {
         let id = serde_json::to_vec(bundle_id)?;
-        let Some((bundle, (code, status))) = self
+        let record = self
             .read(move |conn| {
-                conn
-                    .prepare_cached(
-                        "SELECT bundle, status_code, status_param1, status_param2, status_param3 FROM bundles WHERE bundle_id = ?1 AND bundle IS NOT NULL LIMIT 1",
-                    )?
-                    .query_row((&id,), |row| Ok((row.get::<_, Vec<u8>>(0)?, read_status(row, 1)?)))
-                    .optional().map_err(Into::into)
+                conn.prepare_cached(SELECT_RECORD_SQL)?
+                    .query_row((&id,), |row| RecordRow::read(row, 0))
+                    .optional()
+                    .map_err(Into::into)
             })
-            .await?
-        else {
-            return Ok(None);
-        };
-
-        let stored: StoredBundle = serde_json::from_slice(&bundle)?;
-        let Some(status) = status else {
-            warn!(
-                "{}; treating it as absent",
-                unreadable_status(bundle_id, code)
-            );
-            return Ok(None);
-        };
-        Ok(Some(stored.into_bundle(status)))
+            .await?;
+        Ok(record.map(RecordRow::decode).transpose()?)
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip_all,fields(bundle.id = %bundle.id())))]
@@ -433,7 +448,7 @@ impl MetadataStorage for SqliteStorage {
     #[cfg_attr(feature = "instrument", instrument(skip_all,fields(bundle.id = %bundle_id)))]
     async fn swap_status(
         &self,
-        bundle_id: &hardy_bpv7::bundle::Id,
+        bundle_id: &Id,
         expected: &BundleStatus,
         status: &BundleStatus,
     ) -> storage::Result<bool> {
@@ -464,11 +479,7 @@ impl MetadataStorage for SqliteStorage {
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip_all,fields(bundle.id = %bundle_id)))]
-    async fn tombstone_if(
-        &self,
-        bundle_id: &hardy_bpv7::bundle::Id,
-        expected: &BundleStatus,
-    ) -> storage::Result<bool> {
+    async fn tombstone_if(&self, bundle_id: &Id, expected: &BundleStatus) -> storage::Result<bool> {
         let (expected_code, expected_param1, expected_param2, expected_param3) =
             from_status(expected);
         let id = serde_json::to_vec(bundle_id)?;
@@ -491,7 +502,7 @@ impl MetadataStorage for SqliteStorage {
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip_all,fields(bundle.id = %bundle_id)))]
-    async fn tombstone(&self, bundle_id: &hardy_bpv7::bundle::Id) -> storage::Result<()> {
+    async fn tombstone(&self, bundle_id: &Id) -> storage::Result<()> {
         let id = serde_json::to_vec(bundle_id)?;
         if self
             .write(move |conn| {
@@ -511,72 +522,39 @@ impl MetadataStorage for SqliteStorage {
 
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
     async fn start_recovery(&self) {
+        // Recovery that cannot mark the records it is to check would end
+        // with every orphan still in place and nothing to say so.
         self
             .write(move |conn| {
                 conn.execute_batch("INSERT OR IGNORE INTO unconfirmed_bundles (id) SELECT id FROM bundles WHERE bundle IS NOT NULL")
                 .map_err(Into::into)
             })
-            .await.unwrap_or_else(|e|
-        {
-            error!("Failed to mark unconfirmed bundles!: {e}");
-        })
+            .await
+            .trace_expect("Failed to mark the records for recovery");
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip_all,fields(bundle.id = %bundle_id)))]
-    async fn confirm_exists(
-        &self,
-        bundle_id: &hardy_bpv7::bundle::Id,
-    ) -> storage::Result<Option<ConfirmResponse>> {
+    async fn confirm_exists(&self, bundle_id: &Id) -> storage::Result<Option<ConfirmResponse>> {
         let id = serde_json::to_vec(bundle_id)?;
-        let (waiting_code, waiting_p1, waiting_p2, waiting_p3) =
-            from_status(&BundleStatus::Waiting);
-        let Some((bundle, code, status)) = self
+        // The record is decoded before its mark is deleted, so one that
+        // cannot be read fails the write and is left marked, as it was.
+        let bundle = self
             .write(move |conn| {
-                conn.prepare_cached(
-                    "DELETE FROM unconfirmed_bundles WHERE id = (SELECT id FROM bundles WHERE bundle_id = ?1)",
-                )?
-                .execute((&id,))?;
-
-                let Some((bundle, (code, status))) = conn
-                    .prepare_cached(
-                        "SELECT bundle, status_code, status_param1, status_param2, status_param3 FROM bundles WHERE bundle_id = ?1 AND bundle IS NOT NULL LIMIT 1",
-                    )?
-                    .query_row((&id,), |row| Ok((row.get::<_, Vec<u8>>(0)?, read_status(row, 1)?)))
+                let Some(record) = conn
+                    .prepare_cached(SELECT_RECORD_SQL)?
+                    .query_row((&id,), |row| RecordRow::read(row, 0))
                     .optional()?
                 else {
                     return Ok(None);
                 };
-
-                // The bundle's data is on disk, so a status this build cannot
-                // read is reset to Waiting and the bundle dispatched again,
-                // as restart does with every in-flight status. Tombstoning it
-                // instead would make the re-ingest of its data lose to the
-                // tombstone, deleting the data unreported.
-                if status.is_none() {
-                    conn.prepare_cached(
-                        "UPDATE bundles SET status_code = ?2, status_param1 = ?3, status_param2 = ?4, status_param3 = ?5 WHERE bundle_id = ?1",
-                    )?
-                    .execute((&id, waiting_code, waiting_p1, waiting_p2, &waiting_p3))?;
-                }
-                Ok(Some((bundle, code, status)))
+                let record_id = record.id;
+                let bundle = record.decode()?;
+                conn.prepare_cached("DELETE FROM unconfirmed_bundles WHERE id = ?1")?
+                    .execute((record_id,))?;
+                Ok(Some(bundle))
             })
-            .await?
-        else {
-            return Ok(None);
-        };
-
-        let Some(stored) = decode_stored(&bundle) else {
-            return self.tombstone(bundle_id).await.map(|_| None);
-        };
-        let status = status.unwrap_or_else(|| {
-            warn!(
-                "{}; resetting it to Waiting",
-                unreadable_status(bundle_id, code)
-            );
-            BundleStatus::Waiting
-        });
-        let bundle = stored.into_bundle(status);
-        Ok(Some((bundle.metadata, bundle.status)))
+            .await?;
+        Ok(bundle.map(|bundle| (bundle.metadata, bundle.status)))
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
@@ -585,7 +563,7 @@ impl MetadataStorage for SqliteStorage {
         // records and tombstones them. A claimed page can hold no live
         // record, when its rows were tombstoned after they were marked, so
         // the sweep ends when no marks remain, not at the first empty page.
-        while let Some(orphans) = self
+        while let Some(bundles) = self
             .write(move |conn| {
                 let ids = conn
                     .prepare_cached(
@@ -600,25 +578,28 @@ impl MetadataStorage for SqliteStorage {
                 }
                 let page: Array = Rc::new(ids.into_iter().map(Value::Integer).collect());
 
-                // Read the records before tombstoning them: RETURNING on an
-                // UPDATE yields the updated (NULL) column values.
-                let orphans = conn
+                // Read the records before tombstoning them, since RETURNING
+                // on an UPDATE yields the updated (NULL) column values, and
+                // decode them all first, so a record that cannot be read
+                // fails the write with its page unclaimed and untouched.
+                let bundles = conn
                     .prepare_cached(
-                        "SELECT bundle_id, bundle, status_code, status_param1, status_param2, status_param3 FROM bundles WHERE id IN rarray(?1) AND bundle IS NOT NULL ORDER BY id",
+                        "SELECT id, bundle, status_code, status_param1, status_param2, status_param3 FROM bundles WHERE id IN rarray(?1) AND bundle IS NOT NULL ORDER BY id",
                     )?
-                    .query_map([&page], Orphan::from_row)?
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .query_map([&page], |row| RecordRow::read(row, 0))?
+                    .map(|record| Ok(record?.decode()?))
+                    .collect::<storage::Result<Vec<_>>>()?;
 
                 conn.prepare_cached(
                     "UPDATE bundles SET bundle = NULL, status_code = NULL, status_param1 = NULL, status_param2 = NULL, status_param3 = NULL WHERE id IN rarray(?1) AND bundle IS NOT NULL",
                 )?
                 .execute([&page])?;
 
-                Ok(Some(orphans))
+                Ok(Some(bundles))
             })
             .await?
         {
-            for bundle in orphans.into_iter().filter_map(Orphan::into_bundle) {
+            for bundle in bundles {
                 if stream.send(bundle).await.is_err() {
                     warn!(
                         "Recovery consumer closed mid-batch; remaining orphaned bundles will not receive deletion reports"
@@ -639,7 +620,7 @@ impl MetadataStorage for SqliteStorage {
         let (from_code, from_p1, _, _) = from_status(&BundleStatus::ForwardPending {
             peer,
             queue: 0,
-            next_hop: hardy_bpv7::eid::Eid::Null,
+            next_hop: Eid::Null,
         });
         let (to_code, to_p1, to_p2, to_p3) = from_status(&BundleStatus::Waiting);
 
@@ -714,13 +695,7 @@ impl MetadataStorage for SqliteStorage {
                     let (expiry, rowid) = page_cursor.unwrap_or_else(|| (String::new(), 0));
                     conn.prepare_cached(POLL_EXPIRY_SQL)?
                         .query_map((expiry, rowid, PAGE_SIZE as i64, new_code), |row| {
-                            Ok((
-                                row.get::<_, i64>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, Vec<u8>>(2)?,
-                                row.get::<_, Vec<u8>>(3)?,
-                                read_status(row, 4)?,
-                            ))
+                            Ok((row.get::<_, String>(0)?, RecordRow::read(row, 1)?))
                         })?
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(Into::into)
@@ -728,19 +703,9 @@ impl MetadataStorage for SqliteStorage {
                 .await?;
 
             let full_page = bundles.len() == PAGE_SIZE;
-            for (rowid, expiry, key, bundle, (code, status)) in bundles {
-                cursor = Some((expiry, rowid));
-                let Some(stored) = decode_stored(&bundle) else {
-                    continue;
-                };
-                let Some(status) = status else {
-                    warn!(
-                        "{}; skipping it",
-                        unreadable_status(display_key(&key), code)
-                    );
-                    continue;
-                };
-                if stream.send(stored.into_bundle(status)).await.is_err() {
+            for (expiry, record) in bundles {
+                cursor = Some((expiry, record.id));
+                if stream.send(record.decode()?).await.is_err() {
                     // The other end is shutting down - get out
                     return Ok(());
                 }
@@ -784,19 +749,16 @@ impl MetadataStorage for SqliteStorage {
                 let ids: Array = Rc::new(ids.into_iter().map(Value::Integer).collect());
 
                 let bundles = conn
-                    .prepare_cached("SELECT bundle FROM bundles WHERE id IN rarray(?1) AND bundle IS NOT NULL ORDER BY received_at ASC")?
-                    .query_map([&ids], |row| row.get::<_, Vec<u8>>(0))?
+                    .prepare_cached("SELECT id, bundle FROM bundles WHERE id IN rarray(?1) AND bundle IS NOT NULL ORDER BY received_at ASC")?
+                    .query_map([&ids], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))?
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(Some(bundles))
             })
             .await?
         {
-            for stored in bundles.iter().filter_map(|b| decode_stored(b)) {
-                if stream
-                    .send(stored.into_bundle(BundleStatus::Waiting))
-                    .await
-                    .is_err()
-                {
+            for (record, blob) in bundles {
+                let bundle = decode_stored(record, &blob)?.into_bundle(BundleStatus::Waiting);
+                if stream.send(bundle).await.is_err() {
                     // The other end is shutting down - get out
                     return Ok(());
                 }
@@ -808,7 +770,7 @@ impl MetadataStorage for SqliteStorage {
     #[cfg_attr(feature = "instrument", instrument(skip(self, stream)))]
     async fn poll_service_waiting(
         &self,
-        source: hardy_bpv7::eid::Eid,
+        source: Eid,
         stream: &dyn Sender<Bundle>,
     ) -> storage::Result<()> {
         let (code, _, _, p3) = from_status(&BundleStatus::WaitingForService {
@@ -817,20 +779,23 @@ impl MetadataStorage for SqliteStorage {
         let bundles = self
             .read(move |conn| {
                 conn.prepare_cached(
-                    "SELECT bundle FROM bundles
+                    "SELECT id, bundle FROM bundles
                         WHERE bundle IS NOT NULL AND status_code = ?1 AND status_param3 = ?2
                         ORDER BY received_at ASC",
                 )?
-                .query_map((code, p3), |row| row.get::<_, Vec<u8>>(0))?
-                .collect::<Result<Vec<Vec<u8>>, _>>()
+                .query_map((code, p3), |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()
                 .map_err(Into::into)
             })
             .await?;
 
-        for stored in bundles.iter().filter_map(|b| decode_stored(b)) {
-            let bundle = stored.into_bundle(BundleStatus::WaitingForService {
-                service: source.clone(),
-            });
+        for (record, blob) in bundles {
+            let bundle =
+                decode_stored(record, &blob)?.into_bundle(BundleStatus::WaitingForService {
+                    service: source.clone(),
+                });
             if stream.send(bundle).await.is_err() {
                 break;
             }
@@ -850,24 +815,21 @@ impl MetadataStorage for SqliteStorage {
         let bundles = self
             .read(move |conn| {
                 conn.prepare_cached(
-                    "SELECT bundle FROM bundles
+                    "SELECT id, bundle FROM bundles
                         WHERE bundle IS NOT NULL AND status_code = ?1 AND status_param1 IS ?2 AND status_param2 IS ?3 AND status_param3 IS ?4
                         ORDER BY received_at ASC",
                 )?
                 .query_map((status_code, status_param1, status_param2,status_param3), |row| {
-                    row.get::<_, Vec<u8>>(0)
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
                 })?
-                .collect::<Result<Vec<Vec<u8>>, _>>()
+                .collect::<Result<Vec<_>, _>>()
                 .map_err(Into::into)
             })
             .await?;
 
-        for stored in bundles.iter().filter_map(|b| decode_stored(b)) {
-            if stream
-                .send(stored.into_bundle(status.clone()))
-                .await
-                .is_err()
-            {
+        for (record, blob) in bundles {
+            let bundle = decode_stored(record, &blob)?.into_bundle(status.clone());
+            if stream.send(bundle).await.is_err() {
                 // The other end is shutting down - get out
                 break;
             }
@@ -883,7 +845,9 @@ impl MetadataStorage for SqliteStorage {
         status: &BundleStatus,
         limit: usize,
     ) -> storage::Result<()> {
-        let (status_code, status_param1, status_param2, status_param3) = from_status(status);
+        let key = from_status(status);
+        let (status_code, status_param1, status_param2) = (key.0, key.1, key.2);
+        let limit = limit as i64;
 
         // Queue-identity match (`BundleStatus::same_queue`): a ForwardPending
         // record's param3 carries its own resolved adjacency, which the
@@ -892,50 +856,30 @@ impl MetadataStorage for SqliteStorage {
         let forward_pending = matches!(status, BundleStatus::ForwardPending { .. });
         let bundles = self
             .read(move |conn| {
-                if forward_pending {
-                    conn.prepare_cached(POLL_FORWARD_PENDING_SQL)?
-                        .query_map(
-                            (status_code, status_param1, status_param2, limit as i64),
-                            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<String>>(1)?)),
-                        )?
-                        .collect::<Result<Vec<(Vec<u8>, Option<String>)>, _>>()
-                        .map_err(Into::into)
+                let page = if forward_pending {
+                    read_forward_pending_page(conn, &key, limit)
                 } else {
-                    conn.prepare_cached(POLL_PENDING_SQL)?
-                        .query_map(
-                            (
-                                status_code,
-                                status_param1,
-                                status_param2,
-                                status_param3,
-                                limit as i64,
-                            ),
-                            |row| Ok((row.get::<_, Vec<u8>>(0)?, None)),
-                        )?
-                        .collect::<Result<Vec<(Vec<u8>, Option<String>)>, _>>()
-                        .map_err(Into::into)
-                }
+                    read_pending_page(conn, &key, limit)
+                };
+                page.map_err(Into::into)
             })
             .await?;
 
-        for (bundle, row_param3) in bundles {
-            let Some(stored) = decode_stored(&bundle) else {
-                continue;
-            };
+        for (record, blob, row_param3) in bundles {
             // The status key was encoded once above; only the row-carried
             // adjacency varies per row.
             let row_status = if forward_pending {
-                let Some(row_status) =
-                    to_status(status_code, status_param1, status_param2, row_param3)
-                else {
-                    warn!("Garbage ForwardPending adjacency dropped from poll");
-                    continue;
-                };
-                row_status
+                to_status(status_code, status_param1, status_param2, row_param3).ok_or(
+                    UnreadableError::Status {
+                        record,
+                        code: status_code,
+                    },
+                )?
             } else {
                 status.clone()
             };
-            if stream.send(stored.into_bundle(row_status)).await.is_err() {
+            let bundle = decode_stored(record, &blob)?.into_bundle(row_status);
+            if stream.send(bundle).await.is_err() {
                 // The other end is shutting down - get out
                 break;
             }
@@ -951,13 +895,13 @@ mod tests {
 
     use hardy_bpa::{
         bundle::{Bundle, BundleMetadata, BundleStatus, Origin},
-        storage::MetadataStorage,
+        storage::{self, MetadataStorage},
         stream::{SendError, Sender},
     };
 
     use super::{
         PAGE_SIZE, POLL_EXPIRY_SQL, POLL_FORWARD_PENDING_SQL, POLL_PENDING_SQL, SqliteStorage,
-        from_status, to_status,
+        UnreadableError, from_status, to_status,
     };
 
     /// Test sink that collects items into a `Vec` for assertions.
@@ -1198,47 +1142,97 @@ mod tests {
         }
     }
 
-    // SQL-05: Corrupt data in the DB does not panic.
-    //
-    // `get()` returns an error on corrupt blob data (deserialization failure).
-    // `confirm_exists()` handles it gracefully by tombstoning the entry.
+    // Rewrites the record holding `bundle`, in the database under `dir`,
+    // with `set`, an SQL assignment list, and returns the record's id.
+    fn damage(dir: &std::path::Path, bundle: &Bundle, set: &str) -> i64 {
+        let conn = rusqlite::Connection::open(dir.join("test.db")).unwrap();
+        let key = serde_json::to_vec(bundle.id()).unwrap();
+        conn.execute(
+            &format!("UPDATE bundles SET {set} WHERE bundle_id = ?1"),
+            [&key],
+        )
+        .unwrap();
+        conn.query_row(
+            "SELECT id FROM bundles WHERE bundle_id = ?1",
+            [&key],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    // The unreadable record a store call failed on.
+    fn unreadable(e: storage::Error) -> UnreadableError {
+        *e.downcast::<UnreadableError>()
+            .expect("the call fails on an unreadable record")
+    }
+
+    // SQL-05: A record whose stored bundle does not decode fails the reads
+    // that meet it, recovery's included, and is left in place, still marked.
     #[tokio::test]
-    async fn test_corrupt_data_does_not_panic() {
+    async fn a_record_whose_bundle_does_not_decode_fails_and_stays() {
         let dir = tempfile::tempdir().unwrap();
         let store =
             SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
 
-        // Insert a valid bundle
         let bundle = make_bundle(0);
-        let id_bytes = serde_json::to_vec(bundle.id()).unwrap();
         assert!(store.insert(&bundle).await.unwrap());
+        let record = damage(dir.path(), &bundle, "bundle = X'DEADBEEF'");
 
-        // Corrupt the bundle blob directly in the DB
-        {
-            let db_path = dir.path().join("test.db");
-            let conn = rusqlite::Connection::open(&db_path).unwrap();
-            conn.execute(
-                "UPDATE bundles SET bundle = X'DEADBEEF' WHERE bundle_id = ?1",
-                [&id_bytes],
-            )
-            .unwrap();
-        }
+        let error = store.get(bundle.id()).await.expect_err("get fails");
+        assert!(matches!(
+            unreadable(error),
+            UnreadableError::Bundle { record: r, .. } if r == record
+        ));
 
-        // get() returns Err (deserialization failure), not panic
-        let result = store.get(bundle.id()).await;
-        assert!(result.is_err(), "get() should return Err for corrupt data");
-
-        // confirm_exists() handles it gracefully — tombstones the entry
         store.start_recovery().await;
-        let result = store.confirm_exists(bundle.id()).await.unwrap();
-        assert!(
-            result.is_none(),
-            "confirm_exists should return None for corrupt data"
-        );
+        let error = store
+            .confirm_exists(bundle.id())
+            .await
+            .expect_err("confirm_exists fails");
+        assert!(matches!(
+            unreadable(error),
+            UnreadableError::Bundle { record: r, .. } if r == record
+        ));
+        assert_eq!(live_and_marked(dir.path()), (1, 1));
+    }
 
-        // Entry should now be tombstoned
-        let result = store.get(bundle.id()).await.unwrap();
-        assert!(result.is_none(), "tombstoned entry should return None");
+    // A live record with no status code fails the read that meets it.
+    #[tokio::test]
+    async fn get_fails_on_a_record_with_no_status_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+
+        let bundle = make_bundle(0);
+        assert!(store.insert(&bundle).await.unwrap());
+        let record = damage(dir.path(), &bundle, "status_code = NULL");
+
+        let error = store.get(bundle.id()).await.expect_err("get fails");
+        assert!(matches!(
+            unreadable(error),
+            UnreadableError::NoStatus { record: r } if r == record
+        ));
+    }
+
+    // A record whose status does not decode fails the poll that meets it.
+    #[tokio::test]
+    async fn poll_expiry_fails_on_a_status_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+
+        let bundle = make_bundle(0);
+        assert!(store.insert(&bundle).await.unwrap());
+        let record = damage(dir.path(), &bundle, "status_code = 99");
+
+        let error = store
+            .poll_expiry(&VecSink::new())
+            .await
+            .expect_err("poll_expiry fails");
+        assert!(matches!(
+            unreadable(error),
+            UnreadableError::Status { record: r, code: 99 } if r == record
+        ));
     }
 
     // SQL-06: Waiting queue is invalidated when bundle status changes.
@@ -1647,64 +1641,40 @@ mod tests {
         )
     }
 
-    // An orphan whose status this build cannot read is still reported, with
-    // Waiting standing in for its status, and removed; one whose bundle
-    // cannot be read is removed unreported. The sweep goes on past both.
+    // An orphan whose status does not decode fails the sweep before anything
+    // in its page is claimed or tombstoned: no orphan is reported, none is
+    // removed, and every mark remains.
     #[tokio::test]
-    async fn remove_unconfirmed_reports_an_orphan_whose_status_cannot_be_read() {
+    async fn remove_unconfirmed_fails_on_a_status_it_cannot_read_and_changes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let storage =
             SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
 
-        let mut unreadable_status = make_bundle(1);
-        unreadable_status.status = BundleStatus::ForwardAckPending { peer: 3 };
-        let unreadable_bundle = make_bundle(2);
-        let orphan = make_bundle(3);
-        for bundle in [&unreadable_status, &unreadable_bundle, &orphan] {
+        let orphan = make_bundle(1);
+        let damaged = make_bundle(2);
+        for bundle in [&orphan, &damaged] {
             assert!(storage.insert(bundle).await.unwrap());
         }
-        {
-            let conn = rusqlite::Connection::open(dir.path().join("test.db")).unwrap();
-            let id = |b: &Bundle| serde_json::to_vec(b.id()).unwrap();
-            conn.execute(
-                "UPDATE bundles SET status_code = 99 WHERE bundle_id = ?1",
-                [id(&unreadable_status)],
-            )
-            .unwrap();
-            conn.execute(
-                "UPDATE bundles SET bundle = X'DEADBEEF' WHERE bundle_id = ?1",
-                [id(&unreadable_bundle)],
-            )
-            .unwrap();
-        }
+        let record = damage(dir.path(), &damaged, "status_code = 99");
 
         storage.start_recovery().await;
         let sink = VecSink::new();
-        storage.remove_unconfirmed(&sink).await.unwrap();
-        let reported: Vec<_> = sink
-            .into_inner()
-            .into_iter()
-            .map(|b| (b.id().clone(), b.status))
-            .collect();
-        assert_eq!(
-            reported,
-            [
-                (unreadable_status.id().clone(), BundleStatus::Waiting),
-                (orphan.id().clone(), BundleStatus::New),
-            ]
-        );
-        assert_eq!(live_and_marked(dir.path()), (0, 0));
-
-        let sink = VecSink::new();
-        storage.remove_unconfirmed(&sink).await.unwrap();
+        let error = storage
+            .remove_unconfirmed(&sink)
+            .await
+            .expect_err("the sweep fails");
+        assert!(matches!(
+            unreadable(error),
+            UnreadableError::Status { record: r, code: 99 } if r == record
+        ));
         assert!(sink.into_inner().is_empty());
+        assert_eq!(live_and_marked(dir.path()), (2, 2));
     }
 
-    // A record whose status this build cannot read, and whose data is on
-    // disk, is confirmed as Waiting and its stored status reset to Waiting,
-    // so the bundle is dispatched again rather than destroyed.
+    // A record whose status does not decode fails its confirmation and is
+    // left as it was: its status unchanged and its mark in place.
     #[tokio::test]
-    async fn confirm_exists_resets_a_status_it_cannot_read_to_waiting() {
+    async fn confirm_exists_fails_on_a_status_it_cannot_read_and_keeps_the_mark() {
         let dir = tempfile::tempdir().unwrap();
         let storage =
             SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
@@ -1712,26 +1682,27 @@ mod tests {
         let mut bundle = make_bundle(1);
         bundle.status = BundleStatus::ForwardAckPending { peer: 3 };
         assert!(storage.insert(&bundle).await.unwrap());
-        rusqlite::Connection::open(dir.path().join("test.db"))
-            .unwrap()
-            .execute(
-                "UPDATE bundles SET status_code = 99 WHERE bundle_id = ?1",
-                [serde_json::to_vec(bundle.id()).unwrap()],
-            )
-            .unwrap();
+        let record = damage(dir.path(), &bundle, "status_code = 99");
 
         storage.start_recovery().await;
-        let (_, status) = storage
+        let error = storage
             .confirm_exists(bundle.id())
             .await
+            .expect_err("confirm_exists fails");
+        assert!(matches!(
+            unreadable(error),
+            UnreadableError::Status { record: r, code: 99 } if r == record
+        ));
+        let code: i64 = rusqlite::Connection::open(dir.path().join("test.db"))
             .unwrap()
-            .expect("the record is confirmed, not tombstoned");
-        assert_eq!(status, BundleStatus::Waiting);
-        assert_eq!(
-            storage.get(bundle.id()).await.unwrap().map(|b| b.status),
-            Some(BundleStatus::Waiting)
-        );
-        assert_eq!(live_and_marked(dir.path()), (1, 0));
+            .query_row(
+                "SELECT status_code FROM bundles WHERE id = ?1",
+                [record],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(code, 99);
+        assert_eq!(live_and_marked(dir.path()), (1, 1));
     }
 
     // A sweep over more orphans than one page reports every one, in the

@@ -114,8 +114,8 @@ SQLite uses Write-Ahead Logging (WAL) mode. All writes run on a single writer th
 **Recovery protocol:**
 
 1. `start_recovery()` inserts all active bundle IDs into an `unconfirmed_bundles` table. This uses `INSERT OR IGNORE`, so it is safe to re-run if the process crashes during this step.
-2. `confirm_exists()` is called for each bundle found in the bundle data store. It removes the bundle from the `unconfirmed_bundles` table and returns its metadata. A bundle whose stored status this version cannot read, such as one written by a newer version, is reset to waiting for a route and dispatched again.
-3. `remove_unconfirmed()` deletes any remaining entries from `unconfirmed_bundles` in batches. Each batch reads the orphaned records and then tombstones them in one transaction, so a crash mid-batch leaves the batch either untouched or fully removed. Every orphan whose bundle can be read is reported to the BPA, which counts it and sends a deletion status report where one was requested; an orphan whose stored bundle cannot be read is removed with a warning.
+2. `confirm_exists()` is called for each bundle found in the bundle data store. It removes the bundle from the `unconfirmed_bundles` table and returns its metadata.
+3. `remove_unconfirmed()` deletes any remaining entries from `unconfirmed_bundles` in batches. Each batch reads the orphaned records and then tombstones them in one transaction, so a crash mid-batch leaves the batch either untouched or fully removed. Every orphan is reported to the BPA, which counts it and sends a deletion status report where one was requested.
 
 **What happens if the system crashes during recovery:**
 
@@ -153,6 +153,27 @@ Same three-phase protocol as SQLite:
 - Configuring PostgreSQL WAL archiving for point-in-time recovery.
 - Running regular `pg_dump` backups.
 - Using a connection pooler (e.g. PgBouncer) if running multiple Hardy instances against the same database.
+
+### A Record That Cannot Be Read
+
+If a metadata record's stored bundle or status cannot be decoded, the database is damaged, and Hardy stops rather than guess. Every read that meets the record fails, recovery's included, with an error naming it, such as `Metadata record 42 cannot be read: its status does not decode (status code 99)`. The record is left exactly as it was, and so is the rest of its recovery batch. The same applies if recovery cannot mark the records it is to check: the node stops instead of finishing a recovery that removed nothing.
+
+Restore the metadata database from a backup, or remove the record by hand and let recovery rebuild it from the bundle data. The number in the error is the record's `id`. For SQLite, stop the node and run:
+
+```sql
+DELETE FROM unconfirmed_bundles WHERE id = 42;
+DELETE FROM waiting_queue WHERE id = 42;
+DELETE FROM bundles WHERE id = 42;
+```
+
+For PostgreSQL:
+
+```sql
+DELETE FROM metadata WHERE id = 42;
+DELETE FROM bundles WHERE id = 42;
+```
+
+Then start the node with `--recover-store`. If the bundle's data is still in the bundle store, recovery finds it with no metadata and processes it again as a newly received bundle; if not, nothing of it remains. Delete the record rather than tombstoning it: a tombstone keeps the bundle's id, so recovery would discard the data as a duplicate.
 
 ## Cross-Store Failures
 

@@ -46,6 +46,15 @@ pub type ConfirmResponse = (BundleMetadata, BundleStatus);
 /// over its internal flume channel, and tests use a `Vec`-collecting mock — all implementing the
 /// same [`Sender`] trait. Implementors should stop iterating when `stream.send` returns
 /// `Err(SendError(_))` — the consumer has gone away.
+///
+/// # Unreadable Records
+///
+/// A stored record whose bundle or status the backend cannot decode means the store is
+/// damaged, so every call that reads one, recovery's included, returns an error, and the BPA
+/// stops. A backend never skips such a record, invents a status for it, or tombstones it: the
+/// record stays as it is for the operator to repair. A change to how a backend stores a status
+/// or a bundle comes with a schema migration, so a build too old to decode a record refuses
+/// the store when it opens it.
 #[async_trait]
 pub trait MetadataStorage: Send + Sync {
     /// Retrieves the metadata for the bundle with the given `bundle_id`, or
@@ -100,6 +109,9 @@ pub trait MetadataStorage: Send + Sync {
     /// bundle it finds in the bundle store, and finally calls
     /// `remove_unconfirmed()` to clean up any orphaned metadata.
     ///
+    /// A persistent backend that cannot mark its entries panics: recovery
+    /// without the marks would leave every orphan in place and say nothing.
+    ///
     /// Non-persistent backends should treat this as a no-op.
     async fn start_recovery(&self);
 
@@ -116,10 +128,8 @@ pub trait MetadataStorage: Send + Sync {
     /// that set when `remove_unconfirmed()` is called are metadata records
     /// whose corresponding bundle data was lost.
     ///
-    /// A record whose status the backend cannot read, such as one written by
-    /// a newer build, is reset to [`BundleStatus::Waiting`] in storage and
-    /// returned with that status, so the bundle is dispatched again rather
-    /// than lost.
+    /// A record the backend cannot read fails the call and keeps its mark
+    /// (see [Unreadable Records](MetadataStorage#unreadable-records)).
     ///
     /// Non-persistent backends (e.g. in-memory) have nothing to recover, so
     /// this returns `Ok(None)`.
@@ -131,11 +141,9 @@ pub trait MetadataStorage: Send + Sync {
     /// the BPA can count it and send its deletion report. Stops early if
     /// `stream.send` returns `Err(SendError(_))`.
     ///
-    /// The deletion report reads only the wire bundle, so a record whose
-    /// status the backend cannot read is pushed with
-    /// [`BundleStatus::Waiting`] standing in for it. A record whose stored
-    /// bundle cannot be read is removed without being pushed: there is
-    /// nothing to report.
+    /// A record the backend cannot read fails the call before anything in
+    /// its batch is removed (see
+    /// [Unreadable Records](MetadataStorage#unreadable-records)).
     ///
     /// Non-persistent backends should treat this as a no-op.
     async fn remove_unconfirmed(&self, stream: &dyn Sender<Bundle>) -> Result<()>;

@@ -8,7 +8,7 @@
 | **Requirements Ref** | [REQ-7](../../docs/requirements.md#req-7-support-for-local-filesystem-for-bundle-and-metadata-storage), [LLR 7.2.x](../../docs/requirements.md#sqlite-storage-72) |
 | **Parent Plan** | [`PLAN-STORE-01`](../../tests/storage/docs/test_plan.md) |
 | **Test Suite ID** | PLAN-SQLITE-01 |
-| **Version** | 1.8 |
+| **Version** | 1.9 |
 
 ## 1. Introduction
 
@@ -43,7 +43,7 @@ Persistence across restart (META-05) is explicitly tested — the harness insert
 | **SQL-02** | **Migration logic** | `migrate.rs` | 1. Create storage (empty DB).<br>2. Verify schema tables exist.<br>3. Reopen (simulate upgrade). | Schema created on first run; no-op on reopen. |
 | **SQL-03** | **Migration errors** | `migrate.rs` | 1. Create storage.<br>2. Manually alter `schema_versions` table.<br>3. Reopen. | Error returned (missing/extra/altered migration detected). |
 | **SQL-04** | **Concurrency (SQLITE_BUSY)** | `storage.rs` | 1. Spawn N concurrent async writers.<br>2. All insert different bundles. | No `SQLITE_BUSY` errors; all inserts succeed. |
-| **SQL-05** | **Corrupt data handling** | `storage.rs` | 1. Insert bundle via trait.<br>2. Manually corrupt row bytes in DB.<br>3. Call `get()`. | Graceful error or tombstone, not panic. |
+| **SQL-05** | **Record whose bundle does not decode** | `storage.rs` | 1. Insert a record and overwrite its stored bundle with bytes that do not decode.<br>2. Call `get()`.<br>3. Start recovery and confirm the record. | Both calls fail with an error naming the record. The record stays live and keeps its mark. |
 | **SQL-06** | **Waiting queue invalidation** | `storage.rs` | 1. Insert bundle (Status=`Waiting`).<br>2. Claim it to `Dispatching` via `swap_status()`.<br>3. Call `poll_waiting()`. | Bundle not returned (cache correctly invalidated). |
 | **SQL-07** | **Batched write isolation** | `writer.rs` | 1. Hold the writer thread inside one write.<br>2. Queue three writes, the middle one failing after its first statement.<br>3. Release the writer. | The failing write reports its own error and leaves no trace; the other two commit. |
 | **SQL-08** | **Batch commit failure** | `writer.rs` | 1. Hold the writer thread.<br>2. Queue a valid insert and a write that violates a deferred foreign key.<br>3. Release the writer. | Both writes report the batch's transaction failure; neither takes effect. |
@@ -65,9 +65,11 @@ Persistence across restart (META-05) is explicitly tested — the harness insert
 | **SQL-24** | **Retry of a failure that may clear** | `retry.rs`, `writer.rs` | 1. Run steps that fail with a full disk until it clears, keep failing with a full disk, and fail with corruption.<br>2. Classify a full disk, a shortage of memory, a file that cannot be opened, I/O errors, a failed sync, a lock held by another connection, a protocol failure, a read-only database, corruption and a constraint violation.<br>3. Queue three writes, one failing once with an I/O error. | A recoverable failure is retried until it clears or the budget is spent; an unrecoverable one runs once. Only a full disk, a shortage of memory, a file that cannot be opened and non-sync I/O errors are recoverable. The batch runs again and every write takes effect once, each caller getting its own result. |
 | **SQL-25** | **Unconfirmed sweep past a dead batch** | `storage.rs` | 1. Insert a full claim batch of records, then one more.<br>2. Start recovery.<br>3. Tombstone every record in the first batch.<br>4. Remove unconfirmed records. | The last record is reported once, with its stored status, and removed. |
 | **SQL-26** | **Waiting poll past a dead page** | `storage.rs` | 1. Insert two pages of waiting records, then one more, received in that order.<br>2. Poll waiting with a consumer that takes nothing: the poll claims the first page, leaving the second page and the last record queued.<br>3. Tombstone both pages.<br>4. Poll waiting. | The last record is returned. |
-| **SQL-27** | **Orphan with an unreadable status** | `storage.rs` | 1. Insert three records; give one a status code this build does not know and another a garbage bundle.<br>2. Start recovery and remove unconfirmed records.<br>3. Remove unconfirmed records again. | The unknown-status record is reported as `Waiting` and the readable one with its own status; the garbage one is not reported. No live record or mark remains, and the second sweep reports nothing. |
+| **SQL-27** | **Orphan with an unreadable status** | `storage.rs` | 1. Insert two records; give one a status code this build does not know.<br>2. Start recovery and remove unconfirmed records. | The sweep fails with an error naming the record and its status code. Nothing is reported, both records stay live, and both marks remain. |
 | **SQL-28** | **Sweep over several pages** | `storage.rs` | 1. Insert one page of records and three more.<br>2. Start recovery and remove unconfirmed records. | Every record is reported, in the order stored, and removed. |
-| **SQL-29** | **Confirmed record with an unreadable status** | `storage.rs` | 1. Insert a record and give it a status code this build does not know.<br>2. Start recovery and confirm the record. | The record is confirmed as `Waiting`, its stored status reads back as `Waiting`, and its mark is gone. |
+| **SQL-29** | **Confirmed record with an unreadable status** | `storage.rs` | 1. Insert a record and give it a status code this build does not know.<br>2. Start recovery and confirm the record. | Confirmation fails with an error naming the record and its status code. The stored status is unchanged and the mark remains. |
+| **SQL-30** | **Record with no status code** | `storage.rs` | 1. Insert a record and set its status code to NULL.<br>2. Call `get()`. | The call fails with an error naming the record. |
+| **SQL-31** | **Poll over an unreadable status** | `storage.rs` | 1. Insert a record and give it a status code this build does not know.<br>2. Poll for expiry. | The poll fails with an error naming the record and its status code. |
 
 ## 5. Execution
 
