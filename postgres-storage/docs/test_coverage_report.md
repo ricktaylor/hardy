@@ -26,7 +26,7 @@ Each test creates an isolated database with a random name (`hardy_test_{uuid}`) 
 
 ### Backend-specific tests
 
-Two unit tests cover the status codec, which needs no database: `every_status_round_trips` (PG-01), and `a_status_that_does_not_decode_names_the_record_and_the_column` (PG-02), which decodes four statuses that don't and expects each error to name the record and the column. Other backend-specific scenarios would test `sqlx`/PostgreSQL behaviour rather than Hardy code; see [`PLAN-PG-01` §4](test_plan.md).
+Three unit tests cover the decoding, which needs no database: `every_status_round_trips` (PG-01); `a_status_that_does_not_decode_names_the_record_and_the_column` (PG-02), which decodes four statuses that don't and expects each error to name the record and the column; and `a_stored_bundle_that_does_not_decode_names_its_record` (PG-03). Other backend-specific scenarios would test `sqlx`/PostgreSQL behaviour rather than Hardy code; see [`PLAN-PG-01` §4](test_plan.md).
 
 ## 3. Coverage vs Plan
 
@@ -37,13 +37,13 @@ Coverage is measured against [`PLAN-PG-01`](test_plan.md) and [`PLAN-STORE-01`](
 | `PLAN-STORE-01` Suite A (META-01..04, 15, 17) | CRUD & tombstone semantics | 6 | 6 | Complete |
 | `PLAN-STORE-01` Suite B (META-06..10, 14) | Polling & ordering | 6 | 6 | Complete |
 | `PLAN-STORE-01` Suite C (META-05, 11..13, 16) | State transitions & bulk ops | 5 | 5 | Complete |
-| `PLAN-PG-01` §4 (PG-01..02) | Status codec | 2 | 2 | Complete (5 tests) |
-| **Total** | | **19** | **19** | **100%** |
+| `PLAN-PG-01` §4 (PG-01..03) | Status codec and record decoder | 3 | 3 | Complete (6 tests) |
+| **Total** | | **20** | **20** | **100%** |
 
 ## 4. Line Coverage
 
-Line coverage is not measurable for this crate. All verification runs through the external `tests/storage/` harness, and tests additionally require a running PostgreSQL instance, so coverage instrumentation is not practical in CI.
+Line coverage is not measured for this crate. Apart from the six decoding unit tests, verification runs through the external `tests/storage/` harness against a running PostgreSQL instance, so coverage instrumentation is not practical in CI.
 
 ## 5. Conclusion
 
-17 integration tests verify the full `MetadataStorage` trait contract through the shared storage harness (100% of planned scenarios). All CRUD, polling, recovery, and state transition operations pass against a real PostgreSQL instance with per-test database isolation. No backend-specific unit tests are planned — see [`PLAN-PG-01` §4](test_plan.md) for rationale.
+17 integration tests verify the full `MetadataStorage` trait contract through the shared storage harness (100% of planned scenarios). All CRUD, polling, recovery, and state transition operations pass against a real PostgreSQL instance with per-test database isolation. Six unit tests cover the status codec and the record decoder (PG-01..03); other backend-specific scenarios would test `sqlx` and PostgreSQL rather than Hardy code (see [`PLAN-PG-01` §4](test_plan.md)).

@@ -37,12 +37,13 @@ Requires `--features postgres` and a running PostgreSQL instance (default: `post
 
 The `MetadataStorage` trait contract is fully verified by the generic harness against a real PostgreSQL instance (17 tests, feature-gated behind `--features postgres`). The backend-specific scenarios listed below are inherently integration concerns — connection pooling, migration, concurrent access, and connection failure all depend on a live database and are effectively testing `sqlx` and PostgreSQL behaviour rather than Hardy code. Adding crate-level unit tests for them would duplicate the harness coverage or test third-party library semantics.
 
-The status codec needs no database, so its decoding has unit tests:
+The status codec and the record decoder need no database, so their decoding has unit tests:
 
 | Test ID | Scenario | Source | Procedure | Expected Result |
 | :--- | :--- | :--- | :--- | :--- |
 | **PG-01** | **Status round trip** | `status.rs` | Encode every status as columns and decode them. | Each status decodes to itself. |
 | **PG-02** | **Status that does not decode** | `status.rs` | Decode, as record 7: a status missing a column, a column out of range, a negative sequence number, and an EID that does not parse. | Each fails with an error naming record 7 and the column, and its `Debug` reads as its `Display`. |
+| **PG-03** | **Stored bundle that does not decode** | `storage.rs` | Decode bytes that are not a stored bundle, as record 7. | Fails with an error naming record 7 and the decode error, and its `Debug` reads as its `Display`. |
 
 If backend-specific integration tests are needed in future (e.g. for schema upgrade verification across releases), they should be added to the storage harness as new feature-gated tests, reusing the existing per-test database isolation infrastructure.
 

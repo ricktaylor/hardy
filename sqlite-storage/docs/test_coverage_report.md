@@ -28,7 +28,7 @@ All 17 pass. No failures or skips.
 
 ### Backend-specific tests (`migrate.rs`, `storage.rs`, `writer.rs`, `reader_pool.rs`, `checkpoint.rs`, `wal.rs`, `retry.rs`, `thread.rs`)
 
-71 unit tests. 63 cover the 43 planned scenarios (SQL-01..43); the other 8 pin the status encoding and the queue-poll query plans, which the plan does not list as scenarios.
+73 unit tests. 65 cover the 45 planned scenarios (SQL-01..45); the other 8 pin the status encoding and the queue-poll query plans, which the plan does not list as scenarios.
 
 | Test Function | Plan Ref | Scope |
 | :--- | :--- | :--- |
@@ -93,8 +93,10 @@ All 17 pass. No failures or skips.
 | `a_stored_bundle_that_does_not_decode_names_the_record` | SQL-39 | A stored bundle that is not JSON; the error's `Debug` reads as its `Display` |
 | `poll_waiting_skips_a_queued_record_that_is_no_longer_waiting` | SQL-40 | A queue entry for a record that moved on is dropped, not handed out |
 | `a_migrated_store_has_the_live_row_schema` | SQL-41 | A migrated store has 01's tables and the two live-row indexes |
-| `upgrading_a_v0_2_0_store_keeps_only_its_tombstones` | SQL-42 | Upgrading a v0.2.0 store keeps its tombstone and nothing else |
+| `upgrading_a_v0_2_0_store_keeps_only_its_tombstones` | SQL-42 | Upgrading a v0.2.0 store, with foreign keys on, keeps its tombstone and nothing else |
 | `a_store_with_a_foreign_history_is_refused_unchanged` | SQL-43 | An unreleased build's history is refused, unchanged, with the remedy in the message |
+| `poll_expiry_fails_at_a_bundle_that_does_not_decode` | SQL-44 | The expiry poll fails at a bundle that does not decode, having sent nothing |
+| `poll_expiry_fails_at_a_record_with_no_status_code` | SQL-45 | The expiry poll meets a record with no status code, which `IS NOT` lets through, and fails |
 | `test_journal_mode_is_wal` | — | The database is in WAL mode |
 | `test_forward_ack_pending_roundtrip_and_reset` | — | `ForwardAckPending` round trip and peer reset |
 | `test_swap_status_is_conditional` | — | `swap_status` applies only from the expected status |
@@ -113,8 +115,8 @@ Coverage is measured against [`PLAN-SQLITE-01`](test_plan.md) (backend-specific)
 | `PLAN-STORE-01` Suite A (META-01..04, 15, 17) | CRUD & tombstone semantics | 6 | 6 | Complete |
 | `PLAN-STORE-01` Suite B (META-06..10, 14) | Polling & ordering | 6 | 6 | Complete |
 | `PLAN-STORE-01` Suite C (META-05, 11..13, 16) | State transitions & bulk ops | 5 | 5 | Complete |
-| `PLAN-SQLITE-01` §4 (SQL-01..43) | Backend-specific | 43 | 43 | Complete (69 tests) |
-| **Total** | | **60** | **60** | **100%** |
+| `PLAN-SQLITE-01` §4 (SQL-01..45) | Backend-specific | 45 | 45 | Complete (71 tests) |
+| **Total** | | **62** | **62** | **100%** |
 
 ## 4. Line Coverage
 
@@ -130,8 +132,8 @@ lcov --summary lcov.info
   functions..: 83.1% (374 of 450 functions)
 ```
 
-The 71 unit tests exercise the writer thread, the checkpoint thread, the readers, migrations, the status encoding and the trait methods that have backend-specific tests. The lines left uncovered are mostly `MetadataStorage` methods exercised only by the generic storage harness (17 tests), which runs in a separate crate and is not captured by `llvm-cov`. The function-coverage figure varies with monomorphisation counting; line coverage is the reliable signal.
+The 73 unit tests exercise the writer thread, the checkpoint thread, the readers, migrations, the status encoding and the trait methods that have backend-specific tests. The lines left uncovered are mostly `MetadataStorage` methods exercised only by the generic storage harness (17 tests), which runs in a separate crate and is not captured by `llvm-cov`. The function-coverage figure varies with monomorphisation counting; line coverage is the reliable signal.
 
 ## 5. Conclusion
 
-88 tests (17 integration + 71 unit) verify both the `MetadataStorage` trait contract and all backend-specific scenarios (100% of planned scenarios). All trait-level operations pass: CRUD, polling with FIFO ordering, exact-match filtering, peer queue reset, recovery protocol, and fragment handling. Backend-specific tests cover migration logic, tamper detection and the upgrade of an existing store; concurrent writer safety; batched-write isolation, commit failure, a batch that loses its transaction, and the retry of a failure that may clear; the abort when a store thread panics or a checkpoint fails; query-only readers; background checkpoints and the WAL's restart and size limit; the live-row indexes; corrupt data resilience; configuration; waiting queue cache correctness; an unconfirmed sweep and a waiting poll that reach the records behind a page tombstoned since it was marked or queued, and a waiting poll that drops a record no longer waiting; a record that cannot be read failing every call that meets it, with the store left as it was; and the upgrade of a v0.2.0 store, and the refusal of a store with a foreign schema history.
+90 tests (17 integration + 73 unit) verify both the `MetadataStorage` trait contract and all backend-specific scenarios (100% of planned scenarios). All trait-level operations pass: CRUD, polling with FIFO ordering, exact-match filtering, peer queue reset, recovery protocol, and fragment handling. Backend-specific tests cover migration logic, tamper detection and the upgrade of an existing store; concurrent writer safety; batched-write isolation, commit failure, a batch that loses its transaction, and the retry of a failure that may clear; the abort when a store thread panics or a checkpoint fails; query-only readers; background checkpoints and the WAL's restart and size limit; the live-row indexes; corrupt data resilience; configuration; waiting queue cache correctness; an unconfirmed sweep and a waiting poll that reach the records behind a page tombstoned since it was marked or queued, and a waiting poll that drops a record no longer waiting; a record that cannot be read failing every call that meets it, with the store left as it was; and the upgrade of a v0.2.0 store, and the refusal of a store with a foreign schema history.

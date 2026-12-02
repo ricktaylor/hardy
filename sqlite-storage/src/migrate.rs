@@ -24,7 +24,9 @@ pub enum Error {
     )]
     AlteredHistoric(String),
 
-    #[error("Database schema requires updating")]
+    #[error(
+        "Database schema requires updating: open it with upgrading enabled (hardy-bpa-server's --upgrade-store)"
+    )]
     UpdateRequired,
 }
 
@@ -400,6 +402,9 @@ mod tests {
     #[test]
     fn upgrading_a_v0_2_0_store_keeps_only_its_tombstones() {
         let mut conn = store_behind_by(MIGRATIONS.len() - 1);
+        // On, as `open_write_connection` sets it, so the migration's deletes
+        // have to keep every foreign key satisfied.
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
         // Shaped as v0.2.0 wrote a record, with the wire bundle under
         // `bundle` and no `origin`: the migration never reads it.
         conn.execute_batch(

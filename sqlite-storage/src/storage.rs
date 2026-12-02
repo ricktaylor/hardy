@@ -29,7 +29,7 @@ use time::UtcOffset;
 use trace_err::*;
 #[cfg(feature = "instrument")]
 use tracing::instrument;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use super::{migrate::migrate, reader_pool::ReaderPool, writer::Writer};
 
@@ -154,7 +154,12 @@ fn open_write_connection(path: &Path, mut upgrade: bool) -> Connection {
 
     connection.set_prepared_statement_cache_capacity(WRITER_STATEMENTS);
 
-    migrate(&mut connection, upgrade).trace_expect("Failed to migrate metadata store database");
+    // `Display`, not the `Debug` `trace_expect` prints: the refusal's text
+    // tells the operator what to do.
+    if let Err(e) = migrate(&mut connection, upgrade) {
+        error!("Failed to migrate metadata store database: {e}");
+        panic!("Failed to migrate metadata store database: {e}");
+    }
 
     connection
 }
@@ -919,7 +924,8 @@ mod tests {
     }
 
     fn make_bundle(dest_service: u64) -> Bundle {
-        use hardy_bpv7::{builder::Builder, creation_timestamp::CreationTimestamp, eid::Eid};
+        // Local: the module's `Builder` is tokio's runtime builder.
+        use hardy_bpv7::builder::Builder;
 
         let source: Eid = "ipn:1.0".parse().unwrap();
         let dest: Eid = format!("ipn:2.{dest_service}").parse().unwrap();
@@ -1251,6 +1257,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn poll_expiry_fails_at_a_bundle_that_does_not_decode() {
+        let (store, dir, record) = store_with_undecodable_bundle(BundleStatus::Waiting).await;
+
+        let sink = VecSink::new();
+        assert_eq!(
+            unreadable(within_timeout(store.poll_expiry(&sink)).await),
+            bundle_does_not_decode(record)
+        );
+        assert!(sink.into_inner().is_empty());
+        assert_eq!(live_and_marked(dir.path()), (1, 0));
+    }
+
+    // The expiry poll filters with `status_code IS NOT ?4`, which a NULL
+    // satisfies, so it meets a live record with no status code and stops
+    // at it. With `!=` it would pass the record over.
+    #[tokio::test]
+    async fn poll_expiry_fails_at_a_record_with_no_status_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+        let mut bundle = make_bundle(0);
+        bundle.status = BundleStatus::Waiting;
+        assert!(store.insert(&bundle).await.unwrap());
+        let record = damage(dir.path(), &bundle, "status_code = NULL");
+
+        let sink = VecSink::new();
+        assert_eq!(
+            unreadable(within_timeout(store.poll_expiry(&sink)).await),
+            format!(
+                "metadata record {record} cannot be read: it holds a bundle but no status code"
+            )
+        );
+        assert!(sink.into_inner().is_empty());
+    }
+
+    #[tokio::test]
     async fn poll_waiting_fails_at_a_bundle_that_does_not_decode() {
         let (store, dir, record) = store_with_undecodable_bundle(BundleStatus::Waiting).await;
 
@@ -1429,8 +1471,8 @@ mod tests {
         let storage =
             SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
 
-        let service: hardy_bpv7::eid::Eid = "ipn:1.7".parse().unwrap();
-        let other_service: hardy_bpv7::eid::Eid = "ipn:1.8".parse().unwrap();
+        let service: Eid = "ipn:1.7".parse().unwrap();
+        let other_service: Eid = "ipn:1.8".parse().unwrap();
 
         let mut queued = make_bundle(1);
         queued.status = BundleStatus::DeliverPending {
@@ -1549,12 +1591,9 @@ mod tests {
     // corrupts it. Never renumber — retire codes and append new ones.
     #[test]
     fn status_codec_numbering_is_frozen() {
-        let service: hardy_bpv7::eid::Eid = "ipn:60.3".parse().unwrap();
-        let source: hardy_bpv7::eid::Eid = "ipn:60.4".parse().unwrap();
-        let timestamp = hardy_bpv7::creation_timestamp::CreationTimestamp::from_parts(
-            Some(hardy_bpv7::dtn_time::DtnTime::new(1234)),
-            5,
-        );
+        let service: Eid = "ipn:60.3".parse().unwrap();
+        let source: Eid = "ipn:60.4".parse().unwrap();
+        let timestamp = CreationTimestamp::from_parts(Some(DtnTime::new(1234)), 5);
 
         let frozen = [
             (BundleStatus::New, (0, None, None, None)),

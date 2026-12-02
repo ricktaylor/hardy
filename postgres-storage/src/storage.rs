@@ -730,7 +730,9 @@ impl storage::MetadataStorage for PostgresStorage {
         let mut sent: usize = 0;
 
         loop {
-            let page_limit = (limit.saturating_sub(sent) as i64).min(self.poll_page_size);
+            let page_limit = i64::try_from(limit.saturating_sub(sent))
+                .unwrap_or(i64::MAX)
+                .min(self.poll_page_size);
             // `next_hop` stays out of the WHERE list (`BundleStatus::same_queue`):
             // a ForwardPending record's adjacency is its own, which the
             // caller's queue key can't name. Filtering on it would strand every
@@ -785,5 +787,23 @@ impl storage::MetadataStorage for PostgresStorage {
 
         sqlx::query("COMMIT").execute(&mut *conn).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stored_bundle_that_does_not_decode_names_its_record() {
+        let error = decode_record(7, b"\xde\xad\xbe\xef", BundleStatus::Waiting)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "metadata record 7 cannot be read: its stored bundle does not decode: expected value at line 1 column 1"
+        );
+        // `trace_expect` prints `Debug`: it must read as the sentence.
+        assert_eq!(format!("{error:?}"), error.to_string());
     }
 }
