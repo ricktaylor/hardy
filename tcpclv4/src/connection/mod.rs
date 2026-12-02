@@ -11,8 +11,7 @@ use std::{
 };
 
 use rand::seq::IteratorRandom;
-// tokio's lock is held across the BPA's add_peer and remove_peer and across
-// a dial; `Mutex` is std's, held only for map updates.
+// tokio's is held across `.await`; std's `Mutex` never is.
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 
 use super::*;
@@ -156,11 +155,11 @@ impl ConnectionPool {
         added
     }
 
-    // The pool counts as advertised until the BPA has answered, so a failed
-    // withdrawal of a pool still in the map, an accepted pool `reconcile`
-    // withdraws, is tried again at the node's next membership change. A
-    // departing pool is already out of the map and gets no second attempt:
-    // with the sinks in this repository, its withdrawal fails only once the
+    // The pool counts as advertised until the BPA has answered. When
+    // `reconcile` withdraws a pool that stays in the registry, a failed
+    // withdrawal is tried again at the node's next membership change. A
+    // departing pool has already left the registry and gets no second
+    // attempt; with both production sinks, its withdrawal fails only once the
     // CLA's registration is gone, and the BPA then drops all the CLA's
     // adjacencies. Called under the registry's membership lock.
     #[cfg_attr(feature = "instrument", instrument(skip(self), fields(addr = %self.remote_addr)))]
@@ -489,20 +488,22 @@ impl ConnectionRegistry {
         // The node's other pools are reconciled before this one is withdrawn,
         // so an accepted pool takes the node over without a gap.
         let held = self.reconcile(&node).await;
-        if !advertised {
-            return;
+        if advertised {
+            match held {
+                NodeAdjacency::Held => info!(
+                    "The last session at {} ended; another pool holds the adjacency for {node}",
+                    pool.remote_addr
+                ),
+                NodeAdjacency::NotHeld => warn!(
+                    "No pool took over the adjacency for {node} from {}: the node is unreachable until its next session",
+                    pool.remote_addr
+                ),
+                NodeAdjacency::NoPool => {}
+            }
         }
-        match held {
-            NodeAdjacency::Held => info!(
-                "The last session at {} ended; another pool holds the adjacency for {node}",
-                pool.remote_addr
-            ),
-            NodeAdjacency::NotHeld => warn!(
-                "No pool took over the adjacency for {node} from {}: the node is unreachable until its next session",
-                pool.remote_addr
-            ),
-            NodeAdjacency::NoPool => {}
-        }
+        // Withdrawn even if never advertised: an advertise the BPA refused may
+        // have met an adjacency already at this address, and nothing else
+        // would withdraw it.
         pool.withdraw(&node).await;
     }
 
@@ -1153,6 +1154,22 @@ mod tests {
         registry.unregister_session(&addr(1), &addr(4556)).await;
         assert_eq!(sink.take_calls(), vec![Call::Remove(tcp(4556))]);
         assert_eq!(sink.claims(), HashMap::from([(tcp(4557), vec![node(2)])]));
+    }
+
+    // The BPA already holds an adjacency at the address, so the pool's
+    // advertise is refused; only an unconditional withdrawal removes it.
+    #[tokio::test]
+    async fn an_emptied_pool_is_withdrawn_even_if_its_advertise_was_refused() {
+        let sink = Arc::new(ClaimingSink::default());
+        sink.claims.lock().unwrap().insert(tcp(4556), vec![node(9)]);
+        let registry = registry();
+        let _d = register(&registry, &sink, 1, 4556, Origin::Dialled, node(2)).await;
+        assert!(sink.take_calls().is_empty());
+        assert!(!registry.pools.lock().unwrap()[&addr(4556)].adjacency().2);
+
+        registry.unregister_session(&addr(1), &addr(4556)).await;
+        assert_eq!(sink.take_calls(), vec![Call::Remove(tcp(4556))]);
+        assert!(sink.claims().is_empty());
     }
 
     #[tokio::test]

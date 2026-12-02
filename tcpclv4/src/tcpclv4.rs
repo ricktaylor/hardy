@@ -139,7 +139,7 @@ impl Tcpclv4 {
     ///
     /// Makes up to 5 attempts, trying again only after an attempt times out. A dial started before registration, or after the entity has unregistered, is refused with [`cla::Error::Disconnected`]. The check is made once, as the dial starts: a dial already under way when the entity unregisters runs on, and can return `Ok` for a session that ends as soon as it starts.
     ///
-    /// Dropping the returned future abandons the dial. A session it had already negotiated stays up, registered like any other, and [`disconnected`](Self::disconnected) waits for it.
+    /// Dropping the returned future abandons the dial. A session it had already negotiated stays up, registered like any other, and [`sessions_closed`](Self::sessions_closed) waits for it.
     pub async fn connect(&self, remote_addr: &SocketAddr) -> cla::Result<()> {
         let ctx = self.connection_context().ok_or_else(|| {
             error!("connect called before on_register!");
@@ -171,8 +171,8 @@ impl Tcpclv4 {
     ///
     /// Returns at once when there is none. An embedder that keeps a peer connected waits on this after [`connect`](Self::connect) succeeds, then dials again.
     ///
-    /// `remote_addr` names an address, not a peer: pass the one given to `connect`. Sessions the peer opens to this entity arrive from other addresses and don't count, so a return does not mean the peer is disconnected. An address this entity never dialled returns at once, just as one whose sessions have all ended does.
-    pub async fn disconnected(&self, remote_addr: SocketAddr) {
+    /// `remote_addr` names an address, not a peer: pass the one given to `connect`. Sessions the peer opens to this entity arrive from other addresses and are not counted.
+    pub async fn sessions_closed(&self, remote_addr: SocketAddr) {
         self.registry.sessions_closed(&remote_addr).await
     }
 
@@ -778,7 +778,7 @@ mod tests {
 
         b.on_unregister().await;
         // the timeout only bounds a regression; the session ends at once
-        timeout(Duration::from_secs(10), a.disconnected(b_listen))
+        timeout(Duration::from_secs(10), a.sessions_closed(b_listen))
             .await
             .expect("the abandoned dial's session was never unregistered");
 

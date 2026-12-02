@@ -171,7 +171,7 @@ impl Tcpclv4Server {
                     1 => info!("Connected to peer {peer} after 1 failed attempt"),
                     n => info!("Connected to peer {peer} after {n} failed attempts"),
                 }
-                cla.disconnected(addr).await;
+                cla.sessions_closed(addr).await;
                 info!("No session left to peer {peer} ({addr})");
             }
             Err(cla::Error::Disconnected) => {
