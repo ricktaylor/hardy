@@ -17,71 +17,54 @@ The workspace is split into many small crates. The ones you will touch most ofte
 
 `tests/interop/mtcp` is excluded from the workspace and built separately.
 
-## Build, test, lint
+## Gates
 
-Proto-dependent crates require `protoc` (CI installs `protobuf-compiler`). Common commands:
-
-```bash
-cargo build --release                          # build everything
-cargo test --workspace --all-features          # run the test suite
-cargo fmt                                       # format
-cargo clippy --all-targets --all-features      # lint
-```
-
-**A change is not done until these CI gates pass** — run them before handing work back:
+Proto-dependent crates require `protoc` (CI installs `protobuf-compiler`). A change is not done until every gate passes. Run them before handing work back; each must end in a pass summary with no warning or diff:
 
 ```bash
 cargo fmt --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-features --workspace
+python3 scripts/check_style_guides.py   # when a style guide or this file changed
 ```
 
-Clippy is enforced with `-D warnings`: no warnings are allowed to land.
+## Conventions
 
-## Code style — the essentials
+**Precedence.** Tooling (`rustfmt`, Clippy under `-D warnings`) decides first. The style guides decide next. For anything they do not cover, follow the [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) and the [Rust Style Guide](https://doc.rust-lang.org/style-guide/).
 
-Full reference: [`docs/style_guides/code_style_guide.md`](./docs/style_guides/code_style_guide.md). Existing code does not all comply — apply these only to files you are already changing for another reason, never as a standalone reformatting sweep. The rules most easily missed:
+**Scope.** Existing code does not all comply. Apply a guide to the files you are already changing for another reason, never as a standalone reformatting sweep.
 
-- **Write idiomatic Rust.** Default to community-standard idioms (the [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) and [Rust Style Guide](https://doc.rust-lang.org/style-guide/)); the guide only records project-specific conventions, and Clippy enforces most of the rest.
-- **Formatting is `rustfmt`-decided.** Run `cargo fmt`; never hand-format to deviate from it.
-- **`use` statements form up to three blank-line-separated blocks**, in order: `std`/`core`/`alloc`, then third-party crates, then local (`self::`/`super::`/`crate::`, the order rustfmt sorts them within the block) — the rustfmt `group_imports = "StdExternalCrate"` order. Collapse same-crate imports into one nested `use` (`imports_granularity = "Crate"`, e.g. `use crate::{bundle::Bundle, eid::Eid};`); avoid glob imports (`use foo::*;`) except `super::*` in leaf/test modules.
-- **Import items; use the bare name.** Every type, trait, function, variant, and constant a file references is imported at the top and used unqualified; a multi-segment path at the use site (`std::sync::Arc::new`, `core::num::NonZeroU32`) is a defect. The one exception is a name collision between two imports (alias or qualify the less-central one, with a comment). Trait-method calls, macro paths, and `Type::assoc` on an already-imported type are exempt. Full rule and examples: [Imports and `use` Blocks](./docs/style_guides/code_style_guide.md#imports-and-use-blocks).
-- **Set visibility at the definition.** Use `pub`/`pub(crate)` on the item itself; do not widen or narrow it via re-exports elsewhere. Inside a private or `pub(crate)` module, write plain `pub`, not redundant `pub(crate)`.
-- **32-bit safe.** Hardy targets 32-bit. Never `as usize` a wire-derived `u64` length — compare in `u64` first, then `try_from`.
-- **Errors are `thiserror` enums** with a `#[error("…")]` per variant; modules expose `pub type Result<T> = core::result::Result<T, Error>`. Give sub-parsers focused leaf error types rather than reusing a crate-root `Error`.
-- **`no_std` core.** `cbor`, `bpv7`, and `bpa` are `no_std` + `alloc`; gate `std` behind a feature, don't assume it.
-- **Secrets never reach `Display`, `Debug`, or logs — no exceptions.** Raw symmetric key bytes live only in `bpsec::key::SecretBytes` (self-redacting, zeroized on drop); other secret types (tokens, credentials) MUST have a redacting `Debug` (length or kid, never bytes), MUST NOT be interpolated into error messages, and MUST keep raw bytes in `zeroize::Zeroizing`.
-- **Cryptographic hygiene — no exceptions.** MAC/tag/signature verification MUST be constant-time (the primitive's verify API, never `==`); cryptographic randomness MUST come from `SysRng` (a non-crypto PRNG only for non-security values, with a comment saying so); plaintext key material MUST NOT transit unzeroized buffers, including error paths.
-- **Comments describe the present.** No "moved from / replaces the old X / now takes Y" porting narration — git holds that history.
+**Markdown.** One line per paragraph; never hard-wrap.
 
-## Testing
+Each guide is one rule per heading with a stable ID (`C19`, `T4`); cite the ID rather than restating the rule. Read the guide whose trigger matches your task:
 
-Full conventions: [`docs/style_guides/test_style_guide.md`](./docs/style_guides/test_style_guide.md). The rules most easily missed:
+| Guide | Read it when you are |
+|-------|----------------------|
+| [code.md](./docs/style_guides/code.md) | writing or changing Rust code |
+| [tests.md](./docs/style_guides/tests.md) | writing or changing a test, fixture, or fuzz target |
+| [rustdoc.md](./docs/style_guides/rustdoc.md) | adding or editing `///` or `//!` documentation |
+| [design_docs.md](./docs/style_guides/design_docs.md) | writing a crate's `docs/design.md` |
+| [readmes.md](./docs/style_guides/readmes.md) | writing a crate's `README.md` |
+| [coverage_reports.md](./docs/style_guides/coverage_reports.md) | writing a test plan's coverage report |
 
-- **Deterministic, never timed.** A test must never use `sleep` or a timing margin to order two operations: synchronize on the event itself (a signal the code raises, a capacity-1 channel rendezvous, a `Barrier`, bind-before-spawn), or add a minimal `#[cfg(test)]` hook when a private transition is otherwise unobservable.
-- **`timeout()` bounds regressions only.** Use it solely as a generous hang failsafe on an event-driven wait, with the comment `the timeout only bounds a regression`; never size it to "should finish in time", and never prove absence with a quiet window (drive a real barrier like a completed `shutdown().await`, then assert empty).
-- **Paused clock for time-dependent behaviour.** `#[tokio::test(start_paused = true)]` plus `tokio::time::advance`; never wait for a real timeout.
-- **No shared ambient state.** Ephemeral ports (`:0`), per-process temp dirs (`std::process::id()`), and RAII-guarded env vars in `#[serial]` tests.
-- **A test must be able to fail for the behaviour it names.** Exercise the real production path (never a re-implementation of the algorithm), and assert the specific value or typed error variant, never a bare `is_err()` or a `to_string().contains(...)`.
-- **Placement:** public-API tests in the crate's `tests/`; private-internal tests in an inline `#[cfg(test)] mod tests`. No test or fixture file under `src/` (no `src/tests.rs`, no `src/test_util.rs`); shared fixtures live in an inline `#[cfg(test)] pub mod tests` cross-imported by path, or in `tests/common/mod.rs` when shared between integration-test binaries.
-- **No hard-coded cryptographic values, even in tests — no exceptions beyond pinned vectors.** Literal keys/IVs/salts are forbidden, `#[cfg(test)]` included; immaterial values MUST be generated via the crate's own rand helper. A key MAY be hard-coded only when the expected bytes were produced outside the test with that exact key (spec appendix, conformance/PICS vector, interop capture); there is no third case. Agreement on a generated key is explicit (bind once, pass to both paths — never memoize a fixture into a process-global); required distinctness is generated and `assert_ne!`d, never spelled as two magic literals.
+The overall testing approach across unit, integration, fuzz, and interop levels is [`docs/test_strategy.md`](./docs/test_strategy.md), a deliverable document rather than a style guide.
 
-## Documentation & prose
+## Rules most easily missed
 
-- Rustdoc on public items follows [`docs/style_guides/rustdoc_style_guide.md`](./docs/style_guides/rustdoc_style_guide.md).
-- **Markdown: one line per paragraph — do not hard-wrap at 80 columns.**
+The rule text lives only in its guide; this is an index.
 
-## Style guides
-
-All in [`docs/style_guides/`](./docs/style_guides/):
-
-| Topic | Guide |
-|-------|-------|
-| Rust code conventions | [code_style_guide.md](./docs/style_guides/code_style_guide.md) |
-| Test conventions | [test_style_guide.md](./docs/style_guides/test_style_guide.md) |
-| Rustdoc comments | [rustdoc_style_guide.md](./docs/style_guides/rustdoc_style_guide.md) |
-| Per-crate design docs | [design_doc_style_guide.md](./docs/style_guides/design_doc_style_guide.md) |
-| Per-crate READMEs | [readme_style_guide.md](./docs/style_guides/readme_style_guide.md) |
-| Test coverage reports | [coverage_report_style_guide.md](./docs/style_guides/coverage_report_style_guide.md) |
-
-For the overall testing approach, see [`docs/test_strategy.md`](./docs/test_strategy.md) — a deliverable document, not a style guide.
+- **C14** Organise `use` statements into up to three blank-line-separated blocks: standard library, third-party, local
+- **C19** Import every item and refer to it by its bare name; no multi-segment path at the use site
+- **C22** Set an item's visibility at its own definition, never indirectly through re-exports
+- **C31** Never cast a wire-derived `u64` to `usize` with `as`; compare in `u64`, then `try_from`
+- **C33** Import from `core` and `alloc`, not `std`, in `no_std` crates
+- **C39** Comments describe the present state of the code, not its history
+- **C46** Plaintext key material MUST NOT transit unzeroized buffers
+- **C49** Secrets never reach `Display`, `Debug`, or logs
+- **T1** Never order two operations with a sleep or timing margin; synchronise on the event itself
+- **T5** Drive time-dependent behaviour on the paused clock
+- **T6** Share no ambient state between tests
+- **T10** Write only tests that a single-line mutation of the production code would fail
+- **T12** Assert the exact value or typed error variant, not its shape
+- **T16** Never create a dedicated test or fixture file under `src/`
+- **T22** Never hard-code a cryptographic value; generate immaterial ones with the crate's randomness helper
