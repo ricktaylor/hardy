@@ -1,4 +1,5 @@
 use std::{
+    fmt,
     fs::create_dir_all,
     path::{Path, PathBuf},
     rc::Rc,
@@ -12,10 +13,16 @@ use hardy_bpa::{
     storage::{self, ConfirmResponse, MetadataStorage},
     stream::Sender,
 };
-use hardy_bpv7::{bundle::Id, eid::Eid};
+// `eid::Error` is aliased: `Error` here is `thiserror`'s derive.
+use hardy_bpv7::{
+    bundle::Id,
+    creation_timestamp::CreationTimestamp,
+    dtn_time::DtnTime,
+    eid::{Eid, Error as EidError},
+};
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Row,
-    types::{Value, ValueRef},
+    types::Value,
     vtab::array::{Array, load_module},
 };
 use thiserror::Error;
@@ -190,96 +197,163 @@ fn from_status(status: &BundleStatus) -> StatusColumns {
     }
 }
 
-fn to_status(
-    code: i64,
+// A record's status columns as stored. `status_param3` is bytes because
+// TEXT in a STRICT table is not necessarily valid UTF-8.
+struct StoredStatus {
+    code: Option<i64>,
     param1: Option<i64>,
     param2: Option<i64>,
-    param3: Option<String>,
-) -> Option<BundleStatus> {
-    match code {
-        0 => Some(BundleStatus::New),
-        1 => Some(BundleStatus::Waiting),
-        2 => Some(BundleStatus::ForwardPending {
-            peer: u32::try_from(param1?).ok()?,
-            queue: u32::try_from(param2?).ok()?,
-            next_hop: param3?.parse().ok()?,
-        }),
-        3 => {
-            let source: Eid = param3?.parse().ok()?;
-            let creation_time = param1
-                .filter(|&ms| ms != 0)
-                .map(|ms| hardy_bpv7::dtn_time::DtnTime::new(ms as u64));
-            let sequence_number = param2? as u64;
-            let timestamp = hardy_bpv7::creation_timestamp::CreationTimestamp::from_parts(
-                creation_time,
-                sequence_number,
-            );
-            Some(BundleStatus::AduFragment { source, timestamp })
-        }
-        4 => Some(BundleStatus::Dispatching),
-        5 => Some(BundleStatus::WaitingForService {
-            service: param3?.parse().ok()?,
-        }),
-        6 => Some(BundleStatus::ForwardAckPending {
-            peer: u32::try_from(param1?).ok()?,
-        }),
-        7 => Some(BundleStatus::DispatchPending),
-        8 => Some(BundleStatus::DeliverPending {
-            service: param3?.parse().ok()?,
-        }),
-        9 => Some(BundleStatus::DeliveryAckPending {
-            service: param3?.parse().ok()?,
-        }),
-        _ => None,
+    param3: Option<Vec<u8>>,
+}
+
+impl StoredStatus {
+    // Reads the columns `status_code, status_param1, status_param2,
+    // status_param3`, in that order from `first`.
+    fn read(row: &Row<'_>, first: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            code: row.get(first)?,
+            param1: row.get(first + 1)?,
+            param2: row.get(first + 2)?,
+            param3: row
+                .get_ref(first + 3)?
+                .as_bytes_or_null()?
+                .map(<[u8]>::to_vec),
+        })
     }
 }
 
-/// A stored record that cannot be read. A change to how a status or a
-/// bundle is stored comes with a migration, which stops an older build
-/// opening the store, so an unreadable record means the store is damaged.
-/// The read fails, and the BPA stops rather than act on a guess; the record
-/// is left as it is for the operator to repair.
-#[derive(Debug, Error)]
+// Decodes record `record`'s status. A parameter the status code does not
+// use is ignored.
+fn to_status(record: i64, stored: StoredStatus) -> Result<BundleStatus, UnreadableError> {
+    let Some(code) = stored.code else {
+        return Err(UnreadableError::NoStatusCode { record });
+    };
+    let params = Params { record, code };
+    let param3 = stored.param3.as_deref();
+    Ok(match code {
+        0 => BundleStatus::New,
+        1 => BundleStatus::Waiting,
+        2 => BundleStatus::ForwardPending {
+            peer: params.u32(1, stored.param1)?,
+            queue: params.u32(2, stored.param2)?,
+            next_hop: params.eid(param3)?,
+        },
+        3 => {
+            let source = params.eid(param3)?;
+            // The inverse of `from_status`'s `as i64`.
+            let creation_time = stored
+                .param1
+                .filter(|&ms| ms != 0)
+                .map(|ms| DtnTime::new(ms as u64));
+            let sequence_number = params.present(2, stored.param2)? as u64;
+            BundleStatus::AduFragment {
+                source,
+                timestamp: CreationTimestamp::from_parts(creation_time, sequence_number),
+            }
+        }
+        4 => BundleStatus::Dispatching,
+        5 => BundleStatus::WaitingForService {
+            service: params.eid(param3)?,
+        },
+        6 => BundleStatus::ForwardAckPending {
+            peer: params.u32(1, stored.param1)?,
+        },
+        7 => BundleStatus::DispatchPending,
+        8 => BundleStatus::DeliverPending {
+            service: params.eid(param3)?,
+        },
+        9 => BundleStatus::DeliveryAckPending {
+            service: params.eid(param3)?,
+        },
+        _ => return Err(UnreadableError::UnknownStatusCode { record, code }),
+    })
+}
+
+// The parameters of record `record`'s status, whose code is `code`.
+struct Params {
+    record: i64,
+    code: i64,
+}
+
+impl Params {
+    fn present(&self, param: u8, value: Option<i64>) -> Result<i64, UnreadableError> {
+        value.ok_or(UnreadableError::MissingParam {
+            record: self.record,
+            code: self.code,
+            param,
+        })
+    }
+
+    fn u32(&self, param: u8, value: Option<i64>) -> Result<u32, UnreadableError> {
+        let value = self.present(param, value)?;
+        u32::try_from(value).map_err(|_| UnreadableError::ParamOutOfRange {
+            record: self.record,
+            code: self.code,
+            param,
+            value,
+        })
+    }
+
+    fn eid(&self, param3: Option<&[u8]>) -> Result<Eid, UnreadableError> {
+        let record = self.record;
+        let param3 = param3.ok_or(UnreadableError::MissingParam {
+            record,
+            code: self.code,
+            param: 3,
+        })?;
+        let param3 =
+            str::from_utf8(param3).map_err(|_| UnreadableError::Param3NotUtf8 { record })?;
+        param3
+            .parse()
+            .map_err(|source| UnreadableError::Param3NotEid { record, source })
+    }
+}
+
+/// A stored record that cannot be read, naming the record and what failed.
+/// A change to how a status or a bundle is stored must come with a
+/// migration, which stops an older build opening the store, so an
+/// unreadable record means the store is damaged. The call fails, changing
+/// nothing, and the record is left as it is for the operator to repair.
+#[derive(Error)]
 enum UnreadableError {
-    /// The record's stored bundle does not decode.
-    #[error("Metadata record {record} cannot be read: its stored bundle does not decode")]
+    #[error("metadata record {record} cannot be read: its stored bundle does not decode: {source}")]
     Bundle {
         record: i64,
         source: serde_json::Error,
     },
-    /// The record's status columns do not decode.
+    #[error("metadata record {record} cannot be read: it holds a bundle but no status code")]
+    NoStatusCode { record: i64 },
+    #[error("metadata record {record} cannot be read: status code {code} is unknown")]
+    UnknownStatusCode { record: i64, code: i64 },
     #[error(
-        "Metadata record {record} cannot be read: its status does not decode (status code {code})"
+        "metadata record {record} cannot be read: status code {code} has no status_param{param}"
     )]
-    Status { record: i64, code: i64 },
-    /// The record holds a bundle but no status code.
-    #[error("Metadata record {record} cannot be read: it has no status code")]
-    NoStatus { record: i64 },
+    MissingParam { record: i64, code: i64, param: u8 },
+    #[error(
+        "metadata record {record} cannot be read: status_param{param} is {value}, out of range for status code {code}"
+    )]
+    ParamOutOfRange {
+        record: i64,
+        code: i64,
+        param: u8,
+        value: i64,
+    },
+    #[error("metadata record {record} cannot be read: status_param3 is not UTF-8")]
+    Param3NotUtf8 { record: i64 },
+    #[error("metadata record {record} cannot be read: status_param3 is not an EID: {source}")]
+    Param3NotEid { record: i64, source: EidError },
+}
+
+// The BPA stops on a storage error with `trace_expect`, which prints the
+// error's `Debug`, so the operator reads the sentence that names the record.
+impl fmt::Debug for UnreadableError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
 }
 
 fn decode_stored(record: i64, blob: &[u8]) -> Result<StoredBundle, UnreadableError> {
     serde_json::from_slice(blob).map_err(|source| UnreadableError::Bundle { record, source })
-}
-
-// An undecodable status is `None`, not a column error, so the caller's
-// error can name the record.
-fn read_status(
-    row: &Row<'_>,
-    first: usize,
-) -> rusqlite::Result<(Option<i64>, Option<BundleStatus>)> {
-    let code = row.get::<_, Option<i64>>(first)?;
-    let param1 = row.get::<_, Option<i64>>(first + 1)?;
-    let param2 = row.get::<_, Option<i64>>(first + 2)?;
-    // TEXT in a STRICT table is not necessarily valid UTF-8
-    let param3 = match row.get_ref(first + 3)? {
-        ValueRef::Null => Some(None),
-        ValueRef::Text(text) => str::from_utf8(text).ok().map(|s| Some(s.to_owned())),
-        _ => None,
-    };
-    let status = code
-        .zip(param3)
-        .and_then(|(code, param3)| to_status(code, param1, param2, param3));
-    Ok((code, status))
 }
 
 // A record as read from the columns `id, bundle, status_code,
@@ -287,49 +361,35 @@ fn read_status(
 struct RecordRow {
     id: i64,
     blob: Vec<u8>,
-    code: Option<i64>,
-    status: Option<BundleStatus>,
+    status: StoredStatus,
 }
 
 impl RecordRow {
     fn read(row: &Row<'_>, first: usize) -> rusqlite::Result<Self> {
-        let (code, status) = read_status(row, first + 2)?;
         Ok(Self {
             id: row.get(first)?,
             blob: row.get(first + 1)?,
-            code,
-            status,
+            status: StoredStatus::read(row, first + 2)?,
         })
     }
 
     fn decode(self) -> Result<Bundle, UnreadableError> {
         let stored = decode_stored(self.id, &self.blob)?;
-        match (self.status, self.code) {
-            (Some(status), _) => Ok(stored.into_bundle(status)),
-            (None, Some(code)) => Err(UnreadableError::Status {
-                record: self.id,
-                code,
-            }),
-            (None, None) => Err(UnreadableError::NoStatus { record: self.id }),
-        }
+        Ok(stored.into_bundle(to_status(self.id, self.status)?))
     }
 }
 
 const SELECT_RECORD_SQL: &str = "SELECT id, bundle, status_code, status_param1, status_param2, status_param3 FROM bundles WHERE bundle_id = ?1 AND bundle IS NOT NULL LIMIT 1";
 
-// A row of a pending poll's page: the record's id, its stored bundle, and
-// for a ForwardPending queue the row's own adjacency.
-type PendingRow = (i64, Vec<u8>, Option<String>);
-
 fn read_pending_page(
     conn: &Connection,
     key: &StatusColumns,
     limit: i64,
-) -> rusqlite::Result<Vec<PendingRow>> {
+) -> rusqlite::Result<Vec<RecordRow>> {
     let (code, param1, param2, param3) = key;
     conn.prepare_cached(POLL_PENDING_SQL)?
         .query_map((code, param1, param2, param3, limit), |row| {
-            Ok((row.get(0)?, row.get(1)?, None))
+            RecordRow::read(row, 0)
         })?
         .collect()
 }
@@ -338,12 +398,10 @@ fn read_forward_pending_page(
     conn: &Connection,
     key: &StatusColumns,
     limit: i64,
-) -> rusqlite::Result<Vec<PendingRow>> {
+) -> rusqlite::Result<Vec<RecordRow>> {
     let (code, param1, param2, _) = key;
     conn.prepare_cached(POLL_FORWARD_PENDING_SQL)?
-        .query_map((code, param1, param2, limit), |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?
+        .query_map((code, param1, param2, limit), |row| RecordRow::read(row, 0))?
         .collect()
 }
 
@@ -357,7 +415,7 @@ const POLL_EXPIRY_SQL: &str = "SELECT expiry, id, bundle, status_code, status_pa
 
 // The poll_pending page shapes, hoisted so the plan pin test below EXPLAINs
 // the exact production SQL.
-const POLL_PENDING_SQL: &str = "SELECT id, bundle FROM bundles
+const POLL_PENDING_SQL: &str = "SELECT id, bundle, status_code, status_param1, status_param2, status_param3 FROM bundles
     WHERE bundle IS NOT NULL AND status_code = ?1 AND status_param1 IS ?2 AND status_param2 IS ?3 AND status_param3 IS ?4
     ORDER BY received_at ASC
     LIMIT ?5";
@@ -365,7 +423,8 @@ const POLL_PENDING_SQL: &str = "SELECT id, bundle FROM bundles
 // The status index orders received_at before status_param3 so that this
 // shape, which leaves status_param3 unconstrained, is still served in index
 // order.
-const POLL_FORWARD_PENDING_SQL: &str = "SELECT id, bundle, status_param3 FROM bundles
+const POLL_FORWARD_PENDING_SQL: &str =
+    "SELECT id, bundle, status_code, status_param1, status_param2, status_param3 FROM bundles
     WHERE bundle IS NOT NULL AND status_code = ?1 AND status_param1 IS ?2 AND status_param2 IS ?3
     ORDER BY received_at ASC
     LIMIT ?4";
@@ -794,14 +853,14 @@ impl MetadataStorage for SqliteStorage {
         limit: usize,
     ) -> storage::Result<()> {
         let key = from_status(status);
-        let (status_code, status_param1, status_param2) = (key.0, key.1, key.2);
         let limit = limit as i64;
 
         // A ForwardPending record's param3 is its own resolved adjacency,
-        // which the caller's queue key can't name, so it is selected back,
-        // not filtered on (`BundleStatus::same_queue`).
+        // which the caller's queue key can't name, so it is not filtered on
+        // (`BundleStatus::same_queue`), and each record's status is read
+        // from its own row.
         let forward_pending = matches!(status, BundleStatus::ForwardPending { .. });
-        let bundles = self
+        let records = self
             .read(move |conn| {
                 let page = if forward_pending {
                     read_forward_pending_page(conn, &key, limit)
@@ -812,19 +871,8 @@ impl MetadataStorage for SqliteStorage {
             })
             .await?;
 
-        for (record, blob, row_param3) in bundles {
-            let row_status = if forward_pending {
-                to_status(status_code, status_param1, status_param2, row_param3).ok_or(
-                    UnreadableError::Status {
-                        record,
-                        code: status_code,
-                    },
-                )?
-            } else {
-                status.clone()
-            };
-            let bundle = decode_stored(record, &blob)?.into_bundle(row_status);
-            if stream.send(bundle).await.is_err() {
+        for record in records {
+            if stream.send(record.decode()?).await.is_err() {
                 break;
             }
         }
@@ -835,17 +883,19 @@ impl MetadataStorage for SqliteStorage {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{fmt, sync::Arc, time::Duration};
 
     use hardy_bpa::{
         bundle::{Bundle, BundleMetadata, BundleStatus, Origin},
         storage::{self, MetadataStorage},
         stream::{SendError, Sender},
     };
+    use hardy_bpv7::{creation_timestamp::CreationTimestamp, dtn_time::DtnTime, eid::Eid};
+    use tokio::time::timeout;
 
     use super::{
         PAGE_SIZE, POLL_EXPIRY_SQL, POLL_FORWARD_PENDING_SQL, POLL_PENDING_SQL, SqliteStorage,
-        UnreadableError, from_status, to_status,
+        StoredStatus, UnreadableError, decode_stored, from_status, to_status,
     };
 
     struct VecSink<T>(std::sync::Mutex<Vec<T>>);
@@ -1084,43 +1134,59 @@ mod tests {
         .unwrap()
     }
 
-    fn unreadable(e: storage::Error) -> UnreadableError {
-        *e.downcast::<UnreadableError>()
-            .expect("the call fails on an unreadable record")
+    // The unreadable-record error `result` failed with, as the operator
+    // reads it.
+    fn unreadable<T: fmt::Debug>(result: storage::Result<T>) -> String {
+        result
+            .expect_err("the call fails at the unreadable record")
+            .downcast::<UnreadableError>()
+            .expect("the error names an unreadable record")
+            .to_string()
+    }
+
+    // A sweep or poll that never ends would hang the suite, so the wait
+    // fails instead: the timeout only bounds a regression.
+    async fn within_timeout<F: Future>(call: F) -> F::Output {
+        timeout(Duration::from_secs(30), call)
+            .await
+            .expect("the call never ended")
+    }
+
+    const DEADBEEF: &str = "bundle = X'DEADBEEF'";
+
+    // The message for a record damaged with `DEADBEEF`, ending in what
+    // serde_json says of those bytes.
+    fn bundle_does_not_decode(record: i64) -> String {
+        format!(
+            "metadata record {record} cannot be read: its stored bundle does not decode: expected value at line 1 column 1"
+        )
+    }
+
+    fn unknown_status_code(record: i64, code: i64) -> String {
+        format!("metadata record {record} cannot be read: status code {code} is unknown")
     }
 
     // SQL-05: A record whose stored bundle does not decode fails the reads
-    // that meet it, recovery's included, and is left in place, still marked.
+    // that meet it, and is left in place.
     #[tokio::test]
-    async fn a_record_whose_bundle_does_not_decode_fails_and_stays() {
+    async fn get_fails_at_a_bundle_that_does_not_decode() {
         let dir = tempfile::tempdir().unwrap();
         let store =
             SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
 
         let bundle = make_bundle(0);
         assert!(store.insert(&bundle).await.unwrap());
-        let record = damage(dir.path(), &bundle, "bundle = X'DEADBEEF'");
+        let record = damage(dir.path(), &bundle, DEADBEEF);
 
-        let error = store.get(bundle.id()).await.expect_err("get fails");
-        assert!(matches!(
-            unreadable(error),
-            UnreadableError::Bundle { record: r, .. } if r == record
-        ));
-
-        store.start_recovery().await;
-        let error = store
-            .confirm_exists(bundle.id())
-            .await
-            .expect_err("confirm_exists fails");
-        assert!(matches!(
-            unreadable(error),
-            UnreadableError::Bundle { record: r, .. } if r == record
-        ));
-        assert_eq!(live_and_marked(dir.path()), (1, 1));
+        assert_eq!(
+            unreadable(store.get(bundle.id()).await),
+            bundle_does_not_decode(record)
+        );
+        assert_eq!(live_and_marked(dir.path()), (1, 0));
     }
 
     #[tokio::test]
-    async fn get_fails_on_a_record_with_no_status_code() {
+    async fn get_fails_at_a_record_with_no_status_code() {
         let dir = tempfile::tempdir().unwrap();
         let store =
             SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
@@ -1129,31 +1195,151 @@ mod tests {
         assert!(store.insert(&bundle).await.unwrap());
         let record = damage(dir.path(), &bundle, "status_code = NULL");
 
-        let error = store.get(bundle.id()).await.expect_err("get fails");
-        assert!(matches!(
-            unreadable(error),
-            UnreadableError::NoStatus { record: r } if r == record
-        ));
+        assert_eq!(
+            unreadable(store.get(bundle.id()).await),
+            format!(
+                "metadata record {record} cannot be read: it holds a bundle but no status code"
+            )
+        );
     }
 
     #[tokio::test]
-    async fn poll_expiry_fails_on_a_status_it_cannot_read() {
+    async fn poll_expiry_sends_up_to_a_status_it_cannot_read_then_fails() {
         let dir = tempfile::tempdir().unwrap();
         let store =
             SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
 
-        let bundle = make_bundle(0);
-        assert!(store.insert(&bundle).await.unwrap());
-        let record = damage(dir.path(), &bundle, "status_code = 99");
+        // The second bundle expires after the first, or with it and behind
+        // it in id order, so the poll meets the first one first. Neither is
+        // `New`, which the poll passes over.
+        let mut readable = make_bundle(0);
+        let mut damaged = make_bundle(1);
+        for bundle in [&mut readable, &mut damaged] {
+            bundle.status = BundleStatus::Waiting;
+            assert!(store.insert(bundle).await.unwrap());
+        }
+        let record = damage(dir.path(), &damaged, "status_code = 99");
 
-        let error = store
-            .poll_expiry(&VecSink::new())
-            .await
-            .expect_err("poll_expiry fails");
-        assert!(matches!(
-            unreadable(error),
-            UnreadableError::Status { record: r, code: 99 } if r == record
-        ));
+        let sink = VecSink::new();
+        assert_eq!(
+            unreadable(store.poll_expiry(&sink).await),
+            unknown_status_code(record, 99)
+        );
+        let sent: Vec<_> = sink
+            .into_inner()
+            .into_iter()
+            .map(|b| b.id().clone())
+            .collect();
+        assert_eq!(sent, [readable.id().clone()]);
+        assert_eq!(live_and_marked(dir.path()), (2, 0));
+    }
+
+    // Inserts one bundle in `status`, overwrites its stored bundle with
+    // bytes that do not decode, and returns the store, its directory and
+    // the record's id.
+    async fn store_with_undecodable_bundle(
+        status: BundleStatus,
+    ) -> (SqliteStorage, tempfile::TempDir, i64) {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+        let mut bundle = make_bundle(0);
+        bundle.status = status;
+        assert!(store.insert(&bundle).await.unwrap());
+        let record = damage(dir.path(), &bundle, DEADBEEF);
+        (store, dir, record)
+    }
+
+    #[tokio::test]
+    async fn poll_waiting_fails_at_a_bundle_that_does_not_decode() {
+        let (store, dir, record) = store_with_undecodable_bundle(BundleStatus::Waiting).await;
+
+        let sink = VecSink::new();
+        assert_eq!(
+            unreadable(within_timeout(store.poll_waiting(&sink)).await),
+            bundle_does_not_decode(record)
+        );
+        assert!(sink.into_inner().is_empty());
+        assert_eq!(live_and_marked(dir.path()), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn poll_service_waiting_fails_at_a_bundle_that_does_not_decode() {
+        let service: Eid = "ipn:1.7".parse().unwrap();
+        let (store, dir, record) = store_with_undecodable_bundle(BundleStatus::WaitingForService {
+            service: service.clone(),
+        })
+        .await;
+
+        let sink = VecSink::new();
+        assert_eq!(
+            unreadable(store.poll_service_waiting(service, &sink).await),
+            bundle_does_not_decode(record)
+        );
+        assert!(sink.into_inner().is_empty());
+        assert_eq!(live_and_marked(dir.path()), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn poll_adu_fragments_fails_at_a_bundle_that_does_not_decode() {
+        let status = BundleStatus::AduFragment {
+            source: "ipn:1.0".parse().unwrap(),
+            timestamp: CreationTimestamp::from_parts(Some(DtnTime::new(1234)), 5),
+        };
+        let (store, dir, record) = store_with_undecodable_bundle(status.clone()).await;
+
+        let sink = VecSink::new();
+        assert_eq!(
+            unreadable(store.poll_adu_fragments(&sink, &status).await),
+            bundle_does_not_decode(record)
+        );
+        assert!(sink.into_inner().is_empty());
+        assert_eq!(live_and_marked(dir.path()), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn poll_pending_fails_at_a_bundle_that_does_not_decode() {
+        let (store, dir, record) =
+            store_with_undecodable_bundle(BundleStatus::DispatchPending).await;
+
+        let sink = VecSink::new();
+        assert_eq!(
+            unreadable(
+                store
+                    .poll_pending(&sink, &BundleStatus::DispatchPending, 16)
+                    .await
+            ),
+            bundle_does_not_decode(record)
+        );
+        assert!(sink.into_inner().is_empty());
+        assert_eq!(live_and_marked(dir.path()), (1, 0));
+    }
+
+    // A ForwardPending record's adjacency is read from its own row, so one
+    // that is not UTF-8 is that record's status failing to decode.
+    #[tokio::test]
+    async fn poll_pending_fails_at_a_forward_pending_adjacency_that_is_not_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+
+        let status = BundleStatus::ForwardPending {
+            peer: 7,
+            queue: 2,
+            next_hop: "ipn:60.0".parse().unwrap(),
+        };
+        let mut bundle = make_bundle(0);
+        bundle.status = status.clone();
+        assert!(store.insert(&bundle).await.unwrap());
+        let record = damage(dir.path(), &bundle, "status_param3 = CAST(X'FF' AS TEXT)");
+
+        let sink = VecSink::new();
+        assert_eq!(
+            unreadable(store.poll_pending(&sink, &status, 16).await),
+            format!("metadata record {record} cannot be read: status_param3 is not UTF-8")
+        );
+        assert!(sink.into_inner().is_empty());
+        assert_eq!(live_and_marked(dir.path()), (1, 0));
     }
 
     // SQL-06: Waiting queue is invalidated when bundle status changes.
@@ -1421,11 +1607,81 @@ mod tests {
                 "on-disk encoding of {status:?} must never change"
             );
             assert_eq!(
-                to_status(code, p1, p2, p3),
-                Some(status),
+                to_status(
+                    0,
+                    stored(Some(code), p1, p2, p3.as_deref().map(str::as_bytes))
+                )
+                .unwrap(),
+                status,
                 "the codec must round-trip its own encoding"
             );
         }
+    }
+
+    fn stored(
+        code: Option<i64>,
+        param1: Option<i64>,
+        param2: Option<i64>,
+        param3: Option<&[u8]>,
+    ) -> StoredStatus {
+        StoredStatus {
+            code,
+            param1,
+            param2,
+            param3: param3.map(<[u8]>::to_vec),
+        }
+    }
+
+    // SQL-39: each way a status fails to decode, named with its record.
+    #[test]
+    fn a_status_that_does_not_decode_names_the_record_and_the_cause() {
+        let cases: [(StoredStatus, &str); 7] = [
+            (
+                stored(None, None, None, None),
+                "it holds a bundle but no status code",
+            ),
+            (
+                stored(Some(99), None, None, None),
+                "status code 99 is unknown",
+            ),
+            (
+                stored(Some(6), None, None, None),
+                "status code 6 has no status_param1",
+            ),
+            (
+                stored(Some(6), Some(-1), None, None),
+                "status_param1 is -1, out of range for status code 6",
+            ),
+            (
+                stored(Some(5), None, None, None),
+                "status code 5 has no status_param3",
+            ),
+            (
+                stored(Some(5), None, None, Some(b"\xFF")),
+                "status_param3 is not UTF-8",
+            ),
+            (
+                stored(Some(5), None, None, Some(b"not an eid")),
+                "status_param3 is not an EID: Parse error: not an eid\n^\n",
+            ),
+        ];
+        for (status, cause) in cases {
+            assert_eq!(
+                to_status(7, status).unwrap_err().to_string(),
+                format!("metadata record 7 cannot be read: {cause}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_stored_bundle_that_does_not_decode_names_the_record() {
+        let error = decode_stored(7, b"\xDE\xAD\xBE\xEF").err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "metadata record 7 cannot be read: its stored bundle does not decode: expected value at line 1 column 1"
+        );
+        // `trace_expect` prints `Debug`: it must read as the sentence.
+        assert_eq!(format!("{error:?}"), error.to_string());
     }
 
     fn index_entries(conn: &rusqlite::Connection, index: &str) -> i64 {
@@ -1515,7 +1771,9 @@ mod tests {
         }
 
         let sink = VecSink::new();
-        storage.remove_unconfirmed(&sink).await.unwrap();
+        within_timeout(storage.remove_unconfirmed(&sink))
+            .await
+            .unwrap();
         let reported: Vec<_> = sink
             .into_inner()
             .into_iter()
@@ -1557,14 +1815,33 @@ mod tests {
 
         storage.start_recovery().await;
         let sink = VecSink::new();
-        let error = storage
-            .remove_unconfirmed(&sink)
-            .await
-            .expect_err("the sweep fails");
-        assert!(matches!(
-            unreadable(error),
-            UnreadableError::Status { record: r, code: 99 } if r == record
-        ));
+        assert_eq!(
+            unreadable(within_timeout(storage.remove_unconfirmed(&sink)).await),
+            unknown_status_code(record, 99)
+        );
+        assert!(sink.into_inner().is_empty());
+        assert_eq!(live_and_marked(dir.path()), (2, 2));
+    }
+
+    #[tokio::test]
+    async fn remove_unconfirmed_fails_at_a_bundle_that_does_not_decode_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage =
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+
+        let orphan = make_bundle(1);
+        let damaged = make_bundle(2);
+        for bundle in [&orphan, &damaged] {
+            assert!(storage.insert(bundle).await.unwrap());
+        }
+        let record = damage(dir.path(), &damaged, DEADBEEF);
+
+        storage.start_recovery().await;
+        let sink = VecSink::new();
+        assert_eq!(
+            unreadable(within_timeout(storage.remove_unconfirmed(&sink)).await),
+            bundle_does_not_decode(record)
+        );
         assert!(sink.into_inner().is_empty());
         assert_eq!(live_and_marked(dir.path()), (2, 2));
     }
@@ -1581,14 +1858,10 @@ mod tests {
         let record = damage(dir.path(), &bundle, "status_code = 99");
 
         storage.start_recovery().await;
-        let error = storage
-            .confirm_exists(bundle.id())
-            .await
-            .expect_err("confirm_exists fails");
-        assert!(matches!(
-            unreadable(error),
-            UnreadableError::Status { record: r, code: 99 } if r == record
-        ));
+        assert_eq!(
+            unreadable(storage.confirm_exists(bundle.id()).await),
+            unknown_status_code(record, 99)
+        );
         let code: i64 = rusqlite::Connection::open(dir.path().join("test.db"))
             .unwrap()
             .query_row(
@@ -1598,6 +1871,24 @@ mod tests {
             )
             .unwrap();
         assert_eq!(code, 99);
+        assert_eq!(live_and_marked(dir.path()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn confirm_exists_fails_at_a_bundle_that_does_not_decode_and_keeps_the_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage =
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+
+        let bundle = make_bundle(1);
+        assert!(storage.insert(&bundle).await.unwrap());
+        let record = damage(dir.path(), &bundle, DEADBEEF);
+
+        storage.start_recovery().await;
+        assert_eq!(
+            unreadable(storage.confirm_exists(bundle.id()).await),
+            bundle_does_not_decode(record)
+        );
         assert_eq!(live_and_marked(dir.path()), (1, 1));
     }
 
@@ -1614,7 +1905,9 @@ mod tests {
 
         storage.start_recovery().await;
         let sink = VecSink::new();
-        storage.remove_unconfirmed(&sink).await.unwrap();
+        within_timeout(storage.remove_unconfirmed(&sink))
+            .await
+            .unwrap();
         let reported: Vec<_> = sink
             .into_inner()
             .into_iter()
@@ -1658,7 +1951,7 @@ mod tests {
         for bundle in &waiting {
             assert!(storage.insert(bundle).await.unwrap());
         }
-        storage.poll_waiting(&Gone).await.unwrap();
+        within_timeout(storage.poll_waiting(&Gone)).await.unwrap();
         let queued: i64 = rusqlite::Connection::open(dir.path().join("test.db"))
             .unwrap()
             .query_row("SELECT count(*) FROM waiting_queue", [], |row| row.get(0))

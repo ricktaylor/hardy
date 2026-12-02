@@ -39,11 +39,14 @@ pub type ConfirmResponse = (BundleMetadata, BundleStatus);
 /// # Unreadable Records
 ///
 /// A stored record whose bundle or status the backend cannot decode means the store is
-/// damaged, so every call that reads one, recovery's included, returns an error, and the BPA
-/// stops. A backend never skips such a record, invents a status for it, or tombstones it: the
-/// record stays as it is for the operator to repair. A change to how a backend stores a status
-/// or a bundle comes with a schema migration, so a build too old to decode a record refuses
-/// the store when it opens it.
+/// damaged. Every call that decodes one, recovery's included, returns an error naming the
+/// record and what failed, and changes nothing. A backend never skips such a record, invents a
+/// status for it, or tombstones it: the record stays as it is for the operator to repair.
+///
+/// A change to how a backend stores a status or a bundle must come with a schema migration, so
+/// that a build too old to decode a record refuses the store when it opens it. The exception is
+/// the record format change after Hardy v0.2.0, which came without one: a store written by
+/// v0.2.0 or earlier holds records this build cannot decode, and has to be wiped on upgrade.
 #[async_trait]
 pub trait MetadataStorage: Send + Sync {
     /// Retrieves the metadata for the bundle with the given `bundle_id`, or
@@ -130,9 +133,9 @@ pub trait MetadataStorage: Send + Sync {
     /// the BPA can count it and send its deletion report. Stops early if
     /// `stream.send` returns `Err(SendError(_))`.
     ///
-    /// A record the backend cannot read fails the call before anything in
-    /// its batch is removed (see
-    /// [Unreadable Records](MetadataStorage#unreadable-records)).
+    /// A record the backend cannot read fails the call, leaving that record,
+    /// its mark, and every record not yet pushed to `stream` as they were
+    /// (see [Unreadable Records](MetadataStorage#unreadable-records)).
     ///
     /// Non-persistent backends should treat this as a no-op.
     async fn remove_unconfirmed(&self, stream: &dyn Sender<Bundle>) -> Result<()>;

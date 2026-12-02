@@ -156,7 +156,7 @@ Same three-phase protocol as SQLite:
 
 ### A Record That Cannot Be Read
 
-If a metadata record's stored bundle or status cannot be decoded, the database is damaged, and Hardy stops rather than guess. Every read that meets the record fails, recovery's included, with an error naming it, such as `Metadata record 42 cannot be read: its status does not decode (status code 99)`. The record is left exactly as it was, and so is every other record recovery was removing alongside it. The same applies if recovery cannot mark the records it is to check: the node stops instead of finishing a recovery that removed nothing.
+If a metadata record's stored bundle or status cannot be decoded, the database is damaged, and Hardy stops rather than guess. Every read that meets the record fails, recovery's included, with an error naming it and what failed, such as `metadata record 42 cannot be read: status code 99 is unknown`. The record is left exactly as it was, and so is every other record recovery was removing alongside it. The same applies if recovery cannot mark the records it is to check: the node stops instead of finishing a recovery that removed nothing.
 
 Restore the metadata database from a backup, or remove the record by hand and let recovery rebuild it from the bundle data. The number in the error is the record's `id`. For SQLite, stop the node and run:
 

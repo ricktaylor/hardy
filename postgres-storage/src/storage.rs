@@ -6,13 +6,12 @@ use hardy_bpa::{
 };
 use hardy_bpv7::eid::Eid;
 use sqlx::{FromRow, PgPool, migrate::Migrate};
-use thiserror::Error;
 use trace_err::*;
 #[cfg(feature = "instrument")]
 use tracing::instrument;
 use tracing::warn;
 
-use super::status;
+use super::status::{self, UnreadableError};
 use crate::PostgresStorageBuilder;
 
 /// PostgreSQL-backed implementation of
@@ -104,24 +103,6 @@ async fn begin_snapshot(
     Ok(conn)
 }
 
-/// A stored record that cannot be read. A change to how a status or a
-/// bundle is stored comes with a migration, which stops an older build
-/// opening the store, so an unreadable record means the store is damaged.
-/// The read fails, and the BPA stops rather than act on a guess; the record
-/// is left as it is for the operator to repair.
-#[derive(Debug, Error)]
-enum UnreadableError {
-    /// The record's stored bundle does not decode.
-    #[error("Metadata record {record} cannot be read: its stored bundle does not decode")]
-    Bundle {
-        record: i64,
-        source: serde_json::Error,
-    },
-    /// The record's status columns do not decode.
-    #[error("Metadata record {record} cannot be read: its status does not decode")]
-    Status { record: i64 },
-}
-
 #[derive(FromRow)]
 struct MetadataRowWithId {
     id: i64,
@@ -141,7 +122,7 @@ struct WaitingRow {
 
 impl WaitingRow {
     fn decode(self, status: &BundleStatus) -> Result<Bundle, UnreadableError> {
-        decode_record(self.id, &self.bundle, Some(status.clone()))
+        decode_record(self.id, &self.bundle, status.clone())
     }
 }
 
@@ -165,31 +146,22 @@ struct PendingRow {
 
 impl MetadataRowWithId {
     fn decode(self) -> Result<Bundle, UnreadableError> {
-        decode_record(
-            self.id,
-            &self.bundle,
-            self.status_fields.into_bundle_status(),
-        )
+        let status = self.status_fields.into_bundle_status(self.id)?;
+        decode_record(self.id, &self.bundle, status)
     }
 }
 
 impl ExpiryRow {
     fn decode(self) -> Result<Bundle, UnreadableError> {
-        decode_record(
-            self.id,
-            &self.bundle,
-            self.status_fields.into_bundle_status(),
-        )
+        let status = self.status_fields.into_bundle_status(self.id)?;
+        decode_record(self.id, &self.bundle, status)
     }
 }
 
 impl PendingRow {
     fn decode(self) -> Result<Bundle, UnreadableError> {
-        decode_record(
-            self.id,
-            &self.bundle,
-            self.status_fields.into_bundle_status(),
-        )
+        let status = self.status_fields.into_bundle_status(self.id)?;
+        decode_record(self.id, &self.bundle, status)
     }
 }
 
@@ -197,11 +169,10 @@ impl PendingRow {
 fn decode_record(
     record: i64,
     bundle: &[u8],
-    status: Option<BundleStatus>,
+    status: BundleStatus,
 ) -> Result<Bundle, UnreadableError> {
     let stored = serde_json::from_slice::<StoredBundle>(bundle)
         .map_err(|source| UnreadableError::Bundle { record, source })?;
-    let status = status.ok_or(UnreadableError::Status { record })?;
     Ok(stored.into_bundle(status))
 }
 

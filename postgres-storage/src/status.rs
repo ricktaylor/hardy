@@ -1,4 +1,11 @@
+use core::fmt;
+
 use hardy_bpa::bundle::BundleStatus;
+use hardy_bpv7::{
+    creation_timestamp::CreationTimestamp,
+    dtn_time::DtnTime,
+    eid::{Eid, Error as EidError},
+};
 
 /// Mirrors the `bundle_status` postgres enum for type-safe binding and decoding.
 /// `#[derive(sqlx::Type)]` generates `Encode`/`Decode` so sqlx maps the postgres
@@ -62,44 +69,123 @@ impl StatusFields {
         }
     }
 
-    pub fn into_bundle_status(self) -> Option<BundleStatus> {
-        match self.status {
-            BundleStatusKind::New => Some(BundleStatus::New),
-            BundleStatusKind::Waiting => Some(BundleStatus::Waiting),
-            BundleStatusKind::Dispatching => Some(BundleStatus::Dispatching),
-            BundleStatusKind::ForwardPending => Some(BundleStatus::ForwardPending {
-                peer: u32::try_from(self.peer_id?).ok()?,
-                queue: u32::try_from(self.queue_id?).ok()?,
-                next_hop: self.next_hop?.parse().ok()?,
-            }),
+    /// Decodes record `record`'s status. A column the status does not use
+    /// is ignored.
+    pub fn into_bundle_status(self, record: i64) -> Result<BundleStatus, UnreadableError> {
+        let column = Column { record };
+        Ok(match self.status {
+            BundleStatusKind::New => BundleStatus::New,
+            BundleStatusKind::Waiting => BundleStatus::Waiting,
+            BundleStatusKind::Dispatching => BundleStatus::Dispatching,
+            BundleStatusKind::ForwardPending => BundleStatus::ForwardPending {
+                peer: column.u32("peer_id", self.peer_id)?,
+                queue: column.u32("queue_id", self.queue_id)?,
+                next_hop: column.eid("next_hop", self.next_hop)?,
+            },
             BundleStatusKind::AduFragment => {
-                let source: hardy_bpv7::eid::Eid = self.adu_source?.parse().ok()?;
-                let creation_time = self
-                    .adu_ts_ms
-                    .filter(|&ms| ms != 0)
-                    .and_then(|ms| u64::try_from(ms).ok())
-                    .map(hardy_bpv7::dtn_time::DtnTime::new);
-                let sequence_number = u64::try_from(self.adu_ts_seq?).ok()?;
-                let timestamp = hardy_bpv7::creation_timestamp::CreationTimestamp::from_parts(
-                    creation_time,
-                    sequence_number,
-                );
-                Some(BundleStatus::AduFragment { source, timestamp })
+                let source = column.eid("adu_source", self.adu_source)?;
+                let creation_time = match self.adu_ts_ms.filter(|&ms| ms != 0) {
+                    Some(ms) => Some(DtnTime::new(column.u64("adu_ts_ms", ms)?)),
+                    None => None,
+                };
+                let sequence_number =
+                    column.u64("adu_ts_seq", column.present("adu_ts_seq", self.adu_ts_seq)?)?;
+                BundleStatus::AduFragment {
+                    source,
+                    timestamp: CreationTimestamp::from_parts(creation_time, sequence_number),
+                }
             }
-            BundleStatusKind::WaitingForService => Some(BundleStatus::WaitingForService {
-                service: self.service_eid?.parse().ok()?,
-            }),
-            BundleStatusKind::ForwardAckPending => Some(BundleStatus::ForwardAckPending {
-                peer: u32::try_from(self.peer_id?).ok()?,
-            }),
-            BundleStatusKind::DispatchPending => Some(BundleStatus::DispatchPending),
-            BundleStatusKind::DeliverPending => Some(BundleStatus::DeliverPending {
-                service: self.service_eid?.parse().ok()?,
-            }),
-            BundleStatusKind::DeliveryAckPending => Some(BundleStatus::DeliveryAckPending {
-                service: self.service_eid?.parse().ok()?,
-            }),
-        }
+            BundleStatusKind::WaitingForService => BundleStatus::WaitingForService {
+                service: column.eid("service_eid", self.service_eid)?,
+            },
+            BundleStatusKind::ForwardAckPending => BundleStatus::ForwardAckPending {
+                peer: column.u32("peer_id", self.peer_id)?,
+            },
+            BundleStatusKind::DispatchPending => BundleStatus::DispatchPending,
+            BundleStatusKind::DeliverPending => BundleStatus::DeliverPending {
+                service: column.eid("service_eid", self.service_eid)?,
+            },
+            BundleStatusKind::DeliveryAckPending => BundleStatus::DeliveryAckPending {
+                service: column.eid("service_eid", self.service_eid)?,
+            },
+        })
+    }
+}
+
+/// A stored record that cannot be read, naming the record and what failed.
+/// A change to how a status or a bundle is stored must come with a
+/// migration, which stops an older build opening the store, so an
+/// unreadable record means the store is damaged. The call fails, changing
+/// nothing, and the record is left as it is for the operator to repair.
+#[derive(thiserror::Error)]
+pub enum UnreadableError {
+    #[error("metadata record {record} cannot be read: its stored bundle does not decode: {source}")]
+    Bundle {
+        record: i64,
+        source: serde_json::Error,
+    },
+    #[error("metadata record {record} cannot be read: its {column} is NULL")]
+    NullColumn { record: i64, column: &'static str },
+    #[error("metadata record {record} cannot be read: its {column} is {value}, out of range")]
+    OutOfRange {
+        record: i64,
+        column: &'static str,
+        value: i64,
+    },
+    #[error("metadata record {record} cannot be read: its {column} is not an EID: {source}")]
+    NotAnEid {
+        record: i64,
+        column: &'static str,
+        source: EidError,
+    },
+}
+
+// The BPA stops on a storage error with `trace_expect`, which prints the
+// error's `Debug`, so the operator reads the sentence that names the record.
+impl fmt::Debug for UnreadableError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+// A status column of record `record`.
+struct Column {
+    record: i64,
+}
+
+impl Column {
+    fn present<T>(&self, column: &'static str, value: Option<T>) -> Result<T, UnreadableError> {
+        value.ok_or(UnreadableError::NullColumn {
+            record: self.record,
+            column,
+        })
+    }
+
+    fn u32(&self, column: &'static str, value: Option<i32>) -> Result<u32, UnreadableError> {
+        let value = self.present(column, value)?;
+        u32::try_from(value).map_err(|_| UnreadableError::OutOfRange {
+            record: self.record,
+            column,
+            value: i64::from(value),
+        })
+    }
+
+    fn u64(&self, column: &'static str, value: i64) -> Result<u64, UnreadableError> {
+        u64::try_from(value).map_err(|_| UnreadableError::OutOfRange {
+            record: self.record,
+            column,
+            value,
+        })
+    }
+
+    fn eid(&self, column: &'static str, value: Option<String>) -> Result<Eid, UnreadableError> {
+        self.present(column, value)?
+            .parse()
+            .map_err(|source| UnreadableError::NotAnEid {
+                record: self.record,
+                column,
+                source,
+            })
     }
 }
 
@@ -160,5 +246,86 @@ impl TryFrom<&BundleStatus> for StatusFields {
                 ..Self::with_kind(BundleStatusKind::DeliveryAckPending)
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Each way a status fails to decode, named with its record and column.
+    #[test]
+    fn a_status_that_does_not_decode_names_the_record_and_the_column() {
+        let cases = [
+            (
+                StatusFields::with_kind(BundleStatusKind::ForwardAckPending),
+                "its peer_id is NULL",
+            ),
+            (
+                StatusFields {
+                    peer_id: Some(-1),
+                    ..StatusFields::with_kind(BundleStatusKind::ForwardAckPending)
+                },
+                "its peer_id is -1, out of range",
+            ),
+            (
+                StatusFields {
+                    adu_source: Some("ipn:1.0".into()),
+                    adu_ts_ms: Some(0),
+                    adu_ts_seq: Some(-1),
+                    ..StatusFields::with_kind(BundleStatusKind::AduFragment)
+                },
+                "its adu_ts_seq is -1, out of range",
+            ),
+            (
+                StatusFields {
+                    service_eid: Some("not an eid".into()),
+                    ..StatusFields::with_kind(BundleStatusKind::WaitingForService)
+                },
+                "its service_eid is not an EID: Parse error: not an eid\n^\n",
+            ),
+        ];
+        for (fields, cause) in cases {
+            let error = fields.into_bundle_status(7).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("metadata record 7 cannot be read: {cause}")
+            );
+            // `trace_expect` prints `Debug`: it must read as the sentence.
+            assert_eq!(format!("{error:?}"), error.to_string());
+        }
+    }
+
+    // Every status this backend writes reads back as itself.
+    #[test]
+    fn every_status_round_trips() {
+        let service: Eid = "ipn:60.3".parse().unwrap();
+        let statuses = [
+            BundleStatus::New,
+            BundleStatus::Waiting,
+            BundleStatus::ForwardPending {
+                peer: 7,
+                queue: 2,
+                next_hop: service.clone(),
+            },
+            BundleStatus::AduFragment {
+                source: "ipn:60.4".parse().unwrap(),
+                timestamp: CreationTimestamp::from_parts(Some(DtnTime::new(1234)), 5),
+            },
+            BundleStatus::Dispatching,
+            BundleStatus::WaitingForService {
+                service: service.clone(),
+            },
+            BundleStatus::ForwardAckPending { peer: 7 },
+            BundleStatus::DispatchPending,
+            BundleStatus::DeliverPending {
+                service: service.clone(),
+            },
+            BundleStatus::DeliveryAckPending { service },
+        ];
+        for status in statuses {
+            let fields = StatusFields::try_from(&status).unwrap();
+            assert_eq!(fields.into_bundle_status(7).unwrap(), status);
+        }
     }
 }
