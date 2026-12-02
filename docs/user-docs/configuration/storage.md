@@ -72,6 +72,8 @@ Recommended for production and multi-container deployments where the
 BPA container needs to be stateless. The database and tables are created
 automatically on first connection.
 
+Connection parameters are provided via the connection URL, the standard PostgreSQL (libpq) environment variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, …), or a password file; see [Environment variables](#postgresql-environment-variables).
+
 A duration string is a number and a unit, from nanoseconds to hours (`30s`, `10m`, `1h 30m`), or an ISO 8601 duration (`PT30S`). Days, weeks, months and years are refused.
 
 | Key | Valid Values | Default | Description |
@@ -93,6 +95,45 @@ storage:
     type: postgres
     database-url: "postgresql://hardy:secret@db.internal/hardy"
 ```
+
+#### PostgreSQL environment variables
+
+Any connection parameter not given in the connection URL is read from the standard PostgreSQL (libpq) environment variables, so credentials can be kept out of the configuration file and the URL. Values are used verbatim: unlike in a URL, a password containing `@`, `:`, `/` or `%` needs no percent-encoding.
+
+| Variable | Description | Default if unset |
+|----------|-------------|------------------|
+| `PGHOST` | Server host name. | A local Unix socket if one is found, otherwise `localhost` |
+| `PGHOSTADDR` | Server address; takes precedence over `PGHOST`. | - |
+| `PGPORT` | Server port. | `5432` |
+| `PGUSER` | User name. | The operating system user name |
+| `PGPASSWORD` | Password. | Read from the password file |
+| `PGPASSFILE` | Path of the password file. | `~/.pgpass` |
+| `PGDATABASE` | Database name. | The server's default (the user name) |
+| `PGSSLMODE` | TLS mode: `disable`, `allow`, `prefer`, `require`, `verify-ca` or `verify-full`. See the note below. | `prefer` |
+| `PGSSLROOTCERT` | Path of the CA certificate used to verify the server. See the note below. | - |
+| `PGSSLCERT` | Path of the client certificate. See the note below. | - |
+| `PGSSLKEY` | Path of the client private key. See the note below. | - |
+| `PGAPPNAME` | `application_name` reported to the server. | - |
+| `PGOPTIONS` | Extra options sent to the server at connection start (e.g. `-c search_path=hardy`). | - |
+
+A parameter given in the connection URL takes precedence over its environment variable. An invalid `PGPORT` or `PGSSLMODE` value is ignored and the default is used.
+
+A connection URL is still required: set it to name only what is not supplied by the environment, or to `postgresql://` to take every parameter from the environment. For example, to keep the server location in the configuration file and supply the credentials separately (e.g. from a Kubernetes Secret):
+
+```yaml
+storage:
+  metadata:
+    type: postgres
+    database-url: "postgresql://db.internal:5432/hardy"
+```
+
+```sh
+PGUSER=hardy
+PGPASSWORD=secret
+```
+
+!!! note
+    The server is currently built without TLS support for PostgreSQL connections: `sslmode` values `require`, `verify-ca` and `verify-full` fail to connect, `prefer` connects without TLS, and `PGSSLROOTCERT`, `PGSSLCERT` and `PGSSLKEY` have no effect.
 
 ## `storage.bundle` — Bundle Data Backend
 
