@@ -1,4 +1,4 @@
-use core::{ops::ControlFlow, time::Duration};
+use core::{fmt, mem::take, ops::ControlFlow, time::Duration};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -10,12 +10,39 @@ use tokio::{
     net::lookup_host,
     time::{Instant, sleep_until},
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::Config;
 
 // The least time between two dials of one static peer.
 const PEER_REDIAL_INTERVAL: Duration = Duration::from_secs(5);
+
+// The run of consecutive failed attempts to reach one static peer. A peer
+// that stays down is redialled every few seconds, so an outage is logged at
+// warn when it starts and at info when it ends, and the attempts in between
+// at debug.
+#[derive(Default)]
+struct DialFailures(u32);
+
+impl DialFailures {
+    fn report(&mut self, peer: &str, reason: impl fmt::Display) {
+        self.0 = self.0.saturating_add(1);
+        if self.0 == 1 {
+            warn!("Peer {peer} is unreachable: {reason}");
+        } else {
+            debug!("Peer {peer} is still unreachable: {reason}");
+        }
+    }
+
+    fn is_ongoing(&self) -> bool {
+        self.0 > 0
+    }
+
+    // Ends the run, returning how many attempts it held.
+    fn end(&mut self) -> u32 {
+        take(&mut self.0)
+    }
+}
 
 pub struct Tcpclv4Server {
     cla: Arc<Tcpclv4>,
@@ -100,9 +127,13 @@ impl Tcpclv4Server {
     ) {
         cancel
             .run_until_cancelled(async {
+                let mut failures = DialFailures::default();
                 loop {
                     let dialled_at = Instant::now();
-                    if Self::dial_and_hold(cla, peer).await.is_break() {
+                    if Self::dial_and_hold(cla, peer, &mut failures)
+                        .await
+                        .is_break()
+                    {
                         return;
                     }
                     sleep_until(dialled_at + redial_interval).await;
@@ -112,22 +143,34 @@ impl Tcpclv4Server {
     }
 
     // Breaks when the entity has unregistered.
-    async fn dial_and_hold(cla: &Tcpclv4, peer: &str) -> ControlFlow<()> {
+    async fn dial_and_hold(
+        cla: &Tcpclv4,
+        peer: &str,
+        failures: &mut DialFailures,
+    ) -> ControlFlow<()> {
         let addr = match lookup_host(peer).await.map(|mut addrs| addrs.next()) {
             Ok(Some(addr)) => addr,
             Ok(None) => {
-                warn!("No addresses resolved for peer {peer}");
+                failures.report(peer, "no addresses resolved");
                 return ControlFlow::Continue(());
             }
             Err(e) => {
-                warn!("Failed to resolve peer {peer}: {e}");
+                failures.report(peer, format_args!("failed to resolve: {e}"));
                 return ControlFlow::Continue(());
             }
         };
-        info!("Connecting to peer {peer} ({addr})");
+        if failures.is_ongoing() {
+            debug!("Connecting to peer {peer} ({addr})");
+        } else {
+            info!("Connecting to peer {peer} ({addr})");
+        }
         match cla.connect(&addr).await {
             Ok(()) => {
-                info!("Connected to peer {peer}");
+                match failures.end() {
+                    0 => info!("Connected to peer {peer}"),
+                    1 => info!("Connected to peer {peer} after 1 failed attempt"),
+                    n => info!("Connected to peer {peer} after {n} failed attempts"),
+                }
                 cla.disconnected(addr).await;
                 info!("No session left to peer {peer} ({addr})");
             }
@@ -135,7 +178,7 @@ impl Tcpclv4Server {
                 info!("Unregistered from the BPA: no longer dialling peer {peer}");
                 return ControlFlow::Break(());
             }
-            Err(e) => warn!("Failed to connect to peer {peer}: {e}"),
+            Err(e) => failures.report(peer, format_args!("failed to connect: {e}")),
         }
         ControlFlow::Continue(())
     }
@@ -147,6 +190,8 @@ mod tests {
     use std::{
         io::ErrorKind,
         net::{SocketAddr, TcpListener as BlockingTcpListener},
+        sync::{Mutex, OnceLock},
+        thread::{self, ThreadId},
     };
 
     use hardy_bpa::{
@@ -165,6 +210,13 @@ mod tests {
         sync::mpsc,
         task::JoinHandle,
         time::timeout,
+    };
+    use tracing::{
+        Event, Level, Metadata, Subscriber,
+        callsite::rebuild_interest_cache,
+        field::{Field, Visit},
+        span::{Attributes, Id as SpanId, Record},
+        subscriber::set_global_default,
     };
 
     use super::*;
@@ -224,15 +276,26 @@ mod tests {
         (cla, address, rx)
     }
 
-    // A TCP relay in front of `upstream`: each accepted connection is
-    // relayed until the test cuts it by dropping the relay's end, which
-    // the dialler sees as the peer going away
-    async fn relay(upstream: SocketAddr) -> (SocketAddr, mpsc::UnboundedReceiver<JoinHandle<()>>) {
+    // A TCP relay in front of `upstream`. The first `dropped` connections are
+    // closed once their contact header has arrived, so the close is a clean
+    // FIN and the dialler sees the peer hang up. Each later connection is
+    // relayed until the test cuts it by dropping the relay's end, which the
+    // dialler sees as the peer going away.
+    async fn relay(
+        upstream: SocketAddr,
+        mut dropped: usize,
+    ) -> (SocketAddr, mpsc::UnboundedReceiver<JoinHandle<()>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             while let Ok((mut inbound, _)) = listener.accept().await {
+                if dropped > 0 {
+                    dropped -= 1;
+                    let mut header = [0u8; 6];
+                    _ = inbound.read_exact(&mut header).await;
+                    continue;
+                }
                 let mut outbound = TcpStream::connect(upstream).await.unwrap();
                 _ = tx.send(tokio::spawn(async move {
                     _ = copy_bidirectional(&mut inbound, &mut outbound).await;
@@ -254,7 +317,7 @@ mod tests {
     #[tokio::test]
     async fn static_peer_is_redialled_when_its_session_ends() {
         let (peer, peer_listen, mut peer_adjacencies) = listening_entity().await;
-        let (relay_address, mut relayed) = relay(peer_listen).await;
+        let (relay_address, mut relayed) = relay(peer_listen, 0).await;
 
         let cla = Arc::new(Tcpclv4::builder().build().unwrap());
         let (tx, mut adjacencies) = mpsc::unbounded_channel();
@@ -364,5 +427,131 @@ mod tests {
             Some(ErrorKind::WouldBlock),
             "an unregistered entity dialled its static peer"
         );
+    }
+
+    // Records each event's level and message with the thread that logged it.
+    // It is the global subscriber: a thread-scoped one misses events whose
+    // callsite another test thread registered while it was being installed.
+    #[derive(Default)]
+    struct LogCapture(Mutex<Vec<(ThreadId, Level, String)>>);
+
+    impl LogCapture {
+        fn installed() -> &'static Arc<LogCapture> {
+            static CAPTURE: OnceLock<Arc<LogCapture>> = OnceLock::new();
+            CAPTURE.get_or_init(|| {
+                let capture = Arc::new(LogCapture::default());
+                set_global_default(capture.clone())
+                    .expect("no other test installs a global subscriber");
+                rebuild_interest_cache();
+                capture
+            })
+        }
+
+        // The lines this thread logged at info or above since the last call
+        fn take(&self) -> Vec<(Level, String)> {
+            let thread = thread::current().id();
+            let mut lines = self.0.lock().unwrap();
+            let (mine, others) = lines.drain(..).partition(|(t, ..)| *t == thread);
+            *lines = others;
+            mine.into_iter()
+                .filter(|(_, level, _)| *level <= Level::INFO)
+                .map(|(_, level, message)| (level, message))
+                .collect()
+        }
+    }
+
+    struct MessageVisitor(String);
+
+    impl Visit for MessageVisitor {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    impl Subscriber for LogCapture {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &Attributes<'_>) -> SpanId {
+            SpanId::from_u64(1)
+        }
+
+        fn record(&self, _span: &SpanId, _values: &Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &SpanId, _follows: &SpanId) {}
+
+        fn event(&self, event: &Event<'_>) {
+            let mut message = MessageVisitor(String::new());
+            event.record(&mut message);
+            let line = (thread::current().id(), *event.metadata().level(), message.0);
+            self.0.lock().unwrap().push(line);
+        }
+
+        fn enter(&self, _span: &SpanId) {}
+
+        fn exit(&self, _span: &SpanId) {}
+    }
+
+    // An outage is logged at warn as it starts and at info as it ends, and
+    // the redials between go to debug.
+    #[tokio::test]
+    async fn an_unreachable_static_peer_is_logged_once_per_outage() {
+        let logs = LogCapture::installed();
+        let (peer, peer_listen, _peer_adjacencies) = listening_entity().await;
+        let (relay_address, _relayed) = relay(peer_listen, 3).await;
+
+        let cla = Arc::new(Tcpclv4::builder().build().unwrap());
+        let (tx, mut adjacencies) = mpsc::unbounded_channel();
+        cla.on_register(Box::new(AddPeerSink(tx)), &[ipn(1)], None)
+            .await;
+
+        let cancel = CancellationToken::new();
+        let keep_up = tokio::spawn({
+            let (cla, cancel) = (cla.clone(), cancel.clone());
+            let peer = relay_address.to_string();
+            async move { Tcpclv4Server::connect_peer(&cla, &peer, Duration::ZERO, cancel).await }
+        });
+
+        // The fourth dial is relayed, and its session registers
+        assert_eq!(next(&mut adjacencies).await, ClaAddress::Tcp(relay_address));
+        cancel.cancel();
+        // the timeout only bounds a regression; cancellation is immediate
+        timeout(Duration::from_secs(10), keep_up)
+            .await
+            .expect("connect_peer ignored cancellation")
+            .unwrap();
+
+        // The listening peer logs too, on this thread
+        let peer_name = relay_address.to_string();
+        let lines: Vec<_> = logs
+            .take()
+            .into_iter()
+            .filter(|(_, message)| message.contains(&peer_name))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (
+                    Level::INFO,
+                    format!("Connecting to peer {relay_address} ({relay_address})")
+                ),
+                (
+                    Level::WARN,
+                    format!(
+                        "Peer {relay_address} is unreachable: failed to connect: Session error: Transport I/O failed: early eof"
+                    )
+                ),
+                (
+                    Level::INFO,
+                    format!("Connected to peer {relay_address} after 3 failed attempts")
+                ),
+            ]
+        );
+
+        cla.on_unregister().await;
+        peer.on_unregister().await;
     }
 }
