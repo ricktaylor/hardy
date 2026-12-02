@@ -229,10 +229,9 @@ impl ConnectionPool {
 
 pub struct ConnectionRegistry {
     pools: Mutex<HashMap<SocketAddr, Arc<ConnectionPool>>>,
-    // One dial at a time per remote address: concurrent forwards that find the
-    // pool busy must not race parallel dials past the capacity bound. Entries
-    // are never removed, and the map is bounded by the number of peer
-    // addresses.
+    // One dial at a time per remote address, so concurrent forwards that find
+    // the pool busy cannot dial past the capacity bound. Entries are never
+    // removed; the map is bounded by the number of peer addresses.
     dial_locks: Mutex<HashMap<SocketAddr, Arc<sync::Mutex<()>>>>,
     // Per-peer bound on transfers accepted but not yet resolved. The `Arc` held
     // by an in-flight transfer keeps its semaphore alive across eviction

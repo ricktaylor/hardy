@@ -356,7 +356,7 @@ async fn transmit(
         };
 
         // The pool is re-checked under the dial lock because the previous
-        // holder's session may already be registered.
+        // dial's session may already be registered.
         let dial_lock = context.registry.dial_lock(remote_addr);
         let _dialing = dial_lock.lock().await;
         bundle = match context
@@ -377,9 +377,8 @@ async fn transmit(
             Err(session::Error::PeerTimeout) if !context.registry.has_sessions(&remote_addr) => {}
             Err(e) => {
                 // A peer with asymmetric reachability (RFC 9174 Section 3.3)
-                // can hold a session open without accepting another. A failed
-                // dial queues on a busy session rather than leaving the forward
-                // pending.
+                // can hold a session open without accepting another, so a
+                // failed dial queues on a busy session.
                 debug!("Dial to {remote_addr} failed: {e:?}; falling back to a busy session");
                 return context
                     .registry
