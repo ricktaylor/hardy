@@ -26,8 +26,8 @@ use crate::{
     writer::{SendError, WriterHandle},
 };
 
-// A full queue stops the reader draining the socket, which the peer sees as
-// TCP backpressure.
+// When the queue is full the reader stops reading from the socket, and the peer
+// sees TCP backpressure.
 const INGEST_QUEUE_DEPTH: usize = 128;
 
 // Each pending bundle may hold `transfer_mru` bytes.
@@ -142,8 +142,9 @@ enum SendState {
     Refused(TransferRefuseReasonCode),
 }
 
-// Every XFER_ACK is queued here, not only final ones. Acks leave in segment-
-// arrival order even while a dispatch is in flight ahead of them.
+// Every XFER_ACK is queued here, not only final ones. Acks are sent in the
+// order the segments arrived, even while a dispatch ahead of them is still
+// pending.
 pub enum Ingest {
     Ack(TransferAckMessage),
     // The final ack passes responsibility for the bundle to this node and is
@@ -155,9 +156,9 @@ pub enum Ingest {
     },
 }
 
-// A fault cancels the token rather than only closing the queue: with
-// keepalives off, a session that learned of the closed queue only at its
-// next inbound segment could wait forever.
+// An error cancels the token rather than only closing the queue: with
+// keepalives off, a session that notices the closed queue only at its next
+// inbound segment would stay pending forever.
 async fn run_ingest(
     mut queue: mpsc::Receiver<Ingest>,
     sink: Arc<dyn Sink>,
@@ -217,8 +218,8 @@ async fn run_ingest(
     }
 }
 
-// A free function rather than a method: a caller selects over it while
-// borrowing other `Session` fields.
+// A free function rather than a method, so that a caller can `select!` on it
+// while other fields of `Session` are borrowed.
 async fn next_msg<R>(reader: &mut R, keepalive_interval: Option<Duration>) -> Result<Message, Error>
 where
     R: Stream<Item = Result<Message, codec::Error>> + Unpin,
@@ -393,7 +394,8 @@ where
         };
 
         let item = if end {
-            // The writer task keeps sending keepalives while this blocks.
+            // The writer task keeps sending keepalives while this call is
+            // pending.
             let permit = self
                 .dispatch_permits
                 .clone()
@@ -528,9 +530,9 @@ where
             ..Default::default()
         }));
 
-        // Inbound is polled first, and a full writer never stops the reader:
-        // two peers writing at once would otherwise deadlock. The clone keeps
-        // the permit from borrowing self.
+        // The inbound side is polled first, and a full writer never makes the
+        // reader wait; otherwise two peers writing at once would deadlock. The
+        // clone keeps the permit from borrowing `self`.
         let writer = self.writer.clone();
         while let Some(segment) = msg.take() {
             tokio::select! {
@@ -717,9 +719,9 @@ where
     async fn on_terminate(&mut self, mut msg: SessionTermMessage) {
         self.from_sink.close();
 
-        // No new outgoing transfers once the session is Ending. Dropping each
-        // queued result sender returns the bundle to the pool, which retries it
-        // on another session (RFC 9174 Section 6.1).
+        // No new outgoing transfers once the session is Ending (RFC 9174
+        // Section 6.1). Dropping each queued `oneshot::Sender` returns the
+        // bundle to the pool, which retries it on another session.
         while self.from_sink.recv().await.is_some() {}
 
         msg.message_flags.reply = true;
@@ -1109,8 +1111,8 @@ mod tests {
         assert!(writer_rx.recv().await.is_none());
     }
 
-    // A per-bundle refusal, not a teardown, ends the retransmit loop that
-    // runs while the transfer is over the MRU.
+    // A per-bundle refusal, not a session termination, ends the retransmit loop
+    // that runs while the transfer is over the MRU.
     #[tokio::test]
     async fn ingest_refusal_withholds_ack_without_teardown() {
         let (writer_tx, mut writer_rx) = mpsc::channel(16);

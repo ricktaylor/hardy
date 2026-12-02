@@ -95,7 +95,7 @@ impl Listener {
                             Ok((stream,remote_addr)) => {
                                 debug!(%remote_addr, "New TCP connection");
                                 // The contact runs on its own task, so a slow
-                                // handshake does not block the accept loop.
+                                // handshake does not delay the accept loop.
                                 let context = self.context.clone();
                                 hardy_async::spawn!(tasks, "passive_session_task", async move {
                                     context.new_contact(stream, remote_addr).await

@@ -975,7 +975,7 @@ mod tests {
         }
     }
 
-    // UT-TCP-01: Invalid message type byte returns error.
+    // UT-TCP-01: an invalid message type byte is an error.
     #[test]
     fn serdes_invalid_message_type() {
         let mut codec = MessageCodec {};
@@ -984,7 +984,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    // UT-TCP-01: an incomplete message decodes to None.
+    // UT-TCP-01: an incomplete message decodes to `None`.
     #[test]
     fn serdes_incomplete_returns_none() {
         // Two octets is one short of a SESS_TERM.

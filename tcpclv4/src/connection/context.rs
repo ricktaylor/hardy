@@ -296,7 +296,7 @@ impl ConnectionContext {
         let keepalive_duration = Self::keepalive_as_duration(keepalive_interval);
 
         // The writer runs as its own task, so keepalives continue while the
-        // session loop is blocked in `dispatch`.
+        // session loop is awaiting `dispatch`.
         let (transport_writer, transport_reader) = transport.split();
 
         let (writer_handle, writer_task) =

@@ -144,8 +144,8 @@ impl ConnectionPool {
     #[cfg_attr(feature = "instrument", instrument(skip(self, bundle)))]
     async fn try_send(&self, bundle: Bytes, on_busy: OnBusy) -> Result<TransferOutcome, Bytes> {
         // The pool can change at every await point, and the search is repeated.
-        // The cap keeps a peer whose sessions accept then fail from stalling
-        // the forward.
+        // The cap keeps a peer whose sessions accept then fail from leaving the
+        // forward pending indefinitely.
         const MAX_RETRIES: usize = 3;
         let mut retries = 0;
         loop {
@@ -216,7 +216,7 @@ impl ConnectionPool {
                     .remove(&local_addr);
             }
 
-            // Yielding lets the session tasks that return connections to the
+            // `yield_now` lets the session tasks that return connections to the
             // pool run before the retry.
             retries += 1;
             if retries >= MAX_RETRIES {

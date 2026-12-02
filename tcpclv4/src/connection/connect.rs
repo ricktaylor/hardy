@@ -51,9 +51,9 @@ impl Debug for Connector {
 impl Connector {
     #[cfg_attr(feature = "instrument", instrument)]
     pub async fn connect(self, remote_addr: &SocketAddr) -> Result<(), session::Error> {
-        // The connect is bounded because a silently dropped SYN otherwise
-        // hangs for the OS connect timeout, minutes at Linux defaults, and
-        // that stalls the forward that is dialing.
+        // `connect` runs under a timeout: a dropped SYN otherwise stays pending
+        // for the OS connect timeout, minutes at Linux defaults, and the
+        // dialing forward with it.
         let mut stream = timeout(
             self.context.contact_timeout_duration(),
             TcpStream::connect(remote_addr),
@@ -296,7 +296,7 @@ impl Connector {
         let keepalive_duration = ConnectionContext::keepalive_as_duration(keepalive_interval);
 
         // The writer runs as its own task, so keepalives continue while the
-        // session loop is blocked in `dispatch`.
+        // session loop is awaiting `dispatch`.
         let (transport_writer, transport_reader) = transport.split();
 
         let (writer_handle, writer_task) =

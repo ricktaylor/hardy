@@ -38,8 +38,8 @@ use crate::{
 struct Inner {
     sink: Arc<dyn Sink>,
     node_ids: Arc<[NodeId]>,
-    // The configured transfer MRU, clamped to the BPA's bundle size cap: a peer
-    // is never invited to send a transfer the BPA would refuse.
+    // The configured transfer MRU, clamped to the BPA's bundle size cap, so the
+    // advertised value never exceeds what the BPA accepts.
     transfer_mru: NonZeroU64,
     // Clamped to `transfer_mru`: a segment larger than any completable
     // transfer could only be answered with XFER_REFUSE.
@@ -251,8 +251,8 @@ impl Cla for Tcpclv4 {
 
         let segment_mru = self.segment_mru.min(transfer_mru);
 
-        // Registration consumes the entity's sink slot and its bound listener
-        // sockets, and succeeds exactly once.
+        // Registration takes the `Once` that holds the sink and the bound
+        // listener sockets, and succeeds exactly once.
         let mut first_registration = false;
         self.inner.call_once(|| {
             first_registration = true;
@@ -274,7 +274,7 @@ impl Cla for Tcpclv4 {
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
     async fn on_unregister(&self) {
         // Sessions are cancelled before the registry drops their channels. They
-        // exit at once rather than at their next read.
+        // complete at once rather than at their next read.
         self.session_cancel_token.cancel();
         self.registry.shutdown();
         self.tasks.shutdown().await;
@@ -304,8 +304,8 @@ impl Cla for Tcpclv4 {
 
         debug!("Forwarding bundle to TCPCLv4 peer at {remote_addr}");
 
-        // An exhausted permit semaphore holds `forward` unanswered, which is
-        // the flow control back to the BPA (docs/design.md, Deferred forward
+        // An exhausted permit semaphore keeps `forward` pending; that is the
+        // flow control back to the BPA (docs/design.md, Deferred forward
         // outcomes).
         let permits = context.registry.transfer_permits(*remote_addr);
         let permit = permits
@@ -378,7 +378,8 @@ async fn transmit(
             Err(e) => {
                 // A peer with asymmetric reachability (RFC 9174 Section 3.3)
                 // can hold a session open without accepting another. A failed
-                // dial queues on a busy session instead of stalling.
+                // dial queues on a busy session rather than leaving the forward
+                // pending.
                 debug!("Dial to {remote_addr} failed: {e:?}; falling back to a busy session");
                 return context
                     .registry
