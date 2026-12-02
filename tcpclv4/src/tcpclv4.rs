@@ -16,8 +16,6 @@ use hardy_bpv7::bundle::Id;
 
 use super::*;
 
-use crate::error::Error;
-
 /// Registration-time state from BPA.
 struct Inner {
     sink: Arc<dyn Sink>,
@@ -640,7 +638,7 @@ mod tests {
 
     async fn next_event(events: &mut tokio::sync::mpsc::UnboundedReceiver<Event>) -> Event {
         // the timeout only bounds a regression; the event follows at once
-        tokio::time::timeout(tokio::time::Duration::from_secs(10), events.recv())
+        timeout(Duration::from_secs(10), events.recv())
             .await
             .expect("no sink event")
             .expect("sink dropped")

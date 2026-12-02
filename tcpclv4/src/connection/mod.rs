@@ -2,7 +2,7 @@ pub mod connect;
 pub mod context;
 pub mod listen;
 
-use core::num::NonZeroUsize;
+use core::{num::NonZeroUsize, pin::pin};
 use std::{
     collections::{HashMap, hash_map::Entry},
     net::SocketAddr,
@@ -10,9 +10,16 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use hardy_bpa::{
+    Bytes,
+    cla::{ClaAddress, Sink, TransferOutcome},
+};
 use rand::seq::IteratorRandom;
 // tokio's is held across `.await`; std's `Mutex` never is.
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
+use tokio::{
+    sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, oneshot},
+    task::yield_now,
+};
 
 use super::*;
 
@@ -33,10 +40,7 @@ pub enum OnBusy {
     Queue,
 }
 
-pub type ConnectionTx = tokio::sync::mpsc::Sender<(
-    hardy_bpa::Bytes,
-    tokio::sync::oneshot::Sender<hardy_bpa::cla::TransferOutcome>,
-)>;
+pub type ConnectionTx = mpsc::Sender<(Bytes, oneshot::Sender<TransferOutcome>)>;
 
 pub struct Connection {
     pub tx: ConnectionTx,
@@ -57,16 +61,16 @@ struct ConnectionPoolInner {
 
 struct ConnectionPool {
     inner: Mutex<ConnectionPoolInner>,
-    sink: Arc<dyn hardy_bpa::cla::Sink>,
+    sink: Arc<dyn Sink>,
     max_idle: usize,
-    remote_addr: hardy_bpa::cla::ClaAddress,
+    remote_addr: ClaAddress,
 }
 
 impl ConnectionPool {
     fn new(
         conn: Connection,
         origin: Origin,
-        sink: Arc<dyn hardy_bpa::cla::Sink>,
+        sink: Arc<dyn Sink>,
         remote_addr: SocketAddr,
         max_idle: usize,
     ) -> Self {
@@ -81,7 +85,7 @@ impl ConnectionPool {
             }),
             sink,
             max_idle,
-            remote_addr: hardy_bpa::cla::ClaAddress::Tcp(remote_addr),
+            remote_addr: ClaAddress::Tcp(remote_addr),
         }
     }
 
@@ -201,11 +205,7 @@ impl ConnectionPool {
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip(self, bundle)))]
-    async fn try_send(
-        &self,
-        bundle: hardy_bpa::Bytes,
-        on_busy: OnBusy,
-    ) -> Result<hardy_bpa::cla::TransferOutcome, hardy_bpa::Bytes> {
+    async fn try_send(&self, bundle: Bytes, on_busy: OnBusy) -> Result<TransferOutcome, Bytes> {
         // The pool can change at every await, so the search repeats; the cap
         // stops a peer whose sessions accept and then fail from wedging the
         // forward.
@@ -222,7 +222,7 @@ impl ConnectionPool {
                 }
                 conn
             } {
-                let (tx, rx) = tokio::sync::oneshot::channel();
+                let (tx, rx) = oneshot::channel();
                 if conn.tx.send((bundle.clone(), tx)).await.is_ok() {
                     if let Ok(r) = rx.await {
                         let mut inner = self.inner.lock().trace_expect("Failed to lock mutex");
@@ -262,7 +262,7 @@ impl ConnectionPool {
                     .choose(&mut rand::rng())
                     .map(|(l, c)| (*l, c.clone()))
             } {
-                let (tx, rx) = tokio::sync::oneshot::channel();
+                let (tx, rx) = oneshot::channel();
                 if conn_tx.send((bundle.clone(), tx)).await.is_ok() {
                     if let Ok(r) = rx.await {
                         return Ok(r);
@@ -282,7 +282,7 @@ impl ConnectionPool {
             if retries >= MAX_RETRIES {
                 return Err(bundle);
             }
-            tokio::task::yield_now().await;
+            yield_now().await;
         }
     }
 }
@@ -299,7 +299,7 @@ enum NodeAdjacency {
 }
 
 pub struct ConnectionRegistry {
-    pools: Mutex<HashMap<SocketAddr, Arc<connection::ConnectionPool>>>,
+    pools: Mutex<HashMap<SocketAddr, Arc<ConnectionPool>>>,
     // Serializes membership: registration and unregistration hold it across
     // the change to `pools` and the BPA's add_peer/remove_peer, so a session
     // registering at an address whose pool is being torn down waits for the
@@ -354,7 +354,7 @@ impl ConnectionRegistry {
             // Enabled before the check, so a pool closing in between still
             // wakes this waiter
             let closed = self.pool_closed.notified();
-            let mut closed = core::pin::pin!(closed);
+            let mut closed = pin!(closed);
             closed.as_mut().enable();
             if !self.has_sessions(remote_addr) {
                 return;
@@ -405,7 +405,7 @@ impl ConnectionRegistry {
     #[cfg_attr(feature = "instrument", instrument(skip(self, sink, conn)))]
     pub async fn register_session(
         &self,
-        sink: Arc<dyn hardy_bpa::cla::Sink>,
+        sink: Arc<dyn Sink>,
         conn: Connection,
         remote_addr: SocketAddr,
         origin: Origin,
@@ -425,7 +425,7 @@ impl ConnectionRegistry {
                 pool.clone()
             }
             Entry::Vacant(e) => e
-                .insert(Arc::new(connection::ConnectionPool::new(
+                .insert(Arc::new(ConnectionPool::new(
                     conn,
                     origin,
                     sink,
@@ -574,9 +574,9 @@ impl ConnectionRegistry {
     pub async fn forward(
         &self,
         remote_addr: &SocketAddr,
-        mut bundle: hardy_bpa::Bytes,
+        mut bundle: Bytes,
         on_busy: OnBusy,
-    ) -> Result<hardy_bpa::cla::TransferOutcome, hardy_bpa::Bytes> {
+    ) -> Result<TransferOutcome, Bytes> {
         let pool = self
             .pools
             .lock()
@@ -598,16 +598,25 @@ impl ConnectionRegistry {
 
 #[cfg(test)]
 mod tests {
-    use core::fmt;
+    use core::{fmt, mem::take};
     use std::{
-        pin::pin,
         sync::OnceLock,
         thread::{self, ThreadId},
     };
 
     use futures::poll;
-    use hardy_bpa::{Bytes, async_trait, cla::TransferOutcome};
-    use tokio::sync::TryAcquireError;
+    // `cla` stays as a qualifier for its `Result` and `Error`, which would
+    // shadow std's `Result` and this crate's `Error`
+    use hardy_bpa::{
+        async_trait,
+        cla::{self, Acceptance, Segment},
+        stream::Receiver,
+    };
+    use hardy_bpv7::{bundle::Id, eid::IpnNodeId};
+    use tokio::{
+        sync::TryAcquireError,
+        time::{Duration, timeout},
+    };
     // Aliased: `Id` reads as a bundle's in this crate
     use tracing::span::Id as SpanId;
     use tracing::{
@@ -620,46 +629,36 @@ mod tests {
 
     use super::*;
 
-    type ConnectionRx = tokio::sync::mpsc::Receiver<(
-        hardy_bpa::Bytes,
-        tokio::sync::oneshot::Sender<hardy_bpa::cla::TransferOutcome>,
-    )>;
+    type ConnectionRx = mpsc::Receiver<(Bytes, oneshot::Sender<TransferOutcome>)>;
 
     struct MockSink;
 
     #[async_trait]
-    impl hardy_bpa::cla::Sink for MockSink {
+    impl Sink for MockSink {
         async fn unregister(&self) {}
 
         async fn dispatch(
             &self,
             _peer_node: Option<&NodeId>,
-            _peer_addr: Option<&hardy_bpa::cla::ClaAddress>,
-            _stream: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::cla::Segment>,
-        ) -> hardy_bpa::cla::Result<hardy_bpa::cla::Acceptance> {
-            Ok(hardy_bpa::cla::Acceptance::Accepted)
+            _peer_addr: Option<&ClaAddress>,
+            _stream: &mut dyn Receiver<Segment>,
+        ) -> cla::Result<Acceptance> {
+            Ok(Acceptance::Accepted)
         }
 
-        async fn add_peer(
-            &self,
-            _cla_addr: hardy_bpa::cla::ClaAddress,
-            _node_ids: &[NodeId],
-        ) -> hardy_bpa::cla::Result<bool> {
+        async fn add_peer(&self, _cla_addr: ClaAddress, _node_ids: &[NodeId]) -> cla::Result<bool> {
             Ok(true)
         }
 
-        async fn remove_peer(
-            &self,
-            _cla_addr: &hardy_bpa::cla::ClaAddress,
-        ) -> hardy_bpa::cla::Result<bool> {
+        async fn remove_peer(&self, _cla_addr: &ClaAddress) -> cla::Result<bool> {
             Ok(true)
         }
 
         async fn transfer_outcome(
             &self,
-            _bundle_id: &hardy_bpv7::bundle::Id,
-            _outcome: hardy_bpa::cla::TransferOutcome,
-        ) -> hardy_bpa::cla::Result<()> {
+            _bundle_id: &Id,
+            _outcome: TransferOutcome,
+        ) -> cla::Result<()> {
             Ok(())
         }
     }
@@ -671,62 +670,58 @@ mod tests {
     // for an address with `Internal`, leaving the claims as they were.
     #[derive(Default)]
     struct ClaimingSink {
-        claims: Mutex<HashMap<hardy_bpa::cla::ClaAddress, Vec<NodeId>>>,
-        hold_remove: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
-        fail_add: Mutex<Option<hardy_bpa::cla::ClaAddress>>,
-        fail_remove: Mutex<Option<hardy_bpa::cla::ClaAddress>>,
+        claims: Mutex<HashMap<ClaAddress, Vec<NodeId>>>,
+        hold_remove: Mutex<Option<oneshot::Receiver<()>>>,
+        fail_add: Mutex<Option<ClaAddress>>,
+        fail_remove: Mutex<Option<ClaAddress>>,
         calls: Mutex<Vec<Call>>,
     }
 
     // A sink call that changed the claims
     #[derive(Debug, PartialEq, Eq)]
     enum Call {
-        Add(hardy_bpa::cla::ClaAddress),
-        Remove(hardy_bpa::cla::ClaAddress),
+        Add(ClaAddress),
+        Remove(ClaAddress),
     }
 
     impl ClaimingSink {
-        fn hold_next_remove(&self) -> tokio::sync::oneshot::Sender<()> {
-            let (release_remove, held) = tokio::sync::oneshot::channel();
+        fn hold_next_remove(&self) -> oneshot::Sender<()> {
+            let (release_remove, held) = oneshot::channel();
             *self.hold_remove.lock().unwrap() = Some(held);
             release_remove
         }
 
-        fn fail_next_add(&self, cla_addr: hardy_bpa::cla::ClaAddress) {
+        fn fail_next_add(&self, cla_addr: ClaAddress) {
             *self.fail_add.lock().unwrap() = Some(cla_addr);
         }
 
-        fn fail_next_remove(&self, cla_addr: hardy_bpa::cla::ClaAddress) {
+        fn fail_next_remove(&self, cla_addr: ClaAddress) {
             *self.fail_remove.lock().unwrap() = Some(cla_addr);
         }
 
-        fn claims(&self) -> HashMap<hardy_bpa::cla::ClaAddress, Vec<NodeId>> {
+        fn claims(&self) -> HashMap<ClaAddress, Vec<NodeId>> {
             self.claims.lock().unwrap().clone()
         }
 
         fn take_calls(&self) -> Vec<Call> {
-            core::mem::take(&mut *self.calls.lock().unwrap())
+            take(&mut *self.calls.lock().unwrap())
         }
     }
 
     #[async_trait]
-    impl hardy_bpa::cla::Sink for ClaimingSink {
+    impl Sink for ClaimingSink {
         async fn unregister(&self) {}
 
         async fn dispatch(
             &self,
             _peer_node: Option<&NodeId>,
-            _peer_addr: Option<&hardy_bpa::cla::ClaAddress>,
-            _stream: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::cla::Segment>,
-        ) -> hardy_bpa::cla::Result<hardy_bpa::cla::Acceptance> {
-            Ok(hardy_bpa::cla::Acceptance::Accepted)
+            _peer_addr: Option<&ClaAddress>,
+            _stream: &mut dyn Receiver<Segment>,
+        ) -> cla::Result<Acceptance> {
+            Ok(Acceptance::Accepted)
         }
 
-        async fn add_peer(
-            &self,
-            cla_addr: hardy_bpa::cla::ClaAddress,
-            node_ids: &[NodeId],
-        ) -> hardy_bpa::cla::Result<bool> {
+        async fn add_peer(&self, cla_addr: ClaAddress, node_ids: &[NodeId]) -> cla::Result<bool> {
             if self
                 .fail_add
                 .lock()
@@ -734,7 +729,7 @@ mod tests {
                 .take_if(|a| *a == cla_addr)
                 .is_some()
             {
-                return Err(hardy_bpa::cla::Error::Internal("armed to fail".into()));
+                return Err(cla::Error::Internal("armed to fail".into()));
             }
             Ok(match self.claims.lock().unwrap().entry(cla_addr.clone()) {
                 Entry::Occupied(_) => false,
@@ -746,10 +741,7 @@ mod tests {
             })
         }
 
-        async fn remove_peer(
-            &self,
-            cla_addr: &hardy_bpa::cla::ClaAddress,
-        ) -> hardy_bpa::cla::Result<bool> {
+        async fn remove_peer(&self, cla_addr: &ClaAddress) -> cla::Result<bool> {
             let held = self.hold_remove.lock().unwrap().take();
             if let Some(held) = held {
                 _ = held.await;
@@ -761,7 +753,7 @@ mod tests {
                 .take_if(|a| a == cla_addr)
                 .is_some()
             {
-                return Err(hardy_bpa::cla::Error::Internal("armed to fail".into()));
+                return Err(cla::Error::Internal("armed to fail".into()));
             }
             let removed = self.claims.lock().unwrap().remove(cla_addr).is_some();
             if removed {
@@ -775,9 +767,9 @@ mod tests {
 
         async fn transfer_outcome(
             &self,
-            _bundle_id: &hardy_bpv7::bundle::Id,
-            _outcome: hardy_bpa::cla::TransferOutcome,
-        ) -> hardy_bpa::cla::Result<()> {
+            _bundle_id: &Id,
+            _outcome: TransferOutcome,
+        ) -> cla::Result<()> {
             Ok(())
         }
     }
@@ -787,14 +779,14 @@ mod tests {
     }
 
     fn node(n: u32) -> NodeId {
-        NodeId::Ipn(hardy_bpv7::eid::IpnNodeId {
+        NodeId::Ipn(IpnNodeId {
             allocator_id: 0,
             node_number: n,
         })
     }
 
-    fn tcp(port: u16) -> hardy_bpa::cla::ClaAddress {
-        hardy_bpa::cla::ClaAddress::Tcp(addr(port))
+    fn tcp(port: u16) -> ClaAddress {
+        ClaAddress::Tcp(addr(port))
     }
 
     fn registry() -> ConnectionRegistry {
@@ -802,7 +794,7 @@ mod tests {
     }
 
     fn conn(port: u16) -> (Connection, ConnectionRx) {
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let (tx, rx) = mpsc::channel(1);
         (
             Connection {
                 tx,
@@ -815,7 +807,7 @@ mod tests {
     fn serve_completed(mut rx: ConnectionRx) {
         tokio::spawn(async move {
             while let Some((_bundle, result)) = rx.recv().await {
-                _ = result.send(hardy_bpa::cla::TransferOutcome::Completed);
+                _ = result.send(TransferOutcome::Completed);
             }
         });
     }
@@ -832,14 +824,14 @@ mod tests {
         let pool = ConnectionPool::new(conn, Origin::Dialled, Arc::new(MockSink), addr(4556), 6);
         make_busy(&pool);
 
-        // Must signal a dial without blocking on the busy session
-        let r = tokio::time::timeout(
-            tokio::time::Duration::from_secs(1),
-            pool.try_send(hardy_bpa::Bytes::from_static(b"bundle"), OnBusy::Dial),
+        // the timeout only bounds a regression: a dial signal returns at once
+        let r = timeout(
+            Duration::from_secs(5),
+            pool.try_send(Bytes::from_static(b"bundle"), OnBusy::Dial),
         )
         .await
         .expect("try_send queued on a busy session instead of signalling a dial");
-        assert_eq!(r, Err(hardy_bpa::Bytes::from_static(b"bundle")));
+        assert_eq!(r, Err(Bytes::from_static(b"bundle")));
     }
 
     #[tokio::test]
@@ -860,9 +852,9 @@ mod tests {
             .insert(conn2.local_addr, conn2.tx);
 
         let r = pool
-            .try_send(hardy_bpa::Bytes::from_static(b"bundle"), OnBusy::Dial)
+            .try_send(Bytes::from_static(b"bundle"), OnBusy::Dial)
             .await;
-        assert_eq!(r, Ok(hardy_bpa::cla::TransferOutcome::Completed));
+        assert_eq!(r, Ok(TransferOutcome::Completed));
     }
 
     #[tokio::test]
@@ -874,9 +866,9 @@ mod tests {
         make_busy(&pool);
 
         let r = pool
-            .try_send(hardy_bpa::Bytes::from_static(b"bundle"), OnBusy::Queue)
+            .try_send(Bytes::from_static(b"bundle"), OnBusy::Queue)
             .await;
-        assert_eq!(r, Ok(hardy_bpa::cla::TransferOutcome::Completed));
+        assert_eq!(r, Ok(TransferOutcome::Completed));
     }
 
     #[tokio::test]
@@ -888,9 +880,9 @@ mod tests {
         make_busy(&pool);
 
         let r = pool
-            .try_send(hardy_bpa::Bytes::from_static(b"bundle"), OnBusy::Dial)
+            .try_send(Bytes::from_static(b"bundle"), OnBusy::Dial)
             .await;
-        assert_eq!(r, Ok(hardy_bpa::cla::TransferOutcome::Completed));
+        assert_eq!(r, Ok(TransferOutcome::Completed));
     }
 
     #[tokio::test]
@@ -903,13 +895,13 @@ mod tests {
         make_busy(&pool);
 
         // the timeout only bounds a regression: a dial signal returns at once
-        let r = tokio::time::timeout(
-            tokio::time::Duration::from_secs(5),
-            pool.try_send(hardy_bpa::Bytes::from_static(b"bundle"), OnBusy::Dial),
+        let r = timeout(
+            Duration::from_secs(5),
+            pool.try_send(Bytes::from_static(b"bundle"), OnBusy::Dial),
         )
         .await
         .expect("try_send queued on a busy session instead of signalling a dial");
-        assert_eq!(r, Err(hardy_bpa::Bytes::from_static(b"bundle")));
+        assert_eq!(r, Err(Bytes::from_static(b"bundle")));
     }
 
     #[tokio::test]
@@ -971,9 +963,9 @@ mod tests {
         // A dialable pool under capacity would hand the bundle back to be
         // dialled, not queue it
         let r = pool
-            .try_send(hardy_bpa::Bytes::from_static(b"bundle"), OnBusy::Dial)
+            .try_send(Bytes::from_static(b"bundle"), OnBusy::Dial)
             .await;
-        assert_eq!(r, Ok(hardy_bpa::cla::TransferOutcome::Completed));
+        assert_eq!(r, Ok(TransferOutcome::Completed));
     }
 
     // The new session starts a fresh pool, which then gets the adjacency.
@@ -1132,13 +1124,9 @@ mod tests {
         assert_eq!(sink.claims(), HashMap::from([(tcp(4556), vec![node(2)])]));
 
         let r = registry
-            .forward(
-                &addr(50000),
-                hardy_bpa::Bytes::from_static(b"bundle"),
-                OnBusy::Dial,
-            )
+            .forward(&addr(50000), Bytes::from_static(b"bundle"), OnBusy::Dial)
             .await;
-        assert_eq!(r, Ok(hardy_bpa::cla::TransferOutcome::Completed));
+        assert_eq!(r, Ok(TransferOutcome::Completed));
     }
 
     // The accepted pool stays withheld.
@@ -1234,9 +1222,9 @@ mod tests {
 
         let pool = ConnectionPool::new(conn, Origin::Dialled, Arc::new(MockSink), addr(4556), 6);
         let r = pool
-            .try_send(hardy_bpa::Bytes::from_static(b"bundle"), OnBusy::Dial)
+            .try_send(Bytes::from_static(b"bundle"), OnBusy::Dial)
             .await;
-        assert_eq!(r, Ok(hardy_bpa::cla::TransferOutcome::Completed));
+        assert_eq!(r, Ok(TransferOutcome::Completed));
 
         let inner = pool.inner.lock().unwrap();
         assert_eq!(inner.idle.len(), 1);
@@ -1364,7 +1352,7 @@ mod tests {
 
         sink.fail_next_add(tcp(50000));
         registry.unregister_session(&addr(4), &addr(4557)).await;
-        let error = hardy_bpa::cla::Error::Internal("armed to fail".into());
+        let error = cla::Error::Internal("armed to fail".into());
         let failed = format!(
             "Failed to add the adjacency for {n} at {}: {error}",
             tcp(50000)

@@ -1131,8 +1131,9 @@ mod tests {
     }
 
     // The final ack is held until dispatch completes, and later acks queue
-    // behind it
-    #[tokio::test]
+    // behind it. The paused clock lets the dispatch's delay end only once
+    // ingest has read every queued message.
+    #[tokio::test(start_paused = true)]
     async fn ingest_preserves_ack_order_across_dispatch() {
         let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel(16);
         let writer = writer::WriterHandle::<codec::Error>::new(writer_tx);
