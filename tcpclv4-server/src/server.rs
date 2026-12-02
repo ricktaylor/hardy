@@ -158,10 +158,13 @@ mod tests {
         bundle::Id,
         eid::{IpnNodeId, NodeId},
     };
+    use hardy_tcpclv4::ContactTimeout;
     use tokio::{
+        io::{AsyncReadExt, copy_bidirectional},
         net::{TcpListener, TcpStream},
         sync::mpsc,
         task::JoinHandle,
+        time::timeout,
     };
 
     use super::*;
@@ -232,7 +235,7 @@ mod tests {
             while let Ok((mut inbound, _)) = listener.accept().await {
                 let mut outbound = TcpStream::connect(upstream).await.unwrap();
                 _ = tx.send(tokio::spawn(async move {
-                    _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    _ = copy_bidirectional(&mut inbound, &mut outbound).await;
                 }));
             }
         });
@@ -241,7 +244,7 @@ mod tests {
 
     async fn next<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> T {
         // the timeout only bounds a regression; the event follows at once
-        tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        timeout(Duration::from_secs(10), rx.recv())
             .await
             .expect("event never arrived")
             .unwrap()
@@ -281,7 +284,7 @@ mod tests {
 
         cancel.cancel();
         // the timeout only bounds a regression; cancellation is immediate
-        tokio::time::timeout(Duration::from_secs(10), keep_up)
+        timeout(Duration::from_secs(10), keep_up)
             .await
             .expect("connect_peer ignored cancellation")
             .unwrap();
@@ -298,7 +301,7 @@ mod tests {
         let address = silent.local_addr().unwrap();
         let cla = Arc::new(
             Tcpclv4::builder()
-                .contact_timeout(hardy_tcpclv4::ContactTimeout::MAX)
+                .contact_timeout(ContactTimeout::MAX)
                 .build()
                 .unwrap(),
         );
@@ -319,15 +322,13 @@ mod tests {
         // peer will never answer it
         let (mut dialled, _) = silent.accept().await.unwrap();
         let mut header = [0u8; 6];
-        tokio::io::AsyncReadExt::read_exact(&mut dialled, &mut header)
-            .await
-            .unwrap();
+        dialled.read_exact(&mut header).await.unwrap();
         assert_eq!(&header[..4], b"dtn!");
 
         cancel.cancel();
         // the timeout only bounds a regression: correct code returns at
         // once, the regression waits out five 60-second contact timeouts
-        tokio::time::timeout(Duration::from_secs(10), keep_up)
+        timeout(Duration::from_secs(10), keep_up)
             .await
             .expect("connect_peer waited out a dial after cancellation")
             .unwrap();
@@ -347,7 +348,7 @@ mod tests {
         cla.on_unregister().await;
 
         // the timeout only bounds a regression; the first dial is refused
-        tokio::time::timeout(
+        timeout(
             Duration::from_secs(10),
             Tcpclv4Server::connect_peer(
                 &cla,

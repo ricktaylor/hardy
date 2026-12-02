@@ -2,14 +2,20 @@ pub mod connect;
 pub mod context;
 pub mod listen;
 
-use super::*;
-use rand::seq::IteratorRandom;
+use core::num::NonZeroUsize;
 use std::{
     collections::{HashMap, hash_map::Entry},
     net::SocketAddr,
     slice,
     sync::{Arc, Mutex},
 };
+
+use rand::seq::IteratorRandom;
+// tokio's lock is held across the BPA's add_peer and remove_peer and across
+// a dial; `Mutex` is std's, held only for map updates.
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
+
+use super::*;
 
 // A pool's address can be dialled only once a dialled session has reached
 // it: an accepted session's address is the peer's source port, which
@@ -146,8 +152,12 @@ impl ConnectionPool {
     }
 
     // The pool counts as advertised until the BPA has answered, so a failed
-    // withdrawal is tried again at the node's next membership change. Called
-    // under the registry's membership lock.
+    // withdrawal of a pool still in the map, an accepted pool `reconcile`
+    // withdraws, is tried again at the node's next membership change. A
+    // departing pool is already out of the map and gets no second attempt:
+    // with the sinks in this repository, its withdrawal fails only once the
+    // CLA's registration is gone, and the BPA then drops all the CLA's
+    // adjacencies. Called under the registry's membership lock.
     #[cfg_attr(feature = "instrument", instrument(skip(self), fields(addr = %self.remote_addr)))]
     async fn withdraw(&self, node: &NodeId) {
         let withdrawn = match self.sink.remove_peer(&self.remote_addr).await {
@@ -288,30 +298,30 @@ pub struct ConnectionRegistry {
     // registering at an address whose pool is being torn down waits for the
     // teardown, and an adjacency is never withdrawn while it is still being
     // added. A forward over an existing session never takes it.
-    membership: tokio::sync::Mutex<()>,
-    pool_closed: tokio::sync::Notify,
+    membership: AsyncMutex<()>,
+    pool_closed: Notify,
     // Concurrent forwards that find a pool busy coalesce on its lock instead
     // of racing dials past the capacity bound. An entry is created when the
     // first dialled session registers and never removed, so the map is
     // bounded by the addresses this entity has dialled, and an address
     // without one (an accepted pool's) is never dialled.
-    dial_locks: Mutex<HashMap<SocketAddr, Arc<tokio::sync::Mutex<()>>>>,
+    dial_locks: Mutex<HashMap<SocketAddr, Arc<AsyncMutex<()>>>>,
     // A forward holds a permit from acceptance until its outcome is reported,
     // so an exhausted semaphore withholds further verdicts: the flow control
     // back to the BPA's per-peer egress poller. Per peer, so one unreachable
     // peer's stalled dials can't starve the others. An in-flight transfer's
     // `Arc` keeps its semaphore alive after the entry is evicted.
-    transfer_permits: Mutex<HashMap<SocketAddr, Arc<tokio::sync::Semaphore>>>,
+    transfer_permits: Mutex<HashMap<SocketAddr, Arc<Semaphore>>>,
     max_idle: usize,
-    max_outstanding_transfers: core::num::NonZeroUsize,
+    max_outstanding_transfers: NonZeroUsize,
 }
 
 impl ConnectionRegistry {
-    pub fn new(max_idle: usize, max_outstanding_transfers: core::num::NonZeroUsize) -> Self {
+    pub fn new(max_idle: usize, max_outstanding_transfers: NonZeroUsize) -> Self {
         Self {
             pools: Mutex::new(HashMap::new()),
-            membership: tokio::sync::Mutex::new(()),
-            pool_closed: tokio::sync::Notify::new(),
+            membership: AsyncMutex::new(()),
+            pool_closed: Notify::new(),
             dial_locks: Mutex::new(HashMap::new()),
             transfer_permits: Mutex::new(HashMap::new()),
             max_idle,
@@ -347,7 +357,7 @@ impl ConnectionRegistry {
     // `None` for an address no dialled session has reached. Callers re-check
     // the pool once they hold the lock: the previous holder's session may
     // already be registered.
-    pub fn dial_lock(&self, remote_addr: SocketAddr) -> Option<Arc<tokio::sync::Mutex<()>>> {
+    pub fn dial_lock(&self, remote_addr: SocketAddr) -> Option<Arc<AsyncMutex<()>>> {
         self.dial_locks
             .lock()
             .trace_expect("Failed to lock mutex")
@@ -355,16 +365,12 @@ impl ConnectionRegistry {
             .cloned()
     }
 
-    pub fn transfer_permits(&self, remote_addr: SocketAddr) -> Arc<tokio::sync::Semaphore> {
+    pub fn transfer_permits(&self, remote_addr: SocketAddr) -> Arc<Semaphore> {
         self.transfer_permits
             .lock()
             .trace_expect("Failed to lock mutex")
             .entry(remote_addr)
-            .or_insert_with(|| {
-                Arc::new(tokio::sync::Semaphore::new(
-                    self.max_outstanding_transfers.get(),
-                ))
-            })
+            .or_insert_with(|| Arc::new(Semaphore::new(self.max_outstanding_transfers.get())))
             .clone()
     }
 
@@ -763,7 +769,7 @@ mod tests {
     }
 
     fn registry() -> ConnectionRegistry {
-        ConnectionRegistry::new(6, core::num::NonZeroUsize::new(16).unwrap())
+        ConnectionRegistry::new(6, NonZeroUsize::new(16).unwrap())
     }
 
     fn conn(port: u16) -> (Connection, ConnectionRx) {

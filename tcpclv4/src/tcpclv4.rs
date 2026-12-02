@@ -170,6 +170,8 @@ impl Tcpclv4 {
     /// Waits until this entity holds no session to `remote_addr`, dialled or accepted.
     ///
     /// Returns at once when there is none. An embedder that keeps a peer connected waits on this after [`connect`](Self::connect) succeeds, then dials again.
+    ///
+    /// `remote_addr` names an address, not a peer: pass the one given to `connect`. Sessions the peer opens to this entity arrive from other addresses and don't count, so a return does not mean the peer is disconnected. An address this entity never dialled returns at once, just as one whose sessions have all ended does.
     pub async fn disconnected(&self, remote_addr: SocketAddr) {
         self.registry.sessions_closed(&remote_addr).await
     }

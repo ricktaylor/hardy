@@ -1,8 +1,6 @@
-use super::*;
-
-use crate::session::{Error, Ingest, Session};
-use futures::Stream;
 use std::net::SocketAddr;
+
+use futures::Stream;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -11,6 +9,9 @@ use tokio::{
         oneshot,
     },
 };
+
+use super::*;
+use crate::session::{Error, Ingest, Session};
 
 pub struct Connector {
     pub tasks: Arc<hardy_async::TaskPool>,
