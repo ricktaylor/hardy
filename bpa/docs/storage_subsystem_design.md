@@ -76,7 +76,7 @@ The `MetadataStorage` trait manages bundle lifecycle state with indexed queries.
 
 ### Failures
 
-A backend returns every failure as an error, a record it cannot decode included (the `MetadataStorage` rustdoc's Unreadable Records section), and the failing call changes nothing. The BPA treats every storage error as fatal: a store it can no longer read or write is not one it can route around, so each call site, the reaper's and ADU reassembly's included, stops the process with `trace_expect`, which prints the error. The decision stays in the BPA, rather than in each backend, so that a backend managing several stores for redundancy can handle one member's failure itself. `start_recovery` returns nothing, and a backend that cannot mark its records panics.
+A backend returns every failure as an error, a record it cannot decode included (the `MetadataStorage` rustdoc's Unreadable Records section), and the failing call changes nothing. The BPA treats every storage error as fatal: a store it can no longer read or write is not one it can route around, so each call site, the reaper's and ADU reassembly's included, stops the process with `trace_expect`, which prints the error. The decision stays in the BPA, rather than in each backend, so that a backend managing several stores for redundancy can handle one member's failure itself. That holds for recovery too: a backend that cannot mark its records for `start_recovery` returns the error, and the BPA stops, since recovery without its marks would leave every orphan in place and say nothing.
 
 ### Streaming results via `Sender<T>`
 

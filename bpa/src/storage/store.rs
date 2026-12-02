@@ -572,7 +572,9 @@ mod tests {
             async fn tombstone(&self, _bundle_id: &Id) -> Result<()> {
                 unimplemented!()
             }
-            async fn start_recovery(&self) {}
+            async fn start_recovery(&self) -> Result<()> {
+                Ok(())
+            }
             async fn confirm_exists(
                 &self,
                 _bundle_id: &Id,

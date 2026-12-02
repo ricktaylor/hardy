@@ -224,7 +224,9 @@ mod tests {
             self.0.tombstone(bundle_id).await
         }
 
-        async fn start_recovery(&self) {}
+        async fn start_recovery(&self) -> StorageResult<()> {
+            Ok(())
+        }
 
         async fn confirm_exists(&self, bundle_id: &Id) -> StorageResult<Option<ConfirmResponse>> {
             Ok(self

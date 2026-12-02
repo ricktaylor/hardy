@@ -77,7 +77,7 @@ pub async fn meta_05_confirm_exists(store: Arc<dyn MetadataStorage>) {
     // Simulate a previous session: bundle already exists in the store
     assert!(store.insert(&bundle).await.unwrap());
 
-    store.start_recovery().await;
+    store.start_recovery().await.unwrap();
 
     let (metadata, status) = store
         .confirm_exists(bundle.id())
@@ -589,8 +589,8 @@ pub async fn meta_12_recovery(store: Arc<dyn MetadataStorage>) {
     let bundle = fixtures::bundle_with_status(forward_pending(), time::OffsetDateTime::now_utc());
     assert!(store.insert(&bundle).await.unwrap());
 
-    store.start_recovery().await;
-    store.start_recovery().await;
+    store.start_recovery().await.unwrap();
+    store.start_recovery().await.unwrap();
 
     let got = store
         .get(bundle.id())
@@ -618,7 +618,7 @@ pub async fn meta_13_remove_unconfirmed(store: Arc<dyn MetadataStorage>) {
     assert!(store.insert(&orphan).await.unwrap());
     assert!(store.insert(&confirmed).await.unwrap());
 
-    store.start_recovery().await;
+    store.start_recovery().await.unwrap();
     store
         .confirm_exists(confirmed.id())
         .await
@@ -641,7 +641,7 @@ pub async fn meta_13_remove_unconfirmed(store: Arc<dyn MetadataStorage>) {
     assert!(store.get(orphan.id()).await.unwrap().is_none());
     assert!(store.get(confirmed.id()).await.unwrap().is_some());
 
-    store.start_recovery().await;
+    store.start_recovery().await.unwrap();
     store
         .confirm_exists(confirmed.id())
         .await

@@ -84,6 +84,7 @@ Persistence across restart (META-05) is explicitly tested — the harness insert
 | **SQL-43** | **Store with a foreign history** | `migrate.rs` | 1. Record migrations 02 to 04 of an unreleased build in a store migrated with 01.<br>2. Migrate it with `upgrade`. | Refused with `MissingHistoric`, whose message says to wipe the store or run the build that wrote it. The history and the schema are unchanged. |
 | **SQL-44** | **Expiry poll over a bundle that does not decode** | `storage.rs` | As SQL-32, polled for expiry. | As SQL-32. |
 | **SQL-45** | **Expiry poll over a record with no status code** | `storage.rs` | 1. Insert a waiting record and set its status code to NULL.<br>2. Poll for expiry. | The poll fails with an error naming the record, having sent nothing: its status filter is `IS NOT`, which a NULL satisfies, so the record is not passed over. |
+| **SQL-46** | **A failure to mark the records** | `storage.rs` | 1. Insert a record.<br>2. Drop the `unconfirmed_bundles` table.<br>3. Start recovery. | `start_recovery` returns SQLite's error, naming the missing table. |
 
 ## 5. Execution
 

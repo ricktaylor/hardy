@@ -100,11 +100,12 @@ pub trait MetadataStorage: Send + Sync {
     /// bundle it finds in the bundle store, and finally calls
     /// `remove_unconfirmed()` to clean up any orphaned metadata.
     ///
-    /// A persistent backend that cannot mark its entries panics: recovery
-    /// without the marks would leave every orphan in place and say nothing.
+    /// A persistent backend that cannot mark its entries returns the error:
+    /// recovery without the marks would leave every orphan in place and say
+    /// nothing.
     ///
     /// Non-persistent backends should treat this as a no-op.
-    async fn start_recovery(&self);
+    async fn start_recovery(&self) -> Result<()>;
 
     /// Part of the startup recovery protocol. Called once per bundle after
     /// `start_recovery()` as the BPA walks the bundle store and finds data on

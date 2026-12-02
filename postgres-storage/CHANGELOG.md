@@ -22,7 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 - A record whose stored bundle or status does not decode fails every read that meets it (`get`, the polls, and recovery's `confirm_exists` and sweep) with an error naming the record and what failed, and the BPA stops. Such a record means the database is damaged, and it is left as it is for the operator to repair. `get` and the polls used to treat it as absent or skip it with a warning. `confirm_exists` left it unconfirmed, so the re-ingest of the bundle's data lost to it as a duplicate, the data was deleted, and the sweep then deleted the record without counting or reporting it.
 - The recovery sweep decodes each page inside its transaction and commits only once every record has decoded, so a failure leaves the page and its marks untouched, as does `confirm_exists` for its record's mark. The orphans of each page are reported in id order.
-- A failure to mark the records for recovery stops the BPA. It used to log an error and carry on, so the sweep found no marks and every orphan stayed in place.
+- A failure to mark the records for recovery is returned from `start_recovery`, and the BPA stops on it. It used to log an error and carry on, so the sweep found no marks and every orphan stayed in place.
 
 ## [0.2.0]
 

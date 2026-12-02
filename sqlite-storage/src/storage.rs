@@ -547,16 +547,12 @@ impl MetadataStorage for SqliteStorage {
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
-    async fn start_recovery(&self) {
-        // Recovery that cannot mark the records it is to check would end
-        // with every orphan still in place and nothing to say so.
-        self
-            .write(move |conn| {
-                conn.execute_batch("INSERT OR IGNORE INTO unconfirmed_bundles (id) SELECT id FROM bundles WHERE bundle IS NOT NULL")
-                .map_err(Into::into)
-            })
-            .await
-            .trace_expect("Failed to mark the records for recovery");
+    async fn start_recovery(&self) -> storage::Result<()> {
+        self.write(move |conn| {
+            conn.execute_batch("INSERT OR IGNORE INTO unconfirmed_bundles (id) SELECT id FROM bundles WHERE bundle IS NOT NULL")
+            .map_err(Into::into)
+        })
+        .await
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip_all,fields(bundle.id = %bundle_id)))]
@@ -896,6 +892,7 @@ mod tests {
         stream::{SendError, Sender},
     };
     use hardy_bpv7::{creation_timestamp::CreationTimestamp, dtn_time::DtnTime, eid::Eid};
+    use rusqlite::{Error as SqliteError, ErrorCode};
     use tokio::time::timeout;
 
     use super::{
@@ -1805,7 +1802,7 @@ mod tests {
         orphan.status = BundleStatus::ForwardAckPending { peer: 3 };
         assert!(storage.insert(&orphan).await.unwrap());
 
-        storage.start_recovery().await;
+        storage.start_recovery().await.unwrap();
         for bundle in &tombstoned {
             storage.tombstone(bundle.id()).await.unwrap();
         }
@@ -1840,6 +1837,34 @@ mod tests {
         )
     }
 
+    // SQL-46: a failure to mark the records comes back to the caller, which
+    // decides what it means; the marks are all or nothing.
+    #[tokio::test]
+    async fn start_recovery_returns_a_failure_to_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage =
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+        assert!(storage.insert(&make_bundle(0)).await.unwrap());
+        rusqlite::Connection::open(dir.path().join("test.db"))
+            .unwrap()
+            .execute_batch("DROP TABLE unconfirmed_bundles")
+            .unwrap();
+
+        let error = storage
+            .start_recovery()
+            .await
+            .expect_err("marking fails without its table")
+            .downcast::<SqliteError>()
+            .expect("the writer returns SQLite's own error");
+        match *error {
+            SqliteError::SqliteFailure(failure, Some(message)) => {
+                assert_eq!(failure.code, ErrorCode::Unknown);
+                assert_eq!(message, "no such table: unconfirmed_bundles");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn remove_unconfirmed_fails_on_a_status_it_cannot_read_and_changes_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -1853,7 +1878,7 @@ mod tests {
         }
         let record = damage(dir.path(), &damaged, "status_code = 99");
 
-        storage.start_recovery().await;
+        storage.start_recovery().await.unwrap();
         let sink = VecSink::new();
         assert_eq!(
             unreadable(within_timeout(storage.remove_unconfirmed(&sink)).await),
@@ -1876,7 +1901,7 @@ mod tests {
         }
         let record = damage(dir.path(), &damaged, DEADBEEF);
 
-        storage.start_recovery().await;
+        storage.start_recovery().await.unwrap();
         let sink = VecSink::new();
         assert_eq!(
             unreadable(within_timeout(storage.remove_unconfirmed(&sink)).await),
@@ -1897,7 +1922,7 @@ mod tests {
         assert!(storage.insert(&bundle).await.unwrap());
         let record = damage(dir.path(), &bundle, "status_code = 99");
 
-        storage.start_recovery().await;
+        storage.start_recovery().await.unwrap();
         assert_eq!(
             unreadable(storage.confirm_exists(bundle.id()).await),
             unknown_status_code(record, 99)
@@ -1924,7 +1949,7 @@ mod tests {
         assert!(storage.insert(&bundle).await.unwrap());
         let record = damage(dir.path(), &bundle, DEADBEEF);
 
-        storage.start_recovery().await;
+        storage.start_recovery().await.unwrap();
         assert_eq!(
             unreadable(storage.confirm_exists(bundle.id()).await),
             bundle_does_not_decode(record)
@@ -1943,7 +1968,7 @@ mod tests {
             assert!(storage.insert(bundle).await.unwrap());
         }
 
-        storage.start_recovery().await;
+        storage.start_recovery().await.unwrap();
         let sink = VecSink::new();
         within_timeout(storage.remove_unconfirmed(&sink))
             .await

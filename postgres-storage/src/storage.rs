@@ -9,7 +9,6 @@ use sqlx::{
     FromRow, PgPool,
     migrate::{Migrate, MigrateError},
 };
-use trace_err::*;
 #[cfg(feature = "instrument")]
 use tracing::instrument;
 use tracing::warn;
@@ -360,13 +359,11 @@ impl storage::MetadataStorage for PostgresStorage {
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
-    async fn start_recovery(&self) {
-        // Recovery that cannot mark the records it is to check would end
-        // with every orphan still in place and nothing to say so.
+    async fn start_recovery(&self) -> storage::Result<()> {
         sqlx::query("INSERT INTO unconfirmed (id) SELECT id FROM metadata ON CONFLICT DO NOTHING")
             .execute(&self.pool)
-            .await
-            .trace_expect("Failed to mark the records for recovery");
+            .await?;
+        Ok(())
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip_all, fields(bundle.id = %bundle_id)))]
