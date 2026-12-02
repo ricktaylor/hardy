@@ -86,7 +86,7 @@ async fn new_bpa(testname: &str) -> hardy_bpa::bpa::Bpa {
                     Some(path.clone()),
                     Some("sqlite-storage.db".to_string()),
                     true,
-                ),
+                ).unwrap(),
             ));
         }
         feature = "postgres-storage" => {

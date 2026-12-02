@@ -79,7 +79,7 @@ impl BpaServer {
                 cfg.db_dir.clone(),
                 cfg.db_name.clone(),
                 upgrade_storage,
-            )),
+            )?),
             #[cfg(feature = "postgres-storage")]
             storage::MetadataStorageConfig::Postgres(cfg) => {
                 let mut storage = PostgresStorage::builder();

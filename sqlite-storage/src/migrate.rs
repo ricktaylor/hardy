@@ -1,34 +1,8 @@
 use rusqlite::OptionalExtension;
-use thiserror::Error;
-
 #[cfg(feature = "instrument")]
 use tracing::instrument;
 
-#[derive(Error, Debug)]
-pub enum Error {
-    #[error(transparent)]
-    Sqlite(#[from] rusqlite::Error),
-
-    #[error(
-        "Database schema history does not match this build: it lacks migration '{0}'; wipe the metadata store, or run the build that wrote it"
-    )]
-    MissingHistoric(String),
-
-    #[error(
-        "Database schema history does not match this build: it has unknown migration '{0}'; wipe the metadata store, or run the build that wrote it"
-    )]
-    ExtraHistoric(String),
-
-    #[error(
-        "Database schema history does not match this build: migration '{0}' differs; wipe the metadata store, or run the build that wrote it"
-    )]
-    AlteredHistoric(String),
-
-    #[error(
-        "Database schema requires updating: open it with upgrading enabled (hardy-bpa-server's --upgrade-store)"
-    )]
-    UpdateRequired,
-}
+use crate::MigrationError;
 
 // A schema migration, embedded at build time from a file in `schemas/`.
 struct Migration {
@@ -44,7 +18,7 @@ struct Migration {
 const MIGRATIONS: &[Migration] = &include!(concat!(env!("OUT_DIR"), "/migrations.rs"));
 
 #[cfg_attr(feature = "instrument", instrument(skip(conn)))]
-pub fn migrate(conn: &mut rusqlite::Connection, upgrade: bool) -> Result<(), Error> {
+pub fn migrate(conn: &mut rusqlite::Connection, upgrade: bool) -> Result<(), MigrationError> {
     migrate_with(conn, MIGRATIONS, upgrade)
 }
 
@@ -54,7 +28,7 @@ fn migrate_with(
     conn: &mut rusqlite::Connection,
     migrations: &[Migration],
     upgrade: bool,
-) -> Result<(), Error> {
+) -> Result<(), MigrationError> {
     let trans = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)?;
 
     // Ensure we have a migrations table
@@ -110,7 +84,7 @@ fn migrate_with(
             )
             .optional()?
         {
-            Err(Error::MissingHistoric(file_name))?;
+            Err(MigrationError::MissingHistoric(file_name))?;
         }
 
         // Check for extra historic migrations
@@ -126,7 +100,7 @@ fn migrate_with(
             )
             .optional()?
         {
-            Err(Error::ExtraHistoric(file_name))?;
+            Err(MigrationError::ExtraHistoric(file_name))?;
         }
 
         // Check for altered historic migrations
@@ -142,7 +116,7 @@ fn migrate_with(
             )
             .optional()?
         {
-            Err(Error::AlteredHistoric(file_name))?;
+            Err(MigrationError::AlteredHistoric(file_name))?;
         }
 
         // Drop the temporary table
@@ -167,7 +141,7 @@ fn migrate_with(
                 trans.execute(r"INSERT INTO schema_versions (seq_no,file_name,hash,timestamp) VALUES (?1,?2,?3,datetime('now'))",(seq, file_name, hash))?;
             }
         } else {
-            Err(Error::UpdateRequired)?;
+            Err(MigrationError::UpdateRequired)?;
         }
     }
 
@@ -179,7 +153,8 @@ fn migrate_with(
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, MIGRATIONS, migrate, migrate_with};
+    use super::{MIGRATIONS, migrate, migrate_with};
+    use crate::MigrationError;
 
     fn open_memory_db() -> rusqlite::Connection {
         rusqlite::Connection::open_in_memory().unwrap()
@@ -233,7 +208,7 @@ mod tests {
         let mut conn = open_memory_db();
         let result = migrate(&mut conn, false);
         assert!(
-            matches!(result, Err(Error::UpdateRequired)),
+            matches!(result, Err(MigrationError::UpdateRequired)),
             "should return UpdateRequired when upgrade=false on fresh DB"
         );
     }
@@ -256,7 +231,7 @@ mod tests {
 
         let result = migrate(&mut conn, true);
         assert!(
-            matches!(result, Err(Error::MissingHistoric(_))),
+            matches!(result, Err(MigrationError::MissingHistoric(_))),
             "should detect missing historic migration: {result:?}"
         );
     }
@@ -276,7 +251,7 @@ mod tests {
 
         let result = migrate(&mut conn, true);
         assert!(
-            matches!(result, Err(Error::ExtraHistoric(_))),
+            matches!(result, Err(MigrationError::ExtraHistoric(_))),
             "should detect extra historic migration: {result:?}"
         );
     }
@@ -296,7 +271,7 @@ mod tests {
 
         let result = migrate(&mut conn, true);
         assert!(
-            matches!(result, Err(Error::AlteredHistoric(_))),
+            matches!(result, Err(MigrationError::AlteredHistoric(_))),
             "should detect altered historic migration: {result:?}"
         );
     }
@@ -460,7 +435,7 @@ mod tests {
 
         let error = migrate(&mut conn, true).expect_err("the history does not match");
 
-        let Error::MissingHistoric(name) = &error else {
+        let MigrationError::MissingHistoric(name) = &error else {
             panic!("expected MissingHistoric, got {error:?}");
         };
         assert_eq!(name, MIGRATIONS[1].file_name);
@@ -483,7 +458,7 @@ mod tests {
         let result = migrate(&mut conn, false);
 
         assert!(
-            matches!(result, Err(Error::UpdateRequired)),
+            matches!(result, Err(MigrationError::UpdateRequired)),
             "should require an upgrade: {result:?}"
         );
         assert_eq!(applied(&conn), before);

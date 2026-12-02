@@ -12,7 +12,7 @@ use hardy_bpa::{
     storage::{self, ConfirmResponse, MetadataStorage},
     stream::Sender,
 };
-// `eid::Error` is aliased: `Error` here is `thiserror`'s derive.
+// `eid::Error` is aliased: `Error` here is the crate's own open error.
 use hardy_bpv7::{
     bundle::Id,
     creation_timestamp::CreationTimestamp,
@@ -24,14 +24,12 @@ use rusqlite::{
     types::Value,
     vtab::array::{Array, load_module},
 };
-use thiserror::Error;
 use time::UtcOffset;
-use trace_err::*;
 #[cfg(feature = "instrument")]
 use tracing::instrument;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
-use super::{migrate::migrate, reader_pool::ReaderPool, writer::Writer};
+use super::{Error, migrate::migrate, reader_pool::ReaderPool, writer::Writer};
 
 const DEFAULT_DB_NAME: &str = "metadata.db";
 
@@ -81,23 +79,33 @@ impl SqliteStorage {
     /// directory, and `metadata.db`. If the database file does not exist it
     /// is created and `upgrade` is forced to `true`. When `upgrade` is
     /// `true`, pending schema migrations are applied.
-    pub fn new(db_dir: Option<PathBuf>, db_name: Option<String>, upgrade: bool) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] if the directory or database can't be created or
+    /// opened, the schema check refuses the store
+    /// ([`Error::Migration`]), or the writer's threads can't start.
+    pub fn new(
+        db_dir: Option<PathBuf>,
+        db_name: Option<String>,
+        upgrade: bool,
+    ) -> Result<Self, Error> {
         let db_dir = db_dir.unwrap_or_else(default_db_dir);
         let db_name = db_name.as_deref().unwrap_or(DEFAULT_DB_NAME);
 
-        create_dir_all(&db_dir).trace_expect(&format!(
-            "Failed to create metadata store directory {}",
-            db_dir.display()
-        ));
+        create_dir_all(&db_dir).map_err(|source| Error::CreateDir {
+            dir: db_dir.clone(),
+            source,
+        })?;
 
         let path = db_dir.join(db_name);
 
         info!("Using database: {}", path.display());
 
-        Self {
-            writer: Writer::new(open_write_connection(&path, upgrade), &path),
+        Ok(Self {
+            writer: Writer::new(open_write_connection(&path, upgrade)?, &path)?,
             readers: Arc::new(ReaderPool::new(path)),
-        }
+        })
     }
 
     async fn read<F, R>(&self, f: F) -> storage::Result<R>
@@ -118,7 +126,7 @@ impl SqliteStorage {
     }
 }
 
-fn open_write_connection(path: &Path, mut upgrade: bool) -> Connection {
+fn open_write_connection(path: &Path, mut upgrade: bool) -> Result<Connection, Error> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let mut connection = match Connection::open_with_flags(path, flags) {
         Err(e) if e.sqlite_error_code() == Some(ErrorCode::CannotOpen) => {
@@ -127,7 +135,10 @@ fn open_write_connection(path: &Path, mut upgrade: bool) -> Connection {
         }
         r => r,
     }
-    .trace_expect("Failed to open metadata store database");
+    .map_err(|source| Error::Open {
+        path: path.to_path_buf(),
+        source,
+    })?;
 
     // journal_mode cannot be changed inside a transaction (migrations run
     // in one), so WAL is applied here, before migrate(), not in the schema;
@@ -148,20 +159,15 @@ fn open_write_connection(path: &Path, mut upgrade: bool) -> Connection {
             PRAGMA foreign_keys = ON;
             PRAGMA optimize = 0x10002;",
         )
-        .trace_expect("Failed to prepare metadata store database");
+        .map_err(Error::Prepare)?;
 
-    load_module(&connection).trace_expect("Failed to load array module");
+    load_module(&connection).map_err(Error::ArrayModule)?;
 
     connection.set_prepared_statement_cache_capacity(WRITER_STATEMENTS);
 
-    // `Display`, not the `Debug` `trace_expect` prints: the refusal's text
-    // tells the operator what to do.
-    if let Err(e) = migrate(&mut connection, upgrade) {
-        error!("Failed to migrate metadata store database: {e}");
-        panic!("Failed to migrate metadata store database: {e}");
-    }
+    migrate(&mut connection, upgrade)?;
 
-    connection
+    Ok(connection)
 }
 
 // Status codes are stored: they are append-only, never renumbered
@@ -318,7 +324,7 @@ impl Params {
 /// migration, which stops an older build opening the store, so an
 /// unreadable record means the store is damaged. The call fails, changing
 /// nothing, and the record is left as it is for the operator to repair.
-#[derive(Error)]
+#[derive(thiserror::Error)]
 enum UnreadableError {
     #[error("metadata record {record} cannot be read: its stored bundle does not decode: {source}")]
     Bundle {
@@ -899,6 +905,7 @@ mod tests {
         PAGE_SIZE, POLL_EXPIRY_SQL, POLL_FORWARD_PENDING_SQL, POLL_PENDING_SQL, SqliteStorage,
         StoredStatus, UnreadableError, decode_stored, from_status, to_status,
     };
+    use crate::{Error, MigrationError};
 
     struct VecSink<T>(std::sync::Mutex<Vec<T>>);
 
@@ -946,7 +953,8 @@ mod tests {
     fn test_journal_mode_is_wal() {
         let dir = tempfile::tempdir().unwrap();
         let _storage =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
 
         let conn = rusqlite::Connection::open(dir.path().join("test.db")).unwrap();
         let mode: String = conn
@@ -959,7 +967,8 @@ mod tests {
     async fn test_forward_ack_pending_roundtrip_and_reset() {
         let dir = tempfile::tempdir().unwrap();
         let storage =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
 
         let mut bundle = make_bundle(1);
         bundle.status = BundleStatus::ForwardAckPending { peer: 7 };
@@ -984,7 +993,8 @@ mod tests {
     async fn test_swap_status_is_conditional() {
         let dir = tempfile::tempdir().unwrap();
         let storage =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
 
         let mut bundle = make_bundle(1);
         bundle.status = BundleStatus::ForwardAckPending { peer: 7 };
@@ -1044,7 +1054,8 @@ mod tests {
     async fn test_tombstone_if_is_conditional() {
         let dir = tempfile::tempdir().unwrap();
         let storage =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
 
         let mut bundle = make_bundle(1);
         bundle.status = BundleStatus::ForwardAckPending { peer: 7 };
@@ -1079,7 +1090,8 @@ mod tests {
     async fn test_configuration_custom_db_dir() {
         let dir = tempfile::tempdir().unwrap();
         let _store =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
 
         let db_path = dir.path().join("test.db");
         assert!(
@@ -1092,11 +1104,10 @@ mod tests {
     #[tokio::test]
     async fn test_concurrency_no_sqlite_busy() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(SqliteStorage::new(
-            Some(dir.path().to_path_buf()),
-            Some("test.db".into()),
-            true,
-        ));
+        let store = Arc::new(
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap(),
+        );
 
         let bundles: Vec<_> = (0..10).map(make_bundle).collect();
         let ids: Vec<_> = bundles.iter().map(|b| b.id().clone()).collect();
@@ -1175,7 +1186,8 @@ mod tests {
     async fn get_fails_at_a_bundle_that_does_not_decode() {
         let dir = tempfile::tempdir().unwrap();
         let store =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
 
         let bundle = make_bundle(0);
         assert!(store.insert(&bundle).await.unwrap());
@@ -1192,7 +1204,8 @@ mod tests {
     async fn get_fails_at_a_record_with_no_status_code() {
         let dir = tempfile::tempdir().unwrap();
         let store =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
 
         let bundle = make_bundle(0);
         assert!(store.insert(&bundle).await.unwrap());
@@ -1210,7 +1223,8 @@ mod tests {
     async fn poll_expiry_sends_up_to_a_status_it_cannot_read_then_fails() {
         let dir = tempfile::tempdir().unwrap();
         let store =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
 
         // The second bundle expires after the first, or with it and behind
         // it in id order, so the poll meets the first one first. Neither is
@@ -1245,7 +1259,8 @@ mod tests {
     ) -> (SqliteStorage, tempfile::TempDir, i64) {
         let dir = tempfile::tempdir().unwrap();
         let store =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
         let mut bundle = make_bundle(0);
         bundle.status = status;
         assert!(store.insert(&bundle).await.unwrap());
@@ -1273,7 +1288,8 @@ mod tests {
     async fn poll_expiry_fails_at_a_record_with_no_status_code() {
         let dir = tempfile::tempdir().unwrap();
         let store =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
         let mut bundle = make_bundle(0);
         bundle.status = BundleStatus::Waiting;
         assert!(store.insert(&bundle).await.unwrap());
@@ -1360,7 +1376,8 @@ mod tests {
     async fn poll_pending_fails_at_a_forward_pending_adjacency_that_is_not_utf8() {
         let dir = tempfile::tempdir().unwrap();
         let store =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
 
         let status = BundleStatus::ForwardPending {
             peer: 7,
@@ -1386,7 +1403,8 @@ mod tests {
     async fn test_waiting_queue_invalidation() {
         let dir = tempfile::tempdir().unwrap();
         let store =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
 
         let mut bundle = make_bundle(0);
         bundle.status = BundleStatus::Waiting;
@@ -1421,7 +1439,8 @@ mod tests {
     async fn test_dispatch_pending_round_trip_and_poll() {
         let dir = tempfile::tempdir().unwrap();
         let storage =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
 
         let mut bundle = make_bundle(1);
         bundle.status = BundleStatus::DispatchPending;
@@ -1466,7 +1485,8 @@ mod tests {
     async fn test_delivery_statuses_roundtrip_poll_and_reset() {
         let dir = tempfile::tempdir().unwrap();
         let storage =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
 
         let service: Eid = "ipn:1.7".parse().unwrap();
         let other_service: Eid = "ipn:1.8".parse().unwrap();
@@ -1546,7 +1566,8 @@ mod tests {
     fn poll_pending_plan_has_no_temp_btree() {
         let dir = tempfile::tempdir().unwrap();
         let _storage =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
 
         let conn = rusqlite::Connection::open(dir.path().join("test.db")).unwrap();
         let plan: Vec<String> = conn
@@ -1737,7 +1758,8 @@ mod tests {
     async fn test_tombstones_leave_the_secondary_indexes() {
         let dir = tempfile::tempdir().unwrap();
         let storage =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
 
         let mut live = make_bundle(1);
         live.status = BundleStatus::Waiting;
@@ -1768,7 +1790,8 @@ mod tests {
     fn poll_expiry_plan_uses_the_live_row_index() {
         let dir = tempfile::tempdir().unwrap();
         let _storage =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
 
         let conn = rusqlite::Connection::open(dir.path().join("test.db")).unwrap();
         let plan: Vec<String> = conn
@@ -1790,7 +1813,8 @@ mod tests {
     async fn remove_unconfirmed_sweeps_past_a_page_tombstoned_since_marking() {
         let dir = tempfile::tempdir().unwrap();
         let storage =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
 
         // One full page, inserted first so it holds the lowest row ids
         // and is claimed first, then one orphan behind it
@@ -1837,13 +1861,47 @@ mod tests {
         )
     }
 
+    // SQL-47: a store behind this build is refused by returning the error,
+    // with the remedy in its text, not by stopping the process.
+    #[test]
+    fn opening_a_store_behind_this_build_returns_the_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |upgrade| {
+            SqliteStorage::new(
+                Some(dir.path().to_path_buf()),
+                Some("test.db".into()),
+                upgrade,
+            )
+        };
+        drop(open(true).unwrap());
+        rusqlite::Connection::open(dir.path().join("test.db"))
+            .unwrap()
+            .execute_batch(
+                "DELETE FROM schema_versions WHERE seq_no = (SELECT max(seq_no) FROM schema_versions)",
+            )
+            .unwrap();
+
+        let Err(error) = open(false) else {
+            panic!("a store behind this build opened without upgrading");
+        };
+        assert!(matches!(
+            error,
+            Error::Migration(MigrationError::UpdateRequired)
+        ));
+        assert_eq!(
+            error.to_string(),
+            "Database schema requires updating: open it with upgrading enabled (hardy-bpa-server's --upgrade-store)"
+        );
+    }
+
     // SQL-46: a failure to mark the records comes back to the caller, which
     // decides what it means; the marks are all or nothing.
     #[tokio::test]
     async fn start_recovery_returns_a_failure_to_mark() {
         let dir = tempfile::tempdir().unwrap();
         let storage =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
         assert!(storage.insert(&make_bundle(0)).await.unwrap());
         rusqlite::Connection::open(dir.path().join("test.db"))
             .unwrap()
@@ -1869,7 +1927,8 @@ mod tests {
     async fn remove_unconfirmed_fails_on_a_status_it_cannot_read_and_changes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let storage =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
 
         let orphan = make_bundle(1);
         let damaged = make_bundle(2);
@@ -1892,7 +1951,8 @@ mod tests {
     async fn remove_unconfirmed_fails_at_a_bundle_that_does_not_decode_and_changes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let storage =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
 
         let orphan = make_bundle(1);
         let damaged = make_bundle(2);
@@ -1915,7 +1975,8 @@ mod tests {
     async fn confirm_exists_fails_on_a_status_it_cannot_read_and_keeps_the_mark() {
         let dir = tempfile::tempdir().unwrap();
         let storage =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
 
         let mut bundle = make_bundle(1);
         bundle.status = BundleStatus::ForwardAckPending { peer: 3 };
@@ -1943,7 +2004,8 @@ mod tests {
     async fn confirm_exists_fails_at_a_bundle_that_does_not_decode_and_keeps_the_mark() {
         let dir = tempfile::tempdir().unwrap();
         let storage =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
 
         let bundle = make_bundle(1);
         assert!(storage.insert(&bundle).await.unwrap());
@@ -1961,7 +2023,8 @@ mod tests {
     async fn remove_unconfirmed_reports_every_page_in_order() {
         let dir = tempfile::tempdir().unwrap();
         let storage =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
 
         let orphans: Vec<_> = (0..PAGE_SIZE as u64 + 3).map(make_bundle).collect();
         for bundle in &orphans {
@@ -1989,7 +2052,8 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let storage =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
 
         // A consumer that has gone: the poll queues every waiting record,
         // claims the first page, and stops at its first send
@@ -2046,7 +2110,8 @@ mod tests {
     async fn poll_waiting_skips_a_queued_record_that_is_no_longer_waiting() {
         let dir = tempfile::tempdir().unwrap();
         let storage =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
 
         let mut bundle = make_bundle(0);
         bundle.status = BundleStatus::Dispatching;
@@ -2074,7 +2139,8 @@ mod tests {
     fn bundles_has_only_the_live_row_indexes() {
         let dir = tempfile::tempdir().unwrap();
         let _storage =
-            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true);
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
 
         let conn = rusqlite::Connection::open(dir.path().join("test.db")).unwrap();
         let indexes: Vec<(String, bool)> = conn

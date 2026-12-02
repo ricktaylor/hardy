@@ -130,10 +130,10 @@ SQLite uses Write-Ahead Logging (WAL) mode. All writes run on a single writer th
 - `--upgrade-store` (`-u`): upgrades the database schema in place to this build's, then runs recovery. An upgrade cannot be undone, so back up the database first. Upgrading a store written by v0.2.0 removes its live records, and recovery rebuilds them from the bundle data as newly received bundles. Their statuses start again, so bundles are routed again and a service may receive a delivery it already had. A reception report is sent again for each bundle that asked for one, a bundle larger than the current `max_bundle_size` is deleted with a warning, and `bpa.restart.orphan` counts every rebuilt bundle.
 - `--recover-store` (`-r`): reconciles the metadata store with the bundle store at startup.
 
-A store whose schema is behind this build is refused at startup, before anything changes, until the node runs with `--upgrade-store`:
+A store whose schema is behind this build is refused at startup, before anything changes, until the node runs with `--upgrade-store`. The server prints the reason and exits with status 1:
 
 ```text
-Failed to migrate metadata store database: Database schema requires updating: open it with upgrading enabled (hardy-bpa-server's --upgrade-store)
+Error: Database schema requires updating: open it with upgrading enabled (hardy-bpa-server's --upgrade-store)
 ```
 
 ### PostgreSQL

@@ -150,9 +150,9 @@ Tokio's blocking pool already provides the threads, so the store keeps no reader
 
 Schema migrations follow the pattern established by Flyway: numbered SQL files applied in sequence, with checksums to detect tampering.
 
-Migration files are embedded at compile time, so there's no risk of missing migration scripts at runtime. Each migration's hash is stored in the database; if a hash doesn't match on startup, the storage refuses to open (indicating the schema was modified outside the migration system).
+Migration files are embedded at compile time, so there's no risk of missing migration scripts at runtime. Each migration's hash is stored in the database; if a hash doesn't match on startup, opening the store fails with an error (the schema was modified outside the migration system).
 
-The `upgrade` argument to `SqliteStorage::new` (hardy-bpa-server's `--upgrade-store` flag) allows administrators to control when migrations run. In production, this prevents unexpected schema changes during routine restarts. A store that is behind this build is refused without the flag, and the error names it. A store whose history does not match this build's, such as one an unreleased build migrated, is refused before anything changes, and the error says to wipe the store or run the build that wrote it. Both errors are printed as their text, not as the variant's name.
+The `upgrade` argument to `SqliteStorage::new` (hardy-bpa-server's `--upgrade-store` flag) allows administrators to control when migrations run. In production, this prevents unexpected schema changes during routine restarts. A store that is behind this build is refused without the flag, and the error names it. A store whose history does not match this build's, such as one an unreleased build migrated, is refused before anything changes, and the error says to wipe the store or run the build that wrote it. `SqliteStorage::new` returns either refusal as `Error::Migration`, like every other reason the store won't open, rather than stopping the process itself: the caller decides what a store that won't open means, and `hardy-bpa-server` prints the error's text and exits with status 1.
 
 | Migration | Change |
 |---|---|

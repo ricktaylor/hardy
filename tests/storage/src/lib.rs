@@ -80,11 +80,9 @@ pub fn memory_meta_setup() -> ((), Arc<dyn MetadataStorage>) {
 
 pub fn sqlite_meta_setup() -> (tempfile::TempDir, Arc<dyn MetadataStorage>) {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(hardy_sqlite_storage::SqliteStorage::new(
-        Some(dir.path().into()),
-        None,
-        true,
-    ));
+    let store = Arc::new(
+        hardy_sqlite_storage::SqliteStorage::new(Some(dir.path().into()), None, true).unwrap(),
+    );
     (dir, store)
 }
 
