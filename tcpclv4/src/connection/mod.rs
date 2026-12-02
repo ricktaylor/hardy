@@ -1,8 +1,3 @@
-// Connection lifecycle, grouped in one place: the shared bring-up context
-// (`context`), the active dialer (`connect`), the passive listener
-// (`listen`), and — in this file — the pooled registry of established
-// sessions.
-
 pub mod connect;
 pub mod context;
 pub mod listen;
@@ -30,13 +25,11 @@ use trace_err::*;
 use tracing::instrument;
 use tracing::{debug, warn};
 
-// What a forward should do when every pooled session is busy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OnBusy {
-    // Signal the caller to dial a new connection while the pool has capacity
     Dial,
-    // Queue on a busy session — the fallback for peers that cannot accept
-    // another connection
+    // The fallback for a peer that holds a session open but cannot accept
+    // another connection.
     Queue,
 }
 
@@ -150,14 +143,12 @@ impl ConnectionPool {
 
     #[cfg_attr(feature = "instrument", instrument(skip(self, bundle)))]
     async fn try_send(&self, bundle: Bytes, on_busy: OnBusy) -> Result<TransferOutcome, Bytes> {
-        // We repeatedly search as this function is async, so changes can happen
-        // while running. Cap the retries so a peer whose sessions repeatedly
-        // accept-then-fail (while the pool stays above max_idle) can't wedge the
-        // forward indefinitely.
+        // The pool can change at every await point, and the search is repeated.
+        // The cap keeps a peer whose sessions accept then fail from stalling
+        // the forward.
         const MAX_RETRIES: usize = 3;
         let mut retries = 0;
         loop {
-            // Try to use an idle session
             while let Some(conn) = {
                 let mut inner = self.inner.lock().trace_expect("Failed to lock mutex");
                 let conn = inner.idle.pop();
@@ -182,7 +173,6 @@ impl ConnectionPool {
                     debug!("Connection failed to transfer bundle");
                 }
 
-                // By the time we got here, conn is in a bad state
                 self.inner
                     .lock()
                     .trace_expect("Failed to lock mutex")
@@ -190,11 +180,9 @@ impl ConnectionPool {
                     .remove(&conn.local_addr);
             }
 
-            // No idle sessions: prefer dialing a new connection over queueing
-            // behind a busy session while the pool has capacity. Concurrent
-            // forwards may each signal a dial, briefly overshooting the bound;
-            // excess connections are shed after use by the idle-return check
-            // above.
+            // Concurrent forwards may each signal a dial and briefly overshoot
+            // `max_idle`. The check above, when a connection returns to idle,
+            // drops the excess.
             if on_busy == OnBusy::Dial
                 && (self.max_idle == 0 || {
                     let inner = self.inner.lock().trace_expect("Failed to lock mutex");
@@ -204,8 +192,6 @@ impl ConnectionPool {
                 return Err(bundle);
             }
 
-            // At capacity (or dialing is not an option): queue on a random
-            // active connection
             while let Some((local_addr, conn_tx)) = {
                 self.inner
                     .lock()
@@ -223,7 +209,6 @@ impl ConnectionPool {
                     debug!("Connection failed to transfer bundle");
                 }
 
-                // By the time we got here, conn is in a bad state
                 self.inner
                     .lock()
                     .trace_expect("Failed to lock mutex")
@@ -231,8 +216,8 @@ impl ConnectionPool {
                     .remove(&local_addr);
             }
 
-            // Nothing could send. Retry — bounded, and yielding so the tasks
-            // that manage the pool get a chance to run.
+            // Yielding lets the session tasks that return connections to the
+            // pool run before the retry.
             retries += 1;
             if retries >= MAX_RETRIES {
                 return Err(bundle);
@@ -244,19 +229,14 @@ impl ConnectionPool {
 
 pub struct ConnectionRegistry {
     pools: Mutex<HashMap<SocketAddr, Arc<ConnectionPool>>>,
-    // One dial at a time per remote address: concurrent forwards that find
-    // the pool busy coalesce on this lock instead of racing parallel dials
-    // past the capacity bound. Entries are never removed; the map is bounded
-    // by the deployment's peer-address cardinality.
+    // One dial at a time per remote address: concurrent forwards that find the
+    // pool busy must not race parallel dials past the capacity bound. Entries
+    // are never removed, and the map is bounded by the number of peer
+    // addresses.
     dial_locks: Mutex<HashMap<SocketAddr, Arc<sync::Mutex<()>>>>,
-    // Bounds transfers accepted but not yet resolved with an outcome, per
-    // peer: a forward holds a permit from acceptance until its outcome is
-    // reported, and an exhausted semaphore withholds further forward
-    // verdicts — the flow control back to the BPA's per-peer egress poller.
-    // Per-peer scoping keeps one unreachable peer's stalled dials from
-    // starving admission for healthy peers. Entries are evicted with the
-    // peer's session pool; the `Arc` held by any in-flight transfer keeps
-    // its semaphore (and permit accounting) alive across eviction.
+    // Per-peer bound on transfers accepted but not yet resolved. The `Arc` held
+    // by an in-flight transfer keeps its semaphore alive across eviction
+    // (docs/design.md, Deferred forward outcomes).
     transfer_permits: Mutex<HashMap<SocketAddr, Arc<Semaphore>>>,
     max_idle: usize,
     max_outstanding_transfers: NonZeroUsize,
@@ -273,7 +253,6 @@ impl ConnectionRegistry {
         }
     }
 
-    // Whether any session (idle or active) currently exists for `remote_addr`.
     pub fn has_sessions(&self, remote_addr: &SocketAddr) -> bool {
         self.pools
             .lock()
@@ -285,8 +264,6 @@ impl ConnectionRegistry {
             })
     }
 
-    // The per-address dial lock. Callers re-check the pool after acquisition:
-    // the previous holder's session may already be registered.
     pub fn dial_lock(&self, remote_addr: SocketAddr) -> Arc<sync::Mutex<()>> {
         self.dial_locks
             .lock()
@@ -296,7 +273,6 @@ impl ConnectionRegistry {
             .clone()
     }
 
-    // The per-address transfer-permit semaphore, created on first use.
     pub fn transfer_permits(&self, remote_addr: SocketAddr) -> Arc<Semaphore> {
         self.transfer_permits
             .lock()
@@ -310,13 +286,12 @@ impl ConnectionRegistry {
     pub fn shutdown(&self) {
         let mut pools = self.pools.lock().trace_expect("Failed to lock mutex");
 
-        // Count remaining idle connections before clearing
         let idle: usize = pools.values().map(|pool| pool.idle_count()).sum();
         if idle > 0 {
             metrics::gauge!("tcpclv4.pool.idle").decrement(idle as f64);
         }
 
-        // Closing tx channels causes session::run tasks to exit
+        // Dropping the pools closes their channels, which ends `Session::run`.
         pools.clear();
 
         self.transfer_permits
@@ -377,11 +352,8 @@ impl ConnectionRegistry {
             {
                 pools.remove(remote_addr);
 
-                // The peer's session pool is gone: evict its permit
-                // semaphore so the map tracks peer churn instead of growing
-                // monotonically. In-flight transfers keep the semaphore
-                // alive through their own `Arc`s, and their bundles are
-                // swept back to Waiting by the peer removal anyway.
+                // The semaphore is evicted with the pool. Otherwise the map
+                // grows without bound.
                 self.transfer_permits
                     .lock()
                     .trace_expect("Failed to lock mutex")
@@ -390,12 +362,9 @@ impl ConnectionRegistry {
         }
     }
 
-    // Forward a bundle over a pooled session for `remote_addr`.
-    //
-    // With `OnBusy::Dial`, Err(bundle) signals the caller to establish a new
-    // connection (the pool has capacity and no session is free). With
-    // `OnBusy::Queue`, busy sessions are queued on instead — the fallback for
-    // peers that hold a session open but cannot accept new connections.
+    /// `Err` returns the bundle unsent: under `OnBusy::Dial` as soon as the
+    /// pool has capacity and no session is free, under `OnBusy::Queue` only
+    /// when no session could take it.
     #[cfg_attr(feature = "instrument", instrument(skip(self, bundle)))]
     pub async fn forward(
         &self,
@@ -485,7 +454,6 @@ mod tests {
         )
     }
 
-    // A stand-in session that accepts every bundle and reports it completed
     fn serve_completed(mut rx: ConnectionRx) {
         spawn(async move {
             while let Some((_bundle, result)) = rx.recv().await {
@@ -494,7 +462,6 @@ mod tests {
         });
     }
 
-    // Move the pool's sole idle connection into the active (busy) set
     fn make_busy(pool: &ConnectionPool) {
         let mut inner = pool.inner.lock().unwrap();
         let conn = inner.idle.pop().unwrap();
@@ -507,7 +474,6 @@ mod tests {
         let pool = ConnectionPool::new(conn, Arc::new(MockSink), addr(4556), 6);
         make_busy(&pool);
 
-        // Must signal a dial without blocking on the busy session
         let r = timeout(
             Duration::from_secs(1),
             pool.try_send(Bytes::from_static(b"bundle"), OnBusy::Dial),
@@ -524,8 +490,8 @@ mod tests {
         serve_completed(rx1);
         serve_completed(rx2);
 
-        // A max_idle of 1 with two busy connections puts the pool over
-        // capacity, so the forward queues rather than dialling
+        // A `max_idle` of 1 with two busy connections puts the pool over
+        // capacity, so the forward queues rather than dialling.
         let pool = ConnectionPool::new(conn1, Arc::new(MockSink), addr(4556), 1);
         make_busy(&pool);
         pool.inner
@@ -548,7 +514,6 @@ mod tests {
         let pool = ConnectionPool::new(conn, Arc::new(MockSink), addr(4556), 6);
         make_busy(&pool);
 
-        // With dialling ruled out, the forward queues despite spare capacity
         let r = pool
             .try_send(Bytes::from_static(b"bundle"), OnBusy::Queue)
             .await;

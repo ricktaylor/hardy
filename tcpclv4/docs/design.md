@@ -182,7 +182,7 @@ Session termination follows RFC 9174 Section 6: send SESS_TERM, continue receivi
 
 Large bundles are segmented per RFC 9174 Section 5.2.2, respecting the peer's Segment MRU (maximum receive unit). Each segment receives an acknowledgement (XFER_ACK). Transfer IDs are per-session counters; if exhaustion is imminent, the session terminates with ResourceExhaustion rather than risk ID reuse.
 
-Peers may refuse transfers (XFER_REFUSE) for reasons including: already received (Completed), temporary overload (NoResources), or session ending (SessionTerminating). The implementation handles Retransmit by resending the bundle. A refusal matched to the in-flight transfer clears every outstanding acknowledgment expectation for that transfer, because RFC 9174 Section 5.2.2 forbids further XFER_ACK messages for a refused transfer — without this, stale expectations would desynchronise the strict-FIFO ack matcher.
+Peers may refuse transfers (XFER_REFUSE) for reasons including: already received (Completed), temporary overload (NoResources), or session ending (SessionTerminating). The implementation handles Retransmit by resending the bundle. A refusal matched to the in-flight transfer clears every outstanding acknowledgment expectation for that transfer, because RFC 9174 Section 5.2.4 forbids further XFER_ACK messages for a refused transfer — without this, stale expectations would desynchronise the strict-FIFO ack matcher.
 
 ## Configuration
 

@@ -19,7 +19,7 @@ use crate::{
 pub async fn terminate<T>(
     mut transport: T,
     reason_code: SessionTermReasonCode,
-    dur: Duration,
+    read_timeout: Duration,
     cancel_token: &CancellationToken,
 ) where
     T: StreamExt<Item = Result<Message, codec::Error>> + SinkExt<Message> + Unpin,
@@ -32,7 +32,6 @@ pub async fn terminate<T>(
     let mut expected_reply = msg.clone();
     expected_reply.message_flags.reply = true;
 
-    // Send the SESS_TERM message
     if transport
         .send(Message::SessionTerm(msg))
         .await
@@ -41,16 +40,17 @@ pub async fn terminate<T>(
         })
         .is_ok()
     {
-        // Read the SESS_TERM reply message with timeout
         loop {
-            match next_with_timeout(&mut transport, dur, cancel_token).await {
+            match next_with_timeout(&mut transport, read_timeout, cancel_token).await {
                 Err(e) => {
                     debug!("Failed to read next message: {e:?}");
                     break;
                 }
                 Ok(Message::SessionTerm(mut msg)) => {
                     if !msg.message_flags.reply {
-                        // Terminations pass in the night...
+                        // A SESS_TERM without REPLY crossed the one sent. It is
+                        // acknowledged anyway, although RFC 9174 Section 6.1
+                        // requires a reply only when none was sent.
                         msg.message_flags.reply = true;
                         transport
                             .send(Message::SessionTerm(msg))
@@ -68,7 +68,6 @@ pub async fn terminate<T>(
                 Ok(msg) => {
                     debug!("Unexpected message while waiting for SESS_TERM reply: {msg:?}");
 
-                    // Send a MSG_REJECT/Unexpected message
                     if let Err(e) = transport
                         .send(Message::Reject(MessageRejectMessage {
                             reason_code: MessageRejectionReasonCode::Unexpected,
@@ -92,15 +91,14 @@ pub async fn terminate<T>(
 #[cfg_attr(feature = "instrument", instrument(skip(transport, cancel_token)))]
 pub async fn next_with_timeout<T>(
     transport: &mut T,
-    dur: Duration,
+    read_timeout: Duration,
     cancel_token: &CancellationToken,
 ) -> Result<Message, session::Error>
 where
     T: StreamExt<Item = Result<Message, codec::Error>> + Unpin,
 {
-    // Read the next message with timeout
     tokio::select! {
-        r = timeout(dur, transport.next()) => match r {
+        r = timeout(read_timeout, transport.next()) => match r {
             Ok(Some(Ok(m))) => {
                 Ok(m)
             }

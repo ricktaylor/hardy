@@ -38,13 +38,11 @@ use crate::{
 struct Inner {
     sink: Arc<dyn Sink>,
     node_ids: Arc<[NodeId]>,
-    // The advertised transfer MRU: the configured value clamped to the
-    // BPA's dispatch size cap, so a peer is never invited to send a
-    // transfer the BPA would deterministically refuse.
+    // The configured transfer MRU, clamped to the BPA's bundle size cap: a peer
+    // is never invited to send a transfer the BPA would refuse.
     transfer_mru: NonZeroU64,
-    // The advertised segment MRU, clamped to the transfer MRU above: a
-    // single segment larger than any completable transfer would be an
-    // invitation the session could only answer with XFER_REFUSE.
+    // Clamped to `transfer_mru`: a segment larger than any completable
+    // transfer could only be answered with XFER_REFUSE.
     segment_mru: NonZeroU64,
 }
 
@@ -54,7 +52,6 @@ struct Inner {
 /// roles, optional TLS, keepalive, and transfer segmentation. Implements
 /// the BPA CLA trait so it can be registered with a BPA instance.
 pub struct Tcpclv4 {
-    // Builder inputs
     contact_timeout: ContactTimeout,
     keepalive_interval: KeepaliveInterval,
     listeners: Mutex<Vec<TcpListener>>,
@@ -67,15 +64,12 @@ pub struct Tcpclv4 {
     // themselves move to their tasks when the entity starts.
     listen_addresses: Vec<SocketAddr>,
 
-    // Computed at construction
     tls: Option<Arc<Tls>>,
     registry: Arc<ConnectionRegistry>,
     session_cancel_token: CancellationToken,
 
-    // Late-init from registration (single atomic)
     inner: Once<Inner>,
 
-    // Task management
     tasks: Arc<TaskPool>,
 }
 
@@ -85,9 +79,6 @@ impl Tcpclv4 {
         Tcpclv4Builder::new()
     }
 
-    // Assembles the entity from the builder's inputs and the loaded TLS
-    // material; the runtime skeleton (registry, cancellation token, task
-    // pool) is constructed here, next to the fields it initialises.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         contact_timeout: ContactTimeout,
@@ -100,8 +91,8 @@ impl Tcpclv4 {
         max_outstanding_transfers: NonZeroUsize,
         tls: Option<Arc<Tls>>,
     ) -> Self {
-        // A bound socket always has a local address; one it cannot report
-        // is left out of the Debug list rather than failing construction.
+        // A listener that cannot report its address is left out of the
+        // `Debug` list rather than failing construction.
         let listen_addresses = listeners
             .iter()
             .filter_map(|listener| listener.local_addr().ok())
@@ -153,17 +144,17 @@ impl Tcpclv4 {
     ///
     /// Retries up to 5 times on timeout before returning an error.
     pub async fn connect(&self, remote_addr: &SocketAddr) -> cla::Result<()> {
-        let ctx = self.connection_context().ok_or_else(|| {
+        let context = self.connection_context().ok_or_else(|| {
             error!("connect called before on_register!");
             cla::Error::Disconnected
         })?;
 
         for _ in 0..5 {
-            let conn = Connector {
+            let connector = Connector {
                 tasks: self.tasks.clone(),
-                ctx: ctx.clone(),
+                context: context.clone(),
             };
-            match conn.connect(remote_addr).await {
+            match connector.connect(remote_addr).await {
                 Ok(()) => return Ok(()),
                 Err(session::Error::PeerTimeout) => {}
                 Err(e) => {
@@ -194,8 +185,6 @@ impl Tcpclv4 {
         })
     }
 
-    // Registration consumes the entity's sink slot and its bound listener
-    // sockets, so it succeeds exactly once.
     fn start_listeners(&self) {
         let listeners = take(
             &mut *self
@@ -204,13 +193,13 @@ impl Tcpclv4 {
                 .trace_expect("listener mutex poisoned"),
         );
         for listener in listeners {
-            let ctx = self
+            let context = self
                 .connection_context()
                 .trace_expect("start_listeners called before registration");
 
             let acceptor = Listener {
                 connection_rate_limit: self.connection_rate_limit,
-                ctx,
+                context,
             };
             self.tasks
                 .spawn(acceptor.listen(self.tasks.clone(), listener));
@@ -218,9 +207,8 @@ impl Tcpclv4 {
     }
 }
 
-// Every builder input and whether the entity is registered; the runtime
-// state (sessions, the BPA sink) has no useful text form. TLS shows only
-// whether it is required: the material holds key bytes.
+// `Debug` shows only whether TLS is required, because the material holds key
+// bytes.
 impl Debug for Tcpclv4 {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("Tcpclv4")
@@ -250,10 +238,8 @@ impl Cla for Tcpclv4 {
         node_ids: &[NodeId],
         max_bundle_size: Option<NonZeroU64>,
     ) {
-        // The effective cap already folds this entity's declared transfer
-        // MRU (`Tcpclv4::cla_init`) with the BPA's own; the min is kept
-        // as a cheap guard against a registrar that ignored the declaration.
-        // No negotiated cap leaves the configured MRU alone.
+        // `max_bundle_size` already folds in the MRU declared by `cla_init`.
+        // The min guards against a registrar that ignored the declaration.
         let transfer_mru =
             max_bundle_size.map_or(self.transfer_mru, |cap| self.transfer_mru.min(cap));
         if transfer_mru < self.transfer_mru {
@@ -263,12 +249,10 @@ impl Cla for Tcpclv4 {
             );
         }
 
-        // A single segment can never usefully exceed the transfer it
-        // belongs to, so the advertised segment MRU folds the same way.
         let segment_mru = self.segment_mru.min(transfer_mru);
 
-        // Registration consumes the entity's sink slot and its bound
-        // listener sockets, so it succeeds exactly once
+        // Registration consumes the entity's sink slot and its bound listener
+        // sockets, and succeeds exactly once.
         let mut first_registration = false;
         self.inner.call_once(|| {
             first_registration = true;
@@ -289,23 +273,13 @@ impl Cla for Tcpclv4 {
 
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
     async fn on_unregister(&self) {
-        // Cancel sessions first so they exit promptly when channels close
+        // Sessions are cancelled before the registry drops their channels. They
+        // exit at once rather than at their next read.
         self.session_cancel_token.cancel();
-
-        // Shutdown all pooled connections (drops tx senders)
         self.registry.shutdown();
-
-        // Wait for all session tasks to complete
         self.tasks.shutdown().await;
     }
 
-    // INTERIM BUFFERING: the transfer is resolved out-of-band by a spawned
-    // task that retries across pooled connections, so the whole bundle is
-    // assembled in memory via `stream::buffer_stream` before the offer is
-    // answered. This is a deliberate stepping stone toward the full
-    // streaming pipeline (a native implementation would stream segments
-    // straight into XFER_SEGMENT frames, sized from `total_len`); see
-    // bpa/docs/streaming_pipeline_design.md.
     #[cfg_attr(feature = "instrument", instrument(skip(self, stream)))]
     async fn forward(
         &self,
@@ -315,7 +289,7 @@ impl Cla for Tcpclv4 {
         total_len: u64,
         stream: &mut dyn Receiver<cla::Segment>,
     ) -> cla::Result<ForwardBundleResult> {
-        let ctx = self.connection_context().ok_or_else(|| {
+        let context = self.connection_context().ok_or_else(|| {
             error!("forward called before on_register!");
             cla::Error::Disconnected
         })?;
@@ -324,18 +298,16 @@ impl Cla for Tcpclv4 {
             return Ok(ForwardBundleResult::NoNeighbour);
         };
 
+        // The bundle is buffered whole because a spawned task retries it across
+        // pooled connections (bpa/docs/streaming_pipeline_design.md).
         let bundle = buffer_stream(stream, total_len).await?;
 
         debug!("Forwarding bundle to TCPCLv4 peer at {remote_addr}");
 
-        // Take ownership of the transfer and resolve it out-of-band: the
-        // session-side transmit-and-acknowledge cycle costs at least one
-        // round trip, and answering the offer first keeps the BPA's egress
-        // flowing while transfers overlap across pooled connections. The
-        // permit bounds accepted-but-unresolved transfers per peer; awaiting
-        // it withholds the verdict, which is the flow control back to the
-        // BPA.
-        let permits = ctx.registry.transfer_permits(*remote_addr);
+        // An exhausted permit semaphore holds `forward` unanswered, which is
+        // the flow control back to the BPA (docs/design.md, Deferred forward
+        // outcomes).
+        let permits = context.registry.transfer_permits(*remote_addr);
         let permit = permits
             .acquire_owned()
             .await
@@ -347,8 +319,8 @@ impl Cla for Tcpclv4 {
         self.tasks.spawn(async move {
             let _permit = permit;
 
-            let outcome = transmit(tasks, &ctx, remote_addr, bundle).await;
-            if let Err(e) = ctx.sink.transfer_outcome(&bundle_id, outcome).await {
+            let outcome = transmit(tasks, &context, remote_addr, bundle).await;
+            if let Err(e) = context.sink.transfer_outcome(&bundle_id, outcome).await {
                 debug!("Failed to report transfer outcome: {e}");
             }
         });
@@ -357,23 +329,18 @@ impl Cla for Tcpclv4 {
     }
 }
 
-// Peers can close at random times, so a transfer is retried this many
-// times before falling back to a last try on a busy session.
+// Peers can close at any time. A transfer is retried this many times before a
+// last try on a busy session.
 const DIAL_ATTEMPTS: usize = 5;
 
-// Transmit a bundle to `remote_addr` over a pooled session, dialing new
-// connections as the pool allows, and return the terminal outcome of the
-// transfer: `Completed` only once the peer has fully acknowledged it.
 async fn transmit(
     tasks: Arc<TaskPool>,
-    ctx: &ConnectionContext,
+    context: &ConnectionContext,
     remote_addr: SocketAddr,
     mut bundle: Bytes,
 ) -> TransferOutcome {
     for _ in 0..DIAL_ATTEMPTS {
-        // Use a pooled session, dialing a new connection when the
-        // pool has capacity and no session is free
-        bundle = match ctx
+        bundle = match context
             .registry
             .forward(&remote_addr, bundle, OnBusy::Dial)
             .await
@@ -388,13 +355,11 @@ async fn transmit(
             }
         };
 
-        // One dial at a time per peer: concurrent forwards coalesce here
-        // rather than racing parallel dials, and the pool is re-checked
-        // under the lock — the previous holder's session may already be
-        // registered
-        let dial_lock = ctx.registry.dial_lock(remote_addr);
+        // The pool is re-checked under the dial lock because the previous
+        // holder's session may already be registered.
+        let dial_lock = context.registry.dial_lock(remote_addr);
         let _dialing = dial_lock.lock().await;
-        bundle = match ctx
+        bundle = match context
             .registry
             .forward(&remote_addr, bundle, OnBusy::Dial)
             .await
@@ -403,25 +368,19 @@ async fn transmit(
             Err(bundle) => bundle,
         };
 
-        // Do a new active connect
-        let conn = Connector {
+        let connector = Connector {
             tasks: tasks.clone(),
-            ctx: ctx.clone(),
+            context: context.clone(),
         };
-        match conn.connect(&remote_addr).await {
+        match connector.connect(&remote_addr).await {
             Ok(()) => {}
-            Err(session::Error::PeerTimeout) if !ctx.registry.has_sessions(&remote_addr) => {
-                // Nothing to fall back to: keep dialing
-            }
+            Err(session::Error::PeerTimeout) if !context.registry.has_sessions(&remote_addr) => {}
             Err(e) => {
-                // The dial failed but a session may be up: fall back to
-                // queueing on it rather than stalling the forward behind
-                // further dial attempts. Silently dropped SYNs (dial
-                // timeout) are the norm for firewalled peers with
-                // asymmetric reachability that hold a session open without
-                // being able to accept another.
+                // A peer with asymmetric reachability (RFC 9174 Section 3.3)
+                // can hold a session open without accepting another. A failed
+                // dial queues on a busy session instead of stalling.
                 debug!("Dial to {remote_addr} failed: {e:?}; falling back to a busy session");
-                return ctx
+                return context
                     .registry
                     .forward(&remote_addr, bundle, OnBusy::Queue)
                     .await
@@ -430,9 +389,8 @@ async fn transmit(
         }
     }
 
-    // Repeated dial timeouts: last try on a busy session before
-    // giving up on the transfer
-    ctx.registry
+    context
+        .registry
         .forward(&remote_addr, bundle, OnBusy::Queue)
         .await
         .unwrap_or(TransferOutcome::Failed)
@@ -474,9 +432,6 @@ mod tests {
         }
     }
 
-    // The transfer MRU sessions advertise is the configured value folded
-    // with the cap negotiated at registration: a smaller negotiated cap
-    // clamps it, a larger or absent one leaves it alone.
     #[tokio::test]
     async fn registration_folds_transfer_mru_with_negotiated_cap() {
         let configured = NonZeroU64::new(1024 * 1024).unwrap();
@@ -497,17 +452,12 @@ mod tests {
         assert_eq!(cla.inner.get().unwrap().transfer_mru, configured);
     }
 
-    // The segment MRU sessions advertise is clamped to the folded transfer
-    // MRU: a SESS_INIT never invites a single segment larger than any
-    // completable transfer.
     #[tokio::test]
     async fn registration_clamps_segment_mru_to_folded_transfer_mru() {
         let segment = NonZeroU64::new(16 * 1024).unwrap();
         let transfer = NonZeroU64::new(1024 * 1024).unwrap();
         let below_segment = NonZeroU64::new(segment.get() / 2).unwrap();
 
-        // A negotiated cap below the segment MRU drags the segment MRU
-        // down along with the transfer MRU.
         let cla = Tcpclv4::builder()
             .segment_mru(segment)
             .transfer_mru(transfer)
@@ -519,7 +469,6 @@ mod tests {
         assert_eq!(inner.transfer_mru, below_segment);
         assert_eq!(inner.segment_mru, below_segment);
 
-        // A transfer MRU above the segment MRU leaves it alone.
         let cla = Tcpclv4::builder()
             .segment_mru(segment)
             .transfer_mru(transfer)
@@ -529,8 +478,8 @@ mod tests {
         assert_eq!(cla.inner.get().unwrap().segment_mru, segment);
     }
 
-    // RFC 9174 Section 2.1: an entity may support zero or more passive
-    // listening elements, each bound during build().
+    // An entity may support zero or more passive listening elements, each bound
+    // during build() (RFC 9174 Section 2.1).
     #[test]
     fn listen_adds_bound_passive_listening_elements() {
         let cla = Tcpclv4::builder()
@@ -551,8 +500,6 @@ mod tests {
         }
     }
 
-    // A socket that cannot be bound fails the build instead of a
-    // background accept task.
     #[test]
     fn bind_failures_surface_at_build() {
         let occupied = TcpListener::bind("[::1]:0").unwrap();
@@ -563,8 +510,7 @@ mod tests {
         assert!(matches!(err, error::Error::BindListener { .. }));
     }
 
-    // Requiring TLS without an identity leaves listeners nothing they
-    // could serve, rejected before any socket is bound.
+    // A listener under required TLS has nothing to serve without an identity.
     #[test]
     fn required_tls_listeners_need_an_identity() {
         let Err(err) = Tcpclv4::builder()
@@ -588,8 +534,8 @@ mod tests {
         assert!(cla.keepalive_interval.is_disabled());
     }
 
-    // RFC 9174 Section 4.7: the negotiated keepalive is the minimum of
-    // the two proposals; disabled from either side wins.
+    // The negotiated keepalive is the minimum of the two proposals, and
+    // disabled from either side wins (RFC 9174 Section 4.7).
     #[test]
     fn keepalive_negotiation_is_a_minimum_where_disabled_wins() {
         assert_eq!(KeepaliveInterval::new(30).negotiate(60).get(), 30);
@@ -599,7 +545,7 @@ mod tests {
         assert!(KeepaliveInterval::new(60).negotiate(0).is_disabled());
     }
 
-    // The insecure stage needs no files, so the Required policy is
+    // The insecure stage needs no files, which makes the Required policy
     // observable without touching disk.
     #[test]
     fn required_material_lands_as_the_required_policy() {

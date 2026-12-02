@@ -26,24 +26,20 @@ pub enum SendError<E> {
     Transport(E),
 }
 
-// Commands sent to the session writer task.
 pub enum WriteCommand<E> {
-    // Send a message, flush, and report the result.
+    /// The message is flushed before the result is reported.
     Send {
         msg: Message,
         result: oneshot::Sender<Result<(), E>>,
     },
-    // Queue a message for transmission without waiting for completion. The
-    // writer flushes once its command queue runs dry; a write failure closes
-    // the writer, which later commands observe as a closed channel.
+    /// Not flushed until the command queue runs dry. A failed write closes the
+    /// writer, which later commands observe as a closed channel.
     Feed {
         msg: Message,
     },
-    // Close the writer.
     Close,
 }
 
-// Handle for sending commands to the writer task.
 pub struct WriterHandle<E> {
     tx: mpsc::Sender<WriteCommand<E>>,
 }
@@ -56,12 +52,9 @@ impl<E> Clone for WriterHandle<E> {
     }
 }
 
-// Reserved space for feeding a single message, obtained via
-// [WriterHandle::reserve].
 pub struct FeedPermit<'a, E>(mpsc::Permit<'a, WriteCommand<E>>);
 
 impl<E> FeedPermit<'_, E> {
-    // Queue the message on the reserved slot. Never blocks.
     pub fn feed(self, msg: Message) {
         self.0.send(WriteCommand::Feed { msg });
     }
@@ -72,7 +65,6 @@ impl<E> WriterHandle<E> {
         Self { tx }
     }
 
-    // Send a message, wait for it to be written and flushed.
     pub async fn send(&self, msg: Message) -> Result<(), SendError<E>> {
         let (result_tx, result_rx) = oneshot::channel();
         if self
@@ -87,42 +79,25 @@ impl<E> WriterHandle<E> {
             return Err(SendError::Closed);
         }
         match result_rx.await {
-            // The writer died before reporting
             Err(_) => Err(SendError::Closed),
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(SendError::Transport(e)),
         }
     }
 
-    // Queue a message without waiting for the write to complete. Write errors
-    // surface as a closed writer on a later command.
-    // Returns false if the writer has closed.
     pub async fn feed(&self, msg: Message) -> bool {
         self.tx.send(WriteCommand::Feed { msg }).await.is_ok()
     }
 
-    // Reserve space for one message, waiting until the writer has room.
-    // Returns None if the writer has closed.
-    //
-    // Reservation is cancel-safe and the returned permit queues its message
-    // without blocking, so a caller can reserve inside a select that
-    // concurrently processes inbound messages.
     pub async fn reserve(&self) -> Option<FeedPermit<'_, E>> {
         self.tx.reserve().await.ok().map(FeedPermit)
     }
 
-    // Request the writer to close.
     pub async fn close(&self) {
         _ = self.tx.send(WriteCommand::Close).await;
     }
 }
 
-// Session writer that handles keepalives independently of the main session
-// loop.
-//
-// This runs in its own task so that keepalives are sent even when the session
-// is busy elsewhere, and so the session can apply backpressure at the command
-// channel rather than blocking on transport writes.
 pub struct SessionWriter<W>
 where
     W: Sink<Message> + Unpin,
@@ -152,22 +127,13 @@ where
         }
     }
 
-    // Run the writer task.
-    //
-    // This task handles:
-    // 1. Sending messages from the session and ingest tasks
-    // 2. Flushing when the command queue runs dry, so consecutive Feeds
-    //    stream into the transport without intermediate flushes
-    // 3. Sending keepalives when idle
     pub async fn run(mut self) {
         let mut last_sent = Instant::now();
         let mut needs_flush = false;
 
         loop {
-            // Drain any queued commands before flushing fed messages. The
-            // drain checks cancellation itself: under sustained feeds it
-            // never reaches the select below, and every socket write inside
-            // handle_command is raced against the token.
+            // The drain checks cancellation itself because under sustained
+            // feeds the select below is never reached.
             if needs_flush {
                 if self.cancel_token.is_cancelled() {
                     debug!("Writer cancelled");
@@ -204,12 +170,9 @@ where
                 continue;
             }
 
-            // Calculate time until next keepalive
             let keepalive_sleep = if let Some(interval) = self.keepalive_interval {
                 let elapsed = last_sent.elapsed();
                 if elapsed >= interval {
-                    // Send keepalive immediately, raced against cancellation
-                    // like every other socket write
                     let cancel_token = self.cancel_token.clone();
                     let sent = tokio::select! {
                         biased;
@@ -234,13 +197,11 @@ where
             tokio::select! {
                 biased;
 
-                // Cancellation
                 _ = self.cancel_token.cancelled() => {
                     debug!("Writer cancelled");
                     break;
                 }
 
-                // Commands from session (prioritized over keepalive)
                 cmd = self.from_session.recv() => {
                     let Some(cmd) = cmd else {
                         debug!("Writer command channel closed");
@@ -251,7 +212,6 @@ where
                     }
                 }
 
-                // Keepalive timeout (only triggers when idle)
                 _ = async {
                     if let Some(sleep_duration) = keepalive_sleep {
                         sleep(sleep_duration).await
@@ -277,9 +237,8 @@ where
             }
         }
 
-        // Best-effort close, flushing anything still buffered. A failure here
-        // drops fed-but-unflushed messages; safety holds via retransmission,
-        // but leave the breadcrumb for whoever debugs the peer's retry.
+        // A failed close loses fed-but-unflushed messages. Retransmission
+        // covers the loss, so it is only logged.
         if self.writer.close().await.is_err() {
             debug!("Failed to close writer transport; unflushed messages dropped");
         }
@@ -295,28 +254,27 @@ where
         match cmd {
             WriteCommand::Send { msg, result } => {
                 let msg_type = msg.message_type();
-                let r = tokio::select! {
+                let sent = tokio::select! {
                     biased;
                     _ = cancel_token.cancelled() => {
                         debug!("Writer cancelled");
-                        // Dropping the result reports Closed to the caller
+                        // Dropping `result` reports `Closed` to the caller.
                         drop(result);
                         return ControlFlow::Break(());
                     }
                     r = self.writer.send(msg) => r,
                 };
-                // After a failed transport write the sink is almost certainly
-                // dead: close, like the Feed path, rather than feeding frames
-                // into a broken sink
-                let failed = r.is_err();
+                // A failed write leaves the sink unusable. The writer closes as
+                // it does after a failed feed.
+                let failed = sent.is_err();
                 if failed {
                     debug!("Failed to send {msg_type:?}, closing writer");
                 } else {
                     *last_sent = Instant::now();
-                    // SinkExt::send flushes
+                    // `SinkExt::send` flushes.
                     *needs_flush = false;
                 }
-                _ = result.send(r);
+                _ = result.send(sent);
                 if failed {
                     ControlFlow::Break(())
                 } else {
@@ -325,7 +283,7 @@ where
             }
             WriteCommand::Feed { msg } => {
                 let msg_type = msg.message_type();
-                let r = tokio::select! {
+                let fed = tokio::select! {
                     biased;
                     _ = cancel_token.cancelled() => {
                         debug!("Writer cancelled");
@@ -333,7 +291,7 @@ where
                     }
                     r = self.writer.feed(msg) => r,
                 };
-                if r.is_err() {
+                if fed.is_err() {
                     debug!("Failed to feed {msg_type:?}, closing writer");
                     return ControlFlow::Break(());
                 }
@@ -349,10 +307,6 @@ where
     }
 }
 
-// Creates a writer task and returns the handle.
-//
-// This function splits the transport setup from running, allowing the caller
-// to spawn the writer in their own task pool.
 pub fn create_writer<W>(
     writer: W,
     keepalive_interval: Option<Duration>,
@@ -362,11 +316,8 @@ where
     W: Sink<Message> + Unpin,
     W::Error: Debug,
 {
-    // Channel for session to send commands to writer
-    // Bounded to 16 to provide backpressure while allowing segments to
-    // stream. The buffered bytes scale with segment size: 16 x segment_mtu
-    // per session (256 KiB at the default MRU, 16 MiB at a 1 MiB
-    // segment-mru).
+    // The bound is the backpressure point: at most 16 segments per session
+    // are buffered, 256 KiB at the default segment MRU.
     let (tx, rx) = mpsc::channel(16);
 
     let handle = WriterHandle::new(tx);
@@ -379,7 +330,6 @@ where
 mod tests {
     use super::*;
 
-    // send() reports Closed, not success, when the writer task is gone.
     #[tokio::test]
     async fn send_reports_closed_writer() {
         let (tx, rx) = mpsc::channel::<WriteCommand<crate::codec::Error>>(1);

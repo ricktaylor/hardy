@@ -73,10 +73,9 @@ impl ConnectionContext {
         Duration::from_secs(u64::from(self.contact_timeout.get()))
     }
 
-    // The CAN_TLS flag must be honest per role (RFC 9174 Section 4.2:
-    // TLS is used only when both peers set it): the dialing side can
-    // always play the TLS client when material is configured, but the
-    // accepting side can only serve TLS with an identity.
+    // CAN_TLS differs by role (RFC 9174 Section 4.2): the dialer can be a
+    // TLS client with any material, but the acceptor can serve TLS only
+    // with an identity.
     fn contact_header(can_tls: bool) -> [u8; 6] {
         [b'd', b't', b'n', b'!', 4, u8::from(can_tls)]
     }
@@ -91,12 +90,12 @@ impl ConnectionContext {
         Self::contact_header(self.tls.as_ref().is_some_and(|tls| tls.has_identity()))
     }
 
-    /// Get the first configured node ID.
+    /// Returns the first configured node ID.
     pub fn first_node_id(&self) -> Option<NodeId> {
         self.node_ids.first().cloned()
     }
 
-    /// Convert a keepalive interval (in seconds) to an Option<Duration>.
+    /// Converts a keepalive interval (in seconds) to an Option<Duration>.
     /// Returns None if the interval is 0 (keepalive disabled).
     pub fn keepalive_as_duration(interval_secs: u16) -> Option<Duration> {
         if interval_secs != 0 {
@@ -106,11 +105,10 @@ impl ConnectionContext {
         }
     }
 
-    /// Handle a new incoming contact (passive/server side).
+    /// Handles a new incoming contact (passive/server side).
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
     pub async fn new_contact(self, mut stream: TcpStream, remote_addr: SocketAddr) {
-        // Disable Nagle's algorithm to ensure timely delivery of small messages
-        // like XFER_ACK, KEEPALIVE, and SESS_TERM
+        // Nagle's algorithm would delay XFER_ACK, KEEPALIVE and SESS_TERM.
         stream
             .set_nodelay(true)
             .inspect_err(|e| debug!("Failed to set TCP_NODELAY: {e}"))
@@ -120,7 +118,6 @@ impl ConnectionContext {
             .local_addr()
             .trace_expect("Failed to get socket local address");
 
-        // Receive contact header
         let mut buffer = [0u8; 6];
         match timeout(
             self.contact_timeout_duration(),
@@ -139,7 +136,6 @@ impl ConnectionContext {
             }
         }
 
-        // Parse contact header
         if buffer[0..4] != *b"dtn!" {
             debug!(%local_addr, %remote_addr, "Contact header isn't: 'dtn!'");
             return;
@@ -147,7 +143,6 @@ impl ConnectionContext {
 
         debug!(%local_addr, %remote_addr, "Contact header received");
 
-        // Always send our contact header in reply!
         if let Err(e) = stream.write_all(&self.accepting_contact_header()).await {
             debug!(%local_addr, %remote_addr, "Failed to send contact header: {e}");
             return;
@@ -156,7 +151,6 @@ impl ConnectionContext {
         if buffer[4] != 4 {
             debug!(%local_addr, %remote_addr, "Unsupported protocol version {}", buffer[4]);
 
-            // Terminate session
             return terminate(
                 MessageCodec::new_framed(stream),
                 SessionTermReasonCode::VersionMismatch,
@@ -179,9 +173,8 @@ impl ConnectionContext {
                     .tls_accept(stream, remote_addr, local_addr, tls_config)
                     .await;
             }
-            // Our accepting header did not advertise TLS, so a peer flag
-            // here does not commit the session to it (RFC 9174 Section
-            // 4.2: TLS is used only when both peers set the flag)
+            // The accepting header did not advertise TLS. The peer's flag alone
+            // does not commit the session to it (RFC 9174 Section 4.2).
             debug!(%local_addr, %remote_addr, "TLS requested by peer, but this listener cannot serve TLS (no identity configured)");
         } else if self.tls.as_ref().is_some_and(|tls| tls.is_required()) {
             warn!(%local_addr, %remote_addr, "Peer does not support TLS, but TLS is required by configuration");
@@ -204,7 +197,7 @@ impl ConnectionContext {
         .await
     }
 
-    /// Handle a new passive session (server side).
+    /// Handles a new passive session (server side).
     #[cfg_attr(feature = "instrument", instrument(skip(self, transport)))]
     pub async fn new_passive<T>(
         self,
@@ -219,7 +212,6 @@ impl ConnectionContext {
             + Send
             + 'static,
     {
-        // Read the SESS_INIT message with timeout
         let peer_init = loop {
             match next_with_timeout(
                 &mut transport,
@@ -236,7 +228,6 @@ impl ConnectionContext {
                 Ok(msg) => {
                     debug!(%local_addr, %remote_addr, "Unexpected message while waiting for SESS_INIT: {msg:?}");
 
-                    // Send a MSG_REJECT/Unexpected message
                     if let Err(e) = transport
                         .send(Message::Reject(MessageRejectMessage {
                             reason_code: MessageRejectionReasonCode::Unexpected,
@@ -244,7 +235,6 @@ impl ConnectionContext {
                         }))
                         .await
                     {
-                        // Its all gone wrong
                         debug!(%local_addr, %remote_addr, "Failed to send message: {e:?}");
                         return;
                     }
@@ -266,7 +256,6 @@ impl ConnectionContext {
                 .or_else(|| self.node_ids.first())
         };
 
-        // Send our SESS_INIT message
         if let Err(e) = transport
             .send(Message::SessionInit(SessionInitMessage {
                 keepalive_interval: self.keepalive_interval.get(),
@@ -281,16 +270,15 @@ impl ConnectionContext {
             return;
         }
 
-        // Negotiated KeepAlive - See RFC9174 Section 5.1.1
         let keepalive_interval = self
             .keepalive_interval
             .negotiate(peer_init.keepalive_interval)
             .get();
 
-        // Check peer init
-        for i in &peer_init.session_extensions {
-            if i.flags.critical {
-                // We just don't support extensions!
+        for extension in &peer_init.session_extensions {
+            if extension.flags.critical {
+                // No session extension is supported. A critical one fails the
+                // contact (RFC 9174 Section 4.8).
                 return terminate(
                     transport,
                     SessionTermReasonCode::ContactFailure,
@@ -307,17 +295,15 @@ impl ConnectionContext {
         let cancel_token = self.session_cancel_token.clone();
         let keepalive_duration = Self::keepalive_as_duration(keepalive_interval);
 
-        // Split the transport into reader and writer halves
-        // This allows the writer task to send keepalives independently of the
-        // session loop, preventing session timeout when dispatch() blocks.
+        // The writer runs as its own task, so keepalives continue while the
+        // session loop is blocked in `dispatch`.
         let (transport_writer, transport_reader) = transport.split();
 
-        // Create the writer task (handles keepalives independently)
         let (writer_handle, writer_task) =
             create_writer(transport_writer, keepalive_duration, cancel_token.clone());
 
-        // Spawn the writer task (not in a TaskPool - the session owns
-        // the writer's lifecycle via WriteCommand::Close and cancel_token)
+        // The writer is not on a `TaskPool` because the session ends it
+        // through `writer_handle` and `cancel_token`.
         let task = async move {
             writer_task.run().await;
         };
@@ -342,7 +328,6 @@ impl ConnectionContext {
             cancel_token,
         );
 
-        // Register the client for addr
         self.registry
             .register_session(
                 self.sink.clone(),
@@ -358,13 +343,12 @@ impl ConnectionContext {
 
         debug!(%local_addr, %remote_addr, "Session closed");
 
-        // Unregister the session for addr, whatever happens
         self.registry
             .unregister_session(&local_addr, &remote_addr)
             .await
     }
 
-    /// Handle TLS accept (server side).
+    /// Handles TLS accept (server side).
     #[cfg_attr(feature = "instrument", instrument(skip(self, stream)))]
     async fn tls_accept(
         self,
@@ -373,20 +357,16 @@ impl ConnectionContext {
         local_addr: SocketAddr,
         tls_config: Arc<Tls>,
     ) {
-        // Guarded by the has_identity() check before tls_accept is called
+        // `new_contact` checks `has_identity` before calling `tls_accept`.
         let acceptor = tls_config
             .acceptor()
             .trace_expect("TLS server config not available");
 
         match acceptor.accept(stream).await {
             Ok(tls_stream) => {
-                // Client certificates are requested and verified inside the
-                // handshake, per the configured client-auth policy, so a
-                // verified peer holds a certificate from a trusted CA.
-                // TODO(RFC 9174 Section 4.4.4.3): bind the certificate to
-                // the peer's Node ID (match the SESS_INIT NODE-ID against
-                // the certificate), so a verified peer is the node it
-                // claims to be, not merely a member of the PKI.
+                // Client authentication is part of the handshake. A verified
+                // peer is a PKI member, not necessarily the node its SESS_INIT
+                // names (docs/design.md, Peer identity).
                 debug!(%local_addr, %remote_addr, "TLS session key negotiation completed");
                 self.new_passive(
                     local_addr,
@@ -403,13 +383,9 @@ impl ConnectionContext {
     }
 }
 
-// Negotiate the outbound segment MTU: our configured MTU capped by the
-// peer's advertised segment MRU. The wire-derived u64 is clamped, not
-// truncated: on a 32-bit target `as usize` can truncate a large MRU to 0,
-// turning the sender's segmentation loop into an infinite empty-segment
-// spin. The clamp is taken in the u64 domain and lands on the allocator's
-// addressable bound (`isize::MAX`) rather than `usize::MAX`, so downstream
-// size arithmetic against the MTU stays satisfiable.
+// The peer's MRU is clamped in `u64` to `isize::MAX`: `as usize` could
+// truncate it to 0 on a 32-bit target and spin the segmentation loop, and
+// `usize::MAX` would leave size arithmetic against the MTU unsatisfiable.
 pub fn negotiate_segment_mtu(local_mtu: Option<usize>, peer_segment_mru: u64) -> usize {
     let peer_segment_mru = usize::try_from(peer_segment_mru.min(isize::MAX as u64))
         .expect("clamped into the addressable range");

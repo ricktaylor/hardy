@@ -52,21 +52,21 @@ impl Service<()> for ListenerService {
 
 pub struct Listener {
     pub connection_rate_limit: NonZeroU32,
-    pub ctx: ConnectionContext,
+    pub context: ConnectionContext,
 }
 
 impl Debug for Listener {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("Listener")
             .field("connection_rate_limit", &self.connection_rate_limit)
-            .field("ctx", &self.ctx)
+            .field("context", &self.context)
             .finish_non_exhaustive()
     }
 }
 
 impl Listener {
-    // The socket arrives already bound (and non-blocking) from the
-    // builder; this task registers it with the runtime and accepts.
+    // The builder binds the socket and sets it non-blocking, as `from_std`
+    // requires.
     #[cfg_attr(feature = "instrument", instrument(skip(tasks, listener)))]
     pub async fn listen(self, tasks: Arc<TaskPool>, listener: std::net::TcpListener) {
         let Ok(listener) = net::TcpListener::from_std(listener)
@@ -80,8 +80,7 @@ impl Listener {
             Err(_) => info!("TCP server listening"),
         }
 
-        // We can layer services here
-        let mut svc = ServiceBuilder::new()
+        let mut service = ServiceBuilder::new()
             .rate_limit(
                 u64::from(self.connection_rate_limit.get()),
                 Duration::from_secs(1),
@@ -90,17 +89,16 @@ impl Listener {
 
         loop {
             tokio::select! {
-                // Wait for the service to be ready
-                r = svc.ready() => match r {
+                r = service.ready() => match r {
                     Ok(_) => {
-                        // Accept a new connection
-                        match svc.call(()).await {
+                        match service.call(()).await {
                             Ok((stream,remote_addr)) => {
                                 debug!(%remote_addr, "New TCP connection");
-                                // Spawn immediately to prevent head-of-line blocking
-                                let ctx = self.ctx.clone();
+                                // The contact runs on its own task, so a slow
+                                // handshake does not block the accept loop.
+                                let context = self.context.clone();
                                 hardy_async::spawn!(tasks, "passive_session_task", async move {
-                                    ctx.new_contact(stream, remote_addr).await
+                                    context.new_contact(stream, remote_addr).await
                                 });
                             }
                             Err(e) => warn!("Failed to accept connection: {e}")

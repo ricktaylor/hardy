@@ -12,7 +12,7 @@ use tracing::debug;
 /// RFC 9174 wire dialect, and the I/O errors of the framed stream.
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
-    /// The message type octet is not one defined by RFC 9174 Section 4.6.
+    /// The message type octet is not one defined by RFC 9174 Section 4.5.
     #[error("Invalid message type {0}")]
     InvalidMessageType(u8),
 
@@ -65,27 +65,6 @@ impl TryFrom<u8> for MessageType {
     }
 }
 
-/*
-+-----------------------------+
-|       Message Header        |
-+-----------------------------+
-|   Keepalive Interval (U16)  |
-+-----------------------------+
-|       Segment MRU (U64)     |
-+-----------------------------+
-|      Transfer MRU (U64)     |
-+-----------------------------+
-|     Node ID Length (U16)    |
-+-----------------------------+
-|    Node ID Data (variable)  |
-+-----------------------------+
-|      Session Extension      |
-|      Items Length (U32)     |
-+-----------------------------+
-|      Session Extension      |
-|         Items (var.)        |
-+-----------------------------+ */
-
 #[derive(Debug, Default)]
 pub struct SessionInitMessage {
     pub keepalive_interval: u16,
@@ -102,38 +81,37 @@ impl SessionInitMessage {
         dst.put_u64(self.segment_mru);
         dst.put_u64(self.transfer_mru);
         if let Some(node_id) = &self.node_id {
-            let node_id_str = node_id.to_string();
-            dst.put_u16(node_id_str.len() as u16);
-            dst.put(node_id_str.as_bytes());
+            let node_id = node_id.to_string();
+            dst.put_u16(node_id.len() as u16);
+            dst.put(node_id.as_bytes());
         } else {
             dst.put_u16(0);
         }
-        // RFC 9174 Section 4.6: Session Extension Items Length is the total
-        // number of octets used to encode the Session Extension Items list
+        // The length is in octets, not items. An item is flags (1), type (2),
+        // length (2), and value (RFC 9174 Section 4.6).
         let ext_byte_length: u32 = self
             .session_extensions
             .iter()
-            .map(|e| 1 + 2 + 2 + e.item_value.len() as u32) // flags(1) + type(2) + length(2) + value
+            .map(|e| 1 + 2 + 2 + e.item_value.len() as u32)
             .sum();
         dst.put_u32(ext_byte_length);
         for extension in self.session_extensions {
             dst.put_u8(extension.flags.into());
             dst.put_u16(extension.item_type);
-            dst.put_u16(extension.item_length); // RFC 9174 Section 4.8: U16
+            dst.put_u16(extension.item_length);
             dst.put(extension.item_value);
         }
         Ok(())
     }
 
     fn decode(src: &mut BytesMut) -> Result<Option<Message>, Error> {
-        // Need at least header (1) + keepalive (2) + segment_mru (8) + transfer_mru (8) + node_id_len (2) = 21
         if src.len() < 21 {
             return Ok(None);
         }
 
-        // Skip header byte for parsing, but include it in consumed count
+        // Parsing a clone leaves `src` untouched if the message is incomplete.
         let mut src_cloned = src.clone();
-        src_cloned.advance(1); // Skip message type byte
+        src_cloned.advance(1);
 
         let keepalive_interval = src_cloned.get_u16();
         let segment_mru = src_cloned.get_u64();
@@ -152,20 +130,17 @@ impl SessionInitMessage {
             return Ok(None);
         }
         let session_extensions_byte_length = src_cloned.get_u32() as usize;
-        // consumed = header (1) + keepalive (2) + segment_mru (8) + transfer_mru (8) +
-        //            node_id_length (2) + node_id + ext_items_length (4)
         let mut consumed = 1 + 2 + 8 + 8 + 2 + node_id_length as usize + 4;
         let mut session_extensions = Vec::new();
-        // RFC 9174 Section 4.6: parse by remaining byte length, not by count
         let mut ext_remaining = session_extensions_byte_length;
         while ext_remaining >= 5 {
-            // Minimum extension item: flags(1) + type(2) + length(2) = 5
+            // An item is at least flags (1), type (2), and length (2).
             if src_cloned.len() < 5 {
                 return Ok(None);
             }
             let flags = src_cloned.get_u8().into();
             let item_type = src_cloned.get_u16();
-            let item_length = src_cloned.get_u16(); // RFC 9174 Section 4.8: U16
+            let item_length = src_cloned.get_u16();
             if src_cloned.len() < item_length as usize {
                 return Ok(None);
             }
@@ -191,15 +166,6 @@ impl SessionInitMessage {
         })))
     }
 }
-
-/*
-                     1 1 1 1 1 1 1 1 1 1 2 2 2 2 2 2 2 2 2 2 3 3
- 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-+---------------+---------------+---------------+---------------+
-|  Item Flags   |           Item Type           | Item Length...|
-+---------------+---------------+---------------+---------------+
-| length contd. | Item Value...                                 |
-+---------------+---------------+---------------+---------------+ */
 
 #[derive(Debug)]
 pub struct SessionInitExtension {
@@ -243,15 +209,6 @@ impl From<SessionInitExtensionFlags> for u8 {
     }
 }
 
-/*
-+-----------------------------+
-|       Message Header        |
-+-----------------------------+
-|     Message Flags (U8)      |
-+-----------------------------+
-|      Reason Code (U8)       |
-+-----------------------------+ */
-
 #[derive(Debug, Default, Clone, Eq, PartialEq)]
 pub struct SessionTermMessage {
     pub message_flags: SessionTermMessageFlags,
@@ -267,11 +224,10 @@ impl SessionTermMessage {
     }
 
     fn decode(src: &mut BytesMut) -> Result<Option<Message>, Error> {
-        // header (1) + flags (1) + reason (1) = 3
         if src.len() < 3 {
             Ok(None)
         } else {
-            src.advance(1); // Skip message type
+            src.advance(1);
             Ok(Some(Message::SessionTerm(SessionTermMessage {
                 message_flags: src.get_u8().into(),
                 reason_code: src.get_u8().into(),
@@ -362,15 +318,6 @@ impl From<SessionTermReasonCode> for u8 {
     }
 }
 
-/*
-+-----------------------------+
-|       Message Header        |
-+-----------------------------+
-|      Reason Code (U8)       |
-+-----------------------------+
-|   Rejected Message Header   |
-+-----------------------------+ */
-
 #[derive(Debug)]
 pub struct MessageRejectMessage {
     pub reason_code: MessageRejectionReasonCode,
@@ -386,14 +333,13 @@ impl MessageRejectMessage {
     }
 
     fn decode(src: &mut BytesMut) -> Result<Option<Message>, Error> {
-        // header (1) + reason (1) + rejected_message (1) = 3
         if src.len() < 3 {
             Ok(None)
         } else {
-            src.advance(1); // Skip message type
+            src.advance(1);
             Ok(Some(Message::Reject(MessageRejectMessage {
                 reason_code: src.get_u8().into(),
-                // Ensure we convert the rejected message type to something we could have sent!
+                // The rejected header must name a message this codec can send.
                 rejected_message: MessageType::try_from(src.get_u8())? as u8,
             })))
         }
@@ -438,15 +384,6 @@ impl From<MessageRejectionReasonCode> for u8 {
     }
 }
 
-/*
-+-----------------------------+
-|       Message Header        |
-+-----------------------------+
-|      Reason Code (U8)       |
-+-----------------------------+
-|      Transfer ID (U64)      |
-+-----------------------------+ */
-
 #[derive(Debug)]
 pub struct TransferRefuseMessage {
     pub reason_code: TransferRefuseReasonCode,
@@ -462,11 +399,10 @@ impl TransferRefuseMessage {
     }
 
     fn decode(src: &mut BytesMut) -> Result<Option<Message>, Error> {
-        // header (1) + reason (1) + transfer_id (8) = 10
         if src.len() < 10 {
             Ok(None)
         } else {
-            src.advance(1); // Skip message type
+            src.advance(1);
             Ok(Some(Message::TransferRefuse(TransferRefuseMessage {
                 reason_code: src.get_u8().into(),
                 transfer_id: src.get_u64(),
@@ -525,17 +461,6 @@ impl From<TransferRefuseReasonCode> for u8 {
     }
 }
 
-/*
-+-----------------------------+
-|       Message Header        |
-+-----------------------------+
-|     Message Flags (U8)      |
-+-----------------------------+
-|      Transfer ID (U64)      |
-+-----------------------------+
-| Acknowledged length (U64)   |
-+-----------------------------+ */
-
 #[derive(Debug)]
 pub struct TransferAckMessage {
     pub message_flags: TransferSegmentMessageFlags,
@@ -553,11 +478,10 @@ impl TransferAckMessage {
     }
 
     fn decode(src: &mut BytesMut) -> Result<Option<Message>, Error> {
-        // header (1) + flags (1) + transfer_id (8) + acknowledged_length (8) = 18
         if src.len() < 18 {
             Ok(None)
         } else {
-            src.advance(1); // Skip message type
+            src.advance(1);
             Ok(Some(Message::TransferAck(TransferAckMessage {
                 message_flags: src.get_u8().into(),
                 transfer_id: src.get_u64(),
@@ -592,27 +516,6 @@ impl Message {
     }
 }
 
-/*
-+------------------------------+
-|       Message Header         |
-+------------------------------+
-|     Message Flags (U8)       |
-+------------------------------+
-|      Transfer ID (U64)       |
-+------------------------------+
-|     Transfer Extension       |
-|      Items Length (U32)      |
-|   (only for START segment)   |
-+------------------------------+
-|     Transfer Extension       |
-|         Items (var.)         |
-|   (only for START segment)   |
-+------------------------------+
-|      Data length (U64)       |
-+------------------------------+
-| Data contents (octet string) |
-+------------------------------+ */
-
 #[derive(Debug, Default)]
 pub struct TransferSegmentMessage {
     pub message_flags: TransferSegmentMessageFlags,
@@ -627,18 +530,18 @@ impl TransferSegmentMessage {
         dst.put_u8(self.message_flags.clone().into());
         dst.put_u64(self.transfer_id);
         if self.message_flags.start {
-            // RFC 9174 Section 5.2.2: Transfer Extension Items Length is the total
-            // number of octets used to encode the Transfer Extension Items list
+            // The length is in octets, not items. An item is flags (1), type
+            // (2), length (2), and value (RFC 9174 Section 5.2.2).
             let ext_byte_length: u32 = self
                 .transfer_extensions
                 .iter()
-                .map(|e| 1 + 2 + 2 + e.item_value.len() as u32) // flags(1) + type(2) + length(2) + value
+                .map(|e| 1 + 2 + 2 + e.item_value.len() as u32)
                 .sum();
             dst.put_u32(ext_byte_length);
             for extension in self.transfer_extensions {
                 dst.put_u8(extension.flags.into());
                 dst.put_u16(extension.item_type);
-                dst.put_u16(extension.item_length); // RFC 9174 Section 5.2.5: U16
+                dst.put_u16(extension.item_length);
                 dst.put(extension.item_value);
             }
         }
@@ -648,16 +551,15 @@ impl TransferSegmentMessage {
     }
 
     fn decode(src: &mut BytesMut) -> Result<Option<Message>, Error> {
-        // header (1) + flags (1) + transfer_id (8) = 10 minimum
         if src.len() < 10 {
             return Ok(None);
         }
+        // Parsing a clone leaves `src` untouched if the message is incomplete.
         let mut src_cloned = src.clone();
-        src_cloned.advance(1); // Skip message type byte
+        src_cloned.advance(1);
         let message_flags: TransferSegmentMessageFlags = src_cloned.get_u8().into();
         let transfer_id = src_cloned.get_u64();
 
-        // consumed includes header byte
         let mut consumed: usize = 10;
         let mut transfer_extensions = Vec::new();
         if message_flags.start {
@@ -666,16 +568,15 @@ impl TransferSegmentMessage {
             }
             let transfer_extensions_byte_length = src_cloned.get_u32() as usize;
             consumed += 4;
-            // RFC 9174 Section 5.2.2: parse by remaining byte length, not by count
             let mut ext_remaining = transfer_extensions_byte_length;
             while ext_remaining >= 5 {
-                // Minimum extension item: flags(1) + type(2) + length(2) = 5
+                // An item is at least flags (1), type (2), and length (2).
                 if src_cloned.len() < 5 {
                     return Ok(None);
                 }
                 let flags = src_cloned.get_u8().into();
                 let item_type = src_cloned.get_u16();
-                let item_length = src_cloned.get_u16(); // RFC 9174 Section 5.2.5: U16
+                let item_length = src_cloned.get_u16();
                 let ext_size = 5 + item_length as usize;
                 if src_cloned.len() < item_length as usize {
                     return Ok(None);
@@ -699,7 +600,7 @@ impl TransferSegmentMessage {
         if src_cloned.len() < data_length as usize {
             return Ok(None);
         }
-        // Skip the header bytes (message type, flags, transfer_id, extensions, data_length)
+        // `consumed` excludes the 8-octet Data length field.
         let _ = src.split_to(consumed + 8);
         Ok(Some(Message::TransferSegment(TransferSegmentMessage {
             message_flags,
@@ -750,15 +651,6 @@ impl From<TransferSegmentMessageFlags> for u8 {
         flags
     }
 }
-
-/*
-                     1 1 1 1 1 1 1 1 1 1 2 2 2 2 2 2 2 2 2 2 3 3
- 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-+---------------+---------------+---------------+---------------+
-|  Item Flags   |           Item Type           | Item Length...|
-+---------------+---------------+---------------+---------------+
-| length contd. | Item Value...                                 |
-+---------------+---------------+---------------+---------------+ */
 
 #[derive(Debug)]
 pub struct TransferSegmentExtension {
@@ -816,20 +708,18 @@ impl Decoder for MessageCodec {
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
         if src.is_empty() {
-            // Not enough data to read message header
             return Ok(None);
         }
 
         let before = src.len();
 
-        // Peek at message type without consuming it - sub-decoders will handle
-        // consuming the header byte only when the full message is available
+        // The type octet is peeked, not consumed. A decode that returns `None`
+        // leaves `src` untouched.
         let result = match src[0].try_into()? {
             MessageType::XFER_SEGMENT => TransferSegmentMessage::decode(src),
             MessageType::XFER_ACK => TransferAckMessage::decode(src),
             MessageType::XFER_REFUSE => TransferRefuseMessage::decode(src),
             MessageType::KEEPALIVE => {
-                // KEEPALIVE is just the message type byte, consume it
                 src.advance(1);
                 Ok(Some(Message::Keepalive))
             }
@@ -889,9 +779,7 @@ mod tests {
         codec.decode(&mut src).unwrap()
     }
 
-    // ---- UT-TCP-01: Message SerDes ----
-
-    // UT-TCP-01: KEEPALIVE round-trip (simplest message — single byte).
+    // UT-TCP-01: KEEPALIVE round-trip.
     #[test]
     fn serdes_keepalive() {
         let buf = encode_msg(Message::Keepalive);
@@ -914,7 +802,7 @@ mod tests {
 
         let buf = encode_msg(Message::SessionTerm(original.clone()));
         assert_eq!(buf[0], MessageType::SESS_TERM as u8);
-        assert_eq!(buf.len(), 3); // header + flags + reason
+        assert_eq!(buf.len(), 3);
 
         let msg = decode_msg(&buf).unwrap();
         match msg {
@@ -1052,7 +940,7 @@ mod tests {
             transfer_id: 99,
             acknowledged_length: 1000,
         }));
-        assert_eq!(buf.len(), 18); // header(1) + flags(1) + id(8) + length(8)
+        assert_eq!(buf.len(), 18);
 
         let msg = decode_msg(&buf).unwrap();
         match msg {
@@ -1072,7 +960,7 @@ mod tests {
             reason_code: TransferRefuseReasonCode::NoResources,
             transfer_id: 7,
         }));
-        assert_eq!(buf.len(), 10); // header(1) + reason(1) + id(8)
+        assert_eq!(buf.len(), 10);
 
         let msg = decode_msg(&buf).unwrap();
         match msg {
@@ -1096,17 +984,15 @@ mod tests {
         assert!(result.is_err());
     }
 
-    // UT-TCP-01: Incomplete message returns None (needs more data).
+    // UT-TCP-01: an incomplete message decodes to None.
     #[test]
     fn serdes_incomplete_returns_none() {
-        // SESS_TERM needs 3 bytes, give it 2
+        // Two octets is one short of a SESS_TERM.
         let msg = decode_msg(&[MessageType::SESS_TERM as u8, 0x00]);
         assert!(msg.is_none());
     }
 
-    // ---- UT-TCP-05: Reason Codes ----
-
-    // UT-TCP-05: SessionTermReasonCode round-trip for all defined values.
+    // UT-TCP-05: `SessionTermReasonCode` round-trip for all defined values.
     #[test]
     fn reason_code_sess_term_round_trip() {
         let cases = [
@@ -1125,7 +1011,7 @@ mod tests {
         }
     }
 
-    // UT-TCP-05: TransferRefuseReasonCode round-trip for all defined values.
+    // UT-TCP-05: `TransferRefuseReasonCode` round-trip for all defined values.
     #[test]
     fn reason_code_xfer_refuse_round_trip() {
         let cases: Vec<(u8, TransferRefuseReasonCode)> = vec![
@@ -1148,12 +1034,10 @@ mod tests {
     // UT-TCP-05: Unassigned and private reason code ranges preserved.
     #[test]
     fn reason_code_unassigned_and_private() {
-        // Unassigned range (7..=0xEF)
         let decoded: SessionTermReasonCode = 42u8.into();
         assert!(matches!(decoded, SessionTermReasonCode::Unassigned(42)));
         assert_eq!(u8::from(decoded), 42);
 
-        // Private range (0xF0..=0xFF)
         let decoded: SessionTermReasonCode = 0xF5u8.into();
         assert!(matches!(decoded, SessionTermReasonCode::Private(0xF5)));
         assert_eq!(u8::from(decoded), 0xF5);
