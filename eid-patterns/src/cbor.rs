@@ -1,12 +1,16 @@
-use crate::EidPattern;
-use crate::EidPatternItem;
-use crate::IpnPatternItem;
-use crate::Repr;
-use crate::ipn_pattern::IpnInterval;
-use crate::ipn_pattern::IpnPattern;
+use alloc::string::ToString;
 use alloc::vec::Vec;
-use hardy_cbor::encode::Encoder;
+
+use core::ops::RangeInclusive;
+use hardy_cbor::encode::{Encoder, Raw};
 use thiserror::Error;
+
+#[cfg(feature = "dtn-pat-item")]
+use crate::DtnPatternItem;
+use crate::{
+    EidPattern, EidPatternItem, IpnPatternItem, Repr,
+    ipn_pattern::{IpnInterval, IpnPattern, canonicalize_ipn_range},
+};
 
 // Implementation of CBOR serialization/parsing for EID patterns (currently only for IPN scheme).
 // Follows the format from: https://datatracker.ietf.org/doc/html/draft-ietf-dtn-eid-pattern-11#section-2.4.4
@@ -17,9 +21,13 @@ pub enum PatternDecodeError {
     #[error(transparent)]
     InvalidCBOR(#[from] hardy_cbor::decode::Error),
     #[error("Unexpected scheme number: {0}")]
-    UnexpectedSchemeNumber(u32),
+    UnexpectedSchemeNumber(u64),
     #[error("Encountered indefinite or empty array while trying to parse IPN range.")]
     IndefiniteOrEmptyArray,
+    #[error("u32 overflow while trying to parse IPN range.")]
+    RangeDecodeOverflow,
+    #[error("Value is out of range while trying to parse IPN range.")]
+    ValueOutOfRange,
 }
 
 impl hardy_cbor::encode::ToCbor for EidPattern {
@@ -29,7 +37,9 @@ impl hardy_cbor::encode::ToCbor for EidPattern {
         match &self.0 {
             Repr::Any => encoder.emit(&true),
             Repr::Set(n) => {
-                encoder.emit_array(Some(n.len()), |arr| {
+                // Count first: the array length must be known before emitting.
+                let l = n.iter().filter(|i| i.is_encodable()).count();
+                encoder.emit_array(Some(l), |arr| {
                     for eid in n {
                         arr.emit(eid);
                     }
@@ -46,6 +56,10 @@ impl hardy_cbor::decode::FromCbor for EidPattern {
         hardy_cbor::decode::parse_value(data, |v, s, t| match v {
             hardy_cbor::decode::Value::True => Ok((EidPattern(Repr::Any), s)),
             hardy_cbor::decode::Value::Array(arr) => {
+                // TODO: Add test for checking this case.
+                if arr.at_end()? {
+                    return Err(PatternDecodeError::IndefiniteOrEmptyArray);
+                }
                 let mut parsed_patterns: Vec<EidPatternItem> = Vec::from([]);
                 while !arr.at_end()? {
                     let single_eid: EidPatternItem = arr.parse()?;
@@ -61,17 +75,35 @@ impl hardy_cbor::decode::FromCbor for EidPattern {
     }
 }
 
+impl EidPatternItem {
+    // False for for dtn items where the encoding has not been specified.
+    fn is_encodable(&self) -> bool {
+        match self {
+            #[cfg(feature = "dtn-pat-item")]
+            Self::DtnPatternItem(d) => matches!(d, DtnPatternItem::Any),
+            _ => true,
+        }
+    }
+}
+
 impl hardy_cbor::encode::ToCbor for EidPatternItem {
     type Result = ();
 
     fn to_cbor(&self, encoder: &mut Encoder) -> Self::Result {
         match self {
-            // Could not derive from the specification how these are supposed to be encoded.
-            EidPatternItem::AnyNumericScheme(_) => {
-                unimplemented!()
+            EidPatternItem::AnyNumericScheme(n) => {
+                encoder.emit_array(Some(2), |arr| {
+                    // CBOR null value.
+                    arr.emit(&Raw(&[0xF6u8]));
+                    arr.emit(&n);
+                });
             }
-            EidPatternItem::AnyTextScheme(_) => {
-                unimplemented!()
+            EidPatternItem::AnyTextScheme(s) => {
+                encoder.emit_array(Some(2), |arr| {
+                    // CBOR null value.
+                    arr.emit(&Raw(&[0xF6u8]));
+                    arr.emit(&s);
+                });
             }
             EidPatternItem::IpnPatternItem(ipi) => {
                 encoder.emit_array(Some(2), |arr| {
@@ -79,11 +111,20 @@ impl hardy_cbor::encode::ToCbor for EidPatternItem {
                     arr.emit(&ipi);
                 });
             }
+            // dtn:** any-SSP item.
             #[cfg(feature = "dtn-pat-item")]
-            // The encoding for DTN-Scheme has not been specified yet.
-            EidPatternItem::DtnPatternItem(_) => {
-                unimplemented!()
+            EidPatternItem::DtnPatternItem(DtnPatternItem::Any) => {
+                encoder.emit_array(Some(2), |arr| {
+                    // CBOR null value.
+                    arr.emit(&Raw(&[0xF6u8]));
+                    //arr.emit(&"dtn".to_string());
+                    arr.emit(&1u64);
+                });
             }
+            // NOTE: Other patterns are ignored and not encoded.
+            // The encoding for DTN-Scheme has not been specified yet.
+            #[cfg(feature = "dtn-pat-item")]
+            EidPatternItem::DtnPatternItem(_) => {}
         }
     }
 }
@@ -93,11 +134,42 @@ impl hardy_cbor::decode::FromCbor for EidPatternItem {
 
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
         hardy_cbor::decode::parse_array(data, |arr, s, _| {
-            let x: u32 = arr.parse()?;
-            match x {
-                2 => Ok((EidPatternItem::IpnPatternItem(arr.parse()?), s)),
-                n => Err(PatternDecodeError::UnexpectedSchemeNumber(n)),
-            }
+            let mut shortest = s;
+            let (scheme_id, hs): (Option<u64>, bool) = arr.parse_value(|v, hs, t| match v {
+                hardy_cbor::decode::Value::Null => Ok((None, hs)),
+                hardy_cbor::decode::Value::UnsignedInteger(u) => Ok((Some(u), hs)),
+                _ => Err(PatternDecodeError::InvalidCBOR(
+                    hardy_cbor::decode::Error::IncorrectType(
+                        "Null, Unsigned Integer",
+                        v.item_type(t),
+                    ),
+                )),
+            })?;
+            shortest &= hs;
+
+            let item = match scheme_id {
+                Some(2) => EidPatternItem::IpnPatternItem(arr.parse()?),
+                Some(n) => return Err(PatternDecodeError::UnexpectedSchemeNumber(n)),
+                None => {
+                    let (item, is) = arr.parse_value(|v, is, t| match v {
+                        hardy_cbor::decode::Value::UnsignedInteger(u) => {
+                            Ok((EidPatternItem::AnyNumericScheme(u), is))
+                        }
+                        hardy_cbor::decode::Value::Text(txt) => {
+                            Ok((EidPatternItem::AnyTextScheme(txt.to_string()), is))
+                        }
+                        _ => Err(PatternDecodeError::InvalidCBOR(
+                            hardy_cbor::decode::Error::IncorrectType(
+                                "Unsigned Integer, Text",
+                                v.item_type(t),
+                            ),
+                        )),
+                    })?;
+                    shortest &= is;
+                    item
+                }
+            };
+            Ok((item, shortest))
         })
         .map(|((value, shortest), len)| (value, shortest, len))
     }
@@ -144,79 +216,40 @@ impl hardy_cbor::encode::ToCbor for IpnPattern {
             Self::Single(uint) => {
                 encoder.emit(&uint);
             }
-            Self::Range(n) => {
-                // NOTE: Separating the first interval, because it requires special handling.
-                // Checking if the last interval open or closed.
-                // The logic here could be cosmetically refined and simplified.
-                let mut cbor_array_len = 2 * n.len();
-                let mut last_range_closed = true;
+            Self::Range(intervals) => {
+                // NOTE: Closure, converts interval into a range tuple.
+                let bounds = |i: &IpnInterval| match i {
+                    IpnInterval::Number(x) => (*x, *x),
+                    IpnInterval::Range(r) => (*r.start(), *r.end()),
+                };
 
-                let last_interval = n.last().unwrap();
-                if let IpnInterval::Range(r) = last_interval
-                    && r.end().eq(&u32::MAX)
-                {
-                    cbor_array_len -= 1;
-                    last_range_closed = false;
-                    if cbor_array_len.eq(&1) {
-                        encoder.emit_array(Some(1), |arr| {
-                            arr.emit(&r.start());
-                        });
-                        return;
-                    }
+                // NOTE: Encoded ranges layout: [start, width, gap, width, gap, width, ...]
+                let mut encoded_values: Vec<u32> = Vec::with_capacity(2 * intervals.len());
+                let mut prev_end: Option<u32> = None;
+
+                for (start, end) in intervals.iter().map(bounds) {
+                    encoded_values.push(match prev_end {
+                        // first interval: absolute start
+                        None => start,
+                        // width of the excluded range x+1..= start-1
+                        Some(x) => start - x - 2,
+                    });
+                    // width of the included stretch
+                    encoded_values.push(end - start);
+                    prev_end = Some(end);
                 }
 
-                if let Some((first, intervals)) = n.split_first() {
-                    encoder.emit_array(Some(cbor_array_len), |arr| {
-                        let mut excluded_range: u32;
-                        let mut previous_range_end;
+                // NOTE: If the last included interval reaches the end of the domain, in canonical
+                // form the interval is encoded as open. Closing value is omitted.
+                if prev_end == Some(u32::MAX) {
+                    encoded_values.pop();
+                }
 
-                        match first {
-                            IpnInterval::Number(x) => {
-                                previous_range_end = *x;
-                                arr.emit(&x);
-                                arr.emit(&0);
-                            }
-                            IpnInterval::Range(r) => {
-                                previous_range_end = *r.end();
-                                arr.emit(&(r.start()));
-                                arr.emit(&(r.end() - r.start()));
-                            }
-                        }
-
-                        if let Some((last, preceding)) = intervals.split_last() {
-                            for i in preceding {
-                                match i {
-                                    IpnInterval::Number(x) => {
-                                        excluded_range = x - 1 - (previous_range_end + 1);
-                                        arr.emit(&excluded_range);
-                                        arr.emit(&0);
-                                        previous_range_end = *x;
-                                    }
-                                    IpnInterval::Range(r) => {
-                                        excluded_range = r.start() - 1 - (previous_range_end + 1);
-                                        arr.emit(&excluded_range);
-                                        arr.emit(&(r.end() - r.start()));
-                                        previous_range_end = *r.end();
-                                    }
-                                }
-                            }
-                            match last {
-                                IpnInterval::Number(x) => {
-                                    excluded_range = x - 1 - (previous_range_end + 1);
-                                    arr.emit(&excluded_range);
-                                    arr.emit(&0);
-                                }
-                                IpnInterval::Range(r) => {
-                                    excluded_range = r.start() - 1 - (previous_range_end + 1);
-                                    arr.emit(&excluded_range);
-                                    if last_range_closed {
-                                        arr.emit(&(r.end() - r.start()));
-                                    }
-                                }
-                            }
-                        }
-                    });
-                };
+                encoder.emit_array(Some(encoded_values.len()), |arr| {
+                    for v in &encoded_values {
+                        arr.emit(v);
+                    }
+                });
             }
         }
     }
@@ -229,7 +262,13 @@ impl hardy_cbor::decode::FromCbor for IpnPattern {
         hardy_cbor::decode::parse_value(data, |v, s, t| match v {
             hardy_cbor::decode::Value::True => Ok((IpnPattern::Wildcard, s)),
             hardy_cbor::decode::Value::UnsignedInteger(uint) => {
-                Ok((IpnPattern::Single(uint as u32), s))
+                // TODO: Add test to check if it works.
+                Ok((
+                    IpnPattern::Single(
+                        u32::try_from(uint).map_err(|_| PatternDecodeError::ValueOutOfRange)?,
+                    ),
+                    s,
+                ))
             }
             hardy_cbor::decode::Value::Array(arr) => {
                 let arr_len = arr
@@ -248,49 +287,79 @@ impl hardy_cbor::decode::FromCbor for IpnPattern {
                 if arr_len == 2 {
                     let first_v: u32 = arr.parse()?;
                     let second_v: u32 = arr.parse()?;
+                    // TODO: Add tests checking it works.
                     return Ok((
-                        IpnPattern::Range(Vec::from([IpnInterval::Range(
-                            first_v..=first_v + second_v,
-                        )])),
+                        canonicalize_ipn_range(Vec::from([first_v
+                            ..=first_v
+                                .checked_add(second_v)
+                                .ok_or(PatternDecodeError::RangeDecodeOverflow)?])),
                         s,
                     ));
                 }
                 // NOTE: Decoding each interval depends on the offset and previously decoded interval.
                 // The code could be cosmetically refined and simplified.
                 // arr_len > 2
-                let mut parsed_ranges: Vec<IpnInterval> = Vec::from([]);
+                let mut parsed_ranges: Vec<RangeInclusive<u32>> = Vec::from([]);
 
                 let first_v: u32 = arr.parse()?;
                 let second_v: u32 = arr.parse()?;
                 let mut shift: u32;
 
                 if second_v == 0 {
-                    parsed_ranges.push(IpnInterval::Number(first_v));
+                    parsed_ranges.push(first_v..=first_v);
                     shift = first_v;
                 } else {
-                    parsed_ranges.push(IpnInterval::Range(first_v..=first_v + second_v));
-                    shift = first_v + second_v;
+                    // TODO: Add tests for range decode overflow.
+                    parsed_ranges.push(
+                        first_v
+                            ..=first_v
+                                .checked_add(second_v)
+                                .ok_or(PatternDecodeError::RangeDecodeOverflow)?,
+                    );
+                    shift = first_v
+                        .checked_add(second_v)
+                        .ok_or(PatternDecodeError::RangeDecodeOverflow)?;
                 }
 
                 while !arr.at_end()? {
                     let first_v: u32 = arr.parse()?;
                     if arr.at_end()? {
-                        parsed_ranges.push(IpnInterval::Range(first_v + 2 + shift..=u32::MAX));
+                        parsed_ranges.push(
+                            first_v
+                                .checked_add(shift + 2)
+                                .ok_or(PatternDecodeError::RangeDecodeOverflow)?
+                                ..=u32::MAX,
+                        );
+
                         break;
                     }
                     let second_v: u32 = arr.parse()?;
 
                     if second_v == 0 {
-                        parsed_ranges.push(IpnInterval::Number(first_v + 2 + shift));
-                        shift += first_v + 2;
+                        let x = first_v
+                            .checked_add(shift + 2)
+                            .ok_or(PatternDecodeError::RangeDecodeOverflow)?;
+                        parsed_ranges.push(x..=x);
+
+                        shift = shift
+                            .checked_add(first_v + 2)
+                            .ok_or(PatternDecodeError::RangeDecodeOverflow)?;
                     } else {
-                        parsed_ranges.push(IpnInterval::Range(
-                            first_v + 2 + shift..=first_v + 2 + shift + second_v,
-                        ));
-                        shift += first_v + 2 + second_v;
+                        parsed_ranges.push(
+                            first_v
+                                .checked_add(2 + shift)
+                                .ok_or(PatternDecodeError::RangeDecodeOverflow)?
+                                ..=first_v
+                                    .checked_add(2 + shift + second_v)
+                                    .ok_or(PatternDecodeError::RangeDecodeOverflow)?,
+                        );
+
+                        shift = shift
+                            .checked_add(first_v + 2 + second_v)
+                            .ok_or(PatternDecodeError::RangeDecodeOverflow)?;
                     }
                 }
-                Ok((IpnPattern::Range(parsed_ranges), s))
+                Ok((canonicalize_ipn_range(parsed_ranges), s))
             }
             _ => Err(PatternDecodeError::InvalidCBOR(
                 hardy_cbor::decode::Error::IncorrectType(
@@ -665,6 +734,17 @@ mod tests {
         assert_eq!(parsed_pattern, eid_pattern);
 
         let eid_pattern: EidPattern = "ipn:[1,5-9].[0,3+].[2-4,10,20+]".parse().unwrap();
+        let mut encoder = Encoder::new();
+        encoder.emit(&eid_pattern);
+        let serialized = encoder.build();
+        let parsed_pattern = hardy_cbor::decode::parse::<EidPattern>(&serialized)
+            .expect("Failed while parsing EidPattern");
+        assert_eq!(parsed_pattern, eid_pattern);
+    }
+
+    // #[test]
+    fn _test_any_ssp_roundtrip() {
+        let eid_pattern: EidPattern = "dtn:**".parse().unwrap();
         let mut encoder = Encoder::new();
         encoder.emit(&eid_pattern);
         let serialized = encoder.build();
