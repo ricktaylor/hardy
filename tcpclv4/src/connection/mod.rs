@@ -7,14 +7,28 @@ pub mod connect;
 pub mod context;
 pub mod listen;
 
-use super::*;
-use rand::seq::IteratorRandom;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     net::SocketAddr,
+    num::NonZeroUsize,
     slice,
     sync::{Arc, Mutex},
 };
+
+use hardy_bpa::{
+    Bytes,
+    cla::{ClaAddress, Sink, TransferOutcome},
+};
+use hardy_bpv7::eid::NodeId;
+use rand::{rng, seq::IteratorRandom as _};
+use tokio::{
+    sync::{self, Semaphore, mpsc, oneshot},
+    task::yield_now,
+};
+use trace_err::*;
+#[cfg(feature = "instrument")]
+use tracing::instrument;
+use tracing::{debug, warn};
 
 // What a forward should do when every pooled session is busy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,10 +40,7 @@ pub enum OnBusy {
     Queue,
 }
 
-pub type ConnectionTx = tokio::sync::mpsc::Sender<(
-    hardy_bpa::Bytes,
-    tokio::sync::oneshot::Sender<hardy_bpa::cla::TransferOutcome>,
-)>;
+pub type ConnectionTx = mpsc::Sender<(Bytes, oneshot::Sender<TransferOutcome>)>;
 
 pub struct Connection {
     pub tx: ConnectionTx,
@@ -44,15 +55,15 @@ struct ConnectionPoolInner {
 
 struct ConnectionPool {
     inner: Mutex<ConnectionPoolInner>,
-    sink: Arc<dyn hardy_bpa::cla::Sink>,
+    sink: Arc<dyn Sink>,
     max_idle: usize,
-    remote_addr: hardy_bpa::cla::ClaAddress,
+    remote_addr: ClaAddress,
 }
 
 impl ConnectionPool {
     fn new(
         conn: Connection,
-        sink: Arc<dyn hardy_bpa::cla::Sink>,
+        sink: Arc<dyn Sink>,
         remote_addr: SocketAddr,
         max_idle: usize,
     ) -> Self {
@@ -65,7 +76,7 @@ impl ConnectionPool {
             }),
             sink,
             max_idle,
-            remote_addr: hardy_bpa::cla::ClaAddress::Tcp(remote_addr),
+            remote_addr: ClaAddress::Tcp(remote_addr),
         }
     }
 
@@ -138,11 +149,7 @@ impl ConnectionPool {
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip(self, bundle)))]
-    async fn try_send(
-        &self,
-        bundle: hardy_bpa::Bytes,
-        on_busy: OnBusy,
-    ) -> Result<hardy_bpa::cla::TransferOutcome, hardy_bpa::Bytes> {
+    async fn try_send(&self, bundle: Bytes, on_busy: OnBusy) -> Result<TransferOutcome, Bytes> {
         // We repeatedly search as this function is async, so changes can happen
         // while running. Cap the retries so a peer whose sessions repeatedly
         // accept-then-fail (while the pool stays above max_idle) can't wedge the
@@ -161,7 +168,7 @@ impl ConnectionPool {
                 }
                 conn
             } {
-                let (tx, rx) = tokio::sync::oneshot::channel();
+                let (tx, rx) = oneshot::channel();
                 if conn.tx.send((bundle.clone(), tx)).await.is_ok() {
                     if let Ok(r) = rx.await {
                         let mut inner = self.inner.lock().trace_expect("Failed to lock mutex");
@@ -205,10 +212,10 @@ impl ConnectionPool {
                     .trace_expect("Failed to lock mutex")
                     .active
                     .iter()
-                    .choose(&mut rand::rng())
+                    .choose(&mut rng())
                     .map(|(l, c)| (*l, c.clone()))
             } {
-                let (tx, rx) = tokio::sync::oneshot::channel();
+                let (tx, rx) = oneshot::channel();
                 if conn_tx.send((bundle.clone(), tx)).await.is_ok() {
                     if let Ok(r) = rx.await {
                         return Ok(r);
@@ -230,18 +237,18 @@ impl ConnectionPool {
             if retries >= MAX_RETRIES {
                 return Err(bundle);
             }
-            tokio::task::yield_now().await;
+            yield_now().await;
         }
     }
 }
 
 pub struct ConnectionRegistry {
-    pools: Mutex<HashMap<SocketAddr, Arc<connection::ConnectionPool>>>,
+    pools: Mutex<HashMap<SocketAddr, Arc<ConnectionPool>>>,
     // One dial at a time per remote address: concurrent forwards that find
     // the pool busy coalesce on this lock instead of racing parallel dials
     // past the capacity bound. Entries are never removed; the map is bounded
     // by the deployment's peer-address cardinality.
-    dial_locks: Mutex<HashMap<SocketAddr, Arc<tokio::sync::Mutex<()>>>>,
+    dial_locks: Mutex<HashMap<SocketAddr, Arc<sync::Mutex<()>>>>,
     // Bounds transfers accepted but not yet resolved with an outcome, per
     // peer: a forward holds a permit from acceptance until its outcome is
     // reported, and an exhausted semaphore withholds further forward
@@ -250,13 +257,13 @@ pub struct ConnectionRegistry {
     // starving admission for healthy peers. Entries are evicted with the
     // peer's session pool; the `Arc` held by any in-flight transfer keeps
     // its semaphore (and permit accounting) alive across eviction.
-    transfer_permits: Mutex<HashMap<SocketAddr, Arc<tokio::sync::Semaphore>>>,
+    transfer_permits: Mutex<HashMap<SocketAddr, Arc<Semaphore>>>,
     max_idle: usize,
-    max_outstanding_transfers: core::num::NonZeroUsize,
+    max_outstanding_transfers: NonZeroUsize,
 }
 
 impl ConnectionRegistry {
-    pub fn new(max_idle: usize, max_outstanding_transfers: core::num::NonZeroUsize) -> Self {
+    pub fn new(max_idle: usize, max_outstanding_transfers: NonZeroUsize) -> Self {
         Self {
             pools: Mutex::new(HashMap::new()),
             dial_locks: Mutex::new(HashMap::new()),
@@ -280,7 +287,7 @@ impl ConnectionRegistry {
 
     // The per-address dial lock. Callers re-check the pool after acquisition:
     // the previous holder's session may already be registered.
-    pub fn dial_lock(&self, remote_addr: SocketAddr) -> Arc<tokio::sync::Mutex<()>> {
+    pub fn dial_lock(&self, remote_addr: SocketAddr) -> Arc<sync::Mutex<()>> {
         self.dial_locks
             .lock()
             .trace_expect("Failed to lock mutex")
@@ -290,16 +297,12 @@ impl ConnectionRegistry {
     }
 
     // The per-address transfer-permit semaphore, created on first use.
-    pub fn transfer_permits(&self, remote_addr: SocketAddr) -> Arc<tokio::sync::Semaphore> {
+    pub fn transfer_permits(&self, remote_addr: SocketAddr) -> Arc<Semaphore> {
         self.transfer_permits
             .lock()
             .trace_expect("Failed to lock mutex")
             .entry(remote_addr)
-            .or_insert_with(|| {
-                Arc::new(tokio::sync::Semaphore::new(
-                    self.max_outstanding_transfers.get(),
-                ))
-            })
+            .or_insert_with(|| Arc::new(Semaphore::new(self.max_outstanding_transfers.get())))
             .clone()
     }
 
@@ -325,7 +328,7 @@ impl ConnectionRegistry {
     #[cfg_attr(feature = "instrument", instrument(skip(self, sink, conn)))]
     pub async fn register_session(
         &self,
-        sink: Arc<dyn hardy_bpa::cla::Sink>,
+        sink: Arc<dyn Sink>,
         conn: Connection,
         remote_addr: SocketAddr,
         node_id: Option<NodeId>,
@@ -336,13 +339,13 @@ impl ConnectionRegistry {
             .trace_expect("Failed to lock mutex")
             .entry(remote_addr)
         {
-            std::collections::hash_map::Entry::Occupied(mut e) => {
+            Entry::Occupied(mut e) => {
                 let pool = e.get_mut();
                 pool.add(conn);
                 pool.clone()
             }
-            std::collections::hash_map::Entry::Vacant(e) => e
-                .insert(Arc::new(connection::ConnectionPool::new(
+            Entry::Vacant(e) => e
+                .insert(Arc::new(ConnectionPool::new(
                     conn,
                     sink,
                     remote_addr,
@@ -397,9 +400,9 @@ impl ConnectionRegistry {
     pub async fn forward(
         &self,
         remote_addr: &SocketAddr,
-        mut bundle: hardy_bpa::Bytes,
+        mut bundle: Bytes,
         on_busy: OnBusy,
-    ) -> Result<hardy_bpa::cla::TransferOutcome, hardy_bpa::Bytes> {
+    ) -> Result<TransferOutcome, Bytes> {
         let pool = self
             .pools
             .lock()
@@ -421,50 +424,48 @@ impl ConnectionRegistry {
 
 #[cfg(test)]
 mod tests {
-    use hardy_bpa::async_trait;
+    use std::time::Duration;
+
+    use hardy_bpa::{
+        async_trait,
+        cla::{self, Acceptance, Segment},
+        stream::Receiver,
+    };
+    use hardy_bpv7::bundle::Id;
+    use tokio::{spawn, time::timeout};
 
     use super::*;
 
-    type ConnectionRx = tokio::sync::mpsc::Receiver<(
-        hardy_bpa::Bytes,
-        tokio::sync::oneshot::Sender<hardy_bpa::cla::TransferOutcome>,
-    )>;
+    type ConnectionRx = mpsc::Receiver<(Bytes, oneshot::Sender<TransferOutcome>)>;
 
     struct MockSink;
 
     #[async_trait]
-    impl hardy_bpa::cla::Sink for MockSink {
+    impl Sink for MockSink {
         async fn unregister(&self) {}
 
         async fn dispatch(
             &self,
             _peer_node: Option<&NodeId>,
-            _peer_addr: Option<&hardy_bpa::cla::ClaAddress>,
-            _stream: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::cla::Segment>,
-        ) -> hardy_bpa::cla::Result<hardy_bpa::cla::Acceptance> {
-            Ok(hardy_bpa::cla::Acceptance::Accepted)
+            _peer_addr: Option<&ClaAddress>,
+            _stream: &mut dyn Receiver<Segment>,
+        ) -> cla::Result<Acceptance> {
+            Ok(Acceptance::Accepted)
         }
 
-        async fn add_peer(
-            &self,
-            _cla_addr: hardy_bpa::cla::ClaAddress,
-            _node_ids: &[NodeId],
-        ) -> hardy_bpa::cla::Result<bool> {
+        async fn add_peer(&self, _cla_addr: ClaAddress, _node_ids: &[NodeId]) -> cla::Result<bool> {
             Ok(true)
         }
 
-        async fn remove_peer(
-            &self,
-            _cla_addr: &hardy_bpa::cla::ClaAddress,
-        ) -> hardy_bpa::cla::Result<bool> {
+        async fn remove_peer(&self, _cla_addr: &ClaAddress) -> cla::Result<bool> {
             Ok(true)
         }
 
         async fn transfer_outcome(
             &self,
-            _bundle_id: &hardy_bpv7::bundle::Id,
-            _outcome: hardy_bpa::cla::TransferOutcome,
-        ) -> hardy_bpa::cla::Result<()> {
+            _bundle_id: &Id,
+            _outcome: TransferOutcome,
+        ) -> cla::Result<()> {
             Ok(())
         }
     }
@@ -474,7 +475,7 @@ mod tests {
     }
 
     fn conn(port: u16) -> (Connection, ConnectionRx) {
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let (tx, rx) = mpsc::channel(1);
         (
             Connection {
                 tx,
@@ -486,9 +487,9 @@ mod tests {
 
     // A stand-in session that accepts every bundle and reports it completed
     fn serve_completed(mut rx: ConnectionRx) {
-        tokio::spawn(async move {
+        spawn(async move {
             while let Some((_bundle, result)) = rx.recv().await {
-                _ = result.send(hardy_bpa::cla::TransferOutcome::Completed);
+                _ = result.send(TransferOutcome::Completed);
             }
         });
     }
@@ -507,9 +508,9 @@ mod tests {
         make_busy(&pool);
 
         // Must signal a dial without blocking on the busy session
-        let r = tokio::time::timeout(
-            tokio::time::Duration::from_secs(1),
-            pool.try_send(hardy_bpa::Bytes::from_static(b"bundle"), OnBusy::Dial),
+        let r = timeout(
+            Duration::from_secs(1),
+            pool.try_send(Bytes::from_static(b"bundle"), OnBusy::Dial),
         )
         .await
         .expect("try_send queued on a busy session instead of signalling a dial");
@@ -534,9 +535,9 @@ mod tests {
             .insert(conn2.local_addr, conn2.tx);
 
         let r = pool
-            .try_send(hardy_bpa::Bytes::from_static(b"bundle"), OnBusy::Dial)
+            .try_send(Bytes::from_static(b"bundle"), OnBusy::Dial)
             .await;
-        assert!(matches!(r, Ok(hardy_bpa::cla::TransferOutcome::Completed)));
+        assert!(matches!(r, Ok(TransferOutcome::Completed)));
     }
 
     #[tokio::test]
@@ -549,9 +550,9 @@ mod tests {
 
         // With dialling ruled out, the forward queues despite spare capacity
         let r = pool
-            .try_send(hardy_bpa::Bytes::from_static(b"bundle"), OnBusy::Queue)
+            .try_send(Bytes::from_static(b"bundle"), OnBusy::Queue)
             .await;
-        assert!(matches!(r, Ok(hardy_bpa::cla::TransferOutcome::Completed)));
+        assert!(matches!(r, Ok(TransferOutcome::Completed)));
     }
 
     #[tokio::test]
@@ -561,9 +562,9 @@ mod tests {
 
         let pool = ConnectionPool::new(conn, Arc::new(MockSink), addr(4556), 6);
         let r = pool
-            .try_send(hardy_bpa::Bytes::from_static(b"bundle"), OnBusy::Dial)
+            .try_send(Bytes::from_static(b"bundle"), OnBusy::Dial)
             .await;
-        assert!(matches!(r, Ok(hardy_bpa::cla::TransferOutcome::Completed)));
+        assert!(matches!(r, Ok(TransferOutcome::Completed)));
 
         let inner = pool.inner.lock().unwrap();
         assert_eq!(inner.idle.len(), 1);

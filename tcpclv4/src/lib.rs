@@ -48,17 +48,6 @@ pub mod tls;
 pub use self::error::Error;
 pub use self::tcpclv4::Tcpclv4;
 
-use core::num::NonZeroU64;
-use hardy_async::sync::spin::Once;
-use hardy_bpv7::eid::NodeId;
-use std::net::SocketAddr;
-use std::sync::Arc;
-use trace_err::*;
-use tracing::{debug, error, info, warn};
-
-#[cfg(feature = "instrument")]
-use tracing::instrument;
-
 /// Seconds to wait for a peer's contact header, bounded so that a value
 /// outside RFC 9174 Section 4.2's recommendation (at most 60 seconds, and
 /// never the instant timeout of zero) is unrepresentable.

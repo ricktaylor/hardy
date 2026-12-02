@@ -1,22 +1,38 @@
 //! [`Tcpclv4`]: the TCPCL entity — the CLA that registers with a BPA.
 
-use core::{
+use std::{
     fmt::{self, Debug, Formatter},
-    num::{NonZeroU32, NonZeroUsize},
+    mem::take,
+    net::{SocketAddr, TcpListener},
+    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
+    sync::{Arc, Mutex},
 };
-use std::{net::TcpListener, sync::Mutex};
 
+use hardy_async::{TaskPool, sync::spin::Once};
 use hardy_bpa::{
-    async_trait,
+    Bytes, async_trait,
     cla::{
         self, Cla, ClaAddress, ClaAddressType, ClaInit, ForwardBundleResult, Sink, TransferOutcome,
     },
+    stream::{Receiver, buffer_stream},
 };
-use hardy_bpv7::bundle::Id;
+use hardy_bpv7::{bundle::Id, eid::NodeId};
+use tokio_util::sync::CancellationToken;
+use trace_err::*;
+#[cfg(feature = "instrument")]
+use tracing::instrument;
+use tracing::{debug, error, info, warn};
 
-use super::*;
-
-use crate::error::Error;
+use crate::{
+    ContactTimeout, KeepaliveInterval,
+    builder::Tcpclv4Builder,
+    connection::{
+        ConnectionRegistry, OnBusy, connect::Connector, context::ConnectionContext,
+        listen::Listener,
+    },
+    error, session,
+    tls::Tls,
+};
 
 /// Registration-time state from BPA.
 struct Inner {
@@ -52,21 +68,21 @@ pub struct Tcpclv4 {
     listen_addresses: Vec<SocketAddr>,
 
     // Computed at construction
-    tls: Option<Arc<tls::Tls>>,
-    registry: Arc<connection::ConnectionRegistry>,
-    session_cancel_token: tokio_util::sync::CancellationToken,
+    tls: Option<Arc<Tls>>,
+    registry: Arc<ConnectionRegistry>,
+    session_cancel_token: CancellationToken,
 
     // Late-init from registration (single atomic)
     inner: Once<Inner>,
 
     // Task management
-    tasks: Arc<hardy_async::TaskPool>,
+    tasks: Arc<TaskPool>,
 }
 
 impl Tcpclv4 {
     /// Starts building a [`Tcpclv4`] with the defaults documented on the builder's methods.
-    pub fn builder() -> builder::Tcpclv4Builder {
-        builder::Tcpclv4Builder::new()
+    pub fn builder() -> Tcpclv4Builder {
+        Tcpclv4Builder::new()
     }
 
     // Assembles the entity from the builder's inputs and the loaded TLS
@@ -82,7 +98,7 @@ impl Tcpclv4 {
         transfer_mru: NonZeroU64,
         max_idle_connections: usize,
         max_outstanding_transfers: NonZeroUsize,
-        tls: Option<Arc<tls::Tls>>,
+        tls: Option<Arc<Tls>>,
     ) -> Self {
         // A bound socket always has a local address; one it cannot report
         // is left out of the Debug list rather than failing construction.
@@ -101,13 +117,13 @@ impl Tcpclv4 {
             max_outstanding_transfers,
             listen_addresses,
             tls,
-            registry: Arc::new(connection::ConnectionRegistry::new(
+            registry: Arc::new(ConnectionRegistry::new(
                 max_idle_connections,
                 max_outstanding_transfers,
             )),
-            session_cancel_token: tokio_util::sync::CancellationToken::new(),
+            session_cancel_token: CancellationToken::new(),
             inner: Once::new(),
-            tasks: Arc::new(hardy_async::TaskPool::new()),
+            tasks: Arc::new(TaskPool::new()),
         }
     }
 
@@ -143,7 +159,7 @@ impl Tcpclv4 {
         })?;
 
         for _ in 0..5 {
-            let conn = connection::connect::Connector {
+            let conn = Connector {
                 tasks: self.tasks.clone(),
                 ctx: ctx.clone(),
             };
@@ -151,20 +167,20 @@ impl Tcpclv4 {
                 Ok(()) => return Ok(()),
                 Err(session::Error::PeerTimeout) => {}
                 Err(e) => {
-                    return Err(cla::Error::Internal(Error::from(e).into()));
+                    return Err(cla::Error::Internal(error::Error::from(e).into()));
                 }
             }
         }
         Err(cla::Error::Internal(
-            Error::from(session::Error::PeerTimeout).into(),
+            error::Error::from(session::Error::PeerTimeout).into(),
         ))
     }
 
     /// Creates a ConnectionContext for use in connect/forward operations.
-    fn connection_context(&self) -> Option<connection::context::ConnectionContext> {
+    fn connection_context(&self) -> Option<ConnectionContext> {
         let inner = self.inner.get()?;
 
-        Some(connection::context::ConnectionContext {
+        Some(ConnectionContext {
             contact_timeout: self.contact_timeout,
             keepalive_interval: self.keepalive_interval,
             segment_mru: inner.segment_mru,
@@ -181,7 +197,7 @@ impl Tcpclv4 {
     // Registration consumes the entity's sink slot and its bound listener
     // sockets, so it succeeds exactly once.
     fn start_listeners(&self) {
-        let listeners = std::mem::take(
+        let listeners = take(
             &mut *self
                 .listeners
                 .lock()
@@ -192,7 +208,7 @@ impl Tcpclv4 {
                 .connection_context()
                 .trace_expect("start_listeners called before registration");
 
-            let acceptor = connection::listen::Listener {
+            let acceptor = Listener {
                 connection_rate_limit: self.connection_rate_limit,
                 ctx,
             };
@@ -264,7 +280,7 @@ impl Cla for Tcpclv4 {
             }
         });
         if !first_registration {
-            warn!("Registration refused: {}", Error::AlreadyRegistered);
+            warn!("Registration refused: {}", error::Error::AlreadyRegistered);
             return;
         }
 
@@ -297,7 +313,7 @@ impl Cla for Tcpclv4 {
         cla_addr: &ClaAddress,
         bundle_id: &Id,
         total_len: u64,
-        stream: &mut dyn hardy_bpa::stream::Receiver<cla::Segment>,
+        stream: &mut dyn Receiver<cla::Segment>,
     ) -> cla::Result<ForwardBundleResult> {
         let ctx = self.connection_context().ok_or_else(|| {
             error!("forward called before on_register!");
@@ -308,7 +324,7 @@ impl Cla for Tcpclv4 {
             return Ok(ForwardBundleResult::NoNeighbour);
         };
 
-        let bundle = hardy_bpa::stream::buffer_stream(stream, total_len).await?;
+        let bundle = buffer_stream(stream, total_len).await?;
 
         debug!("Forwarding bundle to TCPCLv4 peer at {remote_addr}");
 
@@ -349,17 +365,17 @@ const DIAL_ATTEMPTS: usize = 5;
 // connections as the pool allows, and return the terminal outcome of the
 // transfer: `Completed` only once the peer has fully acknowledged it.
 async fn transmit(
-    tasks: Arc<hardy_async::TaskPool>,
-    ctx: &connection::context::ConnectionContext,
+    tasks: Arc<TaskPool>,
+    ctx: &ConnectionContext,
     remote_addr: SocketAddr,
-    mut bundle: hardy_bpa::Bytes,
+    mut bundle: Bytes,
 ) -> TransferOutcome {
     for _ in 0..DIAL_ATTEMPTS {
         // Use a pooled session, dialing a new connection when the
         // pool has capacity and no session is free
         bundle = match ctx
             .registry
-            .forward(&remote_addr, bundle, connection::OnBusy::Dial)
+            .forward(&remote_addr, bundle, OnBusy::Dial)
             .await
         {
             Ok(r) => {
@@ -380,7 +396,7 @@ async fn transmit(
         let _dialing = dial_lock.lock().await;
         bundle = match ctx
             .registry
-            .forward(&remote_addr, bundle, connection::OnBusy::Dial)
+            .forward(&remote_addr, bundle, OnBusy::Dial)
             .await
         {
             Ok(r) => return r,
@@ -388,7 +404,7 @@ async fn transmit(
         };
 
         // Do a new active connect
-        let conn = connection::connect::Connector {
+        let conn = Connector {
             tasks: tasks.clone(),
             ctx: ctx.clone(),
         };
@@ -407,7 +423,7 @@ async fn transmit(
                 debug!("Dial to {remote_addr} failed: {e:?}; falling back to a busy session");
                 return ctx
                     .registry
-                    .forward(&remote_addr, bundle, connection::OnBusy::Queue)
+                    .forward(&remote_addr, bundle, OnBusy::Queue)
                     .await
                     .unwrap_or(TransferOutcome::Failed);
             }
@@ -417,7 +433,7 @@ async fn transmit(
     // Repeated dial timeouts: last try on a busy session before
     // giving up on the transfer
     ctx.registry
-        .forward(&remote_addr, bundle, connection::OnBusy::Queue)
+        .forward(&remote_addr, bundle, OnBusy::Queue)
         .await
         .unwrap_or(TransferOutcome::Failed)
 }
@@ -436,7 +452,7 @@ mod tests {
             &self,
             _peer_node: Option<&NodeId>,
             _peer_addr: Option<&ClaAddress>,
-            _stream: &mut dyn hardy_bpa::stream::Receiver<cla::Segment>,
+            _stream: &mut dyn Receiver<cla::Segment>,
         ) -> cla::Result<cla::Acceptance> {
             Ok(cla::Acceptance::Accepted)
         }
@@ -539,7 +555,7 @@ mod tests {
     // background accept task.
     #[test]
     fn bind_failures_surface_at_build() {
-        let occupied = std::net::TcpListener::bind("[::1]:0").unwrap();
+        let occupied = TcpListener::bind("[::1]:0").unwrap();
         let address = occupied.local_addr().unwrap();
         let Err(err) = Tcpclv4::builder().listen(address).build() else {
             panic!("binding an occupied port must fail");
@@ -554,7 +570,7 @@ mod tests {
         let Err(err) = Tcpclv4::builder()
             .listen("[::1]:0".parse().unwrap())
             .tls(
-                tls::Tls::builder()
+                Tls::builder()
                     .dangerous()
                     .insecure_skip_verify()
                     .required(true),
@@ -589,7 +605,7 @@ mod tests {
     fn required_material_lands_as_the_required_policy() {
         let cla = Tcpclv4::builder()
             .tls(
-                tls::Tls::builder()
+                Tls::builder()
                     .dangerous()
                     .insecure_skip_verify()
                     .required(true),

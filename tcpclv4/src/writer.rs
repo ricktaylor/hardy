@@ -1,8 +1,17 @@
-use core::ops::ControlFlow;
+use std::{fmt::Debug, future::pending, ops::ControlFlow, time::Duration};
 
-use futures::SinkExt;
+use futures::{Sink, SinkExt};
+use tokio::{
+    sync::{
+        mpsc::{self, error::TryRecvError},
+        oneshot,
+    },
+    time::{Instant, sleep},
+};
+use tokio_util::sync::CancellationToken;
+use tracing::debug;
 
-use super::*;
+use crate::codec::Message;
 
 /// Failure modes of [`WriterHandle::send`]. Two variants instead of a
 /// tri-state `Result<bool, E>`: a closed writer cannot be mistaken for
@@ -21,14 +30,14 @@ pub enum SendError<E> {
 pub enum WriteCommand<E> {
     // Send a message, flush, and report the result.
     Send {
-        msg: codec::Message,
-        result: tokio::sync::oneshot::Sender<Result<(), E>>,
+        msg: Message,
+        result: oneshot::Sender<Result<(), E>>,
     },
     // Queue a message for transmission without waiting for completion. The
     // writer flushes once its command queue runs dry; a write failure closes
     // the writer, which later commands observe as a closed channel.
     Feed {
-        msg: codec::Message,
+        msg: Message,
     },
     // Close the writer.
     Close,
@@ -36,7 +45,7 @@ pub enum WriteCommand<E> {
 
 // Handle for sending commands to the writer task.
 pub struct WriterHandle<E> {
-    tx: tokio::sync::mpsc::Sender<WriteCommand<E>>,
+    tx: mpsc::Sender<WriteCommand<E>>,
 }
 
 impl<E> Clone for WriterHandle<E> {
@@ -49,23 +58,23 @@ impl<E> Clone for WriterHandle<E> {
 
 // Reserved space for feeding a single message, obtained via
 // [WriterHandle::reserve].
-pub struct FeedPermit<'a, E>(tokio::sync::mpsc::Permit<'a, WriteCommand<E>>);
+pub struct FeedPermit<'a, E>(mpsc::Permit<'a, WriteCommand<E>>);
 
 impl<E> FeedPermit<'_, E> {
     // Queue the message on the reserved slot. Never blocks.
-    pub fn feed(self, msg: codec::Message) {
+    pub fn feed(self, msg: Message) {
         self.0.send(WriteCommand::Feed { msg });
     }
 }
 
 impl<E> WriterHandle<E> {
-    pub fn new(tx: tokio::sync::mpsc::Sender<WriteCommand<E>>) -> Self {
+    pub fn new(tx: mpsc::Sender<WriteCommand<E>>) -> Self {
         Self { tx }
     }
 
     // Send a message, wait for it to be written and flushed.
-    pub async fn send(&self, msg: codec::Message) -> Result<(), SendError<E>> {
-        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+    pub async fn send(&self, msg: Message) -> Result<(), SendError<E>> {
+        let (result_tx, result_rx) = oneshot::channel();
         if self
             .tx
             .send(WriteCommand::Send {
@@ -88,7 +97,7 @@ impl<E> WriterHandle<E> {
     // Queue a message without waiting for the write to complete. Write errors
     // surface as a closed writer on a later command.
     // Returns false if the writer has closed.
-    pub async fn feed(&self, msg: codec::Message) -> bool {
+    pub async fn feed(&self, msg: Message) -> bool {
         self.tx.send(WriteCommand::Feed { msg }).await.is_ok()
     }
 
@@ -116,24 +125,24 @@ impl<E> WriterHandle<E> {
 // channel rather than blocking on transport writes.
 pub struct SessionWriter<W>
 where
-    W: futures::Sink<codec::Message> + core::marker::Unpin,
+    W: Sink<Message> + Unpin,
 {
     writer: W,
-    from_session: tokio::sync::mpsc::Receiver<WriteCommand<W::Error>>,
-    keepalive_interval: Option<tokio::time::Duration>,
-    cancel_token: tokio_util::sync::CancellationToken,
+    from_session: mpsc::Receiver<WriteCommand<W::Error>>,
+    keepalive_interval: Option<Duration>,
+    cancel_token: CancellationToken,
 }
 
 impl<W> SessionWriter<W>
 where
-    W: futures::Sink<codec::Message> + core::marker::Unpin,
-    W::Error: core::fmt::Debug,
+    W: Sink<Message> + Unpin,
+    W::Error: Debug,
 {
     pub fn new(
         writer: W,
-        from_session: tokio::sync::mpsc::Receiver<WriteCommand<W::Error>>,
-        keepalive_interval: Option<tokio::time::Duration>,
-        cancel_token: tokio_util::sync::CancellationToken,
+        from_session: mpsc::Receiver<WriteCommand<W::Error>>,
+        keepalive_interval: Option<Duration>,
+        cancel_token: CancellationToken,
     ) -> Self {
         Self {
             writer,
@@ -151,7 +160,7 @@ where
     //    stream into the transport without intermediate flushes
     // 3. Sending keepalives when idle
     pub async fn run(mut self) {
-        let mut last_sent = tokio::time::Instant::now();
+        let mut last_sent = Instant::now();
         let mut needs_flush = false;
 
         loop {
@@ -174,7 +183,7 @@ where
                             break;
                         }
                     }
-                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    Err(TryRecvError::Empty) => {
                         let cancel_token = self.cancel_token.clone();
                         let flushed = tokio::select! {
                             biased;
@@ -190,7 +199,7 @@ where
                         }
                         needs_flush = false;
                     }
-                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+                    Err(TryRecvError::Disconnected) => break,
                 }
                 continue;
             }
@@ -208,13 +217,13 @@ where
                             debug!("Writer cancelled");
                             break;
                         }
-                        r = self.writer.send(codec::Message::Keepalive) => r,
+                        r = self.writer.send(Message::Keepalive) => r,
                     };
                     if sent.is_err() {
                         debug!("Failed to send keepalive, closing writer");
                         break;
                     }
-                    last_sent = tokio::time::Instant::now();
+                    last_sent = Instant::now();
                     continue;
                 }
                 Some(interval - elapsed)
@@ -245,9 +254,9 @@ where
                 // Keepalive timeout (only triggers when idle)
                 _ = async {
                     if let Some(sleep_duration) = keepalive_sleep {
-                        tokio::time::sleep(sleep_duration).await
+                        sleep(sleep_duration).await
                     } else {
-                        core::future::pending::<()>().await
+                        pending::<()>().await
                     }
                 } => {
                     let cancel_token = self.cancel_token.clone();
@@ -257,13 +266,13 @@ where
                             debug!("Writer cancelled");
                             break;
                         }
-                        r = self.writer.send(codec::Message::Keepalive) => r,
+                        r = self.writer.send(Message::Keepalive) => r,
                     };
                     if sent.is_err() {
                         debug!("Failed to send keepalive, closing writer");
                         break;
                     }
-                    last_sent = tokio::time::Instant::now();
+                    last_sent = Instant::now();
                 }
             }
         }
@@ -279,7 +288,7 @@ where
     async fn handle_command(
         &mut self,
         cmd: WriteCommand<W::Error>,
-        last_sent: &mut tokio::time::Instant,
+        last_sent: &mut Instant,
         needs_flush: &mut bool,
     ) -> ControlFlow<()> {
         let cancel_token = self.cancel_token.clone();
@@ -303,7 +312,7 @@ where
                 if failed {
                     debug!("Failed to send {msg_type:?}, closing writer");
                 } else {
-                    *last_sent = tokio::time::Instant::now();
+                    *last_sent = Instant::now();
                     // SinkExt::send flushes
                     *needs_flush = false;
                 }
@@ -328,7 +337,7 @@ where
                     debug!("Failed to feed {msg_type:?}, closing writer");
                     return ControlFlow::Break(());
                 }
-                *last_sent = tokio::time::Instant::now();
+                *last_sent = Instant::now();
                 *needs_flush = true;
                 ControlFlow::Continue(())
             }
@@ -346,19 +355,19 @@ where
 // to spawn the writer in their own task pool.
 pub fn create_writer<W>(
     writer: W,
-    keepalive_interval: Option<tokio::time::Duration>,
-    cancel_token: tokio_util::sync::CancellationToken,
+    keepalive_interval: Option<Duration>,
+    cancel_token: CancellationToken,
 ) -> (WriterHandle<W::Error>, SessionWriter<W>)
 where
-    W: futures::Sink<codec::Message> + core::marker::Unpin,
-    W::Error: core::fmt::Debug,
+    W: Sink<Message> + Unpin,
+    W::Error: Debug,
 {
     // Channel for session to send commands to writer
     // Bounded to 16 to provide backpressure while allowing segments to
     // stream. The buffered bytes scale with segment size: 16 x segment_mtu
     // per session (256 KiB at the default MRU, 16 MiB at a 1 MiB
     // segment-mru).
-    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let (tx, rx) = mpsc::channel(16);
 
     let handle = WriterHandle::new(tx);
     let writer_task = SessionWriter::new(writer, rx, keepalive_interval, cancel_token);
@@ -373,11 +382,11 @@ mod tests {
     // send() reports Closed, not success, when the writer task is gone.
     #[tokio::test]
     async fn send_reports_closed_writer() {
-        let (tx, rx) = tokio::sync::mpsc::channel::<WriteCommand<crate::codec::Error>>(1);
+        let (tx, rx) = mpsc::channel::<WriteCommand<crate::codec::Error>>(1);
         drop(rx);
         let handle = WriterHandle::new(tx);
         assert!(matches!(
-            handle.send(codec::Message::Keepalive).await,
+            handle.send(Message::Keepalive).await,
             Err(SendError::Closed)
         ));
     }

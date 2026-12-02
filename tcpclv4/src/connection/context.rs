@@ -1,13 +1,39 @@
-use core::num::NonZeroU64;
-use std::net::SocketAddr;
-
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-    sync::mpsc::*,
+use std::{
+    fmt::{self, Debug, Formatter},
+    net::SocketAddr,
+    num::NonZeroU64,
+    sync::Arc,
+    time::Duration,
 };
 
-use super::*;
+use futures::{SinkExt, StreamExt};
+use hardy_bpa::cla::{ClaAddress, Sink};
+use hardy_bpv7::eid::NodeId;
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::TcpStream,
+    spawn,
+    sync::mpsc::channel,
+    time::timeout,
+};
+use tokio_util::sync::CancellationToken;
+use trace_err::*;
+#[cfg(feature = "instrument")]
+use tracing::instrument;
+use tracing::{debug, warn};
+
+use crate::{
+    ContactTimeout, KeepaliveInterval,
+    codec::{
+        Error, Message, MessageCodec, MessageRejectMessage, MessageRejectionReasonCode,
+        SessionInitMessage, SessionTermReasonCode,
+    },
+    connection::{Connection, ConnectionRegistry},
+    session::Session,
+    tls::Tls,
+    transport::{next_with_timeout, terminate},
+    writer::create_writer,
+};
 
 /// Data needed to handle a connection, without the TaskPool to avoid circular references.
 ///
@@ -21,15 +47,15 @@ pub struct ConnectionContext {
     pub segment_mru: NonZeroU64,
     pub transfer_mru: NonZeroU64,
     pub node_ids: Arc<[NodeId]>,
-    pub sink: Arc<dyn hardy_bpa::cla::Sink>,
-    pub registry: Arc<connection::ConnectionRegistry>,
-    pub tls: Option<Arc<tls::Tls>>,
-    pub session_cancel_token: tokio_util::sync::CancellationToken,
+    pub sink: Arc<dyn Sink>,
+    pub registry: Arc<ConnectionRegistry>,
+    pub tls: Option<Arc<Tls>>,
+    pub session_cancel_token: CancellationToken,
     pub task_cancel_token: hardy_async::CancellationToken,
 }
 
-impl std::fmt::Debug for ConnectionContext {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for ConnectionContext {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConnectionContext")
             .field("contact_timeout", &self.contact_timeout)
             .field("keepalive_interval", &self.keepalive_interval)
@@ -43,8 +69,8 @@ impl std::fmt::Debug for ConnectionContext {
 
 impl ConnectionContext {
     /// Returns the contact timeout as a Duration.
-    pub fn contact_timeout_duration(&self) -> tokio::time::Duration {
-        tokio::time::Duration::from_secs(u64::from(self.contact_timeout.get()))
+    pub fn contact_timeout_duration(&self) -> Duration {
+        Duration::from_secs(u64::from(self.contact_timeout.get()))
     }
 
     // The CAN_TLS flag must be honest per role (RFC 9174 Section 4.2:
@@ -72,9 +98,9 @@ impl ConnectionContext {
 
     /// Convert a keepalive interval (in seconds) to an Option<Duration>.
     /// Returns None if the interval is 0 (keepalive disabled).
-    pub fn keepalive_as_duration(interval_secs: u16) -> Option<tokio::time::Duration> {
+    pub fn keepalive_as_duration(interval_secs: u16) -> Option<Duration> {
         if interval_secs != 0 {
-            Some(tokio::time::Duration::from_secs(interval_secs as u64))
+            Some(Duration::from_secs(interval_secs as u64))
         } else {
             None
         }
@@ -96,7 +122,7 @@ impl ConnectionContext {
 
         // Receive contact header
         let mut buffer = [0u8; 6];
-        match tokio::time::timeout(
+        match timeout(
             self.contact_timeout_duration(),
             stream.read_exact(&mut buffer),
         )
@@ -131,10 +157,10 @@ impl ConnectionContext {
             debug!(%local_addr, %remote_addr, "Unsupported protocol version {}", buffer[4]);
 
             // Terminate session
-            return transport::terminate(
-                codec::MessageCodec::new_framed(stream),
-                codec::SessionTermReasonCode::VersionMismatch,
-                self.contact_timeout.get(),
+            return terminate(
+                MessageCodec::new_framed(stream),
+                SessionTermReasonCode::VersionMismatch,
+                Duration::from_secs(self.contact_timeout.get().into()),
                 &self.task_cancel_token,
             )
             .await;
@@ -159,10 +185,10 @@ impl ConnectionContext {
             debug!(%local_addr, %remote_addr, "TLS requested by peer, but this listener cannot serve TLS (no identity configured)");
         } else if self.tls.as_ref().is_some_and(|tls| tls.is_required()) {
             warn!(%local_addr, %remote_addr, "Peer does not support TLS, but TLS is required by configuration");
-            return transport::terminate(
-                codec::MessageCodec::new_framed(stream),
-                codec::SessionTermReasonCode::ContactFailure,
-                self.contact_timeout.get(),
+            return terminate(
+                MessageCodec::new_framed(stream),
+                SessionTermReasonCode::ContactFailure,
+                Duration::from_secs(self.contact_timeout.get().into()),
                 &self.task_cancel_token,
             )
             .await;
@@ -173,7 +199,7 @@ impl ConnectionContext {
             local_addr,
             remote_addr,
             None,
-            codec::MessageCodec::new_framed(stream),
+            MessageCodec::new_framed(stream),
         )
         .await
     }
@@ -187,17 +213,17 @@ impl ConnectionContext {
         segment_mtu: Option<usize>,
         mut transport: T,
     ) where
-        T: futures::StreamExt<Item = Result<codec::Message, codec::Error>>
-            + futures::SinkExt<codec::Message, Error = codec::Error>
-            + std::marker::Unpin
+        T: StreamExt<Item = Result<Message, Error>>
+            + SinkExt<Message, Error = Error>
+            + Unpin
             + Send
             + 'static,
     {
         // Read the SESS_INIT message with timeout
         let peer_init = loop {
-            match transport::next_with_timeout(
+            match next_with_timeout(
                 &mut transport,
-                self.contact_timeout.get(),
+                Duration::from_secs(self.contact_timeout.get().into()),
                 &self.task_cancel_token,
             )
             .await
@@ -206,14 +232,14 @@ impl ConnectionContext {
                     debug!(%local_addr, %remote_addr, "Failed to receive SESS_INIT message: {e:?}");
                     return;
                 }
-                Ok(codec::Message::SessionInit(init)) => break init,
+                Ok(Message::SessionInit(init)) => break init,
                 Ok(msg) => {
                     debug!(%local_addr, %remote_addr, "Unexpected message while waiting for SESS_INIT: {msg:?}");
 
                     // Send a MSG_REJECT/Unexpected message
                     if let Err(e) = transport
-                        .send(codec::Message::Reject(codec::MessageRejectMessage {
-                            reason_code: codec::MessageRejectionReasonCode::Unexpected,
+                        .send(Message::Reject(MessageRejectMessage {
+                            reason_code: MessageRejectionReasonCode::Unexpected,
                             rejected_message: msg.message_type() as u8,
                         }))
                         .await
@@ -242,7 +268,7 @@ impl ConnectionContext {
 
         // Send our SESS_INIT message
         if let Err(e) = transport
-            .send(codec::Message::SessionInit(codec::SessionInitMessage {
+            .send(Message::SessionInit(SessionInitMessage {
                 keepalive_interval: self.keepalive_interval.get(),
                 segment_mru: self.segment_mru.get(),
                 transfer_mru: self.transfer_mru.get(),
@@ -265,10 +291,10 @@ impl ConnectionContext {
         for i in &peer_init.session_extensions {
             if i.flags.critical {
                 // We just don't support extensions!
-                return transport::terminate(
+                return terminate(
                     transport,
-                    codec::SessionTermReasonCode::ContactFailure,
-                    keepalive_interval * 2,
+                    SessionTermReasonCode::ContactFailure,
+                    Duration::from_secs(u64::from(keepalive_interval) * 2),
                     &self.task_cancel_token,
                 )
                 .await;
@@ -277,7 +303,7 @@ impl ConnectionContext {
 
         let (tx, rx) = channel(1);
         let peer_node = peer_init.node_id.clone();
-        let peer_addr = Some(hardy_bpa::cla::ClaAddress::Tcp(remote_addr));
+        let peer_addr = Some(ClaAddress::Tcp(remote_addr));
         let cancel_token = self.session_cancel_token.clone();
         let keepalive_duration = Self::keepalive_as_duration(keepalive_interval);
 
@@ -288,7 +314,7 @@ impl ConnectionContext {
 
         // Create the writer task (handles keepalives independently)
         let (writer_handle, writer_task) =
-            writer::create_writer(transport_writer, keepalive_duration, cancel_token.clone());
+            create_writer(transport_writer, keepalive_duration, cancel_token.clone());
 
         // Spawn the writer task (not in a TaskPool - the session owns
         // the writer's lifecycle via WriteCommand::Close and cancel_token)
@@ -301,9 +327,9 @@ impl ConnectionContext {
             span.follows_from(tracing::Span::current());
             tracing::Instrument::instrument(task, span)
         };
-        tokio::spawn(task);
+        spawn(task);
 
-        let (session, ingest_rx) = session::Session::new(
+        let (session, ingest_rx) = Session::new(
             transport_reader,
             writer_handle,
             self.sink.clone(),
@@ -320,7 +346,7 @@ impl ConnectionContext {
         self.registry
             .register_session(
                 self.sink.clone(),
-                connection::Connection { tx, local_addr },
+                Connection { tx, local_addr },
                 remote_addr,
                 peer_init.node_id,
             )
@@ -345,7 +371,7 @@ impl ConnectionContext {
         stream: TcpStream,
         remote_addr: SocketAddr,
         local_addr: SocketAddr,
-        tls_config: Arc<tls::Tls>,
+        tls_config: Arc<Tls>,
     ) {
         // Guarded by the has_identity() check before tls_accept is called
         let acceptor = tls_config
@@ -366,7 +392,7 @@ impl ConnectionContext {
                     local_addr,
                     remote_addr,
                     None,
-                    codec::MessageCodec::new_framed(tls_stream),
+                    MessageCodec::new_framed(tls_stream),
                 )
                 .await;
             }

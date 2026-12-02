@@ -1,9 +1,12 @@
-use super::*;
+use std::{io, string::FromUtf8Error};
+
+use hardy_bpv7::eid::{self, NodeId};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::{
-    bytes::{Buf, BufMut, Bytes, BytesMut},
-    codec::Decoder,
+    bytes::{Buf as _, BufMut as _, Bytes, BytesMut},
+    codec::{Decoder, Encoder, Framed},
 };
+use tracing::debug;
 
 /// The TCPCLv4 message codec's failures: bytes that do not decode as the
 /// RFC 9174 wire dialect, and the I/O errors of the framed stream.
@@ -16,15 +19,15 @@ pub enum Error {
     /// The framed stream's underlying I/O failed; `From<codec::Error>` for
     /// the session error reclassifies this as transport, not dialect.
     #[error(transparent)]
-    Io(#[from] std::io::Error),
+    Io(#[from] io::Error),
 
     /// A SESS_INIT node ID is not valid UTF-8.
     #[error("Invalid Node Id string: {0}")]
-    InvalidNodeIdUtf8(#[from] std::string::FromUtf8Error),
+    InvalidNodeIdUtf8(#[from] FromUtf8Error),
 
     /// A SESS_INIT node ID does not parse as a BPv7 EID.
     #[error("Invalid Node Id: {0}")]
-    InvalidNodeId(#[from] hardy_bpv7::eid::Error),
+    InvalidNodeId(#[from] eid::Error),
 
     /// A session extension item claims more bytes than its message holds.
     #[error("Extension item exceeds remaining length")]
@@ -391,7 +394,7 @@ impl MessageRejectMessage {
             Ok(Some(Message::Reject(MessageRejectMessage {
                 reason_code: src.get_u8().into(),
                 // Ensure we convert the rejected message type to something we could have sent!
-                rejected_message: codec::MessageType::try_from(src.get_u8())? as u8,
+                rejected_message: MessageType::try_from(src.get_u8())? as u8,
             })))
         }
     }
@@ -802,14 +805,12 @@ impl From<TransferSegmentExtensionFlags> for u8 {
 pub struct MessageCodec {}
 
 impl MessageCodec {
-    pub fn new_framed<T: AsyncRead + AsyncWrite + Sized>(
-        io: T,
-    ) -> tokio_util::codec::Framed<T, Self> {
+    pub fn new_framed<T: AsyncRead + AsyncWrite + Sized>(io: T) -> Framed<T, Self> {
         Self {}.framed(io)
     }
 }
 
-impl tokio_util::codec::Decoder for MessageCodec {
+impl Decoder for MessageCodec {
     type Item = Message;
     type Error = Error;
 
@@ -846,7 +847,7 @@ impl tokio_util::codec::Decoder for MessageCodec {
     }
 }
 
-impl tokio_util::codec::Encoder<Message> for MessageCodec {
+impl Encoder<Message> for MessageCodec {
     type Error = Error;
 
     fn encode(&mut self, item: Message, dst: &mut BytesMut) -> Result<(), Self::Error> {

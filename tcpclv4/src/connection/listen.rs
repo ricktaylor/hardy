@@ -1,19 +1,31 @@
-use super::*;
 use std::{
+    fmt::{self, Debug, Formatter},
+    io,
     net::SocketAddr,
+    num::NonZeroU32,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
-use tokio::net::{TcpListener, TcpStream};
-use tower::{Service, ServiceExt};
+
+use hardy_async::TaskPool;
+use tokio::net::{self, TcpStream};
+use tower::{Service, ServiceBuilder, ServiceExt as _};
+use trace_err::*;
+#[cfg(feature = "instrument")]
+use tracing::instrument;
+use tracing::{debug, error, info, warn};
+
+use crate::connection::context::ConnectionContext;
 
 struct ListenerService {
-    listener: TcpListener,
+    listener: net::TcpListener,
     ready: Option<(TcpStream, SocketAddr)>,
 }
 
 impl ListenerService {
-    fn new(listener: TcpListener) -> Self {
+    fn new(listener: net::TcpListener) -> Self {
         Self {
             listener,
             ready: None,
@@ -21,9 +33,9 @@ impl ListenerService {
     }
 }
 
-impl tower::Service<()> for ListenerService {
+impl Service<()> for ListenerService {
     type Response = (TcpStream, SocketAddr);
-    type Error = std::io::Error;
+    type Error = io::Error;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -39,12 +51,12 @@ impl tower::Service<()> for ListenerService {
 }
 
 pub struct Listener {
-    pub connection_rate_limit: core::num::NonZeroU32,
-    pub ctx: context::ConnectionContext,
+    pub connection_rate_limit: NonZeroU32,
+    pub ctx: ConnectionContext,
 }
 
-impl std::fmt::Debug for Listener {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for Listener {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("Listener")
             .field("connection_rate_limit", &self.connection_rate_limit)
             .field("ctx", &self.ctx)
@@ -56,8 +68,8 @@ impl Listener {
     // The socket arrives already bound (and non-blocking) from the
     // builder; this task registers it with the runtime and accepts.
     #[cfg_attr(feature = "instrument", instrument(skip(tasks, listener)))]
-    pub async fn listen(self, tasks: Arc<hardy_async::TaskPool>, listener: std::net::TcpListener) {
-        let Ok(listener) = TcpListener::from_std(listener)
+    pub async fn listen(self, tasks: Arc<TaskPool>, listener: std::net::TcpListener) {
+        let Ok(listener) = net::TcpListener::from_std(listener)
             .inspect_err(|e| error!("Failed to register the TCP listener with the runtime: {e:?}"))
         else {
             return;
@@ -69,10 +81,10 @@ impl Listener {
         }
 
         // We can layer services here
-        let mut svc = tower::ServiceBuilder::new()
+        let mut svc = ServiceBuilder::new()
             .rate_limit(
                 u64::from(self.connection_rate_limit.get()),
-                std::time::Duration::from_secs(1),
+                Duration::from_secs(1),
             )
             .service(ListenerService::new(listener));
 
