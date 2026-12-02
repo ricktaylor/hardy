@@ -123,6 +123,8 @@ impl ConnectionPool {
         (inner.node.clone(), inner.dialable, inner.advertised)
     }
 
+    // Reports the pool's adjacency for `node` to the BPA, and returns whether
+    // the BPA added it: a refusal or an error leaves the pool not advertised.
     // Called under the registry's membership lock.
     #[cfg_attr(feature = "instrument", instrument(skip(self), fields(addr = %self.remote_addr)))]
     async fn advertise(&self, node: &NodeId) -> bool {
@@ -286,9 +288,12 @@ impl ConnectionPool {
     }
 }
 
+// What a node's pools hold once `reconcile` has run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NodeAdjacency {
+    // No pool in the registry names the node.
     NoPool,
+    // A pool holds the node's adjacency.
     Held,
     // Pools name the node, but every advertise failed or was refused.
     NotHeld,
@@ -469,7 +474,9 @@ impl ConnectionRegistry {
         };
         self.pool_closed.notify_waiters();
 
-        // Evicted so the map tracks peer churn instead of growing.
+        // The pool is gone, so its permit semaphore goes too, and the map tracks
+        // peer churn instead of growing. In-flight transfers keep the
+        // semaphore alive through their own `Arc`s.
         self.transfer_permits
             .lock()
             .trace_expect("Failed to lock mutex")
@@ -479,8 +486,8 @@ impl ConnectionRegistry {
         let Some(node) = node else {
             return;
         };
-        // Before the withdrawal, so an accepted pool takes the node over without
-        // a gap.
+        // The node's other pools are reconciled before this one is withdrawn,
+        // so an accepted pool takes the node over without a gap.
         let held = self.reconcile(&node).await;
         if !advertised {
             return;
@@ -501,7 +508,8 @@ impl ConnectionRegistry {
 
     // Every dialable pool naming `node` is advertised, and a pool of accepted
     // sessions only while no dialable pool's adjacency is held (see Peer
-    // identity in the design doc). Called under the membership lock.
+    // identity in the design doc). Returns what the node's pools are left
+    // holding. Called under the membership lock.
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
     async fn reconcile(&self, node: &NodeId) -> NodeAdjacency {
         let (dialable, accepted): (Vec<_>, Vec<_>) = self
@@ -932,6 +940,39 @@ mod tests {
 
         assert!(registry.dial_lock(addr(50000)).is_none());
         assert!(registry.dial_lock(addr(4556)).is_some());
+    }
+
+    // The second session joins through `add`, which the constructor's check
+    // doesn't cover.
+    #[tokio::test]
+    async fn accepted_sessions_never_make_a_pool_dialable() {
+        let registry = registry();
+        let (first, rx1) = conn(1);
+        let (second, rx2) = conn(2);
+        serve_completed(rx1);
+        serve_completed(rx2);
+        for session in [first, second] {
+            registry
+                .register_session(
+                    Arc::new(MockSink),
+                    session,
+                    addr(50000),
+                    Origin::Accepted,
+                    None,
+                )
+                .await;
+        }
+        assert!(registry.dial_lock(addr(50000)).is_none());
+
+        let pool = registry.pools.lock().unwrap()[&addr(50000)].clone();
+        make_busy(&pool);
+        make_busy(&pool);
+        // A dialable pool under capacity would hand the bundle back to be
+        // dialled, not queue it
+        let r = pool
+            .try_send(hardy_bpa::Bytes::from_static(b"bundle"), OnBusy::Dial)
+            .await;
+        assert_eq!(r, Ok(hardy_bpa::cla::TransferOutcome::Completed));
     }
 
     // The new session starts a fresh pool, which then gets the adjacency.

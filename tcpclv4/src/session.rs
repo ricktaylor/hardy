@@ -1339,7 +1339,7 @@ mod tests {
         ));
     }
 
-    // UT-TCP-04
+    // UT-TCP-04: send_once against production code.
 
     // Drive send_once against a mini peer: a pump task acknowledges each
     // segment exactly as RFC 9174 prescribes (echoed flags, cumulative

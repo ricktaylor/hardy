@@ -390,8 +390,9 @@ async fn transmit(
                 .unwrap_or(TransferOutcome::Failed);
         };
 
-        // The previous holder's session may already be registered
         let _dialing = dial_lock.lock().await;
+        // Checked again under the lock: the previous holder's dial may have
+        // registered a session this forward can use.
         bundle = match ctx
             .registry
             .forward(&remote_addr, bundle, connection::OnBusy::Dial)
@@ -442,7 +443,7 @@ mod tests {
 
     use hardy_bpv7::eid::IpnNodeId;
     use tokio::{
-        sync::oneshot,
+        sync::{mpsc, oneshot},
         time::{Duration, timeout},
     };
 
@@ -877,6 +878,50 @@ mod tests {
             listener.accept().map_err(|e| e.kind()).err(),
             Some(std::io::ErrorKind::WouldBlock),
             "transmit dialled an address no dialled session had reached"
+        );
+    }
+
+    // The accepted pool is gone by the time of the forward, as when the peer's
+    // own session ends: a dial lock left at its address would send the dial to
+    // the peer's source port.
+    #[tokio::test]
+    async fn transmit_never_dials_an_address_only_accepted_sessions_reached() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let cla = Tcpclv4::builder()
+            .contact_timeout(ContactTimeout::new(1).unwrap())
+            .build()
+            .unwrap();
+        cla.on_register(Box::new(MockSink), &[], None).await;
+        let ctx = cla.connection_context().unwrap();
+
+        let (tx, _rx) = mpsc::channel(1);
+        let local_addr = SocketAddr::from(([127, 0, 0, 1], 1));
+        ctx.registry
+            .register_session(
+                Arc::new(MockSink),
+                connection::Connection { tx, local_addr },
+                address,
+                connection::Origin::Accepted,
+                None,
+            )
+            .await;
+        ctx.registry.unregister_session(&local_addr, &address).await;
+
+        let outcome = transmit(
+            cla.tasks.clone(),
+            &ctx,
+            address,
+            hardy_bpa::Bytes::from_static(b"bundle"),
+        )
+        .await;
+        assert_eq!(outcome, TransferOutcome::Failed);
+        assert_eq!(
+            listener.accept().map_err(|e| e.kind()).err(),
+            Some(std::io::ErrorKind::WouldBlock),
+            "transmit dialled an address only accepted sessions had reached"
         );
     }
 
