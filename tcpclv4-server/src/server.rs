@@ -250,7 +250,7 @@ mod tests {
             .unwrap()
     }
 
-    // It also stops when cancelled.
+    // The loop also stops when cancelled.
     #[tokio::test]
     async fn static_peer_is_redialled_when_its_session_ends() {
         let (peer, peer_listen, mut peer_adjacencies) = listening_entity().await;

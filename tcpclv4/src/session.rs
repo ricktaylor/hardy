@@ -410,7 +410,7 @@ where
 
         if msg.data.len() + bundle.len() > self.transfer_mru {
             // Bundle beyond negotiated MRU: XFER_REFUSE is the
-            // protocol-level answer (RFC 9174 Section 5.2.2), and the
+            // protocol-level answer (RFC 9174 Section 5.2.4), and the
             // transfer's remaining segments are swallowed above rather than
             // rejected one by one
             self.ingress_bundle = None;
@@ -522,9 +522,11 @@ where
             codec::Message::TransferRefuse(msg) => {
                 if let Some(ack) = self.acks.front() {
                     if ack.transfer_id == msg.transfer_id {
-                        // Per RFC9174 Section 5.2.2: no further XFER_ACK
-                        // messages follow for a refused transfer, so drop
-                        // every outstanding expectation for it.
+                        // RFC 9174 Section 5.2.4: once the peer refuses a
+                        // transfer it refuses that transfer's later
+                        // segments too, and any XFER_ACK it sent first
+                        // arrived ahead of the refusal, so none follows:
+                        // drop every outstanding expectation for it.
                         self.acks.retain(|a| a.transfer_id != msg.transfer_id);
 
                         metrics::counter!("tcpclv4.transfers.refused", "reason" => match msg.reason_code {

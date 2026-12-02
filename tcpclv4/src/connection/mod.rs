@@ -29,7 +29,8 @@ pub enum Origin {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OnBusy {
     Dial,
-    // The fallback for peers that cannot accept another connection
+    // Queue on a busy session: the fallback for peers that cannot accept
+    // another connection
     Queue,
 }
 
@@ -115,6 +116,8 @@ impl ConnectionPool {
         inner.node.clone()
     }
 
+    // The pool's node, whether its address can be dialled, and whether the
+    // BPA holds its adjacency.
     fn adjacency(&self) -> (Option<NodeId>, bool, bool) {
         let inner = self.inner.lock().trace_expect("Failed to lock mutex");
         (inner.node.clone(), inner.dialable, inner.advertised)
@@ -303,8 +306,10 @@ pub struct ConnectionRegistry {
     // Concurrent forwards that find a pool busy coalesce on its lock instead
     // of racing dials past the capacity bound. An entry is created when the
     // first dialled session registers and never removed, so the map is
-    // bounded by the addresses this entity has dialled, and an address
-    // without one (an accepted pool's) is never dialled.
+    // bounded by the addresses this entity has dialled. A forward never dials
+    // an address without one: no dialled session has reached it, so it is an
+    // accepted pool's or has no pool at all. `Tcpclv4::connect` dials without
+    // consulting the map.
     dial_locks: Mutex<HashMap<SocketAddr, Arc<AsyncMutex<()>>>>,
     // A forward holds a permit from acceptance until its outcome is reported,
     // so an exhausted semaphore withholds further verdicts: the flow control
@@ -482,7 +487,7 @@ impl ConnectionRegistry {
         }
         match held {
             NodeAdjacency::Held => info!(
-                "The adjacency for {node} has moved off {}: its last session ended",
+                "The last session at {} ended; another pool holds the adjacency for {node}",
                 pool.remote_addr
             ),
             NodeAdjacency::NotHeld => warn!(
@@ -1103,6 +1108,8 @@ mod tests {
 
         assert_eq!(sink.take_calls(), vec![Call::Add(tcp(4556))]);
         assert_eq!(sink.claims(), HashMap::from([(tcp(4556), vec![node(2)])]));
+        let pool = registry.pools.lock().unwrap()[&addr(4556)].clone();
+        assert_eq!(pool.adjacency().0, Some(node(2)));
     }
 
     // The dialled adjacency is still withdrawn.
@@ -1126,7 +1133,7 @@ mod tests {
         );
     }
 
-    // It returns at once when there is no session.
+    // sessions_closed also returns at once when no session remains.
     #[tokio::test]
     async fn sessions_closed_waits_for_the_last_session() {
         let sink = Arc::new(ClaimingSink::default());

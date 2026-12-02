@@ -380,7 +380,8 @@ async fn transmit(
             }
         };
 
-        // No dial lock means an accepted pool's address: queue, never dial
+        // No dial lock means no dialled session has reached this address, an
+        // accepted pool's or one with no pool: queue, never dial
         let Some(dial_lock) = ctx.registry.dial_lock(remote_addr) else {
             return ctx
                 .registry
@@ -851,7 +852,7 @@ mod tests {
     // A listener stands in for the peer's source port, and `transmit`
     // returning is the barrier after which a dial would be in its accept queue.
     #[tokio::test]
-    async fn transmit_never_dials_an_address_only_accepted_sessions_reached() {
+    async fn transmit_never_dials_an_address_no_dialled_session_reached() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
@@ -916,7 +917,6 @@ mod tests {
         assert!(matches!(err, error::Error::BindListener { .. }));
     }
 
-    // Rejected before any socket is bound.
     #[test]
     fn required_tls_listeners_need_an_identity() {
         let Err(err) = Tcpclv4::builder()

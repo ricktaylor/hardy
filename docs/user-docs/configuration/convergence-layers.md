@@ -59,7 +59,7 @@ A TCPCLv4 entity forwards to a peer node over the sessions it dialled whenever i
 
 Throughput can differ by direction. A pool of sessions this node dialled grows to `max-idle-connections`, while a session the peer opened carries one transfer at a time. A node that cannot dial its peer, through configuration or a firewall, sends to it only over the peer's sessions, so it sends more slowly than a peer that dials.
 
-The TCPCLv4 CLA embedded in `bpa-server` never dials, so it sends only over the sessions its peers open. The standalone `tcpclv4-server` redials each of its `peers` at a fixed interval of 5 seconds, with no backoff.
+The TCPCLv4 CLA embedded in `bpa-server` never dials, so it sends only over the sessions its peers open. The standalone `tcpclv4-server` redials each of its `peers` whenever no session to it remains, at most once every 5 seconds, with no backoff.
 
 ### `tls` — TLS Configuration
 

@@ -241,7 +241,8 @@ impl ConnectionContext {
             return;
         }
 
-        // Negotiated KeepAlive - See RFC9174 Section 5.1.1
+        // RFC 9174 Section 4.7: the negotiated keepalive is the minimum of
+        // the two SESS_INIT values
         let keepalive_interval = self
             .keepalive_interval
             .negotiate(peer_init.keepalive_interval)
