@@ -28,6 +28,8 @@ Each test creates an isolated database with a random name (`hardy_test_{uuid}`) 
 
 No unit tests planned — backend-specific scenarios would test `sqlx`/PostgreSQL behaviour rather than Hardy code. See [`PLAN-PG-01` §4](test_plan.md) for rationale.
 
+3 integration tests (PG-ENV-01..03, [`PLAN-PG-01` §4.1](test_plan.md)) in `tests/storage/tests/postgres_libpq_env.rs` pin the documented connection configuration from libpq environment variables and the URL's precedence over them. All 3 pass.
+
 ## 3. Coverage vs Plan
 
 Coverage is measured against [`PLAN-PG-01`](test_plan.md) and [`PLAN-STORE-01`](../../tests/storage/docs/test_plan.md) (trait contract).
@@ -37,7 +39,8 @@ Coverage is measured against [`PLAN-PG-01`](test_plan.md) and [`PLAN-STORE-01`](
 | `PLAN-STORE-01` Suite A (META-01..04, 15, 17) | CRUD & tombstone semantics | 6 | 6 | Complete |
 | `PLAN-STORE-01` Suite B (META-06..10, 14) | Polling & ordering | 6 | 6 | Complete |
 | `PLAN-STORE-01` Suite C (META-05, 11..13, 16) | State transitions & bulk ops | 5 | 5 | Complete |
-| **Total** | | **17** | **17** | **100%** |
+| `PLAN-PG-01` §4.1 (PG-ENV-01..03) | Connection configuration from libpq environment variables | 3 | 3 | Complete |
+| **Total** | | **20** | **20** | **100%** |
 
 ## 4. Line Coverage
 
@@ -45,4 +48,4 @@ Line coverage is not measurable for this crate. All verification runs through th
 
 ## 5. Conclusion
 
-17 integration tests verify the full `MetadataStorage` trait contract through the shared storage harness (100% of planned scenarios). All CRUD, polling, recovery, and state transition operations pass against a real PostgreSQL instance with per-test database isolation. No backend-specific unit tests are planned — see [`PLAN-PG-01` §4](test_plan.md) for rationale.
+17 integration tests verify the full `MetadataStorage` trait contract through the shared storage harness (100% of planned scenarios). All CRUD, polling, recovery, and state transition operations pass against a real PostgreSQL instance with per-test database isolation. 3 further integration tests (PG-ENV-01..03) verify connection configuration from libpq environment variables. No backend-specific unit tests are planned — see [`PLAN-PG-01` §4](test_plan.md) for rationale.

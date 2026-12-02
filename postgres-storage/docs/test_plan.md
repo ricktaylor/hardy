@@ -39,10 +39,22 @@ No unit tests are planned for this crate. The `MetadataStorage` trait contract i
 
 If backend-specific integration tests are needed in future (e.g. for schema upgrade verification across releases), they should be added to the storage harness as new feature-gated tests, reusing the existing per-test database isolation infrastructure.
 
+### 4.1 Connection Configuration from libpq Environment Variables
+
+The user documentation states that connection parameters omitted from the database URL are taken from the standard libpq environment variables, and that parameters in the URL take precedence. These tests pin that documented behaviour, so a change to how the backend builds its connection options cannot silently drop it. They live in `tests/storage/tests/postgres_libpq_env.rs`, a separate test binary because they set process environment variables, and each runs against its own role (with a password containing URI-reserved characters) and database.
+
+| Test ID | Scenario | Expected Result |
+| :--- | :--- | :--- |
+| **PG-ENV-01** | URL `postgres://`; `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE` set. | `build()` connects and applies migrations. |
+| **PG-ENV-02** | URL names host, port and database; `PGUSER`, `PGPASSWORD` set. | `build()` connects and applies migrations. |
+| **PG-ENV-03** | URL names the role with a wrong password; `PGPASSWORD` holds the right one. | `build()` fails with SQLSTATE `28P01` (`invalid_password`). |
+
+The tests need a PostgreSQL instance with password authentication; `TEST_POSTGRES_URL` must name a role allowed to create roles and databases.
+
 ## 5. Execution
 
 ```sh
-# Generic harness (covers trait contract — requires running PostgreSQL)
+# Generic harness (covers trait contract) and PG-ENV-01..03 — requires running PostgreSQL
 TEST_POSTGRES_URL=postgresql://hardy:hardy@localhost:5432 \
   cargo test -p storage-tests --features postgres
 ```
