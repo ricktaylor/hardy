@@ -394,10 +394,10 @@ The three-phase recovery protocol follows the BPA's `MetadataStorage` contract. 
 
 Connection strings follow the standard PostgreSQL URI format:
 ```
-postgres://user:password@host:5432/dbname?sslmode=require
+postgres://user:password@host:5432/dbname?sslmode=prefer
 ```
 
-All PostgreSQL connection parameters (SSL modes, client certificates, application name, `search_path`, etc.) are configured via the connection string rather than separate config fields.
+All PostgreSQL connection parameters (SSL modes, client certificates, application name, `search_path`, etc.) are configured via the connection string rather than separate config fields. The URL is parsed by `sqlx`, which takes any parameter the URL omits from the standard libpq environment variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`, …), and a password still missing after that from the password file, so deployments can supply credentials outside the URL. Parameters present in the URL take precedence. `sqlx` is built without a TLS feature, so `sslmode` values that require TLS fail to connect.
 
 ## Migrations
 

@@ -23,3 +23,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["rt", "macros", "time"] }
 time = { version = "0.3", features = ["std"] }
 bytes = "1"
+
+[dev-dependencies]
+percent-encoding = "2"
+serial_test = "4"

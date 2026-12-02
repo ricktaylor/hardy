@@ -4548,6 +4548,8 @@ dependencies = [
  "hardy-postgres-storage",
  "hardy-s3-storage",
  "hardy-sqlite-storage",
+ "percent-encoding",
+ "serial_test",
  "sqlx",
  "tempfile",
  "time",
