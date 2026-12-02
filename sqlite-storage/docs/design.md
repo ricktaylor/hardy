@@ -152,7 +152,7 @@ Schema migrations follow the pattern established by Flyway: numbered SQL files a
 
 Migration files are embedded at compile time, so there's no risk of missing migration scripts at runtime. Each migration's hash is stored in the database; if a hash doesn't match on startup, the storage refuses to open (indicating the schema was modified outside the migration system).
 
-The `upgrade` argument to `SqliteStorage::new` (hardy-bpa-server's `--upgrade-store` flag) allows administrators to control when migrations run. In production, this prevents unexpected schema changes during routine restarts. A store whose history does not match this build's, such as one an unreleased build migrated, is refused before anything changes, and the error says to wipe the store or run the build that wrote it.
+The `upgrade` argument to `SqliteStorage::new` (hardy-bpa-server's `--upgrade-store` flag) allows administrators to control when migrations run. In production, this prevents unexpected schema changes during routine restarts. A store that is behind this build is refused without the flag, and the error names it. A store whose history does not match this build's, such as one an unreleased build migrated, is refused before anything changes, and the error says to wipe the store or run the build that wrote it. Both errors are printed as their text, not as the variant's name.
 
 | Migration | Change |
 |---|---|
@@ -184,6 +184,10 @@ The MetadataStorage trait requires a recovery protocol to synchronise metadata w
 3. **remove_unconfirmed()** - Entries without corresponding data are reported and removed
 
 This protocol handles the case where a crash occurred after writing bundle data but before updating metadata, or vice versa.
+
+A recovery that stops partway, an upgrade's included, leaves its marks behind for the next one: `start_recovery` marks again with `INSERT OR IGNORE`, and the next sweep removes whatever is still unconfirmed. So a node whose recovery stopped is started with `--recover-store` again, and the marks it left cost nothing.
+
+Each page of the sweep is a write of its own, committed before the next begins. A page holds the database's write lock for roughly 1 ms per 64 records (one measurement, on one host), so a writer in another process waits for at most one page at a time, not for the whole sweep.
 
 A tombstone is an `UPDATE` that sets the row's bundle and status to NULL, not a `DELETE`, so the `ON DELETE CASCADE` on `unconfirmed_bundles` and `waiting_queue` never fires: a mark or a queue entry outlives its row's tombstone. `remove_unconfirmed` and `poll_waiting` therefore page through their tables until no entries remain, rather than stopping at a page that holds no live record. PostgreSQL tombstones with a `DELETE`, so its cascade removes the mark with the row, and its sweep can stop at an empty page.
 

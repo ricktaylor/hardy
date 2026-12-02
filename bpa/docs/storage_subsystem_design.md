@@ -271,7 +271,7 @@ This ensures bundles with imminent expiry are always tracked in the in-memory ca
 
 ## Crash Recovery
 
-Three-phase recovery process on startup (`src/storage/recover.rs`):
+Three-phase recovery process, run at startup when the node is started with `--recover-store` or `--upgrade-store` (`src/storage/recover.rs`):
 
 ### Phase 1: Start Recovery
 

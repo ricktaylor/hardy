@@ -338,7 +338,7 @@ LIMIT 64
 
 ## Recovery Protocol
 
-The three-phase recovery protocol follows the BPA's `MetadataStorage` contract. On startup the BPA calls `confirm_exists` for each bundle it finds in storage. Metadata rows not confirmed within a recovery session are orphans and are tombstoned.
+The three-phase recovery protocol follows the BPA's `MetadataStorage` contract. During recovery, which runs at startup when the node is started with `--recover-store` or `--upgrade-store`, the BPA calls `confirm_exists` for each bundle it finds in storage. Metadata rows not confirmed within a recovery session are orphans and are tombstoned: the `metadata` row is deleted, and the `bundles` identity row stays to refuse a replay.
 
 1. **`start_recovery()`** — Mark all active metadata rows as unconfirmed:
    ```sql
@@ -425,7 +425,7 @@ graph LR
 All operations run under `READ COMMITTED` isolation except:
 
 - `poll_waiting` (and all other poll operations) use `REPEATABLE READ` for snapshot stability across keyset-paginated batches.
-- `remove_unconfirmed` uses `READ COMMITTED` with a multi-CTE statement to batch atomically.
+- `remove_unconfirmed` uses `READ COMMITTED` with a multi-CTE statement that removes each page atomically.
 
 ### Concurrency Guarantees
 

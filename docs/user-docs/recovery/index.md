@@ -43,7 +43,7 @@ Saving a bundle is a six-step process designed so that a crash at any point leav
 
 If a crash occurs during any of the first four steps, the bundle data is lost but the metadata store will detect the missing bundle during the confirm phase and clean up its own entry. No manual intervention is needed.
 
-**Recovery walk:** On startup, the store directory is walked. All `.tmp` files and 0-byte placeholders are deleted. Empty directories are removed. A timestamp fence ensures that files being written by concurrent operations are not accidentally deleted. Surviving files are reported to the metadata store for confirmation.
+**Recovery walk:** During recovery, the store directory is walked. All `.tmp` files and 0-byte placeholders are deleted. Empty directories are removed. A timestamp fence ensures that files being written by concurrent operations are not accidentally deleted. Surviving files are reported to the metadata store for confirmation.
 
 **The `fsync` option:**
 
@@ -127,8 +127,14 @@ SQLite uses Write-Ahead Logging (WAL) mode. All writes run on a single writer th
 
 **Operator actions:** None required. You can also use the `--upgrade-store` and `--recover-store` CLI flags to upgrade or repair the SQLite database:
 
-- `--upgrade-store` (`-u`): upgrades the database schema in place to this build's, then runs recovery. An upgrade cannot be undone, so back up the database first. Upgrading a store written by v0.2.0 removes its live records, and recovery rebuilds them from the bundle data as newly received bundles: their statuses start again, so bundles are routed again, and a service may receive a delivery it already had.
+- `--upgrade-store` (`-u`): upgrades the database schema in place to this build's, then runs recovery. An upgrade cannot be undone, so back up the database first. Upgrading a store written by v0.2.0 removes its live records, and recovery rebuilds them from the bundle data as newly received bundles. Their statuses start again, so bundles are routed again and a service may receive a delivery it already had. A reception report is sent again for each bundle that asked for one, a bundle larger than the current `max_bundle_size` is deleted with a warning, and `bpa.restart.orphan` counts every rebuilt bundle.
 - `--recover-store` (`-r`): reconciles the metadata store with the bundle store at startup.
+
+A store whose schema is behind this build is refused at startup, before anything changes, until the node runs with `--upgrade-store`:
+
+```text
+Failed to migrate metadata store database: Database schema requires updating: open it with upgrading enabled (hardy-bpa-server's --upgrade-store)
+```
 
 ### PostgreSQL
 
@@ -162,9 +168,23 @@ If a metadata record's stored bundle or status cannot be decoded, the database i
 Failed to get metadata: metadata record 42 cannot be read: status code 99 is unknown
 ```
 
+How the process ends depends on where the record was met, though the logged line is the same. Met on the main task, as recovery at startup is, the panic ends the process with exit status 101. Met in a task the node spawns, such as the expiry reaper, it aborts the process with SIGABRT, which a shell or container runtime reports as exit status 134. Treat both as the same fault.
+
 The record is left as it was, with its recovery mark. If recovery's cleanup meets it, the rest of the page being removed with it is left too; pages removed before it stay removed. The same applies if recovery cannot mark the records it is to check: the node stops instead of finishing a recovery that removed nothing.
 
-Restore the metadata database from a backup, or remove the record by hand and let recovery rebuild it from the bundle data. For SQLite, stop the node and run, with the record's `id`:
+Restore the metadata database from a backup, or remove the record by hand and let recovery rebuild it from the bundle data. Before removing it, note the name of its bundle data, in case that has to go too (see below). The name is inside the stored bundle: a path under the store directory for local disk, or the object key without the configured prefix for S3. If the stored bundle is too damaged to read, the query fails, and recovery will treat the data as an orphan instead. For SQLite:
+
+```sql
+SELECT json_extract(CAST(bundle AS TEXT), '$.metadata.storage_name') FROM bundles WHERE id = 42;
+```
+
+For PostgreSQL:
+
+```sql
+SELECT convert_from(bundle, 'UTF8')::jsonb -> 'metadata' ->> 'storage_name' FROM metadata WHERE id = 42;
+```
+
+Then, for SQLite, stop the node and run, with the record's `id`:
 
 ```sql
 PRAGMA foreign_keys = ON;
@@ -175,6 +195,8 @@ DELETE FROM bundles WHERE id = 42;
 COMMIT;
 ```
 
+The record's recovery mark and queue entry are deleted first, so the repair is right even with foreign keys off: SQLite hands a deleted record's `id` to the next insert, and a leftover entry would then belong to that new record.
+
 For PostgreSQL:
 
 ```sql
@@ -184,7 +206,7 @@ DELETE FROM bundles WHERE id = 42;
 COMMIT;
 ```
 
-Then start the node with `--recover-store`. If the bundle's data is still in the bundle store, recovery finds it with no metadata and processes it again as a newly received bundle; if not, nothing of it remains. Delete the record rather than tombstoning it: a tombstone keeps the bundle's id, so recovery would discard the data as a duplicate. If the same failure comes back after recovery, the bundle's data is what rebuilt the record: delete its file from the bundle store too.
+Then start the node with `--recover-store`. If the bundle's data is still in the bundle store, recovery finds it with no metadata and processes it again as a newly received bundle; if not, nothing of it remains. Delete the record rather than tombstoning it: a tombstone keeps the bundle's id, so recovery would discard the data as a duplicate. If the same failure comes back after recovery, the bundle's data is what rebuilt the record: delete it from the bundle store too, by the name noted above.
 
 ## Cross-Store Failures
 
