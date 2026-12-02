@@ -38,7 +38,9 @@ rustls = "0.23"
 tokio-rustls = "0.26"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "test-util", "time"] }
+# `std` for the process-wide subscriber the tests use to capture the registry's log lines
+tracing = { version = "0.1", features = ["std"] }
 rcgen = "0.14"
 serde_json = "1"
 tempfile = "3"

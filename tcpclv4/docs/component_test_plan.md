@@ -8,7 +8,7 @@
 | **Parent Plan** | [`PLAN-CLA-01`](../../bpa/docs/cla_integration_test_plan.md) |
 | **Requirements Ref** | [REQ-3](../../docs/requirements.md#req-3-full-compliance-with-rfc9174), [LLR 3.1.x](../../docs/requirements.md#tcpclv4-31) |
 | **Test Suite ID** | `PLAN-TCPCL-01` |
-| **Version** | 1.2 |
+| **Version** | 1.3 |
 
 ## 1. Introduction
 
@@ -51,6 +51,8 @@ These scenarios verify RFC 9174 protocol logic. All are covered by interop testi
 | **TCP-10** | **Node ID Authentication** | 3.1.11 | TODO (not implemented): a peer whose SESS_INIT Node ID does not match its certificate's NODE-ID SAN is refused |
 | **TCP-11** | **Retransmittable Refusal** | 3.1.12 | TODO (not implemented): a transfer the BPA refuses as incomplete is answered with an XFER_REFUSE reason that permits retransmission |
 | **TCP-10** | **Session Extensions** | 3.1.6 | Interop: passively exercised (peers send extensions) |
+| **TCP-12** | **Dial Attempts** | 3.1.1 | Unit test over loopback: a peer that never answers the contact header gets five connections before `connect` gives up with a timeout |
+| **TCP-13** | **IPv6 Listening** | 3.1.1 | Unit test over IPv6 loopback, skipped where the host has none: a session establishes to a `[::1]` listener and both sides record the adjacency |
 
 ## 5. Unit Test Coverage
 
@@ -63,6 +65,11 @@ These scenarios verify RFC 9174 protocol logic. All are covered by interop testi
 | **Parameter Negotiation (UT-TCP-03)** | Verify negotiation of Keepalive and Segment Size. | `src/session.rs` | Local: 60s, Peer: 30s. | Negotiated: 30s (Min). |
 | **Fragment Logic (UT-TCP-04)** | Verify splitting payload into segments. | `src/session.rs` | Payload: 1000B, MTU: 100B. | 10 `XFER_SEGMENT` messages sent. |
 | **Reason Codes (UT-TCP-05)** | Verify mapping of internal errors to reason codes. | `src/session.rs` | `Error::StorageFull`. | `SESS_TERM` with `ResourceExhaustion`. |
+| **Adjacency Logging (UT-TCP-06)** | Verify each adjacency change logs one line, at the level its meaning calls for. | `src/connection/mod.rs` | Withheld accepted pools, a handover to an accepted pool, a failed advertise leaving the node unreachable. | One `info!` per withheld pool or handover; `warn!` for the failed advertise and the unreachable node. |
+| **Handover Round Trip (UT-TCP-07)** | Verify an accepted pool withheld by a dialled pool is advertised again when the dialled pool goes. | `src/connection/mod.rs` | Accepted pool, then a dialled pool for the same node, then the dialled session ends. | The accepted adjacency is withdrawn, then added again before the dialled one is withdrawn. |
+| **Registry-wide Membership Lock (UT-TCP-08)** | Verify a registration at another address waits for a teardown in flight. | `src/connection/mod.rs` | A teardown parked in `remove_peer`; a registration at another address, for another node. | The registration completes only after the teardown. |
+| **Busy Session Accounting (UT-TCP-09)** | Verify a session carrying a transfer still counts, and unregistering it empties its pool. | `src/connection/mod.rs` | A forward in flight on the pool's only session, then that session unregisters. | The session is active while the transfer runs; afterwards the pool and its adjacency are gone. |
+| **Per-peer Transfer Permits (UT-TCP-10)** | Verify transfer permits are bounded per peer and go with the peer's last session. | `src/connection/mod.rs` | A bound of 2 with both permits held; a peer's last session ending with a permit in flight. | A third acquire is refused and another peer is unaffected; after the session ends the peer gets a fresh semaphore and the in-flight permit stays held. |
 
 ## 6. Connection Scaling Tests
 

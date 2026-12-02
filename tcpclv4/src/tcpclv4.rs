@@ -437,7 +437,8 @@ async fn transmit(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use core::iter;
+    use std::{collections::HashMap, net::Ipv6Addr};
 
     use hardy_bpv7::eid::IpnNodeId;
     use tokio::{
@@ -966,5 +967,57 @@ mod tests {
             .unwrap();
         let tls = cla.tls.as_ref().expect("TLS material must be present");
         assert!(tls.is_required());
+    }
+
+    // A peer that never answers the contact header times every attempt out.
+    // The paused clock stands in for the five contact timeouts, and each
+    // attempt's TCP connection waits in the listener's backlog to be counted.
+    #[tokio::test(start_paused = true)]
+    async fn connect_gives_up_after_five_attempts() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cla = Tcpclv4::builder().build().unwrap();
+        cla.on_register(Box::new(MockSink), &[], None).await;
+
+        let Err(cla::Error::Internal(e)) = cla.connect(&listener.local_addr().unwrap()).await
+        else {
+            panic!("a dial to a peer that never answers must fail");
+        };
+        assert!(matches!(
+            e.downcast_ref::<Error>(),
+            Some(Error::Session(session::Error::PeerTimeout))
+        ));
+
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(iter::from_fn(|| listener.accept().ok()).count(), 5);
+    }
+
+    // The shipped default listens on `[::]`. Skipped on a host without IPv6
+    // loopback.
+    #[tokio::test]
+    async fn a_session_runs_over_ipv6_loopback() {
+        if TcpListener::bind("[::1]:0").is_err() {
+            eprintln!("skipped: this host has no IPv6 loopback");
+            return;
+        }
+        let b = Tcpclv4::builder()
+            .listen("[::1]:0".parse().unwrap())
+            .build()
+            .unwrap();
+        let b_listen = b.listen_addresses()[0];
+        assert_eq!(b_listen.ip(), Ipv6Addr::LOCALHOST);
+        let (b_sink, mut b_events) = RecordingSink::new();
+        b.on_register(Box::new(ArcSink(Arc::new(b_sink))), &[ipn(2)], None)
+            .await;
+        let (a, _a_sink, mut a_events, _) = entity(1).await;
+
+        a.connect(&b_listen).await.unwrap();
+        assert_eq!(
+            next_event(&mut a_events).await,
+            Event::Add(ClaAddress::Tcp(b_listen))
+        );
+        let Event::Add(ClaAddress::Tcp(inbound)) = next_event(&mut b_events).await else {
+            panic!("expected an adjacency for A's session");
+        };
+        assert_eq!(inbound.ip(), Ipv6Addr::LOCALHOST);
     }
 }

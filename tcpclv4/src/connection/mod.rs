@@ -589,10 +589,25 @@ impl ConnectionRegistry {
 
 #[cfg(test)]
 mod tests {
-    use std::pin::pin;
+    use core::fmt;
+    use std::{
+        pin::pin,
+        sync::OnceLock,
+        thread::{self, ThreadId},
+    };
 
     use futures::poll;
-    use hardy_bpa::async_trait;
+    use hardy_bpa::{Bytes, async_trait, cla::TransferOutcome};
+    use tokio::sync::TryAcquireError;
+    // Aliased: `Id` reads as a bundle's in this crate
+    use tracing::span::Id as SpanId;
+    use tracing::{
+        Event, Level, Metadata, Subscriber,
+        callsite::rebuild_interest_cache,
+        field::{Field, Visit},
+        span::{Attributes, Record},
+        subscriber::set_global_default,
+    };
 
     use super::*;
 
@@ -1168,5 +1183,256 @@ mod tests {
         let inner = pool.inner.lock().unwrap();
         assert_eq!(inner.idle.len(), 1);
         assert!(inner.active.is_empty());
+    }
+
+    // Records each event's level and message with the thread that logged it,
+    // so a test can assert the lines an operator sees. It is the global
+    // subscriber: a thread-scoped one misses events whose callsite another
+    // test thread registered while it was being installed.
+    #[derive(Default)]
+    struct LogCapture(Mutex<Vec<(ThreadId, Level, String)>>);
+
+    impl LogCapture {
+        fn installed() -> &'static Arc<LogCapture> {
+            static CAPTURE: OnceLock<Arc<LogCapture>> = OnceLock::new();
+            CAPTURE.get_or_init(|| {
+                let capture = Arc::new(LogCapture::default());
+                set_global_default(capture.clone())
+                    .expect("no other test installs a global subscriber");
+                rebuild_interest_cache();
+                capture
+            })
+        }
+
+        // The lines this thread logged at info or above since the last call
+        fn take(&self) -> Vec<(Level, String)> {
+            let thread = thread::current().id();
+            let mut lines = self.0.lock().unwrap();
+            let (mine, others) = lines.drain(..).partition(|(t, ..)| *t == thread);
+            *lines = others;
+            mine.into_iter()
+                .filter(|(_, level, _)| *level <= Level::INFO)
+                .map(|(_, level, message)| (level, message))
+                .collect()
+        }
+    }
+
+    struct MessageVisitor(String);
+
+    impl Visit for MessageVisitor {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    impl Subscriber for LogCapture {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &Attributes<'_>) -> SpanId {
+            SpanId::from_u64(1)
+        }
+
+        fn record(&self, _span: &SpanId, _values: &Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &SpanId, _follows: &SpanId) {}
+
+        fn event(&self, event: &Event<'_>) {
+            let mut message = MessageVisitor(String::new());
+            event.record(&mut message);
+            let line = (thread::current().id(), *event.metadata().level(), message.0);
+            self.0.lock().unwrap().push(line);
+        }
+
+        fn enter(&self, _span: &SpanId) {}
+
+        fn exit(&self, _span: &SpanId) {}
+    }
+
+    fn info(message: String) -> (Level, String) {
+        (Level::INFO, message)
+    }
+
+    fn withheld_for_dialled(port: u16, node: &NodeId) -> (Level, String) {
+        info(format!(
+            "Withholding {} for {node}: a dialled pool holds the adjacency",
+            tcp(port)
+        ))
+    }
+
+    // One line per change, at info for a withheld pool or a handover and at
+    // warn for a node left unreachable. Debug lines are not asserted.
+    #[tokio::test]
+    async fn adjacency_changes_are_logged() {
+        let logs = LogCapture::installed();
+        let sink = Arc::new(ClaimingSink::default());
+        let registry = registry();
+        let n = node(2);
+
+        let _a = register(&registry, &sink, 1, 50000, Origin::Accepted, n.clone()).await;
+        let _d = register(&registry, &sink, 2, 4556, Origin::Dialled, n.clone()).await;
+        assert_eq!(logs.take(), vec![withheld_for_dialled(50000, &n)]);
+
+        let _b = register(&registry, &sink, 3, 50001, Origin::Accepted, n.clone()).await;
+        let by_another = format!(
+            "Withholding {} for {n}: another pool holds the adjacency",
+            tcp(50001)
+        );
+        assert_eq!(logs.take(), vec![info(by_another)]);
+
+        registry.unregister_session(&addr(2), &addr(4556)).await;
+        let ended = format!(
+            "The last session at {} ended; another pool holds the adjacency for {n}",
+            tcp(4556)
+        );
+        assert_eq!(logs.take(), vec![info(ended)]);
+
+        let _e = register(&registry, &sink, 4, 4557, Origin::Dialled, n.clone()).await;
+        let mut withheld = logs.take();
+        withheld.sort();
+        assert_eq!(
+            withheld,
+            vec![
+                withheld_for_dialled(50000, &n),
+                withheld_for_dialled(50001, &n)
+            ]
+        );
+
+        registry.unregister_session(&addr(3), &addr(50001)).await;
+        assert_eq!(logs.take(), vec![]);
+
+        sink.fail_next_add(tcp(50000));
+        registry.unregister_session(&addr(4), &addr(4557)).await;
+        let error = hardy_bpa::cla::Error::Internal("armed to fail".into());
+        let failed = format!(
+            "Failed to add the adjacency for {n} at {}: {error}",
+            tcp(50000)
+        );
+        let unreachable = format!(
+            "No pool took over the adjacency for {n} from {}: the node is unreachable until its next session",
+            tcp(4557)
+        );
+        assert_eq!(
+            logs.take(),
+            vec![(Level::WARN, failed), (Level::WARN, unreachable)]
+        );
+    }
+
+    // The accepted pool was advertised, withdrawn for the dialled pool, and
+    // must be advertised again when the dialled pool goes.
+    #[tokio::test]
+    async fn a_withheld_accepted_pool_is_advertised_again_when_the_dialled_pool_goes() {
+        let sink = Arc::new(ClaimingSink::default());
+        let registry = registry();
+        let _a = register(&registry, &sink, 2, 50000, Origin::Accepted, node(2)).await;
+        let _d = register(&registry, &sink, 1, 4556, Origin::Dialled, node(2)).await;
+        assert_eq!(
+            sink.take_calls(),
+            vec![
+                Call::Add(tcp(50000)),
+                Call::Add(tcp(4556)),
+                Call::Remove(tcp(50000))
+            ]
+        );
+
+        registry.unregister_session(&addr(1), &addr(4556)).await;
+        assert_eq!(
+            sink.take_calls(),
+            vec![Call::Add(tcp(50000)), Call::Remove(tcp(4556))]
+        );
+        assert_eq!(sink.claims(), HashMap::from([(tcp(50000), vec![node(2)])]));
+    }
+
+    // The membership lock covers the whole registry, so a registration at
+    // another address, for another node, waits for the teardown too.
+    #[tokio::test]
+    async fn registration_at_another_address_waits_for_a_teardown_in_flight() {
+        let sink = Arc::new(ClaimingSink::default());
+        let registry = registry();
+        let _a = register(&registry, &sink, 1, 50000, Origin::Accepted, node(2)).await;
+
+        let release_remove = sink.hold_next_remove();
+        let (local, remote) = (addr(1), addr(50000));
+        let mut teardown = pin!(registry.unregister_session(&local, &remote));
+        assert!(poll!(teardown.as_mut()).is_pending());
+
+        let (other, _rx) = conn(2);
+        let mut registration = pin!(registry.register_session(
+            sink.clone(),
+            other,
+            addr(50001),
+            Origin::Accepted,
+            Some(node(3)),
+        ));
+        assert!(poll!(registration.as_mut()).is_pending());
+
+        _ = release_remove.send(());
+        teardown.await;
+        registration.await;
+        assert_eq!(sink.claims(), HashMap::from([(tcp(50001), vec![node(3)])]));
+    }
+
+    // A forward moves the session from idle to active; unregistering it
+    // there still empties the pool.
+    #[tokio::test]
+    async fn a_session_busy_with_a_transfer_counts_until_it_unregisters() {
+        let sink = Arc::new(ClaimingSink::default());
+        let registry = registry();
+        let mut rx = register(&registry, &sink, 1, 4556, Origin::Dialled, node(2)).await;
+        let remote = addr(4556);
+
+        let bundle = Bytes::from_static(b"bundle");
+        let mut forward = pin!(registry.forward(&remote, bundle, OnBusy::Queue));
+        assert!(poll!(forward.as_mut()).is_pending());
+        let (_bundle, outcome) = rx.recv().await.unwrap();
+        {
+            let pool = registry.pools.lock().unwrap()[&remote].clone();
+            let inner = pool.inner.lock().unwrap();
+            assert!(inner.idle.is_empty());
+            assert_eq!(inner.active.keys().collect::<Vec<_>>(), vec![&addr(1)]);
+        }
+        assert!(registry.has_sessions(&remote));
+
+        registry.unregister_session(&addr(1), &remote).await;
+        assert!(!registry.has_sessions(&remote));
+        assert!(sink.claims().is_empty());
+
+        _ = outcome.send(TransferOutcome::Completed);
+        assert_eq!(forward.await, Ok(TransferOutcome::Completed));
+    }
+
+    #[test]
+    fn transfer_permits_are_bounded_per_peer() {
+        let registry = ConnectionRegistry::new(6, NonZeroUsize::new(2).unwrap());
+        let peer = registry.transfer_permits(addr(4556));
+        let _held = [
+            peer.clone().try_acquire_owned().unwrap(),
+            peer.clone().try_acquire_owned().unwrap(),
+        ];
+
+        let again = registry.transfer_permits(addr(4556)).try_acquire_owned();
+        assert!(matches!(again, Err(TryAcquireError::NoPermits)));
+        let other = registry.transfer_permits(addr(4557));
+        assert_eq!(other.available_permits(), 2);
+    }
+
+    // The entry goes with the peer's last session; a transfer in flight
+    // keeps the permit it holds.
+    #[tokio::test]
+    async fn a_peers_transfer_permits_go_with_its_last_session() {
+        let sink = Arc::new(ClaimingSink::default());
+        let registry = registry();
+        let _rx = register(&registry, &sink, 1, 4556, Origin::Dialled, node(2)).await;
+        let before = registry.transfer_permits(addr(4556));
+        let _in_flight = before.clone().try_acquire_owned().unwrap();
+
+        registry.unregister_session(&addr(1), &addr(4556)).await;
+        let after = registry.transfer_permits(addr(4556));
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert_eq!(after.available_permits(), 16);
+        assert_eq!(before.available_permits(), 15);
     }
 }
