@@ -37,13 +37,13 @@ Coverage is measured against [`PLAN-PG-01`](test_plan.md) and [`PLAN-STORE-01`](
 | `PLAN-STORE-01` Suite A (META-01..04, 15, 17) | CRUD & tombstone semantics | 6 | 6 | Complete |
 | `PLAN-STORE-01` Suite B (META-06..10, 14) | Polling & ordering | 6 | 6 | Complete |
 | `PLAN-STORE-01` Suite C (META-05, 11..13, 16) | State transitions & bulk ops | 5 | 5 | Complete |
-| `PLAN-PG-01` §4 (PG-01..03) | Status codec and record decoder | 3 | 3 | Complete (6 tests) |
+| `PLAN-PG-01` §4 (PG-01..03) | Status codec and record decoder | 3 | 3 | Complete (3 tests) |
 | **Total** | | **20** | **20** | **100%** |
 
 ## 4. Line Coverage
 
-Line coverage is not measured for this crate. Apart from the six decoding unit tests, verification runs through the external `tests/storage/` harness against a running PostgreSQL instance, so coverage instrumentation is not practical in CI.
+Line coverage is not measured for this crate. Apart from the three decoding unit tests, verification runs through the external `tests/storage/` harness against a running PostgreSQL instance, so coverage instrumentation is not practical in CI.
 
 ## 5. Conclusion
 
-17 integration tests verify the full `MetadataStorage` trait contract through the shared storage harness (100% of planned scenarios). All CRUD, polling, recovery, and state transition operations pass against a real PostgreSQL instance with per-test database isolation. Six unit tests cover the status codec and the record decoder (PG-01..03); other backend-specific scenarios would test `sqlx` and PostgreSQL rather than Hardy code (see [`PLAN-PG-01` §4](test_plan.md)).
+17 integration tests verify the full `MetadataStorage` trait contract through the shared storage harness (100% of planned scenarios). All CRUD, polling, recovery, and state transition operations pass against a real PostgreSQL instance with per-test database isolation. Three unit tests cover the status codec and the record decoder (PG-01..03); other backend-specific scenarios would test `sqlx` and PostgreSQL rather than Hardy code (see [`PLAN-PG-01` §4](test_plan.md)).

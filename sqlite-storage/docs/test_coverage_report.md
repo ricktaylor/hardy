@@ -117,8 +117,8 @@ Coverage is measured against [`PLAN-SQLITE-01`](test_plan.md) (backend-specific)
 | `PLAN-STORE-01` Suite A (META-01..04, 15, 17) | CRUD & tombstone semantics | 6 | 6 | Complete |
 | `PLAN-STORE-01` Suite B (META-06..10, 14) | Polling & ordering | 6 | 6 | Complete |
 | `PLAN-STORE-01` Suite C (META-05, 11..13, 16) | State transitions & bulk ops | 5 | 5 | Complete |
-| `PLAN-SQLITE-01` §4 (SQL-01..45) | Backend-specific | 45 | 45 | Complete (71 tests) |
-| **Total** | | **62** | **62** | **100%** |
+| `PLAN-SQLITE-01` §4 (SQL-01..47) | Backend-specific | 47 | 47 | Complete (67 tests) |
+| **Total** | | **64** | **64** | **100%** |
 
 ## 4. Line Coverage
 
