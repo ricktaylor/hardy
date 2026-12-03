@@ -4,15 +4,6 @@ Async runtime abstraction for the Hardy DTN implementation.
 
 Part of the [Hardy](https://github.com/ricktaylor/hardy) DTN Bundle Protocol implementation.
 
-## Installation
-
-```toml
-[dependencies]
-hardy-async = "0.2"
-```
-
-Published on [crates.io](https://crates.io/crates/hardy-async).
-
 ## Overview
 
 hardy-async provides runtime-agnostic async primitives used by all Hardy crates that spawn tasks or require synchronisation. It abstracts over tokio today, with the architecture designed for future no\_std/Embassy support via feature flags. By routing all async primitive usage through this crate, switching runtimes becomes a feature flag change rather than a codebase-wide refactor.
@@ -31,13 +22,11 @@ hardy-async provides runtime-agnostic async primitives used by all Hardy crates 
   - `Notify` -- task notification primitive
 - **Time utilities** -- runtime-agnostic `sleep()` with edge-case handling (negative durations, overflow)
 - **CancellationToken** / **JoinHandle** -- type aliases abstracting runtime-specific primitives
-
-### Feature Flags
-
-- **`tokio`** (default) -- Tokio runtime backend. Implies `std`
-- **`std`** -- Enables std-based sync primitives and OS thread count queries
-- **`instrument`** -- Enables span instrumentation in the `spawn!` macro via `tracing/attributes`
-- **`signal`** -- Enables the `signal` module for full-OS binaries. Implies `tokio` and enables tokio's signal handling, which `tokio` alone does not
+- Feature flag: `tokio` (default) -- Tokio runtime backend. Implies `std`. A runtime backend is required: a build that enables no backend feature fails with a compile error
+- Feature flag: `std` -- std-based sync primitives, the flume-backed `channel` module, and OS thread count queries
+- Feature flag: `watcher` -- the filesystem `watcher` module. Implies `std`
+- Feature flag: `signal` -- the `signal` module for full-OS binaries. Implies `tokio` and enables tokio's signal handling, which `tokio` alone does not
+- Feature flag: `instrument` -- span instrumentation in the `spawn!` macro via `tracing/attributes`
 
 ## Usage
 

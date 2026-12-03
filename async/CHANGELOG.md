@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 - **BREAKING:** `signal::listen_for_cancel` now requires the `signal` feature; callers must enable it. The `tokio` feature no longer enables tokio's `signal` feature, so builds without `signal` no longer pull in tokio's signal driver and mio.
+- A build with no runtime backend feature enabled now reports a `compile_error!` naming the missing feature ahead of the unresolved-item errors. The API does not vary with the backend: every module is declared whenever any backend is.
 
 ## [0.2.0]
 
