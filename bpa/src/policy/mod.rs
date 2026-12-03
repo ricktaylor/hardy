@@ -8,12 +8,6 @@ use crate::{Arc, HashMap, async_trait, bundle::Bundle};
 /// The null egress policy: a single FIFO queue with no prioritisation.
 pub mod null_policy;
 
-// #[cfg(feature = "htb_policy")]
-// pub mod htb_policy;
-
-// #[cfg(feature = "tbf_policy")]
-// pub mod tbf_policy;
-
 /// Controls the egress of bundles through one CLA under a policy: assigns
 /// every bundle to one of the policy's queues and forwards from them.
 ///
