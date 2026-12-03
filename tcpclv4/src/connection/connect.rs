@@ -43,8 +43,8 @@ impl Connector {
         })?
         .inspect_err(|e| debug!("Failed to TCP connect to {remote_addr}: {e}"))?;
 
-        // Disable Nagle's algorithm to ensure timely delivery of small messages
-        // like XFER_ACK, KEEPALIVE, and SESS_TERM
+        // Small messages (XFER_ACK, KEEPALIVE, SESS_TERM) must not wait on
+        // Nagle's algorithm.
         stream
             .set_nodelay(true)
             .inspect_err(|e| debug!("Failed to set TCP_NODELAY: {e}"))

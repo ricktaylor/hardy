@@ -77,8 +77,8 @@ impl ConnectionContext {
 
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
     pub async fn new_contact(self, mut stream: TcpStream, remote_addr: SocketAddr) {
-        // Disable Nagle's algorithm to ensure timely delivery of small messages
-        // like XFER_ACK, KEEPALIVE, and SESS_TERM
+        // Small messages (XFER_ACK, KEEPALIVE, SESS_TERM) must not wait on
+        // Nagle's algorithm.
         stream
             .set_nodelay(true)
             .inspect_err(|e| debug!("Failed to set TCP_NODELAY: {e}"))
@@ -145,9 +145,9 @@ impl ConnectionContext {
                     .tls_accept(stream, remote_addr, local_addr, tls_config)
                     .await;
             }
-            // Our accepting header did not advertise TLS, so a peer flag
+            // The accepting header did not advertise TLS, so a peer flag
             // here does not commit the session to it (RFC 9174 Section
-            // 4.2: TLS is used only when both peers set the flag)
+            // 4.2: TLS is used only when both peers set the flag).
             debug!(%local_addr, %remote_addr, "TLS requested by peer, but this listener cannot serve TLS (no identity configured)");
         } else if self.tls.as_ref().is_some_and(|tls| tls.is_required()) {
             warn!(%local_addr, %remote_addr, "Peer does not support TLS, but TLS is required by configuration");
@@ -276,8 +276,8 @@ impl ConnectionContext {
         let (writer_handle, writer_task) =
             writer::create_writer(transport_writer, keepalive_duration, cancel_token.clone());
 
-        // Spawn the writer task (not in a TaskPool - the session owns
-        // the writer's lifecycle via WriteCommand::Close and cancel_token)
+        // The writer runs outside the `TaskPool`: the session owns its
+        // lifecycle through `WriteCommand::Close` and the cancellation token.
         let task = async move {
             writer_task.run().await;
         };
@@ -361,7 +361,7 @@ impl ConnectionContext {
     }
 }
 
-// Negotiate the outbound segment MTU: our configured MTU capped by the
+// Negotiate the outbound segment MTU: the configured MTU capped by the
 // peer's advertised segment MRU. The wire-derived u64 is clamped, not
 // truncated: on a 32-bit target `as usize` can truncate a large MRU to 0,
 // turning the sender's segmentation loop into an infinite empty-segment

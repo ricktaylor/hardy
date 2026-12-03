@@ -143,13 +143,9 @@ where
         }
     }
 
-    // Run the writer task.
-    //
-    // This task handles:
-    // 1. Sending messages from the session and ingest tasks
-    // 2. Flushing when the command queue runs dry, so consecutive Feeds
-    //    stream into the transport without intermediate flushes
-    // 3. Sending keepalives when idle
+    // Runs the writer task, flushing once the command queue runs dry so that
+    // consecutive `Feed`s stream into the transport without a flush between
+    // them.
     pub async fn run(mut self) {
         let mut last_sent = tokio::time::Instant::now();
         let mut needs_flush = false;
@@ -195,7 +191,6 @@ where
                 continue;
             }
 
-            // Calculate time until next keepalive
             let keepalive_sleep = if let Some(interval) = self.keepalive_interval {
                 let elapsed = last_sent.elapsed();
                 if elapsed >= interval {
@@ -225,13 +220,11 @@ where
             tokio::select! {
                 biased;
 
-                // Cancellation
                 _ = self.cancel_token.cancelled() => {
                     debug!("Writer cancelled");
                     break;
                 }
 
-                // Commands from session (prioritized over keepalive)
                 cmd = self.from_session.recv() => {
                     let Some(cmd) = cmd else {
                         debug!("Writer command channel closed");
@@ -242,7 +235,6 @@ where
                     }
                 }
 
-                // Keepalive timeout (only triggers when idle)
                 _ = async {
                     if let Some(sleep_duration) = keepalive_sleep {
                         tokio::time::sleep(sleep_duration).await
@@ -340,10 +332,8 @@ where
     }
 }
 
-// Creates a writer task and returns the handle.
-//
-// This function splits the transport setup from running, allowing the caller
-// to spawn the writer in their own task pool.
+// Creates a writer task and returns its handle. Setup is split from running
+// so the caller spawns the writer in its own task pool.
 pub fn create_writer<W>(
     writer: W,
     keepalive_interval: Option<tokio::time::Duration>,
@@ -353,7 +343,6 @@ where
     W: futures::Sink<codec::Message> + core::marker::Unpin,
     W::Error: core::fmt::Debug,
 {
-    // Channel for session to send commands to writer
     // Bounded to 16 to provide backpressure while allowing segments to
     // stream. The buffered bytes scale with segment size: 16 x segment_mtu
     // per session (256 KiB at the default MRU, 16 MiB at a 1 MiB

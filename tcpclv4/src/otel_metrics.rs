@@ -1,10 +1,7 @@
-// Initialise all TCPCLv4 metric descriptions.
-//
-// Call once during CLA startup. Descriptions are registered with the global
-// `metrics` recorder so that OTEL instruments are created with correct units
-// and descriptions on first use.
+// Every TCPCLv4 metric description is registered with the global `metrics`
+// recorder, so OTEL instruments carry their units and descriptions from first
+// use. Called once at CLA startup.
 pub fn init() {
-    // -- Sessions --
     metrics::describe_counter!(
         "tcpclv4.session.established",
         metrics::Unit::Count,
@@ -15,8 +12,6 @@ pub fn init() {
         metrics::Unit::Count,
         "TCPCLv4 sessions terminated (by reason)"
     );
-
-    // -- Throughput --
     metrics::describe_counter!(
         "tcpclv4.session.bytes.sent",
         metrics::Unit::Bytes,
@@ -27,8 +22,6 @@ pub fn init() {
         metrics::Unit::Bytes,
         "Total bytes read from TCP connections"
     );
-
-    // -- Transfers --
     metrics::describe_counter!(
         "tcpclv4.transfers.sent",
         metrics::Unit::Count,
@@ -44,8 +37,6 @@ pub fn init() {
         metrics::Unit::Count,
         "Transfers refused by peer (by reason)"
     );
-
-    // -- Segments --
     metrics::describe_counter!(
         "tcpclv4.segments.sent",
         metrics::Unit::Count,
@@ -56,8 +47,6 @@ pub fn init() {
         metrics::Unit::Count,
         "XFER_SEGMENT messages received"
     );
-
-    // -- Connection Pool --
     metrics::describe_gauge!(
         "tcpclv4.pool.idle",
         metrics::Unit::Count,

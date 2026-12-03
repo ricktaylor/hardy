@@ -68,7 +68,6 @@ impl Listener {
             Err(_) => info!("TCP server listening"),
         }
 
-        // We can layer services here
         let mut svc = tower::ServiceBuilder::new()
             .rate_limit(
                 u64::from(self.connection_rate_limit.get()),
@@ -78,10 +77,8 @@ impl Listener {
 
         loop {
             tokio::select! {
-                // Wait for the service to be ready
                 r = svc.ready() => match r {
                     Ok(_) => {
-                        // Accept a new connection
                         match svc.call(()).await {
                             Ok((stream,remote_addr)) => {
                                 debug!(%remote_addr, "New TCP connection");

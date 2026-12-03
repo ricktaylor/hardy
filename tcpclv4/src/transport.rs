@@ -21,7 +21,6 @@ pub async fn terminate<T>(
     let mut expected_reply = msg.clone();
     expected_reply.message_flags.reply = true;
 
-    // Send the SESS_TERM message
     if transport
         .send(codec::Message::SessionTerm(msg))
         .await
@@ -30,7 +29,6 @@ pub async fn terminate<T>(
         })
         .is_ok()
     {
-        // Read the SESS_TERM reply message with timeout
         loop {
             match next_with_timeout(&mut transport, timeout, cancel_token).await {
                 Err(e) => {
@@ -39,7 +37,8 @@ pub async fn terminate<T>(
                 }
                 Ok(codec::Message::SessionTerm(mut msg)) => {
                     if !msg.message_flags.reply {
-                        // Terminations pass in the night...
+                        // The peer sent its own SESS_TERM rather than a
+                        // reply to this one, so this one acknowledges it.
                         msg.message_flags.reply = true;
                         transport
                             .send(codec::Message::SessionTerm(msg))
@@ -57,7 +56,6 @@ pub async fn terminate<T>(
                 Ok(msg) => {
                     debug!("Unexpected message while waiting for SESS_TERM reply: {msg:?}");
 
-                    // Send a MSG_REJECT/Unexpected message
                     if let Err(e) = transport
                         .send(codec::Message::Reject(codec::MessageRejectMessage {
                             reason_code: codec::MessageRejectionReasonCode::Unexpected,
@@ -87,7 +85,6 @@ pub async fn next_with_timeout<T>(
 where
     T: futures::StreamExt<Item = Result<codec::Message, codec::Error>> + std::marker::Unpin,
 {
-    // Read the next message with timeout
     tokio::select! {
         r = tokio::time::timeout(
             tokio::time::Duration::from_secs(timeout as u64),

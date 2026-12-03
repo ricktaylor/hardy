@@ -131,7 +131,7 @@ enum SendState {
     Refused(codec::TransferRefuseReasonCode),
 }
 
-// Every XFER_ACK we emit flows through this queue, not just final ones:
+// Every XFER_ACK emitted flows through this queue, not just final ones:
 // acknowledgments must be sent in segment-arrival order (a sender's ack
 // matcher may be strictly ordered — ours is), and a single FIFO consumer
 // preserves that order even when a dispatch is in flight ahead of later
@@ -152,7 +152,7 @@ pub enum Ingest {
 
 // This runs as its own task so that a dispatch blocked on the BPA (storage
 // write, ingress backpressure) never stops the session reader: segments,
-// acknowledgments of our own transfers, and keepalives keep flowing, bounded
+// acknowledgments of outbound transfers, and keepalives keep flowing, bounded
 // by the ingest queue depth.
 //
 // A transfer the BPA refuses is answered with XFER_REFUSE in place of its
@@ -182,11 +182,10 @@ async fn run_ingest(
                 ack,
                 _permit,
             } => {
-                // INTERIM BUFFERING: the session reassembles XFER_SEGMENT
-                // frames into a complete bundle before dispatching it as a
-                // one-segment stream (`Bytes` is a `stream::Receiver`). This is a deliberate
-                // stepping stone toward the full streaming pipeline (a native
-                // implementation would dispatch segments as they arrive); see
+                // The session reassembles XFER_SEGMENT frames into a whole
+                // bundle before dispatching it as a one-segment stream
+                // (`Bytes` is a `stream::Receiver`). A streaming
+                // implementation would dispatch segments as they arrive; see
                 // bpa/docs/streaming_pipeline_design.md.
                 match sink
                     .dispatch(peer_node.as_ref(), peer_addr.as_ref(), &mut bundle)
@@ -396,7 +395,7 @@ where
             }
             self.ingress_bundle = Some(BytesMut::with_capacity(msg.data.len()));
         } else if self.refusing == Some(msg.transfer_id) {
-            // Remaining in-flight segments of a transfer we have refused
+            // Remaining in-flight segments of a refused transfer.
             if msg.message_flags.end {
                 self.refusing = None;
             }
@@ -447,9 +446,9 @@ where
         };
 
         let item = if end {
-            // NOTE: This blocks when INGEST_MAX_PENDING_DISPATCH bundles
-            // already await dispatch; keepalives are handled by the separate
-            // writer task so the session stays alive.
+            // The permit blocks while INGEST_MAX_PENDING_DISPATCH bundles
+            // already await dispatch; keepalives come from the separate
+            // writer task, so the session stays alive.
             let permit = self
                 .dispatch_permits
                 .clone()
@@ -632,7 +631,7 @@ where
         }
 
         // Wait for every outstanding acknowledgment: the transfer is only
-        // complete (and the bundle deletable by our BPA) once the peer has
+        // complete (and the bundle deletable by the local BPA) once the peer has
         // fully acknowledged it.
         while !self.acks.is_empty() {
             let msg = self.recv_from_peer().await?;
@@ -648,8 +647,8 @@ where
         &mut self,
         mut bundle: Bytes,
     ) -> Result<Option<codec::TransferRefuseReasonCode>, Error> {
-        // Allocate a Transfer ID for this transfer (RFC 9174 Section 5.2.1:
-        // all segments within a transfer share the same Transfer ID)
+        // RFC 9174 Section 5.2.1: every segment of a transfer carries the
+        // same Transfer ID.
         let transfer_id = self.transfer_id;
         self.transfer_id += 1;
 
@@ -704,7 +703,8 @@ where
         bundle: Bytes,
         result: tokio::sync::oneshot::Sender<hardy_bpa::cla::TransferOutcome>,
     ) -> Result<(), Error> {
-        // Check we can allocate a transfer id without rollover (RFC 9174 Section 5.2.1)
+        // A Transfer ID must be allocated without rollover (RFC 9174
+        // Section 5.2.1).
         if self.transfer_id == u64::MAX {
             debug!("Out of Transfer Ids, closing session");
             return Err(Error::LocalShutdown(
@@ -720,7 +720,6 @@ where
                     return Ok(());
                 }
                 Some(codec::TransferRefuseReasonCode::Retransmit) => {
-                    /* Send again */
                     continue;
                 }
                 Some(codec::TransferRefuseReasonCode::NoResources) => {
@@ -737,7 +736,7 @@ where
 
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
     async fn shutdown(&mut self, reason_code: codec::SessionTermReasonCode) {
-        // Stop allowing more transfers
+        // Closing the sink queue stops further transfers.
         self.from_sink.close();
 
         // On CLA-wide shutdown, skip the graceful SESS_TERM exchange. The

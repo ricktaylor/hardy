@@ -123,12 +123,13 @@ impl SessionInitMessage {
     }
 
     fn decode(src: &mut BytesMut) -> Result<Option<Message>, Error> {
-        // Need at least header (1) + keepalive (2) + segment_mru (8) + transfer_mru (8) + node_id_len (2) = 21
+        // The fixed prefix is header (1) + keepalive (2) + segment_mru (8) +
+        // transfer_mru (8) + node_id_length (2).
         if src.len() < 21 {
             return Ok(None);
         }
 
-        // Skip header byte for parsing, but include it in consumed count
+        // The clone parses past the header byte, which still counts as consumed.
         let mut src_cloned = src.clone();
         src_cloned.advance(1); // Skip message type byte
 
@@ -390,7 +391,8 @@ impl MessageRejectMessage {
             src.advance(1); // Skip message type
             Ok(Some(Message::Reject(MessageRejectMessage {
                 reason_code: src.get_u8().into(),
-                // Ensure we convert the rejected message type to something we could have sent!
+                // A rejected message type this entity could not have sent is
+                // itself invalid.
                 rejected_message: codec::MessageType::try_from(src.get_u8())? as u8,
             })))
         }
@@ -815,7 +817,6 @@ impl tokio_util::codec::Decoder for MessageCodec {
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
         if src.is_empty() {
-            // Not enough data to read message header
             return Ok(None);
         }
 
@@ -828,7 +829,7 @@ impl tokio_util::codec::Decoder for MessageCodec {
             MessageType::XFER_ACK => TransferAckMessage::decode(src),
             MessageType::XFER_REFUSE => TransferRefuseMessage::decode(src),
             MessageType::KEEPALIVE => {
-                // KEEPALIVE is just the message type byte, consume it
+                // KEEPALIVE is the message type byte alone.
                 src.advance(1);
                 Ok(Some(Message::Keepalive))
             }
@@ -888,7 +889,7 @@ mod tests {
         codec.decode(&mut src).unwrap()
     }
 
-    // ---- UT-TCP-01: Message SerDes ----
+    // UT-TCP-01: Message SerDes.
 
     // UT-TCP-01: KEEPALIVE round-trip (simplest message — single byte).
     #[test]
@@ -1103,7 +1104,7 @@ mod tests {
         assert!(msg.is_none());
     }
 
-    // ---- UT-TCP-05: Reason Codes ----
+    // UT-TCP-05: Reason Codes.
 
     // UT-TCP-05: SessionTermReasonCode round-trip for all defined values.
     #[test]
