@@ -37,7 +37,8 @@ pub const RETRY: Retry = Retry {
     max_elapsed_time: Duration::from_secs(60),
 };
 
-// A 1 ms delay, for up to five retries.
+// A 1 ms delay, for up to five retries. The writer and checkpoint tests
+// sleep for real; this module's tests inject the sleep through `run_with`.
 #[cfg(test)]
 pub const RETRY: Retry = Retry {
     delay: Duration::from_millis(1),
@@ -48,7 +49,22 @@ impl Retry {
     // Runs `op` until it succeeds, fails unrecoverably, or has been delayed
     // for `max_elapsed_time` in total, and returns the last result. `name`
     // identifies the operation in log messages.
-    pub fn run<T>(self, name: &str, mut op: impl FnMut() -> SqliteResult<T>) -> SqliteResult<T> {
+    pub fn run<T>(self, name: &str, op: impl FnMut() -> SqliteResult<T>) -> SqliteResult<T> {
+        self.run_with(name, op, |duration| {
+            let now = Instant::now();
+            sleep(duration);
+            now.elapsed()
+        })
+    }
+
+    // Like `run`, but sleeps through `sleeper`, which receives the delay and
+    // returns the time actually elapsed.
+    fn run_with<T>(
+        self,
+        name: &str,
+        mut op: impl FnMut() -> SqliteResult<T>,
+        mut sleeper: impl FnMut(Duration) -> Duration,
+    ) -> SqliteResult<T> {
         let mut elapsed = Duration::ZERO;
         loop {
             let e = match op() {
@@ -67,9 +83,7 @@ impl Retry {
             } else {
                 debug!("{name} failed again: {e}");
             }
-            let now = Instant::now();
-            sleep(self.delay.min(self.max_elapsed_time - elapsed));
-            elapsed += now.elapsed();
+            elapsed += sleeper(self.delay.min(self.max_elapsed_time - elapsed));
         }
     }
 }
@@ -128,45 +142,68 @@ mod tests {
         SqliteError::SqliteFailure(SqliteCode::new(code), None)
     }
 
+    // Returns the requested delay as elapsed, without sleeping.
+    fn fake_sleep(duration: Duration) -> Duration {
+        duration
+    }
+
     // An operation that fails in a way that may clear is retried until it
     // succeeds.
     #[test]
     fn a_recoverable_failure_is_retried_until_it_clears() {
         let mut attempts = 0;
-        let result = RETRY.run("an operation", || {
-            attempts += 1;
-            if attempts < 3 {
-                Err(failure(SQLITE_FULL))
-            } else {
-                Ok(attempts)
-            }
-        });
+        let result = RETRY.run_with(
+            "an operation",
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(failure(SQLITE_FULL))
+                } else {
+                    Ok(attempts)
+                }
+            },
+            fake_sleep,
+        );
         assert_eq!(result.unwrap(), 3);
     }
 
-    // A failure that outlasts `max_elapsed_time` stands.
+    // A failure that outlasts `max_elapsed_time` stands. The delays sum to
+    // exactly `max_elapsed_time`, and each is followed by one more attempt.
     #[test]
     fn a_failure_that_outlasts_max_elapsed_time_stands() {
         let mut attempts = 0;
-        let result = RETRY.run("an operation", || -> SqliteResult<()> {
-            attempts += 1;
-            Err(failure(SQLITE_FULL))
-        });
+        let mut delays = Vec::new();
+        let result = RETRY.run_with(
+            "an operation",
+            || -> SqliteResult<()> {
+                attempts += 1;
+                Err(failure(SQLITE_FULL))
+            },
+            |duration| {
+                delays.push(duration);
+                duration
+            },
+        );
         assert_eq!(
             result.unwrap_err().sqlite_error_code(),
             Some(ErrorCode::DiskFull)
         );
-        assert!(attempts > 1);
+        assert_eq!(delays.iter().sum::<Duration>(), RETRY.max_elapsed_time);
+        assert_eq!(attempts, delays.len() + 1);
     }
 
     // An operation that fails in a way that will not clear runs once.
     #[test]
     fn an_unrecoverable_failure_is_not_retried() {
         let mut attempts = 0;
-        let result = RETRY.run("an operation", || -> SqliteResult<()> {
-            attempts += 1;
-            Err(failure(SQLITE_CORRUPT))
-        });
+        let result = RETRY.run_with(
+            "an operation",
+            || -> SqliteResult<()> {
+                attempts += 1;
+                Err(failure(SQLITE_CORRUPT))
+            },
+            fake_sleep,
+        );
         assert_eq!(
             result.unwrap_err().sqlite_error_code(),
             Some(ErrorCode::DatabaseCorrupt)
