@@ -123,10 +123,6 @@ impl Cla for PipelineCla {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Test Application — receives delivered bundles via a channel
-// ---------------------------------------------------------------------------
-
 struct CapturingApp {
     sink: Once<Box<dyn ApplicationSink>>,
     received_tx: flume::Sender<(Eid, Bytes)>,
@@ -177,10 +173,6 @@ impl Application for CapturingApp {
     ) {
     }
 }
-
-// ---------------------------------------------------------------------------
-// Inline Echo Service — swaps source/destination and sends back
-// ---------------------------------------------------------------------------
 
 struct EchoService {
     sink: Once<Box<dyn ServiceSink>>,
@@ -244,10 +236,7 @@ impl Service for EchoService {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Timed CLA — captures arrival time inside forward() for accurate benchmarking
-// ---------------------------------------------------------------------------
-
+// Samples the arrival instant inside `forward`, ahead of any channel wait.
 struct TimedCla {
     sink: Once<Box<dyn Sink>>,
     arrival_tx: flume::Sender<Instant>,
@@ -292,12 +281,7 @@ impl Cla for TimedCla {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Helper: print system info for benchmark context
-// ---------------------------------------------------------------------------
-
 fn print_system_info() {
-    // CPU model
     if let Ok(cpuinfo) = read_to_string("/proc/cpuinfo")
         && let Some(model) = cpuinfo
             .lines()
@@ -307,11 +291,9 @@ fn print_system_info() {
         eprintln!("CPU: {}", model.trim());
     }
 
-    // Logical cores
     let cores = available_parallelism().map(|n| n.get()).unwrap_or(0);
     eprintln!("Cores: {cores}");
 
-    // Total RAM
     if let Ok(meminfo) = read_to_string("/proc/meminfo")
         && let Some(total) = meminfo
             .lines()
@@ -322,7 +304,6 @@ fn print_system_info() {
         eprintln!("RAM: {} GB", total / 1_048_576);
     }
 
-    // OS
     if let Ok(release) = read_to_string("/etc/os-release")
         && let Some(pretty) = release
             .lines()
@@ -334,7 +315,6 @@ fn print_system_info() {
 
     eprintln!("Arch: {}", ARCH);
 
-    // Tokio runtime config (from the #[tokio::test] attribute)
     let runtime_metrics = Handle::current().metrics();
     eprintln!("Tokio workers: {}", runtime_metrics.num_workers());
     eprintln!(
@@ -351,10 +331,6 @@ fn print_system_info() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Helper: build a bundle as raw bytes
-// ---------------------------------------------------------------------------
-
 fn build_bundle(source: &Eid, destination: &Eid, payload: &[u8]) -> Bytes {
     let (_, data) = Builder::new(source.clone(), destination.clone())
         .with_payload(Cow::Borrowed(payload))
@@ -363,18 +339,13 @@ fn build_bundle(source: &Eid, destination: &Eid, payload: &[u8]) -> Bytes {
     Bytes::from(data)
 }
 
-// ---------------------------------------------------------------------------
-// INT-BPA-01: App-to-CLA Routing
-// ---------------------------------------------------------------------------
-
-/// A locally-originated bundle addressed to a remote node is forwarded
-/// to the correct CLA peer.
+// INT-BPA-01: a locally originated bundle to a remote node is forwarded to
+// that node's CLA peer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_to_cla_routing() {
     let bpa = Bpa::builder().build().await.unwrap();
     bpa.start(false).await;
 
-    // Register CLA and add a peer for the remote node (ipn:0.2)
     let (cla, forwarded_rx) = PipelineCla::new();
     bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
         .await
@@ -392,14 +363,12 @@ async fn app_to_cla_routing() {
         .await
         .unwrap();
 
-    // Register an application to send from
     let (app, _app_rx) = CapturingApp::new();
     let source_eid = bpa
         .register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
 
-    // Send a bundle to the remote node
     let destination: Eid = "ipn:0.2.99".parse().unwrap();
     app.sink
         .get()
@@ -413,14 +382,12 @@ async fn app_to_cla_routing() {
         .await
         .unwrap();
 
-    // The CLA should forward the bundle
     // Event-driven wait; the timeout only bounds a regression.
     let forwarded = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
         .await
         .expect("Timeout waiting for forwarded bundle")
         .expect("Channel closed");
 
-    // Parse and verify the forwarded bundle (structural — no keys).
     let Parsed {
         bundle: parsed_bundle,
         ..
@@ -463,27 +430,9 @@ async fn deferred_removal_applied_at_egress() {
         .await
         .unwrap();
 
-    // Craft a bundle to the remote node carrying an unrecognised block (type
-    // 999, block 2) flagged delete_block_on_failure, inserted between the
-    // primary and the payload.
     let source: Eid = "ipn:0.9.1".parse().unwrap();
     let destination: Eid = "ipn:0.2.99".parse().unwrap();
-    let base = build_bundle(&source, &destination, b"payload");
-    let unknown = emit_array(Some(5), |a| {
-        a.emit(&999u64); // unrecognised block type
-        a.emit(&2u64); // block number
-        a.emit(&0x10u64); // flags: delete_block_on_failure
-        a.emit(&0u64); // CRC type: none
-        a.emit(&CborBytes(&[0xDE, 0xAD]));
-    });
-    assert_eq!(base[0], 0x9F, "bundle is an indefinite array");
-    let (_, primary_len) = skip_value(&base[1..], 16).expect("skip primary");
-    let insert = 1 + primary_len;
-    let mut modified = Vec::with_capacity(base.len() + unknown.len());
-    modified.extend_from_slice(&base[..insert]);
-    modified.extend_from_slice(&unknown);
-    modified.extend_from_slice(&base[insert..]);
-    let inbound = Bytes::from(modified);
+    let inbound = with_deletable_unknown(&build_bundle(&source, &destination, b"payload"));
 
     // The crafted bundle really carries the unrecognised block as it arrives.
     let Parsed {
@@ -601,24 +550,8 @@ async fn deferred_removal_applied_at_delivery() {
         .await
         .unwrap();
 
-    // A bundle to the local service, carrying an unrecognised block (type
-    // 999, block 2) flagged delete_block_on_failure.
     let source: Eid = "ipn:0.9.1".parse().unwrap();
-    let base = build_bundle(&source, &endpoint, b"payload");
-    let unknown = emit_array(Some(5), |a| {
-        a.emit(&999u64);
-        a.emit(&2u64);
-        a.emit(&0x10u64); // delete_block_on_failure
-        a.emit(&0u64);
-        a.emit(&CborBytes(&[0xDE, 0xAD]));
-    });
-    let (_, primary_len) = skip_value(&base[1..], 16).expect("skip primary");
-    let insert = 1 + primary_len;
-    let mut modified = Vec::with_capacity(base.len() + unknown.len());
-    modified.extend_from_slice(&base[..insert]);
-    modified.extend_from_slice(&unknown);
-    modified.extend_from_slice(&base[insert..]);
-    let inbound = Bytes::from(modified);
+    let inbound = with_deletable_unknown(&build_bundle(&source, &endpoint, b"payload"));
 
     assert_eq!(
         cla.sink
@@ -671,9 +604,9 @@ fn with_deletable_unknown(base: &Bytes) -> Bytes {
     Bytes::from(modified)
 }
 
-/// Records whether it was handed a block scheduled for removal (type 999),
-/// then inserts a block of its own, which the editor numbers from the lowest
-/// free block number — the removed block's, when the removal came first.
+// Records whether it was handed a block scheduled for removal (type 999),
+// then inserts a block of its own, which the editor numbers from the lowest
+// free block number — the removed block's, when the removal came first.
 struct ScheduledBlockObserver {
     saw_scheduled: Arc<AtomicBool>,
 }
@@ -718,10 +651,10 @@ fn assert_insert_survives(data: Bytes) {
     assert_eq!(inserted.payload(&out.data), Some(emit(&42u64).0.as_slice()));
 }
 
-/// The scheduled removals apply ahead of the Egress chain: a Rewriter never
-/// sees a block scheduled for removal, and the block it inserts travels,
-/// where a removal applied after it could delete an insert that took the
-/// removed block's number.
+// The scheduled removals apply ahead of the Egress chain: a Rewriter never
+// sees a block scheduled for removal, and the block it inserts travels,
+// where a removal applied after it could delete an insert that took the
+// removed block's number.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deferred_removal_precedes_the_egress_rewriters() {
     let saw_scheduled = Arc::new(AtomicBool::new(false));
@@ -795,9 +728,9 @@ async fn deferred_removal_precedes_the_egress_rewriters() {
     bpa.shutdown().await;
 }
 
-/// The Deliver twin: the scheduled removals apply ahead of the Deliver
-/// chain, so a Deliver Rewriter never sees a block scheduled for removal,
-/// and the raw-bundle service receives its insert.
+// The Deliver twin: the scheduled removals apply ahead of the Deliver
+// chain, so a Deliver Rewriter never sees a block scheduled for removal,
+// and the raw-bundle service receives its insert.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deferred_removal_precedes_the_deliver_chain() {
     let saw_scheduled = Arc::new(AtomicBool::new(false));
@@ -864,12 +797,8 @@ async fn deferred_removal_precedes_the_deliver_chain() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// INT-BPA-02: Echo Round-Trip
-// ---------------------------------------------------------------------------
-
-/// A bundle dispatched via CLA to the echo service is reflected back
-/// and forwarded out via the CLA with source/destination swapped.
+// INT-BPA-02: a bundle delivered to the echo service comes back out of the
+// CLA with its source and destination swapped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn echo_round_trip() {
     let node_id = IpnNodeId {
@@ -881,11 +810,9 @@ async fn echo_round_trip() {
     let bpa = Bpa::builder().node_ids(node_ids).build().await.unwrap();
     bpa.start(false).await;
 
-    // Register echo service on service number 7
     let echo = EchoService::new();
     bpa.register_service(ServiceId::Ipn(7), echo).await.unwrap();
 
-    // Register CLA with a peer for the "remote" node (ipn:0.2)
     let (cla, forwarded_rx) = PipelineCla::new();
     bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
         .await
@@ -903,12 +830,10 @@ async fn echo_round_trip() {
         .await
         .unwrap();
 
-    // Build an inbound bundle: from remote node, to our echo service
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
     let echo_dest: Eid = "ipn:0.1.7".parse().unwrap();
     let mut inbound = build_bundle(&remote_source, &echo_dest, b"ping");
 
-    // Dispatch it as if received from the CLA
     assert_eq!(
         cla.sink
             .get()
@@ -919,22 +844,17 @@ async fn echo_round_trip() {
         Acceptance::Accepted
     );
 
-    // The echo service should reflect the bundle back:
-    // source=ipn:0.1.7 (echo), destination=ipn:0.2.1 (remote)
-    // BPA routes to CLA peer (ipn:0.2.*)
     // Event-driven wait; the timeout only bounds a regression.
     let forwarded = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
         .await
         .expect("Timeout waiting for echo reply")
         .expect("Channel closed");
 
-    // Parse and verify the echo reply (structural — no keys).
     let Parsed {
         bundle: parsed_bundle,
         ..
     } = parse(forwarded).expect("Failed to parse echo reply");
 
-    // Source and destination should be swapped
     assert_eq!(
         parsed_bundle.primary.destination, remote_source,
         "Echo reply destination should be the original source"
@@ -947,12 +867,8 @@ async fn echo_round_trip() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// INT-BPA-12: Streamed service originate
-// ---------------------------------------------------------------------------
-
-// Register a service and a CLA peer; the returned (bpa, sink-holder, forwarded
-// channel, service EID) drive ServiceSink::send directly with multi-segment streams.
+// A node with a service at ipn:0.1.7 and a CLA peer for ipn:0.2; the tests
+// drive the service's sink themselves.
 async fn streamed_originate_setup() -> (Bpa, Arc<EchoService>, flume::Receiver<Bytes>, Eid) {
     let node_id = IpnNodeId {
         allocator_id: 0,
@@ -963,7 +879,6 @@ async fn streamed_originate_setup() -> (Bpa, Arc<EchoService>, flume::Receiver<B
     let bpa = Bpa::builder().node_ids(node_ids).build().await.unwrap();
     bpa.start(false).await;
 
-    // The service only captures its sink here; the test drives the sink itself.
     let service = EchoService::new();
     bpa.register_service(ServiceId::Ipn(7), service.clone())
         .await
@@ -989,9 +904,9 @@ async fn streamed_originate_setup() -> (Bpa, Arc<EchoService>, flume::Receiver<B
     (bpa, service, forwarded_rx, "ipn:0.1.7".parse().unwrap())
 }
 
-/// A bundle streamed through `ServiceSink::send` in several segments
-/// originates identically to a whole-buffer `send`: the returned id matches
-/// the built bundle, and the bundle is forwarded to the CLA peer.
+// INT-BPA-12: a bundle streamed through `ServiceSink::send` in several
+// segments originates identically to a whole-buffer `send`: the returned id matches
+// the built bundle, and the bundle is forwarded to the CLA peer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn service_streamed_originate_forwards() {
     let (bpa, service, forwarded_rx, source_eid) = streamed_originate_setup().await;
@@ -1034,8 +949,8 @@ async fn service_streamed_originate_forwards() {
     bpa.shutdown().await;
 }
 
-/// Dropping the producer before `Final` cancels the send: the caller gets
-/// `StreamCancelled` and nothing enters custody (nothing is forwarded).
+// Dropping the producer before `Final` cancels the send: the caller gets
+// `StreamCancelled` and nothing enters custody (nothing is forwarded).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn service_streamed_cancel_stores_nothing() {
     let (bpa, service, forwarded_rx, source_eid) = streamed_originate_setup().await;
@@ -1064,9 +979,9 @@ async fn service_streamed_cancel_stores_nothing() {
     bpa.shutdown().await;
 }
 
-/// Unregistering a service wakes its in-flight sends immediately: a consumer
-/// parked behind a stalled producer fails with `StreamCancelled` the moment
-/// the registration dies, without waiting for the producer's next segment.
+// Unregistering a service wakes its in-flight sends immediately: a consumer
+// parked behind a stalled producer fails with `StreamCancelled` the moment
+// the registration dies, without waiting for the producer's next segment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn service_unregister_cancels_parked_send() {
     let (bpa, service, _forwarded_rx, source_eid) = streamed_originate_setup().await;
@@ -1103,8 +1018,8 @@ async fn service_unregister_cancels_parked_send() {
     bpa.shutdown().await;
 }
 
-/// The source-spoof check holds on the streamed path: a bundle whose source
-/// is not the registered service endpoint is rejected.
+// The source-spoof check holds on the streamed path: a bundle whose source
+// is not the registered service endpoint is rejected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn service_streamed_send_rejects_spoofed_source() {
     let (bpa, service, _forwarded_rx, _source_eid) = streamed_originate_setup().await;
@@ -1152,15 +1067,15 @@ async fn originate_raw_and_forward(
     parse(forwarded).expect("the forwarded bundle parses")
 }
 
-/// Origination admits a Hop Count block this node cannot decrypt, as
-/// ingress does (its increment is a SHOULD), and the bundle leaves with the
-/// block unchanged.
+// Origination admits a Hop Count block this node cannot decrypt, as
+// ingress does (its increment is a SHOULD), and the bundle leaves with the
+// block unchanged.
 #[cfg(feature = "rfc9173")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn service_streamed_send_accepts_an_undecryptable_hop_count() {
     let (bpa, service, forwarded_rx, source_eid) = streamed_originate_setup().await;
 
-    // Immaterial key value: generated per the no-literal-keys rule.
+    // The key's value is immaterial and generated (T22).
     let mut key_bytes = vec![0u8; 32];
     SysRng.try_fill_bytes(&mut key_bytes).unwrap();
     let key = Key {
@@ -1218,12 +1133,8 @@ async fn service_streamed_send_accepts_an_undecryptable_hop_count() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// INT-BPA-03: Local Delivery
-// ---------------------------------------------------------------------------
-
-/// A bundle dispatched via CLA addressed to a local application is
-/// delivered to that application's on_deliver callback.
+// INT-BPA-03: a bundle arriving over a CLA for a local application reaches
+// that application's `on_deliver`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_delivery() {
     let node_id = IpnNodeId {
@@ -1235,24 +1146,20 @@ async fn local_delivery() {
     let bpa = Bpa::builder().node_ids(node_ids).build().await.unwrap();
     bpa.start(false).await;
 
-    // Register an application on service number 42
     let (app, app_rx) = CapturingApp::new();
     bpa.register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
 
-    // Register CLA (needed for dispatch)
     let (cla, _forwarded_rx) = PipelineCla::new();
     bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
         .await
         .unwrap();
 
-    // Build an inbound bundle addressed to our local application
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
     let local_dest: Eid = "ipn:0.1.42".parse().unwrap();
     let mut inbound = build_bundle(&remote_source, &local_dest, b"Hello local");
 
-    // Dispatch via CLA
     assert_eq!(
         cla.sink
             .get()
@@ -1263,7 +1170,6 @@ async fn local_delivery() {
         Acceptance::Accepted
     );
 
-    // Application should receive the payload
     let (source, payload) =
         // Event-driven wait; the timeout only bounds a regression.
         timeout(Duration::from_secs(5), app_rx.recv_async())
@@ -1281,11 +1187,7 @@ async fn local_delivery() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// Reception report reason codes (RFC 9172 §7.1)
-// ---------------------------------------------------------------------------
-
-// Splice a BCB with an unrecognised security context (id 99) targeting the
+// Splices a BCB with an unrecognised security context (id 99) targeting the
 // payload into `data` as block number 2, flagged must-replicate (required
 // for a payload target) + report-on-failure.
 fn splice_unrecognised_bcb(data: &[u8]) -> Bytes {
@@ -1343,9 +1245,8 @@ async fn reception_report_carries_unknown_security_operation() {
         .unwrap();
     bpa.start(false).await;
 
-    // Register CLA with a peer for the remote node (ipn:0.2) — the route for
-    // both the forwarded bundle and the reception report (report-to defaults
-    // to the source).
+    // The peer for ipn:0.2 is the route for both the forwarded bundle and the
+    // reception report (report-to defaults to the source).
     let (cla, forwarded_rx) = PipelineCla::new();
     bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
         .await
@@ -1362,7 +1263,6 @@ async fn reception_report_carries_unknown_security_operation() {
         .await
         .unwrap();
 
-    // Inbound transit bundle requesting a reception report.
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
     let destination: Eid = "ipn:0.2.99".parse().unwrap();
     let (_, data) = Builder::new(remote_source.clone(), destination.clone())
@@ -1403,8 +1303,8 @@ async fn reception_report_carries_unknown_security_operation() {
         }
     }
 
-    // The original is forwarded intact, BCB and all (an operation we cannot
-    // understand is left for a downstream security acceptor).
+    // The original is forwarded intact, BCB and all (an operation this node
+    // cannot understand is left for a downstream security acceptor).
     let original = original.expect("Original bundle should be forwarded");
     assert_eq!(original.bundle.primary.destination, destination);
     assert!(
@@ -1436,13 +1336,9 @@ async fn reception_report_carries_unknown_security_operation() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// INT-BPA-12: Streamed CLA ingress
-// ---------------------------------------------------------------------------
-
-/// A bundle dispatched through `Sink::dispatch` in several segments
-/// ingresses identically to the whole-buffer `dispatch`: the reassembled
-/// bundle reaches its local application.
+// INT-BPA-12: a bundle dispatched through `Sink::dispatch` in several
+// segments ingresses identically to the whole-buffer `dispatch`: the reassembled
+// bundle reaches its local application.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cla_streamed_ingress_delivers() {
     let node_id = IpnNodeId {
@@ -1506,9 +1402,9 @@ async fn cla_streamed_ingress_delivers() {
     bpa.shutdown().await;
 }
 
-/// Unregistering a CLA wakes its in-flight streams immediately: a consumer
-/// parked behind a stalled producer fails with `StreamCancelled` the moment
-/// the registration dies, without waiting for the producer's next segment.
+// Unregistering a CLA wakes its in-flight streams immediately: a consumer
+// parked behind a stalled producer fails with `StreamCancelled` the moment
+// the registration dies, without waiting for the producer's next segment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cla_unregister_cancels_parked_stream() {
     let node_id = IpnNodeId {
@@ -1563,9 +1459,9 @@ async fn cla_unregister_cancels_parked_stream() {
     bpa.shutdown().await;
 }
 
-/// A producer that dies before `Final` is a truncation: the sink refuses
-/// acceptance (so a CLA withholds its transfer ack) and nothing is
-/// delivered.
+// A producer that dies before `Final` is a truncation: the sink refuses
+// acceptance (so a CLA withholds its transfer ack) and nothing is
+// delivered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cla_streamed_ingress_truncation_is_refused() {
     let node_id = IpnNodeId {
@@ -1659,9 +1555,9 @@ async fn dispatch_abandoned(cla: &PipelineCla, segments: Vec<Segment>) -> Accept
         .unwrap()
 }
 
-/// A whole bundle sent in `Segment::Next` whose producer then dies before
-/// `Final` is an abandoned transfer: the sink refuses it (so a CLA withholds
-/// its transfer ack) and nothing is delivered.
+// A whole bundle sent in `Segment::Next` whose producer then dies before
+// `Final` is an abandoned transfer: the sink refuses it (so a CLA withholds
+// its transfer ack) and nothing is delivered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cla_complete_at_head_without_final_is_refused() {
     let (bpa, _app, app_rx, cla) = abandoned_transfer_setup().await;
@@ -1680,9 +1576,9 @@ async fn cla_complete_at_head_without_final_is_refused() {
     assert!(app_rx.is_empty(), "an abandoned transfer must not deliver");
 }
 
-/// The same for a bundle segmented past its outer break: the
-/// producer dies after the last byte but before `Final`, and the sink refuses
-/// the transfer.
+// The same for a bundle segmented past its outer break: the
+// producer dies after the last byte but before `Final`, and the sink refuses
+// the transfer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cla_segmented_without_final_is_refused() {
     let (bpa, _app, app_rx, cla) = abandoned_transfer_setup().await;
@@ -1706,12 +1602,6 @@ async fn cla_segmented_without_final_is_refused() {
     assert!(app_rx.is_empty(), "an abandoned transfer must not deliver");
 }
 
-// ---------------------------------------------------------------------------
-// Streamed ingress: a CLA delivers a bundle split across many segments, its
-// payload arriving after its header — exercising the `Partial` path
-// end-to-end, the payload drained by the `ValidatingReceiver`.
-// ---------------------------------------------------------------------------
-
 // A `Receiver` that yields a fixed sequence of segments then reports the
 // producer is gone — mimics a CLA reassembling a transfer into segments.
 struct SegmentReceiver {
@@ -1719,7 +1609,7 @@ struct SegmentReceiver {
 }
 
 impl SegmentReceiver {
-    // Split `data` into `chunk`-byte segments: `Next` for all but the last,
+    // Splits `data` into `chunk`-byte segments: `Next` for all but the last,
     // which is `Final`.
     fn new(data: &[u8], chunk: usize) -> Self {
         let mut segments = VecDeque::new();
@@ -1812,7 +1702,7 @@ async fn segmented_payload_local_delivery() {
     let payload = vec![0xA5_u8; 20_000];
     let inbound = build_bundle(&remote_source, &local_dest, &payload);
 
-    // Deliver the bundle as a stream of 1000-byte segments (forces Partial).
+    // 1000-byte segments force the `Partial` path.
     let mut stream = SegmentReceiver::new(&inbound, 1000);
     assert_eq!(
         cla.sink
@@ -1870,7 +1760,7 @@ async fn duplicate_arrival_never_awaits_the_payload() {
     let payload = vec![0xA5_u8; 20_000];
     let inbound = build_bundle(&remote_source, &local_dest, &payload);
 
-    // First copy: delivered whole, so the record commits and its id enters
+    // The first copy is delivered whole, so the record commits and its id enters
     // the gates' recently-committed cache (delivery tombstones the record,
     // but the probe answers from the cached id, not the record's state).
     let mut stream = SegmentReceiver::new(&inbound, 1000);
@@ -3140,12 +3030,8 @@ async fn ingress_disposes_of_a_payload_declared_to_u64_max() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// PERF-01: Throughput (REQ-13: >1000 bundles/sec)
-// ---------------------------------------------------------------------------
-
-/// Measures bundle forwarding throughput through the BPA pipeline.
-/// Dispatches bundles via CLA, routes to a peer, signals on the other side.
+// PERF-01, REQ-13: forwarding throughput from CLA dispatch to the peer's
+// `forward`, reported rather than gated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn throughput() {
     print_system_info();
@@ -3179,7 +3065,7 @@ async fn throughput() {
     let dst: Eid = "ipn:0.2.99".parse().unwrap();
     let count = 1000usize;
 
-    // Pre-generate all bundles with unique IDs (avoids construction overhead in measurement)
+    // Built ahead, so construction stays out of the measurement.
     let warmup_bundles: Vec<_> = (0..10)
         .map(|_| build_bundle(&src, &dst, b"warmup"))
         .collect();
@@ -3187,7 +3073,6 @@ async fn throughput() {
         .map(|_| build_bundle(&src, &dst, b"throughput"))
         .collect();
 
-    // Warm up
     for (i, mut bundle) in warmup_bundles.into_iter().enumerate() {
         assert_eq!(
             cla.sink
@@ -3205,8 +3090,8 @@ async fn throughput() {
             .unwrap();
     }
 
-    // Measure — serial dispatch+receive to avoid backpressure and duplicate issues.
-    // Each bundle is dispatched and received before the next is sent.
+    // Each bundle is received before the next is dispatched, so backpressure
+    // stays out of the measurement.
     let start = Instant::now();
     let mut last_arrival = start;
     for (i, mut bundle) in test_bundles.into_iter().enumerate() {
@@ -3237,17 +3122,11 @@ async fn throughput() {
     // benchmark, not gated: a wall-clock gate here fails under build load.
     // This test pins that every bundle arrives, and reports the rate.
 
-    // Don't call bpa.shutdown() — 1000 ForwardPending bundles in metadata
-    // cause the internal poller to re-poll indefinitely during shutdown.
-    // The BPA is leaked; the runtime cleans up on test exit.
+    // The BPA is leaked: 1000 ForwardPending bundles make the poller re-poll
+    // indefinitely during shutdown.
 }
 
-// ---------------------------------------------------------------------------
-// PERF-LAT-01: Forwarding Latency
-// ---------------------------------------------------------------------------
-
-/// Measures per-bundle forwarding latency through the BPA pipeline.
-/// Unidirectional: CLA dispatch → BPA route → CLA forward.
+// PERF-LAT-01: per-bundle latency from CLA dispatch to the peer's `forward`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn forwarding_latency() {
     print_system_info();
@@ -3281,7 +3160,7 @@ async fn forwarding_latency() {
     let dst: Eid = "ipn:0.2.99".parse().unwrap();
     let count = 100usize;
 
-    // Pre-generate all bundles with unique IDs
+    // Built ahead, so construction stays out of the measurement.
     let warmup_bundles: Vec<_> = (0..10)
         .map(|_| build_bundle(&src, &dst, b"warmup"))
         .collect();
@@ -3289,7 +3168,6 @@ async fn forwarding_latency() {
         .map(|_| build_bundle(&src, &dst, b"latency"))
         .collect();
 
-    // Warm up
     for (i, mut bundle) in warmup_bundles.into_iter().enumerate() {
         assert_eq!(
             cla.sink
@@ -3307,9 +3185,8 @@ async fn forwarding_latency() {
             .unwrap();
     }
 
-    // Measure individual dispatch-to-forward latencies.
-    // The arrival time is sampled inside forward(), so we measure the
-    // actual pipeline processing time, not the channel wait.
+    // The arrival instant is sampled inside `forward`, so the latency
+    // excludes the channel wait.
     let mut latencies = Vec::with_capacity(count);
 
     for (i, mut bundle) in test_bundles.into_iter().enumerate() {
@@ -3339,23 +3216,19 @@ async fn forwarding_latency() {
 
     eprintln!("Forwarding latency ({count} bundles): P50={p50:.2?} P95={p95:.2?} P99={p99:.2?}");
 
-    // Drop receiver to unblock any poller send_async, then shutdown
+    // Dropping the receiver unblocks a poller parked on `send_async`.
     drop(arrival_rx);
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// INT-BPA-06: Egress filter bundle/data consistency
-// ---------------------------------------------------------------------------
-
 // The block type the extent-checking Rewriter inserts.
 const INSERTED: Type = Type::Unrecognised(200);
 
-/// Records any divergence between the Bundle's block extents and the wire
-/// data it is handed alongside, observed through the reader's extent-based
-/// block access: a stale block map over the bytes reads back shifted
-/// garbage. Then inserts a block, shifting the payload extent the per-hop
-/// rewrite works over next.
+// Records any divergence between the Bundle's block extents and the wire
+// data it is handed alongside, observed through the reader's extent-based
+// block access: a stale block map over the bytes reads back shifted
+// garbage. Then inserts a block, shifting the payload extent the per-hop
+// rewrite works over next.
 struct ExtentCheckRewriter {
     mismatch: Arc<Mutex<Option<String>>>,
 }
@@ -3388,10 +3261,11 @@ impl Rewriter for ExtentCheckRewriter {
     }
 }
 
-/// The Egress Rewriters see the stored (bundle, data) pair consistently, and
-/// hand the per-hop rewrite a consistent rewritten pair: the transmitted
-/// bundle carries the Rewriter's insert, this node's Previous Node and the
-/// payload, each decoding from its own extent.
+// INT-BPA-06: the Egress Rewriters see the stored (bundle, data) pair
+// consistently, and
+// hand the per-hop rewrite a consistent rewritten pair: the transmitted
+// bundle carries the Rewriter's insert, this node's Previous Node and the
+// payload, each decoding from its own extent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn egress_filter_sees_consistent_extents() {
     let mismatch = Arc::new(Mutex::new(None));
@@ -3405,7 +3279,6 @@ async fn egress_filter_sees_consistent_extents() {
     let bpa = Bpa::builder().add_filters(pack).build().await.unwrap();
     bpa.start(false).await;
 
-    // Register CLA and add a peer for the remote node (ipn:0.2)
     let (cla, forwarded_rx) = PipelineCla::new();
     bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
         .await
@@ -3423,9 +3296,8 @@ async fn egress_filter_sees_consistent_extents() {
         .await
         .unwrap();
 
-    // Register an application and send a bundle to the remote node — a
-    // locally-originated bundle has no Previous Node block, so the per-hop
-    // rewrite inserts one after the Rewriter's insert
+    // A locally originated bundle has no Previous Node block, so the per-hop
+    // rewrite inserts one after the Rewriter's insert.
     let (app, _app_rx) = CapturingApp::new();
     let source = bpa
         .register_application(ServiceId::Ipn(42), app.clone())
@@ -3490,9 +3362,9 @@ async fn egress_filter_sees_consistent_extents() {
     bpa.shutdown().await;
 }
 
-/// Keys traffic for the unrouted ipn:0.3 node onto ipn:0.2.1 — the
-/// SR-shaped per-bundle override, honouring the skip-self discipline by
-/// keying only a foreign destination.
+// Keys traffic for the unrouted ipn:0.3 node onto ipn:0.2.1 — the
+// SR-shaped per-bundle override, honouring the skip-self discipline by
+// keying only a foreign destination.
 struct KeyingClassifier;
 
 impl Classifier for KeyingClassifier {
@@ -3507,10 +3379,10 @@ impl Classifier for KeyingClassifier {
     }
 }
 
-/// A Classifier-written route_key persists in the record's metadata and
-/// drives the RIB lookup: a bundle whose destination has no route forwards
-/// via the route for its key. Without the key threading the bundle parks
-/// Waiting forever, so the forward event is the proof.
+// A Classifier-written route_key persists in the record's metadata and
+// drives the RIB lookup: a bundle whose destination has no route forwards
+// via the route for its key. Without the key threading the bundle parks
+// Waiting forever, so the forward event is the proof.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn classifier_route_key_drives_the_lookup() {
     let mut pack = FilterPack::new("test");
@@ -3562,8 +3434,8 @@ async fn classifier_route_key_drives_the_lookup() {
     bpa.shutdown().await;
 }
 
-/// Keys traffic for the unregistered local service ipn:0.1.77 onto
-/// ipn:0.2.1: a foreign key for a local destination.
+// Keys traffic for the unregistered local service ipn:0.1.77 onto
+// ipn:0.2.1: a foreign key for a local destination.
 struct LocalKeyingClassifier;
 
 impl Classifier for LocalKeyingClassifier {
@@ -3647,15 +3519,11 @@ async fn a_keyed_local_destination_waits_for_its_key_route() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// Failing Application — always returns Err from on_deliver
-// ---------------------------------------------------------------------------
-
 struct FailingApp {
     sink: Once<Box<dyn ApplicationSink>>,
-    /// Fires once on_deliver completes (after constructing the Err), so a
-    /// waiter observes the point at which the dispatcher's Err-handling
-    /// branch is about to run rather than the point at which it started.
+    // Fires once on_deliver completes (after constructing the Err), so a
+    // waiter observes the point at which the dispatcher's Err-handling
+    // branch is about to run rather than the point at which it started.
     completed_tx: flume::Sender<()>,
 }
 
@@ -3704,16 +3572,13 @@ impl Application for FailingApp {
     }
 }
 
-// ---------------------------------------------------------------------------
-// INT-BPA-05: dispatcher tolerates on_deliver returning Err
-// ---------------------------------------------------------------------------
-
-/// When `on_deliver` returns `Err`, the dispatcher must preserve the bundle
-/// as `WaitingForService`, not report it delivered and delete it. Proven
-/// end-to-end: after the failing receiver rejects the bundle, a fresh working
-/// receiver registered on the same service id must have it re-delivered. A
-/// regression to the old drop-on-error behaviour makes the re-delivery time
-/// out.
+// INT-BPA-05: when `on_deliver` returns `Err`, the dispatcher must preserve
+// the bundle
+// as `WaitingForService`, not report it delivered and delete it. Proven
+// end-to-end: after the failing receiver rejects the bundle, a fresh working
+// receiver registered on the same service id must have it re-delivered. A
+// regression to the old drop-on-error behaviour makes the re-delivery time
+// out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dispatcher_handles_on_deliver_err() {
     let bpa = Bpa::builder().build().await.unwrap();
@@ -3750,8 +3615,8 @@ async fn dispatcher_handles_on_deliver_err() {
         .expect("dispatcher must call on_deliver")
         .unwrap();
 
-    // Swap in a working receiver on the same service id — no quiesce
-    // needed: the failed delivery's park re-checks the routing snapshot, so
+    // A working receiver on the same service id needs no quiesce: the
+    // failed delivery's park re-checks the routing snapshot, so
     // whether it lands before this registration's WaitingForService poll or
     // after it, the bundle re-enters dispatch and reaches the new receiver.
     failing.sink.get().unwrap().unregister().await;
@@ -3770,11 +3635,8 @@ async fn dispatcher_handles_on_deliver_err() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// Deferring CLA — answers Accepted for the first N offers, Sent afterwards,
-// and reports every offered bundle id to the test
-// ---------------------------------------------------------------------------
-
+// Answers `Accepted` for the first N offers and `Sent` afterwards, and
+// reports every offered bundle id.
 struct DeferringCla {
     sink: Once<Box<dyn Sink>>,
     offers_tx: flume::Sender<Id>,
@@ -3833,7 +3695,7 @@ impl Cla for DeferringCla {
     }
 }
 
-// Helper: BPA with a DeferringCla registered and a peer for ipn:0.<node>
+// A node with a `DeferringCla` and a peer for ipn:0.<peer_node_number>.
 async fn deferring_setup(
     accepts: usize,
     peer_node_number: u32,
@@ -3891,13 +3753,10 @@ async fn expect_no_offer(rx: &flume::Receiver<Id>) {
     );
 }
 
-// ---------------------------------------------------------------------------
-// INT-BPA-07: deferred outcome — Failed re-enters dispatch per-bundle
-// ---------------------------------------------------------------------------
-
-/// A transfer answered `Accepted` whose outcome is reported `Failed` gets a
-/// fresh routing decision and is re-offered to the CLA; the bundle is never
-/// dropped.
+// INT-BPA-07: a transfer answered `Accepted` whose outcome is reported
+// `Failed` gets a
+// fresh routing decision and is re-offered to the CLA; the bundle is never
+// dropped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deferred_outcome_failed_redispatches() {
     let (bpa, cla, offers_rx) = deferring_setup(1, 2).await;
@@ -3932,13 +3791,10 @@ async fn deferred_outcome_failed_redispatches() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// INT-BPA-08: deferred outcome — Completed resolves the transfer
-// ---------------------------------------------------------------------------
-
-/// A transfer answered `Accepted` whose outcome is reported `Completed` is
-/// complete: no re-offer, a late duplicate outcome is ignored, and a
-/// re-arrival of the same bundle is dropped as a duplicate.
+// INT-BPA-08: a transfer answered `Accepted` whose outcome is reported
+// `Completed` is
+// complete: no re-offer, a late duplicate outcome is ignored, and a
+// re-arrival of the same bundle is dropped as a duplicate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deferred_outcome_completed_resolves() {
     let (bpa, cla, offers_rx) = deferring_setup(1, 2).await;
@@ -3980,13 +3836,10 @@ async fn deferred_outcome_completed_resolves() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// INT-BPA-09: deferred outcome — peer removal resolves outcome-unknown
-// ---------------------------------------------------------------------------
-
-/// Removing the peer while a transfer awaits its outcome resolves it as
-/// outcome-unknown: the bundle returns to Waiting and is re-offered when the
-/// peer comes back.
+// INT-BPA-09: removing the peer while a transfer awaits its outcome resolves
+// it as
+// outcome-unknown: the bundle returns to Waiting and is re-offered when the
+// peer comes back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deferred_outcome_peer_removal_resolves_unknown() {
     let (bpa, cla, offers_rx) = deferring_setup(1, 2).await;
@@ -4030,13 +3883,10 @@ async fn deferred_outcome_peer_removal_resolves_unknown() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// INT-BPA-10: deferred outcome — only the owning CLA may resolve a transfer
-// ---------------------------------------------------------------------------
-
-/// An outcome reported by a CLA that does not own the transfer's peer is
-/// ignored; the owning CLA's subsequent outcome is still honoured. Outcomes
-/// for unknown bundles are ignored without error.
+// INT-BPA-10: an outcome reported by a CLA that does not own the transfer's
+// peer is
+// ignored; the owning CLA's subsequent outcome is still honoured. Outcomes
+// for unknown bundles are ignored without error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deferred_outcome_ignores_wrong_cla() {
     let (bpa, cla_a, offers_a) = deferring_setup(1, 2).await;
@@ -4115,19 +3965,12 @@ async fn deferred_outcome_ignores_wrong_cla() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// INT-BPA-11: expiry during a CLA-owned transfer is covered by
-// tests/forward_expiry.rs — the reaper defers a ForwardAckPending bundle,
-// and the outcome resolves it (a failed transfer expires at the dispatch
-// expiry checkpoint).
-// ---------------------------------------------------------------------------
+// INT-BPA-11, expiry during a CLA-owned transfer, is covered by
+// tests/forward_expiry.rs: the reaper defers a ForwardAckPending bundle, and
+// the outcome resolves it.
 
-// ---------------------------------------------------------------------------
-// Blocking CLA — holds the first forward open until released, then fails it
-// synchronously; every subsequent offer is answered Sent. All offers are
-// recorded.
-// ---------------------------------------------------------------------------
-
+// Holds the first forward open until released, then fails it synchronously;
+// every later offer is answered `Sent`. All offers are recorded.
 struct BlockingCla {
     sink: Once<Box<dyn Sink>>,
     offered_tx: flume::Sender<Id>,
@@ -4182,11 +4025,11 @@ impl Cla for BlockingCla {
     }
 }
 
-/// A route event that lands while a transfer is in flight is not missed:
-/// the event's poll cannot see the bundle (claimed ForwardAckPending), but
-/// the synchronous failure's park re-checks the routing snapshot captured
-/// when the flight began and re-enters dispatch — the only path to the
-/// second offer, since no further route events occur.
+// A route event that lands while a transfer is in flight is not missed:
+// the event's poll cannot see the bundle (claimed ForwardAckPending), but
+// the synchronous failure's park re-checks the routing snapshot captured
+// when the flight began and re-enters dispatch — the only path to the
+// second offer, since no further route events occur.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forward_failure_park_recheck_redispatches() {
     let bpa = Bpa::builder().build().await.unwrap();
@@ -4232,8 +4075,8 @@ async fn forward_failure_park_recheck_redispatches() {
         .await
         .unwrap();
 
-    // The transfer is in flight, held open by the CLA...
-    // (every timeout below only bounds a regression)
+    // The transfer is in flight, held open by the CLA (every timeout below
+    // only bounds a regression)...
     let offered = timeout(Duration::from_secs(5), offered_rx.recv_async())
         .await
         .expect("Timeout waiting for the first offer")
@@ -4252,8 +4095,8 @@ async fn forward_failure_park_recheck_redispatches() {
         .await
         .unwrap();
 
-    // Release: the synchronous failure parks the bundle; the park detects
-    // the mid-flight routing change and re-dispatches.
+    // Released, the synchronous failure parks the bundle, and the park
+    // detects the mid-flight routing change and re-dispatches.
     release_tx.send(()).expect("CLA gone");
     let offered = timeout(Duration::from_secs(5), offered_rx.recv_async())
         .await
@@ -4264,9 +4107,9 @@ async fn forward_failure_park_recheck_redispatches() {
     bpa.shutdown().await;
 }
 
-/// A synchronous forward failure must not resurrect a bundle that was
-/// resolved while its transfer was in flight: the failure's Waiting park is
-/// conditional and loses against the terminal claim.
+// A synchronous forward failure must not resurrect a bundle that was
+// resolved while its transfer was in flight: the failure's Waiting park is
+// conditional and loses against the terminal claim.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forward_failure_never_resurrects_resolved_bundle() {
     let metadata_store = Arc::new(MetadataMemStorage::new(None));
@@ -4328,7 +4171,7 @@ async fn forward_failure_never_resurrects_resolved_bundle() {
     // claim would leave it (delete wins every race).
     metadata_store.tombstone(&id).await.unwrap();
 
-    // Release: the failure's park must lose against the tombstone.
+    // Released, the failure's park must lose against the tombstone.
     // shutdown() is the barrier — it joins the egress pollers, so the park
     // has fully run by the time it returns; no quiet window is involved.
     release_tx.send(()).expect("CLA gone");
@@ -4347,11 +4190,7 @@ async fn forward_failure_never_resurrects_resolved_bundle() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// The config-gated RFC 9171 validity checks at the pre-drain gate
-// ---------------------------------------------------------------------------
-
-/// Feeds `data` to the BPA through the CLA sink as one Final segment.
+// Feeds `data` to the BPA through the CLA sink as one Final segment.
 async fn dispatch_inbound(cla: &PipelineCla, data: Bytes) {
     let (tx, mut rx) = channel::bounded(1);
     let producer = spawn(async move {
@@ -4369,8 +4208,8 @@ async fn dispatch_inbound(cla: &PipelineCla, data: Bytes) {
     producer.await.unwrap();
 }
 
-/// Builds a strict-or-relaxed BPA around a local application at ipn:0.1.42,
-/// returning the delivery channel.
+// Builds a strict-or-relaxed BPA around a local application at ipn:0.1.42,
+// returning the delivery channel.
 async fn gate_fixture(
     configure: impl FnOnce(BpaBuilder) -> BpaBuilder,
 ) -> (Bpa, Arc<PipelineCla>, flume::Receiver<(Eid, Bytes)>) {
@@ -4418,8 +4257,8 @@ fn clockless_ageless_bundle() -> Bytes {
     Bytes::from(data)
 }
 
-/// RFC 9171 §4.3.1: with the default strict config, a primary block with
-/// neither CRC nor BIB coverage is rejected at the pre-drain gate.
+// RFC 9171 §4.3.1: with the default strict config, a primary block with
+// neither CRC nor BIB coverage is rejected at the pre-drain gate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gate_rejects_unprotected_primary_block() {
     let (bpa, cla, app_rx) = gate_fixture(|b| b).await;
@@ -4435,8 +4274,8 @@ async fn gate_rejects_unprotected_primary_block() {
     );
 }
 
-/// `primary_block_integrity(false)` relaxes the §4.3.1 check: the same
-/// bundle is admitted and delivered.
+// `primary_block_integrity(false)` relaxes the §4.3.1 check: the same
+// bundle is admitted and delivered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relaxed_gate_admits_unprotected_primary_block() {
     let (bpa, cla, app_rx) = gate_fixture(|b| b.primary_block_integrity(false)).await;
@@ -4453,8 +4292,8 @@ async fn relaxed_gate_admits_unprotected_primary_block() {
     bpa.shutdown().await;
 }
 
-/// RFC 9171 §4.4.2: with the default strict config, a clockless bundle
-/// without a Bundle Age block is rejected at the pre-drain gate.
+// RFC 9171 §4.4.2: with the default strict config, a clockless bundle
+// without a Bundle Age block is rejected at the pre-drain gate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gate_rejects_clockless_bundle_without_age() {
     let (bpa, cla, app_rx) = gate_fixture(|b| b).await;
@@ -4470,8 +4309,8 @@ async fn gate_rejects_clockless_bundle_without_age() {
     );
 }
 
-/// `bundle_age_required(false)` relaxes the §4.4.2 check: the same bundle
-/// is admitted and delivered.
+// `bundle_age_required(false)` relaxes the §4.4.2 check: the same bundle
+// is admitted and delivered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relaxed_gate_admits_clockless_bundle_without_age() {
     let (bpa, cla, app_rx) = gate_fixture(|b| b.bundle_age_required(false)).await;
@@ -4489,7 +4328,7 @@ async fn relaxed_gate_admits_clockless_bundle_without_age() {
 }
 
 // A peer removed while its construction is still in flight leaves nothing
-// behind (whole-codebase review #14): add_peer claims the address, builds
+// behind: add_peer claims the address, builds
 // the peer complete, publishes, then re-checks its claim before installing
 // RIB entries — a concurrent remove wins the claim, and the half-added peer
 // is withdrawn (add_peer reports false). The policy's controller
@@ -4746,8 +4585,8 @@ async fn early_route_drop_never_awaits_the_payload() {
     );
 }
 
-/// A routing agent that hands its sink to the test, which installs and
-/// withdraws routes at chosen moments.
+// A routing agent that hands its sink to the test, which installs and
+// withdraws routes at chosen moments.
 struct SinkAgent {
     sink: Once<Box<dyn RoutingSink>>,
 }
@@ -4901,8 +4740,8 @@ async fn a_route_changed_during_the_drain_is_decided_again() {
     assert!(old_rx.is_empty(), "the withdrawn route carries nothing");
 }
 
-/// An application whose status notifications block until the test releases
-/// them, announcing each as it begins.
+// An application whose status notifications block until the test releases
+// them, announcing each as it begins.
 struct BlockingNotifyApp {
     sink: Once<Box<dyn ApplicationSink>>,
     entered_tx: flume::Sender<()>,
@@ -4975,7 +4814,8 @@ async fn an_admin_record_does_not_hold_the_arriving_cla() {
         .await
         .unwrap();
 
-    // A delivery report, from a remote node's admin endpoint to ours, about
+    // A delivery report, from a remote node's admin endpoint to this node's,
+    // about
     // a bundle the application sent.
     let (record, ()) = emit(&AdministrativeRecord::BundleStatusReport(
         BundleStatusReport {
@@ -5022,17 +4862,12 @@ async fn an_admin_record_does_not_hold_the_arriving_cla() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// The originate door: the validation split, route-at-door, and the caller's
-// error surface
-// ---------------------------------------------------------------------------
-
-/// Routing is decided at the originate door: a destination resolving to an
-/// explicit Drop route rejects the send before its payload is drained — the
-/// stream is left unconsumed and nothing spools. Unlike the CLA gate there
-/// is never a status report, report flags notwithstanding: the error return
-/// is the originator's notification, and even a reasonless (silent) Drop
-/// route surfaces as `Dropped(None)`.
+// Routing is decided at the originate door: a destination resolving to an
+// explicit Drop route rejects the send before its payload is drained — the
+// stream is left unconsumed and nothing spools. Unlike the CLA gate there
+// is never a status report, report flags notwithstanding: the error return
+// is the originator's notification, and even a reasonless (silent) Drop
+// route surfaces as `Dropped(None)`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn originate_route_drop_never_awaits_the_payload() {
     let (bpa, service, forwarded_rx, source_eid) = streamed_originate_setup().await;
@@ -5154,11 +4989,11 @@ async fn adu_originate_refuses_a_zero_lifetime() {
     assert!(forwarded_rx.is_empty(), "nothing was admitted");
 }
 
-/// The raw door carries the validation the ADU door doesn't: hop-exhausted
-/// service bytes trip the lifetime/hop admission check, and the
-/// config-gated RFC 9171 validity checks (strict by default) now apply to
-/// raw sends at the same seat — each surfacing as `Dropped(reason)` to the
-/// caller, with nothing admitted.
+// The raw door carries the validation the ADU door doesn't: hop-exhausted
+// service bytes trip the lifetime/hop admission check, and the
+// config-gated RFC 9171 validity checks (strict by default) apply to
+// raw sends at the same seat — each surfacing as `Dropped(reason)` to the
+// caller, with nothing admitted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raw_originate_applies_the_admission_gates() {
     let (bpa, service, forwarded_rx, source_eid) = streamed_originate_setup().await;
@@ -5184,8 +5019,7 @@ async fn raw_originate_applies_the_admission_gates() {
         Err(services::Error::Dropped(Some(ReasonCode::HopLimitExceeded)))
     ));
 
-    // Unprotected primary block: RFC 9171 §4.3.1, newly applied to raw
-    // sends.
+    // Unprotected primary block: RFC 9171 §4.3.1.
     let (_, data) = Builder::new(source_eid.clone(), destination.clone())
         .with_crc_type(CrcType::None)
         .with_payload(Cow::Borrowed(b"no integrity".as_slice()))
@@ -5225,10 +5059,10 @@ async fn raw_originate_applies_the_admission_gates() {
     assert!(forwarded_rx.is_empty(), "nothing was admitted");
 }
 
-/// A service-built fragment is rejected at the raw door: fragmentation is
-/// a forwarding-time action (RFC 9171 §5.8), so a source never emits
-/// fragments — the send surfaces `FragmentedBundle` and nothing is
-/// admitted.
+// A service-built fragment is rejected at the raw door: fragmentation is
+// a forwarding-time action (RFC 9171 §5.8), so a source never emits
+// fragments — the send surfaces `FragmentedBundle` and nothing is
+// admitted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raw_originate_rejects_a_fragment() {
     let (bpa, service, forwarded_rx, source_eid) = streamed_originate_setup().await;
@@ -5262,9 +5096,9 @@ async fn raw_originate_rejects_a_fragment() {
     assert!(forwarded_rx.is_empty(), "the fragment must not be admitted");
 }
 
-/// A duplicate raw send surfaces `DuplicateBundle` to the caller — service
-/// bundles carry service-authored ids, so the door cannot retry for them —
-/// and the first copy is unaffected: forwarded exactly once.
+// A duplicate raw send surfaces `DuplicateBundle` to the caller — service
+// bundles carry service-authored ids, so the door cannot retry for them —
+// and the first copy is unaffected: forwarded exactly once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raw_originate_duplicate_surfaces_to_the_caller() {
     let (bpa, service, forwarded_rx, source_eid) = streamed_originate_setup().await;
@@ -5422,7 +5256,7 @@ async fn a_duplicate_after_a_restart_is_refused_at_the_insert() {
     let arrival = build_bundle(&"ipn:0.3.1".parse().unwrap(), &destination, b"arrives once");
     let raw = build_bundle(&"ipn:0.1.7".parse().unwrap(), &destination, b"sent once");
 
-    // First life: both forward. The timeouts only bound a regression.
+    // In the first life both forward. The timeouts only bound a regression.
     let (bpa, service, cla, forwarded_rx) = restart_setup(metadata.clone(), bundles.clone()).await;
     assert_eq!(
         cla.sink
@@ -5473,12 +5307,12 @@ async fn a_duplicate_after_a_restart_is_refused_at_the_insert() {
     );
 }
 
-/// An origination declaring more than `max_bundle_size` is refused before a
-/// byte spools, at both doors: the raw door from its headers' declared size
-/// (the header pass), the ADU door from its declared payload. Both payload
-/// sources park after their first segments, so a refusal returning at all
-/// proves the door never drained the payload, and each refusal reports a
-/// declared size rather than a count of bytes taken.
+// An origination declaring more than `max_bundle_size` is refused before a
+// byte spools, at both doors: the raw door from its headers' declared size
+// (the header pass), the ADU door from its declared payload. Both payload
+// sources park after their first segments, so a refusal returning at all
+// proves the door never drained the payload, and each refusal reports a
+// declared size rather than a count of bytes taken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oversized_originate_refuses_before_the_payload() {
     let node_ids = NodeIds::try_from(
@@ -5632,9 +5466,9 @@ async fn adu_originate_refuses_headers_over_the_cap() {
     bpa.shutdown().await;
 }
 
-/// A builder-configured CLA goes live at `start`, not at `build`: activation
-/// waits for storage recovery, so the quiescent-store contract covers the
-/// configuration path exactly as it covers dynamic registrations.
+// A builder-configured CLA goes live at `start`, not at `build`: activation
+// waits for storage recovery, so the quiescent-store contract covers the
+// configuration path exactly as it covers dynamic registrations.
 #[tokio::test]
 async fn configured_endpoints_activate_at_start() {
     struct ProbeCla {
@@ -5688,15 +5522,11 @@ async fn configured_endpoints_activate_at_start() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// The streamed ADU door: ApplicationSink::send_streamed
-// ---------------------------------------------------------------------------
-
-/// A payload streamed through `send_streamed` originates a bundle
-/// wire-equivalent to the whole-buffer `send` of the same payload: same
-/// source, destination, flags, and payload bytes (the ids differ only by
-/// creation timestamp), and the streamed form parses canonically — the CRC
-/// computed as the payload flowed is the CRC a resident build writes.
+// A payload streamed through `send_streamed` originates a bundle
+// wire-equivalent to the whole-buffer `send` of the same payload: same
+// source, destination, flags, and payload bytes (the ids differ only by
+// creation timestamp), and the streamed form parses canonically — the CRC
+// computed as the payload flowed is the CRC a resident build writes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_send_streamed_matches_whole_buffer_send() {
     let node_ids = NodeIds::try_from(
@@ -5809,8 +5639,8 @@ async fn app_send_streamed_matches_whole_buffer_send() {
     bpa.shutdown().await;
 }
 
-/// A producer that goes away before its final segment cancels the streamed
-/// ADU send: `StreamCancelled`, nothing originated.
+// A producer that goes away before its final segment cancels the streamed
+// ADU send: `StreamCancelled`, nothing originated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_send_streamed_producer_drop_cancels() {
     let node_ids = NodeIds::try_from(
@@ -5872,10 +5702,10 @@ async fn app_send_streamed_producer_drop_cancels() {
     );
 }
 
-/// The declared-length contract is enforced with nothing persisted: an
-/// over-delivering producer is rejected `PayloadTooLarge`, an
-/// under-delivering one `PayloadUnderrun`, each carrying the declared
-/// total.
+// The declared-length contract is enforced with nothing persisted: an
+// over-delivering producer is rejected `PayloadTooLarge`, an
+// under-delivering one `PayloadUnderrun`, each carrying the declared
+// total.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_send_streamed_enforces_the_declared_length() {
     let node_ids = NodeIds::try_from(
@@ -5986,9 +5816,9 @@ async fn app_send_streamed_enforces_the_declared_length() {
     assert!(forwarded_rx.is_empty(), "nothing was originated");
 }
 
-/// The trait's provided `send_streamed` buffers and delegates to `send`
-/// with the same error surface, so third-party sinks (the gRPC bridge
-/// included) get the streamed API without implementing it.
+// The trait's provided `send_streamed` buffers and delegates to `send`
+// with the same error surface, so third-party sinks (the gRPC bridge
+// included) get the streamed API without implementing it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_send_streamed_default_buffers_and_delegates() {
     struct RecordingSink(flume::Sender<Bytes>);
