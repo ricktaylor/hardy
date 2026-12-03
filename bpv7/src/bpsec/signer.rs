@@ -196,7 +196,6 @@ impl<'a> Signer<'a> {
 
     fn rebuild_editor(self) -> Result<Editor<'a>, Error> {
         if self.templates.is_empty() {
-            // No signing to do
             return Ok(Editor::new(self.original, self.source_data));
         }
 
@@ -264,9 +263,7 @@ impl<'a> Signer<'a> {
             }
         }
 
-        // Now build BIB blocks
         for ((bpsec_source, context, _, _), (key, targets)) in groups {
-            // Reserve a block number for the BIB block
             let b = editor
                 .alloc_block(block::Type::BlockIntegrity)
                 .map_err(|(_, e)| e)?
@@ -289,7 +286,6 @@ impl<'a> Signer<'a> {
                 )?,
             };
 
-            // Rewrite with the real data
             editor = editor_bs
                 .editor
                 .update_block_inner(source)
@@ -297,7 +293,6 @@ impl<'a> Signer<'a> {
                 .with_data(emit(&operation_set).0.into())
                 .rebuild();
 
-            // Set BIB coverage on target blocks
             for target in operation_set.operations.keys() {
                 editor.set_bib_target(*target, source);
             }

@@ -185,14 +185,11 @@ impl<'a> Builder<'a> {
                 primary_block::PrimaryBlock::as_block(primary.crc_type, extent),
             );
 
-            // Emit extension blocks, numbered from 2 (primary is 0, payload
-            // is 1).
             for (index, block) in self.extensions.into_iter().enumerate() {
                 let block_number = index as u64 + 2;
                 blocks.insert(block_number, block.build(block_number, a)?);
             }
 
-            // Emit payload
             blocks.insert(1, self.payload.build(1, a)?);
             Ok::<_, Error>(())
         })?;
@@ -278,8 +275,6 @@ impl<'a> Builder<'a> {
                 primary_block::PrimaryBlock::as_block(primary.crc_type, extent),
             );
 
-            // Emit extension blocks, numbered from 2 (primary is 0, payload
-            // is 1).
             for (index, block) in self.extensions.into_iter().enumerate() {
                 let block_number = index as u64 + 2;
                 blocks.insert(block_number, block.build(block_number, a)?);

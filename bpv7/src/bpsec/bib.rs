@@ -80,8 +80,6 @@ impl Verifier {
     /// Settle the operation once every byte has been absorbed. Fails with
     /// [`Error::IntegrityCheckFailed`] on tag mismatch.
     pub fn finish(self) -> Result<(), Error> {
-        // By-value match: with no security context compiled in the enum is
-        // empty, so the match is exhaustive with no arms.
         match self {
             #[cfg(feature = "rfc9173")]
             Self::HMAC_SHA2(v) => v.finish(),
@@ -305,17 +303,13 @@ impl ToCbor for OperationSet {
         let (targets, operations): (SmallVec<[&u64; 4]>, SmallVec<[&Operation; 4]>) =
             self.operations.iter().unzip();
 
-        // Targets
         encoder.emit(targets.as_slice());
 
-        // Context
         operations
             .first()
-            // SAFETY: An OperationSet is non-empty by construction
             .expect("OperationSet must contain at least one operation")
             .emit_context(encoder, &self.source);
 
-        // Results
         encoder.emit_array(Some(operations.len()), |a| {
             for op in operations {
                 op.emit_result(a);
@@ -333,7 +327,6 @@ impl FromCbor for OperationSet {
         // so any value returned here is canonical by construction.
         let (asb, len) = parse::<(parse::AbstractSyntaxBlock, usize)>(data)?;
 
-        // Unpack into strong types
         #[allow(unreachable_patterns)]
         match asb.context {
             #[cfg(feature = "rfc9173")]

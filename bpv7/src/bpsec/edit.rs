@@ -164,7 +164,6 @@ impl<'a> BPSecEditor for Editor<'a> {
             }
         }
 
-        // 1. Enumerate the BCB-encrypted BIBs the cascade might touch.
         let encrypted_bibs: Vec<(u64, u64)> = self
             .block_numbers()
             .filter_map(|n| {
@@ -177,12 +176,8 @@ impl<'a> BPSecEditor for Editor<'a> {
             })
             .collect();
 
-        // 2. For each, decrypt the body, decide stage / reencrypt / pull-back.
         let mut staging = CascadeStaging::default();
         let mut decrypted_plaintexts: HashMap<u64, zeroize::Zeroizing<Box<[u8]>>> = HashMap::new();
-        // Targets whose encrypted-BIB coverage got resolved by a successful
-        // decrypt, and the BIBs that stayed opaque — both feed the
-        // `Maybe`-target pull-back below.
         let mut resolved_targets: HashSet<u64> = HashSet::new();
         let mut undecrypted_bibs: SmallVec<[u64; 4]> = SmallVec::new();
 
@@ -193,7 +188,6 @@ impl<'a> BPSecEditor for Editor<'a> {
                 Err(e) => return Err((self, e)),
             };
 
-            // Decrypt + parse the BIB body.
             let (editor, outcome) =
                 decrypt_covered_bib(self, &bcb_opset, bib_num, bcb_num, key_source);
             self = editor;
@@ -225,7 +219,6 @@ impl<'a> BPSecEditor for Editor<'a> {
             }
 
             if dead_count < bib_opset.operations.len() {
-                // Partial shrink — needs Encrypt-capable key.
                 if key_source
                     .key(&bcb_opset.source, &[key::Operation::Encrypt])
                     .is_none()
@@ -319,7 +312,6 @@ impl<'a> BPSecEditor for Editor<'a> {
             self = self.remove_block_inner(block_number)?;
         }
 
-        // 5. Re-encrypt the partial-shrink BIBs that survived.
         for bib_num in staging.reencrypt_bib_nums {
             // The BIB may have been all-dead-shrunk away if its plaintext
             // OpSet was emptied — check before re-encrypting.
@@ -337,7 +329,6 @@ impl<'a> BPSecEditor for Editor<'a> {
             };
         }
 
-        // 6. The primary lost its BIB: restore its CRC.
         if restore_primary_crc {
             self = self.with_bundle_crc_type(crc::CrcType::CRC32_CASTAGNOLI)?;
         }
@@ -403,7 +394,6 @@ where
         return Ok(editor);
     };
 
-    // Decrypt the target payload.
     let block_set = EditorReader { editor };
     let mut target_payload = match op.decrypt(
         key_source,
@@ -466,12 +456,7 @@ where
                 CoveredBib::Decrypted(plaintext, opset) => (plaintext, opset),
             };
 
-            // Only act on BIBs that actually cover the decrypted block;
-            // others stay encrypted.
             if bib_opset.operations.contains_key(&block_number) {
-                // Stage the plaintext so remove_integrity_inner reads it,
-                // drop the BIB's now-redundant BCB protection, then strip
-                // its signature over the decrypted block.
                 editor = editor
                     .update_block_inner(bib_block_num)?
                     .with_data(plaintext.as_ref().to_vec().into())
@@ -482,8 +467,6 @@ where
         }
     }
 
-    // Drop the decrypted block from the BCB (removing the BCB entirely if
-    // it now has no targets).
     editor.remove_from_bcb_targets(block_number, bcb)
 }
 
@@ -654,15 +637,11 @@ where
     let editor = editor
         .update_block_inner(bib_block_number)
         .unwrap_or_else(|(_, e)| {
-            // Unreachable: BIB {bib_block_number} is an existing block.
             panic!("update_block on existing BIB {bib_block_number} cannot fail (logic bug): {e}")
         })
         .with_data(ciphertext.into_vec().into())
         .rebuild();
 
-    // Replace the BCB's per-target entry with the fresh Operation and
-    // re-emit the OperationSet for the BCB block. `HashMap::insert`
-    // overwrites on existing key.
     operations.insert(bib_block_number, new_op);
     let new_bcb_opset = bcb::OperationSet {
         source: bpsec_source,
@@ -671,7 +650,6 @@ where
     let editor = editor
         .update_block_inner(bcb_block_number)
         .unwrap_or_else(|(_, e)| {
-            // Unreachable: BCB {bcb_block_number} is an existing block.
             panic!("update_block on existing BCB {bcb_block_number} cannot fail (logic bug): {e}")
         })
         .with_data(emit(&new_bcb_opset).0.into())

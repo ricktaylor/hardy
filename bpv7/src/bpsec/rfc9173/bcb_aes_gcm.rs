@@ -375,7 +375,6 @@ impl Operation {
         let aad = build_data(&self.parameters.flags, &args)?;
 
         if let Some(wrapped_cek) = &self.parameters.key {
-            // Key wrapping mode - need a KEK to unwrap
             let jwk = key_source
                 .key(
                     args.bpsec_source,
@@ -396,7 +395,6 @@ impl Operation {
 
             self.decrypt_middle(jwk.enc_algorithm, cek.as_ref(), &aad, data.as_ref())
         } else {
-            // Direct mode - need a decryption key
             let jwk = key_source
                 .key(args.bpsec_source, &[key::Operation::Decrypt])
                 .ok_or(Error::NoKey)?;

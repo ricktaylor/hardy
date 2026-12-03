@@ -171,7 +171,6 @@ impl hardy_cbor::decode::FromCbor for AbstractSyntaxBlock {
     /// returned `shortest` flag is therefore always `true` on `Ok`.
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
         hardy_cbor::decode::parse_sequence(data, |seq| {
-            // Targets
             let targets = seq
                 .parse_array(|a, s, tags| {
                     if !s || !tags.is_empty() || !a.is_definite() {
@@ -188,7 +187,6 @@ impl hardy_cbor::decode::FromCbor for AbstractSyntaxBlock {
                         if !s {
                             return Err(Error::NotCanonical);
                         }
-                        // Check for duplicates
                         if targets.contains(&block) {
                             return Err(Error::DuplicateOpTarget);
                         }
@@ -201,19 +199,15 @@ impl hardy_cbor::decode::FromCbor for AbstractSyntaxBlock {
                 return Err(Error::NoTargets);
             }
 
-            // Context
             let context = require_canonical(seq, "security context id", Error::NotCanonical)?;
 
-            // Flags
             let flags: u64 = require_canonical(seq, "security context flags", Error::NotCanonical)?;
 
-            // Source
             let source = require_canonical(seq, "security source", Error::NotCanonical)?;
             if let eid::Eid::Null | eid::Eid::LocalNode { .. } = source {
                 return Err(Error::InvalidSecuritySource);
             }
 
-            // Context Parameters
             let parameters = if flags & 1 == 0 {
                 HashMap::new()
             } else {
@@ -222,7 +216,6 @@ impl hardy_cbor::decode::FromCbor for AbstractSyntaxBlock {
                     .unwrap_or_default()
             };
 
-            // Target Results
             let offset = seq.offset();
             let results = seq.parse_array(|a, s, tags| {
                 if !s || !tags.is_empty() || !a.is_definite() {

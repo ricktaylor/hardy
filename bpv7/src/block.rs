@@ -441,7 +441,6 @@ impl Payload<'_> {
 
 impl fmt::Debug for Payload<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Just delegate to the underlying slice formatter
         self.as_ref().fmt(f)
     }
 }
@@ -616,7 +615,6 @@ impl Block {
                     let data_range = a.emit(&hardy_cbor::encode::Bytes(data));
                     self.data = data_range.start as u64..data_range.end as u64;
 
-                    // CRC
                     if !matches!(self.crc_type, crc::CrcType::None) {
                         a.skip_value();
                     }

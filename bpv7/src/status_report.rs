@@ -202,7 +202,6 @@ impl FromCbor for ReasonCode {
 pub struct StatusAssertion(pub Option<time::OffsetDateTime>);
 
 fn emit_status_assertion(a: &mut Array, sa: &Option<StatusAssertion>) {
-    // This is a horrible format!
     match sa {
         None => a.emit(&[false]),
         Some(StatusAssertion(None)) => a.emit(&[true]),
@@ -278,7 +277,6 @@ impl ToCbor for BundleStatusReport {
                 6
             }),
             |a| {
-                // Statuses
                 a.emit_array(Some(4), |a| {
                     emit_status_assertion(a, &self.received);
                     emit_status_assertion(a, &self.forwarded);
@@ -286,15 +284,11 @@ impl ToCbor for BundleStatusReport {
                     emit_status_assertion(a, &self.deleted);
                 });
 
-                // Reason code
                 a.emit(&self.reason);
-                // Source EID
                 a.emit(&self.bundle_id.source);
-                // Creation Timestamp
                 a.emit(&self.bundle_id.timestamp);
 
                 if let Some(fragment_info) = &self.bundle_id.fragment_info {
-                    // Add fragment info
                     a.emit(&fragment_info.offset);
                     a.emit(&fragment_info.total_adu_length);
                 }

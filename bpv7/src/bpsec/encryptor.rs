@@ -147,7 +147,6 @@ impl<'a> Encryptor<'a> {
                     return Err((self, crate::Error::Altered.into()));
                 };
 
-                // `source_data` is the full in-memory bundle being edited.
                 let opset = match bib.extract::<bpsec::bib::OperationSet>(self.source_data) {
                     Ok(Some(opset)) => opset,
                     Ok(None) => {
@@ -169,7 +168,6 @@ impl<'a> Encryptor<'a> {
                     return Err((self, Error::BibCoversPrimary(bib_block)));
                 }
 
-                // Encrypt all the BIB targets
                 for target in opset.operations.keys() {
                     if *target != block_number {
                         self.templates.insert(
@@ -183,7 +181,6 @@ impl<'a> Encryptor<'a> {
                     }
                 }
 
-                // Encrypt the BIB itself
                 self.templates.insert(
                     bib_block,
                     BlockTemplate {
@@ -231,7 +228,6 @@ impl<'a> Encryptor<'a> {
             return Ok(Editor::new(self.original, self.source_data));
         }
 
-        // Reorder and accumulate BCB operations if sharing is possible
         type TargetVec<'b> = SmallVec<[(u64, &'b key::Key); 4]>;
         let mut bcbs: SmallVec<[(eid::Eid, Context, TargetVec<'a>); 4]> = SmallVec::new();
         // Shared BCBs group per source, context and key: the key stands for
@@ -265,7 +261,6 @@ impl<'a> Encryptor<'a> {
             }
         }
 
-        // Add all shared BCBs to the total BCBs
         bcbs.extend(
             shared_bcbs
                 .into_iter()
@@ -274,7 +269,6 @@ impl<'a> Encryptor<'a> {
 
         let mut editor = Editor::new(self.original, self.source_data);
 
-        // Now build BCB blocks
         for (bpsec_source, context, targets) in bcbs {
             /* RFC 9173, Section 4.8.1 states:
              * Prior to encryption, if a CRC value is present for the target block,
@@ -296,7 +290,6 @@ impl<'a> Encryptor<'a> {
                 }
             }
 
-            // Reserve a block number for the BCB block
             let b = editor
                 .alloc_block(block::Type::BlockSecurity)
                 .map_err(|(_, e)| e)?
@@ -323,7 +316,6 @@ impl<'a> Encryptor<'a> {
                     key,
                 )?;
 
-                // Rewrite the target block
                 editor_bs.editor = editor_bs
                     .editor
                     .update_block_inner(target)
@@ -334,10 +326,8 @@ impl<'a> Encryptor<'a> {
                 operations.insert(target, op);
             }
 
-            // Set BCB coverage on target blocks before operations is moved
             let target_blocks: SmallVec<[u64; 4]> = operations.keys().copied().collect();
 
-            // Rewrite the BCB with the real data
             editor = editor_bs
                 .editor
                 .update_block_inner(source)

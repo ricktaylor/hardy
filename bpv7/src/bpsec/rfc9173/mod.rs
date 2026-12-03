@@ -46,10 +46,6 @@ fn rand_array<const N: usize>() -> Result<[u8; N], Error> {
     Ok(buf)
 }
 
-// Tests live in `bpv7/tests/rfc9173.rs` (integration tests using the
-// public API — keys, Signer/Encryptor/Editor — per the
-// inline-tests-vs-tests/ split convention).
-
 /// Scope flags controlling which bundle fields are included in the IPPT (RFC 9173 Section 3.3/4.3).
 ///
 /// A bit carried in [`unrecognised`](Self::unrecognised) that names a flag

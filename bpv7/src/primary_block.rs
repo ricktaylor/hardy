@@ -58,13 +58,11 @@ impl PrimaryBlock {
                     a.emit(&self.id.timestamp);
                     a.emit(&(self.lifetime.as_millis() as u64));
 
-                    // Fragment info
                     if let Some(fragment_info) = &self.id.fragment_info {
                         a.emit(&fragment_info.offset);
                         a.emit(&fragment_info.total_adu_length);
                     }
 
-                    // CRC
                     if !matches!(self.crc_type, crc::CrcType::None) {
                         a.skip_value();
                     }
@@ -92,13 +90,11 @@ impl hardy_cbor::decode::FromCbor for PrimaryBlock {
             // outer arrays are flagged; AND'd with array-type fields below.
             let mut canonical = block.is_definite();
 
-            // Version: always 7; enforce canonical encoding of the integer.
             let version: u64 = require_canonical(block, "version", Error::NotCanonical)?;
             if version != 7 {
                 return Err(Error::InvalidVersion(version));
             }
 
-            // Newtypes (Flags, CrcType) self-enforce canonical in their own from_cbor.
             let flags: bundle::Flags = require_canonical(
                 block,
                 "bundle processing control flags",
@@ -106,8 +102,6 @@ impl hardy_cbor::decode::FromCbor for PrimaryBlock {
             )?;
             let crc_type: crc::CrcType = require_canonical(block, "crc type", Error::NotCanonical)?;
 
-            // EIDs and timestamp are CBOR arrays; RFC 9171 §4.1 permits
-            // indefinite-length encoding. Use parse_item and accumulate the flag.
             let (destination, dest_s) =
                 parse::parse_item::<eid::Eid>(block, "destination endpoint id")?;
             let (source, src_s) = parse::parse_item::<eid::Eid>(block, "source endpoint id")?;
@@ -122,7 +116,6 @@ impl hardy_cbor::decode::FromCbor for PrimaryBlock {
                 Error::NotCanonical,
             )?);
 
-            // Parse fragment parts
             let fragment_info = if !flags.is_fragment {
                 None
             } else {
@@ -138,8 +131,6 @@ impl hardy_cbor::decode::FromCbor for PrimaryBlock {
                 })
             };
 
-            // Parse the CRC value (or its absence) out of the block array,
-            // then drive a Digest over the block bytes to verify it.
             (|| -> Result<(), Error> {
                 let crc_start = block.offset();
                 let crc_value = block.try_parse_value(|value, s, tags| {

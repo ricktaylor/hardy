@@ -66,9 +66,6 @@ impl hardy_cbor::decode::FromCbor for BlockHeader {
 
         let crc_type: crc::CrcType = parse_canonical(data, &mut offset, "block crc type")?;
 
-        // Definite-length array item count must agree with crc_type.
-        // (Indefinite arrays carry no count; the trailing-break consumer
-        // enforces termination separately.)
         match (expected_count, crc_type) {
             (0x85, crc::CrcType::None) => {}
             (0x86, t) if !matches!(t, crc::CrcType::None) => {}
@@ -120,8 +117,6 @@ impl hardy_cbor::decode::FromCbor for BlockHeader {
         offset = offset
             .checked_add(l)
             .ok_or(Error::InvalidCBOR(CborError::TooBig))?;
-        // The guard above already narrows the tags to `[]` or `[24]`;
-        // this stays as the normative statement of what is accepted.
         if !matches!(marker.tags.as_slice(), [] | [24]) {
             return Err(Error::NotCanonical);
         }
@@ -546,8 +541,6 @@ impl BundleParser {
     ///
     /// Panics if called again after a terminal `Ready`/`Partial` result.
     pub fn push(&mut self, data_in: Bytes) -> Result<ParserProgress, Error> {
-        // If we have a cached buffer, extend with data_in and take it out for parsing.
-        // Otherwise leave cached = None and parse against data_in directly.
         let cached = self.data.take().map(|mut buf| {
             buf.extend_from_slice(&data_in);
             buf
@@ -567,19 +560,11 @@ impl BundleParser {
 
         match r {
             Ok(_) => {
-                // Terminal state reached (Ok only ever returned at Done or
-                // Partial). Hand back the consumed bytes as a single contiguous
-                // Bytes:
-                //   - multi-chunk: freeze the cached BytesMut (zero-copy)
-                //   - single-chunk: the original data_in
                 let bytes = match cached {
                     Some(buf) => buf.freeze(),
                     None => data_in,
                 };
                 match self.state {
-                    // The payload block's tail is the caller's: hand it the
-                    // continuation `parse_blocks` stashed, fed what the buffer
-                    // holds of the block.
                     State::Partial => {
                         let tail = self
                             .deferred
@@ -600,8 +585,6 @@ impl BundleParser {
             // error — `need_more` unwraps the field-label chain to find it.
             Err(e) => {
                 if let Some(more) = need_more(&e) {
-                    // First-time materialisation if we don't have a cache yet.
-                    // try_into_mut is zero-copy when refcount=1.
                     let mut buf = cached.unwrap_or_else(|| match data_in.try_into_mut() {
                         Ok(b) => b,
                         Err(orig) => BytesMut::from(orig.as_ref()),
@@ -693,14 +676,7 @@ impl BundleParser {
             .as_mut()
             .expect("Done state guarantees self.bundle is populated");
 
-        // BCB pass — tracks targets cross-BCB so the "block at most
-        // one BCB target" rule (§3.9) is checked while we walk.
-        // Borrow the bcbs map so we can hand it back to the caller
-        // intact at the end.
         for (bcb_block_number, ops) in &self.bcbs {
-            // Per-OperationSet rules (including §3.9 duplicate-target
-            // check via the already-stamped .bcb fields). Single source
-            // of truth shared with the post-decrypt keyed filter.
             ops.check(
                 *bcb_block_number,
                 &PlainReader {
@@ -709,8 +685,6 @@ impl BundleParser {
                 },
             )?;
 
-            // Stamp each target. OperationSet::check has already verified
-            // every target exists and is not claimed by a different BCB.
             for &target_number in ops.operations.keys() {
                 bundle
                     .blocks
@@ -720,11 +694,6 @@ impl BundleParser {
             }
         }
 
-        // BIB pass — BCB coverage on every block is now settled, so
-        // we can tell which BIBs we can decode and which are
-        // ciphertext. Decode the plaintext ones, validate their
-        // targets, stash them for the caller, and remember whether any
-        // were skipped.
         let mut bibs = HashMap::with_capacity(pending_bibs.len());
         let mut has_undecryptable_bibs = false;
         for bib_block_number in pending_bibs {
@@ -733,14 +702,10 @@ impl BundleParser {
                 .get(&bib_block_number)
                 .expect("BIB memoised but missing from bundle.blocks");
             if bib_block.bcb.is_some() {
-                // BCB-protected BIB — body is ciphertext, can't decode
-                // without keys. Defer to the Maybe-sweep below.
                 has_undecryptable_bibs = true;
                 continue;
             }
 
-            // Body range recovered from the block index — no need for
-            // the parser to have stashed it separately.
             let body = bib_block.payload_range();
             let body_end = body.end as usize;
             let mut o = body.start as usize;
@@ -752,9 +717,6 @@ impl BundleParser {
                 parse_canonical(&data[..body_end], &mut o, "BIB operation set")?;
             debug_assert_eq!(o, body_end);
 
-            // Per-OperationSet rules (including §2.6 duplicate-target
-            // check via the already-stamped .bib fields). Single source
-            // of truth shared with the post-decrypt keyed filter.
             ops.check(
                 bib_block_number,
                 &PlainReader {
@@ -763,8 +725,6 @@ impl BundleParser {
                 },
             )?;
 
-            // Stamp each target. OperationSet::check has already verified
-            // every target exists and is not claimed by a different BIB.
             for &target_number in ops.operations.keys() {
                 bundle
                     .blocks
@@ -850,8 +810,6 @@ impl BundleParser {
             // CBOR unsigned integer 6 == the version byte opening an
             // RFC 5050 primary block.
             Some(0x06) => return Err(Error::PossibleBpv6),
-            // Anything else — including a tag wrapper — cannot start a
-            // bundle at all.
             Some(first) => return Err(Error::NotABundle(*first)),
         };
         self.state = State::PrimaryBlock(offset);
@@ -1020,7 +978,6 @@ impl BundleParser {
             // Extension blocks must arrive whole and are checked inline.
             let mut payload_tail = None;
             if is_payload {
-                // `Digest::new` rejects an unrecognised CRC type here.
                 let digest = match header.crc_type {
                     crc::CrcType::None => None,
                     _ => {
@@ -1047,9 +1004,6 @@ impl BundleParser {
                     bundle_end - offset_u64,
                 );
                 if tail.prefeed(&data[offset..]) {
-                    // Complete and verified through the outer break, with
-                    // nothing after it: the bundle is `Ready`, and the return
-                    // below reports the whole buffer consumed.
                     offset = data.len();
                 } else {
                     payload_tail = Some(tail);
@@ -1062,9 +1016,6 @@ impl BundleParser {
                     usize::try_from(body_end - data.len() as u64).map_err(|_| CborError::TooBig)?;
                 return Err(Error::InvalidCBOR(CborError::NeedMoreData(shortfall)));
             } else {
-                // An extension block's body is in the buffer. Consume CRC +
-                // trailing break and verify the CRC; a short trailer surfaces
-                // as NeedMoreData.
                 offset = body_end as usize;
                 let (new_offset, crc_value_start) = try_consume_block_after_body(
                     data,
@@ -1123,9 +1074,6 @@ impl BundleParser {
                     self.unique_blocks.insert(header.block_type);
                 }
                 block::Type::BlockIntegrity => {
-                    // Body range is recoverable from bundle.blocks[n]
-                    // (extent + data) at finalize time — no need to
-                    // duplicate it here.
                     self.pending_bibs.push(header.number);
                 }
                 block::Type::BlockSecurity => {

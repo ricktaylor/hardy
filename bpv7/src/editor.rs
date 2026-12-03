@@ -180,7 +180,6 @@ impl Chunk {
 
         let total_len = 1 + content_len + 1; // 0x9F prefix + content + 0xFF suffix
 
-        // Ensure buffer is large enough
         if total_len > source.len() {
             source.resize(total_len, 0);
         }
@@ -188,8 +187,6 @@ impl Chunk {
         source[0] = 0x9F;
 
         if needs_backward {
-            // Backward pass: process chunks from back to front to avoid
-            // overwriting source data that hasn't been read yet
             let mut write_end = 1 + content_len;
             for chunk in chunks.iter().rev() {
                 match chunk {
@@ -207,7 +204,6 @@ impl Chunk {
             }
             debug_assert_eq!(write_end, 1);
         } else {
-            // Forward pass: safe when write positions are at or before source positions
             let mut write_pos: usize = 1;
             for chunk in chunks {
                 match chunk {
@@ -227,7 +223,6 @@ impl Chunk {
             debug_assert_eq!(write_pos, 1 + content_len);
         }
 
-        // Write 0xFF suffix and truncate
         source[total_len - 1] = 0xFF;
         source.truncate(total_len);
     }
@@ -246,7 +241,6 @@ impl Chunk {
         payload: (u64, Chunk),
         bundle: Option<&mut bundle::Bundle>,
     ) -> Vec<Chunk> {
-        // Separate unchanged and new extension chunks
         let mut unchanged: Vec<(u64, Range<usize>)> = Vec::with_capacity(extensions.len());
         let mut new_chunks: Vec<(u64, Box<[u8]>)> = Vec::with_capacity(extensions.len());
 
@@ -257,48 +251,40 @@ impl Chunk {
             }
         }
 
-        // Sort unchanged by source position
         unchanged.sort_by_key(|(_, range)| range.start);
 
         // Sort new chunks by size descending for best-fit gap filling, then
         // block number ascending as a tiebreak for deterministic output.
         new_chunks.sort_by_key(|(bn, b)| (core::cmp::Reverse(b.len()), *bn));
 
-        // Build ordered extension list: try to fill gaps with matching-size New chunks
         let mut ordered: Vec<(u64, Chunk)> = Vec::with_capacity(unchanged.len() + new_chunks.len());
         let mut prev_end: Option<usize> = None;
 
         for (block_number, range) in unchanged {
-            // Check for gap before this unchanged block
             if let Some(end) = prev_end {
                 let gap_size = range.start.saturating_sub(end);
-                if gap_size > 0 {
-                    // Try to find a New chunk that fits this gap exactly
-                    if let Some(idx) = new_chunks
+                if gap_size > 0
+                    && let Some(idx) = new_chunks
                         .iter()
                         .position(|(_, data)| data.len() == gap_size)
-                    {
-                        let (new_bn, new_data) = new_chunks.swap_remove(idx);
-                        ordered.push((new_bn, Chunk::New(new_data)));
-                    }
+                {
+                    let (new_bn, new_data) = new_chunks.swap_remove(idx);
+                    ordered.push((new_bn, Chunk::New(new_data)));
                 }
             }
             prev_end = Some(range.end);
             ordered.push((block_number, Chunk::Unchanged(range)));
         }
 
-        // Append remaining New chunks that didn't fit in gaps
         for (block_number, data) in new_chunks {
             ordered.push((block_number, Chunk::New(data)));
         }
 
-        // Assemble final list: primary + extensions + payload
         let mut assembled: Vec<(u64, Chunk)> = Vec::with_capacity(1 + ordered.len() + 1);
         assembled.push(primary);
         assembled.extend(ordered);
         assembled.push(payload);
 
-        // Update block extents if bundle provided
         if let Some(bundle) = bundle {
             let mut offset: usize = 1; // 0x9F prefix
             for (block_number, chunk) in &assembled {
@@ -310,7 +296,6 @@ impl Chunk {
             }
         }
 
-        // Merge adjacent Unchanged ranges
         let mut result: Vec<Chunk> = Vec::with_capacity(assembled.len());
         for (_, chunk) in assembled {
             match (&mut result.last_mut(), &chunk) {
@@ -713,9 +698,6 @@ impl<'a> Editor<'a> {
     /// On error, returns the editor along with the error so it can be reused for recovery.
     #[allow(clippy::result_large_err)]
     pub fn insert_block(self, block_type: block::Type) -> Result<BlockBuilder<'a>, (Self, Error)> {
-        // Canonicalized so an `Unrecognised` alias of a reserved code cannot
-        // bypass the refusals below, and the replace-by-type match compares
-        // canonical types.
         let block_type = block_type.canonicalize();
         match block_type {
             block::Type::Primary => return Err((self, Error::PrimaryBlock)),
@@ -774,7 +756,6 @@ impl<'a> Editor<'a> {
     /// On error, returns the editor along with the error so it can be reused for recovery.
     #[allow(clippy::result_large_err)]
     pub fn update_block(mut self, block_number: u64) -> Result<BlockBuilder<'a>, (Self, Error)> {
-        // The block's type, then its current security references
         let Some(block_type) = self.block(block_number).map(|(block, _)| block.block_type) else {
             return Err((self, Error::NoSuchBlock(block_number)));
         };
@@ -791,7 +772,6 @@ impl<'a> Editor<'a> {
             return Err((self, Error::NoSuchBlock(block_number)));
         };
 
-        // Handle BIB coverage — must remove from target list if present
         match bib {
             block::BibCoverage::Maybe => {
                 return Err((self, bpsec::Error::MaybeHasBib(block_number).into()));
@@ -808,7 +788,6 @@ impl<'a> Editor<'a> {
             block::BibCoverage::None => {}
         }
 
-        // Remove from BCB target list if present
         if let Some(bcb_num) = bcb {
             self = self.remove_from_bcb_targets(block_number, bcb_num)?;
         }
@@ -933,7 +912,6 @@ impl<'a> Editor<'a> {
             return Err((self, Error::PayloadBlock));
         }
 
-        // Reject security blocks and check BIB coverage of the target.
         if let Some((block, _)) = self.block(block_number) {
             // Security blocks are managed only via Signer/Encryptor (and
             // remove_integrity/remove_encryption), as push/insert/update_block
@@ -954,7 +932,6 @@ impl<'a> Editor<'a> {
                     return Err((self, bpsec::Error::MaybeHasBib(block_number).into()));
                 }
                 block::BibCoverage::Some(bib) => {
-                    // Check if the BIB is encrypted
                     if self
                         .current_coverage(bib)
                         .is_some_and(|(_, bcb)| bcb.is_some())
@@ -1018,14 +995,10 @@ impl<'a> Editor<'a> {
         // remove it from the templates, so a failed strip returns an editor
         // that still holds the block.
         if self.blocks.contains_key(&block_number) {
-            // If there is a BIB, remove the block from the list of targets
-            // If the BIB is now empty, recursively call this function.
             if let block::BibCoverage::Some(bib) = bib {
                 self = self.remove_from_bib_targets(block_number, bib)?;
             }
 
-            // If there is a BCB, remove the block from the list of targets
-            // If the BCB is now empty, recursively call this function.
             if let Some(bcb) = bcb {
                 self = self.remove_from_bcb_targets(block_number, bcb)?;
             }
@@ -1061,13 +1034,10 @@ impl<'a> Editor<'a> {
                 }
             };
 
-            // Remove the target from the BIB
             if opset.operations.remove(&target_block).is_some() {
                 if opset.operations.is_empty() {
-                    // BIB is now empty, recursively remove it
                     self = self.remove_block_inner(bib_block)?;
                 } else {
-                    // Rewrite BIB with updated operation set
                     self = self
                         .update_block_inner(bib_block)?
                         .with_data(hardy_cbor::encode::emit(&opset).0.into())
@@ -1107,22 +1077,16 @@ impl<'a> Editor<'a> {
                 }
             };
 
-            // Remove the target from the BCB
             if opset.operations.remove(&target_block).is_some() {
                 if opset.operations.is_empty() {
-                    // BCB is now empty, recursively remove it
                     self = self.remove_block_inner(bcb_block)?;
                 } else {
-                    // Rewrite BCB with updated operation set
                     self = self
                         .update_block_inner(bcb_block)?
                         .with_data(hardy_cbor::encode::emit(&opset).0.into())
                         .rebuild();
                 }
 
-                // The target is no longer covered by this BCB. Clear its
-                // coverage so `rebuild_bundle()` does not report a dangling
-                // reference (mirrors `remove_from_bib_targets`).
                 self.bcb_overrides.insert(target_block, None);
             }
         }
@@ -1184,9 +1148,7 @@ impl<'a> Editor<'a> {
 
         let primary_block = self.blocks.remove(&0).expect("No primary block!");
 
-        // Build primary chunk + final PrimaryBlock for the output Bundle.
         let (primary_out, primary_chunk) = if let Some(mut primary) = self.primary.take() {
-            // is_fragment must match fragment_info presence.
             primary.flags.is_fragment = primary.id.fragment_info.is_some();
             let primary_bytes = primary.emit()?;
             let len = primary_bytes.len();
@@ -1214,7 +1176,6 @@ impl<'a> Editor<'a> {
                 (0u64, Chunk::New(primary_bytes.into_owned().into())),
             )
         } else {
-            // Keep original primary verbatim.
             let block = self
                 .original
                 .blocks
@@ -1232,10 +1193,6 @@ impl<'a> Editor<'a> {
 
         let payload_block = self.blocks.remove(&1).expect("No payload block!");
 
-        // Build extension chunks. Extension-field extraction (previous_node /
-        // age / hop_count) is not Editor's job — `Bundle`
-        // doesn't carry those slots. Callers that want the extracted values
-        // re-interpret the rebuilt blocks themselves (a hardy-bpa concern).
         let mut ext_chunks = Vec::with_capacity(self.blocks.len());
         for (block_number, block_template) in core::mem::take(&mut self.blocks) {
             let (block, chunk) = self.build_chunk(block_number, block_template)?;
@@ -1243,11 +1200,9 @@ impl<'a> Editor<'a> {
             ext_chunks.push((block_number, chunk));
         }
 
-        // Build payload chunk
         let (block, payload_chunk) = self.build_chunk(1, payload_block)?;
         blocks_out.insert(1, block);
 
-        // Apply security metadata overrides from Signer/Encryptor
         for (block_number, bib) in &self.bib_overrides {
             if let Some(block) = blocks_out.get_mut(block_number) {
                 block.bib = bib.clone();
@@ -1264,7 +1219,6 @@ impl<'a> Editor<'a> {
             blocks: blocks_out,
         };
 
-        // Assemble, order, set extents, and merge
         let chunks = Chunk::assemble(
             primary_chunk,
             ext_chunks,
@@ -1289,7 +1243,6 @@ impl<'a> Editor<'a> {
         self.check_report_on_failure()?;
         let primary_block = self.blocks.remove(&0).expect("No primary block!");
 
-        // Build primary chunk
         let primary_chunk = if let Some(mut primary) = self.primary.take() {
             primary.flags.is_fragment = primary.id.fragment_info.is_some();
             (0u64, Chunk::New(primary.emit()?.into()))
@@ -1312,17 +1265,14 @@ impl<'a> Editor<'a> {
 
         let payload_block = self.blocks.remove(&1).expect("No payload block!");
 
-        // Build extension chunks
         let mut ext_chunks = Vec::with_capacity(self.blocks.len());
         for (block_number, block_template) in core::mem::take(&mut self.blocks) {
             let (_, chunk) = self.build_chunk(block_number, block_template)?;
             ext_chunks.push((block_number, chunk));
         }
 
-        // Build payload chunk
         let (_, payload_chunk) = self.build_chunk(1, payload_block)?;
 
-        // Assemble, order, and merge (no extent tracking)
         Ok(Chunk::assemble(
             primary_chunk,
             ext_chunks,

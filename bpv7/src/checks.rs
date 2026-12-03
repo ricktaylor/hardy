@@ -43,7 +43,6 @@ impl<'a> Reader<'a> for OverlayReader<'a> {
         } else if let Some(b) = self.to_update.get(&block_number) {
             Some(b.as_slice())
         } else {
-            // `source_data` is the full in-memory bundle.
             block.payload(self.source_data)
         };
         Some((
@@ -149,7 +148,6 @@ pub fn classify_unsupported_and_verdict(
     let mut out = Classification::default();
     let mut verdict = None;
 
-    // A1 — unrecognised blocks.
     for (&block_number, block) in blocks {
         let block::Type::Unrecognised(block_type) = block.block_type else {
             continue;
@@ -169,7 +167,6 @@ pub fn classify_unsupported_and_verdict(
         }
     }
 
-    // A2 — BCBs with an unsupported security operation.
     for (&bcb_block_number, ops) in bcb_ops {
         let Some(error) = ops.unsupported_error() else {
             continue;
@@ -186,7 +183,6 @@ pub fn classify_unsupported_and_verdict(
         }
     }
 
-    // A3 — plaintext BIBs with an unsupported security operation.
     for (&bib_block_number, ops) in bib_ops {
         let Some(error) = ops.unsupported_error() else {
             continue;
@@ -557,14 +553,11 @@ pub fn verify(
 ) -> Result<VerifyFacts, Error> {
     let mut facts = VerifyFacts::default();
 
-    // §B — decrypt + validate BCB-covered BIBs; resolve coverage if all
-    // decrypted with no failures (done inside the call).
     let failed_bibs = decrypt_and_validate_covered_bibs(
         data, key_source, blocks, bcb_ops, bib_ops, decrypted, to_update,
     )?;
     facts.failed.extend(failed_bibs);
 
-    // §C8 — decrypt BCB-protected extension blocks.
     let to_decrypt: SmallVec<[(u64, block::Type, u64); 4]> = blocks
         .iter()
         .filter_map(|(&n, b)| {
@@ -627,7 +620,3 @@ pub fn verify(
 
     Ok(facts)
 }
-
-// Per-OperationSet structural checks live as `check` methods on
-// `bpsec::bib::OperationSet` / `bpsec::bcb::OperationSet`, the single
-// source of truth shared with the structural parser.

@@ -231,7 +231,6 @@ impl<'a> DecryptingReader<'a> {
         }
         match target.bcb {
             Some(bcb_num) => Ok(ControlFlow::Continue(bcb_num)),
-            // Unencrypted — the raw wire body is the plaintext.
             None => target
                 .payload(self.source_data)
                 .map(|payload| ControlFlow::Break(Some(block::Payload::Borrowed(payload))))
@@ -329,8 +328,6 @@ impl<'a> DecryptingReader<'a> {
         {
             Some(Decrypt::Plain(plaintext)) => Ok(Some(block::Payload::Decrypted(plaintext))),
             Some(Decrypt::NoKey) => Err(crate::Error::InvalidBPSec(Error::NoKey)),
-            // Uncached, or a cached failure: run the decrypt, as the
-            // borrowing door does, for the plaintext or the exact cause.
             Some(Decrypt::Failed) | None => self
                 .decrypt_target(block_number, bcb_num)
                 .map(|plaintext| Some(block::Payload::Decrypted(plaintext))),
