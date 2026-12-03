@@ -356,7 +356,7 @@ fn configure_cla(
             builder.cla(name, cla, policy)
         }
         ClaType::Other { cla_type, .. } => {
-            warn!("Ignoring CLA '{name}' with unknown type '{cla_type}'");
+            warn!(cla = %name, %cla_type, "Ignoring CLA of unknown type");
             builder
         }
     })

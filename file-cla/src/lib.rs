@@ -10,7 +10,8 @@ or consume raw bundle files.
 */
 
 use hardy_async::sync::spin::Once;
-// Aliased: this crate's own `Cla` and `Result` are the file CLA's.
+// Aliased: this crate has its own `Cla` and `cla` module, and uses the
+// prelude's two-parameter `Result`.
 use hardy_bpa::cla::{Cla as BpaCla, Context, Factory, Result as ClaResult};
 use hardy_bpv7::eid::NodeId;
 use std::{

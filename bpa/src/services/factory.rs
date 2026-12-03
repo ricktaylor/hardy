@@ -14,8 +14,9 @@ pub struct ServiceContext {
     /// The channel back to the BPA.
     ///
     /// The same channel [`Service::on_register`] delivers: a service keeps
-    /// whichever handle suits it, and unregisters when it drops the last of
-    /// them. The sink is not live until the build returns, so
+    /// this `Arc<dyn ServiceSink>`, the `Box<dyn ServiceSink>` `on_register`
+    /// receives, or both, and unregisters when it drops the last of them. The
+    /// sink is not live until the build returns, so
     /// [`ServiceFactory::build`] must not use it.
     pub sink: Arc<dyn ServiceSink>,
 
@@ -42,7 +43,7 @@ impl Debug for ServiceContext {
 /// Everything the BPA hands an [`ApplicationFactory`] when it builds the
 /// application.
 pub struct ApplicationContext {
-    /// The channel back to the BPA, shared with the handle
+    /// The channel back to the BPA, shared with the `Box<dyn ApplicationSink>`
     /// [`Application::on_register`] delivers, as for
     /// [`ServiceContext::sink`].
     pub sink: Arc<dyn ApplicationSink>,
@@ -79,7 +80,10 @@ pub trait ServiceFactory: Send {
     /// Builds the service at the endpoint the BPA resolved.
     ///
     /// Wiring only: no I/O, no spawned tasks, and no use of `cx.sink`.
-    /// `Err` means the service cannot work at that endpoint.
+    ///
+    /// # Errors
+    ///
+    /// The service cannot work at that endpoint.
     fn build(self, cx: ServiceContext) -> Result<Arc<dyn Service>>;
 }
 
@@ -101,7 +105,10 @@ pub trait ApplicationFactory: Send {
     /// Builds the application at the endpoint the BPA resolved.
     ///
     /// Wiring only: no I/O, no spawned tasks, and no use of `cx.sink`.
-    /// `Err` means the application cannot work at that endpoint.
+    ///
+    /// # Errors
+    ///
+    /// The application cannot work at that endpoint.
     fn build(self, cx: ApplicationContext) -> Result<Arc<dyn Application>>;
 }
 
@@ -117,8 +124,8 @@ impl ApplicationFactory for Arc<dyn Application> {
     }
 }
 
-// A service or application factory with its type erased, so the registry
-// holds both kinds together.
+/// A service or application factory with its type erased, so the registry
+/// holds both kinds together.
 pub enum BoxFactory {
     Service(Box<dyn FnOnce(ServiceContext) -> Result<Arc<dyn Service>> + Send>),
     Application(Box<dyn FnOnce(ApplicationContext) -> Result<Arc<dyn Application>> + Send>),

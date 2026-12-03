@@ -1,6 +1,9 @@
 use core::num::NonZeroU32;
 
-use hardy_async::sync::spin::Once;
+use hardy_async::{
+    CancellationToken,
+    sync::spin::{Mutex, Once},
+};
 use hardy_bpv7::eid::{Eid, NodeId};
 
 pub use self::record::Cla;
@@ -59,7 +62,7 @@ impl ClaRegistryBuilder {
         Arc::new(ClaRegistry {
             node_ids: node_ids.clone(),
             clas: ClaimTable::new(),
-            pending: hardy_async::sync::spin::Mutex::new(self.clas),
+            pending: Mutex::new(self.clas),
             rib: rib.clone(),
             store: store.clone(),
             peers,
@@ -73,7 +76,7 @@ impl ClaRegistryBuilder {
 pub struct ClaRegistry {
     node_ids: Arc<node_ids::NodeIds>,
     clas: ClaimTable<String, Arc<Cla>>,
-    pending: hardy_async::sync::spin::Mutex<Vec<PendingCla>>,
+    pending: Mutex<Vec<PendingCla>>,
     rib: Arc<routing::Rib>,
     store: Arc<storage::store::Store>,
     peers: Arc<peers::PeerTable>,
@@ -82,7 +85,7 @@ pub struct ClaRegistry {
 }
 
 impl ClaRegistry {
-    /// Build and activate the builder-configured CLAs, in configuration
+    /// Builds and activates the builder-configured CLAs, in configuration
     /// order. Called by `Bpa::start` once storage recovery has completed: a
     /// CLA going live earlier would race the consistency check.
     pub async fn start(self: &Arc<Self>, dispatcher: &Arc<dispatcher::Dispatcher>) {
@@ -131,8 +134,6 @@ impl ClaRegistry {
         self.tasks.shutdown().await;
     }
 
-    // Configured CLAs and runtime registrations (in-process or via gRPC)
-    // all arrive here.
     pub async fn register(
         self: &Arc<Self>,
         name: String,
@@ -150,15 +151,11 @@ impl ClaRegistry {
             registry: self.clone(),
             dispatcher: dispatcher.clone(),
         });
-        let cla = match factory.build(Context::new(sink.clone(), self.node_ids.clone(), terms)) {
-            Ok(cla) => cla,
-            Err(e) => {
-                self.clas.release(&name);
-                return Err(e);
-            }
-        };
+        let cla = factory
+            .build(Context::new(sink.clone(), self.node_ids.clone(), terms))
+            .inspect_err(|_| self.clas.release(&name))?;
 
-        let entry = self.file(name.clone(), cla, address_type, terms.lane_count, policy)?;
+        let entry = self.publish(&name, cla, address_type, terms.lane_count, policy)?;
         sink.cla.call_once(|| Arc::downgrade(&entry));
 
         // Register that the CLA is a handler for the address type
@@ -179,29 +176,29 @@ impl ClaRegistry {
         Ok(node_ids)
     }
 
-    // Files a built CLA against the claim on `name`, the only way one
-    // becomes reachable. A shutdown that ran while the factory did took the
-    // claim with it; the CLA was never reached, so dropping it is the whole
-    // teardown.
-    fn file(
+    /// Files a built CLA against the claim on `name`, the only way one
+    /// becomes reachable. A shutdown that ran while the factory did took the
+    /// claim with it; the CLA was never reached, so dropping it is the whole
+    /// teardown.
+    fn publish(
         &self,
-        name: String,
+        name: &str,
         cla: Arc<dyn cla::Cla>,
         address_type: Option<ClaAddressType>,
         lane_count: Option<NonZeroU32>,
         policy: Option<Arc<dyn policy::FlowControllerFactory>>,
     ) -> cla::Result<Arc<Cla>> {
         let entry = Arc::new(Cla {
-            cancel: hardy_async::CancellationToken::new(),
+            cancel: CancellationToken::new(),
             cla,
             address_type,
             lane_count,
             peers: Default::default(),
-            name: Arc::from(name.as_str()),
+            name: Arc::from(name),
             policy: policy
                 .unwrap_or_else(|| Arc::new(policy::null_policy::FlowControllerFactory::new())),
         });
-        if !self.clas.file(&name, entry.clone()) {
+        if !self.clas.file(name, entry.clone()) {
             return Err(cla::Error::Disconnected);
         }
         Ok(entry)

@@ -46,10 +46,10 @@ impl Terms {
 pub struct Context {
     /// The channel back to the BPA.
     ///
-    /// The same channel [`Cla::on_register`] delivers: a CLA keeps
-    /// whichever handle suits it and may drop the other. It unregisters
-    /// when it drops the last of them. The sink is not live until the
-    /// build returns, so [`Factory::build`] must not use it.
+    /// The same channel [`Cla::on_register`] delivers: a CLA keeps this
+    /// `Arc<dyn Sink>`, the `Box<dyn Sink>` `on_register` receives, or both.
+    /// It unregisters when it drops the last of them. The sink is not live
+    /// until the build returns, so [`Factory::build`] must not use it.
     pub sink: Arc<dyn Sink>,
 
     /// The BPA's own node identifiers.
@@ -102,7 +102,10 @@ pub trait Factory: Send {
     /// Builds the CLA against the terms the BPA settled.
     ///
     /// Wiring only: no I/O, no spawned tasks, and no use of `cx.sink`.
-    /// `Err` means the CLA cannot work under the settled terms.
+    ///
+    /// # Errors
+    ///
+    /// The CLA cannot work under the settled terms.
     fn build(self, cx: Context) -> Result<Arc<dyn Cla>>;
 }
 
@@ -124,6 +127,14 @@ impl Prebuilt {
     }
 }
 
+impl Debug for Prebuilt {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Prebuilt")
+            .field("init", &self.init)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Factory for Prebuilt {
     fn request(&self) -> ClaInit {
         self.init
@@ -134,8 +145,8 @@ impl Factory for Prebuilt {
     }
 }
 
-// A factory with its declarations read and its type erased, so the
-// registries can hold factories of different types.
+/// A factory with its declarations read and its type erased, so the
+/// registries can hold factories of different types.
 pub struct BoxFactory {
     pub init: ClaInit,
     build: Box<dyn FnOnce(Context) -> Result<Arc<dyn Cla>> + Send>,

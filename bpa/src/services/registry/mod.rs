@@ -1,16 +1,21 @@
-use hardy_async::{async_trait, sync::spin::Once};
-use hardy_bpv7::eid::Eid;
+use hardy_async::{
+    async_trait,
+    sync::spin::{Mutex, Once},
+};
+// `Service` is this registry's record; the EID service number is aliased.
+use hardy_bpv7::eid::{Eid, Service as ServiceId};
 use portable_atomic::{AtomicU32, Ordering};
 use tracing::{error, info};
 
 pub use self::record::{Service, ServiceImpl};
 use self::sink::{Sink, SinkHandle};
 use crate::{
-    Arc, Bytes, Weak, bundle,
+    Arc, Bytes, Weak,
     claim_table::ClaimTable,
-    dispatcher, node_ids, routing,
+    dispatcher::{self, Dispatcher},
+    node_ids::{self, NodeIds},
+    routing,
     services::{self, ApplicationContext, ServiceContext, factory::BoxFactory},
-    storage,
 };
 
 mod record;
@@ -27,7 +32,7 @@ fn build(factory: BoxFactory, sink: &Arc<Sink>, eid: &Eid) -> services::Result<S
     })
 }
 
-type PendingService = (hardy_bpv7::eid::Service, BoxFactory);
+type PendingService = (ServiceId, BoxFactory);
 
 pub struct ServiceRegistryBuilder {
     services: Vec<PendingService>,
@@ -40,15 +45,15 @@ impl ServiceRegistryBuilder {
         }
     }
 
-    // Refuses every service id that activation would refuse (the
-    // administrative endpoint, a taken id, a scheme with no node id), so a
-    // configuration error fails the build instead of surfacing in `start`,
-    // after storage recovery.
+    /// Refuses every service id that activation would refuse (the
+    /// administrative endpoint, a taken id, a scheme with no node id), so a
+    /// configuration error fails the build instead of surfacing in `start`,
+    /// after storage recovery.
     pub fn insert(
         &mut self,
         service_id: hardy_bpv7::eid::Service,
         factory: BoxFactory,
-        node_ids: &node_ids::NodeIds,
+        node_ids: &NodeIds,
     ) -> services::Result<()> {
         if node_ids::service_is_admin_endpoint(&service_id) {
             return Err(services::Error::AdministrativeEndpoint(
@@ -67,7 +72,7 @@ impl ServiceRegistryBuilder {
     pub fn build(self) -> Arc<ServiceRegistry> {
         Arc::new(ServiceRegistry {
             services: ClaimTable::new(),
-            pending: hardy_async::sync::spin::Mutex::new(self.services),
+            pending: Mutex::new(self.services),
             next_dynamic: AtomicU32::new(DYNAMIC_SERVICE_BASE),
             tasks: hardy_async::TaskPool::new(),
         })
@@ -79,14 +84,14 @@ impl ServiceRegistryBuilder {
 const DYNAMIC_SERVICE_BASE: u32 = 0x8000_0000;
 
 pub struct ServiceRegistry {
-    services: ClaimTable<hardy_bpv7::eid::Service, Arc<Service>>,
-    pending: hardy_async::sync::spin::Mutex<Vec<PendingService>>,
+    services: ClaimTable<ServiceId, Arc<Service>>,
+    pending: Mutex<Vec<PendingService>>,
     next_dynamic: AtomicU32,
     tasks: hardy_async::TaskPool,
 }
 
 impl ServiceRegistry {
-    /// Build and activate the builder-configured registrations, in
+    /// Builds and activates the builder-configured registrations, in
     /// configuration order. Called by `Bpa::start` once storage recovery
     /// has completed: a registration going live earlier would race the
     /// consistency check.
@@ -192,7 +197,6 @@ impl ServiceRegistry {
         hardy_bpv7::eid::Service::Ipn(id)
     }
 
-    // Configured and runtime registrations both arrive here.
     async fn register(
         self: &Arc<Self>,
         service_id: &hardy_bpv7::eid::Service,
@@ -218,13 +222,8 @@ impl ServiceRegistry {
             rib: rib.clone(),
             dispatcher: dispatcher.clone(),
         });
-        let service = match build(factory, &sink, &eid) {
-            Ok(service) => service,
-            Err(e) => {
-                self.services.release(service_id);
-                return Err(e);
-            }
-        };
+        let service =
+            build(factory, &sink, &eid).inspect_err(|_| self.services.release(service_id))?;
         let service = self.publish(service, service_id, &eid, dispatcher)?;
         sink.service.call_once(|| Arc::downgrade(&service));
 
@@ -251,24 +250,25 @@ impl ServiceRegistry {
         Ok(eid)
     }
 
-    // Nothing reachable is ever half-built: the service is constructed
-    // complete and only then filed against its claim, so the RIB only sees a
-    // deliverable service. The channel's creation-time poll recovers any
-    // DeliverPending bundles left by an earlier registration at the same EID.
+    /// Files a built service against its claim and starts its delivery queue.
+    ///
+    /// Nothing reachable is ever half-built: the service is constructed
+    /// complete and only then filed against its claim, so the RIB only sees a
+    /// deliverable service. The channel's creation-time poll recovers any
+    /// DeliverPending bundles left by an earlier registration at the same EID.
     fn publish(
         &self,
         service: ServiceImpl,
-        service_id: &hardy_bpv7::eid::Service,
+        service_id: &ServiceId,
         eid: &Eid,
-        dispatcher: &Arc<dispatcher::Dispatcher>,
+        dispatcher: &Arc<Dispatcher>,
     ) -> services::Result<Arc<Service>> {
         let (tx, rx) = dispatcher.new_delivery_channel(eid);
         let service = Service::new(service, service_id.clone(), eid.clone(), tx);
         if !self.services.file(service_id, service.clone()) {
-            // A shutdown ran while the factory did and took the claim with
-            // it. The service was never reached; close the channel it
-            // opened, because the channel spawns its storage poller at
-            // creation and dropping the sender does not close it.
+            // A shutdown took the claim while the factory ran. Close the
+            // unreached service's channel: it spawned its storage poller at
+            // creation, and dropping the sender does not close it.
             service.close_queue();
             return Err(services::Error::Disconnected);
         }
@@ -322,7 +322,10 @@ impl ServiceRegistry {
 
 #[cfg(test)]
 mod tests {
-    use crate::bpa::{Bpa, BpaRegistration};
+    use crate::{
+        bpa::{Bpa, BpaRegistration},
+        services::ServiceFactory,
+    };
 
     struct TestApp {
         sink: hardy_async::sync::spin::Once<Box<dyn services::ApplicationSink>>,
@@ -471,7 +474,7 @@ mod tests {
         seen_tx: flume::Sender<Option<bool>>,
     }
 
-    impl services::ServiceFactory for ProbeFactory {
+    impl ServiceFactory for ProbeFactory {
         fn build(self, _cx: ServiceContext) -> services::Result<Arc<dyn services::Service>> {
             let registry = self
                 .registry
@@ -482,7 +485,7 @@ mod tests {
         }
     }
 
-    const ID: hardy_bpv7::eid::Service = hardy_bpv7::eid::Service::Ipn(42);
+    const ID: ServiceId = ServiceId::Ipn(42);
 
     async fn register_probe(bpa: &Bpa) -> (services::Result<Eid>, Option<Option<bool>>) {
         let (registry, node_ids, rib, dispatcher) = bpa.service_registry();
@@ -529,12 +532,9 @@ mod tests {
     // (RFC 9758 Section 5.7).
     #[test]
     fn admin_endpoint_service_ids_are_rejected() {
-        let node_ids = node_ids::NodeIds::default();
+        let node_ids = NodeIds::default();
         let mut builder = ServiceRegistryBuilder::new();
-        for admin in [
-            hardy_bpv7::eid::Service::Ipn(0),
-            hardy_bpv7::eid::Service::Dtn("".into()),
-        ] {
+        for admin in [ServiceId::Ipn(0), ServiceId::Dtn("".into())] {
             let service = BoxFactory::service(Arc::new(TestService));
             assert!(matches!(
                 builder.insert(admin, service, &node_ids),
@@ -545,7 +545,7 @@ mod tests {
         // The neighbouring non-zero id remains registrable.
         let service = BoxFactory::service(Arc::new(TestService));
         builder
-            .insert(hardy_bpv7::eid::Service::Ipn(1), service, &node_ids)
+            .insert(ServiceId::Ipn(1), service, &node_ids)
             .expect("ipn service 1 is not the admin endpoint");
     }
 }

@@ -7,10 +7,10 @@ use crate::{
     routing::{action::RouteAction, rib::Rib},
 };
 
-// One registration's channel back to the RIB, shared by the factory's
-// context and the handle `on_register` receives. It acts under the agent's
-// name only once that agent is filed: the sink of a build that failed must
-// never touch an agent registered under the name afterwards.
+/// One registration's channel back to the RIB, shared by the factory's
+/// context and the [`SinkHandle`] `on_register` receives. It acts under the
+/// agent's name only once that agent is filed: the sink of a build that failed
+/// must never touch an agent registered under the name afterwards.
 pub struct Sink {
     name: String,
     rib: Arc<Rib>,
@@ -30,12 +30,12 @@ impl Sink {
         self.filed.call_once(|| ());
     }
 
-    fn connected(&self) -> bool {
+    fn is_connected(&self) -> bool {
         self.filed.is_completed() && self.rib.has_agent(&self.name)
     }
 
     fn check_connected(&self) -> Result<()> {
-        if self.connected() {
+        if self.is_connected() {
             Ok(())
         } else {
             Err(Error::Disconnected)
@@ -77,10 +77,10 @@ impl RoutingSink for Sink {
     }
 }
 
-// The last handle gone is the agent asking to leave.
+// Dropping the last `Arc<Sink>` is the agent asking to leave.
 impl Drop for Sink {
     fn drop(&mut self) {
-        if self.rib.tasks.is_cancelled() || !self.connected() {
+        if self.rib.tasks.is_cancelled() || !self.is_connected() {
             return;
         }
         let name = self.name.clone();
@@ -91,7 +91,7 @@ impl Drop for Sink {
     }
 }
 
-// The handle `on_register` receives: one more owner of the shared sink.
+/// What `on_register` receives: one more owner of the shared [`Sink`].
 pub struct SinkHandle(pub Arc<Sink>);
 
 #[async_trait]
@@ -142,7 +142,7 @@ mod tests {
         async fn on_unregister(&self) {}
     }
 
-    /// Keeps the context's sink, then refuses to build.
+    // Keeps the context's sink, then refuses to build.
     struct RefusingFactory {
         sink_tx: flume::Sender<Arc<dyn RoutingSink>>,
     }

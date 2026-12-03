@@ -65,14 +65,14 @@ All LLRs assigned to this module pass (8 pass, 3 pass via bpv7).
 | `reassemble_rejects_missing_first_fragment` | `src/storage/adu_reassembly.rs` | §3.5 | No offset-0 fragment |
 | `reassemble_rejects_adu_length_mismatch` | `src/storage/adu_reassembly.rs` | §3.5 | Conflicting total lengths |
 | `reassemble_basic_happy_path` | `src/storage/adu_reassembly.rs` | §3.5 | Two fragments → complete bundle via Builder + Editor |
-| `test_duplicate_reg` | `src/services/registry.rs` | §3.4 | Duplicate explicit IPN service number rejected |
-| `test_cleanup` | `src/services/registry.rs` | §3.4 | Service ID freed after sink unregister, re-registration succeeds |
+| `test_duplicate_reg` | `src/services/registry/mod.rs` | §3.4 | Duplicate explicit IPN service number rejected |
+| `test_cleanup` | `src/services/registry/mod.rs` | §3.4 | Service ID freed after sink unregister, re-registration succeeds |
 | `the_factory_runs_against_a_claim_outside_the_lock` | `src/services/registry/mod.rs` | §3.4 | A service factory runs while its id is claimed and the registry's lock is free |
 | `a_taken_service_id_is_refused_before_the_build` | `src/services/registry/mod.rs` | §3.4 | A taken service id is `ServiceIdInUse` without running the factory |
 | `test_address_parsing` | `src/cla/mod.rs` | §3.8 | ClaAddress round-trip (TCP, IPv6, Private) |
-| `test_duplicate_registration` | `src/cla/registry.rs` | §3.8 | Duplicate CLA name rejected |
-| `test_peer_lifecycle` | `src/cla/registry.rs` | §3.8 | add_peer/remove_peer + double-remove |
-| `test_cascading_cleanup` | `src/cla/registry.rs` | §3.8 | CLA unregister removes all peers, name freed |
+| `test_duplicate_registration` | `src/cla/registry/mod.rs` | §3.8 | Duplicate CLA name rejected |
+| `test_peer_lifecycle` | `src/cla/registry/mod.rs` | §3.8 | add_peer/remove_peer + double-remove |
+| `test_cascading_cleanup` | `src/cla/registry/mod.rs` | §3.8 | CLA unregister removes all peers, name freed |
 | `the_factory_runs_against_a_claim_outside_the_lock` | `src/cla/registry/mod.rs` | §3.8 | A CLA factory runs while its name is claimed and the registry's lock is free |
 | `a_taken_name_is_refused_before_the_build` | `src/cla/registry/mod.rs` | §3.8 | A taken CLA name is `AlreadyExists` without running the factory |
 | `a_failed_build_frees_the_name_and_its_sink_stays_dead` | `src/routing/agent/sink.rs` | §3.2 | A failed agent build releases its name; the sink it kept is `Disconnected` and its `unregister` leaves the next agent registered |
