@@ -20,6 +20,6 @@ hardy-s3-storage = { version = "0.2", path = "../../s3-storage", optional = true
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio"], optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 tempfile = "3"
-tokio = { version = "1", features = ["rt", "macros"] }
+tokio = { version = "1", features = ["rt", "macros", "time"] }
 time = { version = "0.3", features = ["std"] }
 bytes = "1"

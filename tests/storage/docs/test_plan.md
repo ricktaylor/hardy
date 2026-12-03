@@ -71,7 +71,7 @@ Each backend setup function creates an isolated environment so tests can run in 
 | SQLite | `tempfile::TempDir` — unique directory per test | `TempDir::drop()` deletes directory |
 | Local disk | `tempfile::TempDir` — unique directory per test | `TempDir::drop()` deletes directory |
 | PostgreSQL | Random database name (`hardy_test_{uuid}`) per test | `PostgresTestGuard::drop()` runs `DROP DATABASE ... (FORCE)` |
-| S3/MinIO | Unique key prefix (`test-{uuid}`) within shared bucket | Prefix-scoped — no cross-test interference |
+| S3/MinIO | Unique key prefix (`test-{uuid}`) within shared bucket | `S3TestGuard` removes the prefix's objects when the test completes; a failure is reported, not fatal |
 
 ### 3.4 Feature Gating
 

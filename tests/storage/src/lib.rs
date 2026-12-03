@@ -1,4 +1,6 @@
 use std::sync::Arc;
+#[cfg(any(feature = "postgres", feature = "s3"))]
+use std::{env::var, thread::spawn, time::Duration};
 
 use bytes::Bytes;
 use hardy_bpa::{
@@ -7,7 +9,17 @@ use hardy_bpa::{
     stream::{SendError, Sender},
 };
 use hardy_bpv7::creation_timestamp::CreationTimestamp;
+#[cfg(feature = "s3")]
+use hardy_s3_storage::{Error, S3Storage};
 use hardy_sqlite_storage::SqliteStorage;
+#[cfg(feature = "postgres")]
+use sqlx::{Connection as _, postgres::PgConnectOptions};
+#[cfg(any(feature = "postgres", feature = "s3"))]
+use tokio::runtime::Builder;
+#[cfg(feature = "s3")]
+use tokio::time::timeout;
+#[cfg(any(feature = "postgres", feature = "s3"))]
+use uuid::Uuid;
 
 pub mod bundle_suite;
 pub mod fixtures;
@@ -115,25 +127,42 @@ impl Drop for PostgresTestGuard {
         let url = self.maintenance_url.clone();
         let db_name = self.db_name.clone();
         // `drop` is synchronous and may run inside a tokio runtime, so the
-        // async cleanup runs on a thread of its own with its own runtime.
-        let _ = std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("cleanup runtime")
-                .block_on(async move {
-                    use sqlx::Connection as _;
-                    if let Ok(mut conn) = sqlx::postgres::PgConnection::connect(&url).await {
-                        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
-                            "DROP DATABASE IF EXISTS \"{db_name}\" (FORCE)"
-                        )))
-                        .execute(&mut conn)
-                        .await;
-                        let _ = conn.close().await;
+        // cleanup runs on a thread and runtime of its own. A failure is
+        // reported, not raised, and a leaked database stays visible.
+        let result = spawn(move || {
+            let runtime = match Builder::new_current_thread().enable_all().build() {
+                Ok(runtime) => runtime,
+                Err(e) => {
+                    eprintln!("warning: no cleanup runtime for test database {db_name}: {e}");
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                let mut conn = match sqlx::postgres::PgConnection::connect(&url).await {
+                    Ok(conn) => conn,
+                    Err(e) => {
+                        eprintln!("warning: cannot connect to drop test database {db_name}: {e}");
+                        return;
                     }
-                });
+                };
+                if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DROP DATABASE IF EXISTS \"{db_name}\" (FORCE)"
+                )))
+                .execute(&mut conn)
+                .await
+                {
+                    eprintln!("warning: failed to drop test database {db_name}: {e}");
+                }
+                let _ = conn.close().await;
+            });
         })
         .join();
+        if result.is_err() {
+            eprintln!(
+                "warning: the cleanup thread for test database {} panicked",
+                self.db_name
+            );
+        }
     }
 }
 
@@ -144,19 +173,16 @@ impl Drop for PostgresTestGuard {
 /// is created for each call and dropped when the returned guard is dropped.
 #[cfg(feature = "postgres")]
 pub async fn postgres_meta_setup() -> (PostgresTestGuard, Arc<dyn MetadataStorage>) {
-    use sqlx::postgres::PgConnectOptions;
-
-    let base_url = std::env::var("TEST_POSTGRES_URL")
+    let base_url = var("TEST_POSTGRES_URL")
         .unwrap_or_else(|_| "postgresql://hardy:hardy@localhost:5432".to_string());
 
     let base_opts: PgConnectOptions = base_url.parse().expect("invalid TEST_POSTGRES_URL");
 
-    let db_name = format!("hardy_test_{}", uuid::Uuid::new_v4().simple());
+    let db_name = format!("hardy_test_{}", Uuid::new_v4().simple());
 
     // Create the test database via a single connection (not a pool) to avoid
     // exhausting connection slots when many tests run in parallel.
     {
-        use sqlx::Connection as _;
         let mut conn =
             sqlx::postgres::PgConnection::connect_with(&base_opts.clone().database("postgres"))
                 .await
@@ -175,7 +201,7 @@ pub async fn postgres_meta_setup() -> (PostgresTestGuard, Arc<dyn MetadataStorag
             .database_url(format!("{base_url}/{db_name}"))
             .max_connections(core::num::NonZeroU32::new(5).unwrap())
             .min_connections(1)
-            .connect_timeout(std::time::Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(10))
             .build(true)
             .await
             .unwrap_or_else(|e| panic!("open test database ({base_url}/{db_name}): {e}")),
@@ -190,7 +216,119 @@ pub async fn postgres_meta_setup() -> (PostgresTestGuard, Arc<dyn MetadataStorag
     )
 }
 
-/// Creates an S3 bundle storage backed by a unique key prefix.
+/// The S3 tests' bucket, per-test prefix and endpoint.
+#[cfg(feature = "s3")]
+#[derive(Clone)]
+struct S3Target {
+    endpoint: Option<String>,
+    bucket: String,
+    region: Option<String>,
+    prefix: String,
+}
+
+#[cfg(feature = "s3")]
+impl S3Target {
+    fn from_env() -> Self {
+        let endpoint = var("TEST_S3_ENDPOINT").ok();
+        let region = var("AWS_DEFAULT_REGION")
+            .or_else(|_| var("AWS_REGION"))
+            .ok()
+            .or_else(|| endpoint.as_ref().map(|_| "us-east-1".to_string()));
+        Self {
+            endpoint,
+            bucket: var("TEST_S3_BUCKET").unwrap_or_else(|_| "hardy-test".to_string()),
+            region,
+            prefix: format!("test-{}", Uuid::new_v4().simple()),
+        }
+    }
+
+    async fn open(&self) -> Result<S3Storage, Error> {
+        let mut builder = S3Storage::builder(self.bucket.clone())
+            .prefix(self.prefix.clone())
+            .force_path_style();
+        if let Some(region) = &self.region {
+            builder = builder.region(region.clone());
+        }
+        if let Some(endpoint) = &self.endpoint {
+            builder = builder.endpoint_url(endpoint);
+        }
+        builder.build().await
+    }
+}
+
+/// Removes the objects under its test prefix when dropped, even when the
+/// test panics.
+///
+/// The cleanup opens a store of its own, on a runtime of its own: a client
+/// built on the test's runtime holds connections that only that runtime's
+/// reactor can drive, and `drop` blocks that runtime while it waits, so a
+/// request on the test's client from here would never complete.
+#[cfg(feature = "s3")]
+pub struct S3TestGuard {
+    target: S3Target,
+}
+
+#[cfg(feature = "s3")]
+impl Drop for S3TestGuard {
+    fn drop(&mut self) {
+        let target = self.target.clone();
+        // The cleanup's own runtime and store: see the type's docs. A failure
+        // is reported, not raised, and a leaked prefix stays visible.
+        let result = spawn(move || {
+            let runtime = match Builder::new_current_thread().enable_all().build() {
+                Ok(runtime) => runtime,
+                Err(e) => {
+                    eprintln!(
+                        "warning: no cleanup runtime for S3 test prefix {}: {e}",
+                        target.prefix
+                    );
+                    return;
+                }
+            };
+            runtime.block_on(async {
+                let prefix = &target.prefix;
+                let cleanup = async {
+                    let store = match target.open().await {
+                        Ok(store) => store,
+                        Err(e) => {
+                            eprintln!(
+                                "warning: cannot open S3 test prefix {prefix} to clean it up: {e}"
+                            );
+                            return;
+                        }
+                    };
+                    let sink = VecSink::new();
+                    if let Err(e) = store.recover(&sink).await {
+                        eprintln!("warning: failed to list S3 test prefix {prefix}: {e}");
+                        return;
+                    }
+                    for (name, _) in sink.into_inner() {
+                        if let Err(e) = store.delete(&name).await {
+                            eprintln!(
+                                "warning: failed to delete S3 test object {prefix}/{name}: {e}"
+                            );
+                        }
+                    }
+                };
+                // The timeout only bounds a regression. A cleanup completes in
+                // seconds.
+                if timeout(Duration::from_secs(60), cleanup).await.is_err() {
+                    eprintln!("warning: cleaning up S3 test prefix {prefix} timed out");
+                }
+            });
+        })
+        .join();
+        if result.is_err() {
+            eprintln!(
+                "warning: the cleanup thread for S3 test prefix {} panicked",
+                self.target.prefix
+            );
+        }
+    }
+}
+
+/// Creates an S3 bundle storage backed by a unique key prefix, and the guard
+/// that removes the prefix's objects when the test completes.
 ///
 /// Reads:
 /// - `TEST_S3_ENDPOINT` (default: `http://localhost:9000`) — MinIO or any
@@ -198,30 +336,16 @@ pub async fn postgres_meta_setup() -> (PostgresTestGuard, Arc<dyn MetadataStorag
 /// - `TEST_S3_BUCKET` (default: `hardy-test`) — bucket name.
 /// - `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` — credentials.
 #[cfg(feature = "s3")]
-pub async fn s3_blob_setup() -> ((), Arc<dyn BundleStorage>) {
-    let endpoint = std::env::var("TEST_S3_ENDPOINT").ok();
-    let bucket = std::env::var("TEST_S3_BUCKET").unwrap_or_else(|_| "hardy-test".to_string());
-    let prefix = format!("test-{}", uuid::Uuid::new_v4().simple());
-
-    let region = std::env::var("AWS_DEFAULT_REGION")
-        .or_else(|_| std::env::var("AWS_REGION"))
-        .ok()
-        .or_else(|| endpoint.as_ref().map(|_| "us-east-1".to_string()));
-
-    let mut builder = hardy_s3_storage::S3Storage::builder(bucket.clone())
-        .prefix(prefix)
-        .force_path_style();
-    if let Some(region) = region {
-        builder = builder.region(region);
-    }
-    if let Some(endpoint) = &endpoint {
-        builder = builder.endpoint_url(endpoint);
-    }
-    let store = Arc::new(builder.build().await.unwrap_or_else(|e| {
-        let endpoint = endpoint.as_deref().unwrap_or("(AWS default)");
-        panic!("connect to S3/MinIO (bucket={bucket}, endpoint={endpoint}): {e}")
+pub async fn s3_blob_setup() -> (S3TestGuard, Arc<dyn BundleStorage>) {
+    let target = S3Target::from_env();
+    let store: Arc<dyn BundleStorage> = Arc::new(target.open().await.unwrap_or_else(|e| {
+        let endpoint = target.endpoint.as_deref().unwrap_or("(AWS default)");
+        panic!(
+            "connect to S3/MinIO (bucket={}, endpoint={endpoint}): {e}",
+            target.bucket
+        )
     }));
-    ((), store)
+    (S3TestGuard { target }, store)
 }
 
 /// The `MetadataStorage` suite for one backend. Pass `async` before the
