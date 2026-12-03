@@ -1,12 +1,8 @@
-//! Filter packs — the embedder's shipping unit for filter registration.
+//! Filter packs: the embedder's shipping unit for filter registration.
 //!
-//! A pack reifies a filter pair's common construction code: its hook
-//! registrations are declared on one [`FilterPack`], whose name prefixes
-//! their diagnostic labels (`"<pack>.<label>"`). The annotation slots a pair
-//! shares are declared with [`slot!`](crate::slot), not registered.
-//! [`BpaBuilder::add_filters`](crate::builder::BpaBuilder::add_filters)
-//! splices packs into the per-hook chains — chain order is call order,
-//! within a pack and across `add_filters` calls — and
+//! A pack's hook registrations carry `"<pack>.<label>"` as their diagnostic
+//! label. [`BpaBuilder::add_filters`](crate::builder::BpaBuilder::add_filters)
+//! splices packs into the per-hook chains in call order, and
 //! [`build()`](crate::builder::BpaBuilder::build) freezes the chains and
 //! fixes each input hook's payload peek as the maximum its registrations
 //! declare.
@@ -24,28 +20,12 @@ pub(crate) mod chains;
 
 /// An embedder's filter registrations, shipped as one unit.
 ///
-/// The pack is the common construction scope of a filter pair (typically an
-/// input-hook [`Classifier`] and an output-hook [`Rewriter`]): per-bundle
-/// state rides an annotation slot the pair declares with
-/// [`slot!`](crate::slot), and cross-bundle node state rides a shared inner
-/// (e.g. an `Arc<Mutex<...>>`) minted in the same scope.
-///
 /// Registered filters have no lifecycle: the BPA owns them from
-/// [`add_filters`](crate::builder::BpaBuilder::add_filters) until shutdown,
-/// with no unregistration and no early teardown — state needing
-/// teardown-with-results belongs in a shared inner the embedder retains and
-/// tears down after `shutdown()` returns. A filter that needs its own
-/// lifecycle is a component, not a filter.
-///
-/// Hook registrations take a `label`, carried as `"<pack>.<label>"` in logs
-/// and metrics — purely diagnostic, never unique. The `_with_peek` variants
-/// at the input hooks declare a payload-prefix byte count folded into the
-/// hook's payload peek P at `build()`; the base methods declare 0. Before
-/// an input chain runs, its door holds the payload's first min(P, payload
-/// length) bytes — up to P bytes per concurrent arrival, held before header
-/// verification — which a filter reads through
-/// [`VerifyContext::payload_peek`](crate::filter::VerifyContext::payload_peek),
-/// whose doc states what they are.
+/// [`add_filters`](crate::builder::BpaBuilder::add_filters) until shutdown.
+/// The `_with_peek` methods declare the payload prefix a filter reads
+/// through
+/// [`VerifyContext::payload_peek`](crate::filter::VerifyContext::payload_peek);
+/// the base methods declare 0.
 #[must_use = "a filter pack registers nothing until it is handed to BpaBuilder::add_filters"]
 pub struct FilterPack {
     name: Arc<str>,
@@ -58,8 +38,8 @@ pub struct FilterPack {
     deliver_rewriters: Vec<RewriterEntry>,
 }
 
-// Manual impl: the filters are trait objects, so the pack shows its name
-// and how many registrations each hook holds.
+// The filters are trait objects: the pack shows its name and the count per
+// hook.
 impl Debug for FilterPack {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("FilterPack")
@@ -82,8 +62,8 @@ impl Debug for FilterPack {
 }
 
 impl FilterPack {
-    /// Creates a pack named `name` — the prefix of its registrations'
-    /// diagnostic labels, never required to be unique.
+    /// Creates a pack named `name`, the prefix of its registrations'
+    /// diagnostic labels.
     pub fn new(name: &str) -> Self {
         Self {
             name: name.into(),
@@ -108,11 +88,6 @@ impl FilterPack {
 
     /// Appends a [`Verifier`] to the Ingress chain, declaring a `peek`-byte
     /// payload prefix.
-    ///
-    /// The Ingress gate holds the payload's first min(P, payload length) bytes,
-    /// up to P per concurrent arrival before header verification, P being
-    /// the largest peek declared at that hook; see
-    /// [`VerifyContext::payload_peek`](crate::filter::VerifyContext::payload_peek).
     pub fn ingress_verifier_with_peek(
         &mut self,
         label: &str,
@@ -135,11 +110,6 @@ impl FilterPack {
 
     /// Appends a [`Verifier`] to the Originate chain, declaring a
     /// `peek`-byte payload prefix.
-    ///
-    /// The Originate door holds the payload's first min(P, payload length) bytes,
-    /// up to P per concurrent arrival before header verification, P being
-    /// the largest peek declared at that hook; see
-    /// [`VerifyContext::payload_peek`](crate::filter::VerifyContext::payload_peek).
     pub fn originate_verifier_with_peek(
         &mut self,
         label: &str,
@@ -151,9 +121,7 @@ impl FilterPack {
         self
     }
 
-    /// Appends a [`Verifier`] to the Deliver chain. No peek variant: the
-    /// bundle's bytes are resident at the output hooks. There is no Egress
-    /// Verifier: see [`Verifier`].
+    /// Appends a [`Verifier`] to the Deliver chain.
     pub fn deliver_verifier(
         &mut self,
         label: &str,
@@ -175,11 +143,6 @@ impl FilterPack {
 
     /// Appends a [`Classifier`] to the Ingress chain, declaring a
     /// `peek`-byte payload prefix.
-    ///
-    /// The Ingress gate holds the payload's first min(P, payload length) bytes,
-    /// up to P per concurrent arrival before header verification, P being
-    /// the largest peek declared at that hook; see
-    /// [`VerifyContext::payload_peek`](crate::filter::VerifyContext::payload_peek).
     pub fn ingress_classifier_with_peek(
         &mut self,
         label: &str,
@@ -203,11 +166,6 @@ impl FilterPack {
 
     /// Appends a [`Classifier`] to the Originate chain, declaring a
     /// `peek`-byte payload prefix.
-    ///
-    /// The Originate door holds the payload's first min(P, payload length) bytes,
-    /// up to P per concurrent arrival before header verification, P being
-    /// the largest peek declared at that hook; see
-    /// [`VerifyContext::payload_peek`](crate::filter::VerifyContext::payload_peek).
     pub fn originate_classifier_with_peek(
         &mut self,
         label: &str,
@@ -241,8 +199,6 @@ impl FilterPack {
         format!("{}.{suffix}", self.name).into()
     }
 
-    // The three labelled-entry constructors every registration body funnels
-    // through — the one place each entry literal is spelled.
     fn verifier_entry(&self, label: &str, verifier: impl Verifier + 'static) -> VerifierEntry {
         VerifierEntry {
             label: self.label(label),
@@ -269,8 +225,8 @@ impl FilterPack {
     }
 }
 
-// Input-hook pending record: the declared peek rides beside the entry
-// until freeze folds it into its hook's P.
+/// An input-hook registration before freeze: the declared peek rides beside
+/// the entry until freeze folds it into its hook's peek.
 pub(super) struct Pending<E> {
     peek: usize,
     entry: E,

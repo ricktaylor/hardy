@@ -1,6 +1,5 @@
-//! The frozen registration state: the per-hook filter chains, each input
-//! chain with its payload peek, produced from the packs at `build()` and
-//! executed by the engine.
+//! The frozen registration state: the per-hook filter chains the engine
+//! executes.
 
 use super::{FilterPack, Pending};
 use crate::{
@@ -27,18 +26,16 @@ pub struct RewriterEntry {
     pub rewriter: Box<dyn Rewriter>,
 }
 
-/// An input hook's frozen chain: Verifiers (parallel) and Classifiers
-/// (sequential), with the hook's payload peek.
+/// An input hook's frozen chain: Verifiers, then Classifiers in sequence.
 pub struct InputChain {
     pub verifiers: Box<[VerifierEntry]>,
     pub classifiers: Box<[ClassifierEntry]>,
-    /// P: the largest payload peek this chain's registrations declare, which
-    /// the hook's door holds before the chain runs; 0 for an empty chain.
+    /// The largest payload peek the chain's registrations declare, which the
+    /// hook's door holds before the chain runs; 0 for an empty chain.
     pub peek: usize,
 }
 
-/// The Deliver hook's frozen chain: Rewriters (sequential) then Verifiers
-/// (parallel).
+/// The Deliver hook's frozen chain: Rewriters in sequence, then Verifiers.
 pub struct DeliverChain {
     pub rewriters: Box<[RewriterEntry]>,
     pub verifiers: Box<[VerifierEntry]>,
@@ -49,7 +46,7 @@ pub struct DeliverChain {
 pub struct FilterChains {
     pub ingress: InputChain,
     pub originate: InputChain,
-    /// The Egress hook's frozen chain: Rewriters only (sequential).
+    /// The Egress hook's frozen chain: Rewriters in sequence.
     pub egress: Box<[RewriterEntry]>,
     pub deliver: DeliverChain,
 }
@@ -114,12 +111,11 @@ impl FilterChains {
     }
 }
 
-// The one peek-fold: every input-hook pending list drains through here into
-// its own chain's peek, so a future hook that forgets the fold is a missing
-// call, not a silently dropped peek declaration.
+// Every input-hook list drains through here, so a hook that skips the fold
+// is a missing call, not a silently dropped peek declaration.
 fn drain_pending<E>(pending: Vec<Pending<E>>, out: &mut Vec<E>, chain_peek: &mut usize) {
-    for p in pending {
-        let (peek, entry) = p.into_parts();
+    for entry in pending {
+        let (peek, entry) = entry.into_parts();
         *chain_peek = (*chain_peek).max(peek);
         out.push(entry);
     }
