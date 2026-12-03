@@ -17,7 +17,7 @@ use tracing::error;
 
 use crate::CancellationToken;
 
-/// How to detect file changes.
+/// The file change detection strategy.
 #[derive(Clone, Copy, Debug)]
 pub enum WatchMode {
     /// OS-native events (inotify/kqueue). Fast but does not work across Docker bind mounts.
@@ -36,11 +36,11 @@ where
     F: Fn() -> Fut + Send + 'static,
     Fut: Future<Output = ()>,
 {
-    let watch_dir = path
+    let dir = path
         .parent()
         .expect("watched file has no parent directory")
         .to_path_buf();
-    let watch_file = path.to_path_buf();
+    let path = path.to_path_buf();
 
     let (tx, rx) = flume::unbounded();
     let callback = move |res| match res {
@@ -73,10 +73,10 @@ where
                 .trace_expect("Failed to create file watcher");
 
             debouncer
-                .watch(&watch_dir, RecursiveMode::NonRecursive)
+                .watch(&dir, RecursiveMode::NonRecursive)
                 .trace_expect("Failed to watch directory");
 
-            watch_loop(&watch_file, &rx, &cancel, &on_change).await;
+            watch_loop(&path, &rx, &cancel, &on_change).await;
         }
         WatchMode::Poll => {
             let poll_config = notify::Config::default().with_poll_interval(Duration::from_secs(2));
@@ -90,16 +90,16 @@ where
             .trace_expect("Failed to create file watcher");
 
             debouncer
-                .watch(&watch_dir, RecursiveMode::NonRecursive)
+                .watch(&dir, RecursiveMode::NonRecursive)
                 .trace_expect("Failed to watch directory");
 
-            watch_loop(&watch_file, &rx, &cancel, &on_change).await;
+            watch_loop(&path, &rx, &cancel, &on_change).await;
         }
     }
 }
 
 async fn watch_loop<F, Fut>(
-    watch_file: &Path,
+    path: &Path,
     rx: &flume::Receiver<DebouncedEvent>,
     cancel: &CancellationToken,
     on_change: &F,
@@ -119,7 +119,7 @@ async fn watch_loop<F, Fut>(
                         EventKind::Create(CreateKind::File)
                         | EventKind::Modify(_)
                         | EventKind::Remove(RemoveKind::File)
-                    ) && event.paths.iter().any(|p| p == watch_file);
+                    ) && event.paths.iter().any(|p| p == path);
 
                     if relevant {
                         on_change().await;
@@ -128,5 +128,110 @@ async fn watch_loop<F, Fut>(
             },
             _ = cancel.cancelled().fuse() => break,
         }
+    }
+}
+
+#[cfg(all(test, feature = "tokio"))]
+mod tests {
+    use std::{
+        path::PathBuf,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Instant,
+    };
+
+    use futures::future::{Ready, ready};
+    use notify::{
+        Event,
+        event::{AccessKind, ModifyKind},
+    };
+
+    use super::*;
+
+    fn event(kind: EventKind, path: &Path) -> DebouncedEvent {
+        DebouncedEvent::new(
+            Event::new(kind).add_path(path.to_path_buf()),
+            Instant::now(),
+        )
+    }
+
+    fn counting_callback() -> (Arc<AtomicUsize>, impl Fn() -> Ready<()>) {
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = count.clone();
+        (count, move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            ready(())
+        })
+    }
+
+    // `watch_loop` drains ready events before it polls the cancellation arm,
+    // so a preloaded channel and a cancelled token process the whole backlog
+    // before the loop returns.
+    #[tokio::test]
+    async fn watch_loop_filters_kind_and_path() {
+        let path = PathBuf::from("/tmp/watched/config.toml");
+        let sibling = PathBuf::from("/tmp/watched/other.toml");
+
+        let (tx, rx) = flume::unbounded();
+
+        // Relevant: file create, any modify, and file remove of the watched path.
+        tx.send(event(EventKind::Modify(ModifyKind::Any), &path))
+            .unwrap();
+        tx.send(event(EventKind::Create(CreateKind::File), &path))
+            .unwrap();
+        tx.send(event(EventKind::Remove(RemoveKind::File), &path))
+            .unwrap();
+
+        // Ignored: right kind, wrong path.
+        tx.send(event(EventKind::Modify(ModifyKind::Any), &sibling))
+            .unwrap();
+
+        // Ignored: wrong kind, right path.
+        tx.send(event(EventKind::Access(AccessKind::Any), &path))
+            .unwrap();
+        tx.send(event(EventKind::Create(CreateKind::Folder), &path))
+            .unwrap();
+        tx.send(event(EventKind::Remove(RemoveKind::Folder), &path))
+            .unwrap();
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let (count, on_change) = counting_callback();
+        watch_loop(&path, &rx, &cancel, &on_change).await;
+
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn watch_loop_ends_when_sender_dropped() {
+        let path = PathBuf::from("/tmp/watched/config.toml");
+
+        let (tx, rx) = flume::unbounded();
+        tx.send(event(EventKind::Modify(ModifyKind::Any), &path))
+            .unwrap();
+        drop(tx);
+
+        let (count, on_change) = counting_callback();
+        watch_loop(&path, &rx, &CancellationToken::new(), &on_change).await;
+
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn watch_loop_ends_on_cancel_with_live_sender() {
+        let path = PathBuf::from("/tmp/watched/config.toml");
+
+        let (tx, rx) = flume::unbounded::<DebouncedEvent>();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let (count, on_change) = counting_callback();
+        watch_loop(&path, &rx, &cancel, &on_change).await;
+
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        drop(tx);
     }
 }

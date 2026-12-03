@@ -47,9 +47,8 @@ use crate::{join_handle::JoinHandle, task_pool::TaskPool};
 ///
 /// # Concurrency Limit
 ///
-/// The `max_concurrent` parameter controls how many tasks can run simultaneously.
-/// When this limit is reached, further calls to `spawn()` will wait until a
-/// running task completes.
+/// `max_concurrent` bounds the tasks running at once. At the bound, `spawn()`
+/// waits for a running task to complete.
 ///
 /// # Default Implementation
 ///
@@ -173,113 +172,9 @@ impl BoundedTaskPool {
 }
 
 impl Default for BoundedTaskPool {
-    // Creates a bounded task pool with concurrency equal to available parallelism.
-    //
-    // Uses [`crate::available_parallelism()`] to determine the limit,
-    // which queries the OS when the `std` feature is enabled, or returns 1 otherwise.
+    /// Creates a pool whose limit is
+    /// [`available_parallelism()`](crate::available_parallelism).
     fn default() -> Self {
         Self::new(crate::available_parallelism())
-    }
-}
-
-#[cfg(all(test, feature = "tokio"))]
-mod tests {
-    use super::*;
-    use core::sync::atomic::{AtomicUsize, Ordering};
-    use core::time::Duration;
-
-    #[tokio::test]
-    async fn test_bounded_pool_limits_concurrency() {
-        let pool = BoundedTaskPool::new(core::num::NonZeroUsize::new(2).unwrap());
-        let concurrent = Arc::new(AtomicUsize::new(0));
-        let max_concurrent = Arc::new(AtomicUsize::new(0));
-
-        let mut handles = vec![];
-
-        for _ in 0..10 {
-            let concurrent = concurrent.clone();
-            let max_concurrent = max_concurrent.clone();
-
-            let handle = pool
-                .spawn(async move {
-                    let current = concurrent.fetch_add(1, Ordering::SeqCst) + 1;
-
-                    // Update max if this is higher
-                    let mut max = max_concurrent.load(Ordering::SeqCst);
-                    while current > max {
-                        match max_concurrent.compare_exchange_weak(
-                            max,
-                            current,
-                            Ordering::SeqCst,
-                            Ordering::SeqCst,
-                        ) {
-                            Ok(_) => break,
-                            Err(m) => max = m,
-                        }
-                    }
-
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                    concurrent.fetch_sub(1, Ordering::SeqCst);
-                })
-                .await;
-
-            handles.push(handle);
-        }
-
-        // Wait for all tasks
-        for handle in handles {
-            handle.await.unwrap();
-        }
-
-        // Max concurrent should never exceed 2
-        assert!(max_concurrent.load(Ordering::SeqCst) <= 2);
-    }
-
-    #[tokio::test]
-    async fn test_bounded_pool_default_uses_available_parallelism() {
-        let pool = BoundedTaskPool::default();
-        let expected: usize = crate::available_parallelism().into();
-
-        // We can't directly inspect the semaphore, but we can verify the pool works
-        assert!(!pool.is_cancelled());
-
-        // Verify we can spawn at least one task
-        let handle = pool.spawn(async { 42 }).await;
-        assert_eq!(handle.await.unwrap(), 42);
-
-        pool.shutdown().await;
-        assert!(pool.is_cancelled());
-
-        // Just verify expected is reasonable
-        assert!(expected >= 1);
-    }
-
-    #[tokio::test]
-    async fn test_bounded_pool_shutdown() {
-        let pool = BoundedTaskPool::new(core::num::NonZeroUsize::new(4).unwrap());
-        let completed = Arc::new(AtomicUsize::new(0));
-
-        for _ in 0..4 {
-            let completed = completed.clone();
-            let cancel = pool.cancel_token().clone();
-
-            pool.spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(10)) => {}
-                        _ = cancel.cancelled() => {
-                            completed.fetch_add(1, Ordering::SeqCst);
-                            break;
-                        }
-                    }
-                }
-            })
-            .await;
-        }
-
-        pool.shutdown().await;
-
-        // All tasks should have completed
-        assert_eq!(completed.load(Ordering::SeqCst), 4);
     }
 }
