@@ -435,6 +435,12 @@ fn read_forward_pending_page(
         .collect()
 }
 
+// Claims the lowest page of marks by deleting them. Hoisted so the plan
+// pin test below EXPLAINs the exact production SQL.
+const CLAIM_MARKS_SQL: &str = "DELETE FROM unconfirmed_bundles
+    WHERE id IN (SELECT id FROM unconfirmed_bundles ORDER BY id LIMIT ?1)
+    RETURNING id";
+
 // The poll_expiry page, hoisted so the plan pin test below EXPLAINs the
 // exact production SQL. Its `bundle IS NOT NULL` term is what lets the
 // planner use idx_bundles_expiry, which holds live rows only.
@@ -612,11 +618,7 @@ impl MetadataStorage for SqliteStorage {
         while let Some(bundles) = self
             .write(move |conn| {
                 let ids = conn
-                    .prepare_cached(
-                        "DELETE FROM unconfirmed_bundles
-                        WHERE id IN (SELECT id FROM unconfirmed_bundles ORDER BY id LIMIT ?1)
-                        RETURNING id",
-                    )?
+                    .prepare_cached(CLAIM_MARKS_SQL)?
                     .query_map([PAGE_SIZE as i64], |row| row.get(0).map(Value::Integer))?
                     .collect::<Result<Vec<_>, _>>()?;
                 if ids.is_empty() {
@@ -919,8 +921,8 @@ mod tests {
     use tokio::time::timeout;
 
     use super::{
-        PAGE_SIZE, POLL_EXPIRY_SQL, POLL_FORWARD_PENDING_SQL, POLL_PENDING_SQL, SqliteStorage,
-        StoredStatus, UnreadableError, decode_stored, from_status, to_status,
+        CLAIM_MARKS_SQL, PAGE_SIZE, POLL_EXPIRY_SQL, POLL_FORWARD_PENDING_SQL, POLL_PENDING_SQL,
+        SqliteStorage, StoredStatus, UnreadableError, decode_stored, from_status, to_status,
     };
     use crate::{Error, MigrationError};
 
@@ -2098,6 +2100,69 @@ mod tests {
         let stored: Vec<_> = orphans.iter().map(|b| b.id().to_string()).collect();
         assert_eq!(reported, stored);
         assert_eq!(live_and_marked(dir.path()), (0, 0));
+    }
+
+    // A disconnect during the first page leaves exactly the records behind
+    // that page live and marked.
+    #[tokio::test]
+    async fn remove_unconfirmed_claims_one_page_per_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage =
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
+
+        let orphans: Vec<_> = (0..PAGE_SIZE as u64 + 1).map(make_bundle).collect();
+        for bundle in &orphans {
+            assert!(storage.insert(bundle).await.unwrap());
+        }
+
+        // The first page is claimed and tombstoned; the sweep stops at the
+        // disconnect.
+        storage.start_recovery().await.unwrap();
+        within_timeout(storage.remove_unconfirmed(&DisconnectedSink))
+            .await
+            .unwrap();
+        assert_eq!(live_and_marked(dir.path()), (1, 1));
+
+        // The next sweep finds only the record behind that page.
+        let sink = VecSink::new();
+        within_timeout(storage.remove_unconfirmed(&sink))
+            .await
+            .unwrap();
+        let reported: Vec<_> = sink
+            .into_inner()
+            .iter()
+            .map(|bundle| bundle.id().to_string())
+            .collect();
+        assert_eq!(reported, [orphans[PAGE_SIZE].id().to_string()]);
+        assert_eq!(live_and_marked(dir.path()), (0, 0));
+    }
+
+    // The claim walks and deletes the marks through their index, with no
+    // sort step.
+    #[test]
+    fn remove_unconfirmed_claim_plan_uses_the_mark_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let _storage =
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
+
+        let conn = rusqlite::Connection::open(dir.path().join("test.db")).unwrap();
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {CLAIM_MARKS_SQL}"))
+            .unwrap()
+            .query_map([PAGE_SIZE as i64], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            plan,
+            [
+                "SEARCH unconfirmed_bundles USING COVERING INDEX sqlite_autoindex_unconfirmed_bundles_1 (id=?)",
+                "LIST SUBQUERY 1",
+                "SCAN unconfirmed_bundles USING COVERING INDEX sqlite_autoindex_unconfirmed_bundles_1",
+            ]
+        );
     }
 
     #[tokio::test]
