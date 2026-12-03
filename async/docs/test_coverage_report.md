@@ -110,7 +110,7 @@ Per-file breakdown:
 | :--- | :--- | :--- | :--- | :--- |
 | `lib.rs` | 3 | 3 | 100% | Re-exports only |
 | `sync/mod.rs` | 102 | 105 | 97% | Mutex + RwLock wrappers |
-| `bounded_task_pool.rs` | 138 | 142 | 97% | Semaphore-based pool |
+| `bounded_task_pool.rs` | 138 | 142 | 97% | `TaskPool` + `Semaphore` pool |
 | `sync/spin.rs` | 112 | 124 | 90% | Spin-based Mutex, RwLock, Once |
 | `task_pool.rs` | 66 | 76 | 87% | Core task pool + cancel token |
 | `notify.rs` | 0 | 12 | 0% | Tests in `tests/notify.rs` postdate this run |

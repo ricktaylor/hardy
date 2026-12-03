@@ -1,8 +1,10 @@
 //! Bounded task pool for managing tasks with concurrency limits.
 //!
 //! This module provides [`BoundedTaskPool`], which extends [`TaskPool`] with
-//! a concurrency limit via an internal semaphore. Tasks are spawned only after
-//! acquiring a permit, providing backpressure when the pool is at capacity.
+//! a concurrency limit via an internal [`Semaphore`]. Tasks are spawned only
+//! after acquiring a permit, providing backpressure when the pool is at
+//! capacity. It names no runtime type: spawning goes through [`TaskPool`] and
+//! the limit through [`Semaphore`], so it follows them to any backend.
 //!
 //! # Pattern
 //!
@@ -16,11 +18,13 @@
 //! # Example
 //!
 //! ```no_run
+//! use core::num::NonZeroUsize;
+//!
 //! use hardy_async::bounded_task_pool::BoundedTaskPool;
 //!
 //! # tokio::runtime::Runtime::new().unwrap().block_on(async {
 //! // Create a pool with at most 4 concurrent tasks
-//! let pool = BoundedTaskPool::new(core::num::NonZeroUsize::new(4).unwrap());
+//! let pool = BoundedTaskPool::new(NonZeroUsize::new(4).unwrap());
 //!
 //! for i in 0..100 {
 //!     // spawn() waits if 4 tasks are already running
@@ -33,15 +37,17 @@
 //! # });
 //! ```
 
-use alloc::sync::Arc;
-use core::future::Future;
+use core::{future::Future, num::NonZeroUsize};
 
-use crate::{join_handle::JoinHandle, task_pool::TaskPool};
+use crate::{
+    CancellationToken, available_parallelism, join_handle::JoinHandle, semaphore::Semaphore,
+    task_pool::TaskPool,
+};
 
 /// A task pool with bounded concurrency.
 ///
-/// `BoundedTaskPool` wraps a [`TaskPool`] and adds a semaphore to limit the
-/// number of concurrent tasks. The [`spawn`](BoundedTaskPool::spawn) method
+/// `BoundedTaskPool` wraps a [`TaskPool`] and adds a [`Semaphore`] to limit
+/// the number of concurrent tasks. The [`spawn`](BoundedTaskPool::spawn) method
 /// is async and will wait for a permit before spawning if the pool is at
 /// capacity.
 ///
@@ -64,7 +70,7 @@ use crate::{join_handle::JoinHandle, task_pool::TaskPool};
 #[derive(Clone)]
 pub struct BoundedTaskPool {
     inner: TaskPool,
-    semaphore: Arc<tokio::sync::Semaphore>,
+    semaphore: Semaphore,
 }
 
 impl BoundedTaskPool {
@@ -82,10 +88,10 @@ impl BoundedTaskPool {
     /// // Allow up to 8 concurrent tasks
     /// let pool = BoundedTaskPool::new(core::num::NonZeroUsize::new(8).unwrap());
     /// ```
-    pub fn new(max_concurrent: core::num::NonZeroUsize) -> Self {
+    pub fn new(max_concurrent: NonZeroUsize) -> Self {
         Self {
             inner: TaskPool::new(),
-            semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent.into())),
+            semaphore: Semaphore::new(max_concurrent),
         }
     }
 
@@ -116,12 +122,7 @@ impl BoundedTaskPool {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let permit = self
-            .semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("semaphore closed unexpectedly");
+        let permit = self.semaphore.acquire_owned().await;
 
         self.inner.spawn(async move {
             let result = task.await;
@@ -135,7 +136,7 @@ impl BoundedTaskPool {
     /// Use this to check cancellation status or pass to tasks that need
     /// to listen for shutdown signals.
     #[inline]
-    pub fn cancel_token(&self) -> &crate::CancellationToken {
+    pub fn cancel_token(&self) -> &CancellationToken {
         self.inner.cancel_token()
     }
 
@@ -145,7 +146,7 @@ impl BoundedTaskPool {
     /// pool. However, when the parent pool is cancelled, all child tokens are
     /// also cancelled.
     #[inline]
-    pub fn child_token(&self) -> crate::CancellationToken {
+    pub fn child_token(&self) -> CancellationToken {
         self.inner.cancel_token().child_token()
     }
 
@@ -175,6 +176,6 @@ impl Default for BoundedTaskPool {
     /// Creates a pool whose limit is
     /// [`available_parallelism()`](crate::available_parallelism).
     fn default() -> Self {
-        Self::new(crate::available_parallelism())
+        Self::new(available_parallelism())
     }
 }
