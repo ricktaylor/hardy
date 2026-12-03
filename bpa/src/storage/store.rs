@@ -13,13 +13,12 @@ use crate::{
     Arc, Bytes,
     bundle::{Bundle, BundleStatus},
     dispatcher::Dispatcher,
+    otel_metrics::status_label,
     stream::{ConcatError, Receiver, Segment, Sender, concat_stream},
 };
 
-// The capacity of the recently-committed id cache. Sized for the burst the
-// gates dedup against — replay floods and same-millisecond origination
-// collisions — not for the store's population: anything beyond the cache is
-// still caught by `insert_metadata`'s atomic refusal.
+// Sized for the burst the gates dedup against, not the store's population:
+// an id past the cache is still refused by `insert_metadata`.
 const RECENT_IDS: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 
 pub struct Store {
@@ -27,19 +26,16 @@ pub struct Store {
     pub(super) metadata_storage: Arc<dyn MetadataStorage>,
     pub(super) bundle_storage: Arc<dyn BundleStorage>,
     pub(super) reaper: Arc<Reaper>,
-    // The recently-committed id cache: every id this node commits (or
-    // refuses as a duplicate) is remembered here, exclusively for the input
-    // gates' advisory duplicate probe — a pure in-memory check that never
-    // touches the backends. A spin lock, as the sibling `bundle_cache`'s:
-    // both critical sections (`get`, `put`) are O(1) with no await.
+    // The ids committed or refused recently, for the gates' duplicate probe.
+    // A spin lock: both critical sections are O(1) with no await.
     recent: Mutex<LruCache<Id, ()>>,
 }
 
 impl Store {
-    /// Create a new Store with the configured storage backends.
+    /// Creates a store over the given backends.
     ///
-    /// The `bundle_storage` may be wrapped in a [`CachedBundleStorage`](super::bundle_cache::CachedBundleStorage)
-    /// decorator before being passed here.
+    /// The `bundle_storage` may be a [`CachedBundleStorage`](super::CachedBundleStorage)
+    /// over the real backend.
     pub fn new(
         reaper_cache_size: NonZeroUsize,
         metadata_storage: Arc<dyn MetadataStorage>,
@@ -61,12 +57,11 @@ impl Store {
         }
     }
 
-    /// Start storage subsystem tasks.
+    /// Starts the storage subsystem's tasks.
     ///
-    /// Optionally runs crash recovery — awaited to completion, so the store
-    /// is quiescent while recovery's checkpoint resets run (see
-    /// [`recover`](Self::recover)) — then starts the reaper background task
-    /// for bundle lifetime monitoring.
+    /// With `recover_storage`, runs crash recovery first and awaits its
+    /// completion, so the store is quiescent while recovery's checkpoint
+    /// resets run (see [`recover`](Self::recover)); then spawns the reaper.
     pub async fn start(self: &Arc<Self>, dispatcher: Arc<Dispatcher>, recover_storage: bool) {
         if recover_storage {
             self.recover(&dispatcher).await;
@@ -82,27 +77,25 @@ impl Store {
         self.tasks.shutdown().await;
     }
 
-    /// Add a bundle to the reaper's expiry watch list.
+    /// Adds a bundle to the reaper's expiry watch.
     pub async fn watch_bundle(&self, bundle: Bundle) {
         self.reaper.watch(&bundle, true);
     }
 
-    /// Store bundle data and metadata atomically.
-    /// Takes a bundle with pre-populated metadata (e.g., from filter processing).
-    /// Updates the storage_name field after saving data.
-    /// Returns false if — and only if — a duplicate bundle already exists:
-    /// a backend failure aborts, like every other storage seat, so `false`
-    /// can never misreport a storage outage as a duplicate.
+    /// Stores a bundle's data and metadata, recording the storage name in
+    /// the bundle's metadata.
+    ///
+    /// Returns `false` if, and only if, a duplicate bundle already exists: a
+    /// backend failure aborts, like every other storage call, so `false`
+    /// never misreports a storage outage as a duplicate.
     #[cfg_attr(feature = "instrument", instrument(skip_all,fields(bundle.id = %bundle.id())))]
     pub async fn store(&self, bundle: &mut Bundle, data: &Bytes) -> bool {
-        // Write to bundle storage
         let storage_name = self.save_data(data.clone()).await;
 
-        // Update storage_name in existing metadata
         bundle.metadata.storage_name = Some(storage_name);
 
-        // Write to metadata store. A failing backend is a failing disk: the
-        // BPA does not limp on against it.
+        // A failing backend is a failing disk: the BPA does not limp on
+        // against it.
         if self
             .metadata_storage
             .insert(bundle)
@@ -112,8 +105,6 @@ impl Store {
             self.remember(bundle.id());
             true
         } else {
-            // A record already exists; cache the id for the gates' probe
-            // and remove the duplicate copy from the bundle store.
             self.remember(bundle.id());
             if let Some(storage_name) = &bundle.metadata.storage_name {
                 self.delete_data(storage_name).await;
@@ -122,22 +113,13 @@ impl Store {
         }
     }
 
-    /// Save bundle data assembled from a segment stream, bounded by
-    /// `max_size`; returns the storage name and total size.
+    /// Saves bundle data assembled from a segment stream, bounded by
+    /// `max_size`, and returns the storage name and total size.
     ///
-    /// This is the streaming write seam: callers hand the store one stream
-    /// carrying the whole bundle and assume an asynchronous store
-    /// (`docs/streaming_pipeline_design.md` §3). The body spools to memory
-    /// ([`concat_stream`] — the crate's one bounded accumulator) and commits
-    /// through the backends' whole-buffer `save` on the final segment.
-    ///
-    /// Nothing is persisted on [`ConcatError`] — an over-bound
-    /// ([`TooLarge`](ConcatError::TooLarge)) or incomplete
-    /// ([`Cancelled`](ConcatError::Cancelled)) stream discards the spool. A
-    /// verdict the caller settles only after the stream is consumed (e.g.
-    /// an input door's `ValidatingReceiver::finish`) owes the discard itself via
-    /// [`delete_data`](Self::delete_data): staging commits before such a
-    /// verdict can exist.
+    /// Nothing is persisted on [`ConcatError`]; a verdict the caller settles
+    /// after the stream is consumed owes the discard itself through
+    /// [`delete_data`](Self::delete_data). See
+    /// `docs/streaming_pipeline_design.md`.
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
     pub async fn save_stream(
         &self,
@@ -149,7 +131,7 @@ impl Store {
         Ok((self.save_data(data).await, len))
     }
 
-    /// Load bundle data by storage name (read-through cache).
+    /// Loads bundle data by storage name.
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
     pub async fn load_data(&self, storage_name: &str) -> Option<Bytes> {
         self.bundle_storage
@@ -174,20 +156,16 @@ impl Store {
             .trace_expect("Failed to delete bundle data")
     }
 
-    /// The advisory duplicate probe: `bundle_id` was recently committed (or
-    /// refused as a duplicate) by this node. A pure cache check — the
-    /// backends are never touched — so a hit is definitive, while a miss
-    /// means nothing: copies racing in concurrently, ids past the cache's
-    /// horizon, and a cold cache after restart all settle at
+    /// Whether `bundle_id` was recently committed, or refused as a duplicate,
+    /// by this node. A hit is definitive; a miss means nothing, and settles at
     /// [`insert_metadata`](Self::insert_metadata)'s atomic refusal.
     pub fn seen_recently(&self, bundle_id: &Id) -> bool {
         // `get`, not `peek`: an actively replayed id stays hot.
         self.recent.lock().get(bundle_id).is_some()
     }
 
-    // Remember an id whose committed record is known to exist, for the
-    // gates' probe. Only ever called with committed ids — a cache hit must
-    // imply a record (live or tombstoned), because the gates drop on it.
+    // Only ever called with an id whose record exists, live or tombstoned:
+    // the gates drop on a hit.
     fn remember(&self, bundle_id: &Id) {
         self.recent.lock().put(bundle_id.clone(), ());
     }
@@ -199,8 +177,7 @@ impl Store {
             .insert(bundle)
             .await
             .trace_expect("Failed to insert metadata");
-        // Cache the id on both arms: a refusal means a record already
-        // exists, which is exactly what the gates' probe answers.
+        // A refusal means a record exists, which is what the probe answers.
         self.remember(bundle.id());
         inserted
     }
@@ -240,9 +217,6 @@ impl Store {
             .trace_expect("Failed to confirm bundle existence")
     }
 
-    // Compare-and-swap from the caller's snapshot status: the arbiter for
-    // writers racing the peer sweeps, the expiry reaper, and each other.
-    // Gauges move only when the swap wins.
     #[cfg_attr(feature = "instrument", instrument(skip(self, bundle),fields(bundle.id = %bundle.id())))]
     pub async fn swap_status(&self, bundle: &mut Bundle, status: &BundleStatus) -> bool {
         let swapped = self
@@ -252,8 +226,9 @@ impl Store {
             .trace_expect("Failed to swap bundle status");
 
         if swapped {
-            metrics::gauge!("bpa.bundle.status", "state" => crate::otel_metrics::status_label(&bundle.status)).decrement(1.0);
-            metrics::gauge!("bpa.bundle.status", "state" => crate::otel_metrics::status_label(status)).increment(1.0);
+            metrics::gauge!("bpa.bundle.status", "state" => status_label(&bundle.status))
+                .decrement(1.0);
+            metrics::gauge!("bpa.bundle.status", "state" => status_label(status)).increment(1.0);
 
             bundle.status = status.clone();
         }
@@ -261,12 +236,7 @@ impl Store {
         swapped
     }
 
-    // Conditional, terminal form of swap_status: tombstones the bundle's
-    // metadata only if its status still matches the caller's snapshot. The
-    // arbiter for resolutions whose action is the deletion itself — the
-    // bundle never transits a status another queue's poller could recover.
-    // The caller owns the follow-up data deletion and gauge accounting
-    // (delete_bundle tolerates the already-present tombstone).
+    /// The caller deletes the data and moves the gauges.
     #[cfg_attr(feature = "instrument", instrument(skip(self, bundle),fields(bundle.id = %bundle.id())))]
     pub async fn tombstone_if(&self, bundle: &Bundle) -> bool {
         self.metadata_storage
@@ -300,11 +270,11 @@ impl Store {
             .trace_expect("Failed to reset peer queue");
 
         if reset > 0 {
-            // Label derivation only: the variant selects the label, the
-            // fields (including the placeholder adjacency) never reach it.
-            metrics::gauge!("bpa.bundle.status", "state" => crate::otel_metrics::status_label(&BundleStatus::ForwardPending { peer, queue: 0, next_hop: Eid::Null }))
+            // The variant selects the label; the placeholder fields never
+            // reach it.
+            metrics::gauge!("bpa.bundle.status", "state" => status_label(&BundleStatus::ForwardPending { peer, queue: 0, next_hop: Eid::Null }))
                 .decrement(reset as f64);
-            metrics::gauge!("bpa.bundle.status", "state" => crate::otel_metrics::status_label(&BundleStatus::Waiting))
+            metrics::gauge!("bpa.bundle.status", "state" => status_label(&BundleStatus::Waiting))
                 .increment(reset as f64);
         }
 
@@ -320,9 +290,9 @@ impl Store {
             .trace_expect("Failed to reset peer ack-pending transfers");
 
         if reset > 0 {
-            metrics::gauge!("bpa.bundle.status", "state" => crate::otel_metrics::status_label(&BundleStatus::ForwardAckPending { peer }))
+            metrics::gauge!("bpa.bundle.status", "state" => status_label(&BundleStatus::ForwardAckPending { peer }))
                 .decrement(reset as f64);
-            metrics::gauge!("bpa.bundle.status", "state" => crate::otel_metrics::status_label(&BundleStatus::Waiting))
+            metrics::gauge!("bpa.bundle.status", "state" => status_label(&BundleStatus::Waiting))
                 .increment(reset as f64);
         }
 
@@ -338,9 +308,9 @@ impl Store {
             .trace_expect("Failed to reset service delivery queue");
 
         if reset > 0 {
-            metrics::gauge!("bpa.bundle.status", "state" => crate::otel_metrics::status_label(&BundleStatus::DeliverPending { service: service.clone() }))
+            metrics::gauge!("bpa.bundle.status", "state" => status_label(&BundleStatus::DeliverPending { service: service.clone() }))
                 .decrement(reset as f64);
-            metrics::gauge!("bpa.bundle.status", "state" => crate::otel_metrics::status_label(&BundleStatus::WaitingForService { service: service.clone() }))
+            metrics::gauge!("bpa.bundle.status", "state" => status_label(&BundleStatus::WaitingForService { service: service.clone() }))
                 .increment(reset as f64);
         }
 
@@ -350,17 +320,19 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    use hardy_async::{async_trait, channel::bounded};
+
     use super::*;
     use crate::{
         bundle::tests::test_bundle,
-        storage::{Result, bundle_mem, metadata_mem},
+        storage::{BundleMemStorage, MetadataMemStorage, Result},
     };
 
     fn make_store() -> Arc<Store> {
         Arc::new(Store::new(
-            core::num::NonZeroUsize::new(16).unwrap(),
-            Arc::new(metadata_mem::MetadataMemStorage::new(None)),
-            Arc::new(bundle_mem::BundleMemStorage::new(None, None)),
+            NonZeroUsize::new(16).unwrap(),
+            Arc::new(MetadataMemStorage::new(None)),
+            Arc::new(BundleMemStorage::new(None, None)),
         ))
     }
 
@@ -368,16 +340,13 @@ mod tests {
         test_bundle("ipn:0.99.1", dest)
     }
 
-    // The probe answers for every id the store has committed or refused —
-    // a refusal by a cold cache included — and only within its horizon,
-    // past which the insert still refuses the duplicate.
     #[tokio::test]
     async fn the_recent_cache_answers_within_its_horizon() {
-        let metadata = Arc::new(metadata_mem::MetadataMemStorage::new(None));
+        let metadata = Arc::new(MetadataMemStorage::new(None));
         let store = Store::new(
             NonZeroUsize::new(16).unwrap(),
             metadata.clone(),
-            Arc::new(bundle_mem::BundleMemStorage::new(None, None)),
+            Arc::new(BundleMemStorage::new(None, None)),
         );
         let first = make_bundle("ipn:0.2.1");
         assert!(!store.seen_recently(first.id()));
@@ -386,12 +355,11 @@ mod tests {
         assert!(!store.insert_metadata(&first).await);
         assert!(store.seen_recently(first.id()), "a hit after the refusal");
 
-        // A second store over the same metadata starts cold: its refusal of
-        // the same id is what makes it answer.
+        // A second store over the same metadata starts cold.
         let cold = Store::new(
             NonZeroUsize::new(16).unwrap(),
             metadata,
-            Arc::new(bundle_mem::BundleMemStorage::new(None, None)),
+            Arc::new(BundleMemStorage::new(None, None)),
         );
         assert!(!cold.seen_recently(first.id()), "a miss when cold");
         assert!(!cold.insert_metadata(&first).await);
@@ -410,22 +378,16 @@ mod tests {
     #[tokio::test]
     async fn save_stream_commits_the_assembled_segments() {
         let store = make_store();
-        let (tx, mut rx) = hardy_async::channel::bounded::<Segment>(4);
-        assert!(
-            tx.send(Segment::Next(Bytes::from_static(b"head")))
-                .await
-                .is_ok()
-        );
-        assert!(
-            tx.send(Segment::Next(Bytes::from_static(b"-tail1")))
-                .await
-                .is_ok()
-        );
-        assert!(
-            tx.send(Segment::Final(Bytes::from_static(b"-tail2")))
-                .await
-                .is_ok()
-        );
+        let (tx, mut rx) = bounded::<Segment>(4);
+        tx.send(Segment::Next(Bytes::from_static(b"head")))
+            .await
+            .unwrap();
+        tx.send(Segment::Next(Bytes::from_static(b"-tail1")))
+            .await
+            .unwrap();
+        tx.send(Segment::Final(Bytes::from_static(b"-tail2")))
+            .await
+            .unwrap();
 
         let (name, len) = store.save_stream(&mut rx, 1024).await.unwrap();
         assert_eq!(len, 16);
@@ -438,17 +400,13 @@ mod tests {
     #[tokio::test]
     async fn save_stream_refuses_over_bound() {
         let store = make_store();
-        let (tx, mut rx) = hardy_async::channel::bounded::<Segment>(4);
-        assert!(
-            tx.send(Segment::Next(Bytes::from_static(b"head")))
-                .await
-                .is_ok()
-        );
-        assert!(
-            tx.send(Segment::Final(Bytes::from_static(b"0123456789")))
-                .await
-                .is_ok()
-        );
+        let (tx, mut rx) = bounded::<Segment>(4);
+        tx.send(Segment::Next(Bytes::from_static(b"head")))
+            .await
+            .unwrap();
+        tx.send(Segment::Final(Bytes::from_static(b"0123456789")))
+            .await
+            .unwrap();
 
         let result = store.save_stream(&mut rx, 8).await;
         assert!(
@@ -460,12 +418,10 @@ mod tests {
     #[tokio::test]
     async fn save_stream_discards_an_incomplete_stream() {
         let store = make_store();
-        let (tx, mut rx) = hardy_async::channel::bounded::<Segment>(4);
-        assert!(
-            tx.send(Segment::Next(Bytes::from_static(b"partial")))
-                .await
-                .is_ok()
-        );
+        let (tx, mut rx) = bounded::<Segment>(4);
+        tx.send(Segment::Next(Bytes::from_static(b"partial")))
+            .await
+            .unwrap();
         drop(tx);
 
         let result = store.save_stream(&mut rx, 1024).await;
@@ -475,27 +431,23 @@ mod tests {
         );
     }
 
-    // Store a bundle and then store a duplicate — second insert should return false.
     #[tokio::test]
-    async fn test_quota_enforcement() {
+    async fn a_duplicate_store_is_refused() {
         let store = make_store();
         let data = Bytes::from(vec![0xABu8; 100]);
         let mut bundle = make_bundle("ipn:0.2.1");
 
-        // First store should succeed
         assert!(store.store(&mut bundle, &data).await);
 
-        // Same bundle ID again should be rejected (duplicate)
-        let mut bundle2 = bundle.clone();
+        let mut duplicate = bundle.clone();
         assert!(
-            !store.store(&mut bundle2, &data).await,
-            "Duplicate bundle should be rejected"
+            !store.store(&mut duplicate, &data).await,
+            "a duplicate bundle is refused"
         );
     }
 
-    // Deleting a bundle that doesn't exist should not panic.
     #[tokio::test]
-    async fn test_double_delete() {
+    async fn deleting_a_missing_name_is_not_an_error() {
         let store = make_store();
         let data = Bytes::from(vec![0xCDu8; 50]);
         let mut bundle = make_bundle("ipn:0.3.1");
@@ -504,129 +456,111 @@ mod tests {
 
         let storage_name = bundle.metadata.storage_name.as_ref().unwrap().clone();
 
-        // First delete
+        store.delete_data(&storage_name).await;
         store.delete_data(&storage_name).await;
 
-        // Second delete of same name should not panic
-        store.delete_data(&storage_name).await;
-
-        // Loading deleted data should return None
         assert!(store.load_data(&storage_name).await.is_none());
     }
 
-    // When metadata insertion fails (duplicate), bundle data should be cleaned up.
     #[tokio::test]
-    async fn test_transaction_rollback() {
+    async fn a_refused_store_deletes_the_duplicate_data() {
         let store = make_store();
         let data = Bytes::from(vec![0xEFu8; 75]);
         let mut bundle = make_bundle("ipn:0.4.1");
 
-        // First store succeeds
         assert!(store.store(&mut bundle, &data).await);
         let first_storage_name = bundle.metadata.storage_name.as_ref().unwrap().clone();
 
-        // Second store of same bundle ID fails (duplicate) — the new data should be cleaned up
-        let mut bundle2 = bundle.clone();
-        bundle2.metadata.storage_name = None; // Reset so store() generates new name
-        assert!(!store.store(&mut bundle2, &data).await);
+        let mut duplicate = bundle.clone();
+        duplicate.metadata.storage_name = None;
+        assert!(!store.store(&mut duplicate, &data).await);
+        let duplicate_storage_name = duplicate.metadata.storage_name.unwrap();
+        assert_ne!(duplicate_storage_name, first_storage_name);
 
-        // Original data should still be accessible
         assert!(store.load_data(&first_storage_name).await.is_some());
+        assert!(store.load_data(&duplicate_storage_name).await.is_none());
     }
 
-    // A metadata-backend failure aborts — it must never surface as the
-    // duplicate `false`, which callers are entitled to retry against.
+    struct FailingMetadata;
+
+    #[async_trait]
+    impl MetadataStorage for FailingMetadata {
+        async fn get(&self, _bundle_id: &Id) -> Result<Option<Bundle>> {
+            unimplemented!()
+        }
+        async fn insert(&self, _bundle: &Bundle) -> Result<bool> {
+            Err("backend down".into())
+        }
+        async fn swap_status(
+            &self,
+            _bundle_id: &Id,
+            _expected: &BundleStatus,
+            _status: &BundleStatus,
+        ) -> Result<bool> {
+            unimplemented!()
+        }
+        async fn tombstone_if(&self, _bundle_id: &Id, _expected: &BundleStatus) -> Result<bool> {
+            unimplemented!()
+        }
+        async fn tombstone(&self, _bundle_id: &Id) -> Result<()> {
+            unimplemented!()
+        }
+        async fn start_recovery(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn confirm_exists(&self, _bundle_id: &Id) -> Result<Option<ConfirmResponse>> {
+            unimplemented!()
+        }
+        async fn remove_unconfirmed(&self, _stream: &dyn Sender<Bundle>) -> Result<()> {
+            unimplemented!()
+        }
+        async fn reset_peer_queue(&self, _peer: u32) -> Result<u64> {
+            unimplemented!()
+        }
+        async fn reset_peer_ack_pending(&self, _peer: u32) -> Result<u64> {
+            unimplemented!()
+        }
+        async fn reset_service_queue(&self, _service: &Eid) -> Result<u64> {
+            unimplemented!()
+        }
+        async fn poll_expiry(&self, _stream: &dyn Sender<Bundle>) -> Result<()> {
+            unimplemented!()
+        }
+        async fn poll_waiting(&self, _stream: &dyn Sender<Bundle>) -> Result<()> {
+            unimplemented!()
+        }
+        async fn poll_service_waiting(
+            &self,
+            _source: Eid,
+            _stream: &dyn Sender<Bundle>,
+        ) -> Result<()> {
+            unimplemented!()
+        }
+        async fn poll_adu_fragments(
+            &self,
+            _stream: &dyn Sender<Bundle>,
+            _status: &BundleStatus,
+        ) -> Result<()> {
+            unimplemented!()
+        }
+        async fn poll_pending(
+            &self,
+            _stream: &dyn Sender<Bundle>,
+            _status: &BundleStatus,
+            _limit: usize,
+        ) -> Result<()> {
+            unimplemented!()
+        }
+    }
+
+    // The duplicate `false` is one callers retry against.
     #[tokio::test]
     #[should_panic(expected = "Failed to insert metadata")]
     async fn metadata_backend_failure_aborts() {
-        use hardy_async::async_trait;
-        use hardy_bpv7::eid::Eid;
-
-        use crate::stream::Sender;
-
-        struct FailingMetadata;
-
-        #[async_trait]
-        impl MetadataStorage for FailingMetadata {
-            async fn get(&self, _bundle_id: &Id) -> Result<Option<Bundle>> {
-                unimplemented!()
-            }
-            async fn insert(&self, _bundle: &Bundle) -> Result<bool> {
-                Err("backend down".into())
-            }
-            async fn swap_status(
-                &self,
-                _bundle_id: &Id,
-                _expected: &BundleStatus,
-                _status: &BundleStatus,
-            ) -> Result<bool> {
-                unimplemented!()
-            }
-            async fn tombstone_if(
-                &self,
-                _bundle_id: &Id,
-                _expected: &BundleStatus,
-            ) -> Result<bool> {
-                unimplemented!()
-            }
-            async fn tombstone(&self, _bundle_id: &Id) -> Result<()> {
-                unimplemented!()
-            }
-            async fn start_recovery(&self) -> Result<()> {
-                Ok(())
-            }
-            async fn confirm_exists(
-                &self,
-                _bundle_id: &Id,
-            ) -> Result<Option<super::super::ConfirmResponse>> {
-                unimplemented!()
-            }
-            async fn remove_unconfirmed(&self, _stream: &dyn Sender<Bundle>) -> Result<()> {
-                unimplemented!()
-            }
-            async fn reset_peer_queue(&self, _peer: u32) -> Result<u64> {
-                unimplemented!()
-            }
-            async fn reset_peer_ack_pending(&self, _peer: u32) -> Result<u64> {
-                unimplemented!()
-            }
-            async fn reset_service_queue(&self, _service: &Eid) -> Result<u64> {
-                unimplemented!()
-            }
-            async fn poll_expiry(&self, _stream: &dyn Sender<Bundle>) -> Result<()> {
-                unimplemented!()
-            }
-            async fn poll_waiting(&self, _stream: &dyn Sender<Bundle>) -> Result<()> {
-                unimplemented!()
-            }
-            async fn poll_service_waiting(
-                &self,
-                _source: Eid,
-                _stream: &dyn Sender<Bundle>,
-            ) -> Result<()> {
-                unimplemented!()
-            }
-            async fn poll_adu_fragments(
-                &self,
-                _stream: &dyn Sender<Bundle>,
-                _status: &BundleStatus,
-            ) -> Result<()> {
-                unimplemented!()
-            }
-            async fn poll_pending(
-                &self,
-                _stream: &dyn Sender<Bundle>,
-                _status: &BundleStatus,
-                _limit: usize,
-            ) -> Result<()> {
-                unimplemented!()
-            }
-        }
-
         let store = Arc::new(Store::new(
-            core::num::NonZeroUsize::new(16).unwrap(),
+            NonZeroUsize::new(16).unwrap(),
             Arc::new(FailingMetadata),
-            Arc::new(bundle_mem::BundleMemStorage::new(None, None)),
+            Arc::new(BundleMemStorage::new(None, None)),
         ));
         let data = Bytes::from(vec![0x11u8; 32]);
         let mut bundle = make_bundle("ipn:0.5.1");
