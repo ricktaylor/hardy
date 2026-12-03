@@ -7,20 +7,42 @@ use core::{
     num::{NonZeroU8, NonZeroU32, NonZeroU64},
     time::Duration,
 };
+use std::{
+    borrow::Cow,
+    collections::VecDeque,
+    env::consts::ARCH,
+    fs::read_to_string,
+    slice::from_ref,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread::available_parallelism,
+};
+
+use futures::future::pending;
+use hardy_async::{channel, sync::spin::Once};
 use hardy_bpa::{
     Bytes, async_trait,
     bpa::{Bpa, BpaRegistration},
-    cla,
+    builder::BpaBuilder,
+    bundle::Bundle,
+    cla::{self, Acceptance, Cla, ClaAddress, ClaInit, ForwardBundleResult, Sink, TransferOutcome},
     filter::{
         Classifier, ClassifyContext, RewriteContext, Rewriter, Verdict, pack::FilterPack,
         slots::MetadataDelta,
     },
     node_ids::NodeIds,
+    policy::{EgressQueue, EgressQueueSet, FlowController, FlowControllerFactory},
     routing::{RouteAction, RoutingAgent, RoutingSink, StaticRoutingAgent},
-    services,
+    services::{
+        self, Application, ApplicationSink, SendOptions, Service, ServiceSink, StatusNotify,
+    },
     storage::{BundleMemStorage, BundleStorage, MetadataMemStorage, MetadataStorage},
-    stream::{Receiver, Segment, buffer_stream},
+    stream::{self, RecvError, Segment, buffer_stream},
 };
+// Aliased: the EID service number, beside the `Service` trait imported above.
+use hardy_bpv7::eid::Service as ServiceId;
 use hardy_bpv7::{
     block::{Flags as BlockFlags, Type},
     builder::Builder,
@@ -29,9 +51,7 @@ use hardy_bpv7::{
     creation_timestamp::CreationTimestamp,
     dtn_time::DtnTime,
     editor::{Chunk, Editor},
-    eid::{
-        Service, {Eid, IpnNodeId, NodeId},
-    },
+    eid::{Eid, IpnNodeId, NodeId},
     hop_info::HopInfo,
     parse::{Parsed, parse},
     reader::Availability,
@@ -43,26 +63,23 @@ use hardy_bpv7::bpsec::{
     encryptor::{Context as EncryptContext, Encryptor},
     key::{EncAlgorithm, Key, Operation, Type as KeyType},
 };
+// Aliased: the CBOR byte string and parser, beside the bundle `Bytes` and
+// `parse` imported above.
 use hardy_cbor::{
-    decode::skip_value,
-    encode::{Raw, emit, emit_array},
+    decode::{parse as cbor_parse, skip_value},
+    encode::{Bytes as CborBytes, Raw, emit, emit_array},
 };
 #[cfg(feature = "rfc9173")]
 use rand::{TryRng, rngs::SysRng};
-use std::{
-    borrow::Cow,
-    collections::VecDeque,
-    env,
-    slice::from_ref,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-    thread::available_parallelism,
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::{
+    runtime::Handle,
+    spawn,
+    time::{Instant, sleep, timeout},
 };
 
 struct PipelineCla {
-    sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
+    sink: Once<Box<dyn Sink>>,
     forwarded_tx: flume::Sender<Bytes>,
 }
 
@@ -71,7 +88,7 @@ impl PipelineCla {
         let (tx, rx) = flume::bounded(16);
         (
             Arc::new(Self {
-                sink: hardy_async::sync::spin::Once::new(),
+                sink: Once::new(),
                 forwarded_tx: tx,
             }),
             rx,
@@ -80,10 +97,10 @@ impl PipelineCla {
 }
 
 #[async_trait]
-impl cla::Cla for PipelineCla {
+impl Cla for PipelineCla {
     async fn on_register(
         &self,
-        sink: Box<dyn cla::Sink>,
+        sink: Box<dyn Sink>,
         _node_ids: &[NodeId],
         _max_bundle_size: Option<NonZeroU64>,
     ) {
@@ -95,14 +112,14 @@ impl cla::Cla for PipelineCla {
     async fn forward(
         &self,
         _lane: Option<u32>,
-        _cla_addr: &cla::ClaAddress,
+        _cla_addr: &ClaAddress,
         _bundle_id: &Id,
         total_len: u64,
-        stream: &mut dyn Receiver<cla::Segment>,
-    ) -> cla::Result<cla::ForwardBundleResult> {
+        stream: &mut dyn stream::Receiver<Segment>,
+    ) -> cla::Result<ForwardBundleResult> {
         let bundle = buffer_stream(stream, total_len).await?;
         let _ = self.forwarded_tx.send(bundle);
-        Ok(cla::ForwardBundleResult::Sent)
+        Ok(ForwardBundleResult::Sent)
     }
 }
 
@@ -110,17 +127,17 @@ impl cla::Cla for PipelineCla {
 // Test Application — receives delivered bundles via a channel
 // ---------------------------------------------------------------------------
 
-struct TestApp {
-    sink: hardy_async::sync::spin::Once<Box<dyn services::ApplicationSink>>,
+struct CapturingApp {
+    sink: Once<Box<dyn ApplicationSink>>,
     received_tx: flume::Sender<(Eid, Bytes)>,
 }
 
-impl TestApp {
+impl CapturingApp {
     fn new() -> (Arc<Self>, flume::Receiver<(Eid, Bytes)>) {
         let (tx, rx) = flume::bounded(16);
         (
             Arc::new(Self {
-                sink: hardy_async::sync::spin::Once::new(),
+                sink: Once::new(),
                 received_tx: tx,
             }),
             rx,
@@ -129,8 +146,8 @@ impl TestApp {
 }
 
 #[async_trait]
-impl services::Application for TestApp {
-    async fn on_register(&self, _source: &Eid, sink: Box<dyn services::ApplicationSink>) {
+impl Application for CapturingApp {
+    async fn on_register(&self, _source: &Eid, sink: Box<dyn ApplicationSink>) {
         self.sink.call_once(|| sink);
     }
 
@@ -139,10 +156,10 @@ impl services::Application for TestApp {
     async fn on_deliver(
         &self,
         bundle_id: &Id,
-        _expiry: time::OffsetDateTime,
+        _expiry: OffsetDateTime,
         _ack_requested: bool,
         total_len: u64,
-        stream: &mut dyn Receiver<Segment>,
+        stream: &mut dyn stream::Receiver<Segment>,
     ) -> services::Result<()> {
         let payload = buffer_stream(stream, total_len).await?;
         self.received_tx
@@ -154,9 +171,9 @@ impl services::Application for TestApp {
         &self,
         _bundle_id: &Id,
         _from: &Eid,
-        _kind: services::StatusNotify,
+        _kind: StatusNotify,
         _reason: ReasonCode,
-        _timestamp: Option<time::OffsetDateTime>,
+        _timestamp: Option<OffsetDateTime>,
     ) {
     }
 }
@@ -166,20 +183,18 @@ impl services::Application for TestApp {
 // ---------------------------------------------------------------------------
 
 struct EchoService {
-    sink: hardy_async::sync::spin::Once<Box<dyn services::ServiceSink>>,
+    sink: Once<Box<dyn ServiceSink>>,
 }
 
 impl EchoService {
     fn new() -> Arc<Self> {
-        Arc::new(Self {
-            sink: hardy_async::sync::spin::Once::new(),
-        })
+        Arc::new(Self { sink: Once::new() })
     }
 }
 
 #[async_trait]
-impl services::Service for EchoService {
-    async fn on_register(&self, _endpoint: &Eid, sink: Box<dyn services::ServiceSink>) {
+impl Service for EchoService {
+    async fn on_register(&self, _endpoint: &Eid, sink: Box<dyn ServiceSink>) {
         self.sink.call_once(|| sink);
     }
 
@@ -188,9 +203,9 @@ impl services::Service for EchoService {
     async fn on_deliver(
         &self,
         _bundle_id: &Id,
-        _expiry: time::OffsetDateTime,
+        _expiry: OffsetDateTime,
         total_len: u64,
-        stream: &mut dyn Receiver<Segment>,
+        stream: &mut dyn stream::Receiver<Segment>,
     ) -> services::Result<()> {
         let data = buffer_stream(stream, total_len).await?;
         let Some(sink) = self.sink.get() else {
@@ -222,9 +237,9 @@ impl services::Service for EchoService {
         &self,
         _bundle_id: &Id,
         _from: &Eid,
-        _kind: services::StatusNotify,
+        _kind: StatusNotify,
         _reason: ReasonCode,
-        _timestamp: Option<time::OffsetDateTime>,
+        _timestamp: Option<OffsetDateTime>,
     ) {
     }
 }
@@ -234,16 +249,16 @@ impl services::Service for EchoService {
 // ---------------------------------------------------------------------------
 
 struct TimedCla {
-    sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
-    arrival_tx: flume::Sender<tokio::time::Instant>,
+    sink: Once<Box<dyn Sink>>,
+    arrival_tx: flume::Sender<Instant>,
 }
 
 impl TimedCla {
-    fn new() -> (Arc<Self>, flume::Receiver<tokio::time::Instant>) {
+    fn new() -> (Arc<Self>, flume::Receiver<Instant>) {
         let (tx, rx) = flume::bounded(4096);
         (
             Arc::new(Self {
-                sink: hardy_async::sync::spin::Once::new(),
+                sink: Once::new(),
                 arrival_tx: tx,
             }),
             rx,
@@ -252,10 +267,10 @@ impl TimedCla {
 }
 
 #[async_trait]
-impl cla::Cla for TimedCla {
+impl Cla for TimedCla {
     async fn on_register(
         &self,
-        sink: Box<dyn cla::Sink>,
+        sink: Box<dyn Sink>,
         _node_ids: &[NodeId],
         _max_bundle_size: Option<NonZeroU64>,
     ) {
@@ -267,13 +282,13 @@ impl cla::Cla for TimedCla {
     async fn forward(
         &self,
         _lane: Option<u32>,
-        _cla_addr: &cla::ClaAddress,
+        _cla_addr: &ClaAddress,
         _bundle_id: &Id,
         _total_len: u64,
-        _stream: &mut dyn Receiver<cla::Segment>,
-    ) -> cla::Result<cla::ForwardBundleResult> {
-        let _ = self.arrival_tx.send(tokio::time::Instant::now());
-        Ok(cla::ForwardBundleResult::Sent)
+        _stream: &mut dyn stream::Receiver<Segment>,
+    ) -> cla::Result<ForwardBundleResult> {
+        let _ = self.arrival_tx.send(Instant::now());
+        Ok(ForwardBundleResult::Sent)
     }
 }
 
@@ -282,10 +297,8 @@ impl cla::Cla for TimedCla {
 // ---------------------------------------------------------------------------
 
 fn print_system_info() {
-    use std::fs;
-
     // CPU model
-    if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo")
+    if let Ok(cpuinfo) = read_to_string("/proc/cpuinfo")
         && let Some(model) = cpuinfo
             .lines()
             .find(|l| l.starts_with("model name"))
@@ -299,7 +312,7 @@ fn print_system_info() {
     eprintln!("Cores: {cores}");
 
     // Total RAM
-    if let Ok(meminfo) = fs::read_to_string("/proc/meminfo")
+    if let Ok(meminfo) = read_to_string("/proc/meminfo")
         && let Some(total) = meminfo
             .lines()
             .find(|l| l.starts_with("MemTotal"))
@@ -310,7 +323,7 @@ fn print_system_info() {
     }
 
     // OS
-    if let Ok(release) = fs::read_to_string("/etc/os-release")
+    if let Ok(release) = read_to_string("/etc/os-release")
         && let Some(pretty) = release
             .lines()
             .find(|l| l.starts_with("PRETTY_NAME"))
@@ -319,11 +332,11 @@ fn print_system_info() {
         eprintln!("OS: {}", pretty.trim_matches('"'));
     }
 
-    eprintln!("Arch: {}", env::consts::ARCH);
+    eprintln!("Arch: {}", ARCH);
 
     // Tokio runtime config (from the #[tokio::test] attribute)
-    let rt_metrics = tokio::runtime::Handle::current().metrics();
-    eprintln!("Tokio workers: {}", rt_metrics.num_workers());
+    let runtime_metrics = Handle::current().metrics();
+    eprintln!("Tokio workers: {}", runtime_metrics.num_workers());
     eprintln!(
         "Profile: {}",
         if cfg!(debug_assertions) {
@@ -334,9 +347,7 @@ fn print_system_info() {
     );
     eprintln!(
         "Date: {}",
-        time::OffsetDateTime::now_utc()
-            .format(&time::format_description::well_known::Rfc3339)
-            .unwrap()
+        OffsetDateTime::now_utc().format(&Rfc3339).unwrap()
     );
 }
 
@@ -365,16 +376,11 @@ async fn app_to_cla_routing() {
 
     // Register CLA and add a peer for the remote node (ipn:0.2)
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
 
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -387,19 +393,19 @@ async fn app_to_cla_routing() {
         .unwrap();
 
     // Register an application to send from
-    let (app, _app_rx) = TestApp::new();
+    let (app, _app_rx) = CapturingApp::new();
     let source_eid = bpa
-        .register_application(Service::Ipn(42), app.clone())
+        .register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
 
     // Send a bundle to the remote node
-    let dest: Eid = "ipn:0.2.99".parse().unwrap();
+    let destination: Eid = "ipn:0.2.99".parse().unwrap();
     app.sink
         .get()
         .unwrap()
         .send(
-            dest.clone(),
+            destination.clone(),
             Bytes::from_static(b"Hello remote"),
             Duration::from_secs(3600),
             None,
@@ -409,13 +415,10 @@ async fn app_to_cla_routing() {
 
     // The CLA should forward the bundle
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for forwarded bundle")
-    .expect("Channel closed");
+    let forwarded = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for forwarded bundle")
+        .expect("Channel closed");
 
     // Parse and verify the forwarded bundle (structural — no keys).
     let Parsed {
@@ -424,7 +427,7 @@ async fn app_to_cla_routing() {
     } = parse(forwarded).expect("Failed to parse forwarded bundle");
 
     assert_eq!(parsed_bundle.primary.id.source, source_eid);
-    assert_eq!(parsed_bundle.primary.destination, dest);
+    assert_eq!(parsed_bundle.primary.destination, destination);
 
     bpa.shutdown().await;
 }
@@ -445,15 +448,10 @@ async fn deferred_removal_applied_at_egress() {
     bpa.start(false).await;
 
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -469,14 +467,14 @@ async fn deferred_removal_applied_at_egress() {
     // 999, block 2) flagged delete_block_on_failure, inserted between the
     // primary and the payload.
     let source: Eid = "ipn:0.9.1".parse().unwrap();
-    let dest: Eid = "ipn:0.2.99".parse().unwrap();
-    let base = build_bundle(&source, &dest, b"payload");
+    let destination: Eid = "ipn:0.2.99".parse().unwrap();
+    let base = build_bundle(&source, &destination, b"payload");
     let unknown = emit_array(Some(5), |a| {
         a.emit(&999u64); // unrecognised block type
         a.emit(&2u64); // block number
         a.emit(&0x10u64); // flags: delete_block_on_failure
         a.emit(&0u64); // CRC type: none
-        a.emit(&hardy_cbor::encode::Bytes(&[0xDE, 0xAD]));
+        a.emit(&CborBytes(&[0xDE, 0xAD]));
     });
     assert_eq!(base[0], 0x9F, "bundle is an indefinite array");
     let (_, primary_len) = skip_value(&base[1..], 16).expect("skip primary");
@@ -488,9 +486,12 @@ async fn deferred_removal_applied_at_egress() {
     let inbound = Bytes::from(modified);
 
     // The crafted bundle really carries the unrecognised block as it arrives.
-    let Parsed { bundle: pre, .. } = parse(inbound.clone()).expect("crafted bundle parses");
+    let Parsed {
+        bundle: crafted, ..
+    } = parse(inbound.clone()).expect("crafted bundle parses");
     assert!(
-        pre.blocks
+        crafted
+            .blocks
             .values()
             .any(|b| b.block_type == Type::Unrecognised(999)),
         "the unknown block is present as ingressed"
@@ -503,26 +504,26 @@ async fn deferred_removal_applied_at_egress() {
             .dispatch(None, None, &mut inbound.clone())
             .await
             .unwrap(),
-        cla::Acceptance::Accepted,
+        Acceptance::Accepted,
         "an unknown deletable block is accepted, not refused"
     );
 
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("timeout waiting for the forwarded bundle")
-    .expect("channel closed");
+    let forwarded = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("timeout waiting for the forwarded bundle")
+        .expect("channel closed");
 
-    let Parsed { bundle: fwd, .. } = parse(forwarded).expect("forwarded bundle parses");
+    let Parsed {
+        bundle: forwarded, ..
+    } = parse(forwarded).expect("forwarded bundle parses");
     assert!(
-        fwd.blocks
+        forwarded
+            .blocks
             .values()
             .all(|b| b.block_type != Type::Unrecognised(999)),
         "the deferred removal is applied at the egress door"
     );
-    assert!(fwd.blocks.contains_key(&1), "the payload survives");
+    assert!(forwarded.blocks.contains_key(&1), "the payload survives");
 
     bpa.shutdown().await;
 }
@@ -530,7 +531,7 @@ async fn deferred_removal_applied_at_egress() {
 // A low-level (raw-bundle) service that captures each delivered bundle's
 // wire bytes.
 struct CapturingService {
-    sink: hardy_async::sync::spin::Once<Box<dyn services::ServiceSink>>,
+    sink: Once<Box<dyn ServiceSink>>,
     delivered_tx: flume::Sender<Bytes>,
 }
 
@@ -539,7 +540,7 @@ impl CapturingService {
         let (delivered_tx, rx) = flume::unbounded();
         (
             Arc::new(Self {
-                sink: hardy_async::sync::spin::Once::new(),
+                sink: Once::new(),
                 delivered_tx,
             }),
             rx,
@@ -548,17 +549,17 @@ impl CapturingService {
 }
 
 #[async_trait]
-impl services::Service for CapturingService {
-    async fn on_register(&self, _endpoint: &Eid, sink: Box<dyn services::ServiceSink>) {
+impl Service for CapturingService {
+    async fn on_register(&self, _endpoint: &Eid, sink: Box<dyn ServiceSink>) {
         self.sink.call_once(|| sink);
     }
     async fn on_unregister(&self) {}
     async fn on_deliver(
         &self,
         _bundle_id: &Id,
-        _expiry: time::OffsetDateTime,
+        _expiry: OffsetDateTime,
         total_len: u64,
-        stream: &mut dyn Receiver<Segment>,
+        stream: &mut dyn stream::Receiver<Segment>,
     ) -> services::Result<()> {
         let data = buffer_stream(stream, total_len).await?;
         let _ = self.delivered_tx.send(data);
@@ -568,9 +569,9 @@ impl services::Service for CapturingService {
         &self,
         _bundle_id: &Id,
         _from: &Eid,
-        _kind: services::StatusNotify,
+        _kind: StatusNotify,
         _reason: ReasonCode,
-        _timestamp: Option<time::OffsetDateTime>,
+        _timestamp: Option<OffsetDateTime>,
     ) {
     }
 }
@@ -589,18 +590,16 @@ async fn deferred_removal_applied_at_delivery() {
     let bpa = Bpa::builder().node_ids(node_ids).build().await.unwrap();
     bpa.start(false).await;
 
-    let (svc, delivered_rx) = CapturingService::new();
-    let endpoint = bpa.register_service(Service::Ipn(7), svc).await.unwrap();
+    let (service, delivered_rx) = CapturingService::new();
+    let endpoint = bpa
+        .register_service(ServiceId::Ipn(7), service)
+        .await
+        .unwrap();
 
     let (cla, _forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
 
     // A bundle to the local service, carrying an unrecognised block (type
     // 999, block 2) flagged delete_block_on_failure.
@@ -611,7 +610,7 @@ async fn deferred_removal_applied_at_delivery() {
         a.emit(&2u64);
         a.emit(&0x10u64); // delete_block_on_failure
         a.emit(&0u64);
-        a.emit(&hardy_cbor::encode::Bytes(&[0xDE, 0xAD]));
+        a.emit(&CborBytes(&[0xDE, 0xAD]));
     });
     let (_, primary_len) = skip_value(&base[1..], 16).expect("skip primary");
     let insert = 1 + primary_len;
@@ -628,25 +627,25 @@ async fn deferred_removal_applied_at_delivery() {
             .dispatch(None, None, &mut inbound.clone())
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
-    let delivered = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        delivered_rx.recv_async(),
-    )
-    .await
-    .expect("timeout waiting for the delivered bundle")
-    .expect("channel closed");
+    let delivered = timeout(Duration::from_secs(5), delivered_rx.recv_async())
+        .await
+        .expect("timeout waiting for the delivered bundle")
+        .expect("channel closed");
 
-    let Parsed { bundle: del, .. } = parse(delivered).expect("delivered bundle parses");
+    let Parsed {
+        bundle: delivered, ..
+    } = parse(delivered).expect("delivered bundle parses");
     assert!(
-        del.blocks
+        delivered
+            .blocks
             .values()
             .all(|b| b.block_type != Type::Unrecognised(999)),
         "the deferred removal is applied at the deliver door"
     );
-    assert!(del.blocks.contains_key(&1), "the payload survives");
+    assert!(delivered.blocks.contains_key(&1), "the payload survives");
 
     bpa.shutdown().await;
 }
@@ -660,7 +659,7 @@ fn with_deletable_unknown(base: &Bytes) -> Bytes {
         a.emit(&2u64); // block number
         a.emit(&0x10u64); // flags: delete_block_on_failure
         a.emit(&0u64); // CRC type: none
-        a.emit(&hardy_cbor::encode::Bytes(&[0xDE, 0xAD]));
+        a.emit(&CborBytes(&[0xDE, 0xAD]));
     });
     assert_eq!(base[0], 0x9F, "bundle is an indefinite array");
     let (_, primary_len) = skip_value(&base[1..], 16).expect("skip primary");
@@ -680,8 +679,8 @@ struct ScheduledBlockObserver {
 }
 
 impl Rewriter for ScheduledBlockObserver {
-    fn rewrite(&self, ctx: &mut RewriteContext<'_>) {
-        if ctx
+    fn rewrite(&self, cx: &mut RewriteContext<'_>) {
+        if cx
             .bundle()
             .blocks
             .values()
@@ -691,7 +690,7 @@ impl Rewriter for ScheduledBlockObserver {
         }
         // A refusal is a no-match, never a panic (a panicking filter aborts
         // the node); `assert_insert_survives` catches a refused insert.
-        let _ = ctx.editor().insert(
+        let _ = cx.editor().insert(
             INSERTED,
             BlockFlags::default(),
             CrcType::None,
@@ -750,19 +749,14 @@ async fn deferred_removal_precedes_the_egress_rewriters() {
     bpa.start(false).await;
 
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
     cla.sink
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("peer".as_bytes().into()),
+            ClaAddress::Private("peer".as_bytes().into()),
             &[NodeId::Ipn(IpnNodeId {
                 allocator_id: 0,
                 node_number: 2,
@@ -783,17 +777,14 @@ async fn deferred_removal_precedes_the_egress_rewriters() {
             .dispatch(None, None, &mut inbound.clone())
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("timeout waiting for the forwarded bundle")
-    .expect("channel closed");
+    let forwarded = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("timeout waiting for the forwarded bundle")
+        .expect("channel closed");
 
     assert!(
         !saw_scheduled.load(Ordering::SeqCst),
@@ -833,17 +824,15 @@ async fn deferred_removal_precedes_the_deliver_chain() {
         .unwrap();
     bpa.start(false).await;
 
-    let (svc, delivered_rx) = CapturingService::new();
-    let endpoint = bpa.register_service(Service::Ipn(7), svc).await.unwrap();
+    let (service, delivered_rx) = CapturingService::new();
+    let endpoint = bpa
+        .register_service(ServiceId::Ipn(7), service)
+        .await
+        .unwrap();
     let (cla, _forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
 
     let inbound = with_deletable_unknown(&build_bundle(
         &"ipn:0.9.1".parse().unwrap(),
@@ -857,17 +846,14 @@ async fn deferred_removal_precedes_the_deliver_chain() {
             .dispatch(None, None, &mut inbound.clone())
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // Event-driven wait; the timeout only bounds a regression.
-    let delivered = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        delivered_rx.recv_async(),
-    )
-    .await
-    .expect("timeout waiting for the delivered bundle")
-    .expect("channel closed");
+    let delivered = timeout(Duration::from_secs(5), delivered_rx.recv_async())
+        .await
+        .expect("timeout waiting for the delivered bundle")
+        .expect("channel closed");
 
     assert!(
         !saw_scheduled.load(Ordering::SeqCst),
@@ -897,20 +883,15 @@ async fn echo_round_trip() {
 
     // Register echo service on service number 7
     let echo = EchoService::new();
-    bpa.register_service(Service::Ipn(7), echo).await.unwrap();
+    bpa.register_service(ServiceId::Ipn(7), echo).await.unwrap();
 
     // Register CLA with a peer for the "remote" node (ipn:0.2)
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
 
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -935,20 +916,17 @@ async fn echo_round_trip() {
             .dispatch(Some(&remote_node), None, &mut inbound)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // The echo service should reflect the bundle back:
-    // source=ipn:0.1.7 (echo), dest=ipn:0.2.1 (remote)
+    // source=ipn:0.1.7 (echo), destination=ipn:0.2.1 (remote)
     // BPA routes to CLA peer (ipn:0.2.*)
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for echo reply")
-    .expect("Channel closed");
+    let forwarded = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for echo reply")
+        .expect("Channel closed");
 
     // Parse and verify the echo reply (structural — no keys).
     let Parsed {
@@ -986,22 +964,17 @@ async fn streamed_originate_setup() -> (Bpa, Arc<EchoService>, flume::Receiver<B
     bpa.start(false).await;
 
     // The service only captures its sink here; the test drives the sink itself.
-    let svc = EchoService::new();
-    bpa.register_service(Service::Ipn(7), svc.clone())
+    let service = EchoService::new();
+    bpa.register_service(ServiceId::Ipn(7), service.clone())
         .await
         .unwrap();
 
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
 
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -1013,7 +986,7 @@ async fn streamed_originate_setup() -> (Bpa, Arc<EchoService>, flume::Receiver<B
         .await
         .unwrap();
 
-    (bpa, svc, forwarded_rx, "ipn:0.1.7".parse().unwrap())
+    (bpa, service, forwarded_rx, "ipn:0.1.7".parse().unwrap())
 }
 
 /// A bundle streamed through `ServiceSink::send` in several segments
@@ -1021,15 +994,15 @@ async fn streamed_originate_setup() -> (Bpa, Arc<EchoService>, flume::Receiver<B
 /// the built bundle, and the bundle is forwarded to the CLA peer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn service_streamed_originate_forwards() {
-    let (bpa, svc, forwarded_rx, source_eid) = streamed_originate_setup().await;
+    let (bpa, service, forwarded_rx, source_eid) = streamed_originate_setup().await;
 
-    let dest: Eid = "ipn:0.2.1".parse().unwrap();
-    let data = build_bundle(&source_eid, &dest, b"streamed-originate");
+    let destination: Eid = "ipn:0.2.1".parse().unwrap();
+    let data = build_bundle(&source_eid, &destination, b"streamed-originate");
 
     // Split into two Next segments and a Final; the channel is sized to hold
     // them all so the producer side completes before the sink pulls.
     let third = data.len() / 3;
-    let (tx, mut rx) = hardy_async::channel::bounded(4);
+    let (tx, mut rx) = channel::bounded(4);
     tx.send(Segment::Next(data.slice(..third))).await.unwrap();
     tx.send(Segment::Next(data.slice(third..2 * third)))
         .await
@@ -1039,7 +1012,7 @@ async fn service_streamed_originate_forwards() {
         .unwrap();
     drop(tx);
 
-    let id = svc
+    let id = service
         .sink
         .get()
         .unwrap()
@@ -1049,17 +1022,14 @@ async fn service_streamed_originate_forwards() {
     assert_eq!(id.source, source_eid);
 
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for forwarded bundle")
-    .expect("Channel closed");
+    let forwarded = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for forwarded bundle")
+        .expect("Channel closed");
 
     let parsed = parse(forwarded).expect("Failed to parse forwarded bundle");
     assert_eq!(parsed.bundle.primary.id, id);
-    assert_eq!(parsed.bundle.primary.destination, dest);
+    assert_eq!(parsed.bundle.primary.destination, destination);
 
     bpa.shutdown().await;
 }
@@ -1068,32 +1038,26 @@ async fn service_streamed_originate_forwards() {
 /// `StreamCancelled` and nothing enters custody (nothing is forwarded).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn service_streamed_cancel_stores_nothing() {
-    let (bpa, svc, forwarded_rx, source_eid) = streamed_originate_setup().await;
+    let (bpa, service, forwarded_rx, source_eid) = streamed_originate_setup().await;
 
-    let dest: Eid = "ipn:0.2.1".parse().unwrap();
-    let data = build_bundle(&source_eid, &dest, b"cancelled");
+    let destination: Eid = "ipn:0.2.1".parse().unwrap();
+    let data = build_bundle(&source_eid, &destination, b"cancelled");
 
-    let (tx, mut rx) = hardy_async::channel::bounded(4);
+    let (tx, mut rx) = channel::bounded(4);
     tx.send(Segment::Next(data.slice(..data.len() / 2)))
         .await
         .unwrap();
     drop(tx); // no Final — the producer aborts
 
-    let result = svc.sink.get().unwrap().send(&mut rx).await;
-    assert!(matches!(
-        result,
-        Err(hardy_bpa::services::Error::StreamCancelled)
-    ));
+    let result = service.sink.get().unwrap().send(&mut rx).await;
+    assert!(matches!(result, Err(services::Error::StreamCancelled)));
 
     // Nothing was originated: no forward may arrive.
     assert!(
         // Event-driven wait; the timeout only bounds a regression.
-        tokio::time::timeout(
-            tokio::time::Duration::from_millis(500),
-            forwarded_rx.recv_async(),
-        )
-        .await
-        .is_err(),
+        timeout(Duration::from_millis(500), forwarded_rx.recv_async(),)
+            .await
+            .is_err(),
         "cancelled stream must not originate a bundle"
     );
 
@@ -1105,38 +1069,35 @@ async fn service_streamed_cancel_stores_nothing() {
 /// the registration dies, without waiting for the producer's next segment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn service_unregister_cancels_parked_send() {
-    let (bpa, svc, _forwarded_rx, source_eid) = streamed_originate_setup().await;
+    let (bpa, service, _forwarded_rx, source_eid) = streamed_originate_setup().await;
 
-    let dest: Eid = "ipn:0.2.1".parse().unwrap();
-    let data = build_bundle(&source_eid, &dest, b"parked");
+    let destination: Eid = "ipn:0.2.1".parse().unwrap();
+    let data = build_bundle(&source_eid, &destination, b"parked");
 
     // One segment then a stall — the sender stays alive throughout, so only
     // registration teardown can end the stream.
-    let (tx, mut rx) = hardy_async::channel::bounded(2);
-    hardy_async::channel::Sender::send(&tx, Segment::Next(data.slice(..data.len() / 2)))
+    let (tx, mut rx) = channel::bounded(2);
+    tx.send(Segment::Next(data.slice(..data.len() / 2)))
         .await
         .unwrap();
 
     let parked = {
-        let svc = svc.clone();
-        tokio::spawn(async move { svc.sink.get().unwrap().send(&mut rx).await })
+        let service = service.clone();
+        spawn(async move { service.sink.get().unwrap().send(&mut rx).await })
     };
 
     // Let the consumer enter the stream and park on the second pull.
     // Known test-guide deviation (timed quiesce): scheduled for the
     // dedicated pipeline de-flake pass (see bpa/docs/TODO.md).
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    sleep(Duration::from_millis(100)).await;
 
-    svc.sink.get().unwrap().unregister().await;
+    service.sink.get().unwrap().unregister().await;
 
-    let result = tokio::time::timeout(tokio::time::Duration::from_secs(5), parked)
+    let result = timeout(Duration::from_secs(5), parked)
         .await
         .expect("parked send was not woken by unregistration")
         .expect("task panicked");
-    assert!(matches!(
-        result,
-        Err(hardy_bpa::services::Error::StreamCancelled)
-    ));
+    assert!(matches!(result, Err(services::Error::StreamCancelled)));
     drop(tx);
 
     bpa.shutdown().await;
@@ -1146,20 +1107,20 @@ async fn service_unregister_cancels_parked_send() {
 /// is not the registered service endpoint is rejected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn service_streamed_send_rejects_spoofed_source() {
-    let (bpa, svc, _forwarded_rx, _source_eid) = streamed_originate_setup().await;
+    let (bpa, service, _forwarded_rx, _source_eid) = streamed_originate_setup().await;
 
     let spoofed: Eid = "ipn:0.1.99".parse().unwrap();
-    let dest: Eid = "ipn:0.2.1".parse().unwrap();
-    let data = build_bundle(&spoofed, &dest, b"spoofed");
+    let destination: Eid = "ipn:0.2.1".parse().unwrap();
+    let data = build_bundle(&spoofed, &destination, b"spoofed");
 
-    let (tx, mut rx) = hardy_async::channel::bounded(1);
+    let (tx, mut rx) = channel::bounded(1);
     tx.send(Segment::Final(data)).await.unwrap();
     drop(tx);
 
-    let result = svc.sink.get().unwrap().send(&mut rx).await;
+    let result = service.sink.get().unwrap().send(&mut rx).await;
     assert!(matches!(
         result,
-        Err(hardy_bpa::services::Error::InvalidDestination(_))
+        Err(services::Error::InvalidDestination(_))
     ));
 
     bpa.shutdown().await;
@@ -1169,27 +1130,25 @@ async fn service_streamed_send_rejects_spoofed_source() {
 // CLA forwards: origination admitted it.
 #[cfg(feature = "rfc9173")]
 async fn originate_raw_and_forward(
-    svc: &EchoService,
+    service: &EchoService,
     forwarded_rx: &flume::Receiver<Bytes>,
     data: Bytes,
 ) -> Parsed {
-    let (tx, mut rx) = hardy_async::channel::bounded(1);
+    let (tx, mut rx) = channel::bounded(1);
     tx.send(Segment::Final(data)).await.unwrap();
     drop(tx);
-    svc.sink
+    service
+        .sink
         .get()
         .unwrap()
         .send(&mut rx)
         .await
         .expect("origination admits the bundle");
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("timeout waiting for the forwarded bundle")
-    .expect("channel closed");
+    let forwarded = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("timeout waiting for the forwarded bundle")
+        .expect("channel closed");
     parse(forwarded).expect("the forwarded bundle parses")
 }
 
@@ -1199,7 +1158,7 @@ async fn originate_raw_and_forward(
 #[cfg(feature = "rfc9173")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn service_streamed_send_accepts_an_undecryptable_hop_count() {
-    let (bpa, svc, forwarded_rx, source_eid) = streamed_originate_setup().await;
+    let (bpa, service, forwarded_rx, source_eid) = streamed_originate_setup().await;
 
     // Immaterial key value: generated per the no-literal-keys rule.
     let mut key_bytes = vec![0u8; 32];
@@ -1241,7 +1200,7 @@ async fn service_streamed_send_accepts_an_undecryptable_hop_count() {
     ))
     .unwrap();
 
-    let out = originate_raw_and_forward(&svc, &forwarded_rx, encrypted.data.clone()).await;
+    let out = originate_raw_and_forward(&service, &forwarded_rx, encrypted.data.clone()).await;
     let before = &encrypted.bundle.blocks[&hop_count];
     let after = out
         .bundle
@@ -1277,21 +1236,16 @@ async fn local_delivery() {
     bpa.start(false).await;
 
     // Register an application on service number 42
-    let (app, app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    let (app, app_rx) = CapturingApp::new();
+    bpa.register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
 
     // Register CLA (needed for dispatch)
     let (cla, _forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
 
     // Build an inbound bundle addressed to our local application
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
@@ -1306,13 +1260,13 @@ async fn local_delivery() {
             .dispatch(None, None, &mut inbound)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // Application should receive the payload
     let (source, payload) =
         // Event-driven wait; the timeout only bounds a regression.
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), app_rx.recv_async())
+        timeout(Duration::from_secs(5), app_rx.recv_async())
             .await
             .expect("Timeout waiting for local delivery")
             .expect("Channel closed");
@@ -1354,16 +1308,16 @@ fn splice_unrecognised_bcb(data: &[u8]) -> Bytes {
         a.emit(&2u64); // block number
         a.emit(&0x03u64); // flags: must_replicate | report_on_failure
         a.emit(&0u64); // CRC type: none
-        a.emit(&hardy_cbor::encode::Bytes(&asb));
+        a.emit(&CborBytes(&asb));
     });
 
     assert_eq!(data[0], 0x9F, "Bundle should start with indefinite array");
     let (_, primary_len) = skip_value(&data[1..], 16).expect("Should skip primary block");
-    let insert_pos = 1 + primary_len;
+    let insert = 1 + primary_len;
     let mut modified = Vec::with_capacity(data.len() + bcb_block.len());
-    modified.extend_from_slice(&data[..insert_pos]);
+    modified.extend_from_slice(&data[..insert]);
     modified.extend_from_slice(&bcb_block);
-    modified.extend_from_slice(&data[insert_pos..]);
+    modified.extend_from_slice(&data[insert..]);
     modified.into()
 }
 
@@ -1375,8 +1329,6 @@ fn splice_unrecognised_bcb(data: &[u8]) -> Bytes {
 // decrypted at delivery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reception_report_carries_unknown_security_operation() {
-    use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
-
     let node_id = IpnNodeId {
         allocator_id: 0,
         node_number: 1,
@@ -1395,15 +1347,10 @@ async fn reception_report_carries_unknown_security_operation() {
     // both the forwarded bundle and the reception report (report-to defaults
     // to the source).
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -1417,8 +1364,8 @@ async fn reception_report_carries_unknown_security_operation() {
 
     // Inbound transit bundle requesting a reception report.
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
-    let dest: Eid = "ipn:0.2.99".parse().unwrap();
-    let (_, data) = Builder::new(remote_source.clone(), dest.clone())
+    let destination: Eid = "ipn:0.2.99".parse().unwrap();
+    let (_, data) = Builder::new(remote_source.clone(), destination.clone())
         .with_flags(Flags {
             receipt_report_requested: true,
             ..Default::default()
@@ -1435,7 +1382,7 @@ async fn reception_report_carries_unknown_security_operation() {
             .dispatch(Some(&remote_node), None, &mut inbound)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // Two bundles come back out of the CLA in either order: the reception
@@ -1444,13 +1391,10 @@ async fn reception_report_carries_unknown_security_operation() {
     let mut original = None;
     for _ in 0..2 {
         // Event-driven wait; the timeout only bounds a regression.
-        let forwarded = tokio::time::timeout(
-            tokio::time::Duration::from_secs(5),
-            forwarded_rx.recv_async(),
-        )
-        .await
-        .expect("Timeout waiting for forwarded bundle")
-        .expect("Channel closed");
+        let forwarded = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+            .await
+            .expect("Timeout waiting for forwarded bundle")
+            .expect("Channel closed");
         let parsed = parse(forwarded).expect("Failed to parse forwarded");
         if parsed.bundle.primary.flags.is_admin_record {
             report = Some(parsed);
@@ -1462,7 +1406,7 @@ async fn reception_report_carries_unknown_security_operation() {
     // The original is forwarded intact, BCB and all (an operation we cannot
     // understand is left for a downstream security acceptor).
     let original = original.expect("Original bundle should be forwarded");
-    assert_eq!(original.bundle.primary.destination, dest);
+    assert_eq!(original.bundle.primary.destination, destination);
     assert!(
         original
             .bundle
@@ -1482,7 +1426,7 @@ async fn reception_report_carries_unknown_security_operation() {
         .expect("Report has a payload block")
         .payload(&report.data)
         .expect("Report payload in bundle");
-    let record = hardy_cbor::decode::parse::<AdministrativeRecord>(body)
+    let record = cbor_parse::<AdministrativeRecord>(body)
         .expect("Report payload is an administrative record");
     let AdministrativeRecord::BundleStatusReport(status) = record;
     assert_eq!(status.reason, ReasonCode::UnknownSecurityOperation);
@@ -1510,20 +1454,15 @@ async fn cla_streamed_ingress_delivers() {
     let bpa = Bpa::builder().node_ids(node_ids).build().await.unwrap();
     bpa.start(false).await;
 
-    let (app, app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    let (app, app_rx) = CapturingApp::new();
+    bpa.register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
 
     let (cla, _forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
 
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
     let local_dest: Eid = "ipn:0.1.42".parse().unwrap();
@@ -1532,17 +1471,15 @@ async fn cla_streamed_ingress_delivers() {
     // Three segments through a bounded channel with a spawned producer, so
     // the pull side is genuinely driving.
     let third = inbound.len() / 3;
-    let (tx, mut rx) = hardy_async::channel::bounded(1);
+    let (tx, mut rx) = channel::bounded(1);
     let segments = vec![
         Segment::Next(inbound.slice(..third)),
         Segment::Next(inbound.slice(third..2 * third)),
         Segment::Final(inbound.slice(2 * third..)),
     ];
-    let producer = tokio::spawn(async move {
+    let producer = spawn(async move {
         for segment in segments {
-            hardy_async::channel::Sender::send(&tx, segment)
-                .await
-                .unwrap();
+            tx.send(segment).await.unwrap();
         }
     });
 
@@ -1553,13 +1490,13 @@ async fn cla_streamed_ingress_delivers() {
             .dispatch(None, None, &mut rx)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
     producer.await.unwrap();
 
     let (source, payload) =
         // Event-driven wait; the timeout only bounds a regression.
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), app_rx.recv_async())
+        timeout(Duration::from_secs(5), app_rx.recv_async())
             .await
             .expect("Timeout waiting for streamed delivery")
             .expect("Channel closed");
@@ -1584,14 +1521,9 @@ async fn cla_unregister_cancels_parked_stream() {
     bpa.start(false).await;
 
     let (cla, _forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
 
     // A producer that sends one segment then stalls — the sender stays
     // alive throughout, so only registration teardown can end the stream.
@@ -1601,31 +1533,31 @@ async fn cla_unregister_cancels_parked_stream() {
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
     let local_dest: Eid = "ipn:0.1.42".parse().unwrap();
     let inbound = build_bundle(&remote_source, &local_dest, b"parked");
-    let (tx, mut rx) = hardy_async::channel::bounded(2);
-    hardy_async::channel::Sender::send(&tx, Segment::Next(inbound.slice(..inbound.len() / 2)))
+    let (tx, mut rx) = channel::bounded(2);
+    tx.send(Segment::Next(inbound.slice(..inbound.len() / 2)))
         .await
         .unwrap();
 
     let parked = {
         let cla = cla.clone();
-        tokio::spawn(async move { cla.sink.get().unwrap().dispatch(None, None, &mut rx).await })
+        spawn(async move { cla.sink.get().unwrap().dispatch(None, None, &mut rx).await })
     };
 
     // Let the consumer enter the stream and park on the second pull.
     // Known test-guide deviation (timed quiesce): scheduled for the
     // dedicated pipeline de-flake pass (see bpa/docs/TODO.md).
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    sleep(Duration::from_millis(100)).await;
 
     cla.sink.get().unwrap().unregister().await;
 
     // The parked pull must fail promptly — the assertion is event-driven;
     // the timeout only bounds a regression. The teardown is reported as the
     // dead registration, not a per-bundle refusal.
-    let result = tokio::time::timeout(tokio::time::Duration::from_secs(5), parked)
+    let result = timeout(Duration::from_secs(5), parked)
         .await
         .expect("parked stream was not woken by unregistration")
         .expect("task panicked");
-    assert!(matches!(result, Err(hardy_bpa::cla::Error::Disconnected)));
+    assert!(matches!(result, Err(cla::Error::Disconnected)));
     drop(tx);
 
     bpa.shutdown().await;
@@ -1645,38 +1577,33 @@ async fn cla_streamed_ingress_truncation_is_refused() {
     let bpa = Bpa::builder().node_ids(node_ids).build().await.unwrap();
     bpa.start(false).await;
 
-    let (app, app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    let (app, app_rx) = CapturingApp::new();
+    bpa.register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
 
     let (cla, _forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
 
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
     let local_dest: Eid = "ipn:0.1.42".parse().unwrap();
     let inbound = build_bundle(&remote_source, &local_dest, b"truncated");
 
-    let (tx, mut rx) = hardy_async::channel::bounded(4);
-    hardy_async::channel::Sender::send(&tx, Segment::Next(inbound.slice(..inbound.len() / 2)))
+    let (tx, mut rx) = channel::bounded(4);
+    tx.send(Segment::Next(inbound.slice(..inbound.len() / 2)))
         .await
         .unwrap();
     drop(tx); // no Final
 
     let result = cla.sink.get().unwrap().dispatch(None, None, &mut rx).await;
-    assert!(matches!(result, Ok(cla::Acceptance::Refused)));
+    assert!(matches!(result, Ok(Acceptance::Refused)));
 
     // Known test-guide deviation (quiet-window absence assert):
     // scheduled for the dedicated pipeline de-flake pass (see bpa/docs/TODO.md).
     assert!(
-        tokio::time::timeout(tokio::time::Duration::from_millis(500), app_rx.recv_async())
+        timeout(Duration::from_millis(500), app_rx.recv_async())
             .await
             .is_err(),
         "truncated stream must not deliver"
@@ -1689,7 +1616,7 @@ async fn cla_streamed_ingress_truncation_is_refused() {
 // transfer tests: the BPA, the application's delivery receiver, and the CLA.
 async fn abandoned_transfer_setup() -> (
     Bpa,
-    Arc<TestApp>,
+    Arc<CapturingApp>,
     flume::Receiver<(Eid, Bytes)>,
     Arc<PipelineCla>,
 ) {
@@ -1702,32 +1629,25 @@ async fn abandoned_transfer_setup() -> (
     let bpa = Bpa::builder().node_ids(node_ids).build().await.unwrap();
     bpa.start(false).await;
 
-    let (app, app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    let (app, app_rx) = CapturingApp::new();
+    bpa.register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
 
     let (cla, _forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
 
     (bpa, app, app_rx, cla)
 }
 
 // Sends `segments` (no `Final` among them), drops the producer, and returns
 // the sink's verdict.
-async fn dispatch_abandoned(cla: &PipelineCla, segments: Vec<Segment>) -> cla::Acceptance {
-    let (tx, mut rx) = hardy_async::channel::bounded(segments.len());
+async fn dispatch_abandoned(cla: &PipelineCla, segments: Vec<Segment>) -> Acceptance {
+    let (tx, mut rx) = channel::bounded(segments.len());
     for segment in segments {
-        hardy_async::channel::Sender::send(&tx, segment)
-            .await
-            .unwrap();
+        tx.send(segment).await.unwrap();
     }
     drop(tx); // no Final
 
@@ -1752,7 +1672,7 @@ async fn cla_complete_at_head_without_final_is_refused() {
 
     assert_eq!(
         dispatch_abandoned(&cla, vec![Segment::Next(inbound)]).await,
-        cla::Acceptance::Refused
+        Acceptance::Refused
     );
 
     // The completed shutdown is the barrier proving nothing was delivered.
@@ -1778,7 +1698,7 @@ async fn cla_segmented_without_final_is_refused() {
         .collect();
     assert_eq!(
         dispatch_abandoned(&cla, segments).await,
-        cla::Acceptance::Refused
+        Acceptance::Refused
     );
 
     // The completed shutdown is the barrier proving nothing was delivered.
@@ -1795,7 +1715,7 @@ async fn cla_segmented_without_final_is_refused() {
 // A `Receiver` that yields a fixed sequence of segments then reports the
 // producer is gone — mimics a CLA reassembling a transfer into segments.
 struct SegmentReceiver {
-    segments: Mutex<VecDeque<cla::Segment>>,
+    segments: Mutex<VecDeque<Segment>>,
 }
 
 impl SegmentReceiver {
@@ -1803,16 +1723,16 @@ impl SegmentReceiver {
     // which is `Final`.
     fn new(data: &[u8], chunk: usize) -> Self {
         let mut segments = VecDeque::new();
-        let mut off = 0;
-        while off < data.len() {
-            let end = (off + chunk).min(data.len());
-            let piece = Bytes::copy_from_slice(&data[off..end]);
+        let mut offset = 0;
+        while offset < data.len() {
+            let end = (offset + chunk).min(data.len());
+            let piece = Bytes::copy_from_slice(&data[offset..end]);
             segments.push_back(if end == data.len() {
-                cla::Segment::Final(piece)
+                Segment::Final(piece)
             } else {
-                cla::Segment::Next(piece)
+                Segment::Next(piece)
             });
-            off = end;
+            offset = end;
         }
         Self {
             segments: Mutex::new(segments),
@@ -1827,13 +1747,9 @@ impl SegmentReceiver {
 }
 
 #[async_trait]
-impl Receiver<cla::Segment> for SegmentReceiver {
-    async fn recv(&mut self) -> Result<cla::Segment, hardy_bpa::stream::RecvError> {
-        self.segments
-            .lock()
-            .unwrap()
-            .pop_front()
-            .ok_or(hardy_bpa::stream::RecvError)
+impl stream::Receiver<Segment> for SegmentReceiver {
+    async fn recv(&mut self) -> Result<Segment, RecvError> {
+        self.segments.lock().unwrap().pop_front().ok_or(RecvError)
     }
 }
 
@@ -1842,7 +1758,7 @@ impl Receiver<cla::Segment> for SegmentReceiver {
 // consumer that returns while this source is parked provably did not wait
 // for the payload.
 struct ParkedReceiver {
-    segments: VecDeque<cla::Segment>,
+    segments: VecDeque<Segment>,
 }
 
 impl ParkedReceiver {
@@ -1853,18 +1769,18 @@ impl ParkedReceiver {
             segments: data
                 .chunks(chunk)
                 .take(count)
-                .map(|c| cla::Segment::Next(Bytes::copy_from_slice(c)))
+                .map(|c| Segment::Next(Bytes::copy_from_slice(c)))
                 .collect(),
         }
     }
 }
 
 #[async_trait]
-impl Receiver<cla::Segment> for ParkedReceiver {
-    async fn recv(&mut self) -> Result<cla::Segment, hardy_bpa::stream::RecvError> {
+impl stream::Receiver<Segment> for ParkedReceiver {
+    async fn recv(&mut self) -> Result<Segment, RecvError> {
         match self.segments.pop_front() {
-            Some(seg) => Ok(seg),
-            None => futures::future::pending().await,
+            Some(segment) => Ok(segment),
+            None => pending().await,
         }
     }
 }
@@ -1881,20 +1797,15 @@ async fn segmented_payload_local_delivery() {
     let bpa = Bpa::builder().node_ids(node_ids).build().await.unwrap();
     bpa.start(false).await;
 
-    let (app, app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    let (app, app_rx) = CapturingApp::new();
+    bpa.register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
 
     let (cla, _forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
 
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
     let local_dest: Eid = "ipn:0.1.42".parse().unwrap();
@@ -1910,12 +1821,12 @@ async fn segmented_payload_local_delivery() {
             .dispatch(None, None, &mut stream)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     let (source, delivered) =
         // Event-driven wait; the timeout only bounds a regression.
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), app_rx.recv_async())
+        timeout(Duration::from_secs(5), app_rx.recv_async())
             .await
             .expect("Timeout waiting for streamed local delivery")
             .expect("Channel closed");
@@ -1944,20 +1855,15 @@ async fn duplicate_arrival_never_awaits_the_payload() {
     let bpa = Bpa::builder().node_ids(node_ids).build().await.unwrap();
     bpa.start(false).await;
 
-    let (app, app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    let (app, app_rx) = CapturingApp::new();
+    bpa.register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
 
     let (cla, _forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
 
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
     let local_dest: Eid = "ipn:0.1.42".parse().unwrap();
@@ -1975,10 +1881,10 @@ async fn duplicate_arrival_never_awaits_the_payload() {
             .dispatch(None, None, &mut stream)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
     // Event-driven wait; the timeout only bounds a regression.
-    tokio::time::timeout(tokio::time::Duration::from_secs(5), app_rx.recv_async())
+    timeout(Duration::from_secs(5), app_rx.recv_async())
         .await
         .expect("Timeout waiting for first delivery")
         .expect("Channel closed");
@@ -1988,8 +1894,8 @@ async fn duplicate_arrival_never_awaits_the_payload() {
     // The timeout only bounds a regression: a door that waits for the
     // payload parks forever.
     let mut replay = ParkedReceiver::new(&inbound, 1000, 3);
-    let acceptance = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
+    let acceptance = timeout(
+        Duration::from_secs(5),
         cla.sink.get().unwrap().dispatch(None, None, &mut replay),
     )
     .await
@@ -1997,7 +1903,7 @@ async fn duplicate_arrival_never_awaits_the_payload() {
     .unwrap();
     assert_eq!(
         acceptance,
-        cla::Acceptance::Accepted,
+        Acceptance::Accepted,
         "a committed duplicate is acked so the peer stops resending"
     );
 
@@ -2009,7 +1915,7 @@ async fn duplicate_arrival_never_awaits_the_payload() {
 // A bundle whose creation time + lifetime is already in the past — expired on
 // arrival. Sent in segments, its payload streams as `Partial`.
 fn build_expired_bundle(source: &Eid, destination: &Eid, payload: &[u8]) -> Bytes {
-    let past = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let past = OffsetDateTime::now_utc() - Duration::from_secs(3600);
     let timestamp = CreationTimestamp::from_parts(Some(DtnTime::saturating_from(past)), 1);
     let (_, data) = Builder::new(source.clone(), destination.clone())
         .with_lifetime(Duration::from_secs(60))
@@ -2048,20 +1954,15 @@ async fn segmented_gate_drops_before_draining_payload() {
     let bpa = Bpa::builder().node_ids(node_ids).build().await.unwrap();
     bpa.start(false).await;
 
-    let (app, app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    let (app, app_rx) = CapturingApp::new();
+    bpa.register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
 
     let (cla, _forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
     let sink = || cla.sink.get().unwrap();
 
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
@@ -2073,7 +1974,7 @@ async fn segmented_gate_drops_before_draining_payload() {
     let mut stream = SegmentReceiver::new(&expired, 1000);
     assert_eq!(
         sink().dispatch(None, None, &mut stream).await.unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
     assert!(
         stream.remaining() > 0,
@@ -2085,7 +1986,7 @@ async fn segmented_gate_drops_before_draining_payload() {
     let mut stream = SegmentReceiver::new(&hopped, 1000);
     assert_eq!(
         sink().dispatch(None, None, &mut stream).await.unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
     assert!(
         stream.remaining() > 0,
@@ -2099,7 +2000,7 @@ async fn segmented_gate_drops_before_draining_payload() {
     let mut stream = SegmentReceiver::new(&valid, 1000);
     assert_eq!(
         sink().dispatch(None, None, &mut stream).await.unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
     assert_eq!(
         stream.remaining(),
@@ -2109,7 +2010,7 @@ async fn segmented_gate_drops_before_draining_payload() {
 
     let (_src, delivered) =
         // Event-driven wait; the timeout only bounds a regression.
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), app_rx.recv_async())
+        timeout(Duration::from_secs(5), app_rx.recv_async())
             .await
             .expect("Timeout waiting for the valid control bundle")
             .expect("Channel closed");
@@ -2130,8 +2031,6 @@ async fn segmented_gate_drops_before_draining_payload() {
 // two gate branches fails both halves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gate_reports_hop_exhaustion_but_not_expiry() {
-    use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
-
     let node_id = IpnNodeId {
         allocator_id: 0,
         node_number: 1,
@@ -2148,15 +2047,10 @@ async fn gate_reports_hop_exhaustion_but_not_expiry() {
     // A CLA with a peer for the remote node — the route for the reports
     // (report-to defaults to the source).
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -2169,7 +2063,7 @@ async fn gate_reports_hop_exhaustion_but_not_expiry() {
         .unwrap();
 
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
-    let dest: Eid = "ipn:0.2.99".parse().unwrap();
+    let destination: Eid = "ipn:0.2.99".parse().unwrap();
     let report_flags = Flags {
         receipt_report_requested: true,
         delete_report_requested: true,
@@ -2177,7 +2071,7 @@ async fn gate_reports_hop_exhaustion_but_not_expiry() {
     };
 
     // Hop-exhausted, report-requesting transit bundle.
-    let (_, data) = Builder::new(remote_source.clone(), dest.clone())
+    let (_, data) = Builder::new(remote_source.clone(), destination.clone())
         .with_flags(report_flags.clone())
         .with_hop_count(&HopInfo {
             limit: NonZeroU8::new(1).unwrap(),
@@ -2194,19 +2088,16 @@ async fn gate_reports_hop_exhaustion_but_not_expiry() {
             .dispatch(Some(&remote_node), None, &mut inbound)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // The single combined status report comes out of the CLA — reception and
     // deletion asserted in one record; the bundle itself must not be
     // forwarded. Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for a status report")
-    .expect("Channel closed");
+    let forwarded = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for a status report")
+        .expect("Channel closed");
     let parsed = parse(forwarded).expect("Failed to parse forwarded bundle");
     assert!(
         parsed.bundle.primary.flags.is_admin_record,
@@ -2221,16 +2112,16 @@ async fn gate_reports_hop_exhaustion_but_not_expiry() {
         .payload(&parsed.data)
         .expect("report payload in bundle");
     let AdministrativeRecord::BundleStatusReport(status) =
-        hardy_cbor::decode::parse(body).expect("report payload is an admin record");
+        cbor_parse(body).expect("report payload is an admin record");
     assert_eq!(status.bundle_id.source, remote_source);
     assert!(status.received.is_some(), "reception asserted");
     assert!(status.deleted.is_some(), "deletion asserted");
     assert_eq!(status.reason, ReasonCode::HopLimitExceeded);
 
     // An already-expired arrival with the same report flags: total silence.
-    let past = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let past = OffsetDateTime::now_utc() - Duration::from_secs(3600);
     let timestamp = CreationTimestamp::from_parts(Some(DtnTime::saturating_from(past)), 1);
-    let (_, data) = Builder::new(remote_source.clone(), dest)
+    let (_, data) = Builder::new(remote_source.clone(), destination)
         .with_flags(report_flags)
         .with_lifetime(Duration::from_secs(60))
         .with_payload(Cow::Borrowed(b"opaque".as_slice()))
@@ -2244,7 +2135,7 @@ async fn gate_reports_hop_exhaustion_but_not_expiry() {
             .dispatch(Some(&remote_node), None, &mut inbound)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // The completed shutdown is the barrier proving the absence.
@@ -2263,8 +2154,6 @@ async fn gate_reports_hop_exhaustion_but_not_expiry() {
 // resending.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drain_failure_reports_reception_then_deletion() {
-    use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
-
     let node_id = IpnNodeId {
         allocator_id: 0,
         node_number: 1,
@@ -2281,15 +2170,10 @@ async fn drain_failure_reports_reception_then_deletion() {
     // A CLA with a peer for the remote node — the route for the reports
     // (report-to defaults to the source).
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -2302,14 +2186,14 @@ async fn drain_failure_reports_reception_then_deletion() {
         .unwrap();
 
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
-    let dest: Eid = "ipn:0.2.99".parse().unwrap();
+    let destination: Eid = "ipn:0.2.99".parse().unwrap();
 
     // A bundle fed in CLA-sized chunks: its payload block is incomplete when
     // its header parses, so the bundle takes the `Partial` route and the
     // payload streams through the validating drain. One
     // corrupt byte deep in the payload body fails the payload CRC there —
     // after the header pass admitted the bundle.
-    let (_, data) = Builder::new(remote_source.clone(), dest)
+    let (_, data) = Builder::new(remote_source.clone(), destination)
         .with_flags(Flags {
             receipt_report_requested: true,
             delete_report_requested: true,
@@ -2330,20 +2214,17 @@ async fn drain_failure_reports_reception_then_deletion() {
             .dispatch(Some(&remote_node), None, &mut stream)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted,
+        Acceptance::Accepted,
         "a complete-but-corrupt transfer is accepted and terminated, never refused"
     );
 
     // The single combined status report comes out of the CLA — reception and
     // deletion asserted in one record; the bundle itself must not be
     // forwarded. Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for a status report")
-    .expect("Channel closed");
+    let forwarded = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for a status report")
+        .expect("Channel closed");
     let parsed = parse(forwarded).expect("Failed to parse forwarded bundle");
     assert!(
         parsed.bundle.primary.flags.is_admin_record,
@@ -2358,7 +2239,7 @@ async fn drain_failure_reports_reception_then_deletion() {
         .payload(&parsed.data)
         .expect("report payload in bundle");
     let AdministrativeRecord::BundleStatusReport(status) =
-        hardy_cbor::decode::parse(body).expect("report payload is an admin record");
+        cbor_parse(body).expect("report payload is an admin record");
     assert_eq!(status.bundle_id.source, remote_source);
     assert!(status.received.is_some(), "reception asserted");
     assert!(status.deleted.is_some(), "deletion asserted");
@@ -2381,8 +2262,6 @@ async fn drain_failure_reports_reception_then_deletion() {
 // accepted: the content cannot become valid by resending.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn header_failure_reports_reception_then_deletion() {
-    use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
-
     let node_id = IpnNodeId {
         allocator_id: 0,
         node_number: 1,
@@ -2399,15 +2278,10 @@ async fn header_failure_reports_reception_then_deletion() {
     // A CLA with a peer for the remote node — the route for the reports
     // (report-to defaults to the source).
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -2420,12 +2294,12 @@ async fn header_failure_reports_reception_then_deletion() {
         .unwrap();
 
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
-    let dest: Eid = "ipn:0.2.99".parse().unwrap();
+    let destination: Eid = "ipn:0.2.99".parse().unwrap();
 
     // A report-requesting bundle carrying an unrecognised block (type 999,
     // block 2) flagged delete_bundle_on_failure, spliced between the primary
     // and the payload.
-    let (_, data) = Builder::new(remote_source.clone(), dest)
+    let (_, data) = Builder::new(remote_source.clone(), destination)
         .with_flags(Flags {
             receipt_report_requested: true,
             delete_report_requested: true,
@@ -2439,7 +2313,7 @@ async fn header_failure_reports_reception_then_deletion() {
         a.emit(&2u64); // block number
         a.emit(&0x04u64); // flags: delete_bundle_on_failure
         a.emit(&0u64); // CRC type: none
-        a.emit(&hardy_cbor::encode::Bytes(&[0xDE, 0xAD]));
+        a.emit(&CborBytes(&[0xDE, 0xAD]));
     });
     assert_eq!(data[0], 0x9F, "bundle is an indefinite array");
     let (_, primary_len) = skip_value(&data[1..], 16).expect("skip primary");
@@ -2457,20 +2331,17 @@ async fn header_failure_reports_reception_then_deletion() {
             .dispatch(Some(&remote_node), None, &mut inbound)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted,
+        Acceptance::Accepted,
         "a complete-but-unsupported bundle is accepted and terminated, never refused"
     );
 
     // The single combined status report comes out of the CLA — reception and
     // deletion asserted in one record; the bundle itself must not be
     // forwarded. Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for a status report")
-    .expect("Channel closed");
+    let forwarded = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for a status report")
+        .expect("Channel closed");
     let parsed = parse(forwarded).expect("Failed to parse forwarded bundle");
     assert!(
         parsed.bundle.primary.flags.is_admin_record,
@@ -2485,7 +2356,7 @@ async fn header_failure_reports_reception_then_deletion() {
         .payload(&parsed.data)
         .expect("report payload in bundle");
     let AdministrativeRecord::BundleStatusReport(status) =
-        hardy_cbor::decode::parse(body).expect("report payload is an admin record");
+        cbor_parse(body).expect("report payload is an admin record");
     assert_eq!(status.bundle_id.source, remote_source);
     assert!(status.received.is_some(), "reception asserted");
     assert!(status.deleted.is_some(), "deletion asserted");
@@ -2508,8 +2379,6 @@ async fn header_failure_reports_reception_then_deletion() {
 // never leaving the node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn step4_block_flag_report_survives_delete_bundle() {
-    use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
-
     let node_id = IpnNodeId {
         allocator_id: 0,
         node_number: 1,
@@ -2524,15 +2393,10 @@ async fn step4_block_flag_report_survives_delete_bundle() {
     bpa.start(false).await;
 
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -2545,18 +2409,18 @@ async fn step4_block_flag_report_survives_delete_bundle() {
         .unwrap();
 
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
-    let dest: Eid = "ipn:0.2.99".parse().unwrap();
+    let destination: Eid = "ipn:0.2.99".parse().unwrap();
 
     // No bundle-level report flags; unrecognised block (type 999, block 2)
     // flagged report_on_failure and delete_bundle_on_failure, spliced after
     // the primary.
-    let base = build_bundle(&remote_source, &dest, b"payload");
+    let base = build_bundle(&remote_source, &destination, b"payload");
     let unknown = emit_array(Some(5), |a| {
         a.emit(&999u64); // unrecognised block type
         a.emit(&2u64); // block number
         a.emit(&0x06u64); // flags: report_on_failure | delete_bundle_on_failure
         a.emit(&0u64); // CRC type: none
-        a.emit(&hardy_cbor::encode::Bytes(&[0xDE, 0xAD]));
+        a.emit(&CborBytes(&[0xDE, 0xAD]));
     });
     assert_eq!(base[0], 0x9F, "bundle is an indefinite array");
     let (_, primary_len) = skip_value(&base[1..], 16).expect("skip primary");
@@ -2574,18 +2438,15 @@ async fn step4_block_flag_report_survives_delete_bundle() {
             .dispatch(Some(&remote_node), None, &mut inbound)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted,
+        Acceptance::Accepted,
         "a complete-but-unsupported bundle is accepted and terminated, never refused"
     );
 
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for the block-flag reception report")
-    .expect("Channel closed");
+    let forwarded = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for the block-flag reception report")
+        .expect("Channel closed");
     let parsed = parse(forwarded).expect("Failed to parse forwarded bundle");
     assert!(
         parsed.bundle.primary.flags.is_admin_record,
@@ -2599,7 +2460,7 @@ async fn step4_block_flag_report_survives_delete_bundle() {
         .payload(&parsed.data)
         .expect("report payload in bundle");
     let AdministrativeRecord::BundleStatusReport(status) =
-        hardy_cbor::decode::parse(body).expect("report payload is an admin record");
+        cbor_parse(body).expect("report payload is an admin record");
     assert_eq!(status.bundle_id.source, remote_source);
     assert!(status.received.is_some(), "reception asserted");
     assert!(status.deleted.is_none(), "no deletion report was requested");
@@ -2621,8 +2482,6 @@ async fn step4_block_flag_report_survives_delete_bundle() {
 // record's one reason slot belongs to the reception assertion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reception_only_reject_carries_step4_reason() {
-    use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
-
     let node_id = IpnNodeId {
         allocator_id: 0,
         node_number: 1,
@@ -2637,15 +2496,10 @@ async fn reception_only_reject_carries_step4_reason() {
     bpa.start(false).await;
 
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -2658,12 +2512,12 @@ async fn reception_only_reject_carries_step4_reason() {
         .unwrap();
 
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
-    let dest: Eid = "ipn:0.2.99".parse().unwrap();
+    let destination: Eid = "ipn:0.2.99".parse().unwrap();
 
     // Hop-exhausted, reception-report-only bundle carrying an unrecognised
     // block (type 999, block 3 — the builder's Hop Count block takes 2)
     // flagged report_on_failure.
-    let (_, data) = Builder::new(remote_source.clone(), dest)
+    let (_, data) = Builder::new(remote_source.clone(), destination)
         .with_flags(Flags {
             receipt_report_requested: true,
             ..Default::default()
@@ -2680,7 +2534,7 @@ async fn reception_only_reject_carries_step4_reason() {
         a.emit(&3u64); // block number
         a.emit(&0x02u64); // flags: report_on_failure
         a.emit(&0u64); // CRC type: none
-        a.emit(&hardy_cbor::encode::Bytes(&[0xDE, 0xAD]));
+        a.emit(&CborBytes(&[0xDE, 0xAD]));
     });
     assert_eq!(data[0], 0x9F, "bundle is an indefinite array");
     let (_, primary_len) = skip_value(&data[1..], 16).expect("skip primary");
@@ -2698,19 +2552,16 @@ async fn reception_only_reject_carries_step4_reason() {
             .dispatch(Some(&remote_node), None, &mut inbound)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // One reception-only report: received asserted with the Step-4 reason,
     // no deletion asserted (deletion reports were not requested).
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for a status report")
-    .expect("Channel closed");
+    let forwarded = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for a status report")
+        .expect("Channel closed");
     let parsed = parse(forwarded).expect("Failed to parse forwarded bundle");
     assert!(parsed.bundle.primary.flags.is_admin_record);
     assert_eq!(parsed.bundle.primary.destination, remote_source);
@@ -2722,7 +2573,7 @@ async fn reception_only_reject_carries_step4_reason() {
         .payload(&parsed.data)
         .expect("report payload in bundle");
     let AdministrativeRecord::BundleStatusReport(status) =
-        hardy_cbor::decode::parse(body).expect("report payload is an admin record");
+        cbor_parse(body).expect("report payload is an admin record");
     assert!(status.received.is_some(), "reception asserted");
     assert!(
         status.deleted.is_none(),
@@ -2746,8 +2597,6 @@ async fn reception_only_reject_carries_step4_reason() {
 // itself is forwarded intact, unrecognised block and all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn step4_block_flag_alone_forces_reception_report() {
-    use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
-
     let node_id = IpnNodeId {
         allocator_id: 0,
         node_number: 1,
@@ -2762,15 +2611,10 @@ async fn step4_block_flag_alone_forces_reception_report() {
     bpa.start(false).await;
 
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -2783,17 +2627,17 @@ async fn step4_block_flag_alone_forces_reception_report() {
         .unwrap();
 
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
-    let dest: Eid = "ipn:0.2.99".parse().unwrap();
+    let destination: Eid = "ipn:0.2.99".parse().unwrap();
 
     // No bundle-level report flags at all; unrecognised block (type 999,
     // block 2) flagged report_on_failure, spliced after the primary.
-    let base = build_bundle(&remote_source, &dest, b"payload");
+    let base = build_bundle(&remote_source, &destination, b"payload");
     let unknown = emit_array(Some(5), |a| {
         a.emit(&999u64); // unrecognised block type
         a.emit(&2u64); // block number
         a.emit(&0x02u64); // flags: report_on_failure
         a.emit(&0u64); // CRC type: none
-        a.emit(&hardy_cbor::encode::Bytes(&[0xDE, 0xAD]));
+        a.emit(&CborBytes(&[0xDE, 0xAD]));
     });
     assert_eq!(base[0], 0x9F, "bundle is an indefinite array");
     let (_, primary_len) = skip_value(&base[1..], 16).expect("skip primary");
@@ -2811,7 +2655,7 @@ async fn step4_block_flag_alone_forces_reception_report() {
             .dispatch(Some(&remote_node), None, &mut inbound)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // Two bundles leave the node in either order: the forced reception
@@ -2820,13 +2664,10 @@ async fn step4_block_flag_alone_forces_reception_report() {
     let mut original = None;
     for _ in 0..2 {
         // Event-driven wait; the timeout only bounds a regression.
-        let forwarded = tokio::time::timeout(
-            tokio::time::Duration::from_secs(5),
-            forwarded_rx.recv_async(),
-        )
-        .await
-        .expect("Timeout waiting for a forwarded bundle")
-        .expect("Channel closed");
+        let forwarded = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+            .await
+            .expect("Timeout waiting for a forwarded bundle")
+            .expect("Channel closed");
         let parsed = parse(forwarded).expect("Failed to parse forwarded bundle");
         if parsed.bundle.primary.flags.is_admin_record {
             report = Some(parsed);
@@ -2857,7 +2698,7 @@ async fn step4_block_flag_alone_forces_reception_report() {
         .payload(&report.data)
         .expect("report payload in bundle");
     let AdministrativeRecord::BundleStatusReport(status) =
-        hardy_cbor::decode::parse(body).expect("report payload is an admin record");
+        cbor_parse(body).expect("report payload is an admin record");
     assert!(status.received.is_some(), "reception asserted");
     assert!(status.deleted.is_none(), "nothing was deleted");
     assert_eq!(status.reason, ReasonCode::BlockUnsupported);
@@ -2886,15 +2727,10 @@ async fn step4_forced_report_suppressed_for_null_report_to() {
     bpa.start(false).await;
 
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -2907,9 +2743,9 @@ async fn step4_forced_report_suppressed_for_null_report_to() {
         .unwrap();
 
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
-    let dest: Eid = "ipn:0.2.99".parse().unwrap();
+    let destination: Eid = "ipn:0.2.99".parse().unwrap();
 
-    let (_, data) = Builder::new(remote_source.clone(), dest.clone())
+    let (_, data) = Builder::new(remote_source.clone(), destination.clone())
         .with_report_to("dtn:none".parse().unwrap())
         .with_payload(Cow::Borrowed(b"payload"))
         .build(CreationTimestamp::now())
@@ -2919,7 +2755,7 @@ async fn step4_forced_report_suppressed_for_null_report_to() {
         a.emit(&2u64); // block number
         a.emit(&0x02u64); // flags: report_on_failure
         a.emit(&0u64); // CRC type: none
-        a.emit(&hardy_cbor::encode::Bytes(&[0xDE, 0xAD]));
+        a.emit(&CborBytes(&[0xDE, 0xAD]));
     });
     assert_eq!(data[0], 0x9F, "bundle is an indefinite array");
     let (_, primary_len) = skip_value(&data[1..], 16).expect("skip primary");
@@ -2937,24 +2773,21 @@ async fn step4_forced_report_suppressed_for_null_report_to() {
             .dispatch(Some(&remote_node), None, &mut inbound)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // Only the original leaves the node.
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for the forwarded bundle")
-    .expect("Channel closed");
+    let forwarded = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for the forwarded bundle")
+        .expect("Channel closed");
     let parsed = parse(forwarded).expect("Failed to parse forwarded bundle");
     assert!(
         !parsed.bundle.primary.flags.is_admin_record,
         "no report may be addressed to the null endpoint"
     );
-    assert_eq!(parsed.bundle.primary.destination, dest);
+    assert_eq!(parsed.bundle.primary.destination, destination);
 
     // The completed shutdown is the barrier proving the absence.
     bpa.shutdown().await;
@@ -3001,7 +2834,7 @@ async fn an_abandoned_short_transfer_is_refused_and_unreported() {
         .collect();
     assert_eq!(
         dispatch_abandoned(&cla, segments).await,
-        cla::Acceptance::Refused
+        Acceptance::Refused
     );
 
     // The completed shutdown is the barrier proving the absence.
@@ -3039,7 +2872,7 @@ fn short_bundle() -> Bytes {
 // the route for the reports (report-to defaults to the source).
 async fn short_final_setup() -> (
     Bpa,
-    Arc<TestApp>,
+    Arc<CapturingApp>,
     flume::Receiver<(Eid, Bytes)>,
     Arc<PipelineCla>,
     flume::Receiver<Bytes>,
@@ -3059,19 +2892,14 @@ async fn short_final_setup() -> (
         .await
         .unwrap();
     bpa.start(false).await;
-    let (app, app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    let (app, app_rx) = CapturingApp::new();
+    bpa.register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -3080,7 +2908,7 @@ async fn short_final_setup() -> (
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("peer".as_bytes().into()),
+            ClaAddress::Private("peer".as_bytes().into()),
             from_ref(&remote_node),
         )
         .await
@@ -3100,25 +2928,23 @@ async fn assert_short_final_is_reported(short: Bytes, chunk: Option<usize>) {
 // status report leaves: reception and deletion asserted, the deletion citing
 // `BlockUnintelligible`.
 async fn assert_rejected_with_one_report(stream: &mut SegmentReceiver) {
-    use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
-
     let (bpa, _app, app_rx, cla, forwarded_rx) = short_final_setup().await;
 
     // The timeout only bounds a regression: a `Final` handed to the payload
     // drain after the header pass took it would await an exhausted stream.
-    let result = tokio::time::timeout(
+    let result = timeout(
         Duration::from_secs(5),
         cla.sink.get().unwrap().dispatch(None, None, stream),
     )
     .await
     .expect("a complete transfer must not hang the ingress task");
     assert!(
-        matches!(result, Ok(cla::Acceptance::Accepted)),
+        matches!(result, Ok(Acceptance::Accepted)),
         "an invalid bundle in a complete transfer is accepted and dropped: {result:?}"
     );
 
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+    let forwarded = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
         .await
         .expect("Timeout waiting for the status report")
         .expect("Channel closed");
@@ -3135,7 +2961,7 @@ async fn assert_rejected_with_one_report(stream: &mut SegmentReceiver) {
         .payload(&parsed.data)
         .expect("report payload in bundle");
     let AdministrativeRecord::BundleStatusReport(status) =
-        hardy_cbor::decode::parse(body).expect("report payload is an admin record");
+        cbor_parse(body).expect("report payload is an admin record");
     assert_eq!(status.bundle_id.source, "ipn:0.2.1".parse::<Eid>().unwrap());
     assert!(status.received.is_some(), "reception asserted");
     assert!(status.deleted.is_some(), "deletion asserted");
@@ -3169,8 +2995,8 @@ async fn a_payload_crc_mismatch_is_reported_however_it_arrives() {
 
     let mut stream = SegmentReceiver {
         segments: Mutex::new(VecDeque::from([
-            cla::Segment::Next(bad),
-            cla::Segment::Final(Bytes::new()),
+            Segment::Next(bad),
+            Segment::Final(Bytes::new()),
         ])),
     };
     assert_rejected_with_one_report(&mut stream).await;
@@ -3205,15 +3031,10 @@ async fn ingress_size_cap_refuses_oversized_bundle() {
             .await
             .unwrap();
         bpa.start(false).await;
-        let (cla, _fwd) = PipelineCla::new();
-        bpa.register_cla(
-            "test".to_string(),
-            cla.clone(),
-            None,
-            cla::ClaInit::default(),
-        )
-        .await
-        .unwrap();
+        let (cla, _forwarded_rx) = PipelineCla::new();
+        bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+            .await
+            .unwrap();
         let mut stream = SegmentReceiver::new(&inbound, 1000);
         assert_eq!(
             cla.sink
@@ -3222,7 +3043,7 @@ async fn ingress_size_cap_refuses_oversized_bundle() {
                 .dispatch(None, None, &mut stream)
                 .await
                 .unwrap(),
-            cla::Acceptance::Refused,
+            Acceptance::Refused,
             "header-phase over-cap must be refused"
         );
         bpa.shutdown().await;
@@ -3240,25 +3061,20 @@ async fn ingress_size_cap_refuses_oversized_bundle() {
             .await
             .unwrap();
         bpa.start(false).await;
-        let (cla, _fwd) = PipelineCla::new();
-        bpa.register_cla(
-            "test".to_string(),
-            cla.clone(),
-            None,
-            cla::ClaInit::default(),
-        )
-        .await
-        .unwrap();
+        let (cla, _forwarded_rx) = PipelineCla::new();
+        bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+            .await
+            .unwrap();
         let mut stream = ParkedReceiver::new(&inbound, 1000, 3);
         assert_eq!(
-            tokio::time::timeout(
-                tokio::time::Duration::from_secs(5),
+            timeout(
+                Duration::from_secs(5),
                 cla.sink.get().unwrap().dispatch(None, None, &mut stream)
             )
             .await
             .expect("Timeout: the declared over-cap refusal must not wait for the payload")
             .unwrap(),
-            cla::Acceptance::Refused,
+            Acceptance::Refused,
             "declared over-cap must be refused pre-drain"
         );
         bpa.shutdown().await;
@@ -3281,15 +3097,10 @@ async fn ingress_disposes_of_a_payload_declared_to_u64_max() {
     .unwrap();
     let bpa = Bpa::builder().node_ids(node_ids).build().await.unwrap();
     bpa.start(false).await;
-    let (cla, _fwd) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    let (cla, _forwarded_rx) = PipelineCla::new();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
 
     // A built bundle with its payload block replaced by a CRC-32 payload
     // header (`86 01 01 04 02 5b` + an 8-byte length) whose extent ends at
@@ -3316,14 +3127,14 @@ async fn ingress_disposes_of_a_payload_declared_to_u64_max() {
     // only bounds a regression.
     let mut stream = ParkedReceiver::new(&crafted, crafted.len(), 1);
     assert_eq!(
-        tokio::time::timeout(
-            tokio::time::Duration::from_secs(5),
+        timeout(
+            Duration::from_secs(5),
             cla.sink.get().unwrap().dispatch(None, None, &mut stream)
         )
         .await
         .expect("Timeout: the rejection must not wait for the payload")
         .unwrap(),
-        cla::Acceptance::Accepted,
+        Acceptance::Accepted,
     );
 
     bpa.shutdown().await;
@@ -3348,16 +3159,11 @@ async fn throughput() {
     bpa.start(false).await;
 
     let (cla, arrival_rx) = TimedCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
 
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -3390,10 +3196,10 @@ async fn throughput() {
                 .dispatch(None, None, &mut bundle)
                 .await
                 .unwrap(),
-            cla::Acceptance::Accepted
+            Acceptance::Accepted
         );
         // Event-driven wait; the timeout only bounds a regression.
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), arrival_rx.recv_async())
+        timeout(Duration::from_secs(5), arrival_rx.recv_async())
             .await
             .unwrap_or_else(|_| panic!("Timeout waiting for warmup bundle {i}"))
             .unwrap();
@@ -3401,7 +3207,7 @@ async fn throughput() {
 
     // Measure — serial dispatch+receive to avoid backpressure and duplicate issues.
     // Each bundle is dispatched and received before the next is sent.
-    let start = tokio::time::Instant::now();
+    let start = Instant::now();
     let mut last_arrival = start;
     for (i, mut bundle) in test_bundles.into_iter().enumerate() {
         assert_eq!(
@@ -3411,11 +3217,11 @@ async fn throughput() {
                 .dispatch(None, None, &mut bundle)
                 .await
                 .unwrap(),
-            cla::Acceptance::Accepted
+            Acceptance::Accepted
         );
         last_arrival =
             // Event-driven wait; the timeout only bounds a regression.
-            tokio::time::timeout(tokio::time::Duration::from_secs(5), arrival_rx.recv_async())
+            timeout(Duration::from_secs(5), arrival_rx.recv_async())
                 .await
                 .unwrap_or_else(|_| {
                     panic!("Timeout waiting for throughput bundle {i} (of {count})")
@@ -3455,16 +3261,11 @@ async fn forwarding_latency() {
     bpa.start(false).await;
 
     let (cla, arrival_rx) = TimedCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
 
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -3497,10 +3298,10 @@ async fn forwarding_latency() {
                 .dispatch(None, None, &mut bundle)
                 .await
                 .unwrap(),
-            cla::Acceptance::Accepted
+            Acceptance::Accepted
         );
         // Event-driven wait; the timeout only bounds a regression.
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), arrival_rx.recv_async())
+        timeout(Duration::from_secs(5), arrival_rx.recv_async())
             .await
             .unwrap_or_else(|_| panic!("Timeout waiting for warmup bundle {i}"))
             .unwrap();
@@ -3512,7 +3313,7 @@ async fn forwarding_latency() {
     let mut latencies = Vec::with_capacity(count);
 
     for (i, mut bundle) in test_bundles.into_iter().enumerate() {
-        let dispatched = tokio::time::Instant::now();
+        let dispatched = Instant::now();
         assert_eq!(
             cla.sink
                 .get()
@@ -3520,11 +3321,11 @@ async fn forwarding_latency() {
                 .dispatch(None, None, &mut bundle)
                 .await
                 .unwrap(),
-            cla::Acceptance::Accepted
+            Acceptance::Accepted
         );
         let arrived =
             // Event-driven wait; the timeout only bounds a regression.
-            tokio::time::timeout(tokio::time::Duration::from_secs(5), arrival_rx.recv_async())
+            timeout(Duration::from_secs(5), arrival_rx.recv_async())
                 .await
                 .unwrap_or_else(|_| panic!("Timeout waiting for bundle {i} (of {count})"))
                 .unwrap();
@@ -3560,8 +3361,8 @@ struct ExtentCheckRewriter {
 }
 
 impl Rewriter for ExtentCheckRewriter {
-    fn rewrite(&self, ctx: &mut RewriteContext<'_>) {
-        let reader = ctx.reader();
+    fn rewrite(&self, cx: &mut RewriteContext<'_>) {
+        let reader = cx.reader();
         let mut mismatch = self.mismatch.lock().unwrap();
 
         // The payload extent must index the bytes.
@@ -3576,7 +3377,7 @@ impl Rewriter for ExtentCheckRewriter {
             None => *mismatch = Some("no payload block".to_string()),
         }
 
-        if let Err(e) = ctx.editor().insert(
+        if let Err(e) = cx.editor().insert(
             INSERTED,
             BlockFlags::default(),
             CrcType::None,
@@ -3606,16 +3407,11 @@ async fn egress_filter_sees_consistent_extents() {
 
     // Register CLA and add a peer for the remote node (ipn:0.2)
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
 
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -3630,9 +3426,9 @@ async fn egress_filter_sees_consistent_extents() {
     // Register an application and send a bundle to the remote node — a
     // locally-originated bundle has no Previous Node block, so the per-hop
     // rewrite inserts one after the Rewriter's insert
-    let (app, _app_rx) = TestApp::new();
+    let (app, _app_rx) = CapturingApp::new();
     let source = bpa
-        .register_application(Service::Ipn(42), app.clone())
+        .register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
     app.sink
@@ -3648,13 +3444,10 @@ async fn egress_filter_sees_consistent_extents() {
         .unwrap();
 
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for forwarded bundle")
-    .expect("Channel closed");
+    let forwarded = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for forwarded bundle")
+        .expect("Channel closed");
 
     assert_eq!(
         *mismatch.lock().unwrap(),
@@ -3703,9 +3496,9 @@ async fn egress_filter_sees_consistent_extents() {
 struct KeyingClassifier;
 
 impl Classifier for KeyingClassifier {
-    fn classify(&self, ctx: &ClassifyContext<'_>) -> Verdict<MetadataDelta> {
+    fn classify(&self, cx: &ClassifyContext<'_>) -> Verdict<MetadataDelta> {
         let mut delta = MetadataDelta::default();
-        if let Eid::Ipn { fqnn, .. } = &ctx.bundle().primary.destination
+        if let Eid::Ipn { fqnn, .. } = &cx.bundle().primary.destination
             && fqnn.node_number == 3
         {
             delta.route_key = Some("ipn:0.2.1".parse().unwrap());
@@ -3727,14 +3520,9 @@ async fn classifier_route_key_drives_the_lookup() {
 
     // A peer exists for ipn:0.2 only; ipn:0.3 has no route.
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -3743,14 +3531,14 @@ async fn classifier_route_key_drives_the_lookup() {
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("peer".as_bytes().into()),
+            ClaAddress::Private("peer".as_bytes().into()),
             &[remote_node],
         )
         .await
         .unwrap();
 
-    let (app, _app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    let (app, _app_rx) = CapturingApp::new();
+    bpa.register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
     app.sink
@@ -3766,13 +3554,10 @@ async fn classifier_route_key_drives_the_lookup() {
         .unwrap();
 
     // Event-driven wait; the timeout only bounds a regression.
-    tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for the keyed bundle to forward")
-    .expect("Channel closed");
+    timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for the keyed bundle to forward")
+        .expect("Channel closed");
 
     bpa.shutdown().await;
 }
@@ -3782,9 +3567,9 @@ async fn classifier_route_key_drives_the_lookup() {
 struct LocalKeyingClassifier;
 
 impl Classifier for LocalKeyingClassifier {
-    fn classify(&self, ctx: &ClassifyContext<'_>) -> Verdict<MetadataDelta> {
+    fn classify(&self, cx: &ClassifyContext<'_>) -> Verdict<MetadataDelta> {
         let mut delta = MetadataDelta::default();
-        if ctx.bundle().primary.destination == "ipn:0.1.77".parse().unwrap() {
+        if cx.bundle().primary.destination == "ipn:0.1.77".parse().unwrap() {
             delta.route_key = Some("ipn:0.2.1".parse().unwrap());
         }
         Verdict::Continue(delta)
@@ -3816,14 +3601,9 @@ async fn a_keyed_local_destination_waits_for_its_key_route() {
     bpa.start(false).await;
 
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
 
     // A fresh arrival executes its routing decision before the CLA's
     // dispatch returns, so the bundle has parked once it does: nothing
@@ -3839,7 +3619,7 @@ async fn a_keyed_local_destination_waits_for_its_key_route() {
             .dispatch(None, None, &mut Bytes::from(data))
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // The key's route appears.
@@ -3847,7 +3627,7 @@ async fn a_keyed_local_destination_waits_for_its_key_route() {
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("peer".as_bytes().into()),
+            ClaAddress::Private("peer".as_bytes().into()),
             &[NodeId::Ipn(IpnNodeId {
                 allocator_id: 0,
                 node_number: 2,
@@ -3857,13 +3637,10 @@ async fn a_keyed_local_destination_waits_for_its_key_route() {
         .unwrap();
 
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout: the keyed bundle must wait for its key's route")
-    .expect("Channel closed");
+    let forwarded = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout: the keyed bundle must wait for its key's route")
+        .expect("Channel closed");
     let parsed = parse(forwarded).expect("Failed to parse forwarded bundle");
     assert_eq!(parsed.bundle.primary.id, bundle.primary.id);
 
@@ -3875,7 +3652,7 @@ async fn a_keyed_local_destination_waits_for_its_key_route() {
 // ---------------------------------------------------------------------------
 
 struct FailingApp {
-    sink: hardy_async::sync::spin::Once<Box<dyn services::ApplicationSink>>,
+    sink: Once<Box<dyn ApplicationSink>>,
     /// Fires once on_deliver completes (after constructing the Err), so a
     /// waiter observes the point at which the dispatcher's Err-handling
     /// branch is about to run rather than the point at which it started.
@@ -3887,7 +3664,7 @@ impl FailingApp {
         let (tx, rx) = flume::bounded(16);
         (
             Arc::new(Self {
-                sink: hardy_async::sync::spin::Once::new(),
+                sink: Once::new(),
                 completed_tx: tx,
             }),
             rx,
@@ -3896,8 +3673,8 @@ impl FailingApp {
 }
 
 #[async_trait]
-impl services::Application for FailingApp {
-    async fn on_register(&self, _source: &Eid, sink: Box<dyn services::ApplicationSink>) {
+impl Application for FailingApp {
+    async fn on_register(&self, _source: &Eid, sink: Box<dyn ApplicationSink>) {
         self.sink.call_once(|| sink);
     }
 
@@ -3906,10 +3683,10 @@ impl services::Application for FailingApp {
     async fn on_deliver(
         &self,
         _bundle_id: &Id,
-        _expiry: time::OffsetDateTime,
+        _expiry: OffsetDateTime,
         _ack_requested: bool,
         _total_len: u64,
-        _stream: &mut dyn Receiver<Segment>,
+        _stream: &mut dyn stream::Receiver<Segment>,
     ) -> services::Result<()> {
         let err = services::Error::Internal("test: simulated delivery failure".into());
         let _ = self.completed_tx.send(());
@@ -3920,9 +3697,9 @@ impl services::Application for FailingApp {
         &self,
         _bundle_id: &Id,
         _from: &Eid,
-        _kind: services::StatusNotify,
+        _kind: StatusNotify,
         _reason: ReasonCode,
-        _timestamp: Option<time::OffsetDateTime>,
+        _timestamp: Option<OffsetDateTime>,
     ) {
     }
 }
@@ -3942,14 +3719,14 @@ async fn dispatcher_handles_on_deliver_err() {
     let bpa = Bpa::builder().build().await.unwrap();
     bpa.start(false).await;
 
-    let (sender, _sender_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(43), sender.clone())
+    let (sender, _sender_rx) = CapturingApp::new();
+    bpa.register_application(ServiceId::Ipn(43), sender.clone())
         .await
         .unwrap();
 
     let (failing, completed_rx) = FailingApp::new();
     let receiver_eid = bpa
-        .register_application(Service::Ipn(42), failing.clone())
+        .register_application(ServiceId::Ipn(42), failing.clone())
         .await
         .unwrap();
 
@@ -3968,32 +3745,26 @@ async fn dispatcher_handles_on_deliver_err() {
 
     // The failing receiver rejects the bundle from within on_deliver.
     // Event-driven wait; the timeout only bounds a regression.
-    tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        completed_rx.recv_async(),
-    )
-    .await
-    .expect("dispatcher must call on_deliver")
-    .unwrap();
+    timeout(Duration::from_secs(5), completed_rx.recv_async())
+        .await
+        .expect("dispatcher must call on_deliver")
+        .unwrap();
 
     // Swap in a working receiver on the same service id — no quiesce
     // needed: the failed delivery's park re-checks the routing snapshot, so
     // whether it lands before this registration's WaitingForService poll or
     // after it, the bundle re-enters dispatch and reaches the new receiver.
     failing.sink.get().unwrap().unregister().await;
-    let (receiver, received_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), receiver.clone())
+    let (receiver, received_rx) = CapturingApp::new();
+    bpa.register_application(ServiceId::Ipn(42), receiver.clone())
         .await
         .unwrap();
 
     // Event-driven wait; the timeout only bounds a regression.
-    let (_source, payload) = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        received_rx.recv_async(),
-    )
-    .await
-    .expect("parked bundle must be re-delivered on re-registration")
-    .unwrap();
+    let (_source, payload) = timeout(Duration::from_secs(5), received_rx.recv_async())
+        .await
+        .expect("parked bundle must be re-delivered on re-registration")
+        .unwrap();
     assert_eq!(payload, Bytes::from_static(b"payload"));
 
     bpa.shutdown().await;
@@ -4005,7 +3776,7 @@ async fn dispatcher_handles_on_deliver_err() {
 // ---------------------------------------------------------------------------
 
 struct DeferringCla {
-    sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
+    sink: Once<Box<dyn Sink>>,
     offers_tx: flume::Sender<Id>,
     remaining_accepts: AtomicUsize,
 }
@@ -4015,7 +3786,7 @@ impl DeferringCla {
         let (tx, rx) = flume::bounded(16);
         (
             Arc::new(Self {
-                sink: hardy_async::sync::spin::Once::new(),
+                sink: Once::new(),
                 offers_tx: tx,
                 remaining_accepts: AtomicUsize::new(accepts),
             }),
@@ -4023,16 +3794,16 @@ impl DeferringCla {
         )
     }
 
-    fn sink(&self) -> &dyn cla::Sink {
+    fn sink(&self) -> &dyn Sink {
         self.sink.get().unwrap().as_ref()
     }
 }
 
 #[async_trait]
-impl cla::Cla for DeferringCla {
+impl Cla for DeferringCla {
     async fn on_register(
         &self,
-        sink: Box<dyn cla::Sink>,
+        sink: Box<dyn Sink>,
         _node_ids: &[NodeId],
         _max_bundle_size: Option<NonZeroU64>,
     ) {
@@ -4044,20 +3815,20 @@ impl cla::Cla for DeferringCla {
     async fn forward(
         &self,
         _lane: Option<u32>,
-        _cla_addr: &cla::ClaAddress,
+        _cla_addr: &ClaAddress,
         bundle_id: &Id,
         _total_len: u64,
-        _stream: &mut dyn Receiver<cla::Segment>,
-    ) -> cla::Result<cla::ForwardBundleResult> {
+        _stream: &mut dyn stream::Receiver<Segment>,
+    ) -> cla::Result<ForwardBundleResult> {
         let _ = self.offers_tx.send(bundle_id.clone());
         if self
             .remaining_accepts
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok()
         {
-            Ok(cla::ForwardBundleResult::Accepted)
+            Ok(ForwardBundleResult::Accepted)
         } else {
-            Ok(cla::ForwardBundleResult::Sent)
+            Ok(ForwardBundleResult::Sent)
         }
     }
 }
@@ -4066,7 +3837,7 @@ impl cla::Cla for DeferringCla {
 async fn deferring_setup(
     accepts: usize,
     peer_node_number: u32,
-) -> (hardy_bpa::bpa::Bpa, Arc<DeferringCla>, flume::Receiver<Id>) {
+) -> (Bpa, Arc<DeferringCla>, flume::Receiver<Id>) {
     let node_ids = NodeIds::try_from(
         [NodeId::Ipn(IpnNodeId {
             allocator_id: 0,
@@ -4083,13 +3854,13 @@ async fn deferring_setup(
         format!("deferring-{peer_node_number}"),
         cla.clone(),
         None,
-        cla::ClaInit::default(),
+        ClaInit::default(),
     )
     .await
     .unwrap();
     cla.sink()
         .add_peer(
-            cla::ClaAddress::Private(format!("peer-{peer_node_number}").into_bytes().into()),
+            ClaAddress::Private(format!("peer-{peer_node_number}").into_bytes().into()),
             &[NodeId::Ipn(IpnNodeId {
                 allocator_id: 0,
                 node_number: peer_node_number,
@@ -4103,7 +3874,7 @@ async fn deferring_setup(
 
 async fn expect_offer(rx: &flume::Receiver<Id>) -> Id {
     // Event-driven wait; the timeout only bounds a regression.
-    tokio::time::timeout(tokio::time::Duration::from_secs(5), rx.recv_async())
+    timeout(Duration::from_secs(5), rx.recv_async())
         .await
         .expect("Timeout waiting for CLA offer")
         .expect("Channel closed")
@@ -4113,7 +3884,7 @@ async fn expect_offer(rx: &flume::Receiver<Id>) -> Id {
 // scheduled for the dedicated pipeline de-flake pass (see bpa/docs/TODO.md).
 async fn expect_no_offer(rx: &flume::Receiver<Id>) {
     assert!(
-        tokio::time::timeout(tokio::time::Duration::from_secs(1), rx.recv_async())
+        timeout(Duration::from_secs(1), rx.recv_async())
             .await
             .is_err(),
         "Unexpected CLA offer"
@@ -4144,12 +3915,12 @@ async fn deferred_outcome_failed_redispatches() {
             )
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     let id = expect_offer(&offers_rx).await;
     cla.sink()
-        .transfer_outcome(&id, cla::TransferOutcome::Failed)
+        .transfer_outcome(&id, TransferOutcome::Failed)
         .await
         .unwrap();
 
@@ -4182,18 +3953,18 @@ async fn deferred_outcome_completed_resolves() {
             .dispatch(None, None, &mut data.clone())
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     let id = expect_offer(&offers_rx).await;
     cla.sink()
-        .transfer_outcome(&id, cla::TransferOutcome::Completed)
+        .transfer_outcome(&id, TransferOutcome::Completed)
         .await
         .unwrap();
 
     // A late duplicate outcome is ignored, not honoured twice.
     cla.sink()
-        .transfer_outcome(&id, cla::TransferOutcome::Failed)
+        .transfer_outcome(&id, TransferOutcome::Failed)
         .await
         .unwrap();
     expect_no_offer(&offers_rx).await;
@@ -4202,7 +3973,7 @@ async fn deferred_outcome_completed_resolves() {
     // bundle is dropped as a duplicate rather than re-forwarded.
     assert_eq!(
         cla.sink().dispatch(None, None, &mut data).await.unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
     expect_no_offer(&offers_rx).await;
 
@@ -4233,12 +4004,12 @@ async fn deferred_outcome_peer_removal_resolves_unknown() {
             )
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     let id = expect_offer(&offers_rx).await;
 
-    let peer_addr = cla::ClaAddress::Private("peer-2".as_bytes().into());
+    let peer_addr = ClaAddress::Private("peer-2".as_bytes().into());
     let peer_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -4246,7 +4017,7 @@ async fn deferred_outcome_peer_removal_resolves_unknown() {
     assert!(cla.sink().remove_peer(&peer_addr).await.unwrap());
     assert!(
         cla.sink()
-            .add_peer(peer_addr, core::slice::from_ref(&peer_node))
+            .add_peer(peer_addr, from_ref(&peer_node))
             .await
             .unwrap()
     );
@@ -4276,14 +4047,14 @@ async fn deferred_outcome_ignores_wrong_cla() {
         "deferring-b".to_string(),
         cla_b.clone(),
         None,
-        cla::ClaInit::default(),
+        ClaInit::default(),
     )
     .await
     .unwrap();
     cla_b
         .sink()
         .add_peer(
-            cla::ClaAddress::Private("peer-b".as_bytes().into()),
+            ClaAddress::Private("peer-b".as_bytes().into()),
             &[NodeId::Ipn(IpnNodeId {
                 allocator_id: 0,
                 node_number: 4,
@@ -4306,7 +4077,7 @@ async fn deferred_outcome_ignores_wrong_cla() {
             )
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     let id = expect_offer(&offers_a).await;
@@ -4319,14 +4090,14 @@ async fn deferred_outcome_ignores_wrong_cla() {
     };
     cla_b
         .sink()
-        .transfer_outcome(&unknown, cla::TransferOutcome::Completed)
+        .transfer_outcome(&unknown, TransferOutcome::Completed)
         .await
         .unwrap();
 
     // CLA B does not own the transfer's peer: its outcome is ignored.
     cla_b
         .sink()
-        .transfer_outcome(&id, cla::TransferOutcome::Completed)
+        .transfer_outcome(&id, TransferOutcome::Completed)
         .await
         .unwrap();
     expect_no_offer(&offers_a).await;
@@ -4334,7 +4105,7 @@ async fn deferred_outcome_ignores_wrong_cla() {
     // The owning CLA's outcome is still honoured.
     cla_a
         .sink()
-        .transfer_outcome(&id, cla::TransferOutcome::Failed)
+        .transfer_outcome(&id, TransferOutcome::Failed)
         .await
         .unwrap();
     let id2 = expect_offer(&offers_a).await;
@@ -4358,7 +4129,7 @@ async fn deferred_outcome_ignores_wrong_cla() {
 // ---------------------------------------------------------------------------
 
 struct BlockingCla {
-    sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
+    sink: Once<Box<dyn Sink>>,
     offered_tx: flume::Sender<Id>,
     release_rx: flume::Receiver<()>,
     first: AtomicBool,
@@ -4370,7 +4141,7 @@ impl BlockingCla {
         let (release_tx, release_rx) = flume::bounded(1);
         (
             Arc::new(Self {
-                sink: hardy_async::sync::spin::Once::new(),
+                sink: Once::new(),
                 offered_tx,
                 release_rx,
                 first: AtomicBool::new(true),
@@ -4382,10 +4153,10 @@ impl BlockingCla {
 }
 
 #[async_trait]
-impl cla::Cla for BlockingCla {
+impl Cla for BlockingCla {
     async fn on_register(
         &self,
-        sink: Box<dyn cla::Sink>,
+        sink: Box<dyn Sink>,
         _node_ids: &[NodeId],
         _max_bundle_size: Option<NonZeroU64>,
     ) {
@@ -4397,17 +4168,17 @@ impl cla::Cla for BlockingCla {
     async fn forward(
         &self,
         _lane: Option<u32>,
-        _cla_addr: &cla::ClaAddress,
+        _cla_addr: &ClaAddress,
         bundle_id: &Id,
         _total_len: u64,
-        _stream: &mut dyn Receiver<Segment>,
-    ) -> cla::Result<cla::ForwardBundleResult> {
+        _stream: &mut dyn stream::Receiver<Segment>,
+    ) -> cla::Result<ForwardBundleResult> {
         let _ = self.offered_tx.send_async(bundle_id.clone()).await;
         if self.first.swap(false, Ordering::SeqCst) {
             let _ = self.release_rx.recv_async().await;
             return Err(cla::Error::StreamCancelled);
         }
-        Ok(cla::ForwardBundleResult::Sent)
+        Ok(ForwardBundleResult::Sent)
     }
 }
 
@@ -4426,7 +4197,7 @@ async fn forward_failure_park_recheck_redispatches() {
         "blocking".to_string(),
         cla.clone(),
         None,
-        cla::ClaInit::default(),
+        ClaInit::default(),
     )
     .await
     .unwrap();
@@ -4438,14 +4209,14 @@ async fn forward_failure_park_recheck_redispatches() {
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("peer-a".as_bytes().into()),
+            ClaAddress::Private("peer-a".as_bytes().into()),
             from_ref(&remote_node),
         )
         .await
         .unwrap();
 
-    let (app, _app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(90), app.clone())
+    let (app, _app_rx) = CapturingApp::new();
+    bpa.register_application(ServiceId::Ipn(90), app.clone())
         .await
         .unwrap();
     let id = app
@@ -4463,11 +4234,10 @@ async fn forward_failure_park_recheck_redispatches() {
 
     // The transfer is in flight, held open by the CLA...
     // (every timeout below only bounds a regression)
-    let offered =
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), offered_rx.recv_async())
-            .await
-            .expect("Timeout waiting for the first offer")
-            .unwrap();
+    let offered = timeout(Duration::from_secs(5), offered_rx.recv_async())
+        .await
+        .expect("Timeout waiting for the first offer")
+        .unwrap();
     assert_eq!(offered, id);
 
     // ...when a second peer for the same node appears. Its route event
@@ -4476,7 +4246,7 @@ async fn forward_failure_park_recheck_redispatches() {
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("peer-b".as_bytes().into()),
+            ClaAddress::Private("peer-b".as_bytes().into()),
             from_ref(&remote_node),
         )
         .await
@@ -4485,11 +4255,10 @@ async fn forward_failure_park_recheck_redispatches() {
     // Release: the synchronous failure parks the bundle; the park detects
     // the mid-flight routing change and re-dispatches.
     release_tx.send(()).expect("CLA gone");
-    let offered =
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), offered_rx.recv_async())
-            .await
-            .expect("The park's recheck must re-dispatch the bundle")
-            .unwrap();
+    let offered = timeout(Duration::from_secs(5), offered_rx.recv_async())
+        .await
+        .expect("The park's recheck must re-dispatch the bundle")
+        .unwrap();
     assert_eq!(offered, id);
 
     bpa.shutdown().await;
@@ -4513,7 +4282,7 @@ async fn forward_failure_never_resurrects_resolved_bundle() {
         "blocking".to_string(),
         cla.clone(),
         None,
-        cla::ClaInit::default(),
+        ClaInit::default(),
     )
     .await
     .unwrap();
@@ -4525,14 +4294,14 @@ async fn forward_failure_never_resurrects_resolved_bundle() {
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("peer-a".as_bytes().into()),
+            ClaAddress::Private("peer-a".as_bytes().into()),
             from_ref(&remote_node),
         )
         .await
         .unwrap();
 
-    let (app, _app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(91), app.clone())
+    let (app, _app_rx) = CapturingApp::new();
+    bpa.register_application(ServiceId::Ipn(91), app.clone())
         .await
         .unwrap();
     let id = app
@@ -4549,11 +4318,10 @@ async fn forward_failure_never_resurrects_resolved_bundle() {
         .unwrap();
 
     // The transfer is in flight (the timeout only bounds a regression)...
-    let offered =
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), offered_rx.recv_async())
-            .await
-            .expect("Timeout waiting for the offer")
-            .unwrap();
+    let offered = timeout(Duration::from_secs(5), offered_rx.recv_async())
+        .await
+        .expect("Timeout waiting for the offer")
+        .unwrap();
     assert_eq!(offered, id);
 
     // ...when the bundle is resolved, exactly as the reaper's terminal
@@ -4570,7 +4338,7 @@ async fn forward_failure_never_resurrects_resolved_bundle() {
         metadata_store.get(&id).await.unwrap().is_none(),
         "a resolved bundle was resurrected by a failed transfer's park"
     );
-    let (live_tx, live_rx) = hardy_async::channel::bounded(4);
+    let (live_tx, live_rx) = channel::bounded(4);
     metadata_store.poll_waiting(&live_tx).await.unwrap();
     drop(live_tx);
     assert!(
@@ -4585,11 +4353,9 @@ async fn forward_failure_never_resurrects_resolved_bundle() {
 
 /// Feeds `data` to the BPA through the CLA sink as one Final segment.
 async fn dispatch_inbound(cla: &PipelineCla, data: Bytes) {
-    let (tx, mut rx) = hardy_async::channel::bounded(1);
-    let producer = tokio::spawn(async move {
-        hardy_async::channel::Sender::send(&tx, Segment::Final(data))
-            .await
-            .unwrap();
+    let (tx, mut rx) = channel::bounded(1);
+    let producer = spawn(async move {
+        tx.send(Segment::Final(data)).await.unwrap();
     });
     assert_eq!(
         cla.sink
@@ -4598,7 +4364,7 @@ async fn dispatch_inbound(cla: &PipelineCla, data: Bytes) {
             .dispatch(None, None, &mut rx)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
     producer.await.unwrap();
 }
@@ -4606,7 +4372,7 @@ async fn dispatch_inbound(cla: &PipelineCla, data: Bytes) {
 /// Builds a strict-or-relaxed BPA around a local application at ipn:0.1.42,
 /// returning the delivery channel.
 async fn gate_fixture(
-    configure: impl FnOnce(hardy_bpa::builder::BpaBuilder) -> hardy_bpa::builder::BpaBuilder,
+    configure: impl FnOnce(BpaBuilder) -> BpaBuilder,
 ) -> (Bpa, Arc<PipelineCla>, flume::Receiver<(Eid, Bytes)>) {
     let node_ids = NodeIds::try_from(
         [NodeId::Ipn(IpnNodeId {
@@ -4622,27 +4388,22 @@ async fn gate_fixture(
         .unwrap();
     bpa.start(false).await;
 
-    let (app, app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    let (app, app_rx) = CapturingApp::new();
+    bpa.register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
 
     let (cla, _forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
 
     (bpa, cla, app_rx)
 }
 
 fn unprotected_primary_bundle() -> Bytes {
     let (_, data) = Builder::new("ipn:0.2.1".parse().unwrap(), "ipn:0.1.42".parse().unwrap())
-        .with_crc_type(hardy_bpv7::crc::CrcType::None)
+        .with_crc_type(CrcType::None)
         .with_payload(Cow::Borrowed(b"no integrity".as_slice()))
         .build(CreationTimestamp::now())
         .expect("Failed to build bundle");
@@ -4683,11 +4444,10 @@ async fn relaxed_gate_admits_unprotected_primary_block() {
     dispatch_inbound(&cla, unprotected_primary_bundle()).await;
 
     // Event-driven wait; the timeout only bounds a regression.
-    let (_, payload) =
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), app_rx.recv_async())
-            .await
-            .expect("Timeout waiting for delivery")
-            .expect("Channel closed");
+    let (_, payload) = timeout(Duration::from_secs(5), app_rx.recv_async())
+        .await
+        .expect("Timeout waiting for delivery")
+        .expect("Channel closed");
     assert_eq!(payload.as_ref(), b"no integrity");
 
     bpa.shutdown().await;
@@ -4719,11 +4479,10 @@ async fn relaxed_gate_admits_clockless_bundle_without_age() {
     dispatch_inbound(&cla, clockless_ageless_bundle()).await;
 
     // Event-driven wait; the timeout only bounds a regression.
-    let (_, payload) =
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), app_rx.recv_async())
-            .await
-            .expect("Timeout waiting for delivery")
-            .expect("Channel closed");
+    let (_, payload) = timeout(Duration::from_secs(5), app_rx.recv_async())
+        .await
+        .expect("Timeout waiting for delivery")
+        .expect("Channel closed");
     assert_eq!(payload.as_ref(), b"no clock");
 
     bpa.shutdown().await;
@@ -4738,38 +4497,33 @@ async fn relaxed_gate_admits_clockless_bundle_without_age() {
 // fresh add on the same address afterwards succeeds cleanly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn peer_removed_mid_construction_is_withdrawn() {
-    use hardy_bpa::policy;
-
     struct ParkedPolicy {
         entered_tx: flume::Sender<()>,
         release_rx: flume::Receiver<()>,
     }
 
     struct DefaultController {
-        queue: Arc<dyn policy::EgressQueue>,
+        queue: Arc<dyn EgressQueue>,
     }
 
     #[async_trait]
-    impl policy::FlowController for DefaultController {
+    impl FlowController for DefaultController {
         fn queue_for(&self) -> u32 {
             0
         }
 
-        async fn forward(&self, _queue: u32, bundle: hardy_bpa::bundle::Bundle) {
+        async fn forward(&self, _queue: u32, bundle: Bundle) {
             self.queue.forward(bundle).await
         }
     }
 
     #[async_trait]
-    impl policy::FlowControllerFactory for ParkedPolicy {
+    impl FlowControllerFactory for ParkedPolicy {
         fn queue_count(&self) -> NonZeroU32 {
             NonZeroU32::MIN
         }
 
-        async fn new_controller(
-            &self,
-            queues: policy::EgressQueueSet,
-        ) -> Arc<dyn policy::FlowController> {
+        async fn new_controller(&self, queues: EgressQueueSet) -> Arc<dyn FlowController> {
             let _ = self.entered_tx.send(());
             // Parked until the test drops the release sender; the peer is
             // mid-construction for exactly this window.
@@ -4798,12 +4552,12 @@ async fn peer_removed_mid_construction_is_withdrawn() {
             entered_tx,
             release_rx,
         })),
-        cla::ClaInit::default(),
+        ClaInit::default(),
     )
     .await
     .unwrap();
 
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -4814,7 +4568,7 @@ async fn peer_removed_mid_construction_is_withdrawn() {
         let cla = cla.clone();
         let peer_addr = peer_addr.clone();
         let remote_node = remote_node.clone();
-        tokio::spawn(async move {
+        spawn(async move {
             cla.sink
                 .get()
                 .unwrap()
@@ -4823,7 +4577,7 @@ async fn peer_removed_mid_construction_is_withdrawn() {
         })
     };
     // Event-driven wait; the timeout only bounds a regression.
-    tokio::time::timeout(tokio::time::Duration::from_secs(5), entered_rx.recv_async())
+    timeout(Duration::from_secs(5), entered_rx.recv_async())
         .await
         .expect("Timeout waiting for controller construction to start")
         .expect("Policy gone");
@@ -4884,15 +4638,10 @@ async fn early_route_drop_never_awaits_the_payload() {
     // A peer for the report route (report-to defaults to the source), plus
     // Drop routes: reasoned for one destination, silent for another.
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -4918,8 +4667,8 @@ async fn early_route_drop_never_awaits_the_payload() {
     .unwrap();
 
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
-    let oversized = |dest: &str| {
-        let (_, data) = Builder::new(remote_source.clone(), dest.parse().unwrap())
+    let oversized = |destination: &str| {
+        let (_, data) = Builder::new(remote_source.clone(), destination.parse().unwrap())
             .with_flags(Flags {
                 receipt_report_requested: true,
                 delete_report_requested: true,
@@ -4938,8 +4687,8 @@ async fn early_route_drop_never_awaits_the_payload() {
     let data = oversized("ipn:0.9.99");
     let mut stream = ParkedReceiver::new(&data, 1000, 3);
     assert_eq!(
-        tokio::time::timeout(
-            tokio::time::Duration::from_secs(5),
+        timeout(
+            Duration::from_secs(5),
             cla.sink
                 .get()
                 .unwrap()
@@ -4948,17 +4697,14 @@ async fn early_route_drop_never_awaits_the_payload() {
         .await
         .expect("Timeout: the route drop must not wait for the payload")
         .unwrap(),
-        cla::Acceptance::Accepted,
+        Acceptance::Accepted,
         "a route-dropped bundle is accepted and terminated, never refused"
     );
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for the status report")
-    .expect("Channel closed");
+    let forwarded = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for the status report")
+        .expect("Channel closed");
     let parsed = parse(forwarded).expect("Failed to parse forwarded bundle");
     assert!(parsed.bundle.primary.flags.is_admin_record);
     assert_eq!(parsed.bundle.primary.destination, remote_source);
@@ -4970,7 +4716,7 @@ async fn early_route_drop_never_awaits_the_payload() {
         .payload(&parsed.data)
         .expect("report payload in bundle");
     let AdministrativeRecord::BundleStatusReport(status) =
-        hardy_cbor::decode::parse(body).expect("report payload is an admin record");
+        cbor_parse(body).expect("report payload is an admin record");
     assert!(status.received.is_some(), "reception asserted");
     assert!(status.deleted.is_some(), "deletion asserted");
     assert_eq!(status.reason, ReasonCode::NoKnownRouteToDestinationFromHere);
@@ -4979,8 +4725,8 @@ async fn early_route_drop_never_awaits_the_payload() {
     let data = oversized("ipn:0.9.98");
     let mut stream = ParkedReceiver::new(&data, 1000, 3);
     assert_eq!(
-        tokio::time::timeout(
-            tokio::time::Duration::from_secs(5),
+        timeout(
+            Duration::from_secs(5),
             cla.sink
                 .get()
                 .unwrap()
@@ -4989,7 +4735,7 @@ async fn early_route_drop_never_awaits_the_payload() {
         .await
         .expect("Timeout: the silent route drop must not wait for the payload")
         .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // The completed shutdown is the barrier proving the absence.
@@ -5003,7 +4749,7 @@ async fn early_route_drop_never_awaits_the_payload() {
 /// A routing agent that hands its sink to the test, which installs and
 /// withdraws routes at chosen moments.
 struct SinkAgent {
-    sink: hardy_async::sync::spin::Once<Box<dyn RoutingSink>>,
+    sink: Once<Box<dyn RoutingSink>>,
 }
 
 #[async_trait]
@@ -5036,20 +4782,15 @@ async fn a_route_changed_during_the_drain_is_decided_again() {
     // Two CLAs with one peer each: ipn:0.2 behind the first, ipn:0.4 behind
     // the second.
     let (old_cla, old_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "old".to_string(),
-        old_cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("old".to_string(), old_cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
     old_cla
         .sink
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("old".as_bytes().into()),
+            ClaAddress::Private("old".as_bytes().into()),
             &[NodeId::Ipn(IpnNodeId {
                 allocator_id: 0,
                 node_number: 2,
@@ -5058,20 +4799,15 @@ async fn a_route_changed_during_the_drain_is_decided_again() {
         .await
         .unwrap();
     let (new_cla, new_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "new".to_string(),
-        new_cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("new".to_string(), new_cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
     new_cla
         .sink
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("new".as_bytes().into()),
+            ClaAddress::Private("new".as_bytes().into()),
             &[NodeId::Ipn(IpnNodeId {
                 allocator_id: 0,
                 node_number: 4,
@@ -5080,9 +4816,7 @@ async fn a_route_changed_during_the_drain_is_decided_again() {
         .await
         .unwrap();
 
-    let agent = Arc::new(SinkAgent {
-        sink: hardy_async::sync::spin::Once::new(),
-    });
+    let agent = Arc::new(SinkAgent { sink: Once::new() });
     bpa.register_routing_agent("swap".to_string(), agent.clone())
         .await
         .unwrap();
@@ -5107,9 +4841,9 @@ async fn a_route_changed_during_the_drain_is_decided_again() {
     // segment has been pulled. The header pass takes the head alone (no
     // filter declares a peek), so the drain pulling the first payload
     // segment proves the gate's lookup is done.
-    let (tx, mut rx) = hardy_async::channel::bounded(1);
+    let (tx, mut rx) = channel::bounded(1);
     let arrival = old_cla.clone();
-    let dispatch = tokio::spawn(async move {
+    let dispatch = spawn(async move {
         arrival
             .sink
             .get()
@@ -5146,16 +4880,16 @@ async fn a_route_changed_during_the_drain_is_decided_again() {
 
     // The timeout only bounds a regression.
     assert_eq!(
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), dispatch)
+        timeout(Duration::from_secs(5), dispatch)
             .await
             .expect("Timeout waiting for the arrival to settle")
             .unwrap()
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(tokio::time::Duration::from_secs(5), new_rx.recv_async())
+    let forwarded = timeout(Duration::from_secs(5), new_rx.recv_async())
         .await
         .expect("Timeout: the bundle must leave by the route in force at the commit")
         .expect("Channel closed");
@@ -5170,14 +4904,14 @@ async fn a_route_changed_during_the_drain_is_decided_again() {
 /// An application whose status notifications block until the test releases
 /// them, announcing each as it begins.
 struct BlockingNotifyApp {
-    sink: hardy_async::sync::spin::Once<Box<dyn services::ApplicationSink>>,
+    sink: Once<Box<dyn ApplicationSink>>,
     entered_tx: flume::Sender<()>,
     release_rx: flume::Receiver<()>,
 }
 
 #[async_trait]
-impl services::Application for BlockingNotifyApp {
-    async fn on_register(&self, _source: &Eid, sink: Box<dyn services::ApplicationSink>) {
+impl Application for BlockingNotifyApp {
+    async fn on_register(&self, _source: &Eid, sink: Box<dyn ApplicationSink>) {
         self.sink.call_once(|| sink);
     }
 
@@ -5186,10 +4920,10 @@ impl services::Application for BlockingNotifyApp {
     async fn on_deliver(
         &self,
         _bundle_id: &Id,
-        _expiry: time::OffsetDateTime,
+        _expiry: OffsetDateTime,
         _ack_requested: bool,
         _total_len: u64,
-        _stream: &mut dyn Receiver<Segment>,
+        _stream: &mut dyn stream::Receiver<Segment>,
     ) -> services::Result<()> {
         Ok(())
     }
@@ -5198,9 +4932,9 @@ impl services::Application for BlockingNotifyApp {
         &self,
         _bundle_id: &Id,
         _from: &Eid,
-        _kind: services::StatusNotify,
+        _kind: StatusNotify,
         _reason: ReasonCode,
-        _timestamp: Option<time::OffsetDateTime>,
+        _timestamp: Option<OffsetDateTime>,
     ) {
         let _ = self.entered_tx.send(());
         let _ = self.release_rx.recv_async().await;
@@ -5227,9 +4961,9 @@ async fn an_admin_record_does_not_hold_the_arriving_cla() {
     let (entered_tx, entered_rx) = flume::bounded(1);
     let (release_tx, release_rx) = flume::bounded(1);
     bpa.register_application(
-        Service::Ipn(42),
+        ServiceId::Ipn(42),
         Arc::new(BlockingNotifyApp {
-            sink: hardy_async::sync::spin::Once::new(),
+            sink: Once::new(),
             entered_tx,
             release_rx,
         }),
@@ -5237,14 +4971,9 @@ async fn an_admin_record_does_not_hold_the_arriving_cla() {
     .await
     .unwrap();
     let (cla, _forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
 
     // A delivery report, from a remote node's admin endpoint to ours, about
     // a bundle the application sent.
@@ -5270,8 +4999,8 @@ async fn an_admin_record_does_not_hold_the_arriving_cla() {
 
     // The timeout only bounds a regression.
     assert_eq!(
-        tokio::time::timeout(
-            tokio::time::Duration::from_secs(5),
+        timeout(
+            Duration::from_secs(5),
             cla.sink
                 .get()
                 .unwrap()
@@ -5280,11 +5009,11 @@ async fn an_admin_record_does_not_hold_the_arriving_cla() {
         .await
         .expect("Timeout: the admin record must not hold the arriving CLA")
         .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // Event-driven wait; the timeout only bounds a regression.
-    tokio::time::timeout(tokio::time::Duration::from_secs(5), entered_rx.recv_async())
+    timeout(Duration::from_secs(5), entered_rx.recv_async())
         .await
         .expect("Timeout waiting for the status notification")
         .expect("Channel closed");
@@ -5306,7 +5035,7 @@ async fn an_admin_record_does_not_hold_the_arriving_cla() {
 /// route surfaces as `Dropped(None)`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn originate_route_drop_never_awaits_the_payload() {
-    let (bpa, svc, forwarded_rx, source_eid) = streamed_originate_setup().await;
+    let (bpa, service, forwarded_rx, source_eid) = streamed_originate_setup().await;
     bpa.register_routing_agent(
         "drop-routes".to_string(),
         Arc::new(StaticRoutingAgent::new(&[
@@ -5321,8 +5050,8 @@ async fn originate_route_drop_never_awaits_the_payload() {
     .await
     .unwrap();
 
-    let oversized = |dest: &str| {
-        let (_, data) = Builder::new(source_eid.clone(), dest.parse().unwrap())
+    let oversized = |destination: &str| {
+        let (_, data) = Builder::new(source_eid.clone(), destination.parse().unwrap())
             .with_flags(Flags {
                 receipt_report_requested: true,
                 delete_report_requested: true,
@@ -5340,9 +5069,9 @@ async fn originate_route_drop_never_awaits_the_payload() {
     // bounds a regression.
     let data = oversized("ipn:0.9.99");
     let mut stream = ParkedReceiver::new(&data, 1000, 3);
-    let result = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        svc.sink.get().unwrap().send(&mut stream),
+    let result = timeout(
+        Duration::from_secs(5),
+        service.sink.get().unwrap().send(&mut stream),
     )
     .await
     .expect("Timeout: the route drop must not wait for the payload");
@@ -5357,9 +5086,9 @@ async fn originate_route_drop_never_awaits_the_payload() {
     // drops silently.
     let data = oversized("ipn:0.9.98");
     let mut stream = ParkedReceiver::new(&data, 1000, 3);
-    let result = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        svc.sink.get().unwrap().send(&mut stream),
+    let result = timeout(
+        Duration::from_secs(5),
+        service.sink.get().unwrap().send(&mut stream),
     )
     .await
     .expect("Timeout: the silent route drop must not wait for the payload");
@@ -5378,9 +5107,9 @@ async fn originate_route_drop_never_awaits_the_payload() {
 // with nothing admitted, whole-buffer or streamed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adu_originate_refuses_a_zero_lifetime() {
-    let (bpa, _svc, forwarded_rx, _) = streamed_originate_setup().await;
-    let (app, _app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    let (bpa, _service, forwarded_rx, _) = streamed_originate_setup().await;
+    let (app, _app_rx) = CapturingApp::new();
+    bpa.register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
 
@@ -5403,8 +5132,8 @@ async fn adu_originate_refuses_a_zero_lifetime() {
     // The streamed door, the same refusal before the payload is pulled: the
     // source pends forever if pulled. The timeout only bounds a regression.
     let mut stream = ParkedReceiver::new(b"expired", 7, 0);
-    let result = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
+    let result = timeout(
+        Duration::from_secs(5),
         app.sink.get().unwrap().send_streamed(
             "ipn:0.2.1".parse().unwrap(),
             7,
@@ -5432,11 +5161,11 @@ async fn adu_originate_refuses_a_zero_lifetime() {
 /// caller, with nothing admitted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raw_originate_applies_the_admission_gates() {
-    let (bpa, svc, forwarded_rx, source_eid) = streamed_originate_setup().await;
-    let dest: Eid = "ipn:0.2.1".parse().unwrap();
+    let (bpa, service, forwarded_rx, source_eid) = streamed_originate_setup().await;
+    let destination: Eid = "ipn:0.2.1".parse().unwrap();
 
     // Hop-exhausted (count past limit): the lifetime/hop admission pair.
-    let (_, data) = Builder::new(source_eid.clone(), dest.clone())
+    let (_, data) = Builder::new(source_eid.clone(), destination.clone())
         .with_hop_count(&HopInfo {
             limit: NonZeroU8::new(1).unwrap(),
             count: 2,
@@ -5444,7 +5173,12 @@ async fn raw_originate_applies_the_admission_gates() {
         .with_payload(Cow::Borrowed(b"exhausted".as_slice()))
         .build(CreationTimestamp::now())
         .expect("Failed to build bundle");
-    let result = svc.sink.get().unwrap().send(&mut Bytes::from(data)).await;
+    let result = service
+        .sink
+        .get()
+        .unwrap()
+        .send(&mut Bytes::from(data))
+        .await;
     assert!(matches!(
         result,
         Err(services::Error::Dropped(Some(ReasonCode::HopLimitExceeded)))
@@ -5452,12 +5186,17 @@ async fn raw_originate_applies_the_admission_gates() {
 
     // Unprotected primary block: RFC 9171 §4.3.1, newly applied to raw
     // sends.
-    let (_, data) = Builder::new(source_eid.clone(), dest.clone())
+    let (_, data) = Builder::new(source_eid.clone(), destination.clone())
         .with_crc_type(CrcType::None)
         .with_payload(Cow::Borrowed(b"no integrity".as_slice()))
         .build(CreationTimestamp::now())
         .expect("Failed to build bundle");
-    let result = svc.sink.get().unwrap().send(&mut Bytes::from(data)).await;
+    let result = service
+        .sink
+        .get()
+        .unwrap()
+        .send(&mut Bytes::from(data))
+        .await;
     assert!(matches!(
         result,
         Err(services::Error::Dropped(Some(
@@ -5466,11 +5205,16 @@ async fn raw_originate_applies_the_admission_gates() {
     ));
 
     // Clockless without a Bundle Age block: RFC 9171 §4.4.2.
-    let (_, data) = Builder::new(source_eid.clone(), dest)
+    let (_, data) = Builder::new(source_eid.clone(), destination)
         .with_payload(Cow::Borrowed(b"no clock".as_slice()))
         .build(CreationTimestamp::default())
         .expect("Failed to build bundle");
-    let result = svc.sink.get().unwrap().send(&mut Bytes::from(data)).await;
+    let result = service
+        .sink
+        .get()
+        .unwrap()
+        .send(&mut Bytes::from(data))
+        .await;
     assert!(matches!(
         result,
         Err(services::Error::Dropped(Some(ReasonCode::LifetimeExpired)))
@@ -5487,13 +5231,13 @@ async fn raw_originate_applies_the_admission_gates() {
 /// admitted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raw_originate_rejects_a_fragment() {
-    let (bpa, svc, forwarded_rx, source_eid) = streamed_originate_setup().await;
-    let dest: Eid = "ipn:0.2.1".parse().unwrap();
+    let (bpa, service, forwarded_rx, source_eid) = streamed_originate_setup().await;
+    let destination: Eid = "ipn:0.2.1".parse().unwrap();
 
     // A valid bundle, rewritten as a self-declared fragment: the editor
     // sets the fragment flag from the fragment_info and re-emits canonical
     // bytes, so only the fragment fact can trip the door.
-    let (_, data) = Builder::new(source_eid, dest)
+    let (_, data) = Builder::new(source_eid, destination)
         .with_payload(Cow::Borrowed(b"a piece of an adu".as_slice()))
         .build(CreationTimestamp::now())
         .expect("Failed to build bundle");
@@ -5510,7 +5254,7 @@ async fn raw_originate_rejects_a_fragment() {
     let chunks = editor.rebuild().expect("rebuild the fragment");
     let mut fragment = Chunk::flatten_bytes(chunks, data);
 
-    let result = svc.sink.get().unwrap().send(&mut fragment).await;
+    let result = service.sink.get().unwrap().send(&mut fragment).await;
     assert!(matches!(result, Err(services::Error::FragmentedBundle)));
 
     // The completed shutdown is the barrier proving the absence.
@@ -5523,13 +5267,13 @@ async fn raw_originate_rejects_a_fragment() {
 /// and the first copy is unaffected: forwarded exactly once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raw_originate_duplicate_surfaces_to_the_caller() {
-    let (bpa, svc, forwarded_rx, source_eid) = streamed_originate_setup().await;
+    let (bpa, service, forwarded_rx, source_eid) = streamed_originate_setup().await;
 
-    let dest: Eid = "ipn:0.2.1".parse().unwrap();
-    let data = build_bundle(&source_eid, &dest, b"send once");
+    let destination: Eid = "ipn:0.2.1".parse().unwrap();
+    let data = build_bundle(&source_eid, &destination, b"send once");
 
     let mut first = data.clone();
-    let id = svc
+    let id = service
         .sink
         .get()
         .unwrap()
@@ -5538,20 +5282,17 @@ async fn raw_originate_duplicate_surfaces_to_the_caller() {
         .expect("first send admits");
 
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for forwarded bundle")
-    .expect("Channel closed");
+    let forwarded = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for forwarded bundle")
+        .expect("Channel closed");
     assert_eq!(
         parse(forwarded).expect("parse forwarded").bundle.primary.id,
         id
     );
 
     let mut second = data;
-    let result = svc.sink.get().unwrap().send(&mut second).await;
+    let result = service.sink.get().unwrap().send(&mut second).await;
     assert!(matches!(result, Err(services::Error::DuplicateBundle)));
 
     // The completed shutdown is the barrier proving the absence.
@@ -5565,37 +5306,35 @@ async fn raw_originate_duplicate_surfaces_to_the_caller() {
 // drained for a bundle the node already holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raw_originate_duplicate_never_awaits_the_payload() {
-    let (bpa, svc, forwarded_rx, source_eid) = streamed_originate_setup().await;
+    let (bpa, service, forwarded_rx, source_eid) = streamed_originate_setup().await;
 
-    let dest: Eid = "ipn:0.2.1".parse().unwrap();
+    let destination: Eid = "ipn:0.2.1".parse().unwrap();
     // Oversized payload so the replay genuinely streams (headers < payload).
     let payload = vec![0x5A_u8; 20_000];
-    let data = build_bundle(&source_eid, &dest, &payload);
+    let data = build_bundle(&source_eid, &destination, &payload);
 
     let mut first = data.clone();
-    svc.sink
+    service
+        .sink
         .get()
         .unwrap()
         .send(&mut first)
         .await
         .expect("first send admits");
     // Event-driven wait; the timeout only bounds a regression.
-    tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for forwarded bundle")
-    .expect("Channel closed");
+    timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for forwarded bundle")
+        .expect("Channel closed");
 
     // Replay with the payload parked: the duplicate must surface from the
     // gate probe, not from an insert that waited on the whole payload. The
     // timeout only bounds a regression: a door that waits for the payload
     // parks forever.
     let mut replay = ParkedReceiver::new(&data, 1000, 3);
-    let result = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        svc.sink.get().unwrap().send(&mut replay),
+    let result = timeout(
+        Duration::from_secs(5),
+        service.sink.get().unwrap().send(&mut replay),
     )
     .await
     .expect("Timeout: the duplicate origination awaited its parked payload");
@@ -5634,24 +5373,19 @@ async fn restart_setup(
         .await
         .unwrap();
     bpa.start(false).await;
-    let svc = EchoService::new();
-    bpa.register_service(Service::Ipn(7), svc.clone())
+    let service = EchoService::new();
+    bpa.register_service(ServiceId::Ipn(7), service.clone())
         .await
         .unwrap();
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
     cla.sink
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("peer".as_bytes().into()),
+            ClaAddress::Private("peer".as_bytes().into()),
             &[NodeId::Ipn(IpnNodeId {
                 allocator_id: 0,
                 node_number: 2,
@@ -5659,12 +5393,12 @@ async fn restart_setup(
         )
         .await
         .unwrap();
-    (bpa, svc, cla, forwarded_rx)
+    (bpa, service, cla, forwarded_rx)
 }
 
 // The number of bundles `bundles` holds.
 async fn stored_bundles(bundles: &BundleMemStorage) -> usize {
-    let (tx, rx) = hardy_async::channel::unbounded();
+    let (tx, rx) = channel::unbounded();
     bundles.recover(&tx).await.unwrap();
     drop(tx);
     let mut count = 0;
@@ -5684,12 +5418,12 @@ async fn stored_bundles(bundles: &BundleMemStorage) -> usize {
 async fn a_duplicate_after_a_restart_is_refused_at_the_insert() {
     let metadata = Arc::new(MetadataMemStorage::new(None));
     let bundles = Arc::new(BundleMemStorage::new(None, None));
-    let dest: Eid = "ipn:0.2.1".parse().unwrap();
-    let arrival = build_bundle(&"ipn:0.3.1".parse().unwrap(), &dest, b"arrives once");
-    let raw = build_bundle(&"ipn:0.1.7".parse().unwrap(), &dest, b"sent once");
+    let destination: Eid = "ipn:0.2.1".parse().unwrap();
+    let arrival = build_bundle(&"ipn:0.3.1".parse().unwrap(), &destination, b"arrives once");
+    let raw = build_bundle(&"ipn:0.1.7".parse().unwrap(), &destination, b"sent once");
 
     // First life: both forward. The timeouts only bound a regression.
-    let (bpa, svc, cla, forwarded_rx) = restart_setup(metadata.clone(), bundles.clone()).await;
+    let (bpa, service, cla, forwarded_rx) = restart_setup(metadata.clone(), bundles.clone()).await;
     assert_eq!(
         cla.sink
             .get()
@@ -5697,28 +5431,26 @@ async fn a_duplicate_after_a_restart_is_refused_at_the_insert() {
             .dispatch(None, None, &mut arrival.clone())
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
-    svc.sink
+    service
+        .sink
         .get()
         .unwrap()
         .send(&mut raw.clone())
         .await
         .expect("the first raw send admits");
     for _ in 0..2 {
-        tokio::time::timeout(
-            tokio::time::Duration::from_secs(5),
-            forwarded_rx.recv_async(),
-        )
-        .await
-        .expect("Timeout waiting for a first-life forward")
-        .expect("Channel closed");
+        timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+            .await
+            .expect("Timeout waiting for a first-life forward")
+            .expect("Channel closed");
     }
     bpa.shutdown().await;
 
     // Second life over the same storage.
     let held = stored_bundles(&bundles).await;
-    let (bpa, svc, cla, forwarded_rx) = restart_setup(metadata, bundles.clone()).await;
+    let (bpa, service, cla, forwarded_rx) = restart_setup(metadata, bundles.clone()).await;
     assert_eq!(
         cla.sink
             .get()
@@ -5726,9 +5458,9 @@ async fn a_duplicate_after_a_restart_is_refused_at_the_insert() {
             .dispatch(None, None, &mut arrival.clone())
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
-    let result = svc.sink.get().unwrap().send(&mut raw.clone()).await;
+    let result = service.sink.get().unwrap().send(&mut raw.clone()).await;
     assert!(matches!(result, Err(services::Error::DuplicateBundle)));
 
     // The completed shutdown is the barrier proving the absence.
@@ -5765,12 +5497,12 @@ async fn oversized_originate_refuses_before_the_payload() {
         .unwrap();
     bpa.start(false).await;
 
-    let svc = EchoService::new();
-    bpa.register_service(Service::Ipn(7), svc.clone())
+    let service = EchoService::new();
+    bpa.register_service(ServiceId::Ipn(7), service.clone())
         .await
         .unwrap();
-    let (app, _app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    let (app, _app_rx) = CapturingApp::new();
+    bpa.register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
 
@@ -5781,9 +5513,9 @@ async fn oversized_originate_refuses_before_the_payload() {
         .build(CreationTimestamp::now())
         .expect("Failed to build bundle");
     let mut stream = ParkedReceiver::new(&data, 1000, 3);
-    let result = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        svc.sink.get().unwrap().send(&mut stream),
+    let result = timeout(
+        Duration::from_secs(5),
+        service.sink.get().unwrap().send(&mut stream),
     )
     .await
     .expect("Timeout: the raw size refusal must not wait for the payload");
@@ -5799,8 +5531,8 @@ async fn oversized_originate_refuses_before_the_payload() {
     // regression.
     let payload = vec![0u8; 50_000];
     let mut stream = ParkedReceiver::new(&payload, 1000, 3);
-    let result = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
+    let result = timeout(
+        Duration::from_secs(5),
         app.sink.get().unwrap().send_streamed(
             "ipn:0.2.1".parse().unwrap(),
             50_000,
@@ -5846,9 +5578,9 @@ async fn adu_originate_refuses_headers_over_the_cap() {
         .unwrap();
     bpa.start(false).await;
 
-    let (app, _app_rx) = TestApp::new();
+    let (app, _app_rx) = CapturingApp::new();
     let source = bpa
-        .register_application(Service::Ipn(42), app.clone())
+        .register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
     let destination: Eid = "ipn:0.2.1".parse().unwrap();
@@ -5877,8 +5609,8 @@ async fn adu_originate_refuses_headers_over_the_cap() {
 
     // The timeout only bounds a regression.
     let mut stream = ParkedReceiver::new(&payload, 1000, 0);
-    let result = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
+    let result = timeout(
+        Duration::from_secs(5),
         app.sink
             .get()
             .unwrap()
@@ -5906,14 +5638,14 @@ async fn adu_originate_refuses_headers_over_the_cap() {
 #[tokio::test]
 async fn configured_endpoints_activate_at_start() {
     struct ProbeCla {
-        registered: hardy_async::sync::spin::Once<()>,
+        registered: Once<()>,
     }
 
     #[async_trait]
-    impl cla::Cla for ProbeCla {
+    impl Cla for ProbeCla {
         async fn on_register(
             &self,
-            _sink: Box<dyn cla::Sink>,
+            _sink: Box<dyn Sink>,
             _node_ids: &[NodeId],
             _max_bundle_size: Option<NonZeroU64>,
         ) {
@@ -5925,20 +5657,20 @@ async fn configured_endpoints_activate_at_start() {
         async fn forward(
             &self,
             _lane: Option<u32>,
-            _cla_addr: &cla::ClaAddress,
+            _cla_addr: &ClaAddress,
             _bundle_id: &Id,
             _total_len: u64,
-            _stream: &mut dyn Receiver<Segment>,
-        ) -> cla::Result<cla::ForwardBundleResult> {
-            Ok(cla::ForwardBundleResult::Sent)
+            _stream: &mut dyn stream::Receiver<Segment>,
+        ) -> cla::Result<ForwardBundleResult> {
+            Ok(ForwardBundleResult::Sent)
         }
     }
 
     let probe = Arc::new(ProbeCla {
-        registered: hardy_async::sync::spin::Once::new(),
+        registered: Once::new(),
     });
     let bpa = Bpa::builder()
-        .cla("probe", probe.clone(), None, cla::ClaInit::default())
+        .cla("probe", probe.clone(), None, ClaInit::default())
         .build()
         .await
         .unwrap();
@@ -5978,21 +5710,16 @@ async fn app_send_streamed_matches_whole_buffer_send() {
     let bpa = Bpa::builder().node_ids(node_ids).build().await.unwrap();
     bpa.start(false).await;
 
-    let (app, _app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    let (app, _app_rx) = CapturingApp::new();
+    bpa.register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
 
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -6004,11 +5731,11 @@ async fn app_send_streamed_matches_whole_buffer_send() {
         .await
         .unwrap();
 
-    let dest: Eid = "ipn:0.2.1".parse().unwrap();
+    let destination: Eid = "ipn:0.2.1".parse().unwrap();
     let payload = vec![0xB7_u8; 9000];
 
     // Streamed: several Next segments and a Final.
-    let (tx, mut rx) = hardy_async::channel::bounded(8);
+    let (tx, mut rx) = channel::bounded(8);
     for chunk in payload.chunks(2000) {
         tx.send(Segment::Next(Bytes::copy_from_slice(chunk)))
             .await
@@ -6021,7 +5748,7 @@ async fn app_send_streamed_matches_whole_buffer_send() {
         .get()
         .unwrap()
         .send_streamed(
-            dest.clone(),
+            destination.clone(),
             payload.len() as u64,
             &mut rx,
             Duration::from_secs(3600),
@@ -6036,7 +5763,7 @@ async fn app_send_streamed_matches_whole_buffer_send() {
         .get()
         .unwrap()
         .send(
-            dest.clone(),
+            destination.clone(),
             Bytes::from(payload.clone()),
             Duration::from_secs(3600),
             None,
@@ -6047,13 +5774,10 @@ async fn app_send_streamed_matches_whole_buffer_send() {
     // Event-driven waits; the timeouts only bound a regression.
     let mut parsed = Vec::new();
     for _ in 0..2 {
-        let forwarded = tokio::time::timeout(
-            tokio::time::Duration::from_secs(5),
-            forwarded_rx.recv_async(),
-        )
-        .await
-        .expect("Timeout waiting for forwarded bundle")
-        .expect("Channel closed");
+        let forwarded = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+            .await
+            .expect("Timeout waiting for forwarded bundle")
+            .expect("Channel closed");
         parsed.push(parse(forwarded).expect("forwarded bundle parses"));
     }
     parsed.sort_by_key(|p| p.bundle.primary.id != streamed_id);
@@ -6061,7 +5785,7 @@ async fn app_send_streamed_matches_whole_buffer_send() {
 
     assert_eq!(streamed.bundle.primary.id, streamed_id);
     assert_eq!(buffered.bundle.primary.id, buffered_id);
-    assert_eq!(streamed.bundle.primary.destination, dest);
+    assert_eq!(streamed.bundle.primary.destination, destination);
     assert_eq!(streamed.bundle.primary.flags, buffered.bundle.primary.flags);
     assert_eq!(
         streamed.bundle.blocks.len(),
@@ -6100,20 +5824,15 @@ async fn app_send_streamed_producer_drop_cancels() {
     let bpa = Bpa::builder().node_ids(node_ids).build().await.unwrap();
     bpa.start(false).await;
 
-    let (app, _app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    let (app, _app_rx) = CapturingApp::new();
+    bpa.register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -6125,7 +5844,7 @@ async fn app_send_streamed_producer_drop_cancels() {
         .await
         .unwrap();
 
-    let (tx, mut rx) = hardy_async::channel::bounded(2);
+    let (tx, mut rx) = channel::bounded(2);
     tx.send(Segment::Next(Bytes::from(vec![0u8; 1000])))
         .await
         .unwrap();
@@ -6170,20 +5889,15 @@ async fn app_send_streamed_enforces_the_declared_length() {
     let bpa = Bpa::builder().node_ids(node_ids).build().await.unwrap();
     bpa.start(false).await;
 
-    let (app, _app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    let (app, _app_rx) = CapturingApp::new();
+    bpa.register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -6194,10 +5908,10 @@ async fn app_send_streamed_enforces_the_declared_length() {
         .add_peer(peer_addr, from_ref(&remote_node))
         .await
         .unwrap();
-    let dest: Eid = "ipn:0.2.1".parse().unwrap();
+    let destination: Eid = "ipn:0.2.1".parse().unwrap();
 
     // Overrun: 2000 bytes against a declaration of 1000.
-    let (tx, mut rx) = hardy_async::channel::bounded(2);
+    let (tx, mut rx) = channel::bounded(2);
     tx.send(Segment::Final(Bytes::from(vec![0u8; 2000])))
         .await
         .unwrap();
@@ -6206,7 +5920,13 @@ async fn app_send_streamed_enforces_the_declared_length() {
         .sink
         .get()
         .unwrap()
-        .send_streamed(dest.clone(), 1000, &mut rx, Duration::from_secs(3600), None)
+        .send_streamed(
+            destination.clone(),
+            1000,
+            &mut rx,
+            Duration::from_secs(3600),
+            None,
+        )
         .await;
     assert!(matches!(
         result,
@@ -6214,7 +5934,7 @@ async fn app_send_streamed_enforces_the_declared_length() {
     ));
 
     // Underrun: 1000 bytes against a declaration of 2000.
-    let (tx, mut rx) = hardy_async::channel::bounded(2);
+    let (tx, mut rx) = channel::bounded(2);
     tx.send(Segment::Final(Bytes::from(vec![0u8; 1000])))
         .await
         .unwrap();
@@ -6223,7 +5943,13 @@ async fn app_send_streamed_enforces_the_declared_length() {
         .sink
         .get()
         .unwrap()
-        .send_streamed(dest.clone(), 2000, &mut rx, Duration::from_secs(3600), None)
+        .send_streamed(
+            destination.clone(),
+            2000,
+            &mut rx,
+            Duration::from_secs(3600),
+            None,
+        )
         .await;
     assert!(matches!(
         result,
@@ -6238,10 +5964,10 @@ async fn app_send_streamed_enforces_the_declared_length() {
     // otherwise overflow the built bundle's extents. The timeout only bounds
     // a regression.
     let mut stream = ParkedReceiver::new(&[], 1, 0);
-    let result = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
+    let result = timeout(
+        Duration::from_secs(5),
         app.sink.get().unwrap().send_streamed(
-            dest,
+            destination,
             u64::MAX,
             &mut stream,
             Duration::from_secs(3600),
@@ -6268,7 +5994,7 @@ async fn app_send_streamed_default_buffers_and_delegates() {
     struct RecordingSink(flume::Sender<Bytes>);
 
     #[async_trait]
-    impl services::ApplicationSink for RecordingSink {
+    impl ApplicationSink for RecordingSink {
         async fn unregister(&self) {}
 
         async fn send(
@@ -6276,7 +6002,7 @@ async fn app_send_streamed_default_buffers_and_delegates() {
             _destination: Eid,
             data: Bytes,
             _lifetime: Duration,
-            _options: Option<services::SendOptions>,
+            _options: Option<SendOptions>,
         ) -> services::Result<Id> {
             self.0.send(data).unwrap();
             Ok(Id::default())
@@ -6288,7 +6014,7 @@ async fn app_send_streamed_default_buffers_and_delegates() {
 
     // A clean stream is buffered whole and handed to `send`.
     let payload = vec![0x11_u8; 3000];
-    let (seg_tx, mut rx) = hardy_async::channel::bounded(4);
+    let (seg_tx, mut rx) = channel::bounded(4);
     for chunk in payload.chunks(1024) {
         seg_tx
             .send(Segment::Next(Bytes::copy_from_slice(chunk)))
@@ -6297,7 +6023,7 @@ async fn app_send_streamed_default_buffers_and_delegates() {
     }
     seg_tx.send(Segment::Final(Bytes::new())).await.unwrap();
     drop(seg_tx);
-    services::ApplicationSink::send_streamed(
+    ApplicationSink::send_streamed(
         &sink,
         "ipn:0.2.1".parse().unwrap(),
         payload.len() as u64,
@@ -6310,13 +6036,13 @@ async fn app_send_streamed_default_buffers_and_delegates() {
     assert_eq!(sent_rx.recv().unwrap().as_ref(), payload.as_slice());
 
     // The declared-length contract holds before `send` is ever called.
-    let (seg_tx, mut rx) = hardy_async::channel::bounded(2);
+    let (seg_tx, mut rx) = channel::bounded(2);
     seg_tx
         .send(Segment::Final(Bytes::from(vec![0u8; 100])))
         .await
         .unwrap();
     drop(seg_tx);
-    let result = services::ApplicationSink::send_streamed(
+    let result = ApplicationSink::send_streamed(
         &sink,
         "ipn:0.2.1".parse().unwrap(),
         500,
