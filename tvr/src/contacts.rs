@@ -46,8 +46,8 @@ pub enum Schedule {
     },
 }
 
-// The schedule fields a contact gives, before they are checked against each
-// other.
+/// The schedule fields a contact gives, before they are checked against each
+/// other.
 #[derive(Debug, Default)]
 pub struct ScheduleFields {
     pub start: Option<OffsetDateTime>,
@@ -57,21 +57,26 @@ pub struct ScheduleFields {
     pub until: Option<OffsetDateTime>,
 }
 
-// Why a contact's schedule fields do not form a schedule.
+/// The reason a contact's schedule fields do not form a schedule.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ScheduleError {
+    /// The fields mix a one-shot window with a recurrence.
     #[error("cannot mix one-shot (start/end) and recurring (cron/duration) fields")]
     MixedOneShotAndRecurring,
 
+    /// A cron is given without a duration.
     #[error("'cron' requires a 'duration' field")]
     CronWithoutDuration,
 
+    /// A duration is given without a cron.
     #[error("'duration' requires a 'cron' field")]
     DurationWithoutCron,
 
+    /// An until is given without a cron.
     #[error("'until' requires a 'cron' field")]
     UntilWithoutCron,
 
+    /// The end is not after the start.
     #[error("'end' must be after 'start'")]
     EndBeforeStart,
 }
@@ -97,7 +102,7 @@ impl TryFrom<ScheduleFields> for Schedule {
             (None, None, Some(_), None, _) => Err(ScheduleError::CronWithoutDuration),
             (None, None, None, Some(_), _) => Err(ScheduleError::DurationWithoutCron),
             // Before the one-shot arms, so `start` with `until` names the
-            // rule it breaks rather than a mix the user never wrote
+            // rule it breaks rather than a mix the user never wrote.
             (_, _, None, None, Some(_)) => Err(ScheduleError::UntilWithoutCron),
             (Some(start), Some(end), None, None, None) if end <= start => {
                 Err(ScheduleError::EndBeforeStart)

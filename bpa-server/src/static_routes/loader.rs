@@ -148,10 +148,10 @@ fn routes<'a>(default_priority: u32) -> impl Parser<'a, &'a str, Vec<StaticRoute
         .then_ignore(end())
 }
 
-// The characters of the source line shown either side of the caret.
+/// The characters of the source line shown either side of the caret.
 const CONTEXT_CHARS: usize = 60;
 
-// The characters `text::newline()` ends a line on.
+/// Returns `true` if `c` is a character `text::newline()` ends a line on.
 fn is_line_terminator(c: char) -> bool {
     matches!(
         c,
@@ -159,8 +159,8 @@ fn is_line_terminator(c: char) -> bool {
     )
 }
 
-// The byte offset each line of `input` starts at, splitting on the same
-// terminators as the grammar's `text::newline()`, CR LF counted once.
+/// Returns the byte offset each line of `input` starts at, splitting on the
+/// same terminators as the grammar's `text::newline()`, CR LF counted once.
 fn line_starts(input: &str) -> Vec<usize> {
     let mut starts = vec![0];
     let mut chars = input.char_indices().peekable();
@@ -187,7 +187,7 @@ fn format_error(input: &str, starts: &[usize], error: &Rich<'_, char, Span>) -> 
         .map_or(input.len(), |&next| next)
         .max(line_start);
     let source_line = input[line_start..line_end].trim_end_matches(is_line_terminator);
-    // An error on the line's terminator sits just past its last character
+    // An error on the line's terminator sits just past its last character.
     let column = (offset - line_start).min(source_line.len());
 
     let before: Vec<char> = source_line[..column].chars().collect();
@@ -402,19 +402,19 @@ mod test {
         let input = "ipn:*.*.* Broken";
         let result = routes(DEFAULT_PRIORITY).parse(input).into_result();
         let errors = result.unwrap_err();
-        let formatted = format_error(input, &line_starts(input), &errors[0]);
+        let diagnostic = format_error(input, &line_starts(input), &errors[0]);
 
         assert!(
-            formatted.contains("line 1"),
-            "Should include line number, got: {formatted}"
+            diagnostic.contains("line 1"),
+            "Should include line number, got: {diagnostic}"
         );
         assert!(
-            formatted.contains("Broken"),
-            "Should include source context, got: {formatted}"
+            diagnostic.contains("Broken"),
+            "Should include source context, got: {diagnostic}"
         );
         assert!(
-            formatted.contains('^'),
-            "Should include caret indicator, got: {formatted}"
+            diagnostic.contains('^'),
+            "Should include caret indicator, got: {diagnostic}"
         );
     }
 
@@ -423,15 +423,15 @@ mod test {
         let input = "ipn:*.*.* via ipn:0.1.0\nBroken line here\nipn:2.*.* drop";
         let result = routes(DEFAULT_PRIORITY).parse(input).into_result();
         let errors = result.unwrap_err();
-        let formatted = format_error(input, &line_starts(input), &errors[0]);
+        let diagnostic = format_error(input, &line_starts(input), &errors[0]);
 
         assert!(
-            formatted.contains("line 2"),
-            "Should point to line 2, got: {formatted}"
+            diagnostic.contains("line 2"),
+            "Should point to line 2, got: {diagnostic}"
         );
         assert!(
-            formatted.contains("Broken line here"),
-            "Should show the offending line, got: {formatted}"
+            diagnostic.contains("Broken line here"),
+            "Should show the offending line, got: {diagnostic}"
         );
     }
 
@@ -444,13 +444,13 @@ mod test {
             .into_result()
             .unwrap_err();
         assert!(errors[0].span().start > 65_535);
-        let formatted = format_error(&input, &line_starts(&input), &errors[0]);
-        let lines: Vec<_> = formatted.lines().collect();
+        let diagnostic = format_error(&input, &line_starts(&input), &errors[0]);
+        let lines: Vec<_> = diagnostic.lines().collect();
         let caret = lines[2].chars().count() - 1;
         assert_eq!(
             lines[1].chars().nth(caret),
             input[errors[0].span().start..].chars().next(),
-            "{formatted}"
+            "{diagnostic}"
         );
         assert!(lines[1].len() < 200, "{}", lines[1].len());
     }
@@ -463,9 +463,9 @@ mod test {
             .parse(input)
             .into_result()
             .unwrap_err();
-        let formatted = format_error(input, &line_starts(input), &errors[0]);
-        let lines: Vec<_> = formatted.lines().collect();
-        assert_eq!(lines[1], "  ipn:*.*.* Broken", "{formatted}");
-        assert!(lines[0].starts_with("line 2: "), "{formatted}");
+        let diagnostic = format_error(input, &line_starts(input), &errors[0]);
+        let lines: Vec<_> = diagnostic.lines().collect();
+        assert_eq!(lines[1], "  ipn:*.*.* Broken", "{diagnostic}");
+        assert!(lines[0].starts_with("line 2: "), "{diagnostic}");
     }
 }
