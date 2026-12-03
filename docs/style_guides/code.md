@@ -68,7 +68,7 @@ There is no `[workspace.lints]` table; lint levels are Clippy's defaults under `
 
 ## Naming
 
-A name reads as `std` would write it. Source: the [API Guidelines naming chapter](https://rust-lang.github.io/api-guidelines/naming.html) and Clippy's naming lints.
+A name reads as `std` would write it; where `std` has no such value, as the crate that owns the type writes it, tokio for a runtime value, serde for a format one; and where both are silent, as this workspace already writes it. That is also the order to search in (C13): a name is found, not coined. Source: the [API Guidelines naming chapter](https://rust-lang.github.io/api-guidelines/naming.html) and Clippy's naming lints; the rules below measure `std`'s practice, and a count over `std` says nothing about a value `std` does not have.
 
 ### C11 MUST use the standard Rust case conventions
 
