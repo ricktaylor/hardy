@@ -1,15 +1,13 @@
-/*!
-This module defines the `Lifetime` newtype, the encoded representation
-of the RFC 9171 §4.2.1 bundle lifetime field carried in the primary
-block. The lifetime is the maximum number of milliseconds the bundle
-may live in the network from its creation timestamp before forwarders
-should drop it.
-
-The on-wire encoding is a bare unsigned integer (no array, no tag).
-Bare uints have **no** indefinite-length form, so the §4.1 carveout
-that `HopInfo` exploits does not apply — any non-shortest encoding
-is an unambiguous canonical-CBOR violation and is rejected.
-*/
+//! This module defines the `Lifetime` newtype, the encoded representation
+//! of the RFC 9171 §4.2.1 bundle lifetime field carried in the primary
+//! block. The lifetime is the maximum number of milliseconds the bundle
+//! may live in the network from its creation timestamp before forwarders
+//! should drop it.
+//!
+//! The on-wire encoding is a bare unsigned integer (no array, no tag).
+//! Bare uints have **no** indefinite-length form, so the §4.1 carveout
+//! that `HopInfo` exploits does not apply — any non-shortest encoding
+//! is an unambiguous canonical-CBOR violation and is rejected.
 
 use super::*;
 

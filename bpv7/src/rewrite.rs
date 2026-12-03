@@ -1,13 +1,11 @@
-/*!
-Applies queued rewrites (block removals and non-canonical re-emits) to a
-structurally-parsed bundle, returning a fresh [`Bundle`]
-and the chunk plan describing the new wire bytes.
-
-This is the apply step that consumers reach for after composing the
-classification / decrypt / verify primitives in [`crate::checks`] to decide
-*what* to rewrite. The heavy lifting (the BPSec cascade through
-BCB-encrypted BIBs) lives in [`crate::editor`] / `bpsec::edit`.
-*/
+//! Applies queued rewrites (block removals and non-canonical re-emits) to a
+//! structurally-parsed bundle, returning a fresh [`Bundle`]
+//! and the chunk plan describing the new wire bytes.
+//!
+//! This is the apply step that consumers reach for after composing the
+//! classification / decrypt / verify primitives in [`crate::checks`] to decide
+//! *what* to rewrite. The heavy lifting (the BPSec cascade through
+//! BCB-encrypted BIBs) lives in [`crate::editor`] / `bpsec::edit`.
 
 use alloc::vec::Vec;
 

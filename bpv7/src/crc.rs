@@ -1,9 +1,7 @@
-/*!
-This module provides functionality for handling Cyclic Redundancy Checks (CRCs)
-for bundles, as specified in RFC 9171. It supports different CRC types and
-provides functions for parsing and validating CRCs from incoming bundles, as
-well as appending CRCs to outgoing bundles.
-*/
+//! This module provides functionality for handling Cyclic Redundancy Checks (CRCs)
+//! for bundles, as specified in RFC 9171. It supports different CRC types and
+//! provides functions for parsing and validating CRCs from incoming bundles, as
+//! well as appending CRCs to outgoing bundles.
 
 use alloc::vec::Vec;
 

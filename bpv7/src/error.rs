@@ -1,9 +1,7 @@
-/*!
-This module defines the primary error type for the `bpv7` crate.
-
-The `Error` enum covers a wide range of issues that can occur during bundle
-processing, from parsing errors to semantic validation failures.
-*/
+//! This module defines the primary error type for the `bpv7` crate.
+//!
+//! The `Error` enum covers a wide range of issues that can occur during bundle
+//! processing, from parsing errors to semantic validation failures.
 
 use hardy_cbor::decode::{Error as CborError, Untagged};
 use thiserror::Error;

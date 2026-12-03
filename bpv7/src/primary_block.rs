@@ -1,11 +1,9 @@
-/*!
-The BPv7 primary block ([RFC 9171] §4.2). Defines the [`PrimaryBlock`]
-type — the bundle's identifying header (source/destination/report-to EIDs,
-creation timestamp, lifetime, fragment info, CRC) — together with its CBOR
-decode and emit. Reachable from [`Bundle::primary`](crate::bundle::Bundle).
-
-[RFC 9171]: https://www.rfc-editor.org/rfc/rfc9171.html
-*/
+//! The BPv7 primary block ([RFC 9171] §4.2). Defines the [`PrimaryBlock`]
+//! type — the bundle's identifying header (source/destination/report-to EIDs,
+//! creation timestamp, lifetime, fragment info, CRC) — together with its CBOR
+//! decode and emit. Reachable from [`Bundle::primary`](crate::bundle::Bundle).
+//!
+//! [RFC 9171]: https://www.rfc-editor.org/rfc/rfc9171.html
 
 use super::*;
 use crate::error::{CaptureFieldErr, require_canonical};

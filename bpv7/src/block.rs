@@ -1,8 +1,6 @@
-/*!
-This module defines the structure and components of a BPv7 block, which is the
-fundamental unit of a bundle. It includes definitions for block headers, flags,
-and the generic `Block` struct that represents all extension blocks.
-*/
+//! This module defines the structure and components of a BPv7 block, which is the
+//! fundamental unit of a bundle. It includes definitions for block headers, flags,
+//! and the generic `Block` struct that represents all extension blocks.
 
 use alloc::boxed::Box;
 use core::{

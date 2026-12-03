@@ -1,13 +1,11 @@
-/*!
-The streaming wire parser for BPv7 bundles ([RFC 9171]). [`BundleParser`]
-drives the structural decode incrementally; [`parse()`] is the one-shot
-convenience over it. Both yield a [`Parsed`] — the authoritative byte
-buffer, the structural [`Bundle`], and the decoded
-BPSec OperationSets. Keyed BPSec validation is layered on top by composing
-[`crate::checks`] and [`crate::rewrite`].
-
-[RFC 9171]: https://www.rfc-editor.org/rfc/rfc9171.html
-*/
+//! The streaming wire parser for BPv7 bundles ([RFC 9171]). [`BundleParser`]
+//! drives the structural decode incrementally; [`parse()`] is the one-shot
+//! convenience over it. Both yield a [`Parsed`] — the authoritative byte
+//! buffer, the structural [`Bundle`], and the decoded
+//! BPSec OperationSets. Keyed BPSec validation is layered on top by composing
+//! [`crate::checks`] and [`crate::rewrite`].
+//!
+//! [RFC 9171]: https://www.rfc-editor.org/rfc/rfc9171.html
 
 use super::*;
 

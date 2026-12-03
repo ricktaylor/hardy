@@ -1,34 +1,32 @@
-/*!
-BPSec-aware editing primitives.
-
-Layer 2 of bpv7's editing stack — adds key-aware operations to the
-BPSec-agnostic [`crate::editor::Editor`]. The [`BPSecEditor`] extension
-trait provides:
-
-- [`BPSecEditor::remove_blocks`](crate::bpsec::edit::BPSecEditor::remove_blocks) — bulk
-  cascade-through-encrypted-BIB block removal. Lenient: silently
-  retains the covered targets of any BIB that would be partially shrunk
-  without an available Encrypt key, and returns the actually-removed
-  set. For naive single-block removal that errors on any BPSec
-  involvement, use [`Editor::remove_block`](crate::editor::Editor::remove_block) instead.
-- [`BPSecEditor::remove_integrity`](crate::bpsec::edit::BPSecEditor::remove_integrity) — strip a target block's BIB
-  signature, restoring CRC if necessary. Keyless.
-
-and the free function [`remove_encryption`](crate::bpsec::edit::remove_encryption) decrypts a target block and
-rewrites it in plaintext, including the §3.8 share-target handshake with
-any BIB that covers the decrypted block.
-
-The bare [`crate::editor::Editor`] stays key-free and refuses cascades
-through encrypted BIBs with [`crate::editor::Error::BibIsEncrypted`].
-The capability is opt-in: callers that want it pull
-`use hardy_bpv7::bpsec::edit::BPSecEditor;` into scope; callers that
-don't, don't see the methods.
-
-Both the BPA's output doors (applying the RFC 9172 §5.1.1 removals its
-ingress scheduled) and external tools / third-party callers (including
-`rewrite::apply_rewrites`) go through this trait for anything that
-needs a [`key::KeySource`].
-*/
+//! BPSec-aware editing primitives.
+//!
+//! Layer 2 of bpv7's editing stack — adds key-aware operations to the
+//! BPSec-agnostic [`crate::editor::Editor`]. The [`BPSecEditor`] extension
+//! trait provides:
+//!
+//! - [`BPSecEditor::remove_blocks`](crate::bpsec::edit::BPSecEditor::remove_blocks) — bulk
+//!   cascade-through-encrypted-BIB block removal. Lenient: silently
+//!   retains the covered targets of any BIB that would be partially shrunk
+//!   without an available Encrypt key, and returns the actually-removed
+//!   set. For naive single-block removal that errors on any BPSec
+//!   involvement, use [`Editor::remove_block`](crate::editor::Editor::remove_block) instead.
+//! - [`BPSecEditor::remove_integrity`](crate::bpsec::edit::BPSecEditor::remove_integrity) — strip a target block's BIB
+//!   signature, restoring CRC if necessary. Keyless.
+//!
+//! and the free function [`remove_encryption`](crate::bpsec::edit::remove_encryption) decrypts a target block and
+//! rewrites it in plaintext, including the §3.8 share-target handshake with
+//! any BIB that covers the decrypted block.
+//!
+//! The bare [`crate::editor::Editor`] stays key-free and refuses cascades
+//! through encrypted BIBs with [`crate::editor::Error::BibIsEncrypted`].
+//! The capability is opt-in: callers that want it pull
+//! `use hardy_bpv7::bpsec::edit::BPSecEditor;` into scope; callers that
+//! don't, don't see the methods.
+//!
+//! Both the BPA's output doors (applying the RFC 9172 §5.1.1 removals its
+//! ingress scheduled) and external tools / third-party callers (including
+//! `rewrite::apply_rewrites`) go through this trait for anything that
+//! needs a [`key::KeySource`].
 
 use alloc::{boxed::Box, vec::Vec};
 

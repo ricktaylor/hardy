@@ -1,9 +1,7 @@
-/*!
-This module defines the `HopInfo` struct, which is used to track the hop limit
-and hop count of a bundle as it traverses the network. This information is
-typically part of the bundle's primary block and is used to prevent infinite
-loops and to control the bundle's lifetime in the network.
-*/
+//! This module defines the `HopInfo` struct, which is used to track the hop limit
+//! and hop count of a bundle as it traverses the network. This information is
+//! typically part of the bundle's primary block and is used to prevent infinite
+//! loops and to control the bundle's lifetime in the network.
 
 use core::num::NonZeroU8;
 

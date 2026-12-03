@@ -1,15 +1,13 @@
-/*!
-This module defines the `BundleAge` newtype, the encoded body of the
-RFC 9171 §4.4.2 Bundle Age extension block. The block carries the
-number of milliseconds elapsed between the bundle's creation and the
-current point in its lifetime, used by intermediate nodes when the
-source had no usable clock at creation.
-
-The on-wire encoding is a bare unsigned integer (no array, no tag).
-Bare uints have **no** indefinite-length form, so the §4.1 carveout
-that `HopInfo` exploits does not apply here — any non-shortest
-encoding is an unambiguous canonical-CBOR violation and is rejected.
-*/
+//! This module defines the `BundleAge` newtype, the encoded body of the
+//! RFC 9171 §4.4.2 Bundle Age extension block. The block carries the
+//! number of milliseconds elapsed between the bundle's creation and the
+//! current point in its lifetime, used by intermediate nodes when the
+//! source had no usable clock at creation.
+//!
+//! The on-wire encoding is a bare unsigned integer (no array, no tag).
+//! Bare uints have **no** indefinite-length form, so the §4.1 carveout
+//! that `HopInfo` exploits does not apply here — any non-shortest
+//! encoding is an unambiguous canonical-CBOR violation and is rejected.
 
 use super::*;
 

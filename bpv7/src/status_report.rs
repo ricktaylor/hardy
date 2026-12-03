@@ -1,9 +1,7 @@
-/*!
-This module provides functionality for creating, parsing, and managing BPv7 bundle status reports.
-
-A `BundleStatusReport` is a type of `AdministrativeRecord` used in a Bundle Protocol agent to report
-on the status of a bundle. This can include events like bundle reception, forwarding, delivery, and deletion.
-*/
+//! This module provides functionality for creating, parsing, and managing BPv7 bundle status reports.
+//!
+//! A `BundleStatusReport` is a type of `AdministrativeRecord` used in a Bundle Protocol agent to report
+//! on the status of a bundle. This can include events like bundle reception, forwarding, delivery, and deletion.
 
 use alloc::boxed::Box;
 

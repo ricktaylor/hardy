@@ -1,7 +1,5 @@
-/*!
-This module provides a representation of DTN time, which is defined as the
-number of milliseconds since the DTN epoch (2000-01-01 00:00:00 UTC).
-*/
+//! This module provides a representation of DTN time, which is defined as the
+//! number of milliseconds since the DTN epoch (2000-01-01 00:00:00 UTC).
 
 use crate::Error;
 use core::fmt;
