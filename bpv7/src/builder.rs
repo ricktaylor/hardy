@@ -5,11 +5,15 @@ use hardy_cbor::encode::{Array, BytesHeader, Raw, emit, emit_array, try_emit_arr
 use thiserror::Error;
 
 use crate::{HashMap, block, bundle, crc, creation_timestamp, eid, error, hop_info, primary_block};
+/// Errors that can occur when building a bundle.
 #[derive(Debug, Error)]
 pub enum Error {
+    /// The primary block cannot be added as a block; the builder emits it
+    /// from its own fields.
     #[error("cannot add a primary block")]
     PrimaryBlock,
 
+    /// The block has no block-type-specific data, which every block carries.
     #[error("no block specific data set")]
     NoBlockData,
 
@@ -18,6 +22,8 @@ pub enum Error {
     #[error("a payload of {0} bytes carries the bundle's wire form past u64::MAX")]
     PayloadLengthOverflow(u64),
 
+    /// The bundle the builder emitted does not hold together — an
+    /// unrecognised CRC type, for one.
     #[error(transparent)]
     InternalError(#[from] error::Error),
 }

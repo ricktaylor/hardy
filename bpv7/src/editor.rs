@@ -8,26 +8,38 @@ use thiserror::Error;
 use super::*;
 use crate::reader::{Availability, Reader};
 
+/// Errors that can occur when editing a bundle.
 #[derive(Debug, Error)]
 pub enum Error {
+    /// The bundle already holds a block of this type, which may appear only
+    /// once.
     #[error("attempt to add duplicate block of type {0:?}")]
     IllegalDuplicate(block::Type),
 
+    /// Every block number is in use, so no further block can be added.
     #[error("no more available block numbers")]
     OutOfBlockNumbers,
 
+    /// The primary block cannot be added, removed or edited as a block; its
+    /// fields have setters of their own.
     #[error("cannot edit the primary block")]
     PrimaryBlock,
 
+    /// The payload block cannot be removed: every bundle has one.
     #[error("cannot remove the payload block")]
     PayloadBlock,
 
+    /// The bundle has no block with this number.
     #[error("no such block number {0}")]
     NoSuchBlock(u64),
 
+    /// The block is covered by a BIB that is itself encrypted, so an edit
+    /// would break a signature this node cannot read.
     #[error("block {0} is protected by an encrypted BIB; use remove_integrity() first")]
     BibIsEncrypted(u64),
 
+    /// The primary block is covered by a BIB, which an edit to the primary
+    /// would break.
     #[error("primary block is protected by a BIB; use remove_integrity(0) first")]
     PrimaryBlockHasBib,
 
@@ -38,11 +50,15 @@ pub enum Error {
     #[error("security block {0} has an operation whose scope includes the primary block")]
     PrimaryInSecurityScope(u64),
 
+    /// The BIB named here targets the block being decrypted and cannot
+    /// itself be decrypted, so leaving it would break RFC 9172 §3.8.
     #[error(
         "cannot decrypt BIB {0} that targets the decrypted block; this would violate RFC 9172 §3.8"
     )]
     CannotDecryptRelatedBib(u64),
 
+    /// Security blocks are added and removed by the BPSec `Signer` and
+    /// `Encryptor`, not by the editor.
     #[error("security blocks (BIB/BCB) must be managed via Signer/Encryptor, not the Editor")]
     SecurityBlock,
 
@@ -52,6 +68,7 @@ pub enum Error {
     #[error("block {0} requests report_on_failure, which the bundle forbids")]
     ReportOnFailureForbidden(u64),
 
+    /// Re-encoding the edited bundle failed.
     #[error(transparent)]
     Builder(#[from] builder::Error),
 }
