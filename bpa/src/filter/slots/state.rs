@@ -1,8 +1,9 @@
 //! The staged slot write and the bundle's at-rest classification state.
 
+use alloc::sync::Arc;
 use core::fmt::{self, Debug, Formatter};
 
-use crate::{Arc, BTreeMap};
+use crate::BTreeMap;
 
 /// One staged slot write: the slot's declared name and its encoded value.
 #[derive(Clone, PartialEq, Eq)]

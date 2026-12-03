@@ -1,8 +1,9 @@
+use alloc::sync::Arc;
 use hardy_eid_patterns::EidPattern;
 
 use super::{Error, Result, RoutingSink};
 use crate::{
-    Arc, async_trait,
+    async_trait,
     routing::{action::RouteAction, rib::Rib},
 };
 

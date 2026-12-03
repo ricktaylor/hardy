@@ -1,3 +1,4 @@
+use alloc::sync::Arc;
 use futures::{FutureExt, join, select_biased};
 use hardy_async::channel::bounded;
 use hardy_bpv7::status_report::ReasonCode;
@@ -7,7 +8,7 @@ use tracing::info;
 use tracing::instrument;
 
 use super::{RecoveryResponse, store::Store};
-use crate::{Arc, bundle::Bundle, dispatcher::Dispatcher};
+use crate::{bundle::Bundle, dispatcher::Dispatcher};
 
 impl Store {
     /// Runs the store consistency check to completion.

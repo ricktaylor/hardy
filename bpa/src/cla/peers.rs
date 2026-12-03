@@ -1,10 +1,11 @@
+use alloc::sync::Arc;
 use hardy_async::{TaskPool, sync::spin::RwLock};
 use hardy_bpv7::eid::Eid;
 use tracing::warn;
 
 use super::*;
 use crate::{
-    Arc, HashMap, HashSet,
+    HashMap, HashSet,
     bundle::{Bundle, BundleStatus},
     dispatcher::Dispatcher,
     policy::FlowController,

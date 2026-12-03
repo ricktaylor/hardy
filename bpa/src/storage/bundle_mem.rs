@@ -1,3 +1,4 @@
+use alloc::sync::Arc;
 use core::{fmt, mem::take, num::NonZeroUsize};
 
 use hardy_async::{async_trait, sync::Mutex};
@@ -11,7 +12,7 @@ use time::OffsetDateTime;
 use tracing::{info, warn};
 
 use super::{BundleStorage, RecoveryResponse, Result};
-use crate::{Arc, Bytes, stream::Sender};
+use crate::{Bytes, stream::Sender};
 
 const DEFAULT_CAPACITY: NonZeroUsize = NonZeroUsize::new(256 * 1_048_576).unwrap();
 

@@ -7,14 +7,11 @@
 //! fixes each input hook's payload peek as the maximum its registrations
 //! declare.
 
-use alloc::format;
+use alloc::{format, sync::Arc};
 use core::fmt::{self, Debug, Formatter};
 
 use self::chains::{ClassifierEntry, RewriterEntry, VerifierEntry};
-use crate::{
-    Arc,
-    filter::{Classifier, Rewriter, Verifier},
-};
+use crate::filter::{Classifier, Rewriter, Verifier};
 
 pub(crate) mod chains;
 

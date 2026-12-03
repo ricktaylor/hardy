@@ -8,6 +8,7 @@
 //! `use hardy_bpa::storage::{MetadataStorage, BundleStorage}` or
 //! `use hardy_bpa::storage::backend::*`.
 
+use alloc::sync::Arc;
 use core::error;
 
 use hardy_async::async_trait;
@@ -15,7 +16,7 @@ use hardy_bpv7::{bundle::Id, eid::Eid};
 use time::OffsetDateTime;
 
 use crate::{
-    Arc, Bytes,
+    Bytes,
     bundle::{Bundle, BundleMetadata, BundleStatus},
     stream::Sender,
 };

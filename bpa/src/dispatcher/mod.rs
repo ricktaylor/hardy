@@ -1,3 +1,4 @@
+use alloc::sync::Arc;
 use core::num::{NonZeroU64, NonZeroUsize};
 
 use futures::join;
@@ -16,6 +17,10 @@ use hardy_bpv7::{
     status_report::ReasonCode,
 };
 use hardy_eid_patterns::EidPattern;
+use trace_err::*;
+#[cfg(feature = "instrument")]
+use tracing::instrument;
+use tracing::{debug, warn};
 
 use super::*;
 use crate::{

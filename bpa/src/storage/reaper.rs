@@ -4,6 +4,7 @@
 //! soonest expiry and refills it from [`MetadataStorage::poll_expiry`] when
 //! it runs dry; see `docs/storage_subsystem_design.md`.
 
+use alloc::sync::Arc;
 use core::cmp::Ordering;
 
 use futures::{FutureExt, join, select_biased};
@@ -15,7 +16,7 @@ use tracing::debug;
 
 use super::MetadataStorage;
 use crate::{
-    Arc, BTreeSet,
+    BTreeSet,
     bundle::{Bundle, BundleStatus},
     dispatcher::Dispatcher,
 };

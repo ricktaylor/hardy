@@ -32,13 +32,14 @@
 //! counts every Drop and `bpa.filter.modified` every applied rewrite, both
 //! by hook.
 
+use alloc::sync::Arc;
 use core::fmt::{self, Debug, Formatter};
 
 use hardy_bpv7::{
     Bundle, eid::Eid, extension_editor::ExtensionEditor, reader::Reader, status_report::ReasonCode,
 };
 
-use crate::{Arc, bundle::BundleMetadata};
+use crate::bundle::BundleMetadata;
 
 mod engine;
 

@@ -1,12 +1,13 @@
 //! An LRU cache in front of a [`BundleStorage`] backend.
 
+use alloc::sync::Arc;
 use core::{fmt, num::NonZeroUsize};
 
 use hardy_async::{async_trait, sync::spin::Mutex};
 use lru::LruCache;
 
 use super::{BundleStorage, RecoveryResponse, Result};
-use crate::{Arc, Bytes, stream::Sender};
+use crate::{Bytes, stream::Sender};
 
 const DEFAULT_LRU_CAPACITY: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 

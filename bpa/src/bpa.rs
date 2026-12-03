@@ -1,3 +1,4 @@
+use alloc::sync::Arc;
 use hardy_async::async_trait;
 // Aliased: `services::Service` is the trait registered here.
 use hardy_bpv7::eid::{Eid, NodeId, Service as ServiceId};
@@ -5,7 +6,6 @@ use hardy_bpv7::eid::{Eid, NodeId, Service as ServiceId};
 use tracing::instrument;
 
 use crate::{
-    Arc,
     builder::BpaBuilder,
     cla::{self, Cla, ClaInit, registry::ClaRegistry},
     dispatcher::Dispatcher,

@@ -2,10 +2,8 @@
 //! executes.
 
 use super::{FilterPack, Pending};
-use crate::{
-    Arc,
-    filter::{Classifier, Rewriter, Verifier},
-};
+use crate::filter::{Classifier, Rewriter, Verifier};
+use alloc::sync::Arc;
 
 /// One frozen [`Verifier`] registration: the pack-prefixed diagnostic
 /// label and the filter.

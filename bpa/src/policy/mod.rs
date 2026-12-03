@@ -1,9 +1,10 @@
+use alloc::sync::Arc;
 use core::{
     fmt::{self, Debug, Formatter},
     num::NonZeroU32,
 };
 
-use crate::{Arc, HashMap, async_trait, bundle::Bundle};
+use crate::{HashMap, async_trait, bundle::Bundle};
 
 /// The null egress policy: a single FIFO queue with no prioritisation.
 pub mod null_policy;

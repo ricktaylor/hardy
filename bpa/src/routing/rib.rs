@@ -1,3 +1,4 @@
+use alloc::sync::Arc;
 use core::hash::BuildHasher;
 
 use arc_swap::ArcSwap;
@@ -28,7 +29,7 @@ use super::{
     table::{Entry, LookupResult, RouteTable, Trail},
 };
 use crate::{
-    Arc, HashMap, HashSet,
+    HashMap, HashSet,
     bundle::Bundle,
     cla::{ClaAddressType, registry::Cla},
     dispatcher::Dispatcher,

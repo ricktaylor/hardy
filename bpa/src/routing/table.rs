@@ -1,3 +1,4 @@
+use alloc::sync::Arc;
 use core::cmp::Ordering;
 
 use hardy_bpv7::{eid::Eid, status_report::ReasonCode};
@@ -13,7 +14,7 @@ use super::{
     action::{Action, InternalAction, RouteAction},
 };
 use crate::{
-    Arc, BTreeMap, BTreeSet, HashSet, btree_map, node_ids::NodeIds, services::registry::Service,
+    BTreeMap, BTreeSet, HashSet, btree_map, node_ids::NodeIds, services::registry::Service,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

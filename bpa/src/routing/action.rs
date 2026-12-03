@@ -1,8 +1,9 @@
+use alloc::sync::Arc;
 use core::{cmp::Ordering, fmt};
 
 use hardy_bpv7::{eid::Eid, status_report::ReasonCode};
 
-use crate::{Arc, services::registry::Service};
+use crate::services::registry::Service;
 
 /// What routing agents configure. Validated on insert into the route table.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

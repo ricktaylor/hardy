@@ -315,7 +315,7 @@ fn rewrite(
 
 #[cfg(test)]
 mod tests {
-    use alloc::borrow::Cow;
+    use alloc::{borrow::Cow, sync::Arc};
     #[cfg(feature = "rfc9173")]
     use core::num::NonZeroU8;
     use core::sync::atomic::{AtomicUsize, Ordering};
@@ -345,7 +345,6 @@ mod tests {
 
     use super::*;
     use crate::{
-        Arc,
         bundle::{BundleMetadata, BundleStatus},
         filter::{
             Classifier, Rewriter, Verifier,

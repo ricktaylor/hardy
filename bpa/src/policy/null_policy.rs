@@ -1,10 +1,11 @@
+use alloc::sync::Arc;
 use core::{
     fmt::{self, Debug, Formatter},
     num::NonZeroU32,
 };
 
 use crate::{
-    Arc, async_trait,
+    async_trait,
     bundle::Bundle,
     policy::{self, EgressQueue, EgressQueueSet},
 };

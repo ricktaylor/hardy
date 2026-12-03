@@ -1,3 +1,4 @@
+use alloc::sync::Arc;
 use core::num::NonZeroUsize;
 
 use hardy_async::{TaskPool, sync::spin::Mutex};
@@ -10,7 +11,7 @@ use tracing::instrument;
 
 use super::{BundleStorage, ConfirmResponse, MetadataStorage, reaper::Reaper};
 use crate::{
-    Arc, Bytes,
+    Bytes,
     bundle::{Bundle, BundleStatus},
     dispatcher::Dispatcher,
     otel_metrics::status_label,

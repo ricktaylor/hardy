@@ -67,16 +67,11 @@ pub type Error = Box<dyn core::error::Error + Send + Sync>;
 
 #[cfg(not(feature = "std"))]
 use alloc::collections::{BTreeMap, BTreeSet, btree_map};
-use alloc::sync::{Arc, Weak};
 #[cfg(feature = "std")]
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map, hash_map};
 
 #[cfg(not(feature = "std"))]
 use hashbrown::{HashMap, HashSet, hash_map};
-use trace_err::*;
-#[cfg(feature = "instrument")]
-use tracing::instrument;
-use tracing::{debug, error, info, warn};
 
 pub use bytes::{Bytes, BytesMut};
 pub use hardy_async::async_trait;

@@ -1,3 +1,4 @@
+use alloc::sync::Arc;
 use core::{str::from_utf8, time::Duration};
 
 use hardy_bpv7::{
@@ -11,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::{
-    Arc,
     cla::ClaAddress,
     filter::slots::{
         Blob, MetadataDelta, Slot, SlotValue,

@@ -1,8 +1,8 @@
+use alloc::sync::Arc;
 use core::num::NonZeroU32;
 
 use super::*;
 use crate::{
-    Arc,
     bundle::Bundle,
     dispatcher::Dispatcher,
     policy::{self, EgressQueueSet},

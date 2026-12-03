@@ -1,3 +1,4 @@
+use alloc::sync::Arc;
 use core::ops::Range;
 
 use futures::{FutureExt, join, select_biased};
@@ -13,7 +14,7 @@ use tracing::debug;
 
 use super::store::Store;
 use crate::{
-    Arc, Bytes, HashMap,
+    Bytes, HashMap,
     bundle::{Bundle, BundleStatus, Origin},
     otel_metrics::status_label,
 };

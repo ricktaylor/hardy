@@ -21,6 +21,7 @@
 //! The target status means exactly "queued in this channel": while a bundle
 //! keeps it, the poller re-pushes it.
 
+use alloc::sync::Arc;
 use futures::{FutureExt, pin_mut, select_biased};
 use hardy_async::{
     Notify, channel,
@@ -33,10 +34,7 @@ use trace_err::*;
 use tracing::debug;
 
 use super::store::Store;
-use crate::{
-    Arc,
-    bundle::{Bundle, BundleStatus},
-};
+use crate::bundle::{Bundle, BundleStatus};
 
 /// The channel's state, stored in an atomic.
 #[repr(usize)]
