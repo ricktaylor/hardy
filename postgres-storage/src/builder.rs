@@ -1,6 +1,9 @@
 //! Builder for [`PostgresStorage`].
 
-use core::num::NonZeroU32;
+use core::{
+    fmt::{self, Debug, Formatter},
+    num::NonZeroU32,
+};
 use std::time::Duration;
 
 use sqlx::postgres::PgPoolOptions;
@@ -132,5 +135,40 @@ impl PostgresStorageBuilder {
             upgrade,
         )
         .await
+    }
+}
+
+impl Debug for PostgresStorageBuilder {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PostgresStorageBuilder")
+            // A connection URL carries the password in its userinfo, so
+            // only whether one is set is printed.
+            .field(
+                "database_url",
+                &self.database_url.as_ref().map(|_| "secret"),
+            )
+            .field("max_connections", &self.max_connections)
+            .field("min_connections", &self.min_connections)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("idle_timeout", &self.idle_timeout)
+            .field("max_lifetime", &self.max_lifetime)
+            .field("poll_page_size", &self.poll_page_size)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PostgresStorageBuilder;
+
+    #[test]
+    fn debug_keeps_the_password_out_of_the_connection_url() {
+        let debug = format!(
+            "{:?}",
+            PostgresStorageBuilder::new().database_url("postgres://hardy:hunter2@db.example/hardy")
+        );
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(!debug.contains("db.example"), "{debug}");
+        assert!(debug.contains("database_url: Some"), "{debug}");
     }
 }

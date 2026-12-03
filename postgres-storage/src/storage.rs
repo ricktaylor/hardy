@@ -1,10 +1,12 @@
+use core::fmt::{self, Debug, Formatter};
+
 use hardy_bpa::{
     async_trait,
     bundle::{Bundle, BundleStatus, StoredBundle, StoredBundleRef},
     storage::{self, ConfirmResponse},
-    stream::Sender,
+    stream::{Sender, send_all},
 };
-use hardy_bpv7::eid::Eid;
+use hardy_bpv7::{bundle::Id, eid::Eid};
 use serde_json::{from_slice, to_vec};
 use sqlx::{
     FromRow, PgPool, Postgres,
@@ -99,6 +101,14 @@ impl PostgresStorage {
     }
 }
 
+impl Debug for PostgresStorage {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PostgresStorage")
+            .field("poll_page_size", &self.poll_page_size)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Acquire a connection and open a REPEATABLE READ READ ONLY transaction in one round trip,
 /// saving the extra RTT that `pool.begin()` + `SET TRANSACTION` would require.
 ///
@@ -190,7 +200,7 @@ fn decode_record(
 #[async_trait]
 impl storage::MetadataStorage for PostgresStorage {
     #[cfg_attr(feature = "instrument", instrument(skip_all, fields(bundle.id = %bundle_id)))]
-    async fn get(&self, bundle_id: &hardy_bpv7::bundle::Id) -> storage::Result<Option<Bundle>> {
+    async fn get(&self, bundle_id: &Id) -> storage::Result<Option<Bundle>> {
         let bundle_key = bundle_id.to_key();
 
         let row = query_as::<_, MetadataRow>(
@@ -256,7 +266,7 @@ impl storage::MetadataStorage for PostgresStorage {
     #[cfg_attr(feature = "instrument", instrument(skip_all, fields(bundle.id = %bundle_id)))]
     async fn swap_status(
         &self,
-        bundle_id: &hardy_bpv7::bundle::Id,
+        bundle_id: &Id,
         expected: &BundleStatus,
         status: &BundleStatus,
     ) -> storage::Result<bool> {
@@ -309,11 +319,7 @@ impl storage::MetadataStorage for PostgresStorage {
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip_all, fields(bundle.id = %bundle_id)))]
-    async fn tombstone_if(
-        &self,
-        bundle_id: &hardy_bpv7::bundle::Id,
-        expected: &BundleStatus,
-    ) -> storage::Result<bool> {
+    async fn tombstone_if(&self, bundle_id: &Id, expected: &BundleStatus) -> storage::Result<bool> {
         let bundle_key = bundle_id.to_key();
         let expected = status::StatusFields::try_from(expected)?;
 
@@ -346,7 +352,7 @@ impl storage::MetadataStorage for PostgresStorage {
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip_all, fields(bundle.id = %bundle_id)))]
-    async fn tombstone(&self, bundle_id: &hardy_bpv7::bundle::Id) -> storage::Result<()> {
+    async fn tombstone(&self, bundle_id: &Id) -> storage::Result<()> {
         let bundle_key = bundle_id.to_key();
 
         // Delete the metadata row; bundles row is kept permanently so its UNIQUE
@@ -368,10 +374,7 @@ impl storage::MetadataStorage for PostgresStorage {
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip_all, fields(bundle.id = %bundle_id)))]
-    async fn confirm_exists(
-        &self,
-        bundle_id: &hardy_bpv7::bundle::Id,
-    ) -> storage::Result<Option<ConfirmResponse>> {
+    async fn confirm_exists(&self, bundle_id: &Id) -> storage::Result<Option<ConfirmResponse>> {
         let bundle_key = bundle_id.to_key();
 
         // Atomic: SELECT + DELETE in one transaction so a concurrent
@@ -446,16 +449,13 @@ impl storage::MetadataStorage for PostgresStorage {
                 .collect::<Result<Vec<_>, _>>()?;
             txn.commit().await?;
 
-            for bundle in bundles {
-                if stream.send(bundle).await.is_err() {
-                    // Consumer closed before the page was fully delivered.
-                    // The CTE already deleted these rows from the DB; log so
-                    // the operator knows deletion reports may be missing.
-                    warn!(
-                        "Recovery consumer closed mid-page; remaining orphaned bundles will not receive deletion reports"
-                    );
-                    return Ok(());
-                }
+            if send_all(stream, bundles).await.is_err() {
+                // The CTE has already deleted these rows, so the reports the
+                // undelivered orphans would have produced are lost.
+                warn!(
+                    "Recovery consumer closed mid-page; remaining orphaned bundles will not receive deletion reports"
+                );
+                return Ok(());
             }
         }
     }
@@ -610,10 +610,10 @@ impl storage::MetadataStorage for PostgresStorage {
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
     async fn poll_service_waiting(
         &self,
-        source: hardy_bpv7::eid::Eid,
+        source: Eid,
         stream: &dyn Sender<Bundle>,
     ) -> storage::Result<()> {
-        let source_str = source.to_string();
+        let service_eid = source.to_string();
         let bundle_status = BundleStatus::WaitingForService { service: source };
 
         let mut conn = begin_snapshot(&self.pool).await?;
@@ -632,7 +632,7 @@ impl storage::MetadataStorage for PostgresStorage {
                  LIMIT $5",
             )
             .bind(status::BundleStatusKind::WaitingForService)
-            .bind(&source_str)
+            .bind(&service_eid)
             .bind(last_received_at)
             .bind(last_id)
             .bind(self.poll_page_size)

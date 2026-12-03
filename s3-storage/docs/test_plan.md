@@ -28,7 +28,7 @@ Trait-level contract testing (save, load, delete, recovery scan) is covered by t
 
 ## 3. Generic Harness Coverage
 
-This backend is registered in the storage harness with `storage_blob_tests_async!(s3, ...)`. The following suite runs against S3:
+This backend is registered in the storage harness with `storage_blob_tests!(s3, async ...)`. The following suite runs against S3:
 
 - Suite D: Payload Operations (BLOB-01..05)
 

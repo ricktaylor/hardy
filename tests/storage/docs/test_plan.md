@@ -55,10 +55,8 @@ Backends are registered in `tests/storage_harness.rs` using macros that generate
 
 | Macro | Setup signature | Use case |
 | :--- | :--- | :--- |
-| `storage_meta_tests!` | `fn() -> (Guard, Arc<dyn MetadataStorage>)` | Sync setup (Memory, SQLite) |
-| `storage_blob_tests!` | `fn() -> (Guard, Arc<dyn BundleStorage>)` | Sync setup (Memory, Local disk) |
-| `storage_meta_tests_async!` | `async fn() -> (Guard, Arc<dyn MetadataStorage>)` | Async setup (PostgreSQL) |
-| `storage_blob_tests_async!` | `async fn() -> (Guard, Arc<dyn BundleStorage>)` | Async setup (S3) |
+| `storage_meta_tests!` | `fn() -> (Guard, Arc<dyn MetadataStorage>)`, or `async fn` with the `async` marker | Memory, SQLite; PostgreSQL (async) |
+| `storage_blob_tests!` | `fn() -> (Guard, Arc<dyn BundleStorage>)`, or `async fn` with the `async` marker | Memory, Local disk; S3 (async) |
 | `storage_recovery_tests!` | either; `async` before the setup path for an async one | The recovery tests META-05, META-12 and META-13, for a persistent backend (SQLite, PostgreSQL) |
 
 The `Guard` type is returned by the setup function and dropped when the test completes. This provides RAII cleanup regardless of test outcome.

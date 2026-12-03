@@ -75,7 +75,7 @@ AWS_SECRET_ACCESS_KEY=rustfsadmin \
 
 1. Add the crate dependency (optionally feature-gated) to `Cargo.toml`.
 2. Add a setup function in `src/lib.rs` returning `(Guard, Arc<dyn MetadataStorage>)` or `(Guard, Arc<dyn BundleStorage>)`.
-3. Register it in `tests/storage_harness.rs` using `storage_meta_tests!` / `storage_blob_tests!` (sync setup) or `storage_meta_tests_async!` / `storage_blob_tests_async!` (async setup).
+3. Register it in `tests/storage_harness.rs` using `storage_meta_tests!` / `storage_blob_tests!`, with `async` before the setup path for an async setup function (`storage_meta_tests!(postgres, async storage_tests::postgres_meta_setup)`).
 4. If the backend is persistent, also register it with `storage_recovery_tests!` (`async` before the setup path for an async setup). Its tests (META-05, META-12, META-13) only apply to persistent backends.
 
 ## Documentation

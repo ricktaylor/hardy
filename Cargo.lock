@@ -2222,7 +2222,6 @@ dependencies = [
  "directories",
  "hardy-bpa",
  "hardy-bpv7",
- "hardy-cbor",
  "regex",
  "rusqlite",
  "serde",
