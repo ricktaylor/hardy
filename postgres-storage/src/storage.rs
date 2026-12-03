@@ -1,3 +1,5 @@
+use core::fmt::{self, Debug, Formatter};
+
 use hardy_bpa::{
     async_trait,
     bundle::{Bundle, BundleStatus, StoredBundle, StoredBundleRef},
@@ -96,6 +98,14 @@ impl PostgresStorage {
             pool,
             poll_page_size: i64::from(poll_page_size.get()),
         })
+    }
+}
+
+impl Debug for PostgresStorage {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PostgresStorage")
+            .field("poll_page_size", &self.poll_page_size)
+            .finish_non_exhaustive()
     }
 }
 

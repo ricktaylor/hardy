@@ -126,6 +126,14 @@ impl SqliteStorage {
     }
 }
 
+impl Debug for SqliteStorage {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SqliteStorage")
+            .field("path", &self.readers.path())
+            .finish_non_exhaustive()
+    }
+}
+
 fn open_write_connection(path: &Path, mut upgrade: bool) -> Result<Connection, Error> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let mut connection = match Connection::open_with_flags(path, flags) {

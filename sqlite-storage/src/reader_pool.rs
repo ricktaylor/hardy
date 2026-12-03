@@ -6,7 +6,7 @@
 
 use std::{
     num::NonZeroUsize,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread::available_parallelism,
 };
@@ -36,6 +36,10 @@ impl ReaderPool {
             idle: Mutex::new(Vec::with_capacity(size)),
             permits: Arc::new(Semaphore::new(size)),
         }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     // Runs `read` on a pooled connection, off the async runtime. A read sees
