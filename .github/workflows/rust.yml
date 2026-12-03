@@ -166,6 +166,54 @@ jobs:
           -p hardy-btpu
           --target thumbv6m-none-eabi
 
+  # Cargo unifies features across the workspace, so no job above ever
+  # builds a crate with a sparse feature set. cargo-hack checks each
+  # library crate with no features, each feature alone, and every pair.
+  features:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+
+      - name: Use cached dependencies and artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: features
+
+      - name: Setup protoc
+        uses: ./.github/actions/setup-protoc
+        with:
+          version: ${{ env.PROTOC_VERSION }}
+
+      - name: Install cargo-hack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-hack
+
+      # --no-dev-deps checks the crate as a dependency; it rewrites
+      # Cargo.toml while it runs, so --locked cannot be used here (the
+      # checks job enforces the lockfile). Sparse configurations are
+      # built nowhere else, hence -D warnings.
+      - name: Check feature combinations
+        env:
+          RUSTFLAGS: -D warnings
+        run: >
+          cargo hack check --feature-powerset --depth 2 --no-dev-deps
+          -p hardy-cbor -p hardy-bpv7 -p hardy-eid-patterns -p hardy-proto
+
+      # hardy-async has no API without a runtime backend and hardy-bpa
+      # does not build without `tokio` yet, so both sweep with it pinned.
+      # TODO(bpa/docs/TODO.md): sweep hardy-bpa unrestricted once its
+      # --no-default-features build is clean.
+      - name: Check feature combinations (tokio pinned)
+        env:
+          RUSTFLAGS: -D warnings
+        run: >
+          cargo hack check --feature-powerset --depth 2 --features tokio
+          --no-dev-deps -p hardy-async -p hardy-bpa
+
   msrv:
     runs-on: ubuntu-latest
     steps:
