@@ -75,7 +75,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{
     runtime::Handle,
     spawn,
-    time::{Instant, sleep, timeout},
+    time::{Instant, timeout},
 };
 
 struct PipelineCla {
@@ -457,6 +457,7 @@ async fn deferred_removal_applied_at_egress() {
         "an unknown deletable block is accepted, not refused"
     );
 
+    // The timeout only bounds a regression.
     let forwarded = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
         .await
         .expect("timeout waiting for the forwarded bundle")
@@ -563,6 +564,7 @@ async fn deferred_removal_applied_at_delivery() {
         Acceptance::Accepted
     );
 
+    // The timeout only bounds a regression.
     let delivered = timeout(Duration::from_secs(5), delivered_rx.recv_async())
         .await
         .expect("timeout waiting for the delivered bundle")
@@ -967,16 +969,12 @@ async fn service_streamed_cancel_stores_nothing() {
     let result = service.sink.get().unwrap().send(&mut rx).await;
     assert!(matches!(result, Err(services::Error::StreamCancelled)));
 
-    // Nothing was originated: no forward may arrive.
-    assert!(
-        // Event-driven wait; the timeout only bounds a regression.
-        timeout(Duration::from_millis(500), forwarded_rx.recv_async(),)
-            .await
-            .is_err(),
-        "cancelled stream must not originate a bundle"
-    );
-
+    // The completed shutdown is the barrier proving the absence.
     bpa.shutdown().await;
+    assert!(
+        forwarded_rx.is_empty(),
+        "a cancelled stream must not originate a bundle"
+    );
 }
 
 // Unregistering a service wakes its in-flight sends immediately: a consumer
@@ -989,10 +987,12 @@ async fn service_unregister_cancels_parked_send() {
     let destination: Eid = "ipn:0.2.1".parse().unwrap();
     let data = build_bundle(&source_eid, &destination, b"parked");
 
-    // One segment then a stall — the sender stays alive throughout, so only
-    // registration teardown can end the stream.
-    let (tx, mut rx) = channel::bounded(2);
-    tx.send(Segment::Next(data.slice(..data.len() / 2)))
+    // Two segments then a stall — the sender stays alive throughout, so only
+    // registration teardown can end the stream. The channel holds one
+    // segment, so the second send completes only once the consumer has pulled
+    // the first and is in the stream.
+    let (tx, mut rx) = channel::bounded(1);
+    tx.send(Segment::Next(data.slice(..data.len() / 3)))
         .await
         .unwrap();
 
@@ -1000,14 +1000,13 @@ async fn service_unregister_cancels_parked_send() {
         let service = service.clone();
         spawn(async move { service.sink.get().unwrap().send(&mut rx).await })
     };
-
-    // Let the consumer enter the stream and park on the second pull.
-    // Known test-guide deviation (timed quiesce): scheduled for the
-    // dedicated pipeline de-flake pass (see bpa/docs/TODO.md).
-    sleep(Duration::from_millis(100)).await;
+    tx.send(Segment::Next(data.slice(data.len() / 3..data.len() / 2)))
+        .await
+        .unwrap();
 
     service.sink.get().unwrap().unregister().await;
 
+    // The timeout only bounds a regression.
     let result = timeout(Duration::from_secs(5), parked)
         .await
         .expect("parked send was not woken by unregistration")
@@ -1421,16 +1420,18 @@ async fn cla_unregister_cancels_parked_stream() {
         .await
         .unwrap();
 
-    // A producer that sends one segment then stalls — the sender stays
+    // A producer that sends two segments then stalls — the sender stays
     // alive throughout, so only registration teardown can end the stream.
-    // The segment is a genuine bundle prefix: the ingress gate parses
+    // The segments are a genuine bundle prefix: the ingress gate parses
     // eagerly, so arbitrary bytes would be rejected structurally instead
-    // of leaving the consumer parked on the next pull.
+    // of leaving the consumer parked on the next pull. The channel holds one
+    // segment, so the second send completes only once the consumer has pulled
+    // the first and is in the stream.
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
     let local_dest: Eid = "ipn:0.1.42".parse().unwrap();
     let inbound = build_bundle(&remote_source, &local_dest, b"parked");
-    let (tx, mut rx) = channel::bounded(2);
-    tx.send(Segment::Next(inbound.slice(..inbound.len() / 2)))
+    let (tx, mut rx) = channel::bounded(1);
+    tx.send(Segment::Next(inbound.slice(..inbound.len() / 3)))
         .await
         .unwrap();
 
@@ -1438,11 +1439,11 @@ async fn cla_unregister_cancels_parked_stream() {
         let cla = cla.clone();
         spawn(async move { cla.sink.get().unwrap().dispatch(None, None, &mut rx).await })
     };
-
-    // Let the consumer enter the stream and park on the second pull.
-    // Known test-guide deviation (timed quiesce): scheduled for the
-    // dedicated pipeline de-flake pass (see bpa/docs/TODO.md).
-    sleep(Duration::from_millis(100)).await;
+    tx.send(Segment::Next(
+        inbound.slice(inbound.len() / 3..inbound.len() / 2),
+    ))
+    .await
+    .unwrap();
 
     cla.sink.get().unwrap().unregister().await;
 
@@ -1494,18 +1495,11 @@ async fn cla_streamed_ingress_truncation_is_refused() {
     drop(tx); // no Final
 
     let result = cla.sink.get().unwrap().dispatch(None, None, &mut rx).await;
-    assert!(matches!(result, Ok(Acceptance::Refused)));
+    assert_eq!(result.unwrap(), Acceptance::Refused);
 
-    // Known test-guide deviation (quiet-window absence assert):
-    // scheduled for the dedicated pipeline de-flake pass (see bpa/docs/TODO.md).
-    assert!(
-        timeout(Duration::from_millis(500), app_rx.recv_async())
-            .await
-            .is_err(),
-        "truncated stream must not deliver"
-    );
-
+    // The completed shutdown is the barrier proving the absence.
     bpa.shutdown().await;
+    assert!(app_rx.is_empty(), "a truncated stream must not deliver");
 }
 
 // A CLA-door node with an application on ipn:0.1.42, for the abandoned
@@ -2828,9 +2822,10 @@ async fn assert_rejected_with_one_report(stream: &mut SegmentReceiver) {
     )
     .await
     .expect("a complete transfer must not hang the ingress task");
-    assert!(
-        matches!(result, Ok(Acceptance::Accepted)),
-        "an invalid bundle in a complete transfer is accepted and dropped: {result:?}"
+    assert_eq!(
+        result.unwrap(),
+        Acceptance::Accepted,
+        "an invalid bundle in a complete transfer is accepted and dropped"
     );
 
     // Event-driven wait; the timeout only bounds a regression.
@@ -2956,6 +2951,7 @@ async fn ingress_size_cap_refuses_oversized_bundle() {
             .await
             .unwrap();
         let mut stream = ParkedReceiver::new(&inbound, 1000, 3);
+        // The timeout only bounds a regression.
         assert_eq!(
             timeout(
                 Duration::from_secs(5),
@@ -3426,10 +3422,15 @@ async fn classifier_route_key_drives_the_lookup() {
         .unwrap();
 
     // Event-driven wait; the timeout only bounds a regression.
-    timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+    let forwarded = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
         .await
         .expect("Timeout waiting for the keyed bundle to forward")
         .expect("Channel closed");
+    let parsed = parse(forwarded).expect("Failed to parse forwarded bundle");
+    assert_eq!(
+        parsed.bundle.primary.destination,
+        "ipn:0.3.99".parse::<Eid>().unwrap()
+    );
 
     bpa.shutdown().await;
 }
@@ -3742,17 +3743,6 @@ async fn expect_offer(rx: &flume::Receiver<Id>) -> Id {
         .expect("Channel closed")
 }
 
-// Known test-guide deviation (quiet-window absence helper):
-// scheduled for the dedicated pipeline de-flake pass (see bpa/docs/TODO.md).
-async fn expect_no_offer(rx: &flume::Receiver<Id>) {
-    assert!(
-        timeout(Duration::from_secs(1), rx.recv_async())
-            .await
-            .is_err(),
-        "Unexpected CLA offer"
-    );
-}
-
 // INT-BPA-07: a transfer answered `Accepted` whose outcome is reported
 // `Failed` gets a
 // fresh routing decision and is re-offered to the CLA; the bundle is never
@@ -3823,7 +3813,6 @@ async fn deferred_outcome_completed_resolves() {
         .transfer_outcome(&id, TransferOutcome::Failed)
         .await
         .unwrap();
-    expect_no_offer(&offers_rx).await;
 
     // The completed bundle's id was committed: a re-arrival of the same
     // bundle is dropped as a duplicate rather than re-forwarded.
@@ -3831,9 +3820,13 @@ async fn deferred_outcome_completed_resolves() {
         cla.sink().dispatch(None, None, &mut data).await.unwrap(),
         Acceptance::Accepted
     );
-    expect_no_offer(&offers_rx).await;
 
+    // The completed shutdown is the barrier proving the absence.
     bpa.shutdown().await;
+    assert!(
+        offers_rx.is_empty(),
+        "a resolved transfer is neither re-offered nor re-forwarded"
+    );
 }
 
 // INT-BPA-09: removing the peer while a transfer awaits its outcome resolves
@@ -3950,7 +3943,6 @@ async fn deferred_outcome_ignores_wrong_cla() {
         .transfer_outcome(&id, TransferOutcome::Completed)
         .await
         .unwrap();
-    expect_no_offer(&offers_a).await;
 
     // The owning CLA's outcome is still honoured.
     cla_a
@@ -3960,9 +3952,14 @@ async fn deferred_outcome_ignores_wrong_cla() {
         .unwrap();
     let id2 = expect_offer(&offers_a).await;
     assert_eq!(id, id2, "Re-offer must be the same bundle");
-    expect_no_offer(&offers_b).await;
 
+    // The completed shutdown is the barrier proving the absence.
     bpa.shutdown().await;
+    assert!(
+        offers_a.is_empty(),
+        "the wrong CLA's outcome must not re-offer the bundle"
+    );
+    assert!(offers_b.is_empty(), "CLA B is never offered the bundle");
 }
 
 // INT-BPA-11, expiry during a CLA-owned transfer, is covered by
@@ -4098,6 +4095,7 @@ async fn forward_failure_park_recheck_redispatches() {
     // Released, the synchronous failure parks the bundle, and the park
     // detects the mid-flight routing change and re-dispatches.
     release_tx.send(()).expect("CLA gone");
+    // The timeout only bounds a regression.
     let offered = timeout(Duration::from_secs(5), offered_rx.recv_async())
         .await
         .expect("The park's recheck must re-dispatch the bundle")
@@ -4560,7 +4558,8 @@ async fn early_route_drop_never_awaits_the_payload() {
     assert!(status.deleted.is_some(), "deletion asserted");
     assert_eq!(status.reason, ReasonCode::NoKnownRouteToDestinationFromHere);
 
-    // Silent Drop: accepted while the source is parked, no report at all.
+    // Silent Drop: accepted while the source is parked, no report at all. The
+    // timeout only bounds a regression.
     let data = oversized("ipn:0.9.98");
     let mut stream = ParkedReceiver::new(&data, 1000, 3);
     assert_eq!(
@@ -4918,7 +4917,7 @@ async fn originate_route_drop_never_awaits_the_payload() {
     ));
 
     // Silent Drop: the originator still gets an error where the CLA gate
-    // drops silently.
+    // drops silently. The timeout only bounds a regression.
     let data = oversized("ipn:0.9.98");
     let mut stream = ParkedReceiver::new(&data, 1000, 3);
     let result = timeout(
@@ -5275,6 +5274,7 @@ async fn a_duplicate_after_a_restart_is_refused_at_the_insert() {
         .await
         .expect("the first raw send admits");
     for _ in 0..2 {
+        // The timeout only bounds a regression.
         timeout(Duration::from_secs(5), forwarded_rx.recv_async())
             .await
             .expect("Timeout waiting for a first-life forward")
