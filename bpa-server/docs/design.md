@@ -140,10 +140,10 @@ This enables interoperability with implementations that support only RFC 9171's 
 - `-h, --help` - Display help
 - `-V, --version` - Display version
 - `-c, --config FILE` - Use specified configuration file
-- `-u, --upgrade-store` - Upgrade storage format on startup
-- `-r, --recover-store` - Attempt recovery of damaged storage records
+- `-u, --upgrade-store` - Upgrade the stores in place to this build's format, then run recovery; an upgrade cannot be undone
+- `-r, --recover-store` - Reconcile the metadata store with the bundle store at startup
 
-The upgrade and recovery flags support maintenance operations when storage formats change between versions.
+Recovery runs only when one of these flags is given. A store whose schema is behind the build is refused until the node runs with `--upgrade-store`.
 
 ## Integration
 

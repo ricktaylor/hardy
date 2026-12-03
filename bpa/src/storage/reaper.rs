@@ -21,7 +21,8 @@ use futures::{FutureExt, join, select_biased};
 use hardy_async::{Notify, TaskPool, sync::Mutex};
 use hardy_bpv7::{bundle::Id, eid::Eid};
 use time::OffsetDateTime;
-use tracing::{debug, error};
+use trace_err::*;
+use tracing::debug;
 
 use crate::{
     Arc, BTreeSet,
@@ -164,11 +165,11 @@ impl Reaper {
             };
 
             for id in dead_bundle_ids {
-                if let Ok(Some(bundle)) = self
+                if let Some(bundle) = self
                     .metadata_storage
                     .get(&id)
                     .await
-                    .inspect_err(|e| error!("Failed to get metadata from store: {e}"))
+                    .trace_expect("Failed to get metadata from store")
                 {
                     // Hand-off commits at its claim: a bundle mid-`on_deliver`
                     // cannot be recalled from the service, and a transfer a
@@ -219,7 +220,7 @@ impl Reaper {
                 // channel after the consumer drops its receiver.
                 select_biased! {
                     r = self.metadata_storage.poll_expiry(&stream).fuse() => {
-                        let _ = r.inspect_err(|e| error!("Failed to poll store for expiry bundles: {e}"));
+                        r.trace_expect("Failed to poll store for expiry bundles");
                     }
                     _ = cancel_token.cancelled().fuse() => {}
                 }

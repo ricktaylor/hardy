@@ -117,7 +117,7 @@ fn throughput() {
 async fn run(config: &Config) {
     let dir = tempdir_in(&config.dir).unwrap();
     let store: Arc<dyn MetadataStorage> =
-        Arc::new(SqliteStorage::new(Some(dir.path().into()), None, true));
+        Arc::new(SqliteStorage::new(Some(dir.path().into()), None, true).unwrap());
     tombstones(&store, config.tombstones).await;
     prefill(&store, config.prefill).await;
 

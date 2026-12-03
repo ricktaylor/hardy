@@ -22,11 +22,13 @@ struct Args {
     #[arg(short = 'c', long = "config", value_name = "FILE")]
     config_file: Option<PathBuf>,
 
-    /// Upgrade the bundle store to the current format
+    /// Upgrade the stores to this build's format, in place, then run
+    /// recovery (as --recover-store). An upgrade cannot be undone: back up
+    /// the stores first
     #[arg(short = 'u', long = "upgrade-store")]
     upgrade_storage: bool,
 
-    /// Attempt to recover any damaged records in the store
+    /// Reconcile the metadata store with the bundle store at startup
     #[arg(short = 'r', long = "recover-store")]
     recover_storage: bool,
 }
@@ -63,6 +65,9 @@ async fn main() -> anyhow::Result<()> {
     let tasks = TaskPool::new();
     hardy_async::signal::listen_for_cancel(&tasks);
 
-    let server = BpaServer::new(config, tasks, args.upgrade_storage, args.recover_storage).await?;
+    // An upgrade can remove records for recovery to rebuild from the bundle
+    // data, so it always runs recovery.
+    let recover_storage = args.recover_storage || args.upgrade_storage;
+    let server = BpaServer::new(config, tasks, args.upgrade_storage, recover_storage).await?;
     server.run().await
 }

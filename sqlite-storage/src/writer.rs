@@ -32,7 +32,6 @@ use tokio::sync::{
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     oneshot::{Sender, channel},
 };
-use trace_err::*;
 
 use super::{
     checkpoint::Checkpointer,
@@ -78,16 +77,15 @@ pub struct Writer {
 impl Writer {
     // Starts the writer thread on `conn`, the store's writing connection
     // to the database at `path`.
-    pub fn new(conn: Connection, path: &Path) -> Self {
-        let checkpointer = Checkpointer::start(&conn, path)
-            .trace_expect("Failed to start the metadata checkpoint thread");
+    pub fn new(conn: Connection, path: &Path) -> Result<Self, crate::Error> {
+        let checkpointer = Checkpointer::start(&conn, path).map_err(crate::Error::Checkpointer)?;
         let (queue, jobs) = unbounded_channel();
         let thread = JoinOnDrop::spawn("sqlite-writer", move || run(conn, jobs, checkpointer))
-            .trace_expect("Failed to spawn the metadata writer thread");
-        Self {
+            .map_err(crate::Error::WriterThread)?;
+        Ok(Self {
             queue,
             _thread: thread,
-        }
+        })
     }
 
     // Queues `write` to run atomically on the writer thread: its statements
@@ -291,7 +289,7 @@ mod tests {
     // checked only at commit.
     fn open() -> (TempDir, Writer) {
         let (dir, path, conn) = database();
-        (dir, Writer::new(conn, &path))
+        (dir, Writer::new(conn, &path).unwrap())
     }
 
     fn database() -> (TempDir, PathBuf, Connection) {
@@ -492,7 +490,7 @@ mod tests {
             |_| Ok(()),
         )
         .unwrap();
-        let writer = Writer::new(conn, &path);
+        let writer = Writer::new(conn, &path).unwrap();
         let (held, release) = hold(&writer).await;
 
         let mut before = pin!(writer.write(|conn| insert(conn, 1)));

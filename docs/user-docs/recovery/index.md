@@ -6,7 +6,7 @@ Hardy is designed to recover gracefully from crashes, power failures, and unexpe
 
 Hardy separates **metadata storage** (bundle state, timestamps, status) from **bundle data storage** (the raw bytes). These two stores can become inconsistent if the process crashes between writing to one and the other.
 
-On every startup, Hardy runs a three-phase recovery protocol to bring them back into sync:
+When started with `--recover-store`, or with `--upgrade-store`, which implies it, Hardy runs a three-phase recovery protocol to bring them back into sync:
 
 1. **Mark** -- all metadata entries are marked as _unconfirmed_.
 2. **Confirm** -- the bundle data store is walked. For each bundle found, the corresponding metadata entry is confirmed.
@@ -14,7 +14,7 @@ On every startup, Hardy runs a three-phase recovery protocol to bring them back 
 
 After recovery completes, every metadata entry is guaranteed to have matching bundle data. The server then begins normal operation.
 
-This protocol is idempotent. If the server crashes during recovery itself, the next startup will simply run the protocol again from the beginning.
+This protocol is idempotent. If the server crashes during recovery itself, the next start with `--recover-store` runs the protocol again from the beginning.
 
 ## Bundle Data Backends
 
@@ -43,7 +43,7 @@ Saving a bundle is a six-step process designed so that a crash at any point leav
 
 If a crash occurs during any of the first four steps, the bundle data is lost but the metadata store will detect the missing bundle during the confirm phase and clean up its own entry. No manual intervention is needed.
 
-**Recovery walk:** On startup, the store directory is walked. All `.tmp` files and 0-byte placeholders are deleted. Empty directories are removed. A timestamp fence ensures that files being written by concurrent operations are not accidentally deleted. Surviving files are reported to the metadata store for confirmation.
+**Recovery walk:** During recovery, the store directory is walked. All `.tmp` files and 0-byte placeholders are deleted. Empty directories are removed. A timestamp fence ensures that files being written by concurrent operations are not accidentally deleted. Surviving files are reported to the metadata store for confirmation.
 
 **The `fsync` option:**
 
@@ -115,7 +115,7 @@ SQLite uses Write-Ahead Logging (WAL) mode. All writes run on a single writer th
 
 1. `start_recovery()` inserts all active bundle IDs into an `unconfirmed_bundles` table. This uses `INSERT OR IGNORE`, so it is safe to re-run if the process crashes during this step.
 2. `confirm_exists()` is called for each bundle found in the bundle data store. It removes the bundle from the `unconfirmed_bundles` table and returns its metadata.
-3. `remove_unconfirmed()` deletes any remaining entries from `unconfirmed_bundles` in batches, using atomic CTEs to snapshot the metadata before deletion.
+3. `remove_unconfirmed()` deletes any remaining entries from `unconfirmed_bundles` a page at a time. Each page's orphaned records are read and then tombstoned in one transaction, so a crash mid-page leaves the page either untouched or fully removed. Every orphan is reported to the BPA, which counts it and sends a deletion status report where one was requested.
 
 **What happens if the system crashes during recovery:**
 
@@ -123,12 +123,18 @@ SQLite uses Write-Ahead Logging (WAL) mode. All writes run on a single writer th
 |---|---|---|
 | During `start_recovery()` | Partially populated `unconfirmed_bundles` table | Safe to re-run (`INSERT OR IGNORE`) |
 | During `confirm_exists()` | Some bundles not yet confirmed | They remain in `unconfirmed_bundles` and will be cleaned up in the next cleanup phase |
-| During `remove_unconfirmed()` | Metadata may be deleted from the database while the bundle data still exists in the bundle store | The orphaned bundle data will be cleaned up on the next recovery walk |
+| During `remove_unconfirmed()`, or a shutdown that cancels it | The pages already committed are removed. For a page committed before the BPA was told of its orphans, any deletion reports those orphans would have produced are not sent | The records left unconfirmed are marked again by the next `start_recovery()` and removed then |
 
 **Operator actions:** None required. You can also use the `--upgrade-store` and `--recover-store` CLI flags to upgrade or repair the SQLite database:
 
-- `--upgrade-store` (`-u`): upgrades the database schema to the current format.
-- `--recover-store` (`-r`): attempts to recover damaged records.
+- `--upgrade-store` (`-u`): upgrades the database schema in place to this build's, then runs recovery. An upgrade cannot be undone, so back up the database first. Upgrading a store written by v0.2.0 removes its live records, and recovery rebuilds them from the bundle data as newly received bundles. Their statuses start again, so bundles are routed again and a service may receive a delivery it already had. A reception report is sent again for each bundle that asked for one, a bundle larger than the current `max_bundle_size` is deleted with a warning, and `bpa.restart.orphan` counts every rebuilt bundle.
+- `--recover-store` (`-r`): reconciles the metadata store with the bundle store at startup.
+
+A store whose schema is behind this build is refused at startup, before anything changes, until the node runs with `--upgrade-store`. The server prints the reason and exits with status 1:
+
+```text
+Error: database schema requires updating: open it with upgrading enabled (hardy-bpa-server's --upgrade-store)
+```
 
 ### PostgreSQL
 
@@ -144,7 +150,7 @@ Same three-phase protocol as SQLite:
 
 1. `start_recovery()` populates an `unconfirmed` table with `ON CONFLICT DO NOTHING`.
 2. `confirm_exists()` runs within an explicit transaction to atomically select the metadata and delete the unconfirmed entry.
-3. `remove_unconfirmed()` deletes unconfirmed entries in batches using atomic CTEs. The `unconfirmed` table uses `ON DELETE CASCADE` from `metadata`, so deleting a metadata row automatically removes the corresponding unconfirmed entry.
+3. `remove_unconfirmed()` deletes unconfirmed entries a page at a time using atomic CTEs. The `unconfirmed` table uses `ON DELETE CASCADE` from `metadata`, so deleting a metadata row automatically removes the corresponding unconfirmed entry.
 
 **What happens if the system crashes during recovery:** Same as SQLite. `start_recovery` is idempotent, `confirm_exists` leaves unconfirmed entries for cleanup, and `remove_unconfirmed` uses atomic CTEs.
 
@@ -153,6 +159,54 @@ Same three-phase protocol as SQLite:
 - Configuring PostgreSQL WAL archiving for point-in-time recovery.
 - Running regular `pg_dump` backups.
 - Using a connection pooler (e.g. PgBouncer) if running multiple Hardy instances against the same database.
+
+### A Record That Cannot Be Read
+
+If a metadata record's stored bundle or status cannot be decoded, the database is damaged, and Hardy stops rather than guess. Any call that meets the record, recovery's included, fails, and the node stops with a message that names the record's `id` and what failed to decode, after what the node was doing at the time, such as:
+
+```text
+Failed to get metadata: metadata record 42 cannot be read: status code 99 is unknown
+```
+
+How the process ends depends on where the record was met, though the logged line is the same. Met on the main task, as recovery at startup is, the panic ends the process with exit status 101. Met in a task the node spawns, such as the expiry reaper, it aborts the process with SIGABRT, which a shell or container runtime reports as exit status 134. Treat both as the same fault.
+
+The record is left as it was, with its recovery mark. If recovery's cleanup meets it, the rest of the page being removed with it is left too; pages removed before it stay removed. The same applies if recovery cannot mark the records it is to check: the node stops instead of finishing a recovery that removed nothing.
+
+Restore the metadata database from a backup, or remove the record by hand and let recovery rebuild it from the bundle data. Before removing it, note the name of its bundle data, in case that has to go too (see below). The name is inside the stored bundle: a path under the store directory for local disk, or the object key without the configured prefix for S3. If the stored bundle is too damaged to read, the query fails, and recovery will treat the data as an orphan instead. For SQLite:
+
+```sql
+SELECT json_extract(CAST(bundle AS TEXT), '$.metadata.storage_name') FROM bundles WHERE id = 42;
+```
+
+For PostgreSQL:
+
+```sql
+SELECT convert_from(bundle, 'UTF8')::jsonb -> 'metadata' ->> 'storage_name' FROM metadata WHERE id = 42;
+```
+
+Then, for SQLite, stop the node and run, with the record's `id`:
+
+```sql
+PRAGMA foreign_keys = ON;
+BEGIN;
+DELETE FROM unconfirmed_bundles WHERE id = 42;
+DELETE FROM waiting_queue WHERE id = 42;
+DELETE FROM bundles WHERE id = 42;
+COMMIT;
+```
+
+The record's recovery mark and queue entry are deleted first, so the repair is right even with foreign keys off: SQLite hands a deleted record's `id` to the next insert, and a leftover entry would then belong to that new record.
+
+For PostgreSQL:
+
+```sql
+BEGIN;
+DELETE FROM metadata WHERE id = 42;
+DELETE FROM bundles WHERE id = 42;
+COMMIT;
+```
+
+Then start the node with `--recover-store`. If the bundle's data is still in the bundle store, recovery finds it with no metadata and processes it again as a newly received bundle; if not, nothing of it remains. Delete the record rather than tombstoning it: a tombstone keeps the bundle's id, so recovery would discard the data as a duplicate. If the same failure comes back after recovery, the bundle's data is what rebuilt the record: delete it from the bundle store too, by the name noted above.
 
 ## Cross-Store Failures
 
@@ -168,10 +222,10 @@ Since metadata and bundle data live in separate stores, three inconsistent state
 
 - The recovery walk finds the bundle data.
 - `confirm_exists` finds no matching metadata.
-- The bundle data is reported as orphaned and deleted.
+- Recovery processes the data again as a newly received bundle.
 
 **Both exist and are consistent:**
 
 - `confirm_exists` succeeds, the entry is removed from the unconfirmed set, and normal operation resumes.
 
-In all cases, no manual intervention is required. The recovery protocol handles every combination automatically.
+The recovery protocol handles every combination automatically.

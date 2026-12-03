@@ -5,12 +5,19 @@ use hardy_bpa::{
     stream::Sender,
 };
 use hardy_bpv7::eid::Eid;
-use sqlx::{FromRow, PgPool, migrate::Migrate};
+use serde_json::{from_slice, to_vec};
+use sqlx::{
+    FromRow, PgPool, Postgres,
+    migrate::{Migrate as _, MigrateError},
+    pool::PoolConnection,
+    postgres::PgPoolOptions,
+    query, query_as, query_scalar,
+};
 #[cfg(feature = "instrument")]
 use tracing::instrument;
-use tracing::{error, warn};
+use tracing::warn;
 
-use super::status;
+use super::status::{self, UnreadableError};
 use crate::PostgresStorageBuilder;
 
 /// PostgreSQL-backed implementation of
@@ -29,7 +36,7 @@ impl PostgresStorage {
     }
 
     pub(crate) async fn new(
-        pool_options: sqlx::postgres::PgPoolOptions,
+        pool_options: PgPoolOptions,
         database_url: &str,
         poll_page_size: core::num::NonZeroU32,
         upgrade: bool,
@@ -37,7 +44,15 @@ impl PostgresStorage {
         let pool = pool_options.connect(database_url).await?;
 
         if upgrade {
-            sqlx::migrate!("./migrations").run(&pool).await?;
+            sqlx::migrate!("./migrations")
+                .run(&pool)
+                .await
+                .map_err(|e| match e {
+                    MigrateError::VersionMissing(_) | MigrateError::VersionMismatch(_) => {
+                        super::Error::History(e)
+                    }
+                    e => super::Error::Migration(e),
+                })?;
         } else {
             // Non-upgrade path (rolling restarts): validate that every expected migration
             // is already applied with a matching checksum, and fail if any are pending.
@@ -55,14 +70,12 @@ impl PostgresStorage {
             for migration in migrator.migrations.iter() {
                 match applied.get(&migration.version) {
                     None => {
-                        return Err(super::Error::Migration(
-                            sqlx::migrate::MigrateError::VersionMissing(migration.version),
-                        ));
+                        return Err(super::Error::UpgradeRequired(migration.version));
                     }
                     Some(checksum) if checksum.as_ref() != migration.checksum.as_ref() => {
-                        return Err(super::Error::Migration(
-                            sqlx::migrate::MigrateError::VersionMismatch(migration.version),
-                        ));
+                        return Err(super::Error::History(MigrateError::VersionMismatch(
+                            migration.version,
+                        )));
                     }
                     _ => {}
                 }
@@ -92,36 +105,24 @@ impl PostgresStorage {
 /// For read-only transactions an explicit ROLLBACK is unnecessary: returning the connection
 /// to the pool will trigger sqlx's implicit rollback if the transaction is still open.
 /// Callers must issue an explicit `COMMIT` on success.
-async fn begin_snapshot(
-    pool: &PgPool,
-) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>, sqlx::Error> {
+async fn begin_snapshot(pool: &PgPool) -> Result<PoolConnection<Postgres>, sqlx::Error> {
     let mut conn = pool.acquire().await?;
-    sqlx::query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *conn)
         .await?;
     Ok(conn)
 }
 
-/// Projection of the `metadata` table (joined with `bundles` for point lookups).
-/// Used by: `get`, `remove_unconfirmed`.
 #[derive(FromRow)]
 struct MetadataRow {
-    bundle: Vec<u8>,
-    #[sqlx(flatten)]
-    status_fields: status::StatusFields,
-}
-
-/// Like `MetadataRow` but includes `id`. Used by: `confirm_exists`.
-#[derive(FromRow)]
-struct MetadataRowWithId {
     id: i64,
     bundle: Vec<u8>,
     #[sqlx(flatten)]
     status_fields: status::StatusFields,
 }
 
-/// Keyset cursor on `received_at`; status is fixed by the WHERE clause.
-/// Used by `poll_waiting`, `poll_service_waiting`.
+/// No status columns: the polls that read it fix the status in their WHERE
+/// clause.
 #[derive(FromRow)]
 struct WaitingRow {
     id: i64,
@@ -130,13 +131,11 @@ struct WaitingRow {
 }
 
 impl WaitingRow {
-    fn decode(self, status: &BundleStatus) -> Option<Bundle> {
-        decode_bundle(self.bundle, Some(status.clone()))
+    fn decode(self, status: &BundleStatus) -> Result<Bundle, UnreadableError> {
+        decode_record(self.id, &self.bundle, status.clone())
     }
 }
 
-/// Keyset cursor on `expiry` with full status breakdown.
-/// Used by `poll_expiry`.
 #[derive(FromRow)]
 struct ExpiryRow {
     id: i64,
@@ -146,8 +145,6 @@ struct ExpiryRow {
     status_fields: status::StatusFields,
 }
 
-/// Keyset cursor on `received_at` with full status breakdown.
-/// Used by `poll_adu_fragments`, `poll_pending`.
 #[derive(FromRow)]
 struct PendingRow {
     id: i64,
@@ -158,55 +155,36 @@ struct PendingRow {
 }
 
 impl MetadataRow {
-    fn decode(self) -> Option<Bundle> {
-        decode_bundle(self.bundle, self.status_fields.into_bundle_status())
-    }
-}
-
-impl MetadataRowWithId {
-    fn decode(self) -> (i64, Option<Bundle>) {
-        (
-            self.id,
-            decode_bundle(self.bundle, self.status_fields.into_bundle_status()),
-        )
+    fn decode(self) -> Result<Bundle, UnreadableError> {
+        let status = self.status_fields.into_bundle_status(self.id)?;
+        decode_record(self.id, &self.bundle, status)
     }
 }
 
 impl ExpiryRow {
-    fn decode(self) -> (i64, time::OffsetDateTime, Option<Bundle>) {
-        (
-            self.id,
-            self.expiry,
-            decode_bundle(self.bundle, self.status_fields.into_bundle_status()),
-        )
+    fn decode(self) -> Result<Bundle, UnreadableError> {
+        let status = self.status_fields.into_bundle_status(self.id)?;
+        decode_record(self.id, &self.bundle, status)
     }
 }
 
 impl PendingRow {
-    fn decode(self) -> (i64, time::OffsetDateTime, Option<Bundle>) {
-        (
-            self.id,
-            self.received_at,
-            decode_bundle(self.bundle, self.status_fields.into_bundle_status()),
-        )
+    fn decode(self) -> Result<Bundle, UnreadableError> {
+        let status = self.status_fields.into_bundle_status(self.id)?;
+        decode_record(self.id, &self.bundle, status)
     }
 }
 
-// Deserialize a stored record from BYTEA and recompose it with the status
-// from the pre-decoded typed columns — the blob has no status field, so the
-// typed columns are its only source.
-fn decode_bundle(bundle_bytes: Vec<u8>, status: Option<BundleStatus>) -> Option<Bundle> {
-    let Some(status) = status else {
-        warn!("Failed to decode metadata status");
-        return None;
-    };
-    match serde_json::from_slice::<StoredBundle>(&bundle_bytes) {
-        Ok(stored) => Some(stored.into_bundle(status)),
-        Err(e) => {
-            warn!("Garbage bundle in metadata store: {e}");
-            None
-        }
-    }
+/// Decodes record `record`'s stored bundle with `status`, which the typed
+/// columns hold because the blob has none.
+fn decode_record(
+    record: i64,
+    bundle: &[u8],
+    status: BundleStatus,
+) -> Result<Bundle, UnreadableError> {
+    let stored = from_slice::<StoredBundle>(bundle)
+        .map_err(|source| UnreadableError::Bundle { record, source })?;
+    Ok(stored.into_bundle(status))
 }
 
 #[async_trait]
@@ -215,8 +193,8 @@ impl storage::MetadataStorage for PostgresStorage {
     async fn get(&self, bundle_id: &hardy_bpv7::bundle::Id) -> storage::Result<Option<Bundle>> {
         let bundle_key = bundle_id.to_key();
 
-        let row = sqlx::query_as::<_, MetadataRow>(
-            "SELECT m.bundle, m.status, m.peer_id, m.queue_id,
+        let row = query_as::<_, MetadataRow>(
+            "SELECT m.id, m.bundle, m.status, m.peer_id, m.queue_id,
                     m.adu_source, m.adu_ts_ms, m.adu_ts_seq, m.service_eid, m.next_hop
              FROM metadata m
              JOIN bundles b ON m.id = b.id
@@ -226,13 +204,13 @@ impl storage::MetadataStorage for PostgresStorage {
         .fetch_optional(&self.pool)
         .await?;
 
-        Ok(row.and_then(MetadataRow::decode))
+        Ok(row.map(MetadataRow::decode).transpose()?)
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip_all, fields(bundle.id = %bundle.id())))]
     async fn insert(&self, bundle: &Bundle) -> storage::Result<bool> {
         let bundle_key = bundle.id().to_key();
-        let bundle_bytes = serde_json::to_vec(&StoredBundleRef::from(bundle))?;
+        let bundle_bytes = to_vec(&StoredBundleRef::from(bundle))?;
         let received_at = bundle.metadata.received_at();
         let expiry = bundle.expiry();
         let sf = status::StatusFields::try_from(&bundle.status)?;
@@ -240,7 +218,7 @@ impl storage::MetadataStorage for PostgresStorage {
         // Atomic CTE: insert identity anchor then metadata child.
         // RETURNING id on the outer INSERT: Some = inserted, None = duplicate
         // (ON CONFLICT DO NOTHING on bundle_id leaves ins_bundle empty).
-        let inserted = sqlx::query_scalar::<_, i64>(
+        let inserted = query_scalar::<_, i64>(
             "WITH ins_bundle AS (
                  INSERT INTO bundles (bundle_id, received_at)
                  VALUES ($1, $2)
@@ -286,7 +264,7 @@ impl storage::MetadataStorage for PostgresStorage {
         let expected = status::StatusFields::try_from(expected)?;
         let sf = status::StatusFields::try_from(status)?;
 
-        let rows = sqlx::query(
+        let rows = query(
             "UPDATE metadata
              SET status      = $2,
                  peer_id     = $3,
@@ -339,7 +317,7 @@ impl storage::MetadataStorage for PostgresStorage {
         let bundle_key = bundle_id.to_key();
         let expected = status::StatusFields::try_from(expected)?;
 
-        let rows = sqlx::query(
+        let rows = query(
             "DELETE FROM metadata
              WHERE id = (SELECT id FROM bundles WHERE bundle_id = $1)
                AND status = $2
@@ -373,26 +351,20 @@ impl storage::MetadataStorage for PostgresStorage {
 
         // Delete the metadata row; bundles row is kept permanently so its UNIQUE
         // constraint blocks any future insert for the same bundle_id (tombstone semantic).
-        sqlx::query(
-            "DELETE FROM metadata WHERE id = (SELECT id FROM bundles WHERE bundle_id = $1)",
-        )
-        .bind(bundle_key)
-        .execute(&self.pool)
-        .await?;
+        query("DELETE FROM metadata WHERE id = (SELECT id FROM bundles WHERE bundle_id = $1)")
+            .bind(bundle_key)
+            .execute(&self.pool)
+            .await?;
 
         Ok(())
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
-    async fn start_recovery(&self) {
-        if let Err(e) = sqlx::query(
-            "INSERT INTO unconfirmed (id) SELECT id FROM metadata ON CONFLICT DO NOTHING",
-        )
-        .execute(&self.pool)
-        .await
-        {
-            error!("Failed to mark unconfirmed bundles: {e}");
-        }
+    async fn start_recovery(&self) -> storage::Result<()> {
+        query("INSERT INTO unconfirmed (id) SELECT id FROM metadata ON CONFLICT DO NOTHING")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip_all, fields(bundle.id = %bundle_id)))]
@@ -406,7 +378,7 @@ impl storage::MetadataStorage for PostgresStorage {
         // remove_unconfirmed cannot race between the two operations.
         let mut txn = self.pool.begin().await?;
 
-        let row = sqlx::query_as::<_, MetadataRowWithId>(
+        let row = query_as::<_, MetadataRow>(
             "SELECT m.id, m.bundle, m.status, m.peer_id, m.queue_id,
                     m.adu_source, m.adu_ts_ms, m.adu_ts_seq, m.service_eid, m.next_hop
              FROM metadata m
@@ -417,20 +389,17 @@ impl storage::MetadataStorage for PostgresStorage {
         .fetch_optional(&mut *txn)
         .await?;
 
-        let Some(r) = row else {
+        let Some(record) = row else {
             // Nothing modified; drop triggers implicit rollback, no COMMIT RTT needed.
             return Ok(None);
         };
 
-        let (id, bundle) = r.decode();
+        // A record that cannot be read fails the call, and dropping the
+        // transaction leaves the record and its mark as they were.
+        let id = record.id;
+        let bundle = record.decode()?;
 
-        let Some(bundle) = bundle else {
-            // Corrupt blob: leave the unconfirmed entry so remove_unconfirmed
-            // tombstones the metadata row during recovery cleanup.
-            return Ok(None);
-        };
-
-        sqlx::query("DELETE FROM unconfirmed WHERE id = $1")
+        query("DELETE FROM unconfirmed WHERE id = $1")
             .bind(id)
             .execute(&mut *txn)
             .await?;
@@ -442,44 +411,48 @@ impl storage::MetadataStorage for PostgresStorage {
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
     async fn remove_unconfirmed(&self, stream: &dyn Sender<Bundle>) -> storage::Result<()> {
         loop {
-            // One atomic CTE: delete a batch from unconfirmed, snapshot the bundle blobs,
-            // then tombstone the metadata rows. PostgreSQL evaluates all CTEs against the
-            // same pre-statement snapshot, so snapshot sees rows that del then removes.
-            let rows = sqlx::query_as::<_, MetadataRow>(
-                "WITH batch AS (
+            // One CTE takes a page of marks, snapshots its records and deletes
+            // them; every CTE reads the pre-statement snapshot. Decoding before
+            // the commit leaves the page as it was if a record cannot be read.
+            let mut txn = self.pool.begin().await?;
+            let rows = query_as::<_, MetadataRow>(
+                "WITH page AS (
                      DELETE FROM unconfirmed
                      WHERE id IN (SELECT id FROM unconfirmed ORDER BY id LIMIT $1)
                      RETURNING id
                  ),
                  snapshot AS (
-                     SELECT m.bundle, m.status, m.peer_id, m.queue_id,
+                     SELECT m.id, m.bundle, m.status, m.peer_id, m.queue_id,
                             m.adu_source, m.adu_ts_ms, m.adu_ts_seq, m.service_eid, m.next_hop
                      FROM metadata m
-                     JOIN batch ON m.id = batch.id
+                     JOIN page ON m.id = page.id
                  ),
                  del AS (
-                     DELETE FROM metadata WHERE id IN (SELECT id FROM batch)
+                     DELETE FROM metadata WHERE id IN (SELECT id FROM page)
                  )
-                 SELECT * FROM snapshot",
+                 SELECT * FROM snapshot ORDER BY id",
             )
             .bind(self.poll_page_size)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *txn)
             .await?;
 
             if rows.is_empty() {
                 return Ok(());
             }
 
-            for r in rows {
-                let Some(bundle) = r.decode() else {
-                    continue;
-                };
+            let bundles = rows
+                .into_iter()
+                .map(MetadataRow::decode)
+                .collect::<Result<Vec<_>, _>>()?;
+            txn.commit().await?;
+
+            for bundle in bundles {
                 if stream.send(bundle).await.is_err() {
-                    // Consumer closed before the batch was fully delivered.
+                    // Consumer closed before the page was fully delivered.
                     // The CTE already deleted these rows from the DB; log so
                     // the operator knows deletion reports may be missing.
                     warn!(
-                        "Recovery consumer closed mid-batch; remaining orphaned bundles will not receive deletion reports"
+                        "Recovery consumer closed mid-page; remaining orphaned bundles will not receive deletion reports"
                     );
                     return Ok(());
                 }
@@ -489,7 +462,7 @@ impl storage::MetadataStorage for PostgresStorage {
 
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
     async fn reset_peer_queue(&self, peer: u32) -> storage::Result<u64> {
-        let rows = sqlx::query(
+        let rows = query(
             "UPDATE metadata
              SET status   = $2,
                  peer_id  = NULL,
@@ -510,7 +483,7 @@ impl storage::MetadataStorage for PostgresStorage {
 
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
     async fn reset_peer_ack_pending(&self, peer: u32) -> storage::Result<u64> {
-        let rows = sqlx::query(
+        let rows = query(
             "UPDATE metadata
              SET status  = $2,
                  peer_id = NULL
@@ -529,9 +502,7 @@ impl storage::MetadataStorage for PostgresStorage {
 
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
     async fn reset_service_queue(&self, service: &Eid) -> storage::Result<u64> {
-        // The service EID column is the same in both statuses, so only the
-        // status changes.
-        let rows = sqlx::query(
+        let rows = query(
             "UPDATE metadata
              SET status = $2
              WHERE status = $3
@@ -559,7 +530,7 @@ impl storage::MetadataStorage for PostgresStorage {
         let mut last_id: i64 = 0;
 
         loop {
-            let rows = sqlx::query_as::<_, ExpiryRow>(
+            let rows = query_as::<_, ExpiryRow>(
                 "SELECT id, expiry, bundle, status, peer_id, queue_id,
                         adu_source, adu_ts_ms, adu_ts_seq, service_eid, next_hop
                  FROM metadata
@@ -580,20 +551,15 @@ impl storage::MetadataStorage for PostgresStorage {
             }
 
             for r in rows {
-                let (id, expiry, bundle) = r.decode();
-                last_expiry = expiry;
-                last_id = id;
-                let Some(bundle) = bundle else {
-                    continue;
-                };
-                if stream.send(bundle).await.is_err() {
-                    // conn dropped here; sqlx issues implicit ROLLBACK on return to pool
+                last_expiry = r.expiry;
+                last_id = r.id;
+                if stream.send(r.decode()?).await.is_err() {
                     return Ok(());
                 }
             }
         }
 
-        sqlx::query("COMMIT").execute(&mut *conn).await?;
+        query("COMMIT").execute(&mut *conn).await?;
         Ok(())
     }
 
@@ -605,7 +571,7 @@ impl storage::MetadataStorage for PostgresStorage {
         let mut last_id: i64 = 0;
 
         loop {
-            let rows = sqlx::query_as::<_, WaitingRow>(
+            let rows = query_as::<_, WaitingRow>(
                 "SELECT id, received_at, bundle
                  FROM metadata
                  WHERE status = $1
@@ -627,19 +593,17 @@ impl storage::MetadataStorage for PostgresStorage {
             for r in rows {
                 last_received_at = r.received_at;
                 last_id = r.id;
-                // The WHERE clause guarantees status 'waiting', so that is the
-                // status the stored blob is rematerialized under.
-                let Some(bundle) = r.decode(&BundleStatus::Waiting) else {
-                    continue;
-                };
-                if stream.send(bundle).await.is_err() {
-                    // conn dropped here; sqlx issues implicit ROLLBACK on return to pool
+                if stream
+                    .send(r.decode(&BundleStatus::Waiting)?)
+                    .await
+                    .is_err()
+                {
                     return Ok(());
                 }
             }
         }
 
-        sqlx::query("COMMIT").execute(&mut *conn).await?;
+        query("COMMIT").execute(&mut *conn).await?;
         Ok(())
     }
 
@@ -650,7 +614,6 @@ impl storage::MetadataStorage for PostgresStorage {
         stream: &dyn Sender<Bundle>,
     ) -> storage::Result<()> {
         let source_str = source.to_string();
-        // Construct once; all bundles on this poll share the same WaitingForService status.
         let bundle_status = BundleStatus::WaitingForService { service: source };
 
         let mut conn = begin_snapshot(&self.pool).await?;
@@ -659,7 +622,7 @@ impl storage::MetadataStorage for PostgresStorage {
         let mut last_id: i64 = 0;
 
         loop {
-            let rows = sqlx::query_as::<_, WaitingRow>(
+            let rows = query_as::<_, WaitingRow>(
                 "SELECT id, received_at, bundle
                  FROM metadata
                  WHERE status = $1
@@ -683,17 +646,13 @@ impl storage::MetadataStorage for PostgresStorage {
             for r in rows {
                 last_received_at = r.received_at;
                 last_id = r.id;
-                let Some(bundle) = r.decode(&bundle_status) else {
-                    continue;
-                };
-                if stream.send(bundle).await.is_err() {
-                    // conn dropped here; sqlx issues implicit ROLLBACK on return to pool
+                if stream.send(r.decode(&bundle_status)?).await.is_err() {
                     return Ok(());
                 }
             }
         }
 
-        sqlx::query("COMMIT").execute(&mut *conn).await?;
+        query("COMMIT").execute(&mut *conn).await?;
         Ok(())
     }
 
@@ -711,7 +670,7 @@ impl storage::MetadataStorage for PostgresStorage {
         let mut last_id: i64 = 0;
 
         loop {
-            let rows = sqlx::query_as::<_, PendingRow>(
+            let rows = query_as::<_, PendingRow>(
                 "SELECT id, received_at, bundle, status, peer_id, queue_id,
                         adu_source, adu_ts_ms, adu_ts_seq, service_eid, next_hop
                  FROM metadata
@@ -738,20 +697,16 @@ impl storage::MetadataStorage for PostgresStorage {
             }
 
             for r in rows {
-                let (id, received_at, bundle) = r.decode();
-                last_received_at = received_at;
-                last_id = id;
-                let Some(bundle) = bundle else {
-                    continue;
-                };
+                last_received_at = r.received_at;
+                last_id = r.id;
+                let bundle = r.decode()?;
                 if stream.send(bundle).await.is_err() {
-                    // conn dropped here; sqlx issues implicit ROLLBACK on return to pool
                     return Ok(());
                 }
             }
         }
 
-        sqlx::query("COMMIT").execute(&mut *conn).await?;
+        query("COMMIT").execute(&mut *conn).await?;
         Ok(())
     }
 
@@ -771,15 +726,13 @@ impl storage::MetadataStorage for PostgresStorage {
         let mut sent: usize = 0;
 
         loop {
-            let page_limit = (limit.saturating_sub(sent) as i64).min(self.poll_page_size);
-            // Queue-identity match (`BundleStatus::same_queue`): `next_hop`
-            // is deliberately absent from the WHERE list — a ForwardPending
-            // record's adjacency is its own per-bundle payload, which the
-            // caller's queue key cannot name — so it is selected back and
-            // each bundle's own record is emitted. Adding a `next_hop`
-            // predicate here would strand every spilled egress bundle whose
-            // stored adjacency differs from the caller's placeholder.
-            let rows = sqlx::query_as::<_, PendingRow>(
+            let page_limit = i64::try_from(limit.saturating_sub(sent))
+                .unwrap_or(i64::MAX)
+                .min(self.poll_page_size);
+            // `next_hop` stays out of the WHERE list: a ForwardPending record's
+            // adjacency is its own, which the caller's queue key cannot name
+            // (`BundleStatus::same_queue`), so filtering on it strands bundles.
+            let rows = query_as::<_, PendingRow>(
                 "SELECT id, received_at, bundle, status, peer_id, queue_id,
                         adu_source, adu_ts_ms, adu_ts_seq, service_eid, next_hop
                  FROM metadata
@@ -812,14 +765,10 @@ impl storage::MetadataStorage for PostgresStorage {
             }
 
             for r in rows {
-                let (id, received_at, bundle) = r.decode();
-                last_received_at = received_at;
-                last_id = id;
-                let Some(bundle) = bundle else {
-                    continue;
-                };
+                last_received_at = r.received_at;
+                last_id = r.id;
+                let bundle = r.decode()?;
                 if stream.send(bundle).await.is_err() {
-                    // conn dropped here; sqlx issues implicit ROLLBACK on return to pool
                     return Ok(());
                 }
                 sent += 1;
@@ -830,7 +779,25 @@ impl storage::MetadataStorage for PostgresStorage {
             }
         }
 
-        sqlx::query("COMMIT").execute(&mut *conn).await?;
+        query("COMMIT").execute(&mut *conn).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stored_bundle_that_does_not_decode_names_its_record() {
+        let error = decode_record(7, b"\xde\xad\xbe\xef", BundleStatus::Waiting)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "metadata record 7 cannot be read: its stored bundle does not decode: expected value at line 1 column 1"
+        );
+        // `trace_expect` prints `Debug`: it must read as the sentence.
+        assert_eq!(format!("{error:?}"), error.to_string());
     }
 }

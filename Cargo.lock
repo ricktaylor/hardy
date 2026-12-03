@@ -2175,7 +2175,6 @@ dependencies = [
  "sqlx",
  "thiserror",
  "time",
- "trace-err",
  "tracing",
 ]
 

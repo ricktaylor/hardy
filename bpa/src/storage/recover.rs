@@ -35,7 +35,12 @@ impl Store {
 
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
     async fn start_metadata_storage_recovery(&self) {
-        self.metadata_storage.start_recovery().await;
+        // Recovery that can't mark the records it is to check would end
+        // with every orphan still in place and nothing to say so.
+        self.metadata_storage
+            .start_recovery()
+            .await
+            .trace_expect("Failed to mark the records for recovery");
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip_all))]

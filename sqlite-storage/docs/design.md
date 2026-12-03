@@ -136,7 +136,7 @@ Reads are not retried. A reader takes no write lock, so the five-second busy tim
 
 - **A panic on the writer thread, on the checkpoint thread, or in a read** aborts the process. Without this, a panic on the writer thread would leave the process running while every later write failed, and a panic in a read would reach only the one caller waiting on it. The abort comes once the panic has unwound to the top of the thread, so for that interval the writer thread's queued writes, and any that arrive meanwhile, are failed as the store shutting down; the BPA treats that as fatal too, so either way the process ends.
 - **A checkpoint that fails** in a way that will not clear, or that outlasts the retries, panics its thread, and so aborts: no caller waits on a checkpoint to be handed the error. A checkpoint step that loses a race for one of the WAL's locks is not a failure; it is left for the writer's next batch.
-- **A write that fails** in a way that will not clear, or that outlasts the retries, is returned to its caller, as before, with its whole batch if SQLite rolled the transaction back. The BPA's write paths treat a storage error as fatal, so this too ends the process, by way of the caller. A few callers only log it and carry on: the reaper's expiry poll and its `get`, ADU reassembly's fragment poll, and the store's own `start_recovery`, as on the other backends.
+- **A write that fails** in a way that will not clear, or that outlasts the retries, is returned to its caller, as before, with its whole batch if SQLite rolled the transaction back. The BPA treats every storage error as fatal, so this too ends the process, by way of the caller, a failure to mark the records in `start_recovery` included.
 
 One consequence of batching is that a failed commit fails up to 64 callers at once, where each write used to fail alone. Since any one of those failures is fatal to the BPA, the outcome is the same.
 
@@ -150,9 +150,14 @@ Tokio's blocking pool already provides the threads, so the store keeps no reader
 
 Schema migrations follow the pattern established by Flyway: numbered SQL files applied in sequence, with checksums to detect tampering.
 
-Migration files are embedded at compile time, so there's no risk of missing migration scripts at runtime. Each migration's hash is stored in the database; if a hash doesn't match on startup, the storage refuses to open (indicating the schema was modified outside the migration system).
+Migration files are embedded at compile time, so there's no risk of missing migration scripts at runtime. Each migration's hash is stored in the database; if a hash doesn't match on startup, opening the store fails with an error (the schema was modified outside the migration system).
 
-The `upgrade` argument to `SqliteStorage::new` (hardy-bpa-server's `--upgrade-store` flag) allows administrators to control when migrations run. In production, this prevents unexpected schema changes during routine restarts.
+The `upgrade` argument to `SqliteStorage::new` (hardy-bpa-server's `--upgrade-store` flag) allows administrators to control when migrations run. In production, this prevents unexpected schema changes during routine restarts. A store that is behind this build is refused without the flag, and the error names it. A store whose history does not match this build's, such as one an unreleased build migrated, is refused before anything changes, and the error says to wipe the store or run the build that wrote it. `SqliteStorage::new` returns either refusal as `Error::Migration`, like every other reason the store won't open, rather than stopping the process itself: the caller decides what a store that won't open means, and `hardy-bpa-server` prints the error's text and exits with status 1.
+
+| Migration | Change |
+|---|---|
+| `01_setup` | The tables and the first indexes, as v0.2.0 shipped them |
+| `02_reingest_and_live_row_indexes` | Removes every live record, with its mark and queue entry, for recovery to rebuild, and keeps the tombstones; replaces the indexes on `bundles` with the live-row expiry and status indexes |
 
 ## Performance
 
@@ -179,6 +184,16 @@ The MetadataStorage trait requires a recovery protocol to synchronise metadata w
 3. **remove_unconfirmed()** - Entries without corresponding data are reported and removed
 
 This protocol handles the case where a crash occurred after writing bundle data but before updating metadata, or vice versa.
+
+A recovery that stops partway, an upgrade's included, leaves its marks behind for the next one: `start_recovery` marks again with `INSERT OR IGNORE`, and the next sweep removes whatever is still unconfirmed. So a node whose recovery stopped is started with `--recover-store` again, and the marks it left cost nothing.
+
+Each page of the sweep is a write of its own, committed before the next begins. A page holds the database's write lock for roughly 1 ms per 64 records (one measurement, on one host), so a writer in another process waits for at most one page at a time, not for the whole sweep.
+
+A tombstone is an `UPDATE` that sets the row's bundle and status to NULL, not a `DELETE`, so the `ON DELETE CASCADE` on `unconfirmed_bundles` and `waiting_queue` never fires: a mark or a queue entry outlives its row's tombstone. `remove_unconfirmed` and `poll_waiting` therefore page through their tables until no entries remain, rather than stopping at a page that holds no live record. PostgreSQL tombstones with a `DELETE`, so its cascade removes the mark with the row, and its sweep can stop at an empty page.
+
+A record whose stored bundle or status does not decode means the database is damaged. Every read that meets one, recovery's included, fails with an error naming the record's `id` and the cause: the bundle's decode error, or which status column is missing, out of range, not UTF-8 or not an EID, or an unknown status code. The BPA stops on it. Nothing skips such a record, invents a status for it, or tombstones it: skipping strands the bundle, and tombstoning a record whose data is on disk makes the re-ingest of that data lose to the tombstone, deleting it unreported. `confirm_exists` decodes the record before it deletes the mark, and `remove_unconfirmed` decodes a whole page before it tombstones any of it, so a failed call leaves the store as it was. If the mark step itself fails, `start_recovery` panics, since a sweep without marks would leave every orphan in place.
+
+An undecodable record means damage only if no build writes a record that another build cannot read. So a change to how a status or a bundle is stored must ship with a schema migration, even one that changes no table: the migration check then refuses the store to an older build with a clear error, instead of that build failing on the first record it reads. A migration that leaves records this build cannot decode removes them, and the recovery that follows an upgrade rebuilds them from the bundle data: migration 02 does so for a store written by v0.2.0, whose records predate the current format. Status codes are append-only. The store keeps no codec version of its own: the migration list already versions the format, and a separate gate on the codec would only repeat the migration check.
 
 ## Configuration
 

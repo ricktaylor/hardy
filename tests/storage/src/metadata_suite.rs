@@ -1,9 +1,8 @@
+use hardy_bpv7::eid::{Eid, UnknownSsp};
+use time::OffsetDateTime;
+
 use super::*;
 use fixtures;
-
-// ---------------------------------------------------------------------------
-// Suite A: Basic CRUD Operations
-// ---------------------------------------------------------------------------
 
 /// META-01: Insert & Get
 pub async fn meta_01_insert_and_get(store: Arc<dyn MetadataStorage>) {
@@ -72,10 +71,6 @@ pub async fn meta_04_tombstone(store: Arc<dyn MetadataStorage>) {
 }
 
 /// META-05: Confirm Exists (recovery protocol)
-///
-/// Tests the startup recovery flow: bundles inserted before recovery are
-/// marked unconfirmed by `start_recovery()`, then selectively confirmed
-/// via `confirm_exists()`. Only applicable to persistent backends.
 pub async fn meta_05_confirm_exists(store: Arc<dyn MetadataStorage>) {
     let bundle = fixtures::ingress_bundle();
     let missing_id = fixtures::random_bundle().id().clone();
@@ -83,11 +78,8 @@ pub async fn meta_05_confirm_exists(store: Arc<dyn MetadataStorage>) {
     // Simulate a previous session: bundle already exists in the store
     assert!(store.insert(&bundle).await.unwrap());
 
-    // Start recovery — marks all existing entries as unconfirmed
-    store.start_recovery().await;
+    store.start_recovery().await.unwrap();
 
-    // Confirm the bundle we know about — the recovered record must be the
-    // inserted one, metadata body and status alike.
     let (metadata, status) = store
         .confirm_exists(bundle.id())
         .await
@@ -96,7 +88,6 @@ pub async fn meta_05_confirm_exists(store: Arc<dyn MetadataStorage>) {
     assert_eq!(metadata, bundle.metadata, "metadata should round-trip");
     assert_eq!(status, bundle.status, "status should round-trip");
 
-    // A bundle ID that was never inserted should return None
     let missing = store.confirm_exists(&missing_id).await.unwrap();
     assert!(
         missing.is_none(),
@@ -117,13 +108,11 @@ pub async fn meta_05_confirm_exists(store: Arc<dyn MetadataStorage>) {
         "confirm_exists should return None for a tombstoned bundle"
     );
 
-    // The confirmed bundle should survive remove_unconfirmed
     let sink = super::VecSink::<bundle::Bundle>::new();
     store.remove_unconfirmed(&sink).await.unwrap();
     let removed = sink.into_inner();
     assert!(removed.is_empty(), "confirmed bundle should not be removed");
 
-    // The confirmed bundle should still be retrievable
     let got = store.get(bundle.id()).await.unwrap();
     assert!(
         got.is_some(),
@@ -133,10 +122,9 @@ pub async fn meta_05_confirm_exists(store: Arc<dyn MetadataStorage>) {
 
 /// META-15: Metadata body round-trip
 ///
-/// The serialized record body is otherwise never asserted: the suite's other
-/// tests check only the bundle ID and status. Store a bundle whose every
-/// metadata group is populated (`Origin::Ingress` provenance plus decoded
-/// extension fields) and assert the whole record survives a store/load.
+/// The other tests check only the bundle ID and status, so this one
+/// populates every metadata group (`Origin::Ingress` provenance plus decoded
+/// extension fields) and asserts the whole record survives a store and load.
 pub async fn meta_15_metadata_roundtrip(store: Arc<dyn MetadataStorage>) {
     let bundle = fixtures::ingress_bundle();
     assert!(store.insert(&bundle).await.unwrap());
@@ -155,13 +143,34 @@ pub async fn meta_15_metadata_roundtrip(store: Arc<dyn MetadataStorage>) {
     assert_eq!(got.status, bundle.status, "status should round-trip");
 }
 
-// ---------------------------------------------------------------------------
-// Suite B: Polling & Ordering
-// ---------------------------------------------------------------------------
+/// META-17: Unknown-Scheme EIDs Round-Trip
+///
+/// A peer can send a bundle whose destination and report-to use a scheme
+/// this build does not know; the record must still read back.
+pub async fn meta_17_unknown_scheme_eids_roundtrip(store: Arc<dyn MetadataStorage>) {
+    let mut bundle = fixtures::random_bundle();
+    bundle.bpv7.primary.destination = unknown_eid(7, &[0x82, 0x01, 0x02]);
+    bundle.bpv7.primary.report_to = unknown_eid(9, &[0x61, 0xFF]);
+    assert!(store.insert(&bundle).await.unwrap());
+
+    let got = store
+        .get(bundle.id())
+        .await
+        .unwrap()
+        .expect("get should return Some after insert");
+    assert_eq!(got.bpv7, bundle.bpv7, "wire bundle should round-trip");
+}
+
+fn unknown_eid(scheme: u64, ssp: &[u8]) -> Eid {
+    Eid::Unknown {
+        scheme,
+        ssp: UnknownSsp::new(ssp.into()).unwrap(),
+    }
+}
 
 /// META-06: Poll Waiting (FIFO)
 pub async fn meta_06_poll_waiting_fifo(store: Arc<dyn MetadataStorage>) {
-    let now = time::OffsetDateTime::now_utc();
+    let now = OffsetDateTime::now_utc();
     let earlier = now - time::Duration::seconds(100);
     let later = now + time::Duration::seconds(100);
 
@@ -191,21 +200,18 @@ pub async fn meta_06_poll_waiting_fifo(store: Arc<dyn MetadataStorage>) {
 
 /// META-07: Poll Expiry
 pub async fn meta_07_poll_expiry(store: Arc<dyn MetadataStorage>) {
-    let now = time::OffsetDateTime::now_utc();
+    let now = OffsetDateTime::now_utc();
 
-    // Bundle A: expiry = now + 500s (Waiting — should be included)
     let bundle_a = fixtures::bundle_with_expiry(
         BundleStatus::Waiting,
         now,
         core::time::Duration::from_secs(500),
     );
-    // Bundle B: expiry = now + 300s (Waiting — should be included, returned first)
     let bundle_b = fixtures::bundle_with_expiry(
         BundleStatus::Waiting,
         now,
         core::time::Duration::from_secs(300),
     );
-    // Bundle C: expiry = now + 100s (New — should be excluded)
     let bundle_c =
         fixtures::bundle_with_expiry(BundleStatus::New, now, core::time::Duration::from_secs(100));
     // Bundles D and E: the in-flight hand-off states. `New` is the ONLY
@@ -232,8 +238,6 @@ pub async fn meta_07_poll_expiry(store: Arc<dyn MetadataStorage>) {
     assert!(store.insert(&bundle_d).await.unwrap());
     assert!(store.insert(&bundle_e).await.unwrap());
 
-    // Full poll: D, B, E, A in expiry order — C (New) excluded, both
-    // hand-off states included
     let sink = super::VecSink::<bundle::Bundle>::new();
     store.poll_expiry(&sink).await.unwrap();
     let results = sink.into_inner();
@@ -269,7 +273,7 @@ pub async fn meta_07_poll_expiry(store: Arc<dyn MetadataStorage>) {
 
 /// META-08: Poll Pending (FIFO & Limit)
 pub async fn meta_08_poll_pending_limit(store: Arc<dyn MetadataStorage>) {
-    let now = time::OffsetDateTime::now_utc();
+    let now = OffsetDateTime::now_utc();
     let earlier = now - time::Duration::seconds(100);
     let later = now + time::Duration::seconds(100);
 
@@ -298,7 +302,6 @@ pub async fn meta_08_poll_pending_limit(store: Arc<dyn MetadataStorage>) {
     assert!(store.insert(&bundle_a).await.unwrap());
     assert!(store.insert(&bundle_b).await.unwrap());
 
-    // limit=1: should return only the first (earlier) bundle
     let sink = super::VecSink::<bundle::Bundle>::new();
     store.poll_pending(&sink, &status, 1).await.unwrap();
     let results = sink.into_inner();
@@ -314,7 +317,6 @@ pub async fn meta_08_poll_pending_limit(store: Arc<dyn MetadataStorage>) {
         "the record's own adjacency must survive the poll"
     );
 
-    // limit=2: should return both in FIFO order
     let sink = super::VecSink::<bundle::Bundle>::new();
     store.poll_pending(&sink, &status, 2).await.unwrap();
     let results = sink.into_inner();
@@ -330,7 +332,7 @@ pub async fn meta_08_poll_pending_limit(store: Arc<dyn MetadataStorage>) {
 
 /// META-09: Poll Pending (Exact Match)
 pub async fn meta_09_poll_pending_exact_match(store: Arc<dyn MetadataStorage>) {
-    let now = time::OffsetDateTime::now_utc();
+    let now = OffsetDateTime::now_utc();
 
     let next_hop: hardy_bpv7::eid::Eid = "ipn:7.0".parse().unwrap();
     let status_a = BundleStatus::ForwardPending {
@@ -405,7 +407,7 @@ pub async fn meta_10_poll_adu_fragments(store: Arc<dyn MetadataStorage>) {
 
 /// META-14: Poll Service Waiting (FIFO & filtering by service)
 pub async fn meta_14_poll_service_waiting(store: Arc<dyn MetadataStorage>) {
-    let now = time::OffsetDateTime::now_utc();
+    let now = OffsetDateTime::now_utc();
     let earlier = now - time::Duration::seconds(100);
     let later = now + time::Duration::seconds(100);
 
@@ -419,7 +421,6 @@ pub async fn meta_14_poll_service_waiting(store: Arc<dyn MetadataStorage>) {
         service: service_b.clone(),
     };
 
-    // Two bundles for service_a at different times, one for service_b
     let bundle_a1 = fixtures::bundle_with_status(status_a.clone(), later);
     let bundle_a2 = fixtures::bundle_with_status(status_a.clone(), earlier);
     let bundle_b1 = fixtures::bundle_with_status(status_b, now);
@@ -429,7 +430,6 @@ pub async fn meta_14_poll_service_waiting(store: Arc<dyn MetadataStorage>) {
     assert!(store.insert(&bundle_b1).await.unwrap());
     assert!(store.insert(&bundle_a2).await.unwrap());
 
-    // Poll for service_a — should return both in FIFO order (earlier first)
     let sink = super::VecSink::<bundle::Bundle>::new();
     store
         .poll_service_waiting(service_a.clone(), &sink)
@@ -453,7 +453,6 @@ pub async fn meta_14_poll_service_waiting(store: Arc<dyn MetadataStorage>) {
         "second should be later bundle"
     );
 
-    // Poll for service_b — should return only the one matching bundle
     let sink = super::VecSink::<bundle::Bundle>::new();
     store.poll_service_waiting(service_b, &sink).await.unwrap();
     let results = sink.into_inner();
@@ -462,13 +461,9 @@ pub async fn meta_14_poll_service_waiting(store: Arc<dyn MetadataStorage>) {
     assert_eq!(results[0].id(), bundle_b1.id());
 }
 
-// ---------------------------------------------------------------------------
-// Suite C: State Transitions & Bulk Ops
-// ---------------------------------------------------------------------------
-
 /// META-11: Reset Peer Queue
 pub async fn meta_11_reset_peer_queue(store: Arc<dyn MetadataStorage>) {
-    let now = time::OffsetDateTime::now_utc();
+    let now = OffsetDateTime::now_utc();
 
     let status_100 = BundleStatus::ForwardPending {
         peer: 100,
@@ -509,13 +504,11 @@ pub async fn meta_11_reset_peer_queue(store: Arc<dyn MetadataStorage>) {
 
 /// META-16: Reset Service Queue (the unregistration sweep)
 pub async fn meta_16_reset_service_queue(store: Arc<dyn MetadataStorage>) {
-    let now = time::OffsetDateTime::now_utc();
+    let now = OffsetDateTime::now_utc();
 
     let service_a: hardy_bpv7::eid::Eid = "ipn:60.1".parse().unwrap();
     let service_b: hardy_bpv7::eid::Eid = "ipn:60.2".parse().unwrap();
 
-    // One bundle queued for service_a, one in-flight with service_a, one
-    // queued for service_b
     let queued_a = fixtures::bundle_with_status(
         BundleStatus::DeliverPending {
             service: service_a.clone(),
@@ -542,7 +535,6 @@ pub async fn meta_16_reset_service_queue(store: Arc<dyn MetadataStorage>) {
     let changed = store.reset_service_queue(&service_a).await.unwrap();
     assert_eq!(changed, 1, "only service_a's queued bundle is swept");
 
-    // The swept bundle now polls as WaitingForService for service_a
     let sink = super::VecSink::<bundle::Bundle>::new();
     store
         .poll_service_waiting(service_a.clone(), &sink)
@@ -562,7 +554,6 @@ pub async fn meta_16_reset_service_queue(store: Arc<dyn MetadataStorage>) {
         }
     );
 
-    // The in-flight bundle and the other service's queue are untouched
     assert_eq!(
         store.get(in_flight_a.id()).await.unwrap().unwrap().status,
         BundleStatus::DeliveryAckPending {
@@ -576,22 +567,88 @@ pub async fn meta_16_reset_service_queue(store: Arc<dyn MetadataStorage>) {
         "another service's queue must not be swept"
     );
 
-    // A second sweep finds nothing left to reset
     assert_eq!(store.reset_service_queue(&service_a).await.unwrap(), 0);
 }
 
-/// META-12: Recovery
-pub async fn meta_12_recovery(store: Arc<dyn MetadataStorage>) {
-    store.start_recovery().await;
-    // Should complete without panic or error
+/// A status with parameters, so a round trip through every status column
+/// is checked.
+fn forward_pending() -> BundleStatus {
+    BundleStatus::ForwardPending {
+        peer: 7,
+        queue: 2,
+        next_hop: "ipn:100.0".parse().unwrap(),
+    }
 }
 
-/// META-13: Remove Unconfirmed
-pub async fn meta_13_remove_unconfirmed(store: Arc<dyn MetadataStorage>) {
-    let bundle = fixtures::random_bundle();
+/// META-12: Recovery
+///
+/// Marking records unconfirmed changes none of them, and marks each once:
+/// after two marks, the record reads back whole, and a sweep with nothing
+/// confirmed reports it exactly once. Only applicable to persistent
+/// backends.
+pub async fn meta_12_recovery(store: Arc<dyn MetadataStorage>) {
+    let bundle = fixtures::bundle_with_status(forward_pending(), OffsetDateTime::now_utc());
     assert!(store.insert(&bundle).await.unwrap());
+
+    store.start_recovery().await.unwrap();
+    store.start_recovery().await.unwrap();
+
+    let got = store
+        .get(bundle.id())
+        .await
+        .unwrap()
+        .expect("a marked record is still readable");
+    assert_eq!(got.id(), bundle.id());
+    assert_eq!(got.metadata, bundle.metadata, "metadata is unchanged");
+    assert_eq!(got.status, bundle.status, "status is unchanged");
 
     let sink = super::VecSink::<bundle::Bundle>::new();
     store.remove_unconfirmed(&sink).await.unwrap();
-    // Should complete without error
+    let removed: Vec<_> = sink.into_inner().iter().map(|b| b.id().clone()).collect();
+    assert_eq!(removed, [bundle.id().clone()], "marked once, reported once");
+}
+
+/// META-13: Remove Unconfirmed
+///
+/// A record that recovery marks unconfirmed and nothing confirms is an
+/// orphan: `remove_unconfirmed()` reports it to the stream and removes it.
+/// Only applicable to persistent backends.
+pub async fn meta_13_remove_unconfirmed(store: Arc<dyn MetadataStorage>) {
+    let orphan = fixtures::bundle_with_status(forward_pending(), OffsetDateTime::now_utc());
+    let confirmed = fixtures::random_bundle();
+    assert!(store.insert(&orphan).await.unwrap());
+    assert!(store.insert(&confirmed).await.unwrap());
+
+    store.start_recovery().await.unwrap();
+    store
+        .confirm_exists(confirmed.id())
+        .await
+        .unwrap()
+        .expect("a confirmed record survives recovery");
+
+    let sink = super::VecSink::<bundle::Bundle>::new();
+    store.remove_unconfirmed(&sink).await.unwrap();
+    let removed: Vec<_> = sink
+        .into_inner()
+        .into_iter()
+        .map(|b| (b.id().clone(), b.status))
+        .collect();
+    assert_eq!(
+        removed,
+        [(orphan.id().clone(), orphan.status.clone())],
+        "only the orphan is reported, with its stored status"
+    );
+
+    assert!(store.get(orphan.id()).await.unwrap().is_none());
+    assert!(store.get(confirmed.id()).await.unwrap().is_some());
+
+    store.start_recovery().await.unwrap();
+    store
+        .confirm_exists(confirmed.id())
+        .await
+        .unwrap()
+        .expect("a confirmed record survives a second recovery");
+    let sink = super::VecSink::<bundle::Bundle>::new();
+    store.remove_unconfirmed(&sink).await.unwrap();
+    assert!(sink.into_inner().is_empty());
 }

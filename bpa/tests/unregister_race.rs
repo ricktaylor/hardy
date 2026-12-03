@@ -147,7 +147,7 @@ impl MetadataStorage for SweepGate {
         self.inner.tombstone(bundle_id).await
     }
 
-    async fn start_recovery(&self) {
+    async fn start_recovery(&self) -> storage::Result<()> {
         self.inner.start_recovery().await
     }
 

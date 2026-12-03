@@ -7,7 +7,7 @@ use hardy_bpv7::{
 };
 use time::OffsetDateTime;
 use trace_err::*;
-use tracing::{debug, error};
+use tracing::debug;
 
 use super::store::Store;
 use crate::{
@@ -132,11 +132,10 @@ impl Store {
         join!(
             // Producer: poll for fragment bundles
             async {
-                let _ = self
-                    .metadata_storage
+                self.metadata_storage
                     .poll_adu_fragments(&stream, status)
                     .await
-                    .inspect_err(|e| error!("Failed to poll store for fragmented bundles: {e}"));
+                    .trace_expect("Failed to poll store for fragmented bundles");
                 // When stream is dropped, consumer will see channel close and return result
                 drop(stream);
             },

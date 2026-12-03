@@ -126,7 +126,7 @@ impl MetadataStorage for InjectingStorage {
         self.inner.tombstone(bundle_id).await
     }
 
-    async fn start_recovery(&self) {
+    async fn start_recovery(&self) -> storage::Result<()> {
         self.inner.start_recovery().await
     }
 
@@ -483,7 +483,7 @@ impl MetadataStorage for ClaimGate {
         self.inner.tombstone(bundle_id).await
     }
 
-    async fn start_recovery(&self) {
+    async fn start_recovery(&self) -> storage::Result<()> {
         self.inner.start_recovery().await
     }
 

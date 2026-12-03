@@ -9,26 +9,26 @@
 
 ## 1. LLR Coverage Summary (Requirements Verification Matrix)
 
-The `MetadataStorage` trait contract is verified by the shared storage harness (16 tests, all pass). Recovery is only partly verified: the harness exercises `MetadataStorage::start_recovery()` (META-12) and `confirm_exists()` (META-05), but META-13 calls `remove_unconfirmed()` with no row marked unconfirmed, so its removal path is untested. On SQLite that path also fails on any unconfirmed row: its `UPDATE … RETURNING bundle` reads the column after the update nulls it, and recovery panics. The BPA's `storage/recover.rs` orchestrates these trait methods during restart.
+The `MetadataStorage` trait contract is verified by the shared storage harness (17 tests, all pass). Recovery is verified end to end: the harness checks that `MetadataStorage::start_recovery()` leaves every record unchanged and marks it once (META-12), that `confirm_exists()` returns a marked record (META-05), and that `remove_unconfirmed()` reports and removes only the records nobody confirmed, with their stored status (META-13). The BPA's `storage/recover.rs` orchestrates these trait methods during restart.
 
 | Part 4 Ref | Requirement | Result | Verified By |
 | :--- | :--- | :--- | :--- |
-| 7.2 | Metadata storage | **Pass** | META-01..16 ([`PLAN-STORE-01`](../../tests/storage/docs/test_plan.md) §4) |
+| 7.2 | Metadata storage | **Pass** | META-01..17 ([`PLAN-STORE-01`](../../tests/storage/docs/test_plan.md) §4) |
 | 7.2.1 | Store/retrieve metadata | **Pass** | META-01 (insert and get), META-03 (status update by compare-and-swap) |
 | 7.2.2 | Configurable database location | **Pass** | SQL-01 (`test_configuration_custom_db_dir`) |
-| 7.3 | Recovery after restart | **Partial** | META-05 (confirm_exists) + META-12 (start_recovery); META-13 marks nothing unconfirmed, so `remove_unconfirmed`'s removal path is untested |
+| 7.3 | Recovery after restart | **Pass** | META-05 (confirm_exists) + META-12 (start_recovery) + META-13 (remove_unconfirmed) |
 
 ## 2. Test Inventory
 
 ### Generic harness tests (via `tests/storage/`)
 
-16 integration tests run against SQLite: 15 via `storage_meta_tests!(sqlite, ...)` plus a dedicated `meta_05_confirm_exists` recovery test. See [`PLAN-STORE-01`](../../tests/storage/docs/test_plan.md) §3.5 for registration details and §4 for test scenarios.
+17 integration tests run against SQLite: 14 via `storage_meta_tests!(sqlite, ...)` and the three recovery tests (META-05, META-12, META-13) via `storage_recovery_tests!`. See [`PLAN-STORE-01`](../../tests/storage/docs/test_plan.md) §3.2 for registration details and §4 for test scenarios.
 
-All 16 pass. No failures or skips.
+All 17 pass. No failures or skips.
 
 ### Backend-specific tests (`migrate.rs`, `storage.rs`, `writer.rs`, `reader_pool.rs`, `checkpoint.rs`, `wal.rs`, `retry.rs`, `thread.rs`)
 
-51 unit tests. 43 cover the 24 planned scenarios (SQL-01..24); the other 8 pin the status encoding and the queue-poll query plans, which the plan does not list as scenarios.
+75 unit tests. 67 cover the 47 planned scenarios (SQL-01..47); the other 8 pin the status encoding and the queue-poll query plans, which the plan does not list as scenarios.
 
 | Test Function | Plan Ref | Scope |
 | :--- | :--- | :--- |
@@ -40,7 +40,7 @@ All 16 pass. No failures or skips.
 | `test_migration_detects_extra_historic` | SQL-03 | Inserted fake version row detected |
 | `test_migration_detects_altered_historic` | SQL-03 | Corrupted hash detected |
 | `test_concurrency_no_sqlite_busy` | SQL-04 | 10 concurrent writers, all succeed |
-| `test_corrupt_data_does_not_panic` | SQL-05 | Corrupt blob: get() errors, confirm_exists() tombstones |
+| `get_fails_at_a_bundle_that_does_not_decode` | SQL-05 | `get` fails at a record whose bundle does not decode, naming it; the record stays |
 | `test_waiting_queue_invalidation` | SQL-06 | Status change clears waiting queue |
 | `a_failing_write_rolls_back_alone` | SQL-07 | A failing write in a batch rolls back alone |
 | `a_failed_commit_fails_its_whole_batch` | SQL-08 | A failed commit fails every write in the batch |
@@ -75,6 +75,30 @@ All 16 pass. No failures or skips.
 | `an_unrecoverable_failure_is_not_retried` | SQL-24 | A failure that will not clear runs once |
 | `a_failed_sync_is_unrecoverable` | SQL-24 | Which failures may clear |
 | `a_batch_that_fails_until_the_failure_clears_runs_again` | SQL-24 | The batch runs again; each write takes effect once |
+| `remove_unconfirmed_sweeps_past_a_page_tombstoned_since_marking` | SQL-25 | The orphan behind a tombstoned page is still reported, with its status |
+| `poll_waiting_reads_past_a_page_tombstoned_since_queueing` | SQL-26 | The bundle queued behind a tombstoned page is still returned |
+| `remove_unconfirmed_fails_on_a_status_it_cannot_read_and_changes_nothing` | SQL-27 | An orphan with an unreadable status fails the sweep; nothing is reported or removed |
+| `remove_unconfirmed_reports_every_page_in_order` | SQL-28 | A sweep over several pages reports every orphan in order and removes it |
+| `confirm_exists_fails_on_a_status_it_cannot_read_and_keeps_the_mark` | SQL-29 | Confirming a record with an unreadable status fails; the record and its mark stay |
+| `get_fails_at_a_record_with_no_status_code` | SQL-30 | `get` fails at a live record with no status code |
+| `poll_expiry_sends_up_to_a_status_it_cannot_read_then_fails` | SQL-31 | The expiry poll sends the record before an unreadable status, then fails |
+| `poll_waiting_fails_at_a_bundle_that_does_not_decode` | SQL-32 | The waiting poll fails at a bundle that does not decode, having sent nothing |
+| `poll_service_waiting_fails_at_a_bundle_that_does_not_decode` | SQL-33 | The service poll does the same |
+| `poll_adu_fragments_fails_at_a_bundle_that_does_not_decode` | SQL-34 | The fragment poll does the same |
+| `poll_pending_fails_at_a_bundle_that_does_not_decode` | SQL-35 | The pending poll does the same |
+| `poll_pending_fails_at_a_forward_pending_adjacency_that_is_not_utf8` | SQL-36 | A forwarding adjacency that is not UTF-8 is the record's status failing |
+| `remove_unconfirmed_fails_at_a_bundle_that_does_not_decode_and_changes_nothing` | SQL-37 | An orphan whose bundle does not decode fails the sweep; nothing is reported or removed |
+| `confirm_exists_fails_at_a_bundle_that_does_not_decode_and_keeps_the_mark` | SQL-38 | Confirming a record whose bundle does not decode fails; the mark stays |
+| `a_status_that_does_not_decode_names_the_record_and_the_cause` | SQL-39 | Each way a status fails: no code, an unknown code, a missing parameter, a parameter out of range, a missing EID, an EID that is not UTF-8, an EID that does not parse |
+| `a_stored_bundle_that_does_not_decode_names_the_record` | SQL-39 | A stored bundle that is not JSON; the error's `Debug` reads as its `Display` |
+| `poll_waiting_skips_a_queued_record_that_is_no_longer_waiting` | SQL-40 | A queue entry for a record that moved on is dropped, not handed out |
+| `a_migrated_store_has_the_live_row_schema` | SQL-41 | A migrated store has 01's tables and the two live-row indexes |
+| `upgrading_a_v0_2_0_store_keeps_only_its_tombstones` | SQL-42 | Upgrading a v0.2.0 store, with foreign keys on, keeps its tombstone and nothing else |
+| `a_store_with_a_foreign_history_is_refused_unchanged` | SQL-43 | An unreleased build's history is refused, unchanged, with the remedy in the message |
+| `poll_expiry_fails_at_a_bundle_that_does_not_decode` | SQL-44 | The expiry poll fails at a bundle that does not decode, having sent nothing |
+| `poll_expiry_fails_at_a_record_with_no_status_code` | SQL-45 | The expiry poll meets a record with no status code, which `IS NOT` lets through, and fails |
+| `start_recovery_returns_a_failure_to_mark` | SQL-46 | A failure to mark the records comes back from `start_recovery` as SQLite's error |
+| `opening_a_store_behind_this_build_returns_the_refusal` | SQL-47 | Opening a store behind this build without upgrading returns the refusal, with the remedy in its text |
 | `test_journal_mode_is_wal` | — | The database is in WAL mode |
 | `test_forward_ack_pending_roundtrip_and_reset` | — | `ForwardAckPending` round trip and peer reset |
 | `test_swap_status_is_conditional` | — | `swap_status` applies only from the expected status |
@@ -90,11 +114,11 @@ Coverage is measured against [`PLAN-SQLITE-01`](test_plan.md) (backend-specific)
 
 | Source | Scope | Planned | Implemented | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| `PLAN-STORE-01` Suite A (META-01..04, 15) | CRUD & tombstone semantics | 5 | 5 | Complete |
+| `PLAN-STORE-01` Suite A (META-01..04, 15, 17) | CRUD & tombstone semantics | 6 | 6 | Complete |
 | `PLAN-STORE-01` Suite B (META-06..10, 14) | Polling & ordering | 6 | 6 | Complete |
 | `PLAN-STORE-01` Suite C (META-05, 11..13, 16) | State transitions & bulk ops | 5 | 5 | Complete |
-| `PLAN-SQLITE-01` §4 (SQL-01..24) | Backend-specific | 24 | 24 | Complete (43 tests) |
-| **Total** | | **40** | **40** | **100%** |
+| `PLAN-SQLITE-01` §4 (SQL-01..47) | Backend-specific | 47 | 47 | Complete (67 tests) |
+| **Total** | | **64** | **64** | **100%** |
 
 ## 4. Line Coverage
 
@@ -110,8 +134,8 @@ lcov --summary lcov.info
   functions..: 83.1% (374 of 450 functions)
 ```
 
-The 51 unit tests exercise the writer thread, the checkpoint thread, the readers, migrations, the status encoding and the trait methods that have backend-specific tests. The lines left uncovered are mostly `MetadataStorage` methods exercised only by the generic storage harness (16 tests), which runs in a separate crate and is not captured by `llvm-cov`. The function-coverage figure varies with monomorphisation counting; line coverage is the reliable signal.
+The 75 unit tests exercise the writer thread, the checkpoint thread, the readers, migrations, the status encoding and the trait methods that have backend-specific tests. The lines left uncovered are mostly `MetadataStorage` methods exercised only by the generic storage harness (17 tests), which runs in a separate crate and is not captured by `llvm-cov`. The function-coverage figure varies with monomorphisation counting; line coverage is the reliable signal.
 
 ## 5. Conclusion
 
-67 tests (16 integration + 51 unit) verify both the `MetadataStorage` trait contract and all backend-specific scenarios (100% of planned scenarios). All trait-level operations pass: CRUD, polling with FIFO ordering, exact-match filtering, peer queue reset, recovery protocol, and fragment handling. Backend-specific tests cover migration logic, tamper detection and the upgrade of an existing store; concurrent writer safety; batched-write isolation, commit failure, a batch that loses its transaction, and the retry of a failure that may clear; the abort when a store thread panics or a checkpoint fails; query-only readers; background checkpoints and the WAL's restart and size limit; the live-row indexes; corrupt data resilience; configuration; and waiting queue cache correctness.
+92 tests (17 integration + 75 unit) verify both the `MetadataStorage` trait contract and all backend-specific scenarios (100% of planned scenarios). All trait-level operations pass: CRUD, polling with FIFO ordering, exact-match filtering, peer queue reset, recovery protocol, and fragment handling. Backend-specific tests cover migration logic, tamper detection and the upgrade of an existing store; concurrent writer safety; batched-write isolation, commit failure, a batch that loses its transaction, and the retry of a failure that may clear; the abort when a store thread panics or a checkpoint fails; query-only readers; background checkpoints and the WAL's restart and size limit; the live-row indexes; corrupt data resilience; configuration; waiting queue cache correctness; an unconfirmed sweep and a waiting poll that reach the records behind a page tombstoned since it was marked or queued, and a waiting poll that drops a record no longer waiting; a record that cannot be read failing every call that meets it, with the store left as it was; and the upgrade of a v0.2.0 store, and the refusal of a store with a foreign schema history.

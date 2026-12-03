@@ -7,7 +7,7 @@
 | **Interfaces** | `crate::storage::MetadataStorage`, `crate::storage::BundleStorage` |
 | **Requirements Ref** | [REQ-7](../../../docs/requirements.md#req-7-support-for-local-filesystem-for-bundle-and-metadata-storage), [REQ-8](../../../docs/requirements.md#req-8-support-for-postgresql-for-bundle-metadata-storage), [REQ-9](../../../docs/requirements.md#req-9-support-for-amazon-s3-storage-for-bundle-storage) |
 | **Test Suite ID** | PLAN-STORE-01 |
-| **Version** | 1.1 |
+| **Version** | 1.2 |
 
 ## 1. Introduction
 
@@ -59,6 +59,7 @@ Backends are registered in `tests/storage_harness.rs` using macros that generate
 | `storage_blob_tests!` | `fn() -> (Guard, Arc<dyn BundleStorage>)` | Sync setup (Memory, Local disk) |
 | `storage_meta_tests_async!` | `async fn() -> (Guard, Arc<dyn MetadataStorage>)` | Async setup (PostgreSQL) |
 | `storage_blob_tests_async!` | `async fn() -> (Guard, Arc<dyn BundleStorage>)` | Async setup (S3) |
+| `storage_recovery_tests!` | either; `async` before the setup path for an async one | The recovery tests META-05, META-12 and META-13, for a persistent backend (SQLite, PostgreSQL) |
 
 The `Guard` type is returned by the setup function and dropped when the test completes. This provides RAII cleanup regardless of test outcome.
 
@@ -89,8 +90,8 @@ Backends requiring external infrastructure are gated behind Cargo features to ke
 | Backend | Suite | Setup | Feature flag |
 | :--- | :--- | :--- | :--- |
 | Memory | MetadataStorage | `memory_meta_setup` | default |
-| SQLite | MetadataStorage + META-05 | `sqlite_meta_setup` | default |
-| PostgreSQL | MetadataStorage + META-05 | `postgres_meta_setup` (async) | `postgres` |
+| SQLite | MetadataStorage + recovery (META-05, META-12, META-13) | `sqlite_meta_setup` | default |
+| PostgreSQL | MetadataStorage + recovery (META-05, META-12, META-13) | `postgres_meta_setup` (async) | `postgres` |
 | Memory | BundleStorage | `memory_blob_setup` | default |
 | Local disk | BundleStorage | `localdisk_blob_setup` | default |
 | S3/MinIO | BundleStorage | `s3_blob_setup` (async) | `s3` |
@@ -108,6 +109,7 @@ Backends requiring external infrastructure are gated behind Cargo features to ke
 | **META-03** | **Update Status (Compare-and-Swap)** | 1. Insert a bundle (Status=`Waiting`).<br>2. Call `swap_status(id, Waiting, Dispatching)`.<br>3. Call `get()`. | 1. `swap_status` returns `true` (a swap from the live snapshot wins).<br>2. `get` returns bundle with `Dispatching` status. |
 | **META-04** | **Tombstone** | 1. Insert a bundle.<br>2. Call `tombstone()`.<br>3. Call `get()`.<br>4. Call `insert()` again. | 1. `tombstone` returns `Ok`.<br>2. `get` returns `None`.<br>3. `insert` returns `false` (prevents resurrection). |
 | **META-15** | **Metadata Round-Trip** | 1. Insert a bundle with every persisted metadata group populated (`Origin::Ingress` provenance, decoded extension fields).<br>2. Call `get()`. | 1. The whole record round-trips: wire bundle, metadata body (origin, received_at, extension fields), and status all match the original. |
+| **META-17** | **Unknown-Scheme EIDs Round-Trip** | 1. Insert a bundle whose destination and report-to use schemes this build does not know, one SSP an array and one a text string that is not valid UTF-8.<br>2. Call `get()`. | 1. The wire bundle reads back unchanged. |
 
 ### Suite B: Polling & Ordering
 
@@ -130,8 +132,8 @@ Backends requiring external infrastructure are gated behind Cargo features to ke
 | :--- | :--- | :--- | :--- |
 | **META-05** | **Confirm Exists (Recovery)** | _Persistent backends only._<br>1. Insert bundle A.<br>2. Call `start_recovery()` (marks A unconfirmed).<br>3. Call `confirm_exists(A)`.<br>4. Call `confirm_exists(B)` (never inserted).<br>5. Call `remove_unconfirmed(tx)`. | 1. Step 3 returns `Some(metadata)`.<br>2. Step 4 returns `None`.<br>3. Step 5 removes nothing (A was confirmed).<br>4. `get(A)` still returns `Some`. |
 | **META-11** | **Reset Peer Queue** | 1. Insert Bundle A (Status=`ForwardPending { peer: 100, queue: 0 }`).<br>2. Insert Bundle B (Status=`ForwardPending { peer: 200, queue: 0 }`).<br>3. Call `reset_peer_queue(100)`. | 1. `reset_peer_queue` returns `true`.<br>2. Bundle A status becomes `Waiting`.<br>3. Bundle B status remains `ForwardPending`. |
-| **META-12** | **Recovery** | 1. Call `start_recovery()`. | 1. Returns `()` (No panic/error). |
-| **META-13** | **Remove Unconfirmed** | 1. Insert Bundle A.<br>2. Call `remove_unconfirmed(tx)`. | 1. Returns `Ok`.<br>2. `tx` receives bundles (if implementation supports unconfirmed state). |
+| **META-12** | **Recovery** | 1. Insert a bundle with a `ForwardPending` status.<br>2. Call `start_recovery()` twice.<br>3. Call `get()`.<br>4. Call `remove_unconfirmed()`. | 1. `get` returns the bundle with its metadata and status unchanged.<br>2. `remove_unconfirmed` reports it exactly once. Persistent backends only. |
+| **META-13** | **Remove Unconfirmed** | _Persistent backends only._<br>1. Insert bundles A and B.<br>2. Call `start_recovery()` (marks both unconfirmed).<br>3. Call `confirm_exists(B)`.<br>4. Call `remove_unconfirmed(tx)`.<br>5. Repeat steps 2–4. | 1. Step 4 sends A, and only A, to `tx`.<br>2. `get(A)` returns `None`; `get(B)` still returns `Some`.<br>3. The repeat sends nothing (A is gone for good). |
 | **META-16** | **Reset Service Queue** | 1. Insert Bundle A (Status=`DeliverPending { service: S1 }`).<br>2. Insert Bundle B (Status=`DeliveryAckPending { service: S1 }`).<br>3. Insert Bundle C (Status=`DeliverPending { service: S2 }`).<br>4. Call `reset_service_queue(S1)`. | 1. Returns 1 (only the queued bundle).<br>2. Bundle A becomes `WaitingForService { service: S1 }` and polls via `poll_service_waiting(S1)`.<br>3. Bundles B and C untouched.<br>4. A second sweep returns 0. |
 
 ## 5. Bundle Storage Suites
@@ -157,7 +159,7 @@ This section defines the boundary between generic harness coverage and backend-s
 
 | Area | Test IDs | What is verified |
 | :--- | :--- | :--- |
-| CRUD lifecycle | META-01..04, META-15, BLOB-01..03 | Insert, get, status update, tombstone, save, load, delete |
+| CRUD lifecycle | META-01..04, META-15, META-17, BLOB-01..03 | Insert, get, status update, tombstone, save, load, delete |
 | Polling & ordering | META-06..10, META-14 | FIFO ordering, expiry filtering, pending limits, peer matching, fragment ordering, service filtering |
 | State transitions | META-05, META-11..13, META-16 | Recovery confirmation, peer queue reset, recovery replay, unconfirmed cleanup, service queue sweep |
 | Recovery scan | BLOB-04 | Discovers all stored bundles on restart |
@@ -181,7 +183,7 @@ Each backend crate's `docs/TODO.md` tracks its own test gaps. These are areas wh
 1. Add the crate dependency to `Cargo.toml` (optionally feature-gated).
 2. Add a setup function in `src/lib.rs` returning `(Guard, Arc<dyn Trait>)`.
 3. Register it in `tests/storage_harness.rs` using the appropriate macro.
-4. If the backend is persistent, add a separate `meta_05_confirm_exists` test (not included in the macro suites — it only applies to backends that survive process restart).
+4. If the backend is persistent, also register it with `storage_recovery_tests!`. Its tests (META-05, META-12, META-13) only apply to backends that survive a process restart, so the other suites leave them out.
 5. Create backend-specific tests in the backend's own crate for areas listed in §6.2.
 
 ## 8. Running

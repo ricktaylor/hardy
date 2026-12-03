@@ -209,8 +209,8 @@ impl MetadataStorage for ObservedMetadata {
         self.inner.tombstone(bundle_id).await
     }
 
-    async fn start_recovery(&self) {
-        self.inner.start_recovery().await;
+    async fn start_recovery(&self) -> StorageResult<()> {
+        self.inner.start_recovery().await
     }
 
     async fn confirm_exists(

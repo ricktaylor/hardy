@@ -127,10 +127,50 @@ impl core::str::FromStr for Eid {
     type Err = Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        parse_eid
-            .parse(s)
-            .map_err(|e| Error::ParseError(e.to_string()))
+        match s.strip_prefix("unknown(") {
+            Some(rest) => parse_unknown(rest),
+            None => parse_eid
+                .parse(s)
+                .map_err(|e| Error::ParseError(e.to_string())),
+        }
     }
+}
+
+/// Parses the rest of an unknown-scheme EID's text form,
+/// `unknown(<scheme>):h'<hex>'`, the inverse of its `Display`. Schemes 1 and
+/// 2 are refused: one EID has one text form, and `dtn` and `ipn` have theirs.
+fn parse_unknown(rest: &str) -> Result<Eid, Error> {
+    let malformed = || Error::ParseError(format!("not an unknown-scheme EID: unknown({rest}"));
+    let (scheme, hex) = rest.split_once("):h'").ok_or_else(malformed)?;
+    let hex = hex.strip_suffix('\'').ok_or_else(malformed)?;
+    if scheme.is_empty() || !scheme.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(malformed());
+    }
+    let scheme = scheme.parse().map_err(|_| malformed())?;
+    match scheme {
+        0 => return Err(Error::UnsupportedScheme(0)),
+        1 | 2 => return Err(Error::KnownSchemeAsUnknown(scheme)),
+        _ => {}
+    }
+    Ok(Eid::Unknown {
+        scheme,
+        ssp: UnknownSsp::new(decode_hex(hex).ok_or(Error::InvalidSspHex)?)?,
+    })
+}
+
+fn decode_hex(hex: &str) -> Option<Box<[u8]>> {
+    let (pairs, odd) = hex.as_bytes().as_chunks::<2>();
+    if !odd.is_empty() {
+        return None;
+    }
+    pairs
+        .iter()
+        .map(|&[high, low]| Some((hex_digit(high)? << 4) | hex_digit(low)?))
+        .collect()
+}
+
+fn hex_digit(digit: u8) -> Option<u8> {
+    char::from(digit).to_digit(16).map(|d| d as u8)
 }
 
 impl TryFrom<&str> for NodeId {

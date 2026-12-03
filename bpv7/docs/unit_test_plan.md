@@ -7,7 +7,7 @@
 | **Requirements Ref** | [REQ-1](../../docs/requirements.md#req-1-full-compliance-with-rfc9171), [LLR 1.1.x](../../docs/requirements.md#bpv7-parsing-11) |
 | **Standard Ref** | RFC 9171 (BPv7 Wire Format), RFC 9758 (IPN Scheme) |
 | **Test Suite ID** | UTP-BPV7-01 |
-| **Version** | 1.1 |
+| **Version** | 1.2 |
 
 ## 1. Introduction
 
@@ -66,6 +66,8 @@ The following scenarios are verified by the unit tests located in `bpv7/src/`.
 | **String Parsing (DTN)** | Parse DTN string formats. | `src/eid/str_tests.rs` | `dtn://node/svc` | Valid `Eid` |
 | **String Parsing (Errors)** | Reject invalid EID strings. | `src/eid/str_tests.rs` | `ipn:`, `dtn:` | Error |
 | **EID Roundtrip** | Verify EID serialization roundtrip. | `src/eid/roundtrip_tests.rs` | Various EIDs | Output matches input. |
+| **Unknown-Scheme EID Text Form** | An unknown-scheme EID's text form, and so its serde form, reads back as the same EID; the wire form survives a trip through the text. | `tests/eid.rs` | SSPs: an integer, an array, a byte string, a text string that is not UTF-8, a 300-byte string | The same EID; the same wire bytes; `unknown(3):h'43010203'` for one. |
+| **Unknown-Scheme EID Text Refusals** | Refuse text that is not the form or names a reserved scheme. | `tests/eid.rs` | Schemes 0, 1 and 2; odd or non-hex digits; two CBOR items; a truncated item | `UnsupportedScheme(0)`, `KnownSchemeAsUnknown`, `InvalidSspHex`, `InvalidSsp`, `InvalidCBOR` |
 | **Invalid Flag Combination** | Verify rejection of bundles with invalid flag combinations. | `src/bundle/parse.rs` | Hex Stream | `RewrittenBundle::Invalid` / `Error::InvalidFlags` |
 | **CCSDS Compliance** | Verify full compliance with CCSDS profile (e.g. no floats). (LLR 1.1.1) | TODO | Various | Success/Error |
 | **Primary Block Validation** | Verify Primary Block validation logic. (LLR 1.1.15) | TODO | Valid/Invalid PB | Success/Error |

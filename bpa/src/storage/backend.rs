@@ -29,23 +29,23 @@ pub type ConfirmResponse = (BundleMetadata, BundleStatus);
 
 /// The `MetadataStorage` trait defines the interface for storing and managing bundle metadata.
 ///
-/// This trait provides a set of asynchronous methods for interacting with the metadata storage,
-/// including inserting, retrieving, and updating bundle metadata. It also includes methods for
-/// more complex operations such as recovering unconfirmed bundles, polling for bundles in
-/// various states, and managing the lifecycle of bundles within the storage system.
-///
-/// Implementers of this trait are expected to provide a thread-safe and efficient implementation
-/// of these methods.
-///
 /// # Streaming Results
 ///
 /// Polling methods (`poll_*`, `remove_unconfirmed`) deliver results to the caller via a
-/// [`Sender<Bundle>`] sink rather than returning them as a collection. This decouples the
-/// trait from any specific channel implementation: the BPA passes a `hardy_async::channel::Sender`
-/// directly (it implements [`Sender`] via a blanket impl), localdisk-storage builds an adapter
-/// over its internal flume channel, and tests use a `Vec`-collecting mock — all implementing the
-/// same [`Sender`] trait. Implementors should stop iterating when `stream.send` returns
-/// `Err(SendError(_))` — the consumer has gone away.
+/// [`Sender<Bundle>`] sink rather than returning them as a collection, so the trait depends on
+/// no particular channel. Implementors stop iterating when `stream.send` returns
+/// `Err(SendError(_))`: the consumer has gone away.
+///
+/// # Unreadable Records
+///
+/// A stored record whose bundle or status the backend cannot decode means the store is
+/// damaged. Every call that decodes one, recovery's included, returns an error naming the
+/// record and what failed, and changes nothing. A backend never skips such a record, invents a
+/// status for it, or tombstones it: the record stays as it is for the operator to repair.
+///
+/// A change to how a backend stores a status or a bundle must come with a schema migration, so
+/// that a build too old to decode a record refuses the store when it opens it, and a build that
+/// can no longer read an older store's records removes or rewrites them as it upgrades it.
 #[async_trait]
 pub trait MetadataStorage: Send + Sync {
     /// Retrieves the metadata for the bundle with the given `bundle_id`, or
@@ -100,8 +100,12 @@ pub trait MetadataStorage: Send + Sync {
     /// bundle it finds in the bundle store, and finally calls
     /// `remove_unconfirmed()` to clean up any orphaned metadata.
     ///
+    /// A persistent backend that cannot mark its entries returns the error:
+    /// recovery without the marks would leave every orphan in place and say
+    /// nothing.
+    ///
     /// Non-persistent backends should treat this as a no-op.
-    async fn start_recovery(&self);
+    async fn start_recovery(&self) -> Result<()>;
 
     /// Part of the startup recovery protocol. Called once per bundle after
     /// `start_recovery()` as the BPA walks the bundle store and finds data on
@@ -116,15 +120,22 @@ pub trait MetadataStorage: Send + Sync {
     /// that set when `remove_unconfirmed()` is called are metadata records
     /// whose corresponding bundle data was lost.
     ///
+    /// A record the backend cannot read fails the call and keeps its mark
+    /// (see [Unreadable Records](MetadataStorage#unreadable-records)).
+    ///
     /// Non-persistent backends (e.g. in-memory) have nothing to recover, so
     /// this returns `Ok(None)`.
     async fn confirm_exists(&self, bundle_id: &Id) -> Result<Option<ConfirmResponse>>;
 
     /// Final step of the startup recovery protocol. Removes all metadata
     /// entries that were not confirmed via `confirm_exists()` since the last
-    /// `start_recovery()` call, and pushes the removed bundles to `stream` so
-    /// the BPA can perform any necessary cleanup (e.g. deleting bundle data).
-    /// Stops early if `stream.send` returns `Err(SendError(_))`.
+    /// `start_recovery()` call, and pushes each removed record to `stream` so
+    /// the BPA can count it and send its deletion report. Stops early if
+    /// `stream.send` returns `Err(SendError(_))`.
+    ///
+    /// A record the backend cannot read fails the call, leaving that record,
+    /// its mark, and every record not yet pushed to `stream` as they were
+    /// (see [Unreadable Records](MetadataStorage#unreadable-records)).
     ///
     /// Non-persistent backends should treat this as a no-op.
     async fn remove_unconfirmed(&self, stream: &dyn Sender<Bundle>) -> Result<()>;
@@ -193,13 +204,6 @@ pub trait MetadataStorage: Send + Sync {
 pub type RecoveryResponse = (Arc<str>, OffsetDateTime);
 
 /// The `BundleStorage` trait defines the interface for storing and managing the binary data of bundles.
-///
-/// This trait provides a set of asynchronous methods for interacting with the bundle storage,
-/// including saving, loading, and deleting bundle data. It also includes a method for recovering
-/// bundles from the storage.
-///
-/// Implementers of this trait are expected to provide a thread-safe and efficient implementation
-/// of these methods.
 ///
 /// # Streaming Results
 ///

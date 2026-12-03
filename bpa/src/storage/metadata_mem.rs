@@ -298,8 +298,9 @@ impl MetadataStorage for MetadataMemStorage {
         Ok(())
     }
 
-    async fn start_recovery(&self) {
+    async fn start_recovery(&self) -> Result<()> {
         // No-op for in-memory store
+        Ok(())
     }
 
     async fn confirm_exists(&self, _bundle_id: &Id) -> Result<Option<ConfirmResponse>> {
