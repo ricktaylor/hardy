@@ -1,11 +1,25 @@
-use core::num::NonZeroU32;
+use core::{
+    fmt::{self, Debug, Formatter},
+    num::NonZeroU32,
+};
 
-use super::*;
+use crate::{
+    Arc, async_trait,
+    bundle::Bundle,
+    policy::{self, EgressQueue, EgressQueueSet},
+};
 
 /// A pass-through egress controller: every bundle transmits on the next
 /// free lane.
 pub struct FlowController {
-    queue: Arc<dyn policy::EgressQueue>,
+    queue: Arc<dyn EgressQueue>,
+}
+
+// The queue is a trait object.
+impl Debug for FlowController {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FlowController").finish_non_exhaustive()
+    }
 }
 
 #[async_trait]
@@ -14,20 +28,20 @@ impl policy::FlowController for FlowController {
         0
     }
 
-    async fn forward(&self, _queue: u32, bundle: bundle::Bundle) {
+    async fn forward(&self, _queue: u32, bundle: Bundle) {
         self.queue.forward(bundle).await
     }
 }
 
-/// The null egress policy: one total FIFO queue, no prioritisation, no lane
-/// pinning — it applies no policy.
-#[derive(Default)]
+/// The null egress policy: one total FIFO queue, no prioritisation and no
+/// lane pinning.
+#[derive(Debug, Default)]
 pub struct FlowControllerFactory {}
 
 impl FlowControllerFactory {
-    /// Creates a new null egress policy with default settings.
+    /// Creates the null egress policy.
     pub fn new() -> Self {
-        Default::default()
+        Self::default()
     }
 }
 
@@ -37,15 +51,9 @@ impl policy::FlowControllerFactory for FlowControllerFactory {
         NonZeroU32::MIN
     }
 
-    async fn new_controller(
-        &self,
-        queues: policy::EgressQueueSet,
-    ) -> Arc<dyn policy::FlowController> {
-        // Applying no policy means imposing no lane constraint: the one
-        // queue transmits with the next-free-lane directive, so a
-        // multi-lane CLA still fans across its idle lanes. Any pinned
-        // per-lane queues a CLA's declaration created simply sit unused —
-        // pinning is what a real policy does when it wants flow affinity.
+    async fn new_controller(&self, queues: EgressQueueSet) -> Arc<dyn policy::FlowController> {
+        // The next-free-lane directive lets a multi-lane CLA fan across its
+        // idle lanes; pinning is a real policy's choice.
         Arc::new(FlowController {
             queue: queues.next_free,
         })
@@ -54,30 +62,32 @@ impl policy::FlowControllerFactory for FlowControllerFactory {
 
 #[cfg(test)]
 mod tests {
-    use crate::policy::FlowControllerFactory as _;
+    use flume::{Sender, unbounded};
+    use hardy_bpv7::{builder::Builder, creation_timestamp::CreationTimestamp, parse::parse};
 
     use super::*;
+    use crate::{
+        Bytes,
+        bundle::{BundleMetadata, BundleStatus},
+        policy::FlowControllerFactory as _,
+    };
 
     struct CapturingQueue {
         lane: Option<u32>,
-        tx: flume::Sender<Option<u32>>,
+        tx: Sender<Option<u32>>,
     }
 
     #[async_trait]
-    impl policy::EgressQueue for CapturingQueue {
-        async fn forward(&self, _bundle: bundle::Bundle) {
-            let _ = self.tx.send(self.lane);
+    impl EgressQueue for CapturingQueue {
+        async fn forward(&self, _bundle: Bundle) {
+            _ = self.tx.send(self.lane);
         }
     }
 
-    // A CLA declaring pinned lanes must not panic the null policy (remote,
-    // once the v1 wire carries `lane_count`): its single queue transmits
-    // with the next-free directive, so the pinned endpoints stay idle and
-    // every bundle — whatever queue index it arrives with — goes next-free.
     #[tokio::test]
     async fn declared_lanes_are_tolerated_on_the_next_free_endpoint() {
-        let (tx, rx) = flume::unbounded();
-        let queues = policy::EgressQueueSet {
+        let (tx, rx) = unbounded();
+        let queues = EgressQueueSet {
             next_free: Arc::new(CapturingQueue {
                 lane: None,
                 tx: tx.clone(),
@@ -90,25 +100,22 @@ mod tests {
                         Arc::new(CapturingQueue {
                             lane: Some(lane),
                             tx: tx.clone(),
-                        }) as Arc<dyn policy::EgressQueue>,
+                        }) as Arc<dyn EgressQueue>,
                     )
                 })
                 .collect(),
         };
         let controller = FlowControllerFactory::new().new_controller(queues).await;
 
-        let (_, data) = hardy_bpv7::builder::Builder::new(
-            "ipn:0.1.1".parse().unwrap(),
-            "ipn:0.2.1".parse().unwrap(),
-        )
-        .with_payload(b"x".as_slice().into())
-        .build(hardy_bpv7::creation_timestamp::CreationTimestamp::now())
-        .unwrap();
-        let parsed = hardy_bpv7::parse::parse(crate::Bytes::from(data)).unwrap();
-        let record = bundle::Bundle {
+        let (_, data) = Builder::new("ipn:0.1.1".parse().unwrap(), "ipn:0.2.1".parse().unwrap())
+            .with_payload(b"x".as_slice().into())
+            .build(CreationTimestamp::now())
+            .unwrap();
+        let parsed = parse(Bytes::from(data)).unwrap();
+        let record = Bundle {
             bpv7: parsed.bundle,
-            metadata: bundle::BundleMetadata::originated(),
-            status: bundle::BundleStatus::New,
+            metadata: BundleMetadata::originated(),
+            status: BundleStatus::New,
         };
 
         controller.forward(1, record).await;
