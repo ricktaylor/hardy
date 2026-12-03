@@ -78,16 +78,17 @@ impl hardy_cbor::decode::FromCbor for PrimaryBlock {
 
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
         hardy_cbor::decode::parse_array(data, |block, s, tags| {
-            // RFC 9171 §4.1: indefinite-length items are not prohibited for
-            // any field. Tags are still rejected (no RFC carve-out for those).
-            // The canonical flag accumulates across all fields so BPSec callers
-            // can detect and re-emit a canonical form when needed (RFC 9172 §4).
+            // RFC 9171 §4.1 prohibits indefinite-length items for no
+            // field, but tags are still rejected. The canonical flag
+            // accumulates across all fields, so BPSec callers can detect
+            // and re-emit a canonical form (RFC 9172 §4).
             if !s || !tags.is_empty() {
                 return Err(Error::NotCanonical);
             }
-            // `s` tracks non-shortest-length definite encodings (rejected above),
-            // not definiteness. Use is_definite() to seed canonical so indefinite
-            // outer arrays are flagged; AND'd with array-type fields below.
+            // `s` tracks non-shortest-length definite encodings, rejected
+            // above, not definiteness. `is_definite` seeds canonical so
+            // indefinite outer arrays are flagged, AND'd with the
+            // array-type fields below.
             let mut canonical = block.is_definite();
 
             let version: u64 = require_canonical(block, "version", Error::NotCanonical)?;

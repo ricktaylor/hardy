@@ -401,9 +401,10 @@ impl hardy_cbor::decode::FromCbor for Eid {
                     r => r,
                 },
                 scheme => {
-                    // Unknown scheme: we can't validate the content;
-                    // stash the raw bytes for round-trip. Canonical
-                    // flag reflects only the outer-array shape.
+                    // Unknown scheme: the content cannot be validated,
+                    // so the raw bytes are stashed for round-trip and
+                    // the canonical flag reflects only the outer-array
+                    // shape.
                     let start = a.offset();
                     a.skip_value(16)?;
                     Ok((

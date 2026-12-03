@@ -197,10 +197,9 @@ where
     E: HasInvalidField,
 {
     match seq.parse::<(Untagged<T>, bool)>() {
-        // The wrap-time `Into<E>` conversion routes through the domain's
-        // `From<CborError>` impl, which already translates the `Untagged`
-        // rejection (`UnexpectedTag`) into the domain's own canonical
-        // error, so no downcast sniffing is needed here.
+        // The `Into<E>` conversion routes through the domain's
+        // `From<CborError>`, which already translates the `Untagged`
+        // rejection into the domain's own canonical error.
         Err(e) => Err(E::invalid_field(field, e.into())),
         Ok((_, false)) => Err(E::invalid_field(field, not_canonical)),
         Ok((Untagged(t), true)) => Ok(t),

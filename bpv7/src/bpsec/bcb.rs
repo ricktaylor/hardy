@@ -85,9 +85,11 @@ impl Operation {
     /// can inspect its parameters to determine this.
     pub fn can_share(&self) -> bool {
         match self {
+            // The IV lives in the context parameters, so every target
+            // needs a block of its own.
             #[cfg(feature = "rfc9173")]
-            Self::AES_GCM(_) => false, // IV in context parameters requires separate blocks
-            // Unknown contexts: assume they cannot share (conservative default)
+            Self::AES_GCM(_) => false,
+            // An unrecognised context is assumed not to share.
             Self::Unrecognised(..) => false,
         }
     }
@@ -102,8 +104,8 @@ impl Operation {
     where
         K: key::KeySource + ?Sized,
     {
-        // RFC 9172 Section 3.9: CRC must be removed from BCB targets.
-        // Note: BCBs cannot target the primary block, so no block 0 exemption needed.
+        // RFC 9172 §3.9 removes the CRC from every BCB target, and a BCB
+        // cannot target the primary.
         if let Some((target_block, _)) = args.blocks.block(args.target)
             && !matches!(target_block.crc_type, crc::CrcType::None)
         {
@@ -138,7 +140,7 @@ impl Operation {
     where
         K: key::KeySource + ?Sized,
     {
-        // RFC 9172 Section 3.9: CRC must be removed from BCB targets.
+        // RFC 9172 §3.9 removes the CRC from every BCB target.
         if let Some((target_block, _)) = args.blocks.block(args.target)
             && !matches!(target_block.crc_type, crc::CrcType::None)
         {
@@ -285,7 +287,8 @@ impl ToCbor for OperationSet {
     type Result = ();
 
     fn to_cbor(&self, encoder: &mut Encoder) -> Self::Result {
-        // Ensure we process operations in the same order
+        // Unzipped in one pass, so the targets and the results keep a
+        // single order.
         let (targets, operations): (SmallVec<[&u64; 4]>, SmallVec<[&Operation; 4]>) =
             self.operations.iter().unzip();
 

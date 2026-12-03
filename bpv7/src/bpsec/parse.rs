@@ -177,10 +177,8 @@ impl hardy_cbor::decode::FromCbor for AbstractSyntaxBlock {
                         return Err(Error::NotCanonical);
                     }
                     let mut targets: SmallVec<[u64; 4]> = SmallVec::new();
-                    // The third tuple element from try_parse on a
-                    // FromCbor 3-tuple is the consumed `usize` length.
-                    // `Untagged` refuses a tagged target id from its
-                    // first byte; `!s` covers non-shortest encoding.
+                    // `Untagged` refuses a tagged target id from its first
+                    // byte; `!s` covers a non-shortest encoding.
                     while let Some((Untagged(block), s, _)) =
                         a.try_parse::<(Untagged<u64>, bool, usize)>()?
                     {

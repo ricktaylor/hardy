@@ -135,9 +135,10 @@ impl<'a> Encryptor<'a> {
             return Err((self, Error::InvalidTarget(block_number)));
         }
 
-        /* RFC 9172 Section 3.9 states that BCBs targetting blocks with BIBs MUST also target the BIB
-         * We take the 'all-or-nothing' approach and encrypt all BIB targets, rather than splitting the BIB
-         * because splitting requires integrity keys */
+        // RFC 9172 §3.9 requires a BCB that targets a block with a BIB to
+        // target that BIB as well. All or nothing: every target of the BIB
+        // is encrypted, rather than splitting the BIB, which would need
+        // integrity keys.
         match block.bib {
             block::BibCoverage::Maybe => {
                 return Err((self, bpsec::Error::MaybeHasBib(block_number).into()));
@@ -235,10 +236,8 @@ impl<'a> Encryptor<'a> {
         // 9172 §3.3).
         let mut shared_bcbs = HashMap::<(eid::Eid, Context, *const key::Key), TargetVec<'a>>::new();
         for (block_number, template) in self.templates {
-            // Check if this context supports sharing multiple targets in one BCB.
-            // AES_GCM requires unique IVs per target, so each target gets its own BCB.
-            // Future contexts (e.g., COSE-based) may allow sharing if they store
-            // per-target IVs in results rather than shared parameters.
+            // AES_GCM needs a unique IV per target and carries it in the
+            // context parameters, so each target gets a BCB of its own.
             //
             // TODO: When adding new contexts, update this match to check each context's
             // sharing capability. Consider calling a can_share() method on the built
@@ -270,11 +269,10 @@ impl<'a> Encryptor<'a> {
         let mut editor = Editor::new(self.original, self.source_data);
 
         for (bpsec_source, context, targets) in bcbs {
-            /* RFC 9173, Section 4.8.1 states:
-             * Prior to encryption, if a CRC value is present for the target block,
-             * then that CRC value MUST be removed.  This requires removing the CRC
-             * field from the target block and setting the CRC type field of the
-             * target block to "no CRC is present." */
+            // RFC 9173 §4.8.1 states:
+            //
+            //     Prior to encryption, if a CRC value is present for the
+            //     target block, then that CRC value MUST be removed.
             for (target, _) in &targets {
                 let target_block = self
                     .original
@@ -363,11 +361,9 @@ fn build_bcb_data(
         return Ok((bcb::Operation::AES_GCM(op), data));
     }
 
-    // Reachable when no security context feature is enabled (e.g.
-    // `--no-default-features` with no `rfc9173`), or when a caller
-    // constructs `Context::__Reserved`. Returns a typed error rather
-    // than panicking, so an unsupported context is a signature-level
-    // failure.
+    // Reachable with no security context feature enabled, or from a
+    // caller's `Context::__Reserved`: a typed error rather than a panic, so
+    // an unsupported context is a signature-level failure.
     let _ = (context, args, key);
     Err(bpsec::Error::UnsupportedOperation)
 }

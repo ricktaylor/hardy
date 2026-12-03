@@ -46,9 +46,8 @@ pub fn apply_rewrites<'a>(
 ) -> Result<Option<(Bundle, Vec<Chunk>)>, Error> {
     let mut editor = Editor::new(bundle, data);
 
-    // Bulk-remove with full BPSec cascade. Lenient: any covered BIB that
-    // would be partially shrunk without an available Encrypt key has its
-    // targets silently retained.
+    // Lenient: a covered BIB that would be partially shrunk without an
+    // available Encrypt key has its targets silently retained.
     let removed_any = if to_remove.is_empty() {
         false
     } else {

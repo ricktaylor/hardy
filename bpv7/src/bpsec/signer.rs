@@ -199,12 +199,10 @@ impl<'a> Signer<'a> {
             return Ok(Editor::new(self.original, self.source_data));
         }
 
-        // Group the targets into BIBs. Where the context lets operations
-        // share a block, targets share one per source, context and key: a BIB
-        // carries one parameter set, so one key (RFC 9173 §3.8.2), and the
-        // key stands for the security acceptors that can process the
-        // operations, which must not differ within a block (RFC 9172 §3.3).
-        // Otherwise each target gets its own BIB.
+        // Where the context lets operations share a block, targets group
+        // per source, context and key: a BIB carries one parameter set, so
+        // one key (RFC 9173 §3.8.2), and the key stands for the security
+        // acceptors, which must not differ within a block (RFC 9172 §3.3).
         type GroupKey = (eid::Eid, Context, *const key::Key, Option<u64>);
         type Group<'b> = (&'b key::Key, SmallVec<[u64; 4]>);
         let mut groups = HashMap::<GroupKey, Group<'a>>::new();
@@ -224,16 +222,15 @@ impl<'a> Signer<'a> {
 
         let mut editor = Editor::new(self.original, self.source_data);
 
-        /* RFC 9173, Section 3.8.1 states:
-         * Prior to the generation of the IPPT, if a Cyclic Redundancy Check
-         * (CRC) value is present for the target block of the BIB, then that
-         * CRC value MUST be removed from the target block.  This involves
-         * both removing the CRC value from the target block and setting the
-         * CRC type field of the target block to "no CRC is present."
-         *
-         * Every group's CRCs go before any group's IPPT is computed: a
-         * primary-block target's CRC is part of every other target's IPPT
-         * whose scope includes the primary. */
+        // RFC 9173 §3.8.1 states:
+        //
+        //     Prior to the generation of the IPPT, if a Cyclic Redundancy
+        //     Check (CRC) value is present for the target block of the BIB,
+        //     then that CRC value MUST be removed from the target block.
+        //
+        // Every group's CRCs go before any group's IPPT is computed: a
+        // primary-block target's CRC is part of every other target's IPPT
+        // whose scope includes the primary.
         for target in groups.values().flat_map(|(_, targets)| targets) {
             let target_block = self
                 .original
@@ -245,10 +242,9 @@ impl<'a> Signer<'a> {
                 // (RFC 9171 permits the primary to carry no CRC when a BIB
                 // targets it).
                 if *target == 0 {
-                    // Re-emit the primary canonically with no CRC and
-                    // register the bytes, so the IPPT (which reads the
-                    // primary via `block(0)`) and the rebuilt bundle agree
-                    // on the CRC-removed form.
+                    // The primary is re-emitted canonically with no CRC, so
+                    // the IPPT, which reads it via `block(0)`, and the
+                    // rebuilt bundle agree on the CRC-removed form.
                     let mut primary = self.original.primary.clone();
                     primary.crc_type = crc::CrcType::None;
                     let canonical = primary.emit().map_err(editor::Error::from)?;
@@ -333,10 +329,8 @@ fn sign_targets<'b>(
             .collect();
     }
 
-    // Reachable when no security context feature is enabled (e.g.
-    // `--no-default-features` with no `rfc9173`), or when a caller
-    // constructs `Context::__Reserved`. Returns a typed error rather
-    // than panicking, so an unsupported context is a signature-level
-    // failure.
+    // Reachable with no security context feature enabled, or from a
+    // caller's `Context::__Reserved`: a typed error rather than a panic, so
+    // an unsupported context is a signature-level failure.
     Err(bpsec::Error::UnsupportedOperation)
 }

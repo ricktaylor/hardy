@@ -87,8 +87,6 @@ pub struct Classification {
     pub report_unsupported_security: bool,
 }
 
-// ===== Section A — unrecognised / unsupported classification =====
-
 /// §A: Classify the blocks this node can't process — `Type::Unrecognised`
 /// blocks (A1), BCBs with an unsupported security operation (A2), and
 /// plaintext BIBs with an unsupported security operation (A3) — into the
@@ -206,8 +204,6 @@ pub fn classify_unsupported_and_verdict(
     (out, verdict)
 }
 
-// ===== Section B — decrypt-and-validate BCB-encrypted BIBs =====
-
 /// §B: For every BCB-encrypted BIB, decrypt the body, parse the
 /// `bib::OperationSet`, run §3.8 / §3.9 structural checks, stamp BIB
 /// coverage on every target, stash the plaintext into `decrypted_data`,
@@ -235,9 +231,8 @@ pub fn decrypt_and_validate_covered_bibs(
     let mut had_nokey = false;
     let mut failed: SmallVec<[u64; 4]> = SmallVec::new();
 
-    // Snapshot the encrypted-BIB block-number list up front so the loop
-    // body can mutate `blocks` (coverage stamping) without conflicting
-    // with the iteration.
+    // The encrypted-BIB list is snapshotted up front, so the loop body can
+    // mutate `blocks` for coverage stamping.
     let encrypted_bibs: SmallVec<[u64; 4]> = blocks
         .iter()
         .filter_map(|(&n, b)| {
@@ -256,8 +251,8 @@ pub fn decrypt_and_validate_covered_bibs(
             .get(&bcb_block_number)
             .expect("BCB referenced by an encrypted BIB must be in bcb_ops");
 
-        // Scope the reader so its `blocks` borrow ends before we mutate
-        // for coverage stamping.
+        // Scope the reader so its `blocks` borrow ends before the
+        // coverage stamping mutates them.
         let plaintext = {
             let block_set = OverlayReader {
                 blocks,
@@ -300,11 +295,10 @@ pub fn decrypt_and_validate_covered_bibs(
         let bib_op_set =
             parse_exact::<bpsec::bib::OperationSet>(&plaintext, "BPSec integrity extension block")?;
 
-        // Per-OperationSet structural rules — single source of truth
-        // shared with the keyless parser. The §3.9 "if target is
-        // BCB-encrypted then BIB must be BCB-encrypted" check inside
-        // `OperationSet::check` is trivially satisfied here because we only
-        // reach this branch for BCB-encrypted BIBs.
+        // Per-OperationSet structural rules, shared with the keyless
+        // parser. The §3.9 "if the target is BCB-encrypted the BIB must be
+        // too" check inside `OperationSet::check` is trivially satisfied
+        // here, as only a BCB-encrypted BIB reaches this branch.
         bib_op_set.check(
             bib_block_number,
             &PlainReader {
@@ -325,7 +319,7 @@ pub fn decrypt_and_validate_covered_bibs(
         }
 
         // Stamp coverage. The parser stamped these targets as Maybe
-        // because of this encrypted BIB; now we know the actual targets.
+        // because of this encrypted BIB; the actual targets are now known.
         for &target_number in bib_op_set.operations.keys() {
             blocks
                 .get_mut(&target_number)
@@ -350,8 +344,6 @@ pub fn decrypt_and_validate_covered_bibs(
 
     Ok(failed)
 }
-
-// ===== Section C7 — verify all BIBs =====
 
 /// The C7 defer-set: BIB block numbers whose op-set still has an **unchecked
 /// block-1 (payload) target**. `#[must_use]`: an unchecked payload target is
@@ -409,11 +401,10 @@ pub fn verify_all_bibs(
             if target_block.bcb.is_some() && !decrypted_data.contains_key(&target_number) {
                 continue;
             }
-            // Target bytes not resident — the payload (block 1), whose
-            // over-claiming extent isn't in a headers-only buffer. Defer this
-            // op-set's block-1 target to `begin_payload_verification`, which
-            // verifies it as the payload streams. Never taken for an
-            // all-resident buffer.
+            // Target bytes not resident: the payload (block 1), whose
+            // over-claiming extent is not in a headers-only buffer. Its
+            // op-set is deferred to `begin_payload_verification`, which
+            // verifies it as the payload streams.
             if !decrypted_data.contains_key(&target_number)
                 && !to_update.contains_key(&target_number)
                 && target_block.payload(data).is_none()
@@ -501,8 +492,6 @@ pub fn begin_payload_verification(
     }
     Ok(verifiers)
 }
-
-// ===== Composed keyed verification (B + C8 + C7) =====
 
 /// Per-operation outcomes from [`verify`] that the caller layers policy
 /// on. Successful decrypts are stashed into `decrypted` and BIB coverage
@@ -604,13 +593,10 @@ pub fn verify(
         }
     }
 
-    // §C7 — verify every BIB, draining the op-sets with a deferred block-1
-    // (payload) target out of `bib_ops` and handing them over owned in
-    // `facts.deferred_bibs` — the exact map `begin_payload_verification`
-    // re-checks as the payload streams. (A block-1 BCB — payload
-    // confidentiality — is
-    // left untouched in `bcb_ops` by §B/§C8 and decrypted at delivery via
-    // `bpsec::DecryptingReader::block_data`.)
+    // Verify every BIB, draining the op-sets with a deferred block-1
+    // target out of `bib_ops` and handing them over owned in
+    // `facts.deferred_bibs`, the exact map `begin_payload_verification`
+    // re-checks as the payload streams.
     for n in verify_all_bibs(data, key_source, blocks, bib_ops, decrypted, to_update)?.iter() {
         let ops = bib_ops
             .remove(&n)

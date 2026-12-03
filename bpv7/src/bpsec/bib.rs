@@ -143,8 +143,7 @@ impl Operation {
     where
         K: key::KeySource + ?Sized,
     {
-        // RFC 9172 Section 3.8: CRC must be removed for targets "other than
-        // the bundle's primary block". The primary block (block 0) is exempt.
+        // RFC 9172 §3.8 removes the CRC from every target but the primary.
         if args.target != 0
             && let Some(target_block) = args.blocks.block_header(args.target)
             && !matches!(target_block.crc_type, crc::CrcType::None)
@@ -169,8 +168,7 @@ impl Operation {
     where
         K: key::KeySource + ?Sized,
     {
-        // RFC 9172 Section 3.8: CRC must be removed for targets "other than
-        // the bundle's primary block". The primary block (block 0) is exempt.
+        // RFC 9172 §3.8 removes the CRC from every target but the primary.
         if args.target != 0
             && let Some(target_block) = args.blocks.block_header(args.target)
             && !matches!(target_block.crc_type, crc::CrcType::None)
@@ -299,7 +297,8 @@ impl ToCbor for OperationSet {
     type Result = ();
 
     fn to_cbor(&self, encoder: &mut Encoder) -> Self::Result {
-        // Ensure we process operations in the same order
+        // Unzipped in one pass, so the targets and the results keep a
+        // single order.
         let (targets, operations): (SmallVec<[&u64; 4]>, SmallVec<[&Operation; 4]>) =
             self.operations.iter().unzip();
 

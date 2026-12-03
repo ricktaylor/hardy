@@ -147,9 +147,9 @@ impl Chunk {
     /// Panics if an `Unchanged` extent lies outside `source` (same
     /// precondition as [`Chunk::flatten`]).
     pub fn flatten_inplace(chunks: Vec<Self>, source: &mut Vec<u8>) {
-        // Single pass: compute total length and the required copy direction. An
-        // Unchanged range shifts right if its destination is past its source
-        // (needs a backward pass), left if before it (needs a forward pass).
+        // An Unchanged range shifts right if its destination is past its
+        // source, needing a backward pass, and left if before it, needing a
+        // forward pass.
         let mut content_len: usize = 0;
         let mut write_pos: usize = 1; // after 0x9F
         let mut shifts_right = false;
@@ -168,17 +168,18 @@ impl Chunk {
             write_pos += len;
         }
 
-        // A single in-place pass is only sound when all Unchanged ranges shift
-        // the same way: forward copy for all-left, backward copy for all-right.
-        // If ranges shift both ways, either pass would overwrite source bytes it
-        // has not yet copied, so assemble into a fresh buffer instead.
+        // A single in-place pass is only sound when all Unchanged ranges
+        // shift the same way. Shifting both ways, either pass would
+        // overwrite source bytes it has not yet copied, so assembly goes
+        // into a fresh buffer instead.
         if shifts_right && shifts_left {
             *source = Self::flatten(chunks, source).into_vec();
             return;
         }
         let needs_backward = shifts_right;
 
-        let total_len = 1 + content_len + 1; // 0x9F prefix + content + 0xFF suffix
+        // 0x9F prefix + content + 0xFF suffix.
+        let total_len = 1 + content_len + 1;
 
         if total_len > source.len() {
             source.resize(total_len, 0);
@@ -328,6 +329,11 @@ impl Chunk {
 /// [`remove_blocks`](crate::bpsec::edit::BPSecEditor::remove_blocks),
 /// releases a primary no other operation scopes. Fragment info is exempt
 /// (see [`with_fragment_info`](Self::with_fragment_info)).
+///
+/// Stripping BPSec protection lives outside this type, which holds no
+/// [`KeySource`](crate::bpsec::key::KeySource): see
+/// [`BPSecEditor::remove_integrity`](crate::bpsec::edit::BPSecEditor::remove_integrity)
+/// and [`remove_encryption`](crate::bpsec::edit::remove_encryption).
 pub struct Editor<'a> {
     original: &'a bundle::Bundle,
     source_data: &'a [u8],
@@ -376,11 +382,10 @@ impl<'a> Editor<'a> {
     }
 
     fn primary_block(&mut self) -> Result<&mut primary_block::PrimaryBlock, Error> {
-        // Refuse while a BIB still targets the primary block, judged by the
-        // primary's current coverage rather than the BIB's template: an edit
-        // that strips another target from the same BIB rewrites that BIB but
-        // leaves the primary under it. Then refuse while any remaining
-        // operation's scope includes the primary.
+        // Refused while a BIB still targets the primary, judged by the
+        // primary's current coverage rather than the BIB's template: an
+        // edit that strips another target from the same BIB rewrites that
+        // BIB but leaves the primary under it.
         if self.primary_bib().is_some() {
             return Err(Error::PrimaryBlockHasBib);
         }
@@ -865,20 +870,20 @@ impl<'a> Editor<'a> {
                     block.flags.clone(),
                     block.crc_type,
                     if block.bcb.is_some() {
-                        // Block is encrypted, caller MUST provide fresh data
+                        // The caller must supply fresh data for an
+                        // encrypted block.
                         None
                     } else {
                         block.payload(self.source_data).map(Cow::Borrowed)
                     },
                 );
-                // Updating a block's body doesn't change which security
-                // blocks protect it — preserve the bib/bcb metadata so
-                // later cascades (and the final rebuild) see the right
-                // relationships. Without this, e.g. `remove_block_inner`
-                // recursively dropping a BIB whose body we just staged
-                // would miss the protecting BCB and leave it orphaned. The
-                // data decision above stays on the original's BCB: the
-                // source bytes are ciphertext even after a strip.
+                // Updating a block's body does not change which security
+                // blocks protect it, so the bib/bcb metadata is preserved:
+                // without it, `remove_block_inner` dropping a BIB whose
+                // body was just staged would miss the protecting BCB and
+                // leave it orphaned. The data decision above stays on the
+                // original's BCB, whose source bytes are ciphertext even
+                // after a strip.
                 let (bib, bcb) = self
                     .current_coverage(block_number)
                     .unwrap_or_else(|| (block.bib.clone(), block.bcb));
@@ -913,12 +918,11 @@ impl<'a> Editor<'a> {
         }
 
         if let Some((block, _)) = self.block(block_number) {
-            // Security blocks are managed only via Signer/Encryptor (and
-            // remove_integrity/remove_encryption), as push/insert/update_block
-            // also enforce. Removing a BCB here would leave its targets holding
-            // ciphertext with no covering BCB — surfacing ciphertext as
-            // plaintext on reparse — and removing a BIB would silently strip
-            // integrity protection.
+            // Security blocks are managed only through `Signer`,
+            // `Encryptor`, `remove_integrity` and `remove_encryption`:
+            // removing a BCB here would leave its targets holding
+            // ciphertext with no covering BCB, and removing a BIB would
+            // silently strip integrity protection.
             if matches!(
                 block.block_type,
                 block::Type::BlockIntegrity | block::Type::BlockSecurity
@@ -942,8 +946,8 @@ impl<'a> Editor<'a> {
                 block::BibCoverage::None => {}
             }
         }
-        // Note: BCB case is fine - we can silently update the BCB's target list
-        // without needing keys since we're just removing a target, not decrypting.
+        // The BCB case needs no key: dropping a target from a BCB's target
+        // list decrypts nothing, so that list is updated silently.
 
         self.remove_block_inner(block_number)
     }
@@ -955,23 +959,15 @@ impl<'a> Editor<'a> {
             .current_coverage(block_number)
             .unwrap_or((block::BibCoverage::None, None));
 
-        // Removing a BIB outright orphans its targets' coverage stamps —
+        // Removing a BIB outright orphans its targets' coverage stamps, as
         // `remove_from_bib_targets` only handles the target-removed
-        // direction. Enumerate the OperationSet (readable only when the
-        // body is plaintext) and clear each target still marked as covered
-        // by this BIB. Targets of an *encrypted* BIB carry
-        // `BibCoverage::Maybe` and keep it: another encrypted BIB may
-        // cover them, so `Maybe` remains the accurate answer.
-        //
-        // Unlike `remove_integrity`, no CRC is restored on targets left at
-        // `CrcType::None`. This path removes a BIB wholesale precisely
-        // because the BIB cannot be processed here (unknown context,
-        // malformed — the RFC 9172 §5.1.1 failure-drop), so it never
-        // constituted a checkable integrity statement at this node, and
-        // stamping a fresh CRC would assert an integrity the node cannot
-        // vouch for. `remove_integrity` strips a *processable* BIB from a
-        // specific target, so there a CRC preserves the continuity of an
-        // integrity check that genuinely existed.
+        // direction, so each target still marked as covered by this BIB is
+        // cleared; a target carrying `BibCoverage::Maybe` keeps it, since
+        // another encrypted BIB may cover it. No CRC is restored, unlike
+        // `remove_integrity`: a BIB removed wholesale cannot be processed
+        // here at all (RFC 9172 §5.1.1), so it never was a checkable
+        // integrity statement and a fresh CRC would assert an integrity the
+        // node cannot vouch for.
         let mut bib_targets: Vec<u64> = Vec::new();
         if let Some((block, Some(payload))) = self.block(block_number)
             && matches!(block.block_type, block::Type::BlockIntegrity)
@@ -1116,15 +1112,6 @@ impl<'a> Editor<'a> {
     pub(crate) fn block_numbers(&self) -> impl Iterator<Item = u64> + '_ {
         self.blocks.keys().copied()
     }
-
-    // `remove_integrity` lives on [`crate::bpsec::edit::BPSecEditor`]
-    // (pull the trait into scope for method syntax); `remove_encryption`
-    // is the free fn [`crate::bpsec::edit::remove_encryption`]. Editor
-    // itself stays BPSec-agnostic (no `KeySource`):
-    //
-    //     use hardy_bpv7::bpsec::edit::BPSecEditor;
-    //     let editor = editor.remove_integrity(block_number)?;
-    //     let editor = bpsec::edit::remove_encryption(editor, block_number, &keys)?;
 
     /// Rebuild the bundle, applying all of the modifications.
     ///

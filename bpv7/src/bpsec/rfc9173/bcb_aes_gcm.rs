@@ -544,9 +544,9 @@ mod tests {
     use crate::bpsec::Error;
     use crate::bpsec::rfc9173::ScopeFlags;
 
-    // RFC 9173 §4.3.1: decrypt must accept any IV of 8-16 bytes, not only 12.
-    // Encrypt with a given nonce size via the crate's own encrypt_inner, then
-    // decrypt through the size-dispatching decrypt_gcm and check the round trip.
+    // RFC 9173 §4.3.1: decrypt must accept any IV of 8-16 bytes, not only
+    // 12, so `encrypt_inner` encrypts with a given nonce size and the
+    // size-dispatching `decrypt_gcm` reads it back.
     #[test]
     fn decrypt_accepts_8_to_16_byte_iv() {
         let key = rand_bytes::<32>().unwrap();

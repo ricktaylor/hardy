@@ -476,11 +476,10 @@ impl Operation {
         let mut mac = self.prepared_mac(key_source, args)?;
 
         // The streamed target's bytes are not resident, so the byte-string
-        // head sizes from the parsed extent — the drain feeds exactly that
-        // many bytes through `Verifier::update`. (The resident `verify` path
-        // sizes its head from the payload's own length in
-        // `absorb_resident_target`, because the editor's in-flight template
-        // carries a placeholder `Block.data` range.)
+        // head sizes from the parsed extent and the drain feeds exactly
+        // that many bytes through `Verifier::update`. The resident `verify`
+        // path sizes its head from the payload's own length instead, as the
+        // editor's in-flight template carries a placeholder `Block.data`.
         let target_block = args
             .blocks
             .block_header(args.target)

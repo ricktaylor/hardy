@@ -112,7 +112,8 @@ mod tests {
     /// instead of the canonical 2-byte form.
     #[test]
     fn rejects_non_shortest_uint() {
-        let body = hex!("1A 000003E8"); // uint 1000 as 4 bytes (canonical is `19 03E8`)
+        // Uint 1000 as four bytes; the canonical encoding is `19 03E8`.
+        let body = hex!("1A 000003E8");
         assert!(matches!(
             BundleAge::from_cbor(&body),
             Err(Error::NotCanonical)

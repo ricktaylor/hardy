@@ -172,12 +172,10 @@ impl<'a> Builder<'a> {
 
         let mut blocks = HashMap::new();
         let data = try_emit_array(None, |a| {
-            // Emit primary block — capture the actual extent in the
-            // outer wire stream (after the `0x9F` array head). Discarding
-            // this and using `0..primary_bytes.len()` would leave
-            // `block.extent` pointing one byte too early; downstream
-            // slices via `block.extent` would read the outer array head
-            // instead of the primary's own array head.
+            // The primary's extent is the one in the outer wire stream,
+            // after the `0x9F` array head: `0..primary_bytes.len()` would
+            // point one byte early, so a slice via `block.extent` would
+            // read the outer array head.
             let primary_bytes = primary.emit()?;
             let extent = a.emit(&Raw(&primary_bytes));
             blocks.insert(
@@ -295,10 +293,10 @@ impl<'a> Builder<'a> {
             header.extend(emit(&BytesHeader(payload_len)).0);
             let data_start = header.len() as u64;
 
-            // The trailer digest covers the block's bytes exactly as
+            // The trailer digest covers the block's bytes as
             // `crc::append_crc_value` digests them: the header now, the
             // payload as it streams, the CRC head byte and zeroed value at
-            // finish. An unrecognised CRC type errors here.
+            // finish.
             if !matches!(payload_crc_type, crc::CrcType::None) {
                 let mut digest = crc::Digest::new(payload_crc_type)
                     .map_err(|e| Error::InternalError(e.into()))?;
@@ -309,20 +307,19 @@ impl<'a> Builder<'a> {
             let extent = a.emit(&Raw(&header));
 
             // The block's extents span the full future wire form (the
-            // parser's `Partial` convention): the payload bytes and the CRC
-            // field (head byte + big-endian value) follow the prefix on the
-            // wire, so `encoded_len`/`payload_range` are exact while the
-            // resident-slice accessors return `None` on the prefix alone.
+            // parser's `Partial` convention), so `encoded_len` and
+            // `payload_range` are exact while the resident-slice accessors
+            // return `None` on the prefix alone.
             let crc_field_len = match payload_crc_type {
                 crc::CrcType::CRC16_X25 => 3,
                 crc::CrcType::CRC32_CASTAGNOLI => 5,
                 _ => 0,
             };
-            // `payload_len` is the caller's declaration: a length whose wire
-            // form would pass `u64::MAX` is refused, as the parser refuses
-            // the same extents, rather than wrapping into a short bundle. The
-            // outer break follows the extent, so `encoded_len` (the extent's
-            // end plus one) must be representable too.
+            // A caller-declared `payload_len` whose wire form would pass
+            // `u64::MAX` is refused, as the parser refuses the same
+            // extents, rather than wrapping into a short bundle. The outer
+            // break follows the extent, so `encoded_len` must be
+            // representable too.
             let too_long = || Error::PayloadLengthOverflow(payload_len);
             let data_end = data_start.checked_add(payload_len).ok_or_else(too_long)?;
             let extent_end = (extent.start as u64)
@@ -565,10 +562,8 @@ impl<'a> BlockTemplate<'a> {
             block: block::Block {
                 // Canonicalized here as the invariant every door funnels
                 // through: a stored template never holds an `Unrecognised`
-                // alias of a known code or flag, so type-keyed policy,
-                // replace-by-type matches and flag-reading normalisation over
-                // templates are sound even if a future door forgets its own
-                // canonicalize.
+                // alias of a known code or flag, so type-keyed policy and
+                // replace-by-type matches over templates stay sound.
                 block_type: block_type.canonicalize(),
                 flags: flags.canonicalize(),
                 crc_type,
@@ -721,10 +716,9 @@ fn test_template() {
         .unwrap();
 }
 
-// The constructor is the backstop every door funnels through: a template
-// never holds an alias of a known code or flag, even from a door that forgot
-// its own canonicalize. Through the public API every door canonicalizes
-// first, so only a direct construction reaches it with an alias.
+// The constructor is the backstop every door funnels through: through the
+// public API every door canonicalizes first, so only a direct construction
+// reaches it with an alias.
 #[test]
 fn block_template_canonicalizes_its_type_and_flags() {
     let template = BlockTemplate::new(

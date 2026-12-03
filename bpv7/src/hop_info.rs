@@ -59,10 +59,8 @@ impl FromCbor for HopInfo {
                 .and_then(NonZeroU8::new)
                 .ok_or(Error::InvalidHopLimit(raw))?;
             let count = require_canonical(a, "hop count", Error::NotCanonical)?;
-            // `shortest` here means "would round-trip to identical bytes
-            // under canonical emission" — i.e. the array was definite-
-            // length. Indefinite arrays are RFC-permitted but trigger
-            // a re-emit if the caller wants canonical bytes.
+            // `shortest` here means the array was definite-length, so it
+            // would round-trip to identical bytes under canonical emission.
             Ok::<_, Error>((HopInfo { limit, count }, a.is_definite()))
         })
         .map(|((v, s), len)| (v, s, len))
