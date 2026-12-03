@@ -1,56 +1,63 @@
-use super::*;
+use core::{
+    cmp::Ordering,
+    fmt::{self, Debug, Formatter},
+    hash::{Hash, Hasher},
+};
 
-// Which of the two service contracts the registration was made against.
+use hardy_async::CancellationToken;
+use hardy_bpv7::{bundle::Id, status_report::ReasonCode};
+use time::OffsetDateTime;
+
+use super::*;
+use crate::{
+    bundle::Bundle,
+    services::{Application, StatusNotify},
+    storage::channel::{SendError, Sender},
+};
+
+/// Which of the two service contracts the registration was made against.
 pub enum ServiceImpl {
     LowLevel(Arc<dyn services::Service>),
-    Application(Arc<dyn services::Application>),
+    Application(Arc<dyn Application>),
 }
 
 pub struct Service {
     pub service: ServiceImpl,
-    pub service_id: hardy_bpv7::eid::Service,
-    // Cancelled at unregistration; every in-flight stream of this
-    // registration races it and fails immediately.
-    pub cancel: hardy_async::CancellationToken,
-    // The canonical registration EID — the exact key the DeliverPending
-    // claim, the unregister sweep, and poll_service_waiting match on.
+    pub service_id: ServiceId,
+    /// Cancelled at unregistration; every in-flight stream of this
+    /// registration races it and fails immediately.
+    pub cancel: CancellationToken,
+    /// The canonical registration EID — the exact key the DeliverPending
+    /// claim, the unregister sweep, and poll_service_waiting match on.
     eid: Eid,
-    // This registration's delivery queue (the local analogue of a peer's
-    // egress queues).
-    tx: storage::channel::Sender,
+    /// This registration's delivery queue (the local analogue of a peer's
+    /// egress queues).
+    tx: Sender,
 }
 
 impl Service {
     /// The sole constructor: a reachable `Service` always carries its live
     /// delivery queue and its canonical registration EID, so no consumer
     /// can observe a half-built registration.
-    pub fn new(
-        service: ServiceImpl,
-        service_id: hardy_bpv7::eid::Service,
-        eid: Eid,
-        tx: storage::channel::Sender,
-    ) -> Arc<Self> {
+    pub fn new(service: ServiceImpl, service_id: ServiceId, eid: Eid, tx: Sender) -> Arc<Self> {
         Arc::new(Self {
             service,
             service_id,
-            cancel: hardy_async::CancellationToken::new(),
+            cancel: CancellationToken::new(),
             eid,
             tx,
         })
     }
 
-    // `Err(bundle)` hands the bundle back for parking when the queue has
-    // closed (unregistration), as `Peer::forward` does. Boxing it to shrink
-    // the `Err` variant would tax every call site.
-    #[allow(clippy::result_large_err)]
-    pub async fn deliver(
-        &self,
-        bundle: bundle::Bundle,
-    ) -> core::result::Result<(), bundle::Bundle> {
-        self.tx
-            .send(bundle)
-            .await
-            .map_err(|storage::channel::SendError(b)| b)
+    /// Queues `bundle` for delivery, or returns it as `Err(bundle)` for
+    /// parking when the queue has closed (unregistration), as
+    /// `Peer::forward` does.
+    #[expect(
+        clippy::result_large_err,
+        reason = "boxing the bundle to shrink the Err variant would tax every call site"
+    )]
+    pub async fn deliver(&self, bundle: Bundle) -> Result<(), Bundle> {
+        self.tx.send(bundle).await.map_err(|SendError(b)| b)
     }
 
     pub fn eid(&self) -> &Eid {
@@ -62,18 +69,18 @@ impl Service {
     }
     pub async fn on_status_notify(
         &self,
-        bundle_id: &hardy_bpv7::bundle::Id,
+        bundle_id: &Id,
         from: &Eid,
-        kind: services::StatusNotify,
-        reason: hardy_bpv7::status_report::ReasonCode,
-        timestamp: Option<time::OffsetDateTime>,
+        kind: StatusNotify,
+        reason: ReasonCode,
+        timestamp: Option<OffsetDateTime>,
     ) {
         match &self.service {
             ServiceImpl::LowLevel(svc) => {
                 svc.on_status_notify(bundle_id, from, kind, reason, timestamp)
                     .await
             }
-            services::registry::ServiceImpl::Application(app) => {
+            ServiceImpl::Application(app) => {
                 app.on_status_notify(bundle_id, from, kind, reason, timestamp)
                     .await
             }
@@ -90,25 +97,25 @@ impl PartialEq for Service {
 impl Eq for Service {}
 
 impl PartialOrd for Service {
-    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for Service {
-    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> Ordering {
         self.service_id.cmp(&other.service_id)
     }
 }
 
-impl core::hash::Hash for Service {
-    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+impl Hash for Service {
+    fn hash<H: Hasher>(&self, state: &mut H) {
         self.service_id.hash(state);
     }
 }
 
-impl core::fmt::Debug for Service {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl Debug for Service {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("Service")
             .field("eid", &self.service_id)
             .finish_non_exhaustive()

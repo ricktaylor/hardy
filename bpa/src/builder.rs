@@ -9,7 +9,7 @@ use thiserror::Error;
 use crate::{
     Arc,
     bpa::Bpa,
-    cla::{self, Factory, factory::BoxFactory as BoxClaFactory, registry::ClaRegistryBuilder},
+    cla::{self, Factory, factory::BoxFactory as ClaBoxFactory, registry::ClaRegistryBuilder},
     dispatcher::{Config as DispatcherConfig, Dispatcher},
     filter::pack::{FilterPack, chains::FilterChains},
     keys::KeyProvider,
@@ -17,7 +17,7 @@ use crate::{
     policy::FlowControllerFactory,
     routing::{self, AgentFactory, RibBuilder},
     services::{
-        self, ApplicationFactory, ServiceFactory, factory::BoxFactory as BoxServiceFactory,
+        self, ApplicationFactory, ServiceFactory, factory::BoxFactory as ServiceBoxFactory,
         registry::ServiceRegistryBuilder,
     },
     storage::{
@@ -33,7 +33,7 @@ pub type Result<T> = core::result::Result<T, Error>;
 #[derive(Debug, Error)]
 pub enum Error {
     /// A configured CLA could not be registered: its name is taken.
-    #[error("Failed to register CLA '{name}': {source}")]
+    #[error("failed to register CLA '{name}': {source}")]
     Cla {
         /// The name the CLA was configured under.
         name: String,
@@ -45,7 +45,7 @@ pub enum Error {
     /// A configured service or application could not be registered: its
     /// service id is taken, is the administrative endpoint, or names a
     /// scheme with no node id configured.
-    #[error("Failed to register service {service_id}: {source}")]
+    #[error("failed to register service {service_id}: {source}")]
     Service {
         /// The service id it was configured under.
         service_id: ServiceId,
@@ -55,19 +55,19 @@ pub enum Error {
     },
 
     /// A configured routing agent failed to register.
-    #[error("Failed to register routing agent: {0}")]
+    #[error("failed to register routing agent: {0}")]
     Routing(#[from] routing::Error),
 }
 
 struct PendingCla {
     name: String,
-    factory: BoxClaFactory,
+    factory: ClaBoxFactory,
     policy: Option<Arc<dyn FlowControllerFactory>>,
 }
 
 struct PendingService {
     service_id: ServiceId,
-    factory: BoxServiceFactory,
+    factory: ServiceBoxFactory,
 }
 
 /// Builder for constructing a [`Bpa`] with custom configuration, obtained
@@ -219,7 +219,7 @@ impl BpaBuilder {
     ) -> Self {
         self.clas.push(PendingCla {
             name: name.into(),
-            factory: BoxClaFactory::new(factory),
+            factory: ClaBoxFactory::new(factory),
             policy,
         });
         self
@@ -238,7 +238,7 @@ impl BpaBuilder {
     ) -> Self {
         self.services.push(PendingService {
             service_id,
-            factory: BoxServiceFactory::service(factory),
+            factory: ServiceBoxFactory::service(factory),
         });
         self
     }
@@ -253,7 +253,7 @@ impl BpaBuilder {
     ) -> Self {
         self.services.push(PendingService {
             service_id,
-            factory: BoxServiceFactory::application(factory),
+            factory: ServiceBoxFactory::application(factory),
         });
         self
     }
@@ -324,8 +324,9 @@ impl BpaBuilder {
     /// component.
     ///
     /// The configured CLAs, services and applications are validated here,
-    /// in configuration order, against each other and the node ids; the
-    /// CLAs are built, and every component goes live, at [`Bpa::start`].
+    /// in configuration order, against each other and the node ids, and are
+    /// built and go live at [`Bpa::start`]. Routing agents are built and
+    /// registered here.
     ///
     /// # Errors
     ///

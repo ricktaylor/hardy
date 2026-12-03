@@ -10,7 +10,7 @@ use core::{
 use hardy_bpa::{
     Bytes, async_trait,
     bpa::{Bpa, BpaRegistration},
-    cla,
+    cla::{self, ClaInit, Prebuilt},
     filter::{
         Classifier, ClassifyContext, RewriteContext, Rewriter, Verdict, pack::FilterPack,
         slots::MetadataDelta,
@@ -5940,7 +5940,7 @@ async fn configured_endpoints_activate_at_start() {
     let bpa = Bpa::builder()
         .cla(
             "probe",
-            cla::Prebuilt::new(probe.clone(), cla::ClaInit::default()),
+            Prebuilt::new(probe.clone(), ClaInit::default()),
             None,
         )
         .build()

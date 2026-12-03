@@ -1,19 +1,28 @@
+use core::time::Duration;
+
 use hardy_async::sync::spin::Once;
+use hardy_bpv7::bundle::Id;
 
 use super::*;
+use crate::{
+    dispatcher::Dispatcher,
+    routing::Rib,
+    services::{ApplicationSink, Error, Result, SendOptions, ServiceSink},
+    stream::{CancellableReceiver, Receiver, Segment},
+};
 
-// One registration's channel back to the BPA, for both the Service and the
-// Application traits, shared by the factory's context and the handle
-// `on_register` receives. The registration it serves is filed only once the
-// component is built, so the back-reference is set then; until it is, the
-// sink answers `Disconnected`.
+/// One registration's channel back to the BPA, for both the Service and the
+/// Application traits, shared by the factory's context and the [`SinkHandle`]
+/// `on_register` receives. The registration it serves is filed only once the
+/// component is built, so the back-reference is set then; until it is, the
+/// sink returns `Err(Disconnected)`.
 pub struct Sink {
     pub service: Once<Weak<Service>>,
-    // Full EID for this service (pre-resolved at activation time)
+    /// Full EID for this service, resolved at activation.
     pub eid: Eid,
     pub registry: Arc<ServiceRegistry>,
-    pub rib: Arc<routing::Rib>,
-    pub dispatcher: Arc<dispatcher::Dispatcher>,
+    pub rib: Arc<Rib>,
+    pub dispatcher: Arc<Dispatcher>,
 }
 
 impl Sink {
@@ -25,28 +34,24 @@ impl Sink {
         if let Some(service) = self.service()
             && let Err(e) = self.registry.unregister(service, &self.rib).await
         {
-            error!("Failed to unregister service: {e}");
+            error!(error = %e, "Failed to unregister service");
         }
     }
 }
 
 #[async_trait]
-impl services::ServiceSink for Sink {
+impl ServiceSink for Sink {
     async fn unregister(&self) {
         self.unregister_inner().await
     }
 
-    async fn send(
-        &self,
-        stream: &mut dyn crate::stream::Receiver<crate::stream::Segment>,
-    ) -> services::Result<hardy_bpv7::bundle::Id> {
-        let service = self.service().ok_or(services::Error::Disconnected)?;
+    async fn send(&self, stream: &mut dyn Receiver<Segment>) -> Result<Id> {
+        let service = self.service().ok_or(Error::Disconnected)?;
 
         // A service that unregisters mid-send must not originate its bundle.
-        // The registration's token races every pull, so teardown wakes the
-        // stream even behind a stalled producer. Doing it here keeps the
-        // dispatcher's stream consumers registration-agnostic.
-        let mut stream = crate::stream::CancellableReceiver {
+        // The token races every pull, even behind a stalled producer; racing
+        // it here keeps the dispatcher's consumers registration-agnostic.
+        let mut stream = CancellableReceiver {
             inner: stream,
             token: service.cancel.clone(),
         };
@@ -55,7 +60,7 @@ impl services::ServiceSink for Sink {
 }
 
 #[async_trait]
-impl services::ApplicationSink for Sink {
+impl ApplicationSink for Sink {
     async fn unregister(&self) {
         self.unregister_inner().await
     }
@@ -64,10 +69,10 @@ impl services::ApplicationSink for Sink {
         &self,
         destination: Eid,
         data: Bytes,
-        lifetime: core::time::Duration,
-        options: Option<services::SendOptions>,
-    ) -> services::Result<hardy_bpv7::bundle::Id> {
-        self.service().ok_or(services::Error::Disconnected)?;
+        lifetime: Duration,
+        options: Option<SendOptions>,
+    ) -> Result<Id> {
+        self.service().ok_or(Error::Disconnected)?;
 
         self.dispatcher
             .originate(self.eid.clone(), destination, data, lifetime, options)
@@ -78,14 +83,14 @@ impl services::ApplicationSink for Sink {
         &self,
         destination: Eid,
         total_len: u64,
-        stream: &mut dyn crate::stream::Receiver<crate::stream::Segment>,
-        lifetime: core::time::Duration,
-        options: Option<services::SendOptions>,
-    ) -> services::Result<hardy_bpv7::bundle::Id> {
-        let service = self.service().ok_or(services::Error::Disconnected)?;
+        stream: &mut dyn Receiver<Segment>,
+        lifetime: Duration,
+        options: Option<SendOptions>,
+    ) -> Result<Id> {
+        let service = self.service().ok_or(Error::Disconnected)?;
 
-        // Teardown wakes an in-flight send as on the raw door above.
-        let mut stream = crate::stream::CancellableReceiver {
+        // Teardown wakes an in-flight send as in `ServiceSink::send`.
+        let mut stream = CancellableReceiver {
             inner: stream,
             token: service.cancel.clone(),
         };
@@ -102,7 +107,7 @@ impl services::ApplicationSink for Sink {
     }
 }
 
-// The last handle gone is the component asking to leave.
+// Dropping the last `Arc<Sink>` is the component asking to leave.
 impl Drop for Sink {
     fn drop(&mut self) {
         if let Some(service) = self.service() {
@@ -110,32 +115,29 @@ impl Drop for Sink {
             let rib = self.rib.clone();
             hardy_async::spawn!(self.registry.tasks, "sink_drop_cleanup", async move {
                 if let Err(e) = registry.unregister(service, &rib).await {
-                    error!("Failed to unregister service: {e}");
+                    error!(error = %e, "Failed to unregister service");
                 }
             });
         }
     }
 }
 
-// The handle `on_register` receives: one more owner of the shared sink.
+/// What `on_register` receives: one more owner of the shared [`Sink`].
 pub struct SinkHandle(pub Arc<Sink>);
 
 #[async_trait]
-impl services::ServiceSink for SinkHandle {
+impl ServiceSink for SinkHandle {
     async fn unregister(&self) {
         self.0.unregister_inner().await
     }
 
-    async fn send(
-        &self,
-        stream: &mut dyn crate::stream::Receiver<crate::stream::Segment>,
-    ) -> services::Result<hardy_bpv7::bundle::Id> {
-        services::ServiceSink::send(&*self.0, stream).await
+    async fn send(&self, stream: &mut dyn Receiver<Segment>) -> Result<Id> {
+        ServiceSink::send(&*self.0, stream).await
     }
 }
 
 #[async_trait]
-impl services::ApplicationSink for SinkHandle {
+impl ApplicationSink for SinkHandle {
     async fn unregister(&self) {
         self.0.unregister_inner().await
     }
@@ -144,20 +146,20 @@ impl services::ApplicationSink for SinkHandle {
         &self,
         destination: Eid,
         data: Bytes,
-        lifetime: core::time::Duration,
-        options: Option<services::SendOptions>,
-    ) -> services::Result<hardy_bpv7::bundle::Id> {
-        services::ApplicationSink::send(&*self.0, destination, data, lifetime, options).await
+        lifetime: Duration,
+        options: Option<SendOptions>,
+    ) -> Result<Id> {
+        ApplicationSink::send(&*self.0, destination, data, lifetime, options).await
     }
 
     async fn send_streamed(
         &self,
         destination: Eid,
         total_len: u64,
-        stream: &mut dyn crate::stream::Receiver<crate::stream::Segment>,
-        lifetime: core::time::Duration,
-        options: Option<services::SendOptions>,
-    ) -> services::Result<hardy_bpv7::bundle::Id> {
+        stream: &mut dyn Receiver<Segment>,
+        lifetime: Duration,
+        options: Option<SendOptions>,
+    ) -> Result<Id> {
         self.0
             .send_streamed(destination, total_len, stream, lifetime, options)
             .await

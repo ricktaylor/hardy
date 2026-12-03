@@ -578,7 +578,6 @@ impl Rib {
         .await
     }
 
-    // Configured and runtime registrations both arrive here.
     pub(crate) async fn register_agent(
         self: &Arc<Self>,
         name: String,
@@ -588,13 +587,9 @@ impl Rib {
             return Err(Error::AlreadyExists(name));
         }
         let sink = Arc::new(Sink::new(name.clone(), self.clone()));
-        let agent = match factory.build(AgentContext::new(sink.clone(), self.node_ids.clone())) {
-            Ok(agent) => agent,
-            Err(e) => {
-                self.agents.release(&name);
-                return Err(e);
-            }
-        };
+        let agent = factory
+            .build(AgentContext::new(sink.clone(), self.node_ids.clone()))
+            .inspect_err(|_| self.agents.release(&name))?;
         if !self.agents.file(&name, agent.clone()) {
             // A shutdown ran while the factory did and took the claim.
             return Err(Error::Disconnected);

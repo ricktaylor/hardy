@@ -3,11 +3,17 @@
 use core::num::NonZeroU64;
 use std::sync::Arc;
 
+// `Receiver` is the BPA's stream trait; flume's channel end is aliased.
+use flume::{Receiver as FlumeReceiver, Sender, bounded};
+use hardy_async::sync::spin::Once;
 use hardy_bpa::{
-    async_trait,
+    Bytes, async_trait,
     bpa::{Bpa, BpaRegistration},
-    builder::Error,
-    cla::{self, Cla, ClaAddress, ClaInit, Context, Factory, Prebuilt, Terms},
+    builder,
+    cla::{
+        self, Cla, ClaAddress, ClaInit, Context, Factory, ForwardBundleResult, Prebuilt, Sink,
+        Terms,
+    },
     node_ids::NodeIds,
     routing::{self, AgentContext, AgentFactory, RouteAction, RoutingAgent, RoutingSink},
     services::{
@@ -16,6 +22,7 @@ use hardy_bpa::{
     },
     stream::{Receiver, Segment},
 };
+// `Service` is the services trait; the EID service number is aliased.
 use hardy_bpv7::{
     bundle::Id,
     eid::{DtnNodeId, Eid, IpnNodeId, NodeId, Service as ServiceId},
@@ -24,16 +31,16 @@ use hardy_bpv7::{
 use hardy_eid_patterns::EidPattern;
 use time::OffsetDateTime;
 
-/// Records the cap `on_register` delivers.
+// Records the cap `on_register` delivers.
 struct RecordingCla {
-    sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
-    cap_tx: flume::Sender<Option<NonZeroU64>>,
+    sink: Once<Box<dyn Sink>>,
+    cap_tx: Sender<Option<NonZeroU64>>,
 }
 
 impl RecordingCla {
-    fn new(cap_tx: flume::Sender<Option<NonZeroU64>>) -> Arc<Self> {
+    fn new(cap_tx: Sender<Option<NonZeroU64>>) -> Arc<Self> {
         Arc::new(Self {
-            sink: hardy_async::sync::spin::Once::new(),
+            sink: Once::new(),
             cap_tx,
         })
     }
@@ -43,7 +50,7 @@ impl RecordingCla {
 impl Cla for RecordingCla {
     async fn on_register(
         &self,
-        sink: Box<dyn cla::Sink>,
+        sink: Box<dyn Sink>,
         _node_ids: &[NodeId],
         max_bundle_size: Option<NonZeroU64>,
     ) {
@@ -60,18 +67,18 @@ impl Cla for RecordingCla {
         _bundle_id: &Id,
         _total_len: u64,
         _stream: &mut dyn Receiver<Segment>,
-    ) -> cla::Result<cla::ForwardBundleResult> {
-        Ok(cla::ForwardBundleResult::Sent)
+    ) -> cla::Result<ForwardBundleResult> {
+        Ok(ForwardBundleResult::Sent)
     }
 }
 
-/// A factory that builds its CLA from the `Context`: it sends what it was
-/// handed out of `build`, then wraps the context's sink.
+// A factory that builds its CLA from the `Context`: it sends what it was
+// handed out of `build`, then wraps the context's sink.
 struct ContextFactory {
     init: ClaInit,
-    built_tx: flume::Sender<(Terms, Arc<NodeIds>)>,
-    sink_tx: flume::Sender<Arc<dyn cla::Sink>>,
-    cap_tx: flume::Sender<Option<NonZeroU64>>,
+    built_tx: Sender<(Terms, Arc<NodeIds>)>,
+    sink_tx: Sender<Arc<dyn Sink>>,
+    cap_tx: Sender<Option<NonZeroU64>>,
 }
 
 impl Factory for ContextFactory {
@@ -101,9 +108,9 @@ fn declaring(max_bundle_size: Option<NonZeroU64>) -> ClaInit {
     }
 }
 
-/// Records its registration EID.
+// Records its registration EID.
 struct RecordingService {
-    eid_tx: flume::Sender<Eid>,
+    eid_tx: Sender<Eid>,
 }
 
 #[async_trait]
@@ -135,9 +142,9 @@ impl Service for RecordingService {
     }
 }
 
-/// Records its registration EID.
+// Records its registration EID.
 struct RecordingApp {
-    eid_tx: flume::Sender<Eid>,
+    eid_tx: Sender<Eid>,
 }
 
 #[async_trait]
@@ -170,10 +177,10 @@ impl Application for RecordingApp {
     }
 }
 
-/// A service factory that sends its context out of `build`.
+// A service factory that sends its context out of `build`.
 struct ServiceContextFactory {
-    built_tx: flume::Sender<(Eid, Arc<dyn ServiceSink>)>,
-    eid_tx: flume::Sender<Eid>,
+    built_tx: Sender<(Eid, Arc<dyn ServiceSink>)>,
+    eid_tx: Sender<Eid>,
 }
 
 impl ServiceFactory for ServiceContextFactory {
@@ -185,10 +192,10 @@ impl ServiceFactory for ServiceContextFactory {
     }
 }
 
-/// An application factory that sends its endpoint out of `build`.
+// An application factory that sends its endpoint out of `build`.
 struct ApplicationContextFactory {
-    built_tx: flume::Sender<Eid>,
-    eid_tx: flume::Sender<Eid>,
+    built_tx: Sender<Eid>,
+    eid_tx: Sender<Eid>,
 }
 
 impl ApplicationFactory for ApplicationContextFactory {
@@ -200,10 +207,10 @@ impl ApplicationFactory for ApplicationContextFactory {
     }
 }
 
-/// Records its registration and keeps its sink.
+// Records its registration and keeps its sink.
 struct RecordingAgent {
-    registered_tx: flume::Sender<()>,
-    sink: hardy_async::sync::spin::Once<Box<dyn RoutingSink>>,
+    registered_tx: Sender<()>,
+    sink: Once<Box<dyn RoutingSink>>,
 }
 
 #[async_trait]
@@ -216,10 +223,10 @@ impl RoutingAgent for RecordingAgent {
     async fn on_unregister(&self) {}
 }
 
-/// An agent factory that sends its context out of `build`.
+// An agent factory that sends its context out of `build`.
 struct AgentContextFactory {
-    built_tx: flume::Sender<(Arc<NodeIds>, Arc<dyn RoutingSink>)>,
-    registered_tx: flume::Sender<()>,
+    built_tx: Sender<(Arc<NodeIds>, Arc<dyn RoutingSink>)>,
+    registered_tx: Sender<()>,
 }
 
 impl AgentFactory for AgentContextFactory {
@@ -227,13 +234,13 @@ impl AgentFactory for AgentContextFactory {
         let _ = self.built_tx.send((cx.node_ids, cx.sink));
         Ok(Arc::new(RecordingAgent {
             registered_tx: self.registered_tx,
-            sink: hardy_async::sync::spin::Once::new(),
+            sink: Once::new(),
         }))
     }
 }
 
-fn service() -> (Arc<RecordingService>, flume::Receiver<Eid>) {
-    let (eid_tx, eid_rx) = flume::bounded(1);
+fn service() -> (Arc<RecordingService>, FlumeReceiver<Eid>) {
+    let (eid_tx, eid_rx) = bounded(1);
     (Arc::new(RecordingService { eid_tx }), eid_rx)
 }
 
@@ -249,9 +256,9 @@ fn ipn_node_ids() -> NodeIds {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn factory_builds_at_start_against_the_settled_terms() {
-    let (built_tx, built_rx) = flume::bounded(1);
-    let (sink_tx, _sink_rx) = flume::bounded(1);
-    let (cap_tx, cap_rx) = flume::bounded(1);
+    let (built_tx, built_rx) = bounded(1);
+    let (sink_tx, _sink_rx) = bounded(1);
+    let (cap_tx, cap_rx) = bounded(1);
     let factory = ContextFactory {
         init: declaring(NonZeroU64::new(4096)),
         built_tx,
@@ -287,9 +294,9 @@ async fn factory_builds_at_start_against_the_settled_terms() {
 // owner of the sink.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn context_sink_reaches_the_registration() {
-    let (built_tx, _built_rx) = flume::bounded(1);
-    let (sink_tx, sink_rx) = flume::bounded(1);
-    let (cap_tx, _cap_rx) = flume::bounded(1);
+    let (built_tx, _built_rx) = bounded(1);
+    let (sink_tx, sink_rx) = bounded(1);
+    let (cap_tx, _cap_rx) = bounded(1);
     let factory = ContextFactory {
         init: ClaInit::default(),
         built_tx,
@@ -327,7 +334,7 @@ async fn context_sink_reaches_the_registration() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_prebuilt_cla_registers_with_its_declarations() {
-    let (cap_tx, cap_rx) = flume::bounded(1);
+    let (cap_tx, cap_rx) = bounded(1);
     let prebuilt = Prebuilt::new(RecordingCla::new(cap_tx), declaring(NonZeroU64::new(4096)));
     let bpa = Bpa::builder()
         .cla("built", prebuilt, None)
@@ -346,8 +353,9 @@ async fn a_prebuilt_cla_registers_with_its_declarations() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refused_terms_leave_the_name_free() {
-    let (cap_tx, cap_rx) = flume::bounded(1);
+    let (cap_tx, cap_rx) = bounded(1);
     let bpa = Bpa::builder()
+        .max_bundle_size(NonZeroU64::new(1024).unwrap())
         .cla("refusing", RefusingFactory, None)
         .build()
         .await
@@ -362,13 +370,13 @@ async fn refused_terms_leave_the_name_free() {
     )
     .await
     .expect("the refused build never claimed the name");
-    assert!(cap_rx.try_recv().is_ok());
+    assert_eq!(cap_rx.try_recv().unwrap(), NonZeroU64::new(1024));
     bpa.shutdown().await;
 }
 
 #[tokio::test]
 async fn duplicate_cla_name_is_an_error_not_a_panic() {
-    let (cap_tx, _) = flume::bounded(2);
+    let (cap_tx, _) = bounded(2);
     let first = Prebuilt::new(RecordingCla::new(cap_tx.clone()), ClaInit::default());
     let second = Prebuilt::new(RecordingCla::new(cap_tx), ClaInit::default());
     let Err(err) = Bpa::builder()
@@ -382,7 +390,7 @@ async fn duplicate_cla_name_is_an_error_not_a_panic() {
     assert!(
         matches!(
             &err,
-            Error::Cla { name, source: cla::Error::AlreadyExists(dup) } if name == "same" && dup == "same"
+            builder::Error::Cla { name, source: cla::Error::AlreadyExists(dup) } if name == "same" && dup == "same"
         ),
         "{err:?}"
     );
@@ -391,7 +399,7 @@ async fn duplicate_cla_name_is_an_error_not_a_panic() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn service_and_application_register_at_start() {
     let (service, service_rx) = service();
-    let (app_tx, app_rx) = flume::bounded(1);
+    let (app_tx, app_rx) = bounded(1);
 
     let bpa = Bpa::builder()
         .node_ids(ipn_node_ids())
@@ -436,7 +444,10 @@ async fn refused_endpoint_leaves_the_service_id_free() {
     bpa.register_service(ServiceId::Ipn(1), service)
         .await
         .expect("the refused build released the service id");
-    assert!(service_rx.try_recv().is_ok());
+    assert_eq!(
+        service_rx.try_recv().unwrap(),
+        "ipn:0.7.1".parse::<Eid>().unwrap()
+    );
     bpa.shutdown().await;
 }
 
@@ -444,7 +455,7 @@ async fn refused_endpoint_leaves_the_service_id_free() {
 #[tokio::test]
 async fn service_id_taken_by_an_application_is_refused() {
     let (service, _) = service();
-    let (app_tx, _) = flume::bounded(1);
+    let (app_tx, _) = bounded(1);
 
     let Err(err) = Bpa::builder()
         .node_ids(ipn_node_ids())
@@ -455,7 +466,7 @@ async fn service_id_taken_by_an_application_is_refused() {
     else {
         panic!("a taken service id must fail build()");
     };
-    let Error::Service { service_id, source } = &err else {
+    let builder::Error::Service { service_id, source } = &err else {
         panic!("expected Service, got {err:?}");
     };
     assert_eq!(*service_id, ServiceId::Ipn(1));
@@ -478,7 +489,7 @@ async fn administrative_service_id_is_refused() {
     assert!(
         matches!(
             &err,
-            Error::Service { service_id: ServiceId::Ipn(0), source }
+            builder::Error::Service { service_id: ServiceId::Ipn(0), source }
                 if matches!(**source, services::Error::AdministrativeEndpoint(_))
         ),
         "{err:?}"
@@ -498,7 +509,7 @@ async fn service_id_without_a_node_id_for_its_scheme_is_refused() {
     else {
         panic!("an unresolvable service id must fail build()");
     };
-    let Error::Service { service_id, source } = &err else {
+    let builder::Error::Service { service_id, source } = &err else {
         panic!("expected Service, got {err:?}");
     };
     assert_eq!(*service_id, ServiceId::Dtn("echo".into()));
@@ -531,8 +542,8 @@ async fn dtn_service_id_resolves_against_a_dtn_node_id() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn service_factory_builds_at_start_at_its_endpoint() {
-    let (built_tx, built_rx) = flume::bounded(1);
-    let (eid_tx, eid_rx) = flume::bounded(1);
+    let (built_tx, built_rx) = bounded(1);
+    let (eid_tx, eid_rx) = bounded(1);
     let bpa = Bpa::builder()
         .node_ids(ipn_node_ids())
         .service(
@@ -551,7 +562,7 @@ async fn service_factory_builds_at_start_at_its_endpoint() {
     assert_eq!(eid_rx.try_recv().unwrap(), expected, "on_register follows");
 
     bpa.shutdown().await;
-    let mut bundle = hardy_bpa::Bytes::new();
+    let mut bundle = Bytes::new();
     assert!(
         matches!(
             sink.send(&mut bundle).await,
@@ -563,8 +574,8 @@ async fn service_factory_builds_at_start_at_its_endpoint() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn application_factory_builds_at_start_at_its_endpoint() {
-    let (built_tx, built_rx) = flume::bounded(1);
-    let (eid_tx, eid_rx) = flume::bounded(1);
+    let (built_tx, built_rx) = bounded(1);
+    let (eid_tx, eid_rx) = bounded(1);
     let bpa = Bpa::builder()
         .node_ids(ipn_node_ids())
         .application(
@@ -585,8 +596,8 @@ async fn application_factory_builds_at_start_at_its_endpoint() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_factory_sink_installs_routes() {
-    let (built_tx, built_rx) = flume::bounded(1);
-    let (registered_tx, registered_rx) = flume::bounded(1);
+    let (built_tx, built_rx) = bounded(1);
+    let (registered_tx, registered_rx) = bounded(1);
     let bpa = Bpa::builder()
         .node_ids(ipn_node_ids())
         .routing_agent(
@@ -619,10 +630,10 @@ async fn agent_factory_sink_installs_routes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn duplicate_agent_name_is_refused_before_the_build() {
-    let (first_built_tx, _first_built_rx) = flume::bounded(1);
-    let (first_registered_tx, _first_registered_rx) = flume::bounded(1);
-    let (built_tx, built_rx) = flume::bounded(1);
-    let (registered_tx, registered_rx) = flume::bounded(1);
+    let (first_built_tx, _first_built_rx) = bounded(1);
+    let (first_registered_tx, _first_registered_rx) = bounded(1);
+    let (built_tx, built_rx) = bounded(1);
+    let (registered_tx, registered_rx) = bounded(1);
     let Err(err) = Bpa::builder()
         .routing_agent(
             "same",
@@ -644,7 +655,7 @@ async fn duplicate_agent_name_is_refused_before_the_build() {
         panic!("a taken name must fail build()");
     };
     assert!(
-        matches!(&err, Error::Routing(routing::Error::AlreadyExists(name)) if name == "same"),
+        matches!(&err, builder::Error::Routing(routing::Error::AlreadyExists(name)) if name == "same"),
         "{err:?}"
     );
     assert!(built_rx.is_empty(), "the second factory never runs");
