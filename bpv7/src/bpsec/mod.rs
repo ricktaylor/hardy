@@ -21,7 +21,7 @@ pub mod key;
 pub mod edit;
 
 mod error;
-pub use error::Error;
+pub use self::error::Error;
 
 mod parse;
 

@@ -23,7 +23,7 @@ const URI_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
 mod error;
 mod parse;
 
-pub use error::Error;
+pub use self::error::Error;
 
 /// A fully qualified node number in the `ipn` EID scheme (RFC 9171 Section 4.2.5.1.2).
 ///
