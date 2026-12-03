@@ -9,20 +9,20 @@ use crate::error::{CaptureFieldErr, require_canonical};
 
 static GLOBAL_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-// The last `(time, sequence)` pair issued by [`CreationTimestamp::now`],
-// packed as `dtn_millisecs << SEQ_BITS | sequence` in one atomic so issuance
-// is lock-free and strictly monotonic per process: bundles created in the
-// same millisecond take ascending sequence numbers, and a wall clock that
-// steps backwards never re-issues an earlier pair.
+/// The last `(time, sequence)` pair issued by [`CreationTimestamp::now`],
+/// packed as `dtn_millisecs << SEQ_BITS | sequence` in one atomic so issuance
+/// is lock-free and strictly monotonic per process: bundles created in the
+/// same millisecond take ascending sequence numbers, and a wall clock that
+/// steps backwards never re-issues an earlier pair.
 #[cfg(feature = "std")]
 static LAST_ISSUED: AtomicU64 = AtomicU64::new(0);
 
-// 2^20 sequence numbers per millisecond leaves 44 bits of DTN milliseconds —
-// good until the year 2557 (a clock reading past that clamps rather than
-// wraps). A fresh millisecond's first sequence number is seeded from the
-// sub-millisecond nanoseconds (< 2^20), leaving at least ~48K in-millisecond
-// pairs; issuing more rolls the excess into the next millisecond's pairs,
-// which stays unique and self-corrects as the clock catches up.
+/// 2^20 sequence numbers per millisecond leaves 44 bits of DTN milliseconds —
+/// good until the year 2557 (a clock reading past that clamps rather than
+/// wraps). A fresh millisecond's first sequence number is seeded from the
+/// sub-millisecond nanoseconds (< 2^20), leaving at least ~48K in-millisecond
+/// pairs; issuing more rolls the excess into the next millisecond's pairs,
+/// which stays unique and self-corrects as the clock catches up.
 #[cfg(feature = "std")]
 const SEQ_BITS: u32 = 20;
 

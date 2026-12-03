@@ -12,7 +12,8 @@ use hardy_cbor::{
     encode::{Encoder, Raw, ToCbor},
 };
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_encode};
-// Encode set matching RFC 3986 unreserved characters (keeps alphanumerics, -, _, ., ~)
+/// The encode set matching RFC 3986's unreserved characters:
+/// alphanumerics, `-`, `_`, `.` and `~` are kept.
 const URI_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')

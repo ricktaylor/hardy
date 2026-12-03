@@ -133,10 +133,10 @@ pub enum Error {
     Algorithm(String),
 }
 
-// Manual rather than `#[from]`: an `UnexpectedTag` from an `Untagged`
-// decode is an RFC 9172 §4 canonical-encoding violation in this domain,
-// so it surfaces as `NotCanonical` (see `crate::error` for the
-// rationale).
+/// Manual rather than `#[from]`: an `UnexpectedTag` from an `Untagged`
+/// decode is an RFC 9172 §4 canonical-encoding violation in this domain,
+/// so it surfaces as `NotCanonical` (see `crate::error` for the
+/// rationale).
 impl From<hardy_cbor::decode::Error> for Error {
     fn from(e: hardy_cbor::decode::Error) -> Self {
         match e {

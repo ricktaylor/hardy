@@ -212,9 +212,9 @@ impl Operation {
 /// via the [`source`](Self::source)/[`operations`](Self::operations) accessors.
 #[derive(Debug)]
 pub struct OperationSet {
-    // The EID of the security source.
+    /// The EID of the security source.
     pub(crate) source: eid::Eid,
-    // Operations keyed by target block number.
+    /// Operations keyed by target block number.
     pub(crate) operations: HashMap<u64, Operation>,
 }
 

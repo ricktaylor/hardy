@@ -28,8 +28,8 @@ impl MacTag {
     }
 }
 
-// Wire-vs-wire equality (bundle comparison). Constant-time so tag
-// equality can never become a timing oracle.
+/// Wire-vs-wire equality (bundle comparison). Constant-time so tag
+/// equality can never become a timing oracle.
 impl PartialEq for MacTag {
     fn eq(&self, other: &Self) -> bool {
         self.0.ct_eq(&other.0).into()

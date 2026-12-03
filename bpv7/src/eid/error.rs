@@ -52,9 +52,9 @@ pub enum Error {
     InvalidCBOR(hardy_cbor::decode::Error),
 }
 
-// Manual rather than `#[from]`: an `UnexpectedTag` from an `Untagged`
-// decode is an RFC 9171 §4.1 violation in this domain, so it surfaces as
-// `NotCanonical` (see `crate::error` for the rationale).
+/// Manual rather than `#[from]`: an `UnexpectedTag` from an `Untagged`
+/// decode is an RFC 9171 §4.1 violation in this domain, so it surfaces as
+/// `NotCanonical` (see `crate::error` for the rationale).
 impl From<hardy_cbor::decode::Error> for Error {
     fn from(e: hardy_cbor::decode::Error) -> Self {
         match e {

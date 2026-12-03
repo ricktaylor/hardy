@@ -26,7 +26,7 @@ struct BlockHeader {
     block_type: block::Type,
     flags: block::Flags,
     crc_type: crc::CrcType,
-    // Block payload relative to the start of the block
+    /// The block payload, relative to the start of the block.
     data_start: u64,
     data_end: u64,
 }
@@ -324,10 +324,10 @@ impl PayloadTail {
         }
     }
 
-    // Feeds the bytes the parser's buffer already holds, and returns whether
-    // they complete the bundle. A check that fails on them is kept rather
-    // than returned, so the parser still hands the tail back; the next `push`
-    // or `finish` reports it.
+    /// Feeds the bytes the parser's buffer already holds, and returns whether
+    /// they complete the bundle. A check that fails on them is kept rather
+    /// than returned, so the parser still hands the tail back; the next `push`
+    /// or `finish` reports it.
     fn prefeed(&mut self, data: &[u8]) -> bool {
         match self.push(data) {
             Ok(complete) => complete,
@@ -910,18 +910,18 @@ impl BundleParser {
         self.parse_blocks(data, offset)
     }
 
-    // The pre-payload bound: everything before the payload block's data — the
-    // primary, every extension block and the payload block's header — must
-    // end within 256 MiB. An implementation limit, not RFC: real header
-    // chains are kilobytes, the whole pre-payload region must be resident
-    // for verification, and a fixed bound keeps accept/reject decisions
-    // identical on every node regardless of pointer width.
+    /// The pre-payload bound: everything before the payload block's data —
+    /// the primary, every extension block and the payload block's header —
+    /// must end within 256 MiB. An implementation limit, not RFC: real
+    /// header chains are kilobytes, the whole pre-payload region must be
+    /// resident for verification, and a fixed bound keeps accept/reject
+    /// decisions identical on every node regardless of pointer width.
     const MAX_PRE_PAYLOAD_EXTENT: u64 = 256 * 1024 * 1024;
 
-    // An incomplete primary is bounded like the blocks after it: when the
-    // input it still needs (a declared EID length, say) would take the
-    // buffer past the bound, it is refused now, from the declaration alone,
-    // rather than asking for bytes the parser must reject anyway.
+    /// Bounds an incomplete primary like the blocks after it: when the
+    /// input it still needs (a declared EID length, say) would take the
+    /// buffer past the bound, it is refused now, from the declaration alone,
+    /// rather than asking for bytes the parser must reject anyway.
     fn bound_primary_shortfall(have: usize, e: Error) -> Error {
         match need_more(&e) {
             Some(shortfall) => {

@@ -139,7 +139,8 @@ impl<'de> serde::Deserialize<'de> for SecretBytes {
 }
 
 /// JWK key type (`kty`) as defined in RFC 7517.
-// The `Debug` derive is safe: `SecretBytes` self-redacts.
+///
+/// The `Debug` derive is safe: `SecretBytes` self-redacts.
 #[derive(Default, Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(tag = "kty"))]

@@ -569,8 +569,8 @@ impl Hash for Flags {
     }
 }
 
-// The serde form: the same fields as `Flags`, so the stored shape is the
-// plain field list; `Flags` converts through it, canonicalizing both ways.
+/// The serde form: the same fields as `Flags`, so the stored shape is the
+/// plain field list; `Flags` converts through it, canonicalizing both ways.
 #[cfg(feature = "serde")]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct FlagsRepr {

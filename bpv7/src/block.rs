@@ -70,8 +70,8 @@ impl Hash for Flags {
     }
 }
 
-// The serde form: the same fields as `Flags`, so the stored shape is the
-// plain field list; `Flags` converts through it, canonicalizing both ways.
+/// The serde form: the same fields as `Flags`, so the stored shape is the
+/// plain field list; `Flags` converts through it, canonicalizing both ways.
 #[cfg(feature = "serde")]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct FlagsRepr {
@@ -115,7 +115,7 @@ impl From<Flags> for FlagsRepr {
     }
 }
 
-// serde's `skip_serializing_if` predicate for the `unrecognised` fields.
+/// serde's `skip_serializing_if` predicate for the `unrecognised` fields.
 #[cfg(feature = "serde")]
 pub(crate) const fn is_zero(bits: &u64) -> bool {
     *bits == 0
@@ -311,8 +311,8 @@ impl Hash for Type {
     }
 }
 
-// The serde form: the same variants as `Type`, so the stored shape is
-// unchanged; `Type` converts through it, canonicalizing both ways.
+/// The serde form: the same variants as `Type`, so the stored shape is
+/// unchanged; `Type` converts through it, canonicalizing both ways.
 #[cfg(feature = "serde")]
 #[derive(serde::Serialize, serde::Deserialize)]
 enum TypeRepr {

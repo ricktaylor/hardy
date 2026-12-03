@@ -397,8 +397,8 @@ pub struct PayloadTrailer {
     received: u64,
 }
 
-// By hand: `crc::Digest` has no `Debug`, and its running state means
-// nothing to a reader.
+/// By hand: `crc::Digest` has no `Debug`, and its running state means
+/// nothing to a reader.
 impl fmt::Debug for PayloadTrailer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PayloadTrailer")
@@ -486,10 +486,11 @@ pub struct PayloadUnderrun {
     pub received: u64,
 }
 
-// RFC 9171 §4.2.3-4/-5: an administrative-record or null-source bundle
-// may not set `report_on_failure` on any block, and the parser rejects the
-// combination. Normalised rather than refused, like the fragment flag, and
-// shared by `build` and `build_stream`, whose outputs agree byte for byte.
+/// Clears the `report_on_failure` flags RFC 9171 §4.2.3-4/-5 forbids: an
+/// administrative-record or null-source bundle may not set one on any
+/// block, and the parser rejects the combination. Normalised rather than
+/// refused, like the fragment flag, and shared by `build` and
+/// `build_stream`, whose outputs agree byte for byte.
 fn clear_forbidden_report_on_failure<'a>(
     primary: &primary_block::PrimaryBlock,
     extensions: &mut [BlockTemplate<'a>],

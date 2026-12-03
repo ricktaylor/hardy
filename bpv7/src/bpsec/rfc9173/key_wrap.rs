@@ -88,9 +88,9 @@ where
         .map_err(|e| e.to_string())
 }
 
-// Unwraps an AES-KW wrapped CEK. The plaintext buffer is owned by
-// `Zeroizing` while still all-zero, so every exit path, including `?`,
-// wipes it on drop.
+/// Unwraps an AES-KW wrapped CEK. The plaintext buffer is owned by
+/// `Zeroizing` while still all-zero, so every exit path, including `?`,
+/// wipes it on drop.
 fn unwrap<C>(kek: &[u8], wrapped_key: &[u8]) -> Result<Zeroizing<Box<[u8]>>, String>
 where
     C: BlockCipherDecrypt + BlockSizeUser<BlockSize = U16>,

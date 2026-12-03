@@ -209,8 +209,8 @@ fn build_data(flags: &ScopeFlags, args: &bcb::OperationArgs) -> Result<Vec<u8>, 
     Ok(encoder.build())
 }
 
-// Deliberately generic over the cipher (and hence its nonce size) for the
-// 8-16 byte IV round-trip test, so the slice-to-nonce conversion stays.
+/// Deliberately generic over the cipher (and hence its nonce size) for the
+/// 8-16 byte IV round-trip test, so the slice-to-nonce conversion stays.
 fn encrypt_inner<C: aes_gcm::aead::Aead>(
     cipher: C,
     iv: &[u8],
@@ -235,8 +235,8 @@ impl Operation {
         matches!(self.parameters.variant, AesVariant::Unrecognised(_))
     }
 
-    // Whether the AAD scope puts the primary block in this operation's
-    // additional authenticated data (RFC 9173 §4.7.2).
+    /// Returns whether the AAD scope puts the primary block in this
+    /// operation's additional authenticated data (RFC 9173 §4.7.2).
     pub fn scope_includes_primary(&self) -> bool {
         self.parameters
             .flags
@@ -436,11 +436,11 @@ impl Operation {
         }
     }
 
-    // AES-GCM decryption dispatched on the IV size. RFC 9173 §4.3.1 permits
-    // any IV of 8-16 bytes; aes-gcm parameterises the cipher by its nonce
-    // size, so each `Iv` arm hands its exact-size array to the corresponding
-    // `AesGcm<Aes, Un>` type. Encrypt always emits 12-byte IVs (the RFC's
-    // SHOULD); this only widens acceptance on decrypt.
+    /// Decrypts with AES-GCM, dispatched on the IV size. RFC 9173 §4.3.1
+    /// permits any IV of 8-16 bytes; `aes-gcm` parameterises the cipher by
+    /// its nonce size, so each `Iv` arm hands its exact-size array to the
+    /// corresponding `AesGcm<Aes, Un>` type. Encrypt always emits 12-byte
+    /// IVs (the RFC's SHOULD); this only widens acceptance on decrypt.
     fn decrypt_gcm<Aes>(
         &self,
         cek: &[u8],

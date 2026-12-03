@@ -29,14 +29,17 @@ mod parse;
 #[cfg(feature = "rfc9173")]
 pub mod rfc9173;
 
-// Signer and encryptor always compile. Without any security context
-// feature enabled (e.g. rfc9173), their `Context` enums only carry the
-// `__Reserved` placeholder variant — callers cannot construct a useful
-// context, and the build paths return `Error::UnsupportedOperation`.
 /// Bundle encryption API for adding BCB blocks to bundles.
+///
+/// Always compiled: with no security context feature enabled (e.g.
+/// `rfc9173`), [`encryptor::Context`] carries only the `__Reserved`
+/// placeholder variant, so a caller cannot construct a usable context and
+/// the build paths return [`Error::UnsupportedOperation`].
 #[cfg(feature = "bpsec")]
 pub mod encryptor;
 /// Bundle signing API for adding BIB blocks to bundles.
+///
+/// Always compiled, on the same terms as [`encryptor`].
 #[cfg(feature = "bpsec")]
 pub mod signer;
 
@@ -144,14 +147,14 @@ enum Decrypt {
 /// The memoisation uses interior mutability without locking, so the
 /// reader is not `Sync`; share it within one thread of work.
 pub struct DecryptingReader<'a> {
-    // Private, with the cache derived from them at construction: replacing
-    // any of them afterwards would pair the memoised outcomes with other
-    // blocks, bytes or keys.
+    /// Private, with the cache derived from them at construction: replacing
+    /// any of them afterwards would pair the memoised outcomes with other
+    /// blocks, bytes or keys.
     blocks: &'a HashMap<u64, block::Block>,
     source_data: &'a [u8],
     bcb_ops: &'a HashMap<u64, bcb::OperationSet>,
     keys: &'a dyn key::KeySource,
-    // One cell per BCB-covered block, memoising its decrypt outcome.
+    /// One cell per BCB-covered block, memoising its decrypt outcome.
     cache: HashMap<u64, OnceCell<Decrypt>>,
 }
 
@@ -177,16 +180,16 @@ impl<'a> DecryptingReader<'a> {
         }
     }
 
-    // The block's payload extents lie within the resident bytes. Compared
-    // in u64: a block past usize::MAX on a 32-bit target is equally
-    // non-resident.
+    /// Returns whether the block's payload extents lie within the resident
+    /// bytes. Compared in u64: a block past `usize::MAX` on a 32-bit target
+    /// is equally non-resident.
     fn is_resident(&self, block: &block::Block) -> bool {
         block.payload_range().end <= self.source_data.len() as u64
     }
 
-    // Runs the BCB decrypt operation for `block_number` (covered by BCB
-    // `bcb_num`), with PlainReader serving the AAD lookups. Missing
-    // OperationSet entries surface as `Altered`, matching [`block_data`].
+    /// Runs the BCB decrypt operation for `block_number` (covered by BCB
+    /// `bcb_num`), with PlainReader serving the AAD lookups. Missing
+    /// OperationSet entries surface as `Altered`, matching [`block_data`].
     fn decrypt_target(
         &self,
         block_number: u64,
@@ -212,9 +215,9 @@ impl<'a> DecryptingReader<'a> {
         .map_err(crate::Error::InvalidBPSec)
     }
 
-    // The shared front of the give doors: `Break` carries the finished
-    // answer for a non-resident or uncovered block, `Continue` the number
-    // of the BCB covering the block, leaving the decrypt to the caller.
+    /// The shared front of both doors: `Break` carries the finished
+    /// answer for a non-resident or uncovered block, `Continue` the number
+    /// of the BCB covering the block, leaving the decrypt to the caller.
     fn wire_or_covering_bcb(
         &self,
         block_number: u64,
@@ -336,12 +339,14 @@ impl<'a> DecryptingReader<'a> {
 }
 
 impl<'a> Reader<'a> for DecryptingReader<'a> {
-    // Panics when a block's coverage index names a BCB absent from
-    // `bcb_ops`, or one with no operation for the block. The parser derives
-    // the coverage index from the OperationSets themselves, so either means
-    // mismatched parse products (see the type doc) — a logic error, not a
-    // runtime state — and this infallible door has no error channel to
-    // report it through.
+    /// # Panics
+    ///
+    /// Panics when a block's coverage index names a BCB absent from
+    /// `bcb_ops`, or one with no operation for the block. The parser derives
+    /// the coverage index from the OperationSets themselves, so either means
+    /// mismatched parse products (see the type doc) — a logic error, not a
+    /// runtime state — and this infallible door has no error channel to
+    /// report it through.
     fn block(&'a self, block_number: u64) -> Option<(&'a block::Block, Availability<'a>)> {
         let block = self.blocks.get(&block_number)?;
         if !self.is_resident(block) {

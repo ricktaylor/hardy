@@ -307,7 +307,7 @@ impl<'a> Signer<'a> {
     }
 }
 
-// Signs every target of one BIB, all under one keying.
+/// Signs every target of one BIB, all under one keying.
 #[allow(unused_variables)]
 fn sign_targets<'b>(
     context: &Context,

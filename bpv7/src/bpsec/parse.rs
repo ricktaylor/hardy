@@ -66,7 +66,7 @@ pub(super) fn bounded_slice(data: &[u8], range: Range<usize>) -> Result<&[u8], E
     })
 }
 
-// Copies each range of `data` into an owned buffer, keyed as on the wire.
+/// Copies each range of `data` into an owned buffer, keyed as on the wire.
 fn slice_map(
     ranges: HashMap<u64, Range<usize>>,
     data: &[u8],
@@ -128,8 +128,8 @@ impl UnknownOperation {
 
 pub struct AbstractSyntaxBlock {
     pub context: Context,
-    // Private: the ranges can only be consumed through `into_operations`,
-    // so every security context unpacks an ASB the same way.
+    /// Private: the ranges can only be consumed through `into_operations`,
+    /// so every security context unpacks an ASB the same way.
     source: eid::Eid,
     parameters: HashMap<u64, Range<usize>>,
     results: HashMap<u64, HashMap<u64, Range<usize>>>,

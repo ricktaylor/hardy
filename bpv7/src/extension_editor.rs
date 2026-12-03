@@ -106,12 +106,12 @@ pub type Result<T> = core::result::Result<T, Error>;
 /// directly from the parse products; edits are in-memory until
 /// [`finish`](Self::finish) materialises them.
 pub struct ExtensionEditor<'a> {
-    // Consuming-builder inner editor: taken and replaced around each
-    // operation. `None` only transiently inside an operation.
+    /// Consuming-builder inner editor: taken and replaced around each
+    /// operation. `None` only transiently inside an operation.
     editor: Option<Editor<'a>>,
     edited: bool,
-    // The primary block is out of scope, so its verdict is fixed at
-    // construction.
+    /// The primary block is out of scope, so its verdict is fixed at
+    /// construction.
     report_on_failure_forbidden: bool,
 }
 
@@ -253,9 +253,9 @@ impl<'a> ExtensionEditor<'a> {
         }
     }
 
-    // The scoped refusals for an edit target, checked against the editor's
-    // current view — so a block inserted by this editor is a valid target,
-    // and a block already removed is not. Returns the target's type.
+    /// Checks the scoped refusals for an edit target against the editor's
+    /// current view — so a block inserted by this editor is a valid target,
+    /// and a block already removed is not. Returns the target's type.
     fn check_target(&self, block_number: u64) -> Result<Type> {
         if block_number <= 1 {
             return Err(Error::ReservedBlock(block_number));
@@ -298,10 +298,10 @@ impl<'a> ExtensionEditor<'a> {
     }
 }
 
-// A well-known extension block's data must decode as its type, exactly as
-// the receive path decodes it: the structural parser never looks inside
-// these bodies, so a malformed one would otherwise ship. Other types are
-// opaque here.
+/// Checks that a well-known extension block's data decodes as its type,
+/// exactly as the receive path decodes it: the structural parser never
+/// looks inside these bodies, so a malformed one would otherwise ship.
+/// Other types are opaque here.
 fn check_body(block_type: Type, data: &[u8]) -> Result<()> {
     let decoded = match block_type {
         Type::PreviousNode => parse_exact::<Eid>(data).map(drop).map_err(Bpv7Error::from),

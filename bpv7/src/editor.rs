@@ -1331,11 +1331,11 @@ impl<'a> Editor<'a> {
         ))
     }
 
-    // RFC 9171 §4.2.3-4/-5 against the final primary: checked when the
-    // bundle is rebuilt, not at the setters, since the primary can change
-    // after a block flag is set. Block 0's flags are nominal and skipped.
-    // The lowest flagged block is named, so the error does not depend on
-    // the map's iteration order.
+    /// Checks RFC 9171 §4.2.3-4/-5 against the final primary, at rebuild
+    /// rather than at the setters, since the primary can change after a
+    /// block flag is set. Block 0's flags are nominal and skipped.
+    /// The lowest flagged block is named, so the error does not depend on
+    /// the map's iteration order.
     fn check_report_on_failure(&self) -> Result<(), Error> {
         let primary = self.primary.as_ref().unwrap_or(&self.original.primary);
         if !primary.forbids_report_on_failure() {

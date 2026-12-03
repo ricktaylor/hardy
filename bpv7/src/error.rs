@@ -124,12 +124,12 @@ pub enum Error {
     },
 }
 
-// Manual rather than `#[from]`: `UnexpectedTag` is the cbor-level signal
-// from an `Untagged` decode, and within bpv7 a tag where none is permitted
-// is an RFC 9171 §4.1 canonical-encoding violation — so it surfaces as
-// `NotCanonical` like every other framing violation, never as a raw cbor
-// error. The other error-domain enums (`eid`, `bpsec`, `status_report`)
-// make the same translation.
+/// Manual rather than `#[from]`: `UnexpectedTag` is the cbor-level signal
+/// from an `Untagged` decode, and within bpv7 a tag where none is permitted
+/// is an RFC 9171 §4.1 canonical-encoding violation — so it surfaces as
+/// `NotCanonical` like every other framing violation, never as a raw cbor
+/// error. The other error-domain enums (`eid`, `bpsec`, `status_report`)
+/// make the same translation.
 impl From<CborError> for Error {
     fn from(e: CborError) -> Self {
         match e {
