@@ -239,9 +239,8 @@ impl<'a> Encryptor<'a> {
             // AES_GCM needs a unique IV per target and carries it in the
             // context parameters, so each target gets a BCB of its own.
             //
-            // TODO: When adding new contexts, update this match to check each context's
-            // sharing capability. Consider calling a can_share() method on the built
-            // operation if sharing depends on operation parameters.
+            // TODO(docs/TODO.md, "The encryptor repeats `can_share` in a
+            // match"): dispatch on the context's own rule instead.
             match &template.context {
                 #[cfg(feature = "rfc9173")]
                 Context::AES_GCM(_) => {
