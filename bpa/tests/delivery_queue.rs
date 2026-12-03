@@ -1,12 +1,10 @@
-//! Per-service delivery queue lifecycle: bundles queued behind an in-flight
-//! delivery hold `DeliverPending`; unregistering the service sweeps them to
-//! `WaitingForService` (leaving the in-flight `DeliveryAckPending` claim
-//! alone — the service consumes or defers it itself), and a later
-//! registration on the same EID delivers them.
-
 use core::{num::NonZeroU64, time::Duration};
 use std::{borrow::Cow, sync::Arc};
 
+// `Sender` and `Receiver` are the BPA stream traits below; flume's channel
+// ends are aliased (C20).
+use flume::{Receiver as FlumeReceiver, Sender as FlumeSender, bounded, unbounded};
+use hardy_async::sync::spin::Once;
 use hardy_bpa::{
     Bytes, async_trait,
     bpa::{Bpa, BpaRegistration},
@@ -17,36 +15,38 @@ use hardy_bpa::{
     storage::{self, MetadataMemStorage, MetadataStorage},
     stream::{Receiver, Segment, Sender},
 };
+// The EID service number is aliased beside the `services` module (C20).
 use hardy_bpv7::{
     builder::Builder,
     bundle::Id,
     creation_timestamp::CreationTimestamp,
-    eid::{Eid, IpnNodeId, NodeId, Service},
+    eid::{Eid, IpnNodeId, NodeId, Service as ServiceId},
+    parse::parse,
     status_report::ReasonCode,
 };
+use time::OffsetDateTime;
+use tokio::time::timeout;
 
-/// Records each delivered bundle id; holds the first delivery open until
-/// the release sender fires (or is dropped).
 struct HoldService {
-    sink: hardy_async::sync::spin::Once<Box<dyn services::ServiceSink>>,
-    delivered_tx: flume::Sender<Id>,
-    started_tx: flume::Sender<()>,
-    release_rx: flume::Receiver<()>,
+    sink: Once<Box<dyn services::ServiceSink>>,
+    delivered_tx: FlumeSender<Id>,
+    started_tx: FlumeSender<()>,
+    release_rx: FlumeReceiver<()>,
 }
 
 impl HoldService {
     fn new() -> (
         Arc<Self>,
-        flume::Receiver<Id>,
-        flume::Receiver<()>,
-        flume::Sender<()>,
+        FlumeReceiver<Id>,
+        FlumeReceiver<()>,
+        FlumeSender<()>,
     ) {
-        let (delivered_tx, delivered_rx) = flume::unbounded();
-        let (started_tx, started_rx) = flume::unbounded();
-        let (release_tx, release_rx) = flume::bounded(1);
+        let (delivered_tx, delivered_rx) = unbounded();
+        let (started_tx, started_rx) = unbounded();
+        let (release_tx, release_rx) = bounded(1);
         (
             Arc::new(Self {
-                sink: hardy_async::sync::spin::Once::new(),
+                sink: Once::new(),
                 delivered_tx,
                 started_tx,
                 release_rx,
@@ -69,7 +69,7 @@ impl services::Service for HoldService {
     async fn on_deliver(
         &self,
         bundle_id: &Id,
-        _expiry: time::OffsetDateTime,
+        _expiry: OffsetDateTime,
         _total_len: u64,
         stream: &mut dyn Receiver<Segment>,
     ) -> services::Result<()> {
@@ -91,13 +91,13 @@ impl services::Service for HoldService {
         _from: &Eid,
         _kind: services::StatusNotify,
         _reason: ReasonCode,
-        _timestamp: Option<time::OffsetDateTime>,
+        _timestamp: Option<OffsetDateTime>,
     ) {
     }
 }
 
 struct IngressCla {
-    sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
+    sink: Once<Box<dyn cla::Sink>>,
 }
 
 #[async_trait]
@@ -125,181 +125,52 @@ impl cla::Cla for IngressCla {
     }
 }
 
-/// Poll the metadata store until `id` reaches `expected`. Storage writes
-/// have no external completion signal, so this is a bounded status wait;
-/// the deadline only bounds a regression.
-async fn await_status(store: &MetadataMemStorage, id: &Id, expected: &BundleStatus) {
-    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
-    loop {
-        let status = store
-            .get(id)
-            .await
-            .unwrap()
-            .expect("Bundle missing from metadata store")
-            .status;
-        if status == *expected {
-            return;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "Timeout waiting for {expected:?}, status: {status:?}"
-        );
-        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+struct PollGate {
+    entered_tx: FlumeSender<()>,
+    release_rx: FlumeReceiver<()>,
+}
+
+#[derive(Debug, PartialEq)]
+enum StorageEvent {
+    Committed(Id, BundleStatus),
+    ServiceQueueReset(Eid),
+}
+
+struct ObservedStorage {
+    inner: MetadataMemStorage,
+    events_tx: FlumeSender<StorageEvent>,
+    poll_gate: Option<PollGate>,
+}
+
+impl ObservedStorage {
+    fn new(poll_gate: Option<PollGate>) -> (Arc<Self>, FlumeReceiver<StorageEvent>) {
+        let (events_tx, events_rx) = unbounded();
+        (
+            Arc::new(Self {
+                inner: MetadataMemStorage::new(None),
+                events_tx,
+                poll_gate,
+            }),
+            events_rx,
+        )
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unregister_sweeps_queued_deliveries() {
-    let node_ids = NodeIds::try_from(
-        [NodeId::Ipn(IpnNodeId {
-            allocator_id: 0,
-            node_number: 1,
-        })]
-        .as_slice(),
-    )
-    .unwrap();
-    let metadata_store = Arc::new(MetadataMemStorage::new(None));
-    let bpa = Bpa::builder()
-        .node_ids(node_ids)
-        .metadata_storage(metadata_store.clone())
-        .build()
-        .await
-        .unwrap();
-    bpa.start(false).await;
-
-    let service_eid: Eid = "ipn:0.1.7".parse().unwrap();
-    let (svc_a, delivered_a_rx, started_rx, release_tx) = HoldService::new();
-    bpa.register_service(Service::Ipn(7), svc_a.clone())
-        .await
-        .unwrap();
-
-    let cla = Arc::new(IngressCla {
-        sink: hardy_async::sync::spin::Once::new(),
-    });
-    bpa.register_cla(
-        "ingress".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
-
-    let dispatch = |payload: &'static [u8]| {
-        let (_, data) = Builder::new("ipn:0.2.1".parse().unwrap(), "ipn:0.1.7".parse().unwrap())
-            .with_lifetime(Duration::from_secs(3600))
-            .with_payload(Cow::Borrowed(payload))
-            .build(CreationTimestamp::now())
-            .expect("Failed to build bundle");
-        let parsed = hardy_bpv7::parse::parse(Bytes::from(data.clone())).unwrap();
-        let id = parsed.bundle.primary.id.clone();
-        (id, Bytes::from(data))
-    };
-
-    // Bundle 1 is delivered and held open, occupying the service's
-    // (serialized) delivery consumer.
-    let (_id1, data1) = dispatch(b"held");
-    assert_eq!(
-        cla.sink
-            .get()
-            .unwrap()
-            .dispatch(None, None, &mut data1.clone())
-            .await
-            .unwrap(),
-        cla::Acceptance::Accepted
-    );
-    tokio::time::timeout(tokio::time::Duration::from_secs(5), started_rx.recv_async())
-        .await
-        .expect("Timeout waiting for the held delivery")
-        .expect("Service gone");
-
-    // Bundle 2 queues behind it in DeliverPending.
-    let (id2, data2) = dispatch(b"queued");
-    assert_eq!(
-        cla.sink
-            .get()
-            .unwrap()
-            .dispatch(None, None, &mut data2.clone())
-            .await
-            .unwrap(),
-        cla::Acceptance::Accepted
-    );
-    await_status(
-        &metadata_store,
-        &id2,
-        &BundleStatus::DeliverPending {
-            service: service_eid.clone(),
-        },
-    )
-    .await;
-
-    // Unregistering sweeps the queued bundle to WaitingForService; the held
-    // delivery keeps its DeliveryAckPending claim and completes normally.
-    svc_a.sink.get().unwrap().unregister().await;
-    await_status(
-        &metadata_store,
-        &id2,
-        &BundleStatus::WaitingForService {
-            service: service_eid.clone(),
-        },
-    )
-    .await;
-    release_tx.send(()).expect("Service gone");
-    let delivered = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        delivered_a_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for the held delivery to complete")
-    .expect("Service gone");
-    assert_ne!(delivered, id2, "the swept bundle must not reach service A");
-
-    // A later registration on the same EID recovers the swept bundle.
-    let (svc_b, delivered_b_rx, _started_b_rx, release_b_tx) = HoldService::new();
-    drop(release_b_tx); // complete deliveries immediately
-    bpa.register_service(Service::Ipn(7), svc_b.clone())
-        .await
-        .unwrap();
-    let delivered = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        delivered_b_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for the swept bundle's redelivery")
-    .expect("Service gone");
-    assert_eq!(
-        delivered, id2,
-        "the swept bundle is redelivered on registration"
-    );
-
-    bpa.shutdown().await;
-    assert!(
-        delivered_a_rx.is_empty() && delivered_b_rx.is_empty(),
-        "no duplicate deliveries"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Registration must not await the post-registration poll inline
-// ---------------------------------------------------------------------------
-
-/// Delegates to [`MetadataMemStorage`], parking every `poll_service_waiting`
-/// until the test's release sender drops. Registration must return while
-/// the poll is still parked here.
-struct BlockingPollStorage {
-    inner: MetadataMemStorage,
-    entered_tx: flume::Sender<()>,
-    release_rx: flume::Receiver<()>,
-}
-
 #[async_trait]
-impl MetadataStorage for BlockingPollStorage {
+impl MetadataStorage for ObservedStorage {
     async fn get(&self, bundle_id: &Id) -> storage::Result<Option<Bundle>> {
         self.inner.get(bundle_id).await
     }
 
     async fn insert(&self, bundle: &Bundle) -> storage::Result<bool> {
-        self.inner.insert(bundle).await
+        let inserted = self.inner.insert(bundle).await?;
+        if inserted {
+            let _ = self.events_tx.send(StorageEvent::Committed(
+                bundle.bpv7.primary.id.clone(),
+                bundle.status.clone(),
+            ));
+        }
+        Ok(inserted)
     }
 
     async fn swap_status(
@@ -308,7 +179,13 @@ impl MetadataStorage for BlockingPollStorage {
         expected: &BundleStatus,
         status: &BundleStatus,
     ) -> storage::Result<bool> {
-        self.inner.swap_status(bundle_id, expected, status).await
+        let swapped = self.inner.swap_status(bundle_id, expected, status).await?;
+        if swapped {
+            let _ = self
+                .events_tx
+                .send(StorageEvent::Committed(bundle_id.clone(), status.clone()));
+        }
+        Ok(swapped)
     }
 
     async fn tombstone_if(&self, bundle_id: &Id, expected: &BundleStatus) -> storage::Result<bool> {
@@ -343,7 +220,11 @@ impl MetadataStorage for BlockingPollStorage {
     }
 
     async fn reset_service_queue(&self, service: &Eid) -> storage::Result<u64> {
-        self.inner.reset_service_queue(service).await
+        let reset = self.inner.reset_service_queue(service).await?;
+        let _ = self
+            .events_tx
+            .send(StorageEvent::ServiceQueueReset(service.clone()));
+        Ok(reset)
     }
 
     async fn poll_expiry(&self, stream: &dyn Sender<Bundle>) -> storage::Result<()> {
@@ -359,10 +240,10 @@ impl MetadataStorage for BlockingPollStorage {
         source: Eid,
         stream: &dyn Sender<Bundle>,
     ) -> storage::Result<()> {
-        let _ = self.entered_tx.send(());
-        // Parked until the test drops the release sender — registration
-        // must not be waiting on us.
-        let _ = self.release_rx.recv_async().await;
+        if let Some(gate) = &self.poll_gate {
+            let _ = gate.entered_tx.send(());
+            let _ = gate.release_rx.recv_async().await;
+        }
         self.inner.poll_service_waiting(source, stream).await
     }
 
@@ -384,41 +265,35 @@ impl MetadataStorage for BlockingPollStorage {
     }
 }
 
-// Registration returns while its post-registration WaitingForService poll
-// is still parked in storage: the poll is spawned, never awaited inline —
-// a sink whose event buffer drains only after registration returns (the
-// gRPC-bridge shape) would otherwise deadlock registration against its own
-// announcements. The parked bundle still arrives once the poll runs.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn registration_does_not_await_the_post_registration_poll() {
-    let node_ids = NodeIds::try_from(
+// Event-driven wait; the timeout only bounds a regression.
+async fn recv<T>(rx: &FlumeReceiver<T>, what: &str) -> T {
+    timeout(Duration::from_secs(5), rx.recv_async())
+        .await
+        .unwrap_or_else(|_| panic!("Timed out waiting for {what}"))
+        .unwrap_or_else(|_| panic!("Channel gone waiting for {what}"))
+}
+
+async fn await_event(events_rx: &FlumeReceiver<StorageEvent>, expected: &StorageEvent) {
+    loop {
+        if recv(events_rx, &format!("{expected:?}")).await == *expected {
+            return;
+        }
+    }
+}
+
+fn node_ids() -> NodeIds {
+    NodeIds::try_from(
         [NodeId::Ipn(IpnNodeId {
             allocator_id: 0,
             node_number: 1,
         })]
         .as_slice(),
     )
-    .unwrap();
-    let (entered_tx, entered_rx) = flume::unbounded();
-    let (release_tx, release_rx) = flume::bounded::<()>(1);
-    let store = Arc::new(BlockingPollStorage {
-        inner: MetadataMemStorage::new(None),
-        entered_tx,
-        release_rx,
-    });
-    let bpa = Bpa::builder()
-        .node_ids(node_ids)
-        .metadata_storage(store.clone())
-        .build()
-        .await
-        .unwrap();
-    bpa.start(false).await;
+    .unwrap()
+}
 
-    // Park a bundle as WaitingForService: destined to a local service that
-    // is not yet registered.
-    let cla = Arc::new(IngressCla {
-        sink: hardy_async::sync::spin::Once::new(),
-    });
+async fn register_ingress(bpa: &Bpa) -> Arc<IngressCla> {
+    let cla = Arc::new(IngressCla { sink: Once::new() });
     bpa.register_cla(
         "ingress".to_string(),
         cla.clone(),
@@ -427,63 +302,151 @@ async fn registration_does_not_await_the_post_registration_poll() {
     )
     .await
     .unwrap();
-    let service_eid: Eid = "ipn:0.1.9".parse().unwrap();
-    let (_, data) = Builder::new("ipn:0.2.1".parse().unwrap(), service_eid.clone())
+    cla
+}
+
+fn build_bundle(destination: &Eid, payload: &'static [u8]) -> (Id, Bytes) {
+    let (_, data) = Builder::new("ipn:0.2.1".parse().unwrap(), destination.clone())
         .with_lifetime(Duration::from_secs(3600))
-        .with_payload(Cow::Borrowed(b"parked".as_slice()))
+        .with_payload(Cow::Borrowed(payload))
         .build(CreationTimestamp::now())
         .expect("Failed to build bundle");
-    let id = hardy_bpv7::parse::parse(Bytes::from(data.clone()))
-        .unwrap()
-        .bundle
-        .primary
-        .id;
+    let id = parse(Bytes::from(data.clone())).unwrap().bundle.primary.id;
+    (id, Bytes::from(data))
+}
+
+async fn dispatch(cla: &IngressCla, data: &Bytes) {
     assert_eq!(
         cla.sink
             .get()
             .unwrap()
-            .dispatch(None, None, &mut Bytes::from(data))
+            .dispatch(None, None, &mut data.clone())
             .await
             .unwrap(),
         cla::Acceptance::Accepted
     );
-    await_status(
-        &store.inner,
-        &id,
-        &BundleStatus::WaitingForService {
-            service: service_eid.clone(),
-        },
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unregister_sweeps_queued_deliveries() {
+    let (metadata_store, events_rx) = ObservedStorage::new(None);
+    let bpa = Bpa::builder()
+        .node_ids(node_ids())
+        .metadata_storage(metadata_store.clone())
+        .build()
+        .await
+        .unwrap();
+    bpa.start(false).await;
+
+    let service_eid: Eid = "ipn:0.1.7".parse().unwrap();
+    let (svc_a, delivered_a_rx, started_rx, release_tx) = HoldService::new();
+    bpa.register_service(ServiceId::Ipn(7), svc_a.clone())
+        .await
+        .unwrap();
+    let cla = register_ingress(&bpa).await;
+
+    let (_id1, data1) = build_bundle(&service_eid, b"held");
+    dispatch(&cla, &data1).await;
+    recv(&started_rx, "the held delivery").await;
+
+    let (id2, data2) = build_bundle(&service_eid, b"queued");
+    dispatch(&cla, &data2).await;
+    await_event(
+        &events_rx,
+        &StorageEvent::Committed(
+            id2.clone(),
+            BundleStatus::DeliverPending {
+                service: service_eid.clone(),
+            },
+        ),
     )
     .await;
 
-    // Registration must return while the poll is parked in storage. The
-    // generous timeout only bounds a regression: an inline await would
-    // never return.
+    svc_a.sink.get().unwrap().unregister().await;
+    await_event(
+        &events_rx,
+        &StorageEvent::ServiceQueueReset(service_eid.clone()),
+    )
+    .await;
+    assert_eq!(
+        metadata_store
+            .get(&id2)
+            .await
+            .unwrap()
+            .expect("the queued bundle is still stored")
+            .status,
+        BundleStatus::WaitingForService {
+            service: service_eid.clone(),
+        }
+    );
+    release_tx.send(()).expect("Service gone");
+    let delivered = recv(&delivered_a_rx, "the held delivery to complete").await;
+    assert_ne!(delivered, id2, "the swept bundle must not reach service A");
+
+    let (svc_b, delivered_b_rx, _started_b_rx, release_b_tx) = HoldService::new();
+    drop(release_b_tx);
+    bpa.register_service(ServiceId::Ipn(7), svc_b.clone())
+        .await
+        .unwrap();
+    let delivered = recv(&delivered_b_rx, "the swept bundle's redelivery").await;
+    assert_eq!(
+        delivered, id2,
+        "the swept bundle is redelivered on registration"
+    );
+
+    bpa.shutdown().await;
+    assert!(
+        delivered_a_rx.is_empty() && delivered_b_rx.is_empty(),
+        "no duplicate deliveries"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registration_does_not_await_the_post_registration_poll() {
+    let (entered_tx, entered_rx) = unbounded();
+    let (release_tx, release_rx) = bounded::<()>(1);
+    let (store, events_rx) = ObservedStorage::new(Some(PollGate {
+        entered_tx,
+        release_rx,
+    }));
+    let bpa = Bpa::builder()
+        .node_ids(node_ids())
+        .metadata_storage(store)
+        .build()
+        .await
+        .unwrap();
+    bpa.start(false).await;
+
+    let cla = register_ingress(&bpa).await;
+    let service_eid: Eid = "ipn:0.1.9".parse().unwrap();
+    let (id, data) = build_bundle(&service_eid, b"parked");
+    dispatch(&cla, &data).await;
+    await_event(
+        &events_rx,
+        &StorageEvent::Committed(
+            id.clone(),
+            BundleStatus::WaitingForService {
+                service: service_eid.clone(),
+            },
+        ),
+    )
+    .await;
+
+    // The timeout only bounds a regression: an inline await never returns.
     let (svc, delivered_rx, _started_rx, svc_release_tx) = HoldService::new();
-    drop(svc_release_tx); // complete deliveries immediately
-    tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        bpa.register_service(Service::Ipn(9), svc.clone()),
+    drop(svc_release_tx);
+    timeout(
+        Duration::from_secs(5),
+        bpa.register_service(ServiceId::Ipn(9), svc.clone()),
     )
     .await
-    .expect("registration awaited the parked poll — the spawn regressed")
+    .expect("registration awaited the parked poll: the spawn regressed")
     .unwrap();
 
-    // The spawned poll genuinely ran and parked in storage.
-    tokio::time::timeout(tokio::time::Duration::from_secs(5), entered_rx.recv_async())
-        .await
-        .expect("Timeout waiting for the spawned poll to reach storage")
-        .expect("Storage gone");
+    recv(&entered_rx, "the spawned poll to reach storage").await;
 
-    // Release the poll; the parked bundle is claimed and delivered.
     drop(release_tx);
-    let delivered = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        delivered_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for the parked bundle's delivery")
-    .expect("Service gone");
+    let delivered = recv(&delivered_rx, "the parked bundle's delivery").await;
     assert_eq!(
         delivered, id,
         "the parked bundle arrives once the poll runs"
