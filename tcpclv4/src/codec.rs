@@ -1,33 +1,36 @@
-use super::*;
+use std::{io, string::FromUtf8Error};
+
+use hardy_bpv7::eid::{self, NodeId};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::{
-    bytes::{Buf, BufMut, Bytes, BytesMut},
-    codec::Decoder,
+    bytes::{Buf as _, BufMut as _, Bytes, BytesMut},
+    codec::{Decoder, Encoder, Framed},
 };
+use tracing::debug;
 
 /// The TCPCLv4 message codec's failures: bytes that do not decode as the
 /// RFC 9174 wire dialect, and the I/O errors of the framed stream.
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
     /// The message type octet is not one defined by RFC 9174 Section 4.6.
-    #[error("Invalid message type {0}")]
+    #[error("invalid message type {0}")]
     InvalidMessageType(u8),
 
-    /// The framed stream's underlying I/O failed; `From<codec::Error>` for
+    /// The framed stream's underlying I/O failed; `From<Error>` for
     /// the session error reclassifies this as transport, not dialect.
     #[error(transparent)]
-    Io(#[from] std::io::Error),
+    Io(#[from] io::Error),
 
     /// A SESS_INIT node ID is not valid UTF-8.
-    #[error("Invalid Node Id string: {0}")]
-    InvalidNodeIdUtf8(#[from] std::string::FromUtf8Error),
+    #[error("invalid Node Id string: {0}")]
+    InvalidNodeIdUtf8(#[from] FromUtf8Error),
 
     /// A SESS_INIT node ID does not parse as a BPv7 EID.
-    #[error("Invalid Node Id: {0}")]
-    InvalidNodeId(#[from] hardy_bpv7::eid::Error),
+    #[error("invalid Node Id: {0}")]
+    InvalidNodeId(#[from] eid::Error),
 
     /// A session extension item claims more bytes than its message holds.
-    #[error("Extension item exceeds remaining length")]
+    #[error("extension item exceeds remaining length")]
     InvalidExtensionLength,
 }
 
@@ -123,12 +126,13 @@ impl SessionInitMessage {
     }
 
     fn decode(src: &mut BytesMut) -> Result<Option<Message>, Error> {
-        // Need at least header (1) + keepalive (2) + segment_mru (8) + transfer_mru (8) + node_id_len (2) = 21
+        // The fixed prefix is header (1) + keepalive (2) + segment_mru (8) +
+        // transfer_mru (8) + node_id_length (2).
         if src.len() < 21 {
             return Ok(None);
         }
 
-        // Skip header byte for parsing, but include it in consumed count
+        // The clone parses past the header byte, which still counts as consumed.
         let mut src_cloned = src.clone();
         src_cloned.advance(1); // Skip message type byte
 
@@ -390,8 +394,9 @@ impl MessageRejectMessage {
             src.advance(1); // Skip message type
             Ok(Some(Message::Reject(MessageRejectMessage {
                 reason_code: src.get_u8().into(),
-                // Ensure we convert the rejected message type to something we could have sent!
-                rejected_message: codec::MessageType::try_from(src.get_u8())? as u8,
+                // A rejected message type this entity could not have sent is
+                // itself invalid.
+                rejected_message: MessageType::try_from(src.get_u8())? as u8,
             })))
         }
     }
@@ -802,20 +807,17 @@ impl From<TransferSegmentExtensionFlags> for u8 {
 pub struct MessageCodec {}
 
 impl MessageCodec {
-    pub fn new_framed<T: AsyncRead + AsyncWrite + Sized>(
-        io: T,
-    ) -> tokio_util::codec::Framed<T, Self> {
+    pub fn new_framed<T: AsyncRead + AsyncWrite + Sized>(io: T) -> Framed<T, Self> {
         Self {}.framed(io)
     }
 }
 
-impl tokio_util::codec::Decoder for MessageCodec {
+impl Decoder for MessageCodec {
     type Item = Message;
     type Error = Error;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
         if src.is_empty() {
-            // Not enough data to read message header
             return Ok(None);
         }
 
@@ -828,7 +830,7 @@ impl tokio_util::codec::Decoder for MessageCodec {
             MessageType::XFER_ACK => TransferAckMessage::decode(src),
             MessageType::XFER_REFUSE => TransferRefuseMessage::decode(src),
             MessageType::KEEPALIVE => {
-                // KEEPALIVE is just the message type byte, consume it
+                // KEEPALIVE is the message type byte alone.
                 src.advance(1);
                 Ok(Some(Message::Keepalive))
             }
@@ -846,7 +848,7 @@ impl tokio_util::codec::Decoder for MessageCodec {
     }
 }
 
-impl tokio_util::codec::Encoder<Message> for MessageCodec {
+impl Encoder<Message> for MessageCodec {
     type Error = Error;
 
     fn encode(&mut self, item: Message, dst: &mut BytesMut) -> Result<(), Self::Error> {
@@ -873,7 +875,6 @@ impl tokio_util::codec::Encoder<Message> for MessageCodec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio_util::codec::{Decoder, Encoder};
 
     fn encode_msg(msg: Message) -> BytesMut {
         let mut codec = MessageCodec {};
@@ -888,7 +889,7 @@ mod tests {
         codec.decode(&mut src).unwrap()
     }
 
-    // ---- UT-TCP-01: Message SerDes ----
+    // UT-TCP-01: Message SerDes.
 
     // UT-TCP-01: KEEPALIVE round-trip (simplest message — single byte).
     #[test]
@@ -1103,7 +1104,7 @@ mod tests {
         assert!(msg.is_none());
     }
 
-    // ---- UT-TCP-05: Reason Codes ----
+    // UT-TCP-05: Reason Codes.
 
     // UT-TCP-05: SessionTermReasonCode round-trip for all defined values.
     #[test]

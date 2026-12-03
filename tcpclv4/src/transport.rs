@@ -1,48 +1,58 @@
-use super::*;
+use core::{fmt::Debug, time::Duration};
 
-use crate::session::Error;
+use futures::{Sink, SinkExt, StreamExt};
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+use tracing::debug;
+#[cfg(feature = "instrument")]
+use tracing::instrument;
+
+use crate::{
+    codec::{
+        self, Message, MessageRejectMessage, MessageRejectionReasonCode, SessionTermMessage,
+        SessionTermReasonCode,
+    },
+    session,
+};
 
 #[cfg_attr(feature = "instrument", instrument(skip(transport, cancel_token)))]
 pub async fn terminate<T>(
     mut transport: T,
-    reason_code: codec::SessionTermReasonCode,
-    timeout: u16,
-    cancel_token: &tokio_util::sync::CancellationToken,
+    reason_code: SessionTermReasonCode,
+    reply_timeout: Duration,
+    cancel_token: &CancellationToken,
 ) where
-    T: futures::StreamExt<Item = Result<codec::Message, codec::Error>>
-        + futures::SinkExt<codec::Message>
-        + std::marker::Unpin,
-    <T as futures::Sink<codec::Message>>::Error: std::fmt::Debug,
+    T: StreamExt<Item = Result<Message, codec::Error>> + SinkExt<Message> + Unpin,
+    <T as Sink<Message>>::Error: Debug,
 {
-    let msg = codec::SessionTermMessage {
+    let msg = SessionTermMessage {
         reason_code,
         ..Default::default()
     };
     let mut expected_reply = msg.clone();
     expected_reply.message_flags.reply = true;
 
-    // Send the SESS_TERM message
     if transport
-        .send(codec::Message::SessionTerm(msg))
+        .send(Message::SessionTerm(msg))
         .await
         .inspect_err(|e| {
             debug!("Failed to send session terminate message: {e:?}");
         })
         .is_ok()
     {
-        // Read the SESS_TERM reply message with timeout
         loop {
-            match next_with_timeout(&mut transport, timeout, cancel_token).await {
+            match next_with_timeout(&mut transport, reply_timeout, cancel_token).await {
                 Err(e) => {
                     debug!("Failed to read next message: {e:?}");
                     break;
                 }
-                Ok(codec::Message::SessionTerm(mut msg)) => {
+                Ok(Message::SessionTerm(mut msg)) => {
                     if !msg.message_flags.reply {
-                        // Terminations pass in the night...
+                        // The peer sent its own SESS_TERM rather than a
+                        // reply to this one, so this one acknowledges it.
                         msg.message_flags.reply = true;
                         transport
-                            .send(codec::Message::SessionTerm(msg))
+                            .send(Message::SessionTerm(msg))
                             .await
                             .unwrap_or_else(|e| {
                                 debug!("Failed to send termination message to peer: {e:?}");
@@ -57,10 +67,9 @@ pub async fn terminate<T>(
                 Ok(msg) => {
                     debug!("Unexpected message while waiting for SESS_TERM reply: {msg:?}");
 
-                    // Send a MSG_REJECT/Unexpected message
                     if let Err(e) = transport
-                        .send(codec::Message::Reject(codec::MessageRejectMessage {
-                            reason_code: codec::MessageRejectionReasonCode::Unexpected,
+                        .send(Message::Reject(MessageRejectMessage {
+                            reason_code: MessageRejectionReasonCode::Unexpected,
                             rejected_message: msg.message_type() as u8,
                         }))
                         .await
@@ -81,27 +90,23 @@ pub async fn terminate<T>(
 #[cfg_attr(feature = "instrument", instrument(skip(transport, cancel_token)))]
 pub async fn next_with_timeout<T>(
     transport: &mut T,
-    timeout: u16,
-    cancel_token: &tokio_util::sync::CancellationToken,
-) -> Result<codec::Message, Error>
+    read_timeout: Duration,
+    cancel_token: &CancellationToken,
+) -> Result<Message, session::Error>
 where
-    T: futures::StreamExt<Item = Result<codec::Message, codec::Error>> + std::marker::Unpin,
+    T: StreamExt<Item = Result<Message, codec::Error>> + Unpin,
 {
-    // Read the next message with timeout
     tokio::select! {
-        r = tokio::time::timeout(
-            tokio::time::Duration::from_secs(timeout as u64),
-            transport.next(),
-        ) => match r {
+        r = timeout(read_timeout, transport.next()) => match r {
             Ok(Some(Ok(m))) => {
                 Ok(m)
             }
             Ok(Some(Err(e))) => {
                 Err(e.into())
             }
-            Ok(None) => Err(Error::PeerHangup),
-            Err(_) => Err(Error::PeerTimeout)
+            Ok(None) => Err(session::Error::PeerHangup),
+            Err(_) => Err(session::Error::PeerTimeout)
         },
-        _ = cancel_token.cancelled() => Err(Error::ShuttingDown)
+        _ = cancel_token.cancelled() => Err(session::Error::ShuttingDown)
     }
 }

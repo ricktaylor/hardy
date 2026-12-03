@@ -1,8 +1,10 @@
 //! [`Tcpclv4Builder`]: the fluent constructor for a [`Tcpclv4`].
 
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener};
-use std::sync::Arc;
+use std::{
+    net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener},
+    sync::Arc,
+};
 
 use tracing::{debug, warn};
 
@@ -155,7 +157,6 @@ impl Tcpclv4Builder {
     ///
     /// Returns an [`enum@Error`] when the TLS material fails to load, when a listener socket cannot be bound, or when listeners are combined with an identity-less required-TLS policy; a dial-only plaintext build cannot fail.
     pub fn build(self) -> Result<Tcpclv4> {
-        // Register metric descriptions with the global recorder
         otel_metrics::init();
 
         let tls = self.tls.map(TlsBuilder::build).transpose()?.map(Arc::new);

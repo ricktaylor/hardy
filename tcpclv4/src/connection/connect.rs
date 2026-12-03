@@ -1,27 +1,52 @@
-use std::net::SocketAddr;
+use core::{
+    fmt::{self, Debug, Formatter},
+    time::Duration,
+};
+use std::{net::SocketAddr, sync::Arc};
 
-use futures::Stream;
+use futures::{SinkExt, Stream, StreamExt};
+use hardy_async::TaskPool;
+use hardy_bpa::cla::ClaAddress;
+use hardy_bpv7::eid::NodeId;
+use rustls::pki_types::ServerName;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpStream,
     sync::{
         mpsc::{self, Receiver},
         oneshot,
     },
+    time::timeout,
+};
+use trace_err::*;
+#[cfg(feature = "instrument")]
+use tracing::instrument;
+use tracing::{debug, error};
+
+use crate::{
+    codec::{
+        self, Message, MessageCodec, MessageRejectMessage, MessageRejectionReasonCode,
+        SessionInitMessage, SessionTermReasonCode,
+    },
+    connection::{
+        Connection, Origin,
+        context::{ConnectionContext, negotiate_segment_mtu},
+    },
+    session::{Error, Ingest, Session},
+    tls::Tls,
+    transport::{next_with_timeout, terminate},
+    writer::create_writer,
 };
 
-use super::*;
-use crate::session::{Error, Ingest, Session};
-
 pub struct Connector {
-    pub tasks: Arc<hardy_async::TaskPool>,
-    pub ctx: context::ConnectionContext,
+    pub tasks: Arc<TaskPool>,
+    pub context: ConnectionContext,
 }
 
-impl std::fmt::Debug for Connector {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for Connector {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("Connector")
-            .field("ctx", &self.ctx)
+            .field("context", &self.context)
             .finish_non_exhaustive()
     }
 }
@@ -32,8 +57,8 @@ impl Connector {
         // Bound the connect itself: a silently dropped SYN otherwise hangs
         // for the OS connect timeout (minutes at Linux defaults), and the
         // dial-before-queueing preference makes that stall a forward
-        let mut stream = tokio::time::timeout(
-            self.ctx.contact_timeout_duration(),
+        let mut stream = timeout(
+            self.context.contact_timeout_duration(),
             TcpStream::connect(remote_addr),
         )
         .await
@@ -43,8 +68,8 @@ impl Connector {
         })?
         .inspect_err(|e| debug!("Failed to TCP connect to {remote_addr}: {e}"))?;
 
-        // Disable Nagle's algorithm to ensure timely delivery of small messages
-        // like XFER_ACK, KEEPALIVE, and SESS_TERM
+        // Small messages (XFER_ACK, KEEPALIVE, SESS_TERM) must not wait on
+        // Nagle's algorithm.
         stream
             .set_nodelay(true)
             .inspect_err(|e| debug!("Failed to set TCP_NODELAY: {e}"))
@@ -55,15 +80,15 @@ impl Connector {
             .trace_expect("Failed to get socket local address");
 
         stream
-            .write_all(&self.ctx.dialing_contact_header())
+            .write_all(&self.context.dialing_contact_header())
             .await
             .inspect_err(
                 |e| debug!(%local_addr, %remote_addr, "Failed to send contact header: {e}"),
             )?;
 
         let mut buffer = [0u8; 6];
-        tokio::time::timeout(
-            self.ctx.contact_timeout_duration(),
+        timeout(
+            self.context.contact_timeout_duration(),
             stream.read_exact(&mut buffer),
         )
         .await
@@ -89,11 +114,11 @@ impl Connector {
                 )?;
                 stream.shutdown().await?;
             } else {
-                transport::terminate(
-                    codec::MessageCodec::new_framed(stream),
-                    codec::SessionTermReasonCode::VersionMismatch,
-                    self.ctx.contact_timeout.get(),
-                    &self.ctx.task_cancel_token,
+                terminate(
+                    MessageCodec::new_framed(stream),
+                    SessionTermReasonCode::VersionMismatch,
+                    self.context.contact_timeout_duration(),
+                    &self.context.task_cancel_token,
                 )
                 .await;
             }
@@ -105,7 +130,7 @@ impl Connector {
         }
 
         if buffer[5] & 1 != 0 {
-            if let Some(tls_config) = self.ctx.tls.clone() {
+            if let Some(tls_config) = self.context.tls.clone() {
                 debug!(%local_addr, %remote_addr, "Initiating TLS handshake");
                 return self
                     .tls_handshake(stream, remote_addr, local_addr, tls_config)
@@ -115,13 +140,18 @@ impl Connector {
                     });
             }
             debug!(%local_addr, %remote_addr, "TLS requested by peer but no TLS configuration provided");
-        } else if self.ctx.tls.as_ref().is_some_and(|tls| tls.is_required()) {
+        } else if self
+            .context
+            .tls
+            .as_ref()
+            .is_some_and(|tls| tls.is_required())
+        {
             debug!(%local_addr, %remote_addr, "Peer does not support TLS, but TLS is required by configuration");
-            transport::terminate(
-                codec::MessageCodec::new_framed(stream),
-                codec::SessionTermReasonCode::ContactFailure,
-                self.ctx.contact_timeout.get(),
-                &self.ctx.task_cancel_token,
+            terminate(
+                MessageCodec::new_framed(stream),
+                SessionTermReasonCode::ContactFailure,
+                self.context.contact_timeout_duration(),
+                &self.context.task_cancel_token,
             )
             .await;
 
@@ -133,7 +163,7 @@ impl Connector {
             local_addr,
             remote_addr,
             None,
-            codec::MessageCodec::new_framed(stream),
+            MessageCodec::new_framed(stream),
         )
         .await
     }
@@ -144,22 +174,22 @@ impl Connector {
         stream: TcpStream,
         remote_addr: &SocketAddr,
         local_addr: SocketAddr,
-        tls_config: Arc<tls::Tls>,
+        tls_config: Arc<Tls>,
     ) -> Result<(), Error> {
         // Priority: configured name > localhost (loopback) > IP address
         let server_name = if let Some(configured_name) = tls_config.server_name() {
-            rustls::pki_types::ServerName::try_from(configured_name.to_string()).map_err(|e| {
+            ServerName::try_from(configured_name.to_string()).map_err(|e| {
                 error!("Invalid configured server name for TLS: {e}");
                 Error::InvalidProtocol
             })?
         } else if remote_addr.ip().is_loopback() {
-            rustls::pki_types::ServerName::try_from("localhost").map_err(|e| {
+            ServerName::try_from("localhost").map_err(|e| {
                 error!("Invalid server name for TLS: {e}");
                 Error::InvalidProtocol
             })?
         } else {
             // May fail if the certificate names a domain.
-            rustls::pki_types::ServerName::from(remote_addr.ip())
+            ServerName::from(remote_addr.ip())
         };
 
         let connector = tls_config.connector();
@@ -176,7 +206,7 @@ impl Connector {
             local_addr,
             remote_addr,
             None,
-            codec::MessageCodec::new_framed(tls_stream),
+            MessageCodec::new_framed(tls_stream),
         )
         .await
     }
@@ -190,20 +220,20 @@ impl Connector {
         mut transport: T,
     ) -> Result<(), Error>
     where
-        T: futures::StreamExt<Item = Result<codec::Message, codec::Error>>
-            + futures::SinkExt<codec::Message, Error = codec::Error>
-            + std::marker::Unpin
+        T: StreamExt<Item = Result<Message, codec::Error>>
+            + SinkExt<Message, Error = codec::Error>
+            + Unpin
             + Send
             + 'static,
     {
         debug!(%local_addr, %remote_addr, "Sending SESS_INIT");
 
         transport
-            .send(codec::Message::SessionInit(codec::SessionInitMessage {
-                keepalive_interval: self.ctx.keepalive_interval.get(),
-                segment_mru: self.ctx.segment_mru.get(),
-                transfer_mru: self.ctx.transfer_mru.get(),
-                node_id: self.ctx.first_node_id(),
+            .send(Message::SessionInit(SessionInitMessage {
+                keepalive_interval: self.context.keepalive_interval.get(),
+                segment_mru: self.context.segment_mru.get(),
+                transfer_mru: self.context.transfer_mru.get(),
+                node_id: self.context.first_node_id(),
                 ..Default::default()
             }))
             .await
@@ -214,22 +244,22 @@ impl Connector {
         debug!(%local_addr, %remote_addr, "Reading SESS_INIT");
 
         let peer_init = loop {
-            match transport::next_with_timeout(
+            match next_with_timeout(
                 &mut transport,
-                self.ctx.contact_timeout.get(),
-                &self.ctx.task_cancel_token,
+                self.context.contact_timeout_duration(),
+                &self.context.task_cancel_token,
             )
             .await
             .inspect_err(
                 |e| debug!(%local_addr, %remote_addr, "Failed to receive SESS_INIT message: {e:?}"),
             )? {
-                codec::Message::SessionInit(init) => break init,
+                Message::SessionInit(init) => break init,
                 msg => {
                     debug!(%local_addr, %remote_addr, "Unexpected message while waiting for SESS_INIT: {msg:?}");
 
                     transport
-                        .send(codec::Message::Reject(codec::MessageRejectMessage {
-                            reason_code: codec::MessageRejectionReasonCode::Unexpected,
+                        .send(Message::Reject(MessageRejectMessage {
+                            reason_code: MessageRejectionReasonCode::Unexpected,
                             rejected_message: msg.message_type() as u8,
                         }))
                         .await
@@ -245,7 +275,7 @@ impl Connector {
         // RFC 9174 Section 4.7: the negotiated keepalive is the minimum of
         // the two SESS_INIT values.
         let keepalive_interval = self
-            .ctx
+            .context
             .keepalive_interval
             .negotiate(peer_init.keepalive_interval)
             .get();
@@ -254,11 +284,11 @@ impl Connector {
             if i.flags.critical {
                 // No extension is supported, so a critical one ends the
                 // session.
-                transport::terminate(
+                terminate(
                     transport,
-                    codec::SessionTermReasonCode::ContactFailure,
-                    keepalive_interval * 2,
-                    &self.ctx.task_cancel_token,
+                    SessionTermReasonCode::ContactFailure,
+                    Duration::from_secs(u64::from(keepalive_interval) * 2),
+                    &self.context.task_cancel_token,
                 )
                 .await;
                 return Err(Error::InvalidProtocol);
@@ -267,30 +297,29 @@ impl Connector {
 
         let (tx, rx) = mpsc::channel(1);
         let peer_node = peer_init.node_id.clone();
-        let peer_addr = Some(hardy_bpa::cla::ClaAddress::Tcp(*remote_addr));
-        let cancel_token = self.ctx.session_cancel_token.clone();
-        let keepalive_duration =
-            context::ConnectionContext::keepalive_as_duration(keepalive_interval);
+        let peer_addr = Some(ClaAddress::Tcp(*remote_addr));
+        let cancel_token = self.context.session_cancel_token.clone();
+        let keepalive_duration = ConnectionContext::keepalive_as_duration(keepalive_interval);
 
         // The transport is split so the writer task can send keepalives while
         // `dispatch()` blocks the session loop.
         let (transport_writer, transport_reader) = transport.split();
 
         let (writer_handle, writer_task) =
-            writer::create_writer(transport_writer, keepalive_duration, cancel_token.clone());
+            create_writer(transport_writer, keepalive_duration, cancel_token.clone());
 
-        let (session, ingest_rx) = session::Session::new(
+        let (session, ingest_rx) = Session::new(
             transport_reader,
             writer_handle,
-            self.ctx.sink.clone(),
+            self.context.sink.clone(),
             peer_node,
             peer_addr,
             keepalive_duration,
-            context::negotiate_segment_mtu(segment_mtu, peer_init.segment_mru),
+            negotiate_segment_mtu(segment_mtu, peer_init.segment_mru),
             // Clamped in the u64 domain to the allocator's addressable
             // bound, not usize::MAX, so the session's accumulation guard
             // stays satisfiable.
-            usize::try_from(self.ctx.transfer_mru.get().min(isize::MAX as u64))
+            usize::try_from(self.context.transfer_mru.get().min(isize::MAX as u64))
                 .expect("clamped into the addressable range"),
             rx,
             cancel_token,
@@ -329,10 +358,10 @@ impl Connector {
         node_id: Option<NodeId>,
     ) -> Result<(), Error>
     where
-        R: Stream<Item = Result<codec::Message, codec::Error>> + Unpin + Send + 'static,
+        R: Stream<Item = Result<Message, codec::Error>> + Unpin + Send + 'static,
     {
-        let registry = self.ctx.registry.clone();
-        let sink = self.ctx.sink.clone();
+        let registry = self.context.registry.clone();
+        let sink = self.context.sink.clone();
         let local_addr = connection.local_addr;
         let (registered_tx, registered_rx) = oneshot::channel();
 

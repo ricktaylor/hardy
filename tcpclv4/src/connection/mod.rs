@@ -1,11 +1,8 @@
-pub mod connect;
-pub mod context;
-pub mod listen;
-
-use core::{num::NonZeroUsize, pin::pin};
 use std::{
     collections::{HashMap, hash_map::Entry},
     net::SocketAddr,
+    num::NonZeroUsize,
+    pin::pin,
     slice::from_ref,
     sync::{Arc, Mutex},
 };
@@ -14,6 +11,7 @@ use hardy_bpa::{
     Bytes,
     cla::{ClaAddress, Sink, TransferOutcome},
 };
+use hardy_bpv7::eid::NodeId;
 use rand::seq::IteratorRandom as _;
 // The crate uses tokio directly as its network runtime. Its `Mutex` is held
 // across `.await`, and is aliased beside std's.
@@ -21,8 +19,14 @@ use tokio::{
     sync::{Mutex as TokioMutex, Notify, Semaphore, mpsc, oneshot},
     task::yield_now,
 };
+use trace_err::*;
+#[cfg(feature = "instrument")]
+use tracing::instrument;
+use tracing::{debug, info, warn};
 
-use super::*;
+pub mod connect;
+pub mod context;
+pub mod listen;
 
 /// A pool's address can be dialled only once a dialled session has reached
 /// it: an accepted session's address is the peer's source port, which
@@ -614,6 +618,7 @@ mod tests {
         stream::Receiver,
     };
     use hardy_bpv7::{bundle::Id, eid::IpnNodeId};
+    use tokio::spawn;
     use tokio::{
         sync::TryAcquireError,
         time::{Duration, timeout},
@@ -803,7 +808,7 @@ mod tests {
     }
 
     fn serve_completed(mut rx: ConnectionRx) {
-        tokio::spawn(async move {
+        spawn(async move {
             while let Some((_bundle, result)) = rx.recv().await {
                 _ = result.send(TransferOutcome::Completed);
             }

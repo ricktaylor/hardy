@@ -2,9 +2,9 @@
 //! directory names it, so certificate problems stay attributable to the
 //! exact path that caused them.
 
-use std::path::PathBuf;
+use std::{io, path::PathBuf};
 
-use rustls::pki_types::pem;
+use rustls::{pki_types::pem, server::VerifierBuilderError};
 use thiserror::Error;
 
 /// Shorthand for results whose error is [`enum@Error`].
@@ -15,7 +15,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Error, Debug)]
 pub enum Error {
     /// Reading or parsing the certificate PEM file failed.
-    #[error("Failed to load certificate from '{}': {source}", .path.display())]
+    #[error("failed to load certificate from '{}': {source}", .path.display())]
     LoadCertificate {
         path: PathBuf,
         #[source]
@@ -23,7 +23,7 @@ pub enum Error {
     },
 
     /// Reading or parsing the private key PEM file failed.
-    #[error("Failed to load private key from '{}': {source}", .path.display())]
+    #[error("failed to load private key from '{}': {source}", .path.display())]
     LoadPrivateKey {
         path: PathBuf,
         #[source]
@@ -31,7 +31,7 @@ pub enum Error {
     },
 
     /// rustls rejected the certificate/private-key pair for the server role.
-    #[error("Failed to build the server configuration for '{}': {source}", .path.display())]
+    #[error("failed to build the server configuration for '{}': {source}", .path.display())]
     BuildServerConfig {
         path: PathBuf,
         #[source]
@@ -39,7 +39,7 @@ pub enum Error {
     },
 
     /// rustls rejected the certificate/private-key pair for the client role.
-    #[error("Failed to build the client configuration for '{}': {source}", .path.display())]
+    #[error("failed to build the client configuration for '{}': {source}", .path.display())]
     BuildClientConfig {
         path: PathBuf,
         #[source]
@@ -47,11 +47,11 @@ pub enum Error {
     },
 
     /// Building the client-certificate verifier from the trust anchors failed.
-    #[error("Failed to build the client-certificate verifier from '{}': {source}", .path.display())]
+    #[error("failed to build the client-certificate verifier from '{}': {source}", .path.display())]
     BuildClientVerifier {
         path: PathBuf,
         #[source]
-        source: rustls::server::VerifierBuilderError,
+        source: VerifierBuilderError,
     },
 
     /// No trust anchor was chained before building.
@@ -71,15 +71,15 @@ pub enum Error {
     ClientAuthWithoutAnchors,
 
     /// Enumerating the CA certificate directory or one of its entries failed.
-    #[error("Failed to read CA certificate directory '{}': {source}", .path.display())]
+    #[error("failed to read CA certificate directory '{}': {source}", .path.display())]
     ReadCaCerts {
         path: PathBuf,
         #[source]
-        source: std::io::Error,
+        source: io::Error,
     },
 
     /// The trust store rejected a parsed CA certificate.
-    #[error("Failed to add CA certificate from '{}' to the trust store: {source}", .path.display())]
+    #[error("failed to add CA certificate from '{}' to the trust store: {source}", .path.display())]
     AddTrustAnchor {
         path: PathBuf,
         #[source]
@@ -87,14 +87,14 @@ pub enum Error {
     },
 
     /// The configured CA certificate directory does not exist.
-    #[error("CA certificate directory '{}' does not exist", .path.display())]
+    #[error("no CA certificate directory at '{}'", .path.display())]
     CaCertsMissing { path: PathBuf },
 
     /// The configured CA certificate path is not a directory.
-    #[error("CA certificate path '{}' must be a directory, not a file", .path.display())]
+    #[error("the CA certificate path '{}' is a file, not a directory", .path.display())]
     CaCertsNotADirectory { path: PathBuf },
 
     /// The CA certificate directory contained no loadable certificates.
-    #[error("No certificates found in CA certificate directory '{}'", .path.display())]
+    #[error("no certificates found in CA certificate directory '{}'", .path.display())]
     CaCertsEmpty { path: PathBuf },
 }

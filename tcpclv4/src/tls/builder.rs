@@ -1,6 +1,5 @@
 // Construction of [`Tls`]: certificate and key loading via rustls's own
 // PEM API and CA-directory scanning.
-
 use std::{
     fs,
     path::{Path, PathBuf},

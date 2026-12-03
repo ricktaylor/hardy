@@ -1,36 +1,37 @@
-/*!
-TCPCLv4 Convergence Layer Adapter for the Bundle Protocol.
+//! TCPCLv4 Convergence Layer Adapter for the Bundle Protocol.
+//!
+//! This crate implements the TCP Convergence-Layer Protocol Version 4 (TCPCLv4)
+//! as defined in [RFC 9174](https://www.rfc-editor.org/rfc/rfc9174). It provides
+//! a [`Tcpclv4`] CLA that registers with the BPA to send and receive bundles
+//! over TCP connections, with optional TLS encryption.
+//!
+//! # Key types
+//!
+//! - [`Tcpclv4`] — the convergence layer adapter, created via
+//!   [`Tcpclv4::builder`] and registered with a BPA instance through
+//!   `hardy_bpa`'s CLA registration.
+//! - [`builder::Tcpclv4Builder`] — the fluent constructor; every setting has a
+//!   default documented on its method.
+//! - [`tls::Tls`] — TLS material (trust anchor, node identity, mutual-TLS
+//!   policy), chained from [`tls::Tls::builder`] and loaded by
+//!   [`builder::Tcpclv4Builder::build`].
+//! - [`config::Config`] — the builder inputs as plain data, for
+//!   configuration files; converts with `Tcpclv4::try_from`.
+//! - [`enum@Error`] — the generic error for everything TCPCLv4: assembling
+//!   and registering the entity, with each sub-concept's error wrapped as a
+//!   variant (`Tls`, `Session`).
+//!
+//! # Feature flags
+//!
+//! - `instrument` — adds `tracing` spans to the async internals.
+//! - `serde` — adds `Serialize`/`Deserialize` impls to [`config::Config`]
+//!   (the strict kebab-case schema the Hardy servers read),
+//!   [`tls::ClientAuth`], and the invariant newtypes ([`ContactTimeout`],
+//!   [`KeepaliveInterval`]), so invalid values are rejected at
+//!   deserialization.
 
-This crate implements the TCP Convergence-Layer Protocol Version 4 (TCPCLv4)
-as defined in [RFC 9174](https://www.rfc-editor.org/rfc/rfc9174). It provides
-a [`Tcpclv4`] CLA that registers with the BPA to send and receive bundles
-over TCP connections, with optional TLS encryption.
-
-# Key types
-
-- [`Tcpclv4`] — the convergence layer adapter, created via
-  [`Tcpclv4::builder`] and registered with a BPA instance through
-  `hardy_bpa`'s CLA registration.
-- [`builder::Tcpclv4Builder`] — the fluent constructor; every setting has a
-  default documented on its method.
-- [`tls::Tls`] — TLS material (trust anchor, node identity, mutual-TLS
-  policy), chained from [`tls::Tls::builder`] and loaded by
-  [`builder::Tcpclv4Builder::build`].
-- [`config::Config`] — the builder inputs as plain data, for
-  configuration files; converts with `Tcpclv4::try_from`.
-- [`enum@Error`] — the generic error for everything TCPCLv4: assembling
-  and registering the entity, with each sub-concept's error wrapped as a
-  variant (`Tls`, `Session`).
-
-# Feature flags
-
-- `instrument` — adds `tracing` spans to the async internals.
-- `serde` — adds `Serialize`/`Deserialize` impls to [`config::Config`]
-  (the strict kebab-case schema the Hardy servers read),
-  [`tls::ClientAuth`], and the invariant newtypes ([`ContactTimeout`],
-  [`KeepaliveInterval`]), so invalid values are rejected at
-  deserialization.
-*/
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 mod codec;
 mod connection;
@@ -47,17 +48,6 @@ pub mod tls;
 
 pub use self::error::Error;
 pub use self::tcpclv4::Tcpclv4;
-
-use core::num::NonZeroU64;
-use hardy_async::sync::spin::Once;
-use hardy_bpv7::eid::NodeId;
-use std::net::SocketAddr;
-use std::sync::Arc;
-use trace_err::*;
-use tracing::{debug, error, info, warn};
-
-#[cfg(feature = "instrument")]
-use tracing::instrument;
 
 /// Seconds to wait for a peer's contact header, bounded so that a value
 /// outside RFC 9174 Section 4.2's recommendation (at most 60 seconds, and
@@ -86,22 +76,22 @@ impl ContactTimeout {
 }
 
 #[cfg(feature = "serde")]
-impl serde::Serialize for ContactTimeout {
+impl Serialize for ContactTimeout {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
-        S: serde::Serializer,
+        S: Serializer,
     {
         self.get().serialize(serializer)
     }
 }
 
 #[cfg(feature = "serde")]
-impl<'de> serde::Deserialize<'de> for ContactTimeout {
+impl<'de> Deserialize<'de> for ContactTimeout {
     /// Deserializes from whole seconds, rejecting values the type cannot
     /// carry, so an invalid timeout fails at parse.
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
-        D: serde::Deserializer<'de>,
+        D: Deserializer<'de>,
     {
         let seconds = u16::deserialize(deserializer)?;
         ContactTimeout::new(seconds).ok_or_else(|| {
@@ -148,22 +138,22 @@ impl KeepaliveInterval {
 }
 
 #[cfg(feature = "serde")]
-impl serde::Serialize for KeepaliveInterval {
+impl Serialize for KeepaliveInterval {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
-        S: serde::Serializer,
+        S: Serializer,
     {
         self.get().serialize(serializer)
     }
 }
 
 #[cfg(feature = "serde")]
-impl<'de> serde::Deserialize<'de> for KeepaliveInterval {
+impl<'de> Deserialize<'de> for KeepaliveInterval {
     /// Deserializes from whole seconds; every value is valid, with `0` as
     /// the wire's disabled encoding.
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
-        D: serde::Deserializer<'de>,
+        D: Deserializer<'de>,
     {
         Ok(KeepaliveInterval::new(u16::deserialize(deserializer)?))
     }
