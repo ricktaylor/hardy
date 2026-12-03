@@ -37,9 +37,9 @@ All 9 current Low-Level Requirements 3.1.1 to 3.1.10 derived from REQ-3 are **ve
 
 Each test exercises bidirectional bundle transfer: contact header exchange, SESS_INIT negotiation, XFER_SEGMENT/XFER_ACK data transfer, and session teardown. See [`PLAN-INTEROP-01`](../../tests/interop/docs/test_plan.md) for details.
 
-### Unit Tests (66 tests)
+### Unit Tests (77 tests)
 
-The crate has 66 unit tests in `src/` and 15 integration tests in `tests/config.rs`. The table maps the tests for the planned UT-TCP scenarios. The rest cover session pooling, the connection registry and its adjacencies, TLS material, the builder, and the entity's dial path, none of which the plan lists as a scenario.
+The crate has 77 unit tests in `src/` and 15 integration tests in `tests/config.rs`. The table maps the tests for the planned UT-TCP scenarios. The rest cover session pooling, the connection registry and its adjacencies, TLS material, the builder, and the entity's dial path, none of which the plan lists as a scenario.
 
 | Test ID | File | Tests | Scope |
 | :--- | :--- | :--- | :--- |
@@ -48,6 +48,13 @@ The crate has 66 unit tests in `src/` and 15 integration tests in `tests/config.
 | UT-TCP-03 | `session.rs` | 6 | Keepalive negotiation (local/peer min), segment MRU negotiation, disabled cases |
 | UT-TCP-04 | `session.rs` | 5 | Fragment logic: single segment, exact MTU, 10-segment split, remainder, START/END flags |
 | UT-TCP-05 | `codec.rs` | 3 | Reason code round-trip (SESS_TERM, XFER_REFUSE), unassigned/private ranges |
+| UT-TCP-06 | `connection/mod.rs` | 1 | Adjacency log lines: withheld pools, a handover, an unreachable node |
+| UT-TCP-07 | `connection/mod.rs` | 1 | Handover round trip: an accepted pool withheld by a dialled pool is advertised again |
+| UT-TCP-08 | `connection/mod.rs` | 1 | Registration at another address waits for a teardown in flight |
+| UT-TCP-09 | `connection/mod.rs` | 1 | A session busy with a transfer counts until it unregisters |
+| UT-TCP-10 | `connection/mod.rs` | 2 | Transfer permits bounded per peer, and evicted with the peer's last session |
+| UT-TCP-11 | `connection/mod.rs` | 1 | Accepted sessions never make a pool dialable |
+| UT-TCP-12 | `tcpclv4.rs` | 1 | `transmit` never dials an address only accepted sessions reached |
 
 ### Fuzz Tests
 
@@ -56,13 +63,13 @@ The crate has 66 unit tests in `src/` and 15 integration tests in `tests/config.
 | Passive (listener) | `fuzz_targets/passive.rs` | Implemented |
 | Active (connector) | `fuzz_targets/active.rs` | Implemented |
 
-**Totals:** 4 interop test suites, 66 unit tests, 15 integration tests, 2 fuzz targets.
+**Totals:** 4 interop test suites, 77 unit tests, 15 integration tests, 2 fuzz targets.
 
 ## 3. Coverage vs Plan
 
-### 3.1 Section 4 — Component Tests (TCP-01 to TCP-10)
+### 3.1 Section 4 — Component Tests (TCP-01 to TCP-13)
 
-All 10 scenarios are covered by interop testing (9) or fuzz testing (1). No dedicated component test harness is required.
+TCP-01 to TCP-10 are covered by interop testing (9) or fuzz testing (1), and TCP-12 and TCP-13 by unit tests over loopback. No dedicated component test harness is required.
 
 | Test ID | Scenario | LLR | Covered By |
 | :--- | :--- | :--- | :--- |
@@ -76,8 +83,10 @@ All 10 scenarios are covered by interop testing (9) or fuzz testing (1). No dedi
 | TCP-08 | Protocol Error | — | Fuzz (adversarial byte streams) |
 | TCP-09 | TLS Entity ID | 3.1.9 | Interop (TLS peers) |
 | TCP-10 | Session Extensions | 3.1.6 | Interop (passively exercised) |
+| TCP-12 | Dial Attempts | 3.1.1 | Unit (`tcpclv4::connect_gives_up_after_five_attempts`) |
+| TCP-13 | IPv6 Listening | 3.1.1 | Unit (`tcpclv4::a_session_runs_over_ipv6_loopback`), skipped where the host has no IPv6 loopback |
 
-### 3.2 Section 5 — Unit Tests (UT-TCP-01 to UT-TCP-05)
+### 3.2 Section 5 — Unit Tests (UT-TCP-01 to UT-TCP-12)
 
 | Test ID | Scenario | Source | Status |
 | :--- | :--- | :--- | :--- |
@@ -86,6 +95,13 @@ All 10 scenarios are covered by interop testing (9) or fuzz testing (1). No dedi
 | UT-TCP-03 | Parameter Negotiation | `src/session.rs` | **Complete** (6 tests) |
 | UT-TCP-04 | Fragment Logic | `src/session.rs` | **Complete** (5 tests) |
 | UT-TCP-05 | Reason Codes | `src/codec.rs` | **Complete** (3 tests) |
+| UT-TCP-06 | Adjacency Logging | `src/connection/mod.rs` | **Complete** (`connection::adjacency_changes_are_logged`) |
+| UT-TCP-07 | Handover Round Trip | `src/connection/mod.rs` | **Complete** (`connection::a_withheld_accepted_pool_is_advertised_again_when_the_dialled_pool_goes`) |
+| UT-TCP-08 | Registry-wide Membership Lock | `src/connection/mod.rs` | **Complete** (`connection::registration_at_another_address_waits_for_a_teardown_in_flight`) |
+| UT-TCP-09 | Busy Session Accounting | `src/connection/mod.rs` | **Complete** (`connection::a_session_busy_with_a_transfer_counts_until_it_unregisters`) |
+| UT-TCP-10 | Per-peer Transfer Permits | `src/connection/mod.rs` | **Complete** (`connection::transfer_permits_are_bounded_per_peer`, `connection::a_peers_transfer_permits_go_with_its_last_session`) |
+| UT-TCP-11 | Accepted Pools Stay Undialable | `src/connection/mod.rs` | **Complete** (`connection::accepted_sessions_never_make_a_pool_dialable`) |
+| UT-TCP-12 | No Dial to an Accepted Pool's Address | `src/tcpclv4.rs` | **Complete** (`tcpclv4::transmit_never_dials_an_address_only_accepted_sessions_reached`) |
 
 The `config::Config` conversion and schema are covered by `tests/config.rs` (15 tests): each field that can fail reaches the builder (listener bind, trust anchor, CA directory, identity, client auth, required TLS without an identity, the transfer MRU as the declared receive limit); the builder mapping touches no file until `build()`; and, under the `serde` feature, the schema rules the library owns — kebab-case keys parsing into the exact value, a serialized config parsing back to itself, `keepalive-interval: null` refused, a lone identity half refused, out-of-range scalars refused, and unknown keys refused at every level.
 
@@ -158,4 +174,4 @@ Both targets achieve similar coverage (~48%) as they now exercise the full sessi
 
 ## 7. Conclusion
 
-The TCPCLv4 crate has 66 unit tests, 15 integration tests, 4 interop test suites, and 2 fuzz targets. All 10 component scenarios (TCP-01..10) are covered: 9 by interop testing against 4 independent implementations, and TCP-08 (protocol error handling) by adversarial fuzz testing. 4 of 5 unit test scenarios are implemented; UT-TCP-02 (contact header validation) is covered by interop and fuzz as the validation is inline in the connection code. All 10 LLRs (3.1.1 through 3.1.10) are verified as Pass. The only remaining gap is the scaling tests (Full Activity scope).
+The TCPCLv4 crate has 77 unit tests, 15 integration tests, 4 interop test suites, and 2 fuzz targets. The component scenarios TCP-01..10 are covered: 9 by interop testing against 4 independent implementations, and TCP-08 (protocol error handling) by adversarial fuzz testing; TCP-12 and TCP-13 are covered by unit tests. 11 of 12 unit test scenarios are implemented; UT-TCP-02 (contact header validation) is covered by interop and fuzz as the validation is inline in the connection code. All 10 LLRs (3.1.1 through 3.1.10) are verified as Pass. The only remaining gap is the scaling tests (Full Activity scope).
