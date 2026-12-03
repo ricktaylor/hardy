@@ -86,6 +86,7 @@ Persistence across restart (META-05) is explicitly tested — the harness insert
 | **SQL-45** | **Expiry poll over a record with no status code** | `storage.rs` | 1. Insert a waiting record and set its status code to NULL.<br>2. Poll for expiry. | The poll fails with an error naming the record, having sent nothing: its status filter is `IS NOT`, which a NULL satisfies, so the record is not passed over. |
 | **SQL-46** | **A failure to mark the records** | `storage.rs` | 1. Insert a record.<br>2. Drop the `unconfirmed_bundles` table.<br>3. Start recovery. | `start_recovery` returns SQLite's error, naming the missing table. |
 | **SQL-47** | **Opening a store behind this build** | `storage.rs` | 1. Open a new store.<br>2. Remove its newest migration record.<br>3. Open it again without upgrading. | `SqliteStorage::new` returns `Error::Migration(MigrationError::UpdateRequired)`, whose text names `--upgrade-store`. |
+| **SQL-48** | **Arrival time stored in UTC** | `storage.rs` | 1. Insert two waiting records, the earlier with an arrival time whose offset puts its local clock reading after the later one's.<br>2. Poll waiting. | The records come back in arrival order. |
 
 ## 5. Execution
 

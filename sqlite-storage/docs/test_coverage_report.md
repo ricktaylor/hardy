@@ -28,7 +28,7 @@ All 17 pass. No failures or skips.
 
 ### Backend-specific tests (`migrate.rs`, `storage.rs`, `writer.rs`, `reader_pool.rs`, `checkpoint.rs`, `wal.rs`, `retry.rs`, `thread.rs`)
 
-75 unit tests. 67 cover the 47 planned scenarios (SQL-01..47); the other 8 pin the status encoding and the queue-poll query plans, which the plan does not list as scenarios.
+76 unit tests. 68 cover the 48 planned scenarios (SQL-01..48); the other 8 pin the status encoding and the queue-poll query plans, which the plan does not list as scenarios.
 
 | Test Function | Plan Ref | Scope |
 | :--- | :--- | :--- |
@@ -99,6 +99,7 @@ All 17 pass. No failures or skips.
 | `poll_expiry_fails_at_a_record_with_no_status_code` | SQL-45 | The expiry poll meets a record with no status code, which `IS NOT` lets through, and fails |
 | `start_recovery_returns_a_failure_to_mark` | SQL-46 | A failure to mark the records comes back from `start_recovery` as SQLite's error |
 | `opening_a_store_behind_this_build_returns_the_refusal` | SQL-47 | Opening a store behind this build without upgrading returns the refusal, with the remedy in its text |
+| `received_at_is_stored_in_utc` | SQL-48 | Arrival times are stored in UTC, so the waiting queue is in arrival order whatever offset they carried |
 | `test_journal_mode_is_wal` | — | The database is in WAL mode |
 | `test_forward_ack_pending_roundtrip_and_reset` | — | `ForwardAckPending` round trip and peer reset |
 | `test_swap_status_is_conditional` | — | `swap_status` applies only from the expected status |
@@ -117,8 +118,8 @@ Coverage is measured against [`PLAN-SQLITE-01`](test_plan.md) (backend-specific)
 | `PLAN-STORE-01` Suite A (META-01..04, 15, 17) | CRUD & tombstone semantics | 6 | 6 | Complete |
 | `PLAN-STORE-01` Suite B (META-06..10, 14) | Polling & ordering | 6 | 6 | Complete |
 | `PLAN-STORE-01` Suite C (META-05, 11..13, 16) | State transitions & bulk ops | 5 | 5 | Complete |
-| `PLAN-SQLITE-01` §4 (SQL-01..47) | Backend-specific | 47 | 47 | Complete (67 tests) |
-| **Total** | | **64** | **64** | **100%** |
+| `PLAN-SQLITE-01` §4 (SQL-01..48) | Backend-specific | 48 | 48 | Complete (68 tests) |
+| **Total** | | **65** | **65** | **100%** |
 
 ## 4. Line Coverage
 
@@ -134,8 +135,8 @@ lcov --summary lcov.info
   functions..: 83.1% (374 of 450 functions)
 ```
 
-The 75 unit tests exercise the writer thread, the checkpoint thread, the readers, migrations, the status encoding and the trait methods that have backend-specific tests. The lines left uncovered are mostly `MetadataStorage` methods exercised only by the generic storage harness (17 tests), which runs in a separate crate and is not captured by `llvm-cov`. The function-coverage figure varies with monomorphisation counting; line coverage is the reliable signal.
+The 76 unit tests exercise the writer thread, the checkpoint thread, the readers, migrations, the status encoding and the trait methods that have backend-specific tests. The lines left uncovered are mostly `MetadataStorage` methods exercised only by the generic storage harness (17 tests), which runs in a separate crate and is not captured by `llvm-cov`. The function-coverage figure varies with monomorphisation counting; line coverage is the reliable signal.
 
 ## 5. Conclusion
 
-92 tests (17 integration + 75 unit) verify both the `MetadataStorage` trait contract and all backend-specific scenarios (100% of planned scenarios). All trait-level operations pass: CRUD, polling with FIFO ordering, exact-match filtering, peer queue reset, recovery protocol, and fragment handling. Backend-specific tests cover migration logic, tamper detection and the upgrade of an existing store; concurrent writer safety; batched-write isolation, commit failure, a batch that loses its transaction, and the retry of a failure that may clear; the abort when a store thread panics or a checkpoint fails; query-only readers; background checkpoints and the WAL's restart and size limit; the live-row indexes; corrupt data resilience; configuration; waiting queue cache correctness; an unconfirmed sweep and a waiting poll that reach the records behind a page tombstoned since it was marked or queued, and a waiting poll that drops a record no longer waiting; a record that cannot be read failing every call that meets it, with the store left as it was; and the upgrade of a v0.2.0 store, and the refusal of a store with a foreign schema history.
+93 tests (17 integration + 76 unit) verify both the `MetadataStorage` trait contract and all backend-specific scenarios (100% of planned scenarios). All trait-level operations pass: CRUD, polling with FIFO ordering, exact-match filtering, peer queue reset, recovery protocol, and fragment handling. Backend-specific tests cover migration logic, tamper detection and the upgrade of an existing store; concurrent writer safety; batched-write isolation, commit failure, a batch that loses its transaction, and the retry of a failure that may clear; the abort when a store thread panics or a checkpoint fails; query-only readers; background checkpoints and the WAL's restart and size limit; the live-row indexes; corrupt data resilience; configuration; waiting queue cache correctness; an unconfirmed sweep and a waiting poll that reach the records behind a page tombstoned since it was marked or queued, and a waiting poll that drops a record no longer waiting; a record that cannot be read failing every call that meets it, with the store left as it was; the upgrade of a v0.2.0 store, and the refusal of a store with a foreign schema history; and the storage of arrival times in UTC.

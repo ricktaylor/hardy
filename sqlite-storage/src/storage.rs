@@ -477,11 +477,10 @@ impl MetadataStorage for SqliteStorage {
 
     #[cfg_attr(feature = "instrument", instrument(skip_all,fields(bundle.id = %bundle.id())))]
     async fn insert(&self, bundle: &Bundle) -> storage::Result<bool> {
-        // Normalized to UTC so the TEXT `expiry` column's lexicographic
-        // order is chronological — rusqlite stores the value's own offset,
-        // and `poll_expiry`'s keyset cursor depends on a uniform one.
+        // Normalized to UTC: rusqlite stores the offset, and the TEXT columns
+        // sort lexicographically.
         let expiry = bundle.expiry().to_offset(UtcOffset::UTC);
-        let received_at = bundle.metadata.received_at();
+        let received_at = bundle.metadata.received_at().to_offset(UtcOffset::UTC);
         let (status_code, status_param1, status_param2, status_param3) =
             from_status(&bundle.status);
         let id = to_vec(bundle.id())?;
@@ -916,7 +915,7 @@ mod tests {
     use rusqlite::{Connection, ErrorCode};
     use serde_json::to_vec;
     // Aliased beside std's `Duration`, which the timeouts take.
-    use time::{Duration as TimeDuration, OffsetDateTime};
+    use time::{Duration as TimeDuration, OffsetDateTime, UtcOffset};
     use tokio::time::timeout;
 
     use super::{
@@ -1420,6 +1419,39 @@ mod tests {
         );
         assert!(sink.into_inner().is_empty());
         assert_eq!(live_and_marked(dir.path()), (1, 0));
+    }
+
+    // Arrival order survives a non-UTC offset on `received_at`.
+    #[tokio::test]
+    async fn received_at_is_stored_in_utc() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage =
+            SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
+                .unwrap();
+
+        // As text, `earlier`'s local time (+02:00) sorts after `later`'s.
+        let later = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let earlier =
+            (later - TimeDuration::hours(1)).to_offset(UtcOffset::from_hms(2, 0, 0).unwrap());
+        let mut first = make_bundle(1);
+        first.status = BundleStatus::Waiting;
+        first.metadata = BundleMetadata::new(earlier, Origin::Originated);
+        let mut second = make_bundle(2);
+        second.status = BundleStatus::Waiting;
+        second.metadata = BundleMetadata::new(later, Origin::Originated);
+
+        // Inserted out of order.
+        assert!(storage.insert(&second).await.unwrap());
+        assert!(storage.insert(&first).await.unwrap());
+
+        let sink = VecSink::new();
+        within_timeout(storage.poll_waiting(&sink)).await.unwrap();
+        let polled: Vec<_> = sink
+            .into_inner()
+            .iter()
+            .map(|bundle| bundle.id().to_string())
+            .collect();
+        assert_eq!(polled, [first.id().to_string(), second.id().to_string()]);
     }
 
     // SQL-06: Waiting queue is invalidated when bundle status changes.
