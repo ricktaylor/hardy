@@ -186,9 +186,8 @@ impl Dispatcher {
         self.max_bundle_size.unwrap_or(ADDRESSABLE_CAP).get()
     }
 
-    // TODO: interim seam; the streaming pipeline derives the whole-bundle
-    // length in the u64 domain and spools payloads to storage, removing this
-    // usize-domain bound entirely (see docs/streaming_pipeline_design.md).
+    // TODO(TODO.md "The in-memory bundle size bound is an interim seam").
+
     fn max_bundle_size_mem(&self) -> usize {
         usize::try_from(self.max_bundle_size_wire())
             .trace_expect("cap clamped to the addressable bound at construction")

@@ -81,9 +81,8 @@ impl Dispatcher {
             ServiceImpl::Application(application) => {
                 let mut payload = match self.decrypt_payload(data) {
                     Err(Bpv7Error::InvalidBPSec(BpsecError::NoKey)) => {
-                        // TODO: the payload cannot be decrypted; parking for
-                        // the next registration, which may bring usable keys,
-                        // is a stopgap.
+                        // TODO(TODO.md "An undecryptable payload has no
+                        // policy"): the park is a stopgap.
                         debug!("Failed to decrypt payload: No valid keys");
                         return OfferOutcome::Parked(
                             bundle,
@@ -95,9 +94,9 @@ impl Dispatcher {
                     }
                     Err(e) => {
                         debug!(error = %e, "Received an invalid payload");
-                        // TODO: wrap the damaged bundle in a "Junk Bundle
-                        // Payload" and forward it to a 'lost+found' endpoint
-                        // instead of dropping it.
+                        // TODO(TODO.md "An undecryptable payload has no
+                        // policy"): the drop is a stopgap.
+
                         return OfferOutcome::Dropped(
                             bundle,
                             Some(ReasonCode::BlockUnintelligible),

@@ -127,3 +127,19 @@ Items the external reviews of the filter subsystem (2026-09-30, and its 2026-10-
 **No block-count cap.** The in-memory `Block` map costs ~774 B per wire block, so 262,146 tiny extension blocks in a 3.8 MB bundle take ~53× the wire size in heap before any filter runs, and the work, though linear, is synchronous (2.5 s measured, inside an async task with no yield point). Each editing Rewriter adds a full wire-form copy per attempt — a factor streamed egress shrinks to the header region (`streaming_pipeline_design.md` Phase B). A configurable maximum block count at the pre-drain gate, beside `max_bundle_size` and the RFC 9171 gates, would cap both; whether a cap conflicts with any conformance requirement is unchecked.
 
 **The post-registration poll can re-attempt a fresh park.** `register_service` spawns `poll_service_waiting` asynchronously; landing after a bundle parks `WaitingForService`, it re-dispatches the bundle at once — one redundant attempt (failing the same way if the failure is deterministic), and a non-determinism tests must synchronise around (`bpa/tests/filter_dispositions.rs` waits on the park swap itself). The RIB's Waiting poller skips stale wakes since `Rib::request_poll`; the service poll has no equivalent.
+
+## Dispatcher and ClaRegistry reference each other
+
+The registry holds the dispatcher, and the dispatcher late-binds the registry through a `Once` cell, so readers driven from `Rib::start` (`poll_waiting`) rest on a runtime `expect` rather than the type system. `BpaBuilder::build`'s start closure fixes the wiring order (`src/builder.rs`); the cycle itself remains to be dissolved.
+
+## The in-memory bundle size bound is an interim seam
+
+`Dispatcher::max_bundle_size_mem` bounds in-memory accumulation in the `usize` domain. The streaming pipeline derives the whole-bundle length in the u64 domain and spools payloads to storage, which removes the bound ([`streaming_pipeline_design.md`](streaming_pipeline_design.md)).
+
+## An undecryptable payload has no policy
+
+When the admin or delivery path cannot decrypt a payload for lack of a key (`bpsec::Error::NoKey`), the bundle parks, in `Waiting` on the admin path so each routing event retries, and in `WaitingForService` on the delivery path until a registration brings keys, in both cases until it expires (`src/dispatcher/admin.rs`, `src/dispatcher/deliver.rs`). Whether to report, drop or forward such a bundle instead is undecided. A payload that fails decryption for any other reason is dropped with `BlockUnintelligible`; the alternative not built is to wrap it as a "Junk Bundle Payload" and forward it to a lost+found endpoint.
+
+## The fuzz harness has no clock or route messages
+
+`bpa/fuzz`'s `Msg` has no `TickTimer` to advance a mock clock for the expiry logic, and no `UpdateRoute` to change routes while bundles are being processed.

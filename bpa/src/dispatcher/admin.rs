@@ -25,9 +25,9 @@ impl Dispatcher {
 
         let data = match self.decrypt_payload(data) {
             Err(Bpv7Error::InvalidBPSec(BpsecError::NoKey)) => {
-                // TODO: the payload cannot be decrypted; parking in Waiting,
-                // so that each routing event retries the decrypt, is a
-                // stopgap.
+                // TODO(TODO.md "An undecryptable payload has no policy"):
+                // the park is a stopgap.
+
                 if self
                     .store
                     .swap_status(&mut bundle, &BundleStatus::Waiting)
