@@ -354,7 +354,9 @@ impl PayloadTail {
                 TailPhase::Body => {
                     // `Body` is only entered with `body_remaining > 0`, so this
                     // consumes at least one byte and makes progress.
-                    let take = self.body_remaining.min(bytes.len() as u64) as usize;
+                    let take = usize::try_from(self.body_remaining)
+                        .unwrap_or(usize::MAX)
+                        .min(bytes.len());
                     if let Some(d) = self.digest.as_mut() {
                         d.push(&bytes[..take]);
                     }
@@ -690,8 +692,8 @@ impl BundleParser {
             }
 
             let body = bib_block.payload_range();
-            let body_end = body.end as usize;
-            let mut o = body.start as usize;
+            let body_end = usize::try_from(body.end).map_err(|_| CborError::TooBig)?;
+            let mut o = usize::try_from(body.start).map_err(|_| CborError::TooBig)?;
             // Bound the slice to the body: `OperationSet::from_cbor` parses
             // a sequence, which requires `offset == data.len()` at
             // completion, so the whole bundle would trip `AdditionalItems`.
@@ -956,7 +958,7 @@ impl BundleParser {
                     usize::try_from(body_end - data.len() as u64).map_err(|_| CborError::TooBig)?;
                 return Err(Error::InvalidCBOR(CborError::NeedMoreData(shortfall)));
             } else {
-                offset = body_end as usize;
+                offset = usize::try_from(body_end).map_err(|_| CborError::TooBig)?;
                 let (new_offset, crc_value_start) = try_consume_block_after_body(
                     data,
                     offset,
@@ -987,8 +989,10 @@ impl BundleParser {
             // each block is known.
             let bcb_ops = match header.block_type {
                 block::Type::BlockSecurity => {
-                    let mut o = block_start + header.data_start as usize;
-                    let body_end = block_start + header.data_end as usize;
+                    let mut o = block_start
+                        + usize::try_from(header.data_start).map_err(|_| CborError::TooBig)?;
+                    let body_end = block_start
+                        + usize::try_from(header.data_end).map_err(|_| CborError::TooBig)?;
                     // See the BIB call in `finish` for the slice-bound
                     // rationale.
                     Some(parse_canonical::<bpsec::bcb::OperationSet>(
@@ -1290,11 +1294,10 @@ pub fn parse(data: Bytes) -> Result<Parsed, Error> {
         )));
     }
 
-    // `payload_end < data_len <= usize::MAX`, so the cast is lossless and
-    // the index is in bounds. The outer bundle array is always
-    // indefinite-length, so in a complete bundle the outer 0xFF break sits
-    // at `payload_end` with nothing after it.
-    let payload_end = payload_end as usize;
+    // The outer bundle array is always indefinite-length, so in a complete
+    // bundle the outer 0xFF break sits at `payload_end` with nothing after
+    // it.
+    let payload_end = usize::try_from(payload_end).expect("payload_end < data_len");
     if parsed.data[payload_end] != 0xFF || payload_end + 1 != parsed.data.len() {
         return Err(Error::AdditionalData);
     }
@@ -1325,7 +1328,7 @@ mod tests {
         // path across the whole parse train; the unknown extension block
         // then claims 2^63 body bytes, past `isize::MAX`, so an unclamped
         // `reserve` aborts with a capacity overflow.
-        let payload_start = bundle.blocks[&1].extent.start as usize;
+        let payload_start = usize::try_from(bundle.blocks[&1].extent.start).unwrap();
         let mut input = full[..payload_start].to_vec();
         input.extend_from_slice(&[
             0x85, // block: array(5)
