@@ -5,21 +5,22 @@ use hardy_async::sync::spin::Mutex;
 
 use crate::{HashMap, hash_map::Entry};
 
-// Where a key stands. `Building` holds the key while its component's factory
-// runs, before there is a component to hold it; only `Registered` is usable.
-// Both hold the key against reuse.
+/// Where a key stands. `Building` holds the key while its component's factory
+/// runs, before there is a component to hold it; only `Registered` is usable.
+/// Both hold the key against reuse.
 enum Slot<V> {
     Building,
     Registered(V),
 }
 
-// The registrations of one kind, keyed by name or service id. A registration
-// claims its key before its factory runs and files the built component
-// against that claim, so a key already held is refused before anything is
-// built, and the factory runs outside the lock.
-//
-// The lock is a spin lock: every critical section is an O(1) lookup,
-// insert or swap, too short for an OS mutex to pay off.
+/// The registrations of one kind, keyed by name or service id.
+///
+/// A registration claims its key before its factory runs and files the built
+/// component against that claim, so a key already held is refused before
+/// anything is built, and the factory runs outside the lock.
+///
+/// The lock is a spin lock: every critical section is an O(1) lookup,
+/// insert or swap, too short for an OS mutex to pay off.
 pub struct ClaimTable<K, V> {
     slots: Mutex<HashMap<K, Slot<V>>>,
 }
@@ -31,7 +32,7 @@ impl<K: Hash + Eq, V> ClaimTable<K, V> {
         }
     }
 
-    // Claims `key` for a build, or answers `false` if it is already held.
+    /// Claims `key` for a build, or returns `false` if it is already held.
     pub fn claim(&self, key: K) -> bool {
         match self.slots.lock().entry(key) {
             Entry::Vacant(e) => {
@@ -42,7 +43,7 @@ impl<K: Hash + Eq, V> ClaimTable<K, V> {
         }
     }
 
-    // Releases the claim of a build that failed.
+    /// Releases the claim of a build that failed.
     pub fn release<Q>(&self, key: &Q)
     where
         K: Borrow<Q>,
@@ -54,9 +55,9 @@ impl<K: Hash + Eq, V> ClaimTable<K, V> {
         }
     }
 
-    // Files the built `value` against its claim. Answers `false` when the
-    // claim is gone, taken by a shutdown while the factory ran: the caller
-    // still owns `value`, which nothing has reached.
+    /// Files the built `value` against its claim. Returns `false` when the
+    /// claim is gone, taken by a shutdown while the factory ran; `value` is
+    /// then dropped, and nothing has reached it.
     pub fn file<Q>(&self, key: &Q, value: V) -> bool
     where
         K: Borrow<Q>,
@@ -71,7 +72,7 @@ impl<K: Hash + Eq, V> ClaimTable<K, V> {
         }
     }
 
-    // Whether a registration is filed under `key`; a claim answers `false`.
+    /// Returns whether a registration is filed under `key`; a claim is not.
     pub fn contains<Q>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
@@ -80,7 +81,7 @@ impl<K: Hash + Eq, V> ClaimTable<K, V> {
         matches!(self.slots.lock().get(key), Some(Slot::Registered(_)))
     }
 
-    // Removes the registration filed under `key`; a claim stays in place.
+    /// Removes the registration filed under `key`; a claim stays in place.
     pub fn remove<Q>(&self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
@@ -89,8 +90,8 @@ impl<K: Hash + Eq, V> ClaimTable<K, V> {
         self.remove_if(key, |_| true)
     }
 
-    // Removes the registration filed under `key` if `is_ours` accepts it,
-    // so a stale holder never takes a later registration's key or claim.
+    /// Removes the registration filed under `key` if `is_ours` accepts it,
+    /// so a stale holder never takes a later registration's key or claim.
     pub fn remove_if<Q>(&self, key: &Q, is_ours: impl FnOnce(&V) -> bool) -> Option<V>
     where
         K: Borrow<Q>,
@@ -123,8 +124,8 @@ impl<K: Hash + Eq, V> ClaimTable<K, V> {
         Some(matches!(slots.get(key), Some(Slot::Building)))
     }
 
-    // Empties the table, answering the registrations. Claims are dropped
-    // with it, so their builds fail to file.
+    /// Empties the table, returning the registrations. Claims are dropped
+    /// with it, so their builds fail to file.
     pub fn drain(&self) -> Vec<(K, V)> {
         let slots = take(&mut *self.slots.lock());
         slots

@@ -12,7 +12,8 @@ pub struct AgentContext {
     /// The channel back to the BPA's RIB.
     ///
     /// The same channel [`RoutingAgent::on_register`] delivers: an agent
-    /// keeps whichever handle suits it, and unregisters when it drops the
+    /// keeps this `Arc<dyn RoutingSink>`, the `Box<dyn RoutingSink>`
+    /// `on_register` receives, or both, and unregisters when it drops the
     /// last of them. The sink is not live until the build returns, so
     /// [`AgentFactory::build`] must not use it.
     pub sink: Arc<dyn RoutingSink>,
@@ -47,7 +48,10 @@ pub trait AgentFactory: Send {
     /// Builds the agent for the node the BPA runs as.
     ///
     /// Wiring only: no I/O, no spawned tasks, and no use of `cx.sink`.
-    /// `Err` means the agent cannot route for this node.
+    ///
+    /// # Errors
+    ///
+    /// The agent cannot route for this node.
     fn build(self, cx: AgentContext) -> Result<Arc<dyn RoutingAgent>>;
 }
 
@@ -63,8 +67,8 @@ impl AgentFactory for Arc<dyn RoutingAgent> {
     }
 }
 
-// An agent factory with its type erased, so the RIB holds factories of
-// different types.
+/// An agent factory with its type erased, so the RIB holds factories of
+/// different types.
 pub struct BoxFactory(Box<dyn FnOnce(AgentContext) -> Result<Arc<dyn RoutingAgent>> + Send>);
 
 impl BoxFactory {
