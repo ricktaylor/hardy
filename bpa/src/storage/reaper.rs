@@ -1,39 +1,27 @@
-//! Bundle lifetime expiration monitoring (Reaper).
+//! Bundle lifetime expiration monitoring (the reaper).
 //!
-//! The reaper monitors bundle lifetimes and triggers deletion when bundles
-//! expire. It maintains a bounded in-memory cache of the bundles with the
-//! soonest expiry times, refilling from storage when depleted.
-//!
-//! # Two-Level Architecture
-//!
-//! - **In-memory cache**: BTreeSet of `CacheEntry` ordered by expiry time
-//! - **Persistent storage**: MetadataStorage.poll_expiry() for refill
-//!
-//! The cache keeps bundles with the soonest expiry. When full, entries with
-//! later expiry times are evicted to make room for sooner ones.
-//!
-//! See [Storage Subsystem Design](../../docs/storage_subsystem_design.md)
-//! for architectural context.
+//! The reaper keeps a bounded in-memory cache of the bundles with the
+//! soonest expiry and refills it from [`MetadataStorage::poll_expiry`] when
+//! it runs dry; see `docs/storage_subsystem_design.md`.
 
 use core::cmp::Ordering;
 
 use futures::{FutureExt, join, select_biased};
-use hardy_async::{Notify, TaskPool, sync::Mutex};
-use hardy_bpv7::{bundle::Id, eid::Eid};
-use time::OffsetDateTime;
+use hardy_async::{JoinHandle, Notify, TaskPool, channel::bounded, sync::Mutex, time::sleep};
+use hardy_bpv7::{bundle::Id, eid::Eid, status_report::ReasonCode};
+use time::{Duration, OffsetDateTime};
 use trace_err::*;
 use tracing::debug;
 
+use super::MetadataStorage;
 use crate::{
     Arc, BTreeSet,
     bundle::{Bundle, BundleStatus},
     dispatcher::Dispatcher,
 };
 
-/// Cache entry for the reaper's expiry monitoring.
-///
-/// Ordered by: expiry time -> destination -> bundle ID.
-#[derive(Clone, Eq, PartialEq)]
+/// A bundle awaiting expiry.
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub(super) struct CacheEntry {
     expiry: OffsetDateTime,
     id: Id,
@@ -55,13 +43,10 @@ impl Ord for CacheEntry {
     }
 }
 
-/// Monitors bundle lifetimes and triggers deletion when bundles expire.
-///
-/// Maintains a bounded in-memory cache of bundles with the soonest
-/// expiry times, refilling from storage when depleted.
+/// Drops bundles as their lifetimes end.
 pub(super) struct Reaper {
     tasks: TaskPool,
-    metadata_storage: Arc<dyn super::MetadataStorage>,
+    metadata_storage: Arc<dyn MetadataStorage>,
     cache: Mutex<BTreeSet<CacheEntry>>,
     wakeup: Notify,
     cache_size: usize,
@@ -70,7 +55,7 @@ pub(super) struct Reaper {
 impl Reaper {
     pub fn new(
         tasks: TaskPool,
-        metadata_storage: Arc<dyn super::MetadataStorage>,
+        metadata_storage: Arc<dyn MetadataStorage>,
         cache_size: usize,
     ) -> Self {
         Self {
@@ -82,7 +67,9 @@ impl Reaper {
         }
     }
 
-    /// Add a bundle to the reaper's cache.
+    /// Adds a bundle to the cache. With `cap`, a full cache takes the bundle
+    /// only in place of a later entry; without it, the cache grows past
+    /// `cache_size`.
     pub fn watch(&self, bundle: &Bundle, cap: bool) {
         let new_entry = CacheEntry {
             expiry: bundle.expiry(),
@@ -100,7 +87,10 @@ impl Reaper {
                     return;
                 }
             } else {
-                let last_expiry = cache.last().map(|e| e.expiry).unwrap();
+                let last_expiry = cache
+                    .last()
+                    .map(|e| e.expiry)
+                    .trace_expect("a full cache has a last entry");
                 if new_expiry < last_expiry {
                     cache.pop_last();
                     if !cache.insert(new_entry) {
@@ -113,26 +103,15 @@ impl Reaper {
             old_expiry
         };
 
-        if match old_expiry {
-            None => true,
-            Some(old) => new_expiry < old,
-        } {
+        if old_expiry.is_none_or(|old| new_expiry < old) {
             self.wakeup.notify_one();
         }
     }
 
-    /// Background task for bundle lifetime monitoring.
-    ///
-    /// # Behavior
-    ///
-    /// 1. Sleep until the next bundle expiry (or indefinitely if cache empty)
-    /// 2. Wake on: shutdown signal, new bundle notification, or expiry timeout
-    /// 3. Expire all bundles past their lifetime via `drop_bundle()`
-    /// 4. Spawn `refill_cache()` if cache is depleted
-    ///
-    /// Uses `select_biased!` to prioritize shutdown handling.
+    /// Drops each cached bundle as its lifetime ends until the task pool is
+    /// cancelled.
     pub async fn run(self: &Arc<Self>, dispatcher: Arc<Dispatcher>) {
-        let mut repopulation_task: Option<hardy_async::JoinHandle<()>> = None;
+        let mut repopulation_task: Option<JoinHandle<()>> = None;
 
         loop {
             let sleep_duration = self
@@ -140,7 +119,7 @@ impl Reaper {
                 .lock()
                 .first()
                 .map(|entry| entry.expiry - OffsetDateTime::now_utc())
-                .unwrap_or(time::Duration::MAX);
+                .unwrap_or(Duration::MAX);
 
             select_biased! {
                 _ = self.tasks.cancel_token().cancelled().fuse() => {
@@ -148,7 +127,7 @@ impl Reaper {
                     break;
                 }
                 _ = self.wakeup.notified().fuse() => {},
-                _ = hardy_async::time::sleep(sleep_duration).fuse() => {},
+                _ = sleep(sleep_duration).fuse() => {},
             }
 
             let mut dead_bundle_ids = Vec::new();
@@ -159,7 +138,12 @@ impl Reaper {
                     if entry.expiry >= now {
                         break;
                     }
-                    dead_bundle_ids.push(cache.pop_first().unwrap().id);
+                    dead_bundle_ids.push(
+                        cache
+                            .pop_first()
+                            .trace_expect("the entry was just peeked")
+                            .id,
+                    );
                 }
                 cache.is_empty()
             };
@@ -171,24 +155,14 @@ impl Reaper {
                     .await
                     .trace_expect("Failed to get metadata from store")
                 {
-                    // Hand-off commits at its claim: a bundle mid-`on_deliver`
-                    // cannot be recalled from the service, and a transfer a
-                    // CLA has accepted cannot be recalled from the wire, so
-                    // expiring either here would report a deletion that did
-                    // not happen. Each hand-off resolves its own outcome — a
-                    // completion tombstones truthfully, and every
-                    // non-terminal exit either parks the bundle (park_bundle
-                    // re-arms this watch) or re-enters dispatch, whose expiry
-                    // checkpoint drops it as LifetimeExpired.
+                    // A claimed hand-off cannot be recalled, so expiring it
+                    // here would report a deletion that did not happen.
                     if bundle.status.defers_expiry() {
                         debug!("Deferring expiry of in-flight hand-off");
                         continue;
                     }
                     dispatcher
-                        .drop_bundle(
-                            bundle,
-                            hardy_bpv7::status_report::ReasonCode::LifetimeExpired,
-                        )
+                        .drop_bundle(bundle, ReasonCode::LifetimeExpired)
                         .await;
                 }
             }
@@ -212,12 +186,12 @@ impl Reaper {
 
     async fn refill_cache(&self) {
         let cancel_token = self.tasks.cancel_token().clone();
-        let (stream, rx) = hardy_async::channel::bounded::<Bundle>(self.cache_size);
+        let (stream, rx) = bounded::<Bundle>(self.cache_size);
 
         join!(
             async {
-                // Race against cancel so the producer can't block on a full
-                // channel after the consumer drops its receiver.
+                // Without the race, the producer blocks on a full channel
+                // after the consumer drops its receiver.
                 select_biased! {
                     r = self.metadata_storage.poll_expiry(&stream).fuse() => {
                         r.trace_expect("Failed to poll store for expiry bundles");
@@ -227,14 +201,8 @@ impl Reaper {
                 drop(stream);
             },
             async {
-                // The consumer owns termination: it accepts rows until the
-                // cache is full, then drops the receiver, which stops the
-                // backend's scan. A skipped row costs no budget, so rows the
-                // expiry pass defers (their exits re-arm the watch) can
-                // never starve the cache of reapable bundles behind them —
-                // the backend stays policy-blind and keeps supplying rows.
-                // The bare `New` skip is defence in depth: the backend
-                // contract already excludes it.
+                // A deferred row costs no budget, so deferred hand-offs never
+                // starve the cache of the reapable bundles behind them.
                 let rx = rx;
                 let mut accepted = 0;
                 loop {
@@ -243,6 +211,7 @@ impl Reaper {
                             let Ok(bundle) = bundle else {
                                 break;
                             };
+                            // The backend contract already excludes `New`.
                             if bundle.status == BundleStatus::New
                                 || bundle.status.defers_expiry()
                             {
@@ -266,121 +235,108 @@ impl Reaper {
 
 #[cfg(test)]
 mod tests {
+    // `time::Duration` is the expiry arithmetic's; the lifetime is core's.
+    use core::time::Duration as CoreDuration;
+
     use super::*;
-    use alloc::collections::BTreeSet;
+    use crate::{bundle::tests::test_bundle, storage::MetadataMemStorage};
 
-    fn make_entry(secs_from_now: i64, node: u32) -> CacheEntry {
-        CacheEntry {
-            expiry: OffsetDateTime::now_utc() + time::Duration::seconds(secs_from_now),
-            id: Id {
-                source: format!("ipn:0.{node}.1").parse().unwrap(),
-                timestamp: hardy_bpv7::creation_timestamp::CreationTimestamp::now(),
-                fragment_info: None,
-            },
-            destination: format!("ipn:0.{node}.99").parse().unwrap(),
-        }
+    fn reaper(cache_size: usize) -> Reaper {
+        Reaper::new(
+            TaskPool::new(),
+            Arc::new(MetadataMemStorage::new(None)),
+            cache_size,
+        )
+    }
+
+    fn bundle(node: u32, lifetime: u64) -> Bundle {
+        let mut bundle = test_bundle(&format!("ipn:0.{node}.1"), &format!("ipn:0.{node}.99"));
+        bundle.bpv7.primary.lifetime = CoreDuration::from_secs(lifetime);
+        bundle
+    }
+
+    fn cached_expiries(reaper: &Reaper) -> Vec<OffsetDateTime> {
+        reaper.cache.lock().iter().map(|e| e.expiry).collect()
     }
 
     #[test]
-    fn test_cache_ordering() {
-        let mut set = BTreeSet::new();
-        let later = make_entry(300, 1);
-        let sooner = make_entry(60, 2);
-        let middle = make_entry(180, 3);
-
-        set.insert(later.clone());
-        set.insert(sooner.clone());
-        set.insert(middle.clone());
-
-        let entries: Vec<_> = set.into_iter().collect();
-        assert_eq!(entries[0].expiry, sooner.expiry);
-        assert_eq!(entries[1].expiry, middle.expiry);
-        assert_eq!(entries[2].expiry, later.expiry);
-    }
-
-    #[test]
-    fn test_cache_saturation() {
-        let mut cache = BTreeSet::new();
-        let cache_size = 3;
-
-        let e100 = make_entry(100, 1);
-        let e200 = make_entry(200, 2);
-        let e300 = make_entry(300, 3);
-        cache.insert(e100.clone());
-        cache.insert(e200.clone());
-        cache.insert(e300.clone());
-        assert_eq!(cache.len(), cache_size);
-
-        let e50 = make_entry(50, 4);
-        if cache.len() >= cache_size {
-            let last_expiry = cache.last().unwrap().expiry;
-            if e50.expiry < last_expiry {
-                cache.pop_last();
-                cache.insert(e50.clone());
-            }
+    fn the_cache_orders_entries_by_expiry() {
+        let reaper = reaper(16);
+        let (later, sooner, middle) = (bundle(1, 300), bundle(2, 60), bundle(3, 180));
+        for b in [&later, &sooner, &middle] {
+            reaper.watch(b, true);
         }
 
-        assert_eq!(cache.len(), cache_size);
-        assert_eq!(cache.first().unwrap().expiry, e50.expiry);
-        assert!(!cache.contains(&e300));
+        assert_eq!(
+            cached_expiries(&reaper),
+            vec![sooner.expiry(), middle.expiry(), later.expiry()]
+        );
     }
 
     #[test]
-    fn test_cache_rejection() {
-        let mut cache = BTreeSet::new();
-        let cache_size = 3;
+    fn a_full_cache_takes_a_sooner_entry_in_place_of_its_latest() {
+        let reaper = reaper(3);
+        let (e100, e200, e300) = (bundle(1, 100), bundle(2, 200), bundle(3, 300));
+        for b in [&e100, &e200, &e300] {
+            reaper.watch(b, true);
+        }
 
-        let e100 = make_entry(100, 1);
-        let e200 = make_entry(200, 2);
-        let e300 = make_entry(300, 3);
-        cache.insert(e100.clone());
-        cache.insert(e200.clone());
-        cache.insert(e300.clone());
+        let e50 = bundle(4, 50);
+        reaper.watch(&e50, true);
 
-        let e400 = make_entry(400, 4);
-        let inserted = if cache.len() >= cache_size {
-            let last_expiry = cache.last().unwrap().expiry;
-            if e400.expiry < last_expiry {
-                cache.pop_last();
-                cache.insert(e400.clone());
-                true
-            } else {
-                false
-            }
-        } else {
-            cache.insert(e400.clone());
-            true
-        };
-
-        assert!(!inserted);
-        assert_eq!(cache.len(), cache_size);
-        assert!(!cache.contains(&e400));
+        assert_eq!(
+            cached_expiries(&reaper),
+            vec![e50.expiry(), e100.expiry(), e200.expiry()]
+        );
     }
 
     #[test]
-    fn test_wakeup_trigger() {
-        let e200 = make_entry(200, 1);
-        let e100 = make_entry(100, 2);
-        let e300 = make_entry(300, 3);
+    fn a_full_cache_rejects_a_later_entry() {
+        let reaper = reaper(3);
+        let (e100, e200, e300) = (bundle(1, 100), bundle(2, 200), bundle(3, 300));
+        for b in [&e100, &e200, &e300] {
+            reaper.watch(b, true);
+        }
 
-        let old_expiry: Option<OffsetDateTime> = None;
-        let needs_wakeup = match old_expiry {
-            None => true,
-            Some(old) => e200.expiry < old,
-        };
-        assert!(needs_wakeup, "First entry should trigger wakeup");
+        reaper.watch(&bundle(4, 400), true);
 
-        let old_expiry = Some(e200.expiry);
-        let needs_wakeup = match old_expiry {
-            None => true,
-            Some(old) => e100.expiry < old,
-        };
-        assert!(needs_wakeup, "Sooner entry should trigger wakeup");
+        assert_eq!(
+            cached_expiries(&reaper),
+            vec![e100.expiry(), e200.expiry(), e300.expiry()]
+        );
+    }
 
-        let needs_wakeup = match old_expiry {
-            None => true,
-            Some(old) => e300.expiry < old,
-        };
-        assert!(!needs_wakeup, "Later entry should not trigger wakeup");
+    #[test]
+    fn an_uncapped_watch_grows_a_full_cache() {
+        let reaper = reaper(1);
+        for (node, lifetime) in [(1, 100), (2, 200), (3, 300)] {
+            reaper.watch(&bundle(node, lifetime), false);
+        }
+
+        assert_eq!(cached_expiries(&reaper).len(), 3);
+    }
+
+    #[test]
+    fn only_a_sooner_entry_wakes_the_run_loop() {
+        let reaper = reaper(16);
+        assert!(reaper.wakeup.notified().now_or_never().is_none());
+
+        reaper.watch(&bundle(1, 200), true);
+        assert!(
+            reaper.wakeup.notified().now_or_never().is_some(),
+            "the first entry wakes the loop"
+        );
+
+        reaper.watch(&bundle(2, 300), true);
+        assert!(
+            reaper.wakeup.notified().now_or_never().is_none(),
+            "a later entry leaves the loop asleep"
+        );
+
+        reaper.watch(&bundle(3, 100), true);
+        assert!(
+            reaper.wakeup.notified().now_or_never().is_some(),
+            "a sooner entry wakes the loop"
+        );
     }
 }
