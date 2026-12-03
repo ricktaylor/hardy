@@ -33,8 +33,7 @@ use thiserror::Error;
 use crate::dtn_pattern::DtnPatternItem;
 use crate::ipn_pattern::IpnPatternItem;
 
-mod cbor;
-pub use cbor::PatternDecodeError;
+pub mod cbor;
 
 mod ipn_pattern;
 mod parse;
