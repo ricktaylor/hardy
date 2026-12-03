@@ -50,6 +50,7 @@ All tests are located in `otel/src/metrics_otel.rs`.
 | **Set overrides accumulated** | `gauge_set_overrides_accumulated` | `increment(5.0)`, `set(100.0)` | 100.0 |
 | **Decrement below zero** | `gauge_decrement_below_zero` | `decrement(1.0)` from 0.0 | -1.0 |
 | **Gauge with labels** | `gauge_with_labels` | `increment(1.0)` on labeled gauge | 1.0 |
+| **Concurrent updates** | `gauge_concurrent_updates_do_not_lose_any` | 8 threads behind a barrier, 1,000 increments of 2.0 or decrements of 1.0 each | 4000.0 accumulated, and 4000.0 exported after one quiescent update |
 
 ### 3.2 Counter Forwarding (InnerCounter)
 
@@ -57,7 +58,7 @@ All tests are located in `otel/src/metrics_otel.rs`.
 
 | Test Scenario | Test Function | Operation | Expected Output |
 | ----- | ----- | ----- | ----- |
-| **Increment (no panic)** | `counter_increment` | `increment(1)`, `increment(100)` | No panic |
+| **Increment** | `counter_increment` | `increment(1)`, `increment(100)` | Exported sum 101 |
 | **Absolute rejected** | `counter_absolute_panics` | `absolute(42)` | **Panic** (`absolute() is not supported`) |
 
 ### 3.3 Histogram Forwarding (InnerHistogram)
@@ -66,7 +67,7 @@ All tests are located in `otel/src/metrics_otel.rs`.
 
 | Test Scenario | Test Function | Operation | Expected Output |
 | ----- | ----- | ----- | ----- |
-| **Record (no panic)** | `histogram_record` | `record(1.5)`, `record(100.0)` | No panic |
+| **Record** | `histogram_record` | `record(1.5)`, `record(100.0)` | Exported count 2, sum 101.5 |
 
 ### 3.4 Recorder Registration & Caching
 
@@ -76,7 +77,9 @@ All tests are located in `otel/src/metrics_otel.rs`.
 | ----- | ----- | ----- |
 | **Register and use gauge** | `recorder_register_gauge_and_use` | Increment/decrement via recorder; verify cached value = 7.0 |
 | **Instrument caching** | `recorder_register_gauge_and_use` | Second `register_gauge()` returns same `InnerGauge` (shared state) |
-| **Describe then register** | `recorder_describe_then_register` | Descriptions stored before registration; all 3 types register without panic |
+| **Describe then register** | `recorder_describe_then_register` | Descriptions stored before registration reach the exported instruments: unit `1`, `1`, `s` and the three descriptions |
+| **Counter and histogram caching** | `recorder_caches_counters_and_histograms` | A second `register_counter()` or `register_histogram()` returns the cached instrument; one entry per key |
+| **Late describe is not applied** | `describe_after_register_does_not_retroactively_apply` | A describe after the first register leaves the exported unit and description empty |
 | **Labeled gauge registration** | `recorder_labeled_gauge` | Labels propagate to `InnerGauge.labels`; key/value verified |
 
 ### 3.5 Unit String Mapping
@@ -96,11 +99,11 @@ All tests are located in `otel/src/metrics_otel.rs`.
 | **Gauge inc/dec via macro** | `macro_gauge_increment_decrement` | `metrics::gauge!()` | 3x inc - 1x dec = 2.0 |
 | **Gauge set via macro** | `macro_gauge_set` | `metrics::gauge!()` | `set(42.0)` → 42.0 |
 | **Set overrides inc via macro** | `macro_gauge_set_overrides_increments` | `metrics::gauge!()` | `inc(10.0)`, `set(0.0)` → 0.0 |
-| **Labeled gauge via macro** | `macro_gauge_with_labels` | `metrics::gauge!(name, "k" => "v")` | 5.0 - 2.0 = 3.0 |
-| **Counter via macro** | `macro_counter` | `metrics::counter!()` | Registered in cache, no panic |
-| **Labeled counter via macro** | `macro_counter_with_labels` | `metrics::counter!(name, "k" => "v")` | Registered in cache, no panic |
-| **Histogram via macro** | `macro_histogram` | `metrics::histogram!()` | Registered in cache, no panic |
-| **Labeled histogram via macro** | `macro_histogram_with_labels` | `metrics::histogram!(name, "k" => "v")` | Labels propagate; key/value verified |
+| **Labeled gauge via macro** | `macro_gauge_with_labels` | `metrics::gauge!(name, "k" => "v")` | 5.0 - 2.0, then `set(10.0)`: 10.0 exported with the label as its attribute |
+| **Counter via macro** | `macro_counter` | `metrics::counter!()` | Exported sum 100 |
+| **Labeled counter via macro** | `macro_counter_with_labels` | `metrics::counter!(name, "k" => "v")` | Exported sum 2 with the label as its attribute |
+| **Histogram via macro** | `macro_histogram` | `metrics::histogram!()` | Exported count 2, sum 101.5 |
+| **Labeled histogram via macro** | `macro_histogram_with_labels` | `metrics::histogram!(name, "k" => "v")` | Exported count 2, sum 1.7, with the label as its attribute |
 | **Describe then use (all types)** | `macro_describe_then_use` | `describe_*!()` + `*!()` | Descriptions stored; gauge value correct |
 | **Use without describe** | `macro_use_without_describe` | `counter!()`, `gauge!()`, `histogram!()` | No prior `describe_*!()`; instruments register and function correctly |
 | **Distinct label values** | `macro_multiple_label_values_are_distinct` | `metrics::gauge!(name, "r" => "a"/"b")` | Separate instruments: a=1.0, b=10.0 |
@@ -109,6 +112,6 @@ All tests are located in `otel/src/metrics_otel.rs`.
 
 * **Command:** `cargo test -p hardy-otel`
 
-* **Pass Criteria:** All 26 tests listed above must return `ok`.
+* **Pass Criteria:** All 28 tests listed above must return `ok`.
 
 * **Coverage Target:** 100% line coverage for `src/metrics_otel.rs` (all `GaugeFn`, `CounterFn`, `HistogramFn` trait methods and `Recorder` registration methods exercised).
