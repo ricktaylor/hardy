@@ -541,7 +541,7 @@ mod tests {
                 (
                     Level::WARN,
                     format!(
-                        "Peer {relay_address} is unreachable: failed to connect: Session error: Transport I/O failed: early eof"
+                        "Peer {relay_address} is unreachable: failed to connect: session error: transport I/O failed: early eof"
                     )
                 ),
                 (

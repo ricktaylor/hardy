@@ -25,55 +25,55 @@ const INGEST_MAX_PENDING_DISPATCH: usize = 2;
 pub enum Error {
     /// The peer closed the transport cleanly (EOF between messages).
     /// Teardown without a SESS_TERM exchange: no one is left to talk to.
-    #[error("Peer closed the connection")]
+    #[error("peer closed the connection")]
     PeerHangup,
 
     /// Timed out waiting for a message from the peer, bounded by the
     /// contact timeout during establishment and the negotiated keepalive
     /// interval mid-session.
-    #[error("Timed out waiting for message from peer")]
+    #[error("timed out waiting for message from peer")]
     PeerTimeout,
 
     /// The exchange was abandoned because the local entity is shutting
     /// down.
-    #[error("The local entity is shutting down")]
+    #[error("the local entity is shutting down")]
     ShuttingDown,
 
     /// The peer's contact header is not TCPCLv4 (bad magic, or an
     /// unsupported protocol version).
-    #[error("The peer is not a TCPCLv4 speaker")]
+    #[error("the peer is not a TCPCLv4 speaker")]
     InvalidProtocol,
 
     /// The peer sent SESS_TERM. Teardown completes in-flight transfers and
     /// replies per RFC 9174 Section 6.1.
-    #[error("Peer has started to end the session: {0:?}")]
+    #[error("peer has started to end the session: {0:?}")]
     PeerTerminated(codec::SessionTermMessage),
 
     /// This side is ending the session. Teardown sends SESS_TERM with the
     /// carried reason and drains the peer's remaining messages.
-    #[error("Shutdown connection: {0:?}")]
+    #[error("shutdown connection: {0:?}")]
     LocalShutdown(codec::SessionTermReasonCode),
 
     /// The writer task has already closed (transport write failure seen
     /// there first, or cancellation). Teardown skips the SESS_TERM
     /// exchange: nothing can be written any more.
-    #[error("The writer has closed")]
+    #[error("the writer has closed")]
     WriterClosed,
 
     /// The ingest task has stopped: a received bundle could not be
     /// dispatched. The unacknowledged transfer stays with the peer for
     /// retransmission; teardown sends SESS_TERM (Resource Exhaustion).
-    #[error("The ingest task has stopped")]
+    #[error("the ingest task has stopped")]
     IngestStopped,
 
     /// Transport I/O failed. An `UnexpectedEof` is a peer that vanished
     /// without a TLS close_notify: handled as a hangup.
-    #[error("Transport I/O failed: {0}")]
+    #[error("transport I/O failed: {0}")]
     Io(#[from] std::io::Error),
 
     /// The peer sent bytes that do not decode as TCPCLv4. The transport is
     /// alive, the dialect is not: teardown sends SESS_TERM (Unknown).
-    #[error("Codec error: {0}")]
+    #[error("codec error: {0}")]
     Codec(codec::Error),
 }
 

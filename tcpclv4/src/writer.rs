@@ -10,10 +10,10 @@ use super::*;
 #[derive(Debug, thiserror::Error)]
 pub enum SendError<E> {
     /// The writer has closed; the message was not sent.
-    #[error("The writer has closed")]
+    #[error("the writer has closed")]
     Closed,
     /// The transport write failed.
-    #[error("Transport write failed")]
+    #[error("transport write failed")]
     Transport(E),
 }
 
