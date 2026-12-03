@@ -1,25 +1,30 @@
-//! Integration tests for `Cla::forward` — the streamed egress door — and
-//! `stream::buffer_stream`, the whole-buffer convenience used by CLAs that
-//! need a contiguous bundle.
-
 #[cfg(feature = "rfc9173")]
 use core::num::NonZeroU8;
-use core::num::NonZeroU64;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use core::{num::NonZeroU64, time::Duration};
+use std::{
+    borrow::Cow,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
+// `Sender` and `Receiver` are the BPA stream traits below; flume's channel
+// ends are aliased (C20).
+use flume::{Receiver as FlumeReceiver, Sender as FlumeSender, bounded, unbounded};
+use hardy_async::{channel, sync::spin::Once};
 #[cfg(feature = "rfc9173")]
 use hardy_bpa::keys::KeyProvider;
 use hardy_bpa::{
     Bytes, async_trait,
     bpa::{Bpa, BpaRegistration},
+    bundle::{Bundle, BundleMetadata, BundleStatus},
     cla::{self, Cla, ClaInit},
+    node_ids::NodeIds,
     services,
-    stream::{Receiver, Segment},
+    storage::{self, MetadataMemStorage, MetadataStorage},
+    stream::{Receiver, Segment, Sender, buffer_stream},
 };
-use hardy_bpv7::eid::{Eid, IpnNodeId, NodeId};
 #[cfg(feature = "rfc9173")]
 use hardy_bpv7::{
     block,
@@ -30,51 +35,51 @@ use hardy_bpv7::{
         rfc9173::ScopeFlags,
         signer::{self, Signer},
     },
-    builder::Builder,
     bundle::Flags as BundleFlags,
-    creation_timestamp::CreationTimestamp,
+    checks::verify_all_bibs,
     hop_info::HopInfo,
     parse::Parsed,
-    reader::ReaderExt,
-    status_report::{AdministrativeRecord, ReasonCode},
+    reader::ReaderExt as _,
+    status_report::AdministrativeRecord,
+};
+// `Bundle` is the BPA record above; bpv7's is aliased (C20), and the EID
+// service number beside the `services` module.
+use hardy_bpv7::{
+    builder::Builder,
+    bundle::{Bundle as Bpv7Bundle, Id},
+    creation_timestamp::CreationTimestamp,
+    eid::{Eid, IpnNodeId, NodeId, Service as ServiceId},
+    parse::parse,
+    status_report::ReasonCode,
 };
 #[cfg(feature = "rfc9173")]
+use hardy_cbor::encode::emit;
+#[cfg(feature = "rfc9173")]
 use rand::{TryRng, rngs::SysRng};
-
-// ---------------------------------------------------------------------------
-// Events observed by the mock CLAs
-// ---------------------------------------------------------------------------
+use time::OffsetDateTime;
+use tokio::time::timeout;
 
 enum Event {
-    /// The buffering CLA assembled the whole bundle.
     Forward(Bytes),
-    /// The streaming CLA pulled the stream to completion.
     Streamed {
         segments: Vec<Segment>,
         total_len: u64,
     },
-    /// The forward attempt failed.
     Failed,
 }
 
-// ---------------------------------------------------------------------------
-// Mock CLAs
-// ---------------------------------------------------------------------------
-
-/// Consumes the stream segment by segment, recording every segment it pulls.
 struct StreamingCla {
-    sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
-    events_tx: flume::Sender<Event>,
-    /// When set, the first `forward` call fails without pulling.
+    sink: Once<Box<dyn cla::Sink>>,
+    events_tx: FlumeSender<Event>,
     flaky: AtomicBool,
 }
 
 impl StreamingCla {
-    fn new(flaky: bool) -> (Arc<Self>, flume::Receiver<Event>) {
-        let (tx, rx) = flume::bounded(16);
+    fn new(flaky: bool) -> (Arc<Self>, FlumeReceiver<Event>) {
+        let (tx, rx) = bounded(16);
         (
             Arc::new(Self {
-                sink: hardy_async::sync::spin::Once::new(),
+                sink: Once::new(),
                 events_tx: tx,
                 flaky: AtomicBool::new(flaky),
             }),
@@ -100,7 +105,7 @@ impl cla::Cla for StreamingCla {
         &self,
         _lane: Option<u32>,
         _cla_addr: &cla::ClaAddress,
-        _bundle_id: &hardy_bpv7::bundle::Id,
+        _bundle_id: &Id,
         total_len: u64,
         stream: &mut dyn Receiver<Segment>,
     ) -> cla::Result<cla::ForwardBundleResult> {
@@ -130,19 +135,17 @@ impl cla::Cla for StreamingCla {
     }
 }
 
-/// Buffers the stream into a contiguous bundle via `stream::buffer_stream`
-/// — the shape every whole-buffer CLA takes on the streamed-only door.
 struct BufferedCla {
-    sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
-    events_tx: flume::Sender<Event>,
+    sink: Once<Box<dyn cla::Sink>>,
+    events_tx: FlumeSender<Event>,
 }
 
 impl BufferedCla {
-    fn new() -> (Arc<Self>, flume::Receiver<Event>) {
-        let (tx, rx) = flume::bounded(16);
+    fn new() -> (Arc<Self>, FlumeReceiver<Event>) {
+        let (tx, rx) = bounded(16);
         (
             Arc::new(Self {
-                sink: hardy_async::sync::spin::Once::new(),
+                sink: Once::new(),
                 events_tx: tx,
             }),
             rx,
@@ -167,29 +170,23 @@ impl cla::Cla for BufferedCla {
         &self,
         _lane: Option<u32>,
         _cla_addr: &cla::ClaAddress,
-        _bundle_id: &hardy_bpv7::bundle::Id,
+        _bundle_id: &Id,
         total_len: u64,
         stream: &mut dyn Receiver<Segment>,
     ) -> cla::Result<cla::ForwardBundleResult> {
-        let bundle = hardy_bpa::stream::buffer_stream(stream, total_len).await?;
+        let bundle = buffer_stream(stream, total_len).await?;
         let _ = self.events_tx.send(Event::Forward(bundle));
         Ok(cla::ForwardBundleResult::Sent)
     }
 }
 
-// ---------------------------------------------------------------------------
-// Minimal application to originate bundles
-// ---------------------------------------------------------------------------
-
 struct SendOnlyApp {
-    sink: hardy_async::sync::spin::Once<Box<dyn services::ApplicationSink>>,
+    sink: Once<Box<dyn services::ApplicationSink>>,
 }
 
 impl SendOnlyApp {
     fn new() -> Arc<Self> {
-        Arc::new(Self {
-            sink: hardy_async::sync::spin::Once::new(),
-        })
+        Arc::new(Self { sink: Once::new() })
     }
 }
 
@@ -203,8 +200,8 @@ impl services::Application for SendOnlyApp {
 
     async fn on_deliver(
         &self,
-        _bundle_id: &hardy_bpv7::bundle::Id,
-        _expiry: time::OffsetDateTime,
+        _bundle_id: &Id,
+        _expiry: OffsetDateTime,
         _ack_requested: bool,
         _total_len: u64,
         _stream: &mut dyn Receiver<Segment>,
@@ -214,39 +211,27 @@ impl services::Application for SendOnlyApp {
 
     async fn on_status_notify(
         &self,
-        _bundle_id: &hardy_bpv7::bundle::Id,
+        _bundle_id: &Id,
         _from: &Eid,
         _kind: services::StatusNotify,
-        _reason: hardy_bpv7::status_report::ReasonCode,
-        _timestamp: Option<time::OffsetDateTime>,
+        _reason: ReasonCode,
+        _timestamp: Option<OffsetDateTime>,
     ) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-fn build_bundle(
-    source: &Eid,
-    destination: &Eid,
-    payload: &[u8],
-) -> (hardy_bpv7::bundle::Bundle, Bytes) {
-    let (bundle, data) = hardy_bpv7::builder::Builder::new(source.clone(), destination.clone())
-        .with_payload(std::borrow::Cow::Borrowed(payload))
-        .build(hardy_bpv7::creation_timestamp::CreationTimestamp::now())
+fn build_bundle(source: &Eid, destination: &Eid, payload: &[u8]) -> (Bpv7Bundle, Bytes) {
+    let (bundle, data) = Builder::new(source.clone(), destination.clone())
+        .with_payload(Cow::Borrowed(payload))
+        .build(CreationTimestamp::now())
         .expect("Failed to build bundle");
     (bundle, Bytes::from(data))
 }
 
-/// A pre-filled segment stream. The sender is dropped on return, so a
-/// sequence not ending in `Final` reads as a truncated stream.
-async fn feed(segments: Vec<Segment>) -> hardy_async::channel::Receiver<Segment> {
-    let (tx, rx) = hardy_async::channel::bounded(segments.len().max(1));
+async fn feed(segments: Vec<Segment>) -> channel::Receiver<Segment> {
+    let (tx, rx) = channel::bounded(segments.len().max(1));
     for segment in segments {
-        hardy_async::channel::Sender::send(&tx, segment)
-            .await
-            .unwrap();
+        channel::Sender::send(&tx, segment).await.unwrap();
     }
     rx
 }
@@ -258,14 +243,124 @@ fn remote_node(node_number: u32) -> NodeId {
     })
 }
 
-async fn recv_event(rx: &flume::Receiver<Event>, secs: u64) -> Event {
-    tokio::time::timeout(tokio::time::Duration::from_secs(secs), rx.recv_async())
+// Event-driven wait; the timeout only bounds a regression.
+async fn recv<T>(rx: &FlumeReceiver<T>, secs: u64, what: &str) -> T {
+    timeout(Duration::from_secs(secs), rx.recv_async())
         .await
-        .expect("Timed out waiting for CLA event")
-        .expect("CLA event channel closed")
+        .unwrap_or_else(|_| panic!("Timed out waiting for {what}"))
+        .unwrap_or_else(|_| panic!("Channel gone waiting for {what}"))
 }
 
-/// Sends `payload` to ipn:0.2.99 via `app`, returning the destination EID.
+struct ParkObserver {
+    inner: MetadataMemStorage,
+    parked_tx: FlumeSender<Id>,
+}
+
+impl ParkObserver {
+    fn new() -> (Arc<Self>, FlumeReceiver<Id>) {
+        let (parked_tx, parked_rx) = unbounded();
+        (
+            Arc::new(Self {
+                inner: MetadataMemStorage::new(None),
+                parked_tx,
+            }),
+            parked_rx,
+        )
+    }
+}
+
+#[async_trait]
+impl MetadataStorage for ParkObserver {
+    async fn get(&self, bundle_id: &Id) -> storage::Result<Option<Bundle>> {
+        self.inner.get(bundle_id).await
+    }
+
+    async fn insert(&self, bundle: &Bundle) -> storage::Result<bool> {
+        self.inner.insert(bundle).await
+    }
+
+    async fn swap_status(
+        &self,
+        bundle_id: &Id,
+        expected: &BundleStatus,
+        status: &BundleStatus,
+    ) -> storage::Result<bool> {
+        let swapped = self.inner.swap_status(bundle_id, expected, status).await?;
+        if swapped && *status == BundleStatus::Waiting {
+            let _ = self.parked_tx.send(bundle_id.clone());
+        }
+        Ok(swapped)
+    }
+
+    async fn tombstone_if(&self, bundle_id: &Id, expected: &BundleStatus) -> storage::Result<bool> {
+        self.inner.tombstone_if(bundle_id, expected).await
+    }
+
+    async fn tombstone(&self, bundle_id: &Id) -> storage::Result<()> {
+        self.inner.tombstone(bundle_id).await
+    }
+
+    async fn start_recovery(&self) -> storage::Result<()> {
+        self.inner.start_recovery().await
+    }
+
+    async fn confirm_exists(
+        &self,
+        bundle_id: &Id,
+    ) -> storage::Result<Option<(BundleMetadata, BundleStatus)>> {
+        self.inner.confirm_exists(bundle_id).await
+    }
+
+    async fn remove_unconfirmed(&self, stream: &dyn Sender<Bundle>) -> storage::Result<()> {
+        self.inner.remove_unconfirmed(stream).await
+    }
+
+    async fn reset_peer_queue(&self, peer: u32) -> storage::Result<u64> {
+        self.inner.reset_peer_queue(peer).await
+    }
+
+    async fn reset_peer_ack_pending(&self, peer: u32) -> storage::Result<u64> {
+        self.inner.reset_peer_ack_pending(peer).await
+    }
+
+    async fn reset_service_queue(&self, service: &Eid) -> storage::Result<u64> {
+        self.inner.reset_service_queue(service).await
+    }
+
+    async fn poll_expiry(&self, stream: &dyn Sender<Bundle>) -> storage::Result<()> {
+        self.inner.poll_expiry(stream).await
+    }
+
+    async fn poll_waiting(&self, stream: &dyn Sender<Bundle>) -> storage::Result<()> {
+        self.inner.poll_waiting(stream).await
+    }
+
+    async fn poll_service_waiting(
+        &self,
+        source: Eid,
+        stream: &dyn Sender<Bundle>,
+    ) -> storage::Result<()> {
+        self.inner.poll_service_waiting(source, stream).await
+    }
+
+    async fn poll_adu_fragments(
+        &self,
+        stream: &dyn Sender<Bundle>,
+        status: &BundleStatus,
+    ) -> storage::Result<()> {
+        self.inner.poll_adu_fragments(stream, status).await
+    }
+
+    async fn poll_pending(
+        &self,
+        stream: &dyn Sender<Bundle>,
+        status: &BundleStatus,
+        limit: usize,
+    ) -> storage::Result<()> {
+        self.inner.poll_pending(stream, status, limit).await
+    }
+}
+
 async fn originate(app: &SendOnlyApp, payload: &'static [u8]) -> Eid {
     let dest: Eid = "ipn:0.2.99".parse().unwrap();
     app.sink
@@ -274,7 +369,7 @@ async fn originate(app: &SendOnlyApp, payload: &'static [u8]) -> Eid {
         .send(
             dest.clone(),
             Bytes::from_static(payload),
-            core::time::Duration::from_secs(3600),
+            Duration::from_secs(3600),
             None,
         )
         .await
@@ -282,12 +377,6 @@ async fn originate(app: &SendOnlyApp, payload: &'static [u8]) -> Eid {
     dest
 }
 
-// ---------------------------------------------------------------------------
-// Full-path tests: dispatcher -> forward
-// ---------------------------------------------------------------------------
-
-/// A streaming CLA receives the whole bundle as a single `Final` segment
-/// with an exact `total_len`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn streaming_cla_receives_single_final_segment() {
     let bpa = Bpa::builder().build().await.unwrap();
@@ -309,7 +398,7 @@ async fn streaming_cla_receives_single_final_segment() {
 
     let app = SendOnlyApp::new();
     let source_eid = bpa
-        .register_application(hardy_bpv7::eid::Service::Ipn(42), app.clone())
+        .register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
     let dest = originate(&app, b"Hello remote").await;
@@ -317,7 +406,7 @@ async fn streaming_cla_receives_single_final_segment() {
     let Event::Streamed {
         segments,
         total_len,
-    } = recv_event(&events_rx, 5).await
+    } = recv(&events_rx, 5, "a CLA event").await
     else {
         panic!("Expected the streamed door, got another event");
     };
@@ -327,7 +416,7 @@ async fn streaming_cla_receives_single_final_segment() {
     };
     assert_eq!(total_len, data.len() as u64);
 
-    let parsed = hardy_bpv7::parse::parse(data.clone()).expect("Failed to parse forwarded bundle");
+    let parsed = parse(data.clone()).expect("Failed to parse forwarded bundle");
     assert_eq!(parsed.bundle.primary.id.source, source_eid);
     assert_eq!(parsed.bundle.primary.destination, dest);
 
@@ -335,8 +424,6 @@ async fn streaming_cla_receives_single_final_segment() {
     bpa.shutdown().await;
 }
 
-/// A CLA that buffers via `stream::buffer_stream` still receives the whole
-/// bundle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn buffered_cla_receives_whole_bundle() {
     let bpa = Bpa::builder().build().await.unwrap();
@@ -363,26 +450,29 @@ async fn buffered_cla_receives_whole_bundle() {
 
     let app = SendOnlyApp::new();
     let source_eid = bpa
-        .register_application(hardy_bpv7::eid::Service::Ipn(42), app.clone())
+        .register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
     let dest = originate(&app, b"Hello adapter").await;
 
-    let Event::Forward(data) = recv_event(&events_rx, 5).await else {
+    let Event::Forward(data) = recv(&events_rx, 5, "a CLA event").await else {
         panic!("Expected the buffering CLA to assemble the bundle");
     };
-    let parsed = hardy_bpv7::parse::parse(data.clone()).expect("Failed to parse forwarded bundle");
+    let parsed = parse(data.clone()).expect("Failed to parse forwarded bundle");
     assert_eq!(parsed.bundle.primary.id.source, source_eid);
     assert_eq!(parsed.bundle.primary.destination, dest);
 
     bpa.shutdown().await;
 }
 
-/// A failed streamed attempt takes the established requeue path: the bundle
-/// returns to Waiting and a routing change re-dispatches it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_streamed_forward_is_requeued_and_retried() {
-    let bpa = Bpa::builder().build().await.unwrap();
+    let (metadata, parked_rx) = ParkObserver::new();
+    let bpa = Bpa::builder()
+        .metadata_storage(metadata)
+        .build()
+        .await
+        .unwrap();
     bpa.start(false).await;
 
     let (cla, events_rx) = StreamingCla::new(true);
@@ -400,39 +490,29 @@ async fn failed_streamed_forward_is_requeued_and_retried() {
         .unwrap();
 
     let app = SendOnlyApp::new();
-    bpa.register_application(hardy_bpv7::eid::Service::Ipn(42), app.clone())
+    bpa.register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
     originate(&app, b"Try again").await;
 
-    assert!(matches!(recv_event(&events_rx, 5).await, Event::Failed));
+    assert!(matches!(
+        recv(&events_rx, 5, "a CLA event").await,
+        Event::Failed
+    ));
 
-    // Nudge the RIB so the Waiting bundle is re-polled. The failed attempt
-    // returns the bundle to Waiting *after* the CLA reports the failure, so
-    // a single nudge can race it; each fresh peer re-triggers the poll.
-    let mut retry = None;
-    for i in 0.. {
-        cla.sink
-            .get()
-            .unwrap()
-            .add_peer(
-                cla::ClaAddress::Private(format!("peer-{i}").into_bytes().into()),
-                &[remote_node(2)],
-            )
-            .await
-            .unwrap();
-        if let Ok(Ok(event)) = tokio::time::timeout(
-            tokio::time::Duration::from_millis(500),
-            events_rx.recv_async(),
+    // The park into Waiting follows the CLA's failure report; a route
+    // change before it would miss the bundle.
+    recv(&parked_rx, 5, "the bundle to return to Waiting").await;
+    cla.sink
+        .get()
+        .unwrap()
+        .add_peer(
+            cla::ClaAddress::Private("peer-b".as_bytes().into()),
+            &[remote_node(2)],
         )
         .await
-        {
-            retry = Some(event);
-            break;
-        }
-        assert!(i < 20, "Timed out waiting for the retry");
-    }
-    let Some(Event::Streamed { segments, .. }) = retry else {
+        .unwrap();
+    let Event::Streamed { segments, .. } = recv(&events_rx, 5, "the retry").await else {
         panic!("Expected a successful retry through the streamed door");
     };
     assert!(matches!(segments.last(), Some(Segment::Final(_))));
@@ -440,14 +520,10 @@ async fn failed_streamed_forward_is_requeued_and_retried() {
     bpa.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// Direct-call tests: a buffering CLA over `stream::buffer_stream`
-// ---------------------------------------------------------------------------
-
 fn direct_call_fixture() -> (
     Arc<BufferedCla>,
-    flume::Receiver<Event>,
-    hardy_bpv7::bundle::Bundle,
+    FlumeReceiver<Event>,
+    Bpv7Bundle,
     Bytes,
     cla::ClaAddress,
 ) {
@@ -461,7 +537,6 @@ fn direct_call_fixture() -> (
     (cla, events_rx, bundle, data, addr)
 }
 
-/// The buffering path reassembles a multi-segment stream.
 #[tokio::test]
 async fn buffering_cla_concats_multi_segment_stream() {
     let (cla, events_rx, bundle, data, addr) = direct_call_fixture();
@@ -480,7 +555,6 @@ async fn buffering_cla_concats_multi_segment_stream() {
     assert_eq!(received, data);
 }
 
-/// A single-`Final` stream passes through the buffering path zero-copy.
 #[tokio::test]
 async fn buffering_cla_is_zero_copy_for_single_final() {
     let (cla, events_rx, bundle, data, addr) = direct_call_fixture();
@@ -496,8 +570,6 @@ async fn buffering_cla_is_zero_copy_for_single_final() {
     assert_eq!(received.as_ptr(), data.as_ptr());
 }
 
-/// A truncated stream is an error, and no partial bundle reaches the
-/// transport.
 #[tokio::test]
 async fn buffering_cla_truncated_stream_is_cancelled() {
     let (cla, events_rx, bundle, data, addr) = direct_call_fixture();
@@ -513,8 +585,6 @@ async fn buffering_cla_truncated_stream_is_cancelled() {
     assert!(events_rx.is_empty());
 }
 
-/// A stream completing with fewer bytes than the declared `total_len` is
-/// rejected — no short transfer reaches the transport.
 #[tokio::test]
 async fn buffering_cla_rejects_under_delivering_stream() {
     let (cla, events_rx, bundle, data, addr) = direct_call_fixture();
@@ -535,7 +605,6 @@ async fn buffering_cla_rejects_under_delivering_stream() {
     assert!(events_rx.is_empty());
 }
 
-/// A stream exceeding the declared `total_len` is rejected.
 #[tokio::test]
 async fn buffering_cla_rejects_stream_exceeding_total_len() {
     let (cla, events_rx, bundle, data, addr) = direct_call_fixture();
@@ -554,15 +623,8 @@ async fn buffering_cla_rejects_stream_exceeding_total_len() {
     assert!(events_rx.is_empty());
 }
 
-// ---------------------------------------------------------------------------
-// Legacy IPN re-encode built-in (the per-hop rewrite stage)
-// ---------------------------------------------------------------------------
-
-/// Builds a BPA on an allocator-1 node — its 3-element IPN EIDs change bytes
-/// under the legacy re-encode — with the given legacy-peer patterns, wired
-/// to a buffering CLA and a send-only application.
-async fn legacy_fixture(patterns: &[&str]) -> (Bpa, Arc<SendOnlyApp>, flume::Receiver<Event>, Eid) {
-    let node_ids = hardy_bpa::node_ids::NodeIds::try_from(
+async fn legacy_fixture(patterns: &[&str]) -> (Bpa, Arc<SendOnlyApp>, FlumeReceiver<Event>, Eid) {
+    let node_ids = NodeIds::try_from(
         [NodeId::Ipn(IpnNodeId {
             allocator_id: 1,
             node_number: 1,
@@ -602,14 +664,12 @@ async fn legacy_fixture(patterns: &[&str]) -> (Bpa, Arc<SendOnlyApp>, flume::Rec
 
     let app = SendOnlyApp::new();
     let source_eid = bpa
-        .register_application(hardy_bpv7::eid::Service::Ipn(42), app.clone())
+        .register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
     (bpa, app, events_rx, source_eid)
 }
 
-/// A next hop matching a configured legacy-peer pattern receives the bundle
-/// with `Ipn` source and destination re-encoded as `LegacyIpn` on the wire.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_peer_receives_two_element_encoding() {
     let (bpa, app, events_rx, _) = legacy_fixture(&["ipn:1.2.*"]).await;
@@ -621,16 +681,16 @@ async fn legacy_peer_receives_two_element_encoding() {
         .send(
             dest,
             Bytes::from_static(b"legacy"),
-            core::time::Duration::from_secs(3600),
+            Duration::from_secs(3600),
             None,
         )
         .await
         .unwrap();
 
-    let Event::Forward(data) = recv_event(&events_rx, 5).await else {
+    let Event::Forward(data) = recv(&events_rx, 5, "a CLA event").await else {
         panic!("Expected a forwarded bundle");
     };
-    let parsed = hardy_bpv7::parse::parse(data).expect("Failed to parse forwarded bundle");
+    let parsed = parse(data).expect("Failed to parse forwarded bundle");
     assert!(
         matches!(parsed.bundle.primary.id.source, Eid::LegacyIpn { .. }),
         "source must be re-encoded 2-element, got {:?}",
@@ -646,8 +706,6 @@ async fn legacy_peer_receives_two_element_encoding() {
     bpa.shutdown().await;
 }
 
-/// A next hop matching no configured pattern receives the canonical
-/// 3-element encoding untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn non_legacy_peer_keeps_canonical_encoding() {
     let (bpa, app, events_rx, source_eid) = legacy_fixture(&["ipn:9.9.*"]).await;
@@ -659,16 +717,16 @@ async fn non_legacy_peer_keeps_canonical_encoding() {
         .send(
             dest.clone(),
             Bytes::from_static(b"canonical"),
-            core::time::Duration::from_secs(3600),
+            Duration::from_secs(3600),
             None,
         )
         .await
         .unwrap();
 
-    let Event::Forward(data) = recv_event(&events_rx, 5).await else {
+    let Event::Forward(data) = recv(&events_rx, 5, "a CLA event").await else {
         panic!("Expected a forwarded bundle");
     };
-    let parsed = hardy_bpv7::parse::parse(data).expect("Failed to parse forwarded bundle");
+    let parsed = parse(data).expect("Failed to parse forwarded bundle");
     assert_eq!(parsed.bundle.primary.id.source, source_eid);
     assert_eq!(parsed.bundle.primary.destination, dest);
 
@@ -676,15 +734,10 @@ async fn non_legacy_peer_keeps_canonical_encoding() {
     bpa.shutdown().await;
 }
 
-// A relay on allocator 1 whose one peer, ipn:1.2, needs legacy IPN
-// encoding, with status reports on so that a drop's reason reaches the peer.
 #[cfg(feature = "rfc9173")]
-async fn legacy_relay() -> (Bpa, Arc<BufferedCla>, flume::Receiver<Event>) {
+async fn legacy_relay() -> (Bpa, Arc<BufferedCla>, FlumeReceiver<Event>) {
     let bpa = Bpa::builder()
-        .node_ids(
-            hardy_bpa::node_ids::NodeIds::try_from([NodeId::Ipn(relay_node(1))].as_slice())
-                .unwrap(),
-        )
+        .node_ids(NodeIds::try_from([NodeId::Ipn(relay_node(1))].as_slice()).unwrap())
         .ipn_legacy_peers(vec!["ipn:1.2.*".parse().unwrap()])
         .status_reports(true)
         .build()
@@ -707,8 +760,6 @@ async fn legacy_relay() -> (Bpa, Arc<BufferedCla>, flume::Receiver<Event>) {
     (bpa, cla, events_rx)
 }
 
-// A bundle from ipn:1.3.1 to an endpoint behind the legacy peer, asking for
-// deletion reports there: (the parsed bundle, its Hop Count block number).
 #[cfg(feature = "rfc9173")]
 fn legacy_bound_bundle() -> (Parsed, u64) {
     let (_, data) = Builder::new("ipn:1.3.1".parse().unwrap(), "ipn:1.2.99".parse().unwrap())
@@ -724,7 +775,7 @@ fn legacy_bound_bundle() -> (Parsed, u64) {
         .with_payload(b"legacy bound".as_slice().into())
         .build(CreationTimestamp::now())
         .expect("build the bundle");
-    let built = hardy_bpv7::parse::parse(Bytes::from(data)).unwrap();
+    let built = parse(Bytes::from(data)).unwrap();
     let hop_count = *built
         .bundle
         .blocks
@@ -735,7 +786,6 @@ fn legacy_bound_bundle() -> (Parsed, u64) {
     (built, hop_count)
 }
 
-// Hand `received` to the relay through the legacy peer's CLA.
 #[cfg(feature = "rfc9173")]
 async fn receive(cla: &BufferedCla, received: &Parsed) {
     assert_eq!(
@@ -749,19 +799,16 @@ async fn receive(cla: &BufferedCla, received: &Parsed) {
     );
 }
 
-// The bundle never leaves the node: the first thing the peer sees is the
-// deletion report, giving `UnexpectedSecurityOperation`.
 #[cfg(feature = "rfc9173")]
 async fn assert_dropped_as_unexpected(
     bpa: Bpa,
-    events_rx: flume::Receiver<Event>,
+    events_rx: FlumeReceiver<Event>,
     received: &Parsed,
 ) {
-    // The timeout only bounds a regression.
-    let Event::Forward(report) = recv_event(&events_rx, 5).await else {
+    let Event::Forward(report) = recv(&events_rx, 5, "the deletion report").await else {
         panic!("Expected the deletion report");
     };
-    let report = hardy_bpv7::parse::parse(report).expect("the report parses");
+    let report = parse(report).expect("the report parses");
     assert!(
         report.bundle.primary.flags.is_admin_record,
         "only a status report may reach the legacy peer"
@@ -774,24 +821,21 @@ async fn assert_dropped_as_unexpected(
     assert!(report.deleted.is_some());
     assert_eq!(report.reason, ReasonCode::UnexpectedSecurityOperation);
 
-    // shutdown() joins the pools: the bundle itself never left the node.
+    // shutdown() joins the pools: the barrier for the absence below.
     bpa.shutdown().await;
     assert!(events_rx.is_empty());
 }
 
-// The bundle itself, not a deletion report, reaches the peer re-encoded for
-// it, both EIDs in the two-element legacy form.
 #[cfg(feature = "rfc9173")]
 async fn assert_forwarded_legacy(
     bpa: Bpa,
-    events_rx: flume::Receiver<Event>,
+    events_rx: FlumeReceiver<Event>,
     received: &Parsed,
 ) -> Parsed {
-    // The timeout only bounds a regression.
-    let Event::Forward(data) = recv_event(&events_rx, 5).await else {
+    let Event::Forward(data) = recv(&events_rx, 5, "the forwarded bundle").await else {
         panic!("Expected the forwarded bundle");
     };
-    let forwarded = hardy_bpv7::parse::parse(data).expect("the forwarded bundle parses");
+    let forwarded = parse(data).expect("the forwarded bundle parses");
     assert!(
         !forwarded.bundle.primary.flags.is_admin_record,
         "the bundle itself, not a status report, reaches the peer"
@@ -800,7 +844,6 @@ async fn assert_forwarded_legacy(
         forwarded.bundle.primary.id.timestamp, received.bundle.primary.id.timestamp,
         "the forwarded bundle is the received one"
     );
-    // The re-encode keeps the node and service numbers.
     let legacy = |eid: &Eid| match eid {
         Eid::Ipn {
             fqnn,
@@ -819,15 +862,14 @@ async fn assert_forwarded_legacy(
         forwarded.bundle.primary.destination,
         legacy(&received.bundle.primary.destination)
     );
-    // shutdown() joins the pools. The bundle leaves once; the deletion
-    // report its completed forward sends (it requests one) follows it
-    // unless shutdown() unregisters the CLA first.
+    // shutdown() joins the pools; the deletion report the forward requests
+    // follows the bundle unless shutdown() unregisters the CLA first.
     bpa.shutdown().await;
     for event in events_rx.drain() {
         let Event::Forward(data) = event else {
             panic!("only the bundle and its reports leave the node");
         };
-        let report = hardy_bpv7::parse::parse(data).expect("the report parses");
+        let report = parse(data).expect("the report parses");
         assert!(
             report.bundle.primary.flags.is_admin_record,
             "the bundle leaves once"
@@ -836,8 +878,6 @@ async fn assert_forwarded_legacy(
     forwarded
 }
 
-// Sign `targets` of `bundle` under `scope` from its source: one BIB where
-// the scope lets the targets share it, one each otherwise.
 #[cfg(feature = "rfc9173")]
 fn signed(bundle: &Parsed, targets: &[u64], scope: ScopeFlags, key: &Key) -> Parsed {
     let mut signing = Signer::new(&bundle.bundle, &bundle.data);
@@ -852,18 +892,12 @@ fn signed(bundle: &Parsed, targets: &[u64], scope: ScopeFlags, key: &Key) -> Par
             .map_err(|(_, e)| e)
             .expect("sign the target");
     }
-    hardy_bpv7::parse::parse(Bytes::from(
+    parse(Bytes::from(
         signing.rebuild().expect("rebuild the signed bundle"),
     ))
     .unwrap()
 }
 
-/// A legacy next hop needs a re-encoded primary block, and a BIB signs the
-/// primary, so the signature could not survive: the bundle is dropped with
-/// `UnexpectedSecurityOperation`. The one BIB also covers the Hop Count,
-/// which the per-hop rewrite updates and strips from that BIB: the primary
-/// stays signed regardless. The scope leaves the security header out, so
-/// the two targets share the BIB.
 #[cfg(feature = "rfc9173")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_peer_drops_a_bundle_with_a_signed_primary() {
@@ -890,8 +924,6 @@ async fn legacy_peer_drops_a_bundle_with_a_signed_primary() {
     assert_dropped_as_unexpected(bpa, events_rx, &received).await;
 }
 
-/// No BIB targets the primary, but the payload's BIB has the primary in its
-/// scope (RFC 9173's default), so the re-encode would break it: dropped.
 #[cfg(feature = "rfc9173")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_peer_drops_a_bundle_whose_bib_scopes_the_primary() {
@@ -903,8 +935,6 @@ async fn legacy_peer_drops_a_bundle_whose_bib_scopes_the_primary() {
     assert_dropped_as_unexpected(bpa, events_rx, &received).await;
 }
 
-/// A payload BIB whose scope leaves the primary out survives the re-encode:
-/// the bundle goes to the legacy peer, and the signature still verifies.
 #[cfg(feature = "rfc9173")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_peer_takes_a_bundle_whose_bib_leaves_the_primary_out() {
@@ -924,7 +954,7 @@ async fn legacy_peer_takes_a_bundle_whose_bib_leaves_the_primary_out() {
     receive(&cla, &received).await;
     let forwarded = assert_forwarded_legacy(bpa, events_rx, &received).await;
     assert_eq!(forwarded.bibs.len(), 1, "the payload's BIB travels");
-    let deferred = hardy_bpv7::checks::verify_all_bibs(
+    let deferred = verify_all_bibs(
         &forwarded.data,
         &KeySet::new(vec![key]),
         &forwarded.bundle.blocks,
@@ -936,15 +966,13 @@ async fn legacy_peer_takes_a_bundle_whose_bib_leaves_the_primary_out() {
     assert!(deferred.is_empty(), "every target is resident");
 }
 
-/// A BCB whose AAD scope includes the primary (RFC 9173's default) counts
-/// the same way: dropped.
 #[cfg(feature = "rfc9173")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_peer_drops_a_bundle_whose_bcb_scopes_the_primary() {
     let (bpa, cla, events_rx) = legacy_relay().await;
     let (built, _) = legacy_bound_bundle();
     let key = enc_key();
-    let received = hardy_bpv7::parse::parse(Bytes::from(
+    let received = parse(Bytes::from(
         Encryptor::new(&built.bundle, &built.data)
             .encrypt_block(
                 1,
@@ -963,15 +991,13 @@ async fn legacy_peer_drops_a_bundle_whose_bcb_scopes_the_primary() {
     assert_dropped_as_unexpected(bpa, events_rx, &received).await;
 }
 
-/// A BCB whose AAD scope leaves the primary out survives the re-encode: the
-/// bundle goes to the legacy peer, and its payload still decrypts.
 #[cfg(feature = "rfc9173")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_peer_takes_a_bundle_whose_bcb_leaves_the_primary_out() {
     let (bpa, cla, events_rx) = legacy_relay().await;
     let (built, _) = legacy_bound_bundle();
     let key = enc_key();
-    let received = hardy_bpv7::parse::parse(Bytes::from(
+    let received = parse(Bytes::from(
         Encryptor::new(&built.bundle, &built.data)
             .encrypt_block(
                 1,
@@ -1004,9 +1030,6 @@ async fn legacy_peer_takes_a_bundle_whose_bcb_leaves_the_primary_out() {
     assert_eq!(payload.as_ref(), b"legacy bound");
 }
 
-/// A default-scope BIB over the Hop Count alone goes with the per-hop
-/// rewrite, which replaces that block and strips the emptied BIB before the
-/// re-encode: nothing is left to break, so the bundle goes to the peer.
 #[cfg(feature = "rfc9173")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_peer_takes_a_bundle_whose_only_bib_the_rewrite_removes() {
@@ -1026,11 +1049,7 @@ async fn legacy_peer_takes_a_bundle_whose_only_bib_the_rewrite_removes() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Relaying BPSec-protected bundles (the per-hop rewrite stage)
-// ---------------------------------------------------------------------------
-
-// Immaterial key values: generated per the no-literal-keys rule.
+// Immaterial key bytes, generated (T22).
 #[cfg(feature = "rfc9173")]
 fn random_key(len: usize) -> Vec<u8> {
     let mut k = vec![0u8; len];
@@ -1074,10 +1093,6 @@ fn relay_node(node_number: u32) -> IpnNodeId {
     }
 }
 
-// A bundle as a relay receives it: the source signed then encrypted the
-// payload (so its BIB is encrypted too), and an earlier relay has stamped
-// PreviousNode and bumped the hop count. With `encrypt_hop_count`, the Hop
-// Count block is BCB-encrypted as well, under `enc_key`.
 #[cfg(feature = "rfc9173")]
 fn protected_bundle(sign_key: &Key, enc_key: &Key, encrypt_hop_count: bool) -> Parsed {
     let source: Eid = "ipn:1.3.1".parse().unwrap();
@@ -1088,12 +1103,12 @@ fn protected_bundle(sign_key: &Key, enc_key: &Key, encrypt_hop_count: bool) -> P
         })
         .add_extension_block(block::Type::PreviousNode)
         .expect("add the PreviousNode block")
-        .build(hardy_cbor::encode::emit(&Eid::from(relay_node(4))).0.into())
+        .build(emit(&Eid::from(relay_node(4))).0.into())
         .with_payload(b"relay me".as_slice().into())
         .build(CreationTimestamp::now())
         .expect("build the bundle");
-    let built = hardy_bpv7::parse::parse(Bytes::from(data)).unwrap();
-    let signed = hardy_bpv7::parse::parse(Bytes::from(
+    let built = parse(Bytes::from(data)).unwrap();
+    let signed = parse(Bytes::from(
         Signer::new(&built.bundle, &built.data)
             .sign_block(
                 1,
@@ -1138,32 +1153,26 @@ fn protected_bundle(sign_key: &Key, enc_key: &Key, encrypt_hop_count: bool) -> P
             .map_err(|(_, e)| e)
             .expect("encrypt the Hop Count block");
     }
-    hardy_bpv7::parse::parse(Bytes::from(
+    parse(Bytes::from(
         encryptor.rebuild().expect("rebuild the encrypted bundle"),
     ))
     .unwrap()
 }
 
-// A key provider lending the same keys for every bundle.
 #[cfg(feature = "rfc9173")]
 struct FixedKeys(Vec<Key>);
 
 #[cfg(feature = "rfc9173")]
 impl KeyProvider for FixedKeys {
-    fn key_source(&self, _bundle: &hardy_bpv7::Bundle, _data: &[u8]) -> Box<dyn KeySource> {
+    fn key_source(&self, _bundle: &Bpv7Bundle, _data: &[u8]) -> Box<dyn KeySource> {
         Box::new(KeySet::new(self.0.clone()))
     }
 }
 
-// Relays `received` through node 1.1 holding `keys` (none for a keyless
-// relay) toward its peer node 1.2, returning the forwarded bundle.
 #[cfg(feature = "rfc9173")]
 async fn relay(received: &Bytes, keys: Vec<Key>) -> Parsed {
     let bpa = Bpa::builder()
-        .node_ids(
-            hardy_bpa::node_ids::NodeIds::try_from([NodeId::Ipn(relay_node(1))].as_slice())
-                .unwrap(),
-        )
+        .node_ids(NodeIds::try_from([NodeId::Ipn(relay_node(1))].as_slice()).unwrap())
         .key_provider(Arc::new(FixedKeys(keys)))
         .build()
         .await
@@ -1209,20 +1218,16 @@ async fn relay(received: &Bytes, keys: Vec<Key>) -> Parsed {
         cla::Acceptance::Accepted
     );
 
-    // The timeout only bounds a regression: a relay that refuses the
-    // bundle never offers it to the peer.
-    let Event::Forward(forwarded) = recv_event(&events_rx, 5).await else {
+    let Event::Forward(forwarded) = recv(&events_rx, 5, "the relayed bundle").await else {
         panic!("Expected the relay to forward the bundle");
     };
 
-    // shutdown() joins the pools, so anything the relay was going to offer
-    // has reached the CLA by the time it returns: nothing further arrived.
+    // shutdown() joins the pools: the barrier for the absence below.
     bpa.shutdown().await;
     assert!(events_rx.is_empty());
-    hardy_bpv7::parse::parse(forwarded).expect("the forwarded bundle parses")
+    parse(forwarded).expect("the forwarded bundle parses")
 }
 
-// The block of `block_type` in `parsed`.
 #[cfg(feature = "rfc9173")]
 fn extension(parsed: &Parsed, block_type: block::Type) -> &block::Block {
     parsed
@@ -1233,8 +1238,6 @@ fn extension(parsed: &Parsed, block_type: block::Type) -> &block::Block {
         .expect("the block is present")
 }
 
-// Every BCB-covered or security block of `received` leaves the relay
-// byte-identical, under the same block number.
 #[cfg(feature = "rfc9173")]
 fn assert_protected_blocks_untouched(received: &Parsed, out: &Parsed) {
     for (n, before) in received.bundle.blocks.iter().filter(|(_, b)| {
@@ -1254,11 +1257,6 @@ fn assert_protected_blocks_untouched(received: &Parsed, out: &Parsed) {
     }
 }
 
-// A keyless relay forwards a bundle whose payload was signed then
-// encrypted (so its BIB is encrypted too) and which already carries a
-// PreviousNode and a HopCount from earlier hops: both per-hop rewrites go
-// ahead, and the payload, BIB and BCBs leave byte-identical, so the
-// payload still decrypts under the original key downstream.
 #[cfg(feature = "rfc9173")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keyless_relay_forwards_a_signed_then_encrypted_bundle() {
@@ -1288,9 +1286,7 @@ async fn keyless_relay_forwards_a_signed_then_encrypted_bundle() {
     assert_eq!(payload.as_ref(), b"relay me");
 }
 
-// A keyless relay can't read an encrypted Hop Count. The increment is a
-// SHOULD (RFC 9171 §4.4.3), so the bundle passes ingress and the block
-// travels unchanged with its BCB; the PreviousNode is still replaced.
+// RFC 9171 Section 4.4.3: the hop count increment is a SHOULD.
 #[cfg(feature = "rfc9173")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keyless_relay_forwards_an_encrypted_hop_count_unchanged() {
@@ -1311,11 +1307,7 @@ async fn keyless_relay_forwards_an_encrypted_hop_count_unchanged() {
     assert_eq!(previous, Eid::from(relay_node(1)), "the relay names itself");
 }
 
-// A relay holding the decryption key reads the encrypted Hop Count at
-// ingress, but the bundle carries an encrypted BIB that may cover it, so
-// the per-hop rewrite cannot safely update the block. The increment is a
-// SHOULD, so the block travels unchanged, still counting one hop, rather
-// than holding the bundle back.
+// RFC 9171 Section 4.4.3: the hop count increment is a SHOULD.
 #[cfg(feature = "rfc9173")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn key_holding_relay_forwards_a_possibly_signed_hop_count_unchanged() {
