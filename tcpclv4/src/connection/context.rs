@@ -126,7 +126,7 @@ impl ConnectionContext {
             return transport::terminate(
                 codec::MessageCodec::new_framed(stream),
                 codec::SessionTermReasonCode::VersionMismatch,
-                self.contact_timeout.get(),
+                self.contact_timeout_duration(),
                 &self.task_cancel_token,
             )
             .await;
@@ -154,7 +154,7 @@ impl ConnectionContext {
             return transport::terminate(
                 codec::MessageCodec::new_framed(stream),
                 codec::SessionTermReasonCode::ContactFailure,
-                self.contact_timeout.get(),
+                self.contact_timeout_duration(),
                 &self.task_cancel_token,
             )
             .await;
@@ -187,7 +187,7 @@ impl ConnectionContext {
         let peer_init = loop {
             match transport::next_with_timeout(
                 &mut transport,
-                self.contact_timeout.get(),
+                self.contact_timeout_duration(),
                 &self.task_cancel_token,
             )
             .await
@@ -256,7 +256,7 @@ impl ConnectionContext {
                 return transport::terminate(
                     transport,
                     codec::SessionTermReasonCode::ContactFailure,
-                    keepalive_interval * 2,
+                    tokio::time::Duration::from_secs(u64::from(keepalive_interval) * 2),
                     &self.task_cancel_token,
                 )
                 .await;

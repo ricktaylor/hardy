@@ -6,7 +6,7 @@ use crate::session::Error;
 pub async fn terminate<T>(
     mut transport: T,
     reason_code: codec::SessionTermReasonCode,
-    timeout: u16,
+    reply_timeout: tokio::time::Duration,
     cancel_token: &tokio_util::sync::CancellationToken,
 ) where
     T: futures::StreamExt<Item = Result<codec::Message, codec::Error>>
@@ -30,7 +30,7 @@ pub async fn terminate<T>(
         .is_ok()
     {
         loop {
-            match next_with_timeout(&mut transport, timeout, cancel_token).await {
+            match next_with_timeout(&mut transport, reply_timeout, cancel_token).await {
                 Err(e) => {
                     debug!("Failed to read next message: {e:?}");
                     break;
@@ -79,17 +79,14 @@ pub async fn terminate<T>(
 #[cfg_attr(feature = "instrument", instrument(skip(transport, cancel_token)))]
 pub async fn next_with_timeout<T>(
     transport: &mut T,
-    timeout: u16,
+    read_timeout: tokio::time::Duration,
     cancel_token: &tokio_util::sync::CancellationToken,
 ) -> Result<codec::Message, Error>
 where
     T: futures::StreamExt<Item = Result<codec::Message, codec::Error>> + std::marker::Unpin,
 {
     tokio::select! {
-        r = tokio::time::timeout(
-            tokio::time::Duration::from_secs(timeout as u64),
-            transport.next(),
-        ) => match r {
+        r = tokio::time::timeout(read_timeout, transport.next()) => match r {
             Ok(Some(Ok(m))) => {
                 Ok(m)
             }
