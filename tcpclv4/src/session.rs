@@ -234,9 +234,9 @@ async fn run_ingest(
     }
 }
 
-// Keepalives are filtered out, and a peer silent for twice the keepalive
-// interval times out. A free function so a caller can select over it while
-// holding borrows of other Session fields (e.g. the writer).
+/// Keepalives are filtered out, and a peer silent for twice the keepalive
+/// interval times out. A free function so a caller can select over it while
+/// holding borrows of other [`Session`] fields (e.g. the writer).
 async fn next_msg<R>(
     reader: &mut R,
     keepalive_interval: Option<tokio::time::Duration>,
@@ -409,10 +409,9 @@ where
         };
 
         if msg.data.len() + bundle.len() > self.transfer_mru {
-            // Bundle beyond negotiated MRU: XFER_REFUSE is the
-            // protocol-level answer (RFC 9174 Section 5.2.4), and the
-            // transfer's remaining segments are swallowed above rather than
-            // rejected one by one
+            // A bundle past the negotiated MRU is refused with XFER_REFUSE (RFC
+            // 9174 Section 5.2.4); the transfer's later segments are swallowed
+            // above.
             self.ingress_bundle = None;
             self.refusing = (!msg.message_flags.end).then_some(msg.transfer_id);
 
@@ -522,11 +521,9 @@ where
             codec::Message::TransferRefuse(msg) => {
                 if let Some(ack) = self.acks.front() {
                     if ack.transfer_id == msg.transfer_id {
-                        // RFC 9174 Section 5.2.4: once the peer refuses a
-                        // transfer it refuses that transfer's later
-                        // segments too, and any XFER_ACK it sent first
-                        // arrived ahead of the refusal, so none follows:
-                        // drop every outstanding expectation for it.
+                        // RFC 9174 Section 5.2.4: a refusing peer refuses the
+                        // transfer's later segments, and any XFER_ACK it sent
+                        // first arrives ahead of the refusal, so none follows.
                         self.acks.retain(|a| a.transfer_id != msg.transfer_id);
 
                         metrics::counter!("tcpclv4.transfers.refused", "reason" => match msg.reason_code {
@@ -884,8 +881,9 @@ where
 
         let cancel_token = self.cancel_token.clone();
         let e = loop {
-            // Keepalives are sent by the writer task, and received bundles dispatched
-            // by the ingest task, so this loop never waits on either.
+            // Keepalives are sent by the writer task, and received bundles
+            // dispatched by the ingest task, so this loop never waits on
+            // either.
             let msg = tokio::select! {
                 _ = cancel_token.cancelled() => {
                     if self.cla_cancel_token.is_cancelled() {
@@ -1186,7 +1184,7 @@ mod tests {
         );
     }
 
-    // The session observes the closed ingest queue as a send error
+    // The session observes the closed ingest queue as a send error.
     #[tokio::test]
     async fn ingest_stops_unacknowledged_on_dispatch_failure() {
         let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel(16);
@@ -1340,7 +1338,7 @@ mod tests {
         ));
     }
 
-    // UT-TCP-04: send_once against production code.
+    // UT-TCP-04: `send_once` against production code.
 
     // Drive send_once against a mini peer: a pump task acknowledges each
     // segment exactly as RFC 9174 prescribes (echoed flags, cumulative

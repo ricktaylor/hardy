@@ -44,8 +44,8 @@ pub struct Tcpclv4 {
     transfer_mru: NonZeroU64,
     max_idle_connections: usize,
     max_outstanding_transfers: NonZeroUsize,
-    // The listeners' bound addresses, read when the entity is built: the
-    // sockets themselves move to their accept tasks at registration
+    /// The listeners' bound addresses, read when the entity is built: the
+    /// sockets themselves move to their accept tasks at registration.
     listen_addresses: Vec<SocketAddr>,
 
     tls: Option<Arc<tls::Tls>>,
@@ -354,8 +354,8 @@ impl Cla for Tcpclv4 {
 // times before falling back to a last try on a busy session.
 const DIAL_ATTEMPTS: usize = 5;
 
-// Returns the transfer's terminal outcome: `Completed` only once the peer
-// has acknowledged all of it.
+/// Returns the transfer's terminal outcome: `Completed` only once the peer
+/// has acknowledged all of it.
 async fn transmit(
     tasks: Arc<hardy_async::TaskPool>,
     ctx: &connection::context::ConnectionContext,
@@ -379,7 +379,7 @@ async fn transmit(
         };
 
         // No dial lock means no dialled session has reached this address, an
-        // accepted pool's or one with no pool: queue, never dial
+        // accepted pool's or one with no pool: queue, never dial.
         let Some(dial_lock) = ctx.registry.dial_lock(remote_addr) else {
             return ctx
                 .registry
@@ -436,12 +436,20 @@ async fn transmit(
 
 #[cfg(test)]
 mod tests {
-    use core::iter;
-    use std::{collections::HashMap, net::Ipv6Addr};
+    use core::iter::from_fn;
+    use std::{collections::HashMap, io::ErrorKind, net::Ipv6Addr};
 
+    use hardy_bpa::{
+        Bytes,
+        cla::{Acceptance, Segment},
+        stream::{self, concat_stream},
+    };
     use hardy_bpv7::eid::IpnNodeId;
     use tokio::{
-        sync::{mpsc, oneshot},
+        sync::{
+            mpsc::{self, UnboundedReceiver, UnboundedSender, unbounded_channel},
+            oneshot,
+        },
         time::{Duration, timeout},
     };
 
@@ -479,28 +487,26 @@ mod tests {
         }
     }
 
-    // What a `RecordingSink` saw, in order
+    // What a `RecordingSink` saw, in order.
     #[derive(Debug, PartialEq, Eq)]
     enum Event {
         Add(ClaAddress),
         Remove(ClaAddress),
-        Dispatch(Option<ClaAddress>, hardy_bpa::Bytes),
+        Dispatch(Option<ClaAddress>, Bytes),
     }
 
-    // A sink that keeps the BPA's adjacency claims (one per address; a
-    // second add_peer at a claimed address is refused) and reports every
-    // claim change and delivered bundle on a channel, in order. Arming
-    // `hold_next_add` parks the next add_peer before it claims: a BPA
-    // that has not yet answered, as over gRPC.
+    // Keeps the BPA's one claim per address and reports each claim change
+    // and delivered bundle, in order. `hold_next_add` parks the next
+    // `add_peer` before it claims, as a BPA over gRPC that has not answered.
     struct RecordingSink {
         claims: Mutex<HashMap<ClaAddress, Vec<NodeId>>>,
-        events: tokio::sync::mpsc::UnboundedSender<Event>,
+        events: UnboundedSender<Event>,
         held_add: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     }
 
     impl RecordingSink {
-        fn new() -> (Self, tokio::sync::mpsc::UnboundedReceiver<Event>) {
-            let (events, rx) = tokio::sync::mpsc::unbounded_channel();
+        fn new() -> (Self, UnboundedReceiver<Event>) {
+            let (events, rx) = unbounded_channel();
             (
                 Self {
                     claims: Mutex::new(HashMap::new()),
@@ -511,11 +517,9 @@ mod tests {
             )
         }
 
-        // Parks the next add_peer: the receiver resolves once that call
-        // has started, and the call goes on when the sender fires
+        // Parks the next `add_peer`: the receiver resolves once that call
+        // has started, and the call goes on when the sender fires.
         fn hold_next_add(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-            // `oneshot` stays qualified: this module also names the mpsc
-            // and BPA stream receivers
             let (started_tx, started_rx) = oneshot::channel();
             let (release_tx, release_rx) = oneshot::channel();
             *self.held_add.lock().unwrap() = Some((started_tx, release_rx));
@@ -531,15 +535,13 @@ mod tests {
             &self,
             _peer_node: Option<&NodeId>,
             peer_addr: Option<&ClaAddress>,
-            stream: &mut dyn hardy_bpa::stream::Receiver<cla::Segment>,
-        ) -> cla::Result<cla::Acceptance> {
-            let bundle = hardy_bpa::stream::concat_stream(stream, usize::MAX)
-                .await
-                .unwrap();
+            stream: &mut dyn stream::Receiver<Segment>,
+        ) -> cla::Result<Acceptance> {
+            let bundle = concat_stream(stream, usize::MAX).await.unwrap();
             _ = self
                 .events
                 .send(Event::Dispatch(peer_addr.cloned(), bundle));
-            Ok(cla::Acceptance::Accepted)
+            Ok(Acceptance::Accepted)
         }
 
         async fn add_peer(&self, cla_addr: ClaAddress, node_ids: &[NodeId]) -> cla::Result<bool> {
@@ -582,13 +584,13 @@ mod tests {
     }
 
     // A registered entity for `node` listening on an ephemeral loopback
-    // port, with its sink's claims, its event stream and its listen address
+    // port, with its sink's claims, its event stream and its listen address.
     async fn entity(
         node: u32,
     ) -> (
         Tcpclv4,
         Arc<RecordingSink>,
-        tokio::sync::mpsc::UnboundedReceiver<Event>,
+        UnboundedReceiver<Event>,
         SocketAddr,
     ) {
         let cla = Tcpclv4::builder()
@@ -603,7 +605,7 @@ mod tests {
         (cla, sink, events, listen)
     }
 
-    // Shares a `RecordingSink` between the entity and the test
+    // Shares a `RecordingSink` between the entity and the test.
     struct ArcSink(Arc<RecordingSink>);
 
     #[async_trait]
@@ -614,8 +616,8 @@ mod tests {
             &self,
             peer_node: Option<&NodeId>,
             peer_addr: Option<&ClaAddress>,
-            stream: &mut dyn hardy_bpa::stream::Receiver<cla::Segment>,
-        ) -> cla::Result<cla::Acceptance> {
+            stream: &mut dyn stream::Receiver<Segment>,
+        ) -> cla::Result<Acceptance> {
             self.0.dispatch(peer_node, peer_addr, stream).await
         }
 
@@ -636,23 +638,23 @@ mod tests {
         }
     }
 
-    async fn next_event(events: &mut tokio::sync::mpsc::UnboundedReceiver<Event>) -> Event {
-        // the timeout only bounds a regression; the event follows at once
+    async fn next_event(events: &mut UnboundedReceiver<Event>) -> Event {
+        // The timeout only bounds a regression; the event follows at once.
         timeout(Duration::from_secs(10), events.recv())
             .await
             .expect("no sink event")
             .expect("sink dropped")
     }
 
-    // Forward `payload` from `cla` to `to` and wait for the peer's sink to
-    // deliver it: returns the ingress address the peer recorded
+    // Forwards `payload` from `cla` to `to` and waits for the peer's sink to
+    // deliver it, returning the ingress address the peer recorded.
     async fn deliver(
         cla: &Tcpclv4,
         to: SocketAddr,
         payload: &'static [u8],
-        peer_events: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,
+        peer_events: &mut UnboundedReceiver<Event>,
     ) -> Option<ClaAddress> {
-        let mut bundle = hardy_bpa::Bytes::from_static(payload);
+        let mut bundle = Bytes::from_static(payload);
         let result = cla
             .forward(
                 None,
@@ -701,7 +703,7 @@ mod tests {
             HashMap::from([(ClaAddress::Tcp(b_listen), vec![ipn(2)])])
         );
 
-        // B's bundles still arrive over the session B dialled
+        // B's bundles still arrive over the session B dialled.
         assert_eq!(
             deliver(&b, a_listen, b"from B", &mut a_events).await,
             Some(ClaAddress::Tcp(inbound))
@@ -723,7 +725,7 @@ mod tests {
             next_event(&mut a_events).await,
             Event::Add(ClaAddress::Tcp(b_listen))
         );
-        // B advertises A's session until B's own dial takes over
+        // B advertises A's session until B's own dial takes over.
         let Event::Add(ClaAddress::Tcp(at_b)) = next_event(&mut b_events).await else {
             panic!("expected an adjacency for A's session at B");
         };
@@ -739,7 +741,7 @@ mod tests {
         );
 
         // The delivery is the barrier: B's session registered at A before
-        // its first bundle reached A's sink, with no claim change between
+        // its first bundle reached A's sink, with no claim change between.
         let Some(ClaAddress::Tcp(inbound)) = deliver(&b, a_listen, b"from B", &mut a_events).await
         else {
             panic!("expected B's session's address");
@@ -754,7 +756,7 @@ mod tests {
         b.on_unregister().await;
     }
 
-    // The sink parks the registration's add_peer, by which point the session
+    // The sink parks the registration's `add_peer`, by which point the session
     // is already in its pool.
     #[tokio::test]
     async fn dial_abandoned_while_registering_leaves_no_orphaned_pool() {
@@ -765,7 +767,7 @@ mod tests {
         let mut dial = Box::pin(a.connect(&b_listen));
         tokio::select! {
             r = &mut dial => panic!("connect returned {r:?} before its session registered"),
-            // the timeout only bounds a regression; the dial follows at once
+            // The timeout only bounds a regression; the dial follows at once.
             r = timeout(Duration::from_secs(10), registering) => {
                 r.expect("the dial never reached registration")
                     .expect("the sink dropped the held call");
@@ -775,13 +777,13 @@ mod tests {
         _ = release.send(());
 
         b.on_unregister().await;
-        // the timeout only bounds a regression; the session ends at once
+        // The timeout only bounds a regression; the session ends at once.
         timeout(Duration::from_secs(10), a.sessions_closed(b_listen))
             .await
             .expect("the abandoned dial's session was never unregistered");
 
         // Unregistration waits for the session's task, which withdraws the
-        // adjacency its registration claimed
+        // adjacency its registration claimed.
         a.on_unregister().await;
         assert!(a_sink.claims.lock().unwrap().is_empty());
     }
@@ -796,7 +798,7 @@ mod tests {
         assert!(matches!(r, Err(cla::Error::Disconnected)), "{r:?}");
         assert_eq!(
             listener.accept().map_err(|e| e.kind()).err(),
-            Some(std::io::ErrorKind::WouldBlock),
+            Some(ErrorKind::WouldBlock),
             "an unregistered entity dialled"
         );
     }
@@ -862,19 +864,19 @@ mod tests {
             .build()
             .unwrap();
         cla.on_register(Box::new(MockSink), &[], None).await;
-        let ctx = cla.connection_context().unwrap();
+        let context = cla.connection_context().unwrap();
 
         let outcome = transmit(
             cla.tasks.clone(),
-            &ctx,
+            &context,
             address,
-            hardy_bpa::Bytes::from_static(b"bundle"),
+            Bytes::from_static(b"bundle"),
         )
         .await;
         assert_eq!(outcome, TransferOutcome::Failed);
         assert_eq!(
             listener.accept().map_err(|e| e.kind()).err(),
-            Some(std::io::ErrorKind::WouldBlock),
+            Some(ErrorKind::WouldBlock),
             "transmit dialled an address no dialled session had reached"
         );
     }
@@ -893,11 +895,12 @@ mod tests {
             .build()
             .unwrap();
         cla.on_register(Box::new(MockSink), &[], None).await;
-        let ctx = cla.connection_context().unwrap();
+        let context = cla.connection_context().unwrap();
 
         let (tx, _rx) = mpsc::channel(1);
         let local_addr = SocketAddr::from(([127, 0, 0, 1], 1));
-        ctx.registry
+        context
+            .registry
             .register_session(
                 Arc::new(MockSink),
                 connection::Connection { tx, local_addr },
@@ -906,19 +909,22 @@ mod tests {
                 None,
             )
             .await;
-        ctx.registry.unregister_session(&local_addr, &address).await;
+        context
+            .registry
+            .unregister_session(&local_addr, &address)
+            .await;
 
         let outcome = transmit(
             cla.tasks.clone(),
-            &ctx,
+            &context,
             address,
-            hardy_bpa::Bytes::from_static(b"bundle"),
+            Bytes::from_static(b"bundle"),
         )
         .await;
         assert_eq!(outcome, TransferOutcome::Failed);
         assert_eq!(
             listener.accept().map_err(|e| e.kind()).err(),
-            Some(std::io::ErrorKind::WouldBlock),
+            Some(ErrorKind::WouldBlock),
             "transmit dialled an address only accepted sessions had reached"
         );
     }
@@ -1026,12 +1032,12 @@ mod tests {
             panic!("a dial to a peer that never answers must fail");
         };
         assert!(matches!(
-            e.downcast_ref::<Error>(),
-            Some(Error::Session(session::Error::PeerTimeout))
+            e.downcast_ref::<error::Error>(),
+            Some(error::Error::Session(session::Error::PeerTimeout))
         ));
 
         listener.set_nonblocking(true).unwrap();
-        assert_eq!(iter::from_fn(|| listener.accept().ok()).count(), 5);
+        assert_eq!(from_fn(|| listener.accept().ok()).count(), 5);
     }
 
     // The shipped default listens on `[::]`. Skipped on a host without IPv6

@@ -1,4 +1,4 @@
-use core::{fmt, mem::take, ops::ControlFlow, time::Duration};
+use core::{fmt::Display, mem::take, ops::ControlFlow, time::Duration};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -17,15 +17,15 @@ use crate::config::Config;
 // The least time between two dials of one static peer.
 const PEER_REDIAL_INTERVAL: Duration = Duration::from_secs(5);
 
-// The run of consecutive failed attempts to reach one static peer. A peer
-// that stays down is redialled every few seconds, so an outage is logged at
-// warn when it starts and at info when it ends, and the attempts in between
-// at debug.
+/// The run of consecutive failed attempts to reach one static peer. A peer
+/// that stays down is redialled every few seconds, so an outage is logged at
+/// warn when it starts and at info when it ends, and the attempts in between
+/// at debug.
 #[derive(Default)]
 struct DialFailures(u32);
 
 impl DialFailures {
-    fn report(&mut self, peer: &str, reason: impl fmt::Display) {
+    fn report(&mut self, peer: &str, reason: impl Display) {
         self.0 = self.0.saturating_add(1);
         if self.0 == 1 {
             warn!("Peer {peer} is unreachable: {reason}");
@@ -38,7 +38,7 @@ impl DialFailures {
         self.0 > 0
     }
 
-    // Ends the run, returning how many attempts it held.
+    /// Ends the run, returning how many attempts it held.
     fn end(&mut self) -> u32 {
         take(&mut self.0)
     }
@@ -53,9 +53,9 @@ pub struct Tcpclv4Server {
 }
 
 impl Tcpclv4Server {
-    // TLS material is loaded and listeners bound here, so their errors surface
-    // before the server runs. `tasks` comes from the composition root, which
-    // owns process policy (signals to the pool's cancellation token).
+    /// TLS material is loaded and listeners bound here, so their errors surface
+    /// before the server runs. `tasks` comes from the composition root, which
+    /// owns process policy (signals to the pool's cancellation token).
     pub fn new(config: Config, tasks: TaskPool) -> anyhow::Result<Self> {
         let cla = Tcpclv4::try_from(config.cla).context("Failed to create the TCPCLv4 CLA")?;
         Ok(Self {
@@ -108,17 +108,17 @@ impl Tcpclv4Server {
         Ok(())
     }
 
-    // Unregister first, so the BPA stops offering bundles and sweeps this CLA's
-    // queues, then wait for the remaining tasks.
+    /// Unregisters first, so the BPA stops offering bundles and sweeps this
+    /// CLA's queues, then waits for the remaining tasks.
     async fn shutdown(&self) {
         self.cla.unregister().await;
         self.tasks.shutdown().await;
     }
 
-    // Resolution and connection failures are not fatal: a static peer may not
-    // be up yet. Cancellation stops it at any await, a name lookup or a dial in
-    // progress included. The BPA's dial subsystem
-    // (bpa/docs/dial_on_demand_plan.md) is planned to take this over.
+    /// Resolution and connection failures are not fatal: a static peer may not
+    /// be up yet. Cancellation stops it at any await, a name lookup or a dial
+    /// in progress included. The BPA's dial subsystem
+    /// (`bpa/docs/dial_on_demand_plan.md`) is planned to take this over.
     async fn connect_peer(
         cla: &Tcpclv4,
         peer: &str,
@@ -142,7 +142,7 @@ impl Tcpclv4Server {
             .await;
     }
 
-    // Breaks when the entity has unregistered.
+    /// Breaks when the entity has unregistered.
     async fn dial_and_hold(
         cla: &Tcpclv4,
         peer: &str,
@@ -186,17 +186,18 @@ impl Tcpclv4Server {
 
 #[cfg(test)]
 mod tests {
-    // Aliased: this module's `TcpListener` is tokio's
+    use core::fmt::Debug;
+    // The std `TcpListener` is aliased beside tokio's.
     use std::{
         io::ErrorKind,
-        net::{SocketAddr, TcpListener as BlockingTcpListener},
+        net::{SocketAddr, TcpListener as StdTcpListener},
         sync::{Mutex, OnceLock},
-        thread::{self, ThreadId},
+        thread::{ThreadId, current},
     };
 
     use hardy_bpa::{
         async_trait,
-        cla::{self, Cla, ClaAddress, Segment, Sink, TransferOutcome},
+        cla::{self, Acceptance, Cla as _, ClaAddress, Segment, Sink, TransferOutcome},
         stream::Receiver,
     };
     use hardy_bpv7::{
@@ -205,9 +206,10 @@ mod tests {
     };
     use hardy_tcpclv4::ContactTimeout;
     use tokio::{
-        io::{AsyncReadExt, copy_bidirectional},
+        io::{AsyncReadExt as _, copy_bidirectional},
         net::{TcpListener, TcpStream},
-        sync::mpsc,
+        spawn,
+        sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
         task::JoinHandle,
         time::timeout,
     };
@@ -221,8 +223,8 @@ mod tests {
 
     use super::*;
 
-    // Reports each adjacency the entity registers on a channel
-    struct AddPeerSink(mpsc::UnboundedSender<ClaAddress>);
+    // Reports each adjacency the entity registers on a channel.
+    struct AddPeerSink(UnboundedSender<ClaAddress>);
 
     #[async_trait]
     impl Sink for AddPeerSink {
@@ -233,8 +235,8 @@ mod tests {
             _peer_node: Option<&NodeId>,
             _peer_addr: Option<&ClaAddress>,
             _stream: &mut dyn Receiver<Segment>,
-        ) -> cla::Result<cla::Acceptance> {
-            Ok(cla::Acceptance::Accepted)
+        ) -> cla::Result<Acceptance> {
+            Ok(Acceptance::Accepted)
         }
 
         async fn add_peer(&self, cla_addr: ClaAddress, _node_ids: &[NodeId]) -> cla::Result<bool> {
@@ -263,32 +265,30 @@ mod tests {
     }
 
     // A registered entity listening on an ephemeral loopback port, its
-    // listen address, and the adjacencies it registers
-    async fn listening_entity() -> (Tcpclv4, SocketAddr, mpsc::UnboundedReceiver<ClaAddress>) {
+    // listen address, and the adjacencies it registers.
+    async fn listening_entity() -> (Tcpclv4, SocketAddr, UnboundedReceiver<ClaAddress>) {
         let cla = Tcpclv4::builder()
             .listen("127.0.0.1:0".parse().unwrap())
             .build()
             .unwrap();
         let address = cla.listen_addresses()[0];
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = unbounded_channel();
         cla.on_register(Box::new(AddPeerSink(tx)), &[ipn(2)], None)
             .await;
         (cla, address, rx)
     }
 
-    // A TCP relay in front of `upstream`. The first `dropped` connections are
-    // closed once their contact header has arrived, so the close is a clean
-    // FIN and the dialler sees the peer hang up. Each later connection is
-    // relayed until the test cuts it by dropping the relay's end, which the
-    // dialler sees as the peer going away.
+    // A TCP relay to `upstream`. It closes the first `dropped` connections
+    // after their contact header, a clean FIN the dialler sees as a hangup,
+    // and relays later ones until the test drops the relay's end.
     async fn relay(
         upstream: SocketAddr,
         mut dropped: usize,
-    ) -> (SocketAddr, mpsc::UnboundedReceiver<JoinHandle<()>>) {
+    ) -> (SocketAddr, UnboundedReceiver<JoinHandle<()>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
+        let (tx, rx) = unbounded_channel();
+        spawn(async move {
             while let Ok((mut inbound, _)) = listener.accept().await {
                 if dropped > 0 {
                     dropped -= 1;
@@ -297,7 +297,7 @@ mod tests {
                     continue;
                 }
                 let mut outbound = TcpStream::connect(upstream).await.unwrap();
-                _ = tx.send(tokio::spawn(async move {
+                _ = tx.send(spawn(async move {
                     _ = copy_bidirectional(&mut inbound, &mut outbound).await;
                 }));
             }
@@ -305,8 +305,8 @@ mod tests {
         (address, rx)
     }
 
-    async fn next<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> T {
-        // the timeout only bounds a regression; the event follows at once
+    async fn next<T>(rx: &mut UnboundedReceiver<T>) -> T {
+        // The timeout only bounds a regression; the event follows at once.
         timeout(Duration::from_secs(10), rx.recv())
             .await
             .expect("event never arrived")
@@ -320,24 +320,24 @@ mod tests {
         let (relay_address, mut relayed) = relay(peer_listen, 0).await;
 
         let cla = Arc::new(Tcpclv4::builder().build().unwrap());
-        let (tx, mut adjacencies) = mpsc::unbounded_channel();
+        let (tx, mut adjacencies) = unbounded_channel();
         cla.on_register(Box::new(AddPeerSink(tx)), &[ipn(1)], None)
             .await;
 
         let cancel = CancellationToken::new();
-        let keep_up = tokio::spawn({
+        let keep_up = spawn({
             let (cla, cancel) = (cla.clone(), cancel.clone());
             let peer = relay_address.to_string();
             async move { Tcpclv4Server::connect_peer(&cla, &peer, Duration::ZERO, cancel).await }
         });
 
         // The dial completes: the session registers at both ends, the
-        // dialler's side last, just before `connect` returns
+        // dialler's side last, just before `connect` returns.
         let first = next(&mut relayed).await;
         let first_session = next(&mut peer_adjacencies).await;
         assert_eq!(next(&mut adjacencies).await, ClaAddress::Tcp(relay_address));
 
-        // The link goes away under the established session
+        // The link goes away under the established session.
         first.abort();
 
         let _second = next(&mut relayed).await;
@@ -346,7 +346,7 @@ mod tests {
         assert_eq!(next(&mut adjacencies).await, ClaAddress::Tcp(relay_address));
 
         cancel.cancel();
-        // the timeout only bounds a regression; cancellation is immediate
+        // The timeout only bounds a regression; cancellation is immediate.
         timeout(Duration::from_secs(10), keep_up)
             .await
             .expect("connect_peer ignored cancellation")
@@ -368,12 +368,12 @@ mod tests {
                 .build()
                 .unwrap(),
         );
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = unbounded_channel();
         cla.on_register(Box::new(AddPeerSink(tx)), &[ipn(1)], None)
             .await;
 
         let cancel = CancellationToken::new();
-        let keep_up = tokio::spawn({
+        let keep_up = spawn({
             let (cla, cancel) = (cla.clone(), cancel.clone());
             async move {
                 Tcpclv4Server::connect_peer(&cla, &address.to_string(), Duration::ZERO, cancel)
@@ -382,15 +382,15 @@ mod tests {
         });
 
         // The dial is in progress: its contact header has arrived, and the
-        // peer will never answer it
+        // peer will never answer it.
         let (mut dialled, _) = silent.accept().await.unwrap();
         let mut header = [0u8; 6];
         dialled.read_exact(&mut header).await.unwrap();
         assert_eq!(&header[..4], b"dtn!");
 
         cancel.cancel();
-        // the timeout only bounds a regression: correct code returns at
-        // once, the regression waits out five 60-second contact timeouts
+        // The timeout only bounds a regression: correct code returns at
+        // once, the regression waits out five 60-second contact timeouts.
         timeout(Duration::from_secs(10), keep_up)
             .await
             .expect("connect_peer waited out a dial after cancellation")
@@ -401,16 +401,16 @@ mod tests {
 
     #[tokio::test]
     async fn static_peer_dialling_stops_once_unregistered() {
-        let peer = BlockingTcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = StdTcpListener::bind("127.0.0.1:0").unwrap();
         peer.set_nonblocking(true).unwrap();
         let peer_listen = peer.local_addr().unwrap();
         let cla = Tcpclv4::builder().build().unwrap();
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = unbounded_channel();
         cla.on_register(Box::new(AddPeerSink(tx)), &[ipn(1)], None)
             .await;
         cla.on_unregister().await;
 
-        // the timeout only bounds a regression; the first dial is refused
+        // The timeout only bounds a regression; the first dial is refused.
         timeout(
             Duration::from_secs(10),
             Tcpclv4Server::connect_peer(
@@ -447,9 +447,9 @@ mod tests {
             })
         }
 
-        // The lines this thread logged at info or above since the last call
+        // The lines this thread logged at info or above since the last call.
         fn take(&self) -> Vec<(Level, String)> {
-            let thread = thread::current().id();
+            let thread = current().id();
             let mut lines = self.0.lock().unwrap();
             let (mine, others) = lines.drain(..).partition(|(t, ..)| *t == thread);
             *lines = others;
@@ -463,7 +463,7 @@ mod tests {
     struct MessageVisitor(String);
 
     impl Visit for MessageVisitor {
-        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
             if field.name() == "message" {
                 self.0 = format!("{value:?}");
             }
@@ -486,7 +486,7 @@ mod tests {
         fn event(&self, event: &Event<'_>) {
             let mut message = MessageVisitor(String::new());
             event.record(&mut message);
-            let line = (thread::current().id(), *event.metadata().level(), message.0);
+            let line = (current().id(), *event.metadata().level(), message.0);
             self.0.lock().unwrap().push(line);
         }
 
@@ -504,27 +504,27 @@ mod tests {
         let (relay_address, _relayed) = relay(peer_listen, 3).await;
 
         let cla = Arc::new(Tcpclv4::builder().build().unwrap());
-        let (tx, mut adjacencies) = mpsc::unbounded_channel();
+        let (tx, mut adjacencies) = unbounded_channel();
         cla.on_register(Box::new(AddPeerSink(tx)), &[ipn(1)], None)
             .await;
 
         let cancel = CancellationToken::new();
-        let keep_up = tokio::spawn({
+        let keep_up = spawn({
             let (cla, cancel) = (cla.clone(), cancel.clone());
             let peer = relay_address.to_string();
             async move { Tcpclv4Server::connect_peer(&cla, &peer, Duration::ZERO, cancel).await }
         });
 
-        // The fourth dial is relayed, and its session registers
+        // The fourth dial is relayed, and its session registers.
         assert_eq!(next(&mut adjacencies).await, ClaAddress::Tcp(relay_address));
         cancel.cancel();
-        // the timeout only bounds a regression; cancellation is immediate
+        // The timeout only bounds a regression; cancellation is immediate.
         timeout(Duration::from_secs(10), keep_up)
             .await
             .expect("connect_peer ignored cancellation")
             .unwrap();
 
-        // The listening peer logs too, on this thread
+        // The listening peer logs too, on this thread.
         let peer_name = relay_address.to_string();
         let lines: Vec<_> = logs
             .take()

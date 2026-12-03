@@ -5,7 +5,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::{
-        mpsc::{Receiver, channel},
+        mpsc::{self, Receiver},
         oneshot,
     },
 };
@@ -158,7 +158,7 @@ impl Connector {
                 Error::InvalidProtocol
             })?
         } else {
-            // May fail if the certificate names a domain
+            // May fail if the certificate names a domain.
             rustls::pki_types::ServerName::from(remote_addr.ip())
         };
 
@@ -243,7 +243,7 @@ impl Connector {
         debug!(%local_addr, %remote_addr, "Received SESS_INIT {peer_init:?}");
 
         // RFC 9174 Section 4.7: the negotiated keepalive is the minimum of
-        // the two SESS_INIT values
+        // the two SESS_INIT values.
         let keepalive_interval = self
             .ctx
             .keepalive_interval
@@ -252,7 +252,8 @@ impl Connector {
 
         for i in &peer_init.session_extensions {
             if i.flags.critical {
-                // No extension is supported, so a critical one ends the session
+                // No extension is supported, so a critical one ends the
+                // session.
                 transport::terminate(
                     transport,
                     codec::SessionTermReasonCode::ContactFailure,
@@ -264,15 +265,15 @@ impl Connector {
             }
         }
 
-        let (tx, rx) = channel(1);
+        let (tx, rx) = mpsc::channel(1);
         let peer_node = peer_init.node_id.clone();
         let peer_addr = Some(hardy_bpa::cla::ClaAddress::Tcp(*remote_addr));
         let cancel_token = self.ctx.session_cancel_token.clone();
         let keepalive_duration =
             context::ConnectionContext::keepalive_as_duration(keepalive_interval);
 
-        // Split, so the writer task can send keepalives while dispatch() blocks
-        // the session loop.
+        // The transport is split so the writer task can send keepalives while
+        // `dispatch()` blocks the session loop.
         let (transport_writer, transport_reader) = transport.split();
 
         let (writer_handle, writer_task) =
@@ -309,21 +310,21 @@ impl Connector {
         .await
     }
 
-    // Spawns the session's task, which registers the session, runs it and
-    // unregisters it, and returns once the session is registered: the
-    // dialling forward re-checks the pool as soon as `connect` returns,
-    // and must find the session it dialled rather than dial again.
-    //
-    // Registration belongs to the task, not to this future, because a
-    // caller may drop `connect` at any await: a session registered by a
-    // future that is then dropped would stay in its pool with no task to
-    // remove it.
+    /// Spawns the session's task, which registers the session, runs it and
+    /// unregisters it, and returns once the session is registered: the
+    /// dialling forward re-checks the pool as soon as `connect` returns,
+    /// and must find the session it dialled rather than dial again.
+    ///
+    /// Registration belongs to the task, not to this future, because a
+    /// caller may drop `connect` at any await: a session registered by a
+    /// future that is then dropped would stay in its pool with no task to
+    /// remove it.
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
     async fn spawn_session<R>(
         self,
         session: Session<R>,
         ingest_rx: Receiver<Ingest>,
-        conn: Connection,
+        connection: Connection,
         remote_addr: SocketAddr,
         node_id: Option<NodeId>,
     ) -> Result<(), Error>
@@ -332,19 +333,18 @@ impl Connector {
     {
         let registry = self.ctx.registry.clone();
         let sink = self.ctx.sink.clone();
-        let local_addr = conn.local_addr;
-        // `oneshot` stays qualified: its `channel` shares a name with mpsc's
+        let local_addr = connection.local_addr;
         let (registered_tx, registered_rx) = oneshot::channel();
 
         hardy_async::spawn!(self.tasks, "active_session_task", async move {
             registry
-                .register_session(sink, conn, remote_addr, Origin::Dialled, node_id)
+                .register_session(sink, connection, remote_addr, Origin::Dialled, node_id)
                 .await;
 
             metrics::counter!("tcpclv4.session.established").increment(1);
 
             // Nobody is waiting if the dial was dropped; the session runs
-            // all the same
+            // all the same.
             _ = registered_tx.send(());
 
             session.run(ingest_rx).await;
@@ -355,7 +355,7 @@ impl Connector {
         });
 
         // The task signals before it runs the session, so the signal is
-        // lost only with the runtime
+        // lost only with the runtime.
         registered_rx.await.map_err(|_| Error::ShuttingDown)
     }
 }

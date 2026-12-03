@@ -9,8 +9,9 @@ use tokio::{
 
 use super::*;
 
-/// Shared by the dialling and accepting sides. It holds no `TaskPool`, which
-/// would make an `Arc` cycle when spawning tasks.
+/// Shared by the dialling and accepting sides. It holds no
+/// [`TaskPool`](hardy_async::TaskPool), which would make an `Arc` cycle when
+/// spawning tasks.
 #[derive(Clone)]
 pub struct ConnectionContext {
     pub contact_timeout: ContactTimeout,
@@ -112,8 +113,8 @@ impl ConnectionContext {
 
         debug!(%local_addr, %remote_addr, "Contact header received");
 
-        // Sent before the version check, so a peer on another version still sees
-        // ours
+        // Sent before the version check, so a peer on another version still
+        // sees ours.
         if let Err(e) = stream.write_all(&self.accepting_contact_header()).await {
             debug!(%local_addr, %remote_addr, "Failed to send contact header: {e}");
             return;
@@ -242,7 +243,7 @@ impl ConnectionContext {
         }
 
         // RFC 9174 Section 4.7: the negotiated keepalive is the minimum of
-        // the two SESS_INIT values
+        // the two SESS_INIT values.
         let keepalive_interval = self
             .keepalive_interval
             .negotiate(peer_init.keepalive_interval)
@@ -250,7 +251,8 @@ impl ConnectionContext {
 
         for i in &peer_init.session_extensions {
             if i.flags.critical {
-                // No extension is supported, so a critical one ends the session
+                // No extension is supported, so a critical one ends the
+                // session.
                 return transport::terminate(
                     transport,
                     codec::SessionTermReasonCode::ContactFailure,
@@ -267,8 +269,8 @@ impl ConnectionContext {
         let cancel_token = self.session_cancel_token.clone();
         let keepalive_duration = Self::keepalive_as_duration(keepalive_interval);
 
-        // Split, so the writer task can send keepalives while dispatch() blocks
-        // the session loop.
+        // The transport is split so the writer task can send keepalives while
+        // `dispatch()` blocks the session loop.
         let (transport_writer, transport_reader) = transport.split();
 
         let (writer_handle, writer_task) =
@@ -305,7 +307,7 @@ impl ConnectionContext {
                 self.sink.clone(),
                 connection::Connection { tx, local_addr },
                 remote_addr,
-                connection::Origin::Accepted,
+                Origin::Accepted,
                 peer_init.node_id,
             )
             .await;
