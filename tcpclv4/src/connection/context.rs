@@ -9,11 +9,9 @@ use tokio::{
 
 use super::*;
 
-/// Data needed to handle a connection, without the TaskPool to avoid circular references.
-///
-/// This struct is shared between active (Connector) and passive (Listener) connection handling.
-/// It contains all the configuration and state needed to negotiate and run a TCPCLv4 session,
-/// but excludes the TaskPool to prevent Arc cycles when spawning tasks.
+/// Shared by the dialling and accepting sides. It holds no
+/// [`TaskPool`](hardy_async::TaskPool), which would make an `Arc` cycle when
+/// spawning tasks.
 #[derive(Clone)]
 pub struct ConnectionContext {
     pub contact_timeout: ContactTimeout,
@@ -42,7 +40,6 @@ impl std::fmt::Debug for ConnectionContext {
 }
 
 impl ConnectionContext {
-    /// Returns the contact timeout as a Duration.
     pub fn contact_timeout_duration(&self) -> tokio::time::Duration {
         tokio::time::Duration::from_secs(u64::from(self.contact_timeout.get()))
     }
@@ -65,13 +62,11 @@ impl ConnectionContext {
         Self::contact_header(self.tls.as_ref().is_some_and(|tls| tls.has_identity()))
     }
 
-    /// Get the first configured node ID.
     pub fn first_node_id(&self) -> Option<NodeId> {
         self.node_ids.first().cloned()
     }
 
-    /// Convert a keepalive interval (in seconds) to an Option<Duration>.
-    /// Returns None if the interval is 0 (keepalive disabled).
+    /// `None` for an interval of 0, which disables keepalives.
     pub fn keepalive_as_duration(interval_secs: u16) -> Option<tokio::time::Duration> {
         if interval_secs != 0 {
             Some(tokio::time::Duration::from_secs(interval_secs as u64))
@@ -80,7 +75,6 @@ impl ConnectionContext {
         }
     }
 
-    /// Handle a new incoming contact (passive/server side).
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
     pub async fn new_contact(self, mut stream: TcpStream, remote_addr: SocketAddr) {
         // Disable Nagle's algorithm to ensure timely delivery of small messages
@@ -94,7 +88,6 @@ impl ConnectionContext {
             .local_addr()
             .trace_expect("Failed to get socket local address");
 
-        // Receive contact header
         let mut buffer = [0u8; 6];
         match tokio::time::timeout(
             self.contact_timeout_duration(),
@@ -113,7 +106,6 @@ impl ConnectionContext {
             }
         }
 
-        // Parse contact header
         if buffer[0..4] != *b"dtn!" {
             debug!(%local_addr, %remote_addr, "Contact header isn't: 'dtn!'");
             return;
@@ -121,7 +113,8 @@ impl ConnectionContext {
 
         debug!(%local_addr, %remote_addr, "Contact header received");
 
-        // Always send our contact header in reply!
+        // Sent before the version check, so a peer on another version still
+        // sees ours.
         if let Err(e) = stream.write_all(&self.accepting_contact_header()).await {
             debug!(%local_addr, %remote_addr, "Failed to send contact header: {e}");
             return;
@@ -130,7 +123,6 @@ impl ConnectionContext {
         if buffer[4] != 4 {
             debug!(%local_addr, %remote_addr, "Unsupported protocol version {}", buffer[4]);
 
-            // Terminate session
             return transport::terminate(
                 codec::MessageCodec::new_framed(stream),
                 codec::SessionTermReasonCode::VersionMismatch,
@@ -178,7 +170,6 @@ impl ConnectionContext {
         .await
     }
 
-    /// Handle a new passive session (server side).
     #[cfg_attr(feature = "instrument", instrument(skip(self, transport)))]
     pub async fn new_passive<T>(
         self,
@@ -193,7 +184,6 @@ impl ConnectionContext {
             + Send
             + 'static,
     {
-        // Read the SESS_INIT message with timeout
         let peer_init = loop {
             match transport::next_with_timeout(
                 &mut transport,
@@ -210,7 +200,6 @@ impl ConnectionContext {
                 Ok(msg) => {
                     debug!(%local_addr, %remote_addr, "Unexpected message while waiting for SESS_INIT: {msg:?}");
 
-                    // Send a MSG_REJECT/Unexpected message
                     if let Err(e) = transport
                         .send(codec::Message::Reject(codec::MessageRejectMessage {
                             reason_code: codec::MessageRejectionReasonCode::Unexpected,
@@ -218,7 +207,6 @@ impl ConnectionContext {
                         }))
                         .await
                     {
-                        // Its all gone wrong
                         debug!(%local_addr, %remote_addr, "Failed to send message: {e:?}");
                         return;
                     }
@@ -240,7 +228,6 @@ impl ConnectionContext {
                 .or_else(|| self.node_ids.first())
         };
 
-        // Send our SESS_INIT message
         if let Err(e) = transport
             .send(codec::Message::SessionInit(codec::SessionInitMessage {
                 keepalive_interval: self.keepalive_interval.get(),
@@ -255,16 +242,17 @@ impl ConnectionContext {
             return;
         }
 
-        // Negotiated KeepAlive - See RFC9174 Section 5.1.1
+        // RFC 9174 Section 4.7: the negotiated keepalive is the minimum of
+        // the two SESS_INIT values.
         let keepalive_interval = self
             .keepalive_interval
             .negotiate(peer_init.keepalive_interval)
             .get();
 
-        // Check peer init
         for i in &peer_init.session_extensions {
             if i.flags.critical {
-                // We just don't support extensions!
+                // No extension is supported, so a critical one ends the
+                // session.
                 return transport::terminate(
                     transport,
                     codec::SessionTermReasonCode::ContactFailure,
@@ -281,12 +269,10 @@ impl ConnectionContext {
         let cancel_token = self.session_cancel_token.clone();
         let keepalive_duration = Self::keepalive_as_duration(keepalive_interval);
 
-        // Split the transport into reader and writer halves
-        // This allows the writer task to send keepalives independently of the
-        // session loop, preventing session timeout when dispatch() blocks.
+        // The transport is split so the writer task can send keepalives while
+        // `dispatch()` blocks the session loop.
         let (transport_writer, transport_reader) = transport.split();
 
-        // Create the writer task (handles keepalives independently)
         let (writer_handle, writer_task) =
             writer::create_writer(transport_writer, keepalive_duration, cancel_token.clone());
 
@@ -316,12 +302,12 @@ impl ConnectionContext {
             cancel_token,
         );
 
-        // Register the client for addr
         self.registry
             .register_session(
                 self.sink.clone(),
                 connection::Connection { tx, local_addr },
                 remote_addr,
+                Origin::Accepted,
                 peer_init.node_id,
             )
             .await;
@@ -332,13 +318,11 @@ impl ConnectionContext {
 
         debug!(%local_addr, %remote_addr, "Session closed");
 
-        // Unregister the session for addr, whatever happens
         self.registry
             .unregister_session(&local_addr, &remote_addr)
             .await
     }
 
-    /// Handle TLS accept (server side).
     #[cfg_attr(feature = "instrument", instrument(skip(self, stream)))]
     async fn tls_accept(
         self,

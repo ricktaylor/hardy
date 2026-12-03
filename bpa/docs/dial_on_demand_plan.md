@@ -19,8 +19,8 @@ The fourth job conflates two kinds of address: one a CLA can resolve and dial (a
 
 ### Dialling happens in the wrong places
 
-- **Inside `forward`.** `tcpclv4` dials any TCP address it holds no session for: to grow a busy pool, and for an in-flight transfer whose pool has died. A pool of inbound sessions is keyed by the peer's ephemeral source port, so both cases can dial an address that accepts nothing ([tcpclv4 Peer identity](../../tcpclv4/docs/design.md#peer-identity)). Reachability is probed per bundle: the deferred-`Failed` loop in [`design.md`](design.md#deferred-cla-transfer-outcomes) is, by design, the only probe a plan-less static route has, and it runs un-damped.
-- **In an application, once.** `tcpclv4-server` resolves its configured `peers` by DNS at startup, dials the first address only, and does not redial after the session ends. `bpa-server` has no dial targets: its TCPCLv4 sessions are all inbound. `bp ping` calls `Tcpclv4::connect` directly and then sleeps, because nothing reports when the session's adjacency exists.
+- **Inside `forward`.** `tcpclv4` dials a TCP address it has dialled before: to grow a busy pool, and for an in-flight transfer whose pool has died. A pool of inbound sessions, keyed by the peer's ephemeral source port, is never dialled ([tcpclv4 Peer identity](../../tcpclv4/docs/design.md#peer-identity)). Reachability is probed per bundle: the deferred-`Failed` loop in [`design.md`](design.md#deferred-cla-transfer-outcomes) is, by design, the only probe a plan-less static route has, and it runs un-damped.
+- **In an application.** `tcpclv4-server` resolves each configured peer by DNS, dials the first address only, and dials it again whenever no session to it remains, with dials of one peer at least 5 seconds apart. `bpa-server` has no dial targets: its TCPCLv4 sessions are all inbound. `bp ping` calls `Tcpclv4::connect` directly and then sleeps, because nothing reports when the session's adjacency exists.
 - **Nowhere, for EID resolution.** Requirement 6.1.4 ([`requirements.md`](../../docs/requirements.md)) asks for an API that resolves EIDs to available CLA addresses, for example by DNS for TCPCLv4. None exists.
 
 ### One DNS answer describes every convergence layer a node offers
@@ -80,7 +80,7 @@ Once `forward` stops dialling, the peer of a plan-less static route is probed by
 
 ## Relationship to peer identity
 
-- A dialled session makes a dialable pool; an inbound one does not.
+- A dialled session makes a dialable pool; an inbound one does not. Which of a node's pools the BPA sees stays a rule local to `tcpclv4` (its registry's `reconcile`), and a subsystem dial must go through `Tcpclv4::connect`, which gives the address the dial lock that pool growth needs.
 - Demand for a node is met only by an adjacency announcing one of its EIDs; a session that announces another node is that node's adjacency, whichever node the dial intended.
 - **Neighbour to peer (BP-ARP).** A dial can produce an adjacency whose node ID is not known until the convergence layer learns it, and a node's IDs can change. The `cla::Sink` lacks that seam: `add_peer` with an empty node-ID list records a neighbour, but nothing promotes it, because `add_peer` on an address that is already claimed is refused and an adjacency's node IDs cannot be updated.
 
@@ -91,7 +91,7 @@ Once `forward` stops dialling, the peer of a plan-less static route is probed by
 - **`connect()` on the `Cla` trait**, with a default that fails. Dialling is a capability some CLAs have and others do not; a separate registration keeps CLA registration to adjacency reporting and names the CL protocols a dialler serves.
 - **Several resolvers ranked by the BPA.** The BPA has no basis for merging their answers; the one resolver composes its sources with the context to order them.
 - **Keeping the typed `ClaAddress` for display.** It would leave a family the BPA never acts on in every CLA's interface and on the wire, with `Tcp` still suggesting the BPA can dial it; a CLA's own rendering reads as well in logs.
-- **Dialling inside `forward`** (today's `tcpclv4`). It couples reachability probing to bundle flow, one un-damped probe per bundle, and dials whatever address the adjacency is keyed by, inbound ephemeral ports included.
+- **Dialling inside `forward`** (today's `tcpclv4`). It couples reachability probing to bundle flow, one un-damped probe per bundle, though only to an address a dialled session has already reached.
 - **Routes that name CL addresses** (`via tcp://host:port`). They would put CLA addresses into the RIB, whose vocabulary is EIDs throughout; bindings from EIDs to dial targets belong to the resolver instead.
 
 ## Implementation programme

@@ -42,7 +42,7 @@ The schema is strict: an unknown key in a TCPCLv4 section (including its `tls` b
 | `listeners` | List of IP:port strings | `["[::]:4556"]` | The listening addresses, one entry per listener. Use `["[::]:4556"]` for all interfaces or `["127.0.0.1:4556"]` for localhost only; absent defaults to the IANA-registered `[::]:4556`, and an empty list (`[]`) disables listening for a dial-only node. |
 | `segment-mru` | Positive integer (bytes) | `16384` | Maximum Receive Unit for a single TCP segment payload. Increase to `65536` for high-bandwidth links. Zero is a startup error. |
 | `transfer-mru` | Positive integer (bytes) | `1073741824` (1 GiB) | Maximum bundle size that can be received. Zero is a startup error. |
-| `max-idle-connections` | Non-negative integer | `6` | Maximum idle incoming connections per remote IP address. Increase for high-fan-in topologies; `0` disables pooling. |
+| `max-idle-connections` | Non-negative integer | `6` | Soft cap on the sessions pooled per peer socket address (IP address and port), active plus idle. A busy pool below it dials another session, but only to an address this node has dialled; a session that finishes a transfer above it is closed. `0` closes every session after one transfer and dials without limit. |
 | `max-outstanding-transfers` | Positive integer | `16` | Maximum transfers accepted but not yet resolved with an outcome, per peer. Bounds the bundles held in memory by in-flight and queued transfers to each peer; when reached, further forwards to that peer are held unanswered, which is the flow control back to the BPA. Zero is a configuration error. |
 | `connection-rate-limit` | Positive integer (per second) | `64` | Maximum incoming connections accepted per second; the listener delays accepts beyond this rate. Zero is a startup error. |
 
@@ -52,6 +52,14 @@ The schema is strict: an unknown key in a TCPCLv4 section (including its `tls` b
 |-----|-------------|---------|-------------|
 | `contact-timeout` | `1` to `60` (seconds) | `15` | Time to wait for a CONTACT header from a connecting peer. Increase to `30` for high-latency links. RFC 9174 caps the recommendation at 60 seconds; values outside the range are a startup error. |
 | `keepalive-interval` | Non-negative integer (seconds) | `60` | Interval for keepalive signals on idle connections. `0` disables; `null` is not accepted. Use `120` for satellite links. |
+
+### Which Sessions Carry Traffic
+
+A TCPCLv4 entity forwards to a peer node over the sessions it dialled whenever it holds one. A session the peer opened then carries no outbound bundles, although it still delivers everything the peer sends. This is expected, not a fault: the BPA is shown only the dialled sessions for that node, and the peer's session takes over if the dialled ones go.
+
+Throughput can differ by direction. A pool of sessions this node dialled grows to `max-idle-connections`, while a session the peer opened carries one transfer at a time. A node that cannot dial its peer, through configuration or a firewall, sends to it only over the peer's sessions, so it sends more slowly than a peer that dials.
+
+The TCPCLv4 CLA embedded in `bpa-server` never dials, so it sends only over the sessions its peers open. The standalone `tcpclv4-server` redials each of its `peers` whenever no session to it remains, at most once every 5 seconds, with no backoff.
 
 ### `tls` — TLS Configuration
 
@@ -134,7 +142,7 @@ nested beneath them in a `cla` table.
 |-----|-------------|---------|-------------|
 | `bpa-address` | URL string | `http://[::1]:50051` | BPA gRPC endpoint to connect to. |
 | `cla-name` | String | `hardy-tcpclv4-server` | Name to register with the BPA. |
-| `peers` | List of `host:port` strings | *(none)* | Peers to dial at startup; each is resolved by DNS and a TCPCLv4 session is established. |
+| `peers` | List of `host:port` strings | *(none)* | Peers to keep connected. Each is resolved via DNS and dialled at startup, and dialled again whenever no session to it remains (the peer restarted, or the link went away), at most once every 5 seconds. Two nodes may list each other: each forwards over the sessions it dialled. |
 | `log-level` | `trace`, `debug`, `info`, `warn`, `error` | `info` | Logging verbosity. |
 | `cla` | Table | *(all defaults)* | The TCPCLv4 options above. |
 

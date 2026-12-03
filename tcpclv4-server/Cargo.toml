@@ -37,5 +37,8 @@ config = { version = "0.15", features = ["yaml", "toml", "json"] }
 directories = "6"
 
 [dev-dependencies]
+hardy-bpv7 = { version = "0.6", path = "../bpv7" }
 tempfile = "3"
 serial_test = "4"
+# `std` for the process-wide subscriber the tests use to capture the log lines
+tracing = { version = "0.1", features = ["std"] }

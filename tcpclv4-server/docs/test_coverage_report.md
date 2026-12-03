@@ -57,6 +57,15 @@ The tcpclv4-server wraps the `hardy-tcpclv4` library. Protocol-level verificatio
 | `example_configs_parse` | The shipped `example_config.toml` and `example_config.yaml` load |
 | `large_segment_mru` | Large MRU value accepted |
 
+### Unit Tests (4 tests in `server.rs`)
+
+| Test Function | Scope |
+| :--- | :--- |
+| `server::static_peer_is_redialled_when_its_session_ends` | PEER-01: a cut session to a static peer is dialled again, and cancellation stops the loop |
+| `server::static_peer_dialling_stops_once_unregistered` | PEER-02: an unregistered entity's dial is refused before it reaches the peer, and dialling stops |
+| `server::static_peer_dialling_stops_when_cancelled_mid_dial` | PEER-03: cancellation stops a dial in progress |
+| `server::an_unreachable_static_peer_is_logged_once_per_outage` | PEER-04: an outage is logged at warn when it starts and at info when it ends, with the redials at debug |
+
 ### Cross-Coverage from Other Test Suites
 
 Lifecycle scenarios (startup, registration, shutdown) are exercised by:
@@ -70,6 +79,7 @@ Lifecycle scenarios (startup, registration, shutdown) are exercised by:
 | :--- | :--- | :--- | :--- | :--- |
 | Configuration (CFG-01..03) | Defaults, multi-format parsing, env overrides, validation | 3 | 3 | Complete (26 tests) |
 | Server lifecycle (SYS-01..03) | Startup, registration, shutdown | 3 | 3 | Exercised by interop + CI (implicit) |
+| Static peers (PEER-01..04) | Keep-up redial, stop on unregistration and on cancellation mid-dial, outage logging | 4 | 4 | Complete (4 tests) |
 | Performance (PERF-SRV-01) | Throughput | 1 | 0 | Full Activity scope |
 | Packaging (PKG-OCI-01, PKG-HELM-01) | OCI image, Helm chart | 2 | 0 | Full Activity scope |
 

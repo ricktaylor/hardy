@@ -1,12 +1,17 @@
-use super::*;
-
-use crate::session::Error;
 use std::net::SocketAddr;
+
+use futures::Stream;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    sync::mpsc::*,
+    sync::{
+        mpsc::{self, Receiver},
+        oneshot,
+    },
 };
+
+use super::*;
+use crate::session::{Error, Ingest, Session};
 
 pub struct Connector {
     pub tasks: Arc<hardy_async::TaskPool>,
@@ -49,7 +54,6 @@ impl Connector {
             .local_addr()
             .trace_expect("Failed to get socket local address");
 
-        // Send contact header
         stream
             .write_all(&self.ctx.dialing_contact_header())
             .await
@@ -57,7 +61,6 @@ impl Connector {
                 |e| debug!(%local_addr, %remote_addr, "Failed to send contact header: {e}"),
             )?;
 
-        // Receive contact header
         let mut buffer = [0u8; 6];
         tokio::time::timeout(
             self.ctx.contact_timeout_duration(),
@@ -68,7 +71,6 @@ impl Connector {
         .inspect_err(|_| debug!(%local_addr, %remote_addr, "Connection timed out"))?
         .inspect_err(|e| debug!(%local_addr, %remote_addr, "Read failed: {e}"))?;
 
-        // Parse contact header
         if buffer[0..4] != *b"dtn!" {
             debug!(%local_addr, %remote_addr, "Contact header isn't: 'dtn!'");
             return Err(Error::InvalidProtocol);
@@ -82,13 +84,11 @@ impl Connector {
             if buffer[4] == 3 {
                 debug!(%local_addr, %remote_addr, "Sending TCPCLv3 SHUTDOWN message");
 
-                // Send a TCPCLv3 SHUTDOWN message
                 stream.write_all(&[0x45, 0x01]).await.inspect_err(
                     |e| debug!(%local_addr, %remote_addr, "Failed to send TCPv3 SHUTDOWN message: {e}"),
                 )?;
                 stream.shutdown().await?;
             } else {
-                // Terminate session
                 transport::terminate(
                     codec::MessageCodec::new_framed(stream),
                     codec::SessionTermReasonCode::VersionMismatch,
@@ -148,19 +148,17 @@ impl Connector {
     ) -> Result<(), Error> {
         // Priority: configured name > localhost (loopback) > IP address
         let server_name = if let Some(configured_name) = tls_config.server_name() {
-            // Use the configured server name (for certificates issued to domain names)
             rustls::pki_types::ServerName::try_from(configured_name.to_string()).map_err(|e| {
                 error!("Invalid configured server name for TLS: {e}");
                 Error::InvalidProtocol
             })?
         } else if remote_addr.ip().is_loopback() {
-            // Fallback: localhost for loopback connections
             rustls::pki_types::ServerName::try_from("localhost").map_err(|e| {
                 error!("Invalid server name for TLS: {e}");
                 Error::InvalidProtocol
             })?
         } else {
-            // Fallback: IP address (may fail if certificate is for a domain name)
+            // May fail if the certificate names a domain.
             rustls::pki_types::ServerName::from(remote_addr.ip())
         };
 
@@ -200,7 +198,6 @@ impl Connector {
     {
         debug!(%local_addr, %remote_addr, "Sending SESS_INIT");
 
-        // Send our SESS_INIT message
         transport
             .send(codec::Message::SessionInit(codec::SessionInitMessage {
                 keepalive_interval: self.ctx.keepalive_interval.get(),
@@ -216,7 +213,6 @@ impl Connector {
 
         debug!(%local_addr, %remote_addr, "Reading SESS_INIT");
 
-        // Read the SESS_INIT message with timeout
         let peer_init = loop {
             match transport::next_with_timeout(
                 &mut transport,
@@ -231,7 +227,6 @@ impl Connector {
                 msg => {
                     debug!(%local_addr, %remote_addr, "Unexpected message while waiting for SESS_INIT: {msg:?}");
 
-                    // Send a MSG_REJECT/Unexpected message
                     transport
                         .send(codec::Message::Reject(codec::MessageRejectMessage {
                             reason_code: codec::MessageRejectionReasonCode::Unexpected,
@@ -247,17 +242,18 @@ impl Connector {
 
         debug!(%local_addr, %remote_addr, "Received SESS_INIT {peer_init:?}");
 
-        // Negotiated KeepAlive - See RFC9174 Section 5.1.1
+        // RFC 9174 Section 4.7: the negotiated keepalive is the minimum of
+        // the two SESS_INIT values.
         let keepalive_interval = self
             .ctx
             .keepalive_interval
             .negotiate(peer_init.keepalive_interval)
             .get();
 
-        // Check peer init
         for i in &peer_init.session_extensions {
             if i.flags.critical {
-                // We just don't support extensions!
+                // No extension is supported, so a critical one ends the
+                // session.
                 transport::terminate(
                     transport,
                     codec::SessionTermReasonCode::ContactFailure,
@@ -269,19 +265,17 @@ impl Connector {
             }
         }
 
-        let (tx, rx) = channel(1);
+        let (tx, rx) = mpsc::channel(1);
         let peer_node = peer_init.node_id.clone();
         let peer_addr = Some(hardy_bpa::cla::ClaAddress::Tcp(*remote_addr));
         let cancel_token = self.ctx.session_cancel_token.clone();
         let keepalive_duration =
             context::ConnectionContext::keepalive_as_duration(keepalive_interval);
 
-        // Split the transport into reader and writer halves
-        // This allows the writer task to send keepalives independently of the
-        // session loop, preventing session timeout when dispatch() blocks.
+        // The transport is split so the writer task can send keepalives while
+        // `dispatch()` blocks the session loop.
         let (transport_writer, transport_reader) = transport.split();
 
-        // Create the writer task (handles keepalives independently)
         let (writer_handle, writer_task) =
             writer::create_writer(transport_writer, keepalive_duration, cancel_token.clone());
 
@@ -302,41 +296,66 @@ impl Connector {
             cancel_token,
         );
 
-        // Kick off the run() as a background task
-        // Extract what we need to avoid capturing `self` (which has Arc<TaskPool>)
-        let registry = self.ctx.registry.clone();
-        let sink = self.ctx.sink.clone();
-        let remote_addr = *remote_addr;
-
-        // Spawn the writer task first
         hardy_async::spawn!(self.tasks, "active_session_writer", async move {
             writer_task.run().await;
         });
 
-        // Register before returning: the dialing forward re-checks the pool
-        // as soon as connect() returns, and registration inside the spawned
-        // task would let that same forward miss its own fresh session and
-        // dial again
-        registry
-            .register_session(
-                sink,
-                connection::Connection { tx, local_addr },
-                remote_addr,
-                peer_init.node_id,
-            )
-            .await;
+        self.spawn_session(
+            session,
+            ingest_rx,
+            Connection { tx, local_addr },
+            *remote_addr,
+            peer_init.node_id,
+        )
+        .await
+    }
 
-        metrics::counter!("tcpclv4.session.established").increment(1);
+    /// Spawns the session's task, which registers the session, runs it and
+    /// unregisters it, and returns once the session is registered: the
+    /// dialling forward re-checks the pool as soon as `connect` returns,
+    /// and must find the session it dialled rather than dial again.
+    ///
+    /// Registration belongs to the task, not to this future, because a
+    /// caller may drop `connect` at any await: a session registered by a
+    /// future that is then dropped would stay in its pool with no task to
+    /// remove it.
+    #[cfg_attr(feature = "instrument", instrument(skip_all))]
+    async fn spawn_session<R>(
+        self,
+        session: Session<R>,
+        ingest_rx: Receiver<Ingest>,
+        connection: Connection,
+        remote_addr: SocketAddr,
+        node_id: Option<NodeId>,
+    ) -> Result<(), Error>
+    where
+        R: Stream<Item = Result<codec::Message, codec::Error>> + Unpin + Send + 'static,
+    {
+        let registry = self.ctx.registry.clone();
+        let sink = self.ctx.sink.clone();
+        let local_addr = connection.local_addr;
+        let (registered_tx, registered_rx) = oneshot::channel();
 
         hardy_async::spawn!(self.tasks, "active_session_task", async move {
+            registry
+                .register_session(sink, connection, remote_addr, Origin::Dialled, node_id)
+                .await;
+
+            metrics::counter!("tcpclv4.session.established").increment(1);
+
+            // Nobody is waiting if the dial was dropped; the session runs
+            // all the same.
+            _ = registered_tx.send(());
+
             session.run(ingest_rx).await;
 
             debug!(%local_addr, %remote_addr, "Session closed");
 
-            // Unregister the session for addr, whatever happens
             registry.unregister_session(&local_addr, &remote_addr).await
         });
 
-        Ok(())
+        // The task signals before it runs the session, so the signal is
+        // lost only with the runtime.
+        registered_rx.await.map_err(|_| Error::ShuttingDown)
     }
 }
