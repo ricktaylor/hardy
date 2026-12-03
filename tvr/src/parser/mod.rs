@@ -1,4 +1,7 @@
-use std::{fmt, time::Duration};
+use std::{
+    fmt::{self, Debug, Formatter},
+    time::Duration,
+};
 
 use chumsky::prelude::*;
 use hardy_bpa::routing::RouteAction;
@@ -19,10 +22,10 @@ type Extra<'a> = extra::Err<Rich<'a, char, Span>>;
 #[derive(Clone, Copy)]
 struct AnyCase(&'static str);
 
-// chumsky shows an expected keyword through `Debug`, so this prints the
-// keyword itself rather than the wrapper.
-impl fmt::Debug for AnyCase {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+/// Prints the keyword itself rather than the wrapper: chumsky shows an
+/// expected keyword through `Debug`.
+impl Debug for AnyCase {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(self.0)
     }
 }
@@ -33,15 +36,17 @@ impl PartialEq<&str> for AnyCase {
     }
 }
 
-// A whole keyword, so `dropx` is not `drop` followed by `x`.
+/// Matches a whole keyword, so `dropx` is not `drop` followed by `x`.
 fn keyword<'a>(word: &'static str) -> impl Parser<'a, &'a str, (), Extra<'a>> {
     text::ascii::keyword(AnyCase(word)).ignored()
 }
 
-// A token the conversion refuses still counts as parsed, so the line keeps
-// its place and the refusal is reported at the token with the field's own
-// message. The value is then `None`, and since its error is already out, the
-// plan is refused: every `None` field value below means this.
+/// Converts a parsed token into a field value.
+///
+/// A token the conversion refuses still counts as parsed: the error is
+/// emitted at the token with the field's own message, and the rest of the
+/// line is still parsed. The value is then `None`, and the emitted error
+/// refuses the plan. Every `None` field value below means this.
 fn converted<'a, P, T>(
     parser: P,
     convert: impl Fn(&str) -> Result<T, ValueError>,
@@ -68,7 +73,9 @@ fn pattern<'a>() -> impl Parser<'a, &'a str, Option<EidPattern>, Extra<'a>> {
     converted(non_ws_token(), value::pattern).labelled("EID pattern")
 }
 
-// `Drop(None)` is a drop with no reason given, not a refused one.
+/// Parses a drop action.
+///
+/// `Drop(None)` is a drop with no reason given, not a refused one.
 fn drop_action<'a>() -> impl Parser<'a, &'a str, Option<RouteAction>, Extra<'a>> {
     keyword("drop")
         .ignore_then(
@@ -96,8 +103,10 @@ fn action<'a>() -> impl Parser<'a, &'a str, Option<RouteAction>, Extra<'a>> {
     choice((drop_action(), via_action())).labelled("action")
 }
 
-// A keyword-value field. Its keyword is the field's one spelling: matched
-// here, and naming the field in a diagnostic.
+/// Parses a keyword-value field.
+///
+/// Its keyword is the field's one spelling: matched here, and naming the
+/// field in a diagnostic.
 fn named_field<'a, T>(
     name: &'static str,
     value: impl Parser<'a, &'a str, Option<T>, Extra<'a>>,
@@ -114,8 +123,10 @@ fn rfc3339_timestamp<'a>() -> impl Parser<'a, &'a str, Option<OffsetDateTime>, E
     converted(non_ws_token(), value::timestamp).labelled("RFC 3339 timestamp")
 }
 
-// Ends at any line terminator the grammar ends a line on, so a quote left
-// open cannot run into the next line.
+/// Parses a double-quoted string on one line.
+///
+/// The string stops at any line terminator `text::newline()` accepts, so an
+/// unclosed quote is reported on its own line.
 fn quoted_string<'a>() -> impl Parser<'a, &'a str, &'a str, Extra<'a>> {
     just('"')
         .ignore_then(
@@ -152,11 +163,11 @@ impl<T> Slot<T> {
         }
     }
 
-    // Returns whether the slot was filled already.
+    /// Fills the slot and returns `true` if it was filled already.
     fn fill(&mut self, value: Option<T>) -> bool {
-        let repeated = !self.is_absent();
+        let repeat = !self.is_absent();
         *self = value.map_or(Self::Refused, Self::Set);
-        repeated
+        repeat
     }
 }
 
@@ -170,15 +181,20 @@ struct ScheduleSlots {
 }
 
 impl ScheduleSlots {
-    // `None` when a value was refused: the schedule rules would only report
-    // the gap it left.
+    /// Returns the schedule fields, or `None` when a value was refused.
+    ///
+    /// The refused value is already reported, and the schedule rules would
+    /// only report its field as missing.
     fn into_fields(self) -> Option<ScheduleFields> {
-        let refused = self.start.is_refused()
+        if self.start.is_refused()
             || self.end.is_refused()
             || self.cron.is_refused()
             || self.duration.is_refused()
-            || self.until.is_refused();
-        (!refused).then(|| ScheduleFields {
+            || self.until.is_refused()
+        {
+            return None;
+        }
+        Some(ScheduleFields {
             start: self.start.into_value(),
             end: self.end.into_value(),
             cron: self.cron.into_value(),
@@ -239,7 +255,8 @@ fn field<'a>() -> impl Parser<'a, &'a str, (&'static str, Field, Span), Extra<'a
 }
 
 impl ContactFields {
-    // Returns whether the field was given already on this line.
+    /// Stores a field's value and returns whether the field was given
+    /// already on this line.
     fn insert(&mut self, field: Field) -> bool {
         match field {
             Field::Priority(v) => self.priority.fill(v),
@@ -262,10 +279,10 @@ fn contact_fields<'a>() -> impl Parser<'a, &'a str, ContactFields, Extra<'a>> {
         .collect::<Vec<_>>()
         .validate(|fields, _, emitter| {
             let mut contact_fields = ContactFields::default();
-            let mut reported = Vec::new();
+            let mut duplicates = Vec::new();
             for (name, field, span) in fields {
-                if contact_fields.insert(field) && !reported.contains(&name) {
-                    reported.push(name);
+                if contact_fields.insert(field) && !duplicates.contains(&name) {
+                    duplicates.push(name);
                     emitter.emit(Rich::custom(span, format!("duplicate '{name}' field")));
                 }
             }
@@ -294,16 +311,17 @@ fn contact<'a>() -> impl Parser<'a, &'a str, Option<Contact>, Extra<'a>> {
                     .inspect_err(|e| emitter.emit(Rich::custom(extra.span(), e.to_string())))
                     .ok()
             });
-            let refused = priority.is_refused() || bandwidth.is_refused() || delay.is_refused();
-            let contact = Contact {
+            if priority.is_refused() || bandwidth.is_refused() || delay.is_refused() {
+                return None;
+            }
+            Some(Contact {
                 pattern: pattern?,
                 action: action?,
                 priority: priority.into_value(),
                 schedule: schedule?,
                 bandwidth_bps: bandwidth.into_value(),
                 delay_us: delay.into_value(),
-            };
-            (!refused).then_some(contact)
+            })
         })
         .labelled("contact")
 }
@@ -330,13 +348,13 @@ fn contacts<'a>() -> impl Parser<'a, &'a str, Vec<Contact>, Extra<'a>> {
         .then_ignore(end())
 }
 
-// The most diagnostics a plan reports; the rest are counted.
+/// The most diagnostics a plan reports before it counts the rest.
 const MAX_DIAGNOSTICS: usize = 20;
 
-// The characters of the source line shown either side of the caret.
+/// The characters of the source line shown either side of the caret.
 const CONTEXT_CHARS: usize = 60;
 
-// The characters `text::newline()` ends a line on.
+/// Returns `true` if `c` is a character `text::newline()` ends a line on.
 fn is_line_terminator(c: char) -> bool {
     matches!(
         c,
@@ -344,8 +362,8 @@ fn is_line_terminator(c: char) -> bool {
     )
 }
 
-// The byte offset each line of `input` starts at, splitting on the same
-// terminators as the grammar's `text::newline()`, CR LF counted once.
+/// Returns the byte offset each line of `input` starts at, splitting on the
+/// same terminators as the grammar's `text::newline()`, CR LF counted once.
 fn line_starts(input: &str) -> Vec<usize> {
     let mut starts = vec![0];
     let mut chars = input.char_indices().peekable();
@@ -372,7 +390,7 @@ fn format_error(input: &str, starts: &[usize], error: &Rich<'_, char, Span>) -> 
         .map_or(input.len(), |&next| next)
         .max(line_start);
     let source_line = input[line_start..line_end].trim_end_matches(is_line_terminator);
-    // An error on the line's terminator sits just past its last character
+    // An error on the line's terminator sits just past its last character.
     let column = (offset - line_start).min(source_line.len());
 
     let before: Vec<char> = source_line[..column].chars().collect();
@@ -385,20 +403,22 @@ fn format_error(input: &str, starts: &[usize], error: &Rich<'_, char, Span>) -> 
     format!("line {line}: {error}\n  {lead}{shown_before}{shown_after}\n  {caret}^")
 }
 
-// On failure, the rendered diagnostics, at most `MAX_DIAGNOSTICS` of them,
-// and a count of any more.
+/// Parses a contact plan.
+///
+/// On failure, returns the rendered diagnostics, at most `MAX_DIAGNOSTICS` of
+/// them, and a count of any more.
 pub fn parse_contacts(input: &str) -> Result<Vec<Contact>, Vec<String>> {
     contacts().parse(input).into_result().map_err(|errors| {
         let starts = line_starts(input);
-        let mut rendered: Vec<String> = errors
+        let mut diagnostics: Vec<String> = errors
             .iter()
             .take(MAX_DIAGNOSTICS)
             .map(|e| format_error(input, &starts, e))
             .collect();
         if errors.len() > MAX_DIAGNOSTICS {
-            rendered.push(format!("... and {} more", errors.len() - MAX_DIAGNOSTICS));
+            diagnostics.push(format!("... and {} more", errors.len() - MAX_DIAGNOSTICS));
         }
-        rendered
+        diagnostics
     })
 }
 
@@ -672,13 +692,13 @@ mod test {
         parse_err("ipn:2.*.* via ipn:2.1.0 cron \"0 8 * * *\" duration 90");
     }
 
-    // A zero duration is reported as such, at the value, with no follow-on
-    // complaint that the cron has no duration.
+    // A zero duration is reported once, at the value. No second diagnostic
+    // says the cron has no duration.
     #[test]
     fn duration_zero() {
         let input = "ipn:2.*.* via ipn:2.1.0 cron \"0 8 * * *\" duration 0m";
         let (message, column) = only_error(input);
-        assert_eq!(message, value::ValueError::DurationZero.to_string());
+        assert_eq!(message, ValueError::DurationZero.to_string());
         assert_eq!(column, column_of(input, "0m"));
     }
 
@@ -1118,8 +1138,8 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         assert_eq!(errors[0].lines().count(), 3, "{}", errors[0]);
     }
 
-    // Every keyword here is labelled, so this shows the keyword's own text
-    // reaching a diagnostic should a label ever go.
+    // Every keyword in the grammar is labelled. This test checks that an
+    // unlabelled keyword's error still names the keyword.
     #[test]
     fn an_unlabelled_keyword_error_names_the_keyword() {
         let errors = keyword("drop")

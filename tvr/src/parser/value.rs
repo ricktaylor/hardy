@@ -1,6 +1,9 @@
 use core::{num::ParseIntError, time::Duration};
 
-use hardy_bpv7::{eid, status_report};
+use hardy_bpv7::{
+    eid::{self, Eid},
+    status_report::{self, ReasonCode},
+};
 use hardy_eid_patterns::EidPattern;
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset, error::Parse, format_description::well_known::Rfc3339};
@@ -10,54 +13,70 @@ use crate::{
     duration::{DurationError, parse_duration},
 };
 
-// Each message names the field, so the diagnostic says which value on the
-// line is wrong. None repeats the token: the caret already points at it, and
-// a token can be any length.
+/// The reason a contact-plan field value was refused.
+///
+/// Each message names the field, so the diagnostic says which value on the
+/// line is wrong. None repeats the token: the caret already points at it, and
+/// a token can be any length.
 #[derive(Debug, Error)]
 pub enum ValueError {
+    /// The EID pattern does not parse.
     #[error("invalid EID pattern: {}", first_line(.0))]
     Pattern(#[source] hardy_eid_patterns::Error),
 
+    /// The next hop is not an EID.
     #[error("invalid next-hop EID: {}", first_line(.0))]
     NextHop(#[source] eid::Error),
 
+    /// The reason code is not a number.
     #[error("invalid reason code: {0}")]
     ReasonCodeNumber(#[source] ParseIntError),
 
+    /// The number is not a status report reason code.
     #[error("invalid reason code: {0}")]
     ReasonCode(#[source] status_report::Error),
 
+    /// The priority is not a `u32`.
     #[error("invalid priority: {0}")]
     Priority(#[source] ParseIntError),
 
+    /// The timestamp is not RFC 3339.
     #[error("invalid RFC 3339 timestamp: {0}")]
     Timestamp(#[source] Parse),
 
+    /// The cron expression does not parse.
     #[error("invalid cron expression: {0}")]
     Cron(String),
 
+    /// The duration does not parse.
     #[error("invalid duration: {0}")]
     Duration(#[source] DurationError),
 
+    /// The duration is zero.
     #[error("duration must be greater than zero")]
     DurationZero,
 
+    /// The bandwidth does not parse.
     #[error("invalid bandwidth: {0}")]
     Bandwidth(#[source] BandwidthError),
 
+    /// The delay does not parse as a duration.
     #[error("invalid delay: {0}")]
     Delay(#[source] DurationError),
 
+    /// The delay in microseconds does not fit a `u32`.
     #[error("delay too large: {0}us exceeds u32 range")]
     DelayTooLarge(u128),
 }
 
-// The most characters of an EID parser's message a diagnostic keeps: the
-// message can quote the token, and the token can be any length.
+/// The most characters of an EID parser's message a diagnostic keeps: the
+/// message can quote the token, and the token can be any length.
 const EID_MESSAGE_CHARS: usize = 80;
 
-// An EID parser's error renders its own caret under the token on the lines
-// after the first; the diagnostic draws its own.
+/// Returns the first line of an error's text, cut to `EID_MESSAGE_CHARS`.
+///
+/// An EID parser's error renders its own caret under the token on the lines
+/// after the first, and the diagnostic draws its own.
 fn first_line(e: &impl ToString) -> String {
     let text = e.to_string();
     let line = text.lines().next().unwrap_or_default().trim_end();
@@ -69,9 +88,11 @@ fn first_line(e: &impl ToString) -> String {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum BandwidthError {
+    /// The value is not a number with an optional SI suffix.
     #[error("not a number with an optional SI suffix")]
     Invalid,
 
+    /// The value in bits per second does not fit a `u64`.
     #[error("overflows u64")]
     Overflow,
 }
@@ -80,11 +101,11 @@ pub fn pattern(token: &str) -> Result<EidPattern, ValueError> {
     token.parse().map_err(ValueError::Pattern)
 }
 
-pub fn next_hop(token: &str) -> Result<eid::Eid, ValueError> {
+pub fn next_hop(token: &str) -> Result<Eid, ValueError> {
     token.parse().map_err(ValueError::NextHop)
 }
 
-pub fn reason_code(token: &str) -> Result<status_report::ReasonCode, ValueError> {
+pub fn reason_code(token: &str) -> Result<ReasonCode, ValueError> {
     let code: u64 = token.parse().map_err(ValueError::ReasonCodeNumber)?;
     code.try_into().map_err(ValueError::ReasonCode)
 }
@@ -93,8 +114,8 @@ pub fn priority(token: &str) -> Result<u32, ValueError> {
     token.parse().map_err(ValueError::Priority)
 }
 
-// An RFC 3339 timestamp, converted to UTC: schedule evaluation uses UTC, and
-// the conversion keeps the instant.
+/// Parses an RFC 3339 timestamp and converts it to UTC: schedule evaluation
+/// uses UTC, and the conversion keeps the instant.
 pub fn timestamp(token: &str) -> Result<OffsetDateTime, ValueError> {
     OffsetDateTime::parse(token, &Rfc3339)
         .map(|dt| dt.to_offset(UtcOffset::UTC))
@@ -117,7 +138,7 @@ pub fn bandwidth(token: &str) -> Result<u64, ValueError> {
     parse_bandwidth(token).map_err(ValueError::Bandwidth)
 }
 
-// In microseconds.
+/// Parses a one-way delay, in microseconds.
 pub fn delay(token: &str) -> Result<u32, ValueError> {
     let us = parse_duration(token)
         .map_err(ValueError::Delay)?
@@ -125,8 +146,8 @@ pub fn delay(token: &str) -> Result<u32, ValueError> {
     u32::try_from(us).map_err(|_| ValueError::DelayTooLarge(us))
 }
 
-// The SI multiplier for each unit suffix, longest first so `KBPS` is tried
-// before `K`.
+/// The SI multiplier for each unit suffix, longest first so `KBPS` is tried
+/// before `K`.
 const BANDWIDTH_UNITS: [(&str, u64); 9] = [
     ("TBPS", 1_000_000_000_000),
     ("GBPS", 1_000_000_000),
@@ -139,8 +160,8 @@ const BANDWIDTH_UNITS: [(&str, u64); 9] = [
     ("K", 1_000),
 ];
 
-// Bits per second, with an optional SI suffix in any case, with or without
-// `bps`: `10G`, `256Kbps`, `9600`.
+/// Parses a bandwidth in bits per second, with an optional SI suffix in any
+/// case, with or without `bps`: `10G`, `256Kbps`, `9600`.
 fn parse_bandwidth(s: &str) -> Result<u64, BandwidthError> {
     let upper = s.to_ascii_uppercase();
     let (number, multiplier) = BANDWIDTH_UNITS
