@@ -1,58 +1,67 @@
-use core::ops::Range;
+use core::{
+    fmt::{self, Display, Formatter},
+    ops::Range,
+};
 
-use hardy_bpv7::eid::{DtnNodeId, Eid, IpnNodeId, NodeId, Service};
+use hardy_bpv7::eid::{self, DtnNodeId, Eid, IpnNodeId, NodeId, Service};
 use rand::{
     RngExt, SeedableRng,
     rngs::{SmallRng, SysRng},
 };
+#[cfg(feature = "serde")]
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{self, SeqAccess, Visitor},
+};
 use thiserror::Error;
 
+/// The ways a set of node IDs fails to be a node's identity.
 #[derive(Error, Debug)]
 pub enum Error {
-    #[error("Node Ids must not be LocalNode")]
+    /// A node ID is `LocalNode`, which names the node only from inside it.
+    #[error("node IDs must not be LocalNode")]
     LocalNode,
 
-    #[error("Multiple ipn scheme Node Ids")]
+    /// Two different ipn node IDs were given.
+    #[error("multiple ipn scheme node IDs")]
     MultipleIpnNodeIds,
 
-    #[error("Multiple dtn scheme Node Ids")]
+    /// Two different dtn node IDs were given.
+    #[error("multiple dtn scheme node IDs")]
     MultipleDtnNodeIds,
 
-    #[error("No IPN node ID configured")]
+    /// An ipn service was resolved with no ipn node ID configured.
+    #[error("no ipn node ID configured")]
     NoIpnNodeId,
 
-    #[error("No DTN node ID configured")]
+    /// A dtn service was resolved with no dtn node ID configured.
+    #[error("no dtn node ID configured")]
     NoDtnNodeId,
 
+    /// A node ID did not parse as an EID.
     #[error(transparent)]
-    InvalidEid(#[from] hardy_bpv7::eid::Error),
+    InvalidEid(#[from] eid::Error),
 }
 
-// The Experimental Use allocator identifier range (RFC 9758 Section 9.1):
-// the right home for an unconfigured node's random identity, which must
-// not collide with Expert Review assignments.
+// RFC 9758 Section 9.1: the Experimental Use allocator identifiers.
 const EXPERIMENTAL_USE_ALLOCATORS: Range<u32> = 0x40000000..0x80000000;
 
 /// Whether `service_id` denotes a node's administrative endpoint: ipn
 /// service 0 (RFC 9758 Section 5.7) or the zero-length dtn demux (RFC 9171
-/// Section 4.2.5.1.1). The admin endpoint is structurally registered, so
-/// these ids can never be claimed by a service registration.
+/// Section 4.2.5.1.1).
 pub(crate) fn service_is_admin_endpoint(service_id: &Service) -> bool {
     matches!(service_id, Service::Ipn(0))
         || matches!(service_id, Service::Dtn(name) if name.is_empty())
 }
 
-/// The BPA's administrative endpoints: at most one per scheme, `ipn`
-/// (`ipn:[A.]B.0`, RFC 9758 Section 5.7), `dtn` (`dtn://node/`, RFC 9171
-/// Section 4.2.5.1.1), or both. At least one must be present.
+/// The node's administrative endpoints, at most one per scheme: `ipn`
+/// (RFC 9758 Section 5.7), `dtn` (RFC 9171 Section 4.2.5.1.1), or both,
+/// and at least one.
 ///
-/// These are the node's configured identity (RFC 9171 Section 3.2); every
-/// other EID identifying the node, service EIDs and the node-ID set of
-/// RFC 9171 Section 4.2.5.2, is derived from them, never stored.
-///
-/// When no explicit identifiers are provided, [`Default`] generates a
-/// random IPN node ID in the Experimental Use allocator range.
-#[derive(Debug, Clone)]
+/// They are the node's configured identity (RFC 9171 Section 3.2); every
+/// other EID identifying the node is derived from them. [`Default`]
+/// generates a random ipn node ID in the Experimental Use allocator range.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeIds {
     pub(crate) ipn: Option<IpnNodeId>,
     pub(crate) dtn: Option<DtnNodeId>,
@@ -73,21 +82,16 @@ impl NodeIds {
         }
     }
 
-    /// Returns `true` if the EID identifies this node (matches any of our
-    /// node IDs, ignoring the service component).
-    ///
-    /// Unlike [`local_service_eid`](Self::local_service_eid), a `LocalNode`
-    /// EID is local even when no ipn node ID is configured: it names this
-    /// node by definition, whether or not a canonical service key exists.
+    /// Whether `eid` identifies this node, ignoring its service component.
+    /// A `LocalNode` EID is local even with no ipn node ID configured.
     pub(crate) fn is_local(&self, eid: &Eid) -> bool {
         matches!(eid, Eid::LocalNode(_)) || self.local_service_eid(eid).is_some()
     }
 
-    /// If `eid` addresses a service on this node, return the canonical
-    /// registration EID for that service — the exact key
-    /// [`resolve_eid`](Self::resolve_eid) produces and service registration
-    /// polls with. `LegacyIpn` and `LocalNode` forms normalise to `Ipn`;
-    /// non-local EIDs return `None`.
+    /// Returns the canonical registration EID of the service `eid`
+    /// addresses on this node, the key service registration polls with:
+    /// `LegacyIpn` and `LocalNode` normalise to `Ipn`. `None` for an EID
+    /// that is not local.
     pub(crate) fn local_service_eid(&self, eid: &Eid) -> Option<Eid> {
         match eid {
             Eid::LocalNode(_) => self.expand_local_node(eid),
@@ -113,8 +117,8 @@ impl NodeIds {
         }
     }
 
-    /// If `eid` is a `LocalNode`, return the concrete IPN form using this node's identity.
-    /// Returns `None` if no conversion is needed (non-LocalNode EIDs).
+    /// Returns the `Ipn` form of a `LocalNode` EID under this node's ipn
+    /// node ID; `None` for any other EID, or with no ipn node ID.
     pub(crate) fn expand_local_node(&self, eid: &Eid) -> Option<Eid> {
         match eid {
             Eid::LocalNode(service_number) => Some(Eid::Ipn {
@@ -125,14 +129,14 @@ impl NodeIds {
         }
     }
 
-    /// Resolve a service identifier to a full EID using this node's identity.
-    pub(crate) fn resolve_eid(&self, service_id: &hardy_bpv7::eid::Service) -> Result<Eid, Error> {
+    /// Returns the EID of `service_id` on this node.
+    pub(crate) fn resolve_eid(&self, service_id: &Service) -> Result<Eid, Error> {
         match service_id {
-            hardy_bpv7::eid::Service::Ipn(n) => Ok(Eid::Ipn {
+            Service::Ipn(n) => Ok(Eid::Ipn {
                 fqnn: self.ipn.ok_or(Error::NoIpnNodeId)?,
                 service_number: *n,
             }),
-            hardy_bpv7::eid::Service::Dtn(name) => Ok(Eid::Dtn {
+            Service::Dtn(name) => Ok(Eid::Dtn {
                 node_name: self.dtn.clone().ok_or(Error::NoDtnNodeId)?,
                 service_name: name.clone(),
             }),
@@ -142,7 +146,8 @@ impl NodeIds {
 
 impl Default for NodeIds {
     fn default() -> Self {
-        // Node IDs are public identifiers, so a non-cryptographic PRNG suffices.
+        // A node ID is a public identifier, so a non-cryptographic PRNG
+        // suffices.
         let mut rng = SmallRng::try_from_rng(&mut SysRng)
             .expect("OS RNG must be available to seed the node-id PRNG");
         Self {
@@ -157,14 +162,14 @@ impl Default for NodeIds {
 
 impl From<&NodeIds> for Vec<NodeId> {
     fn from(value: &NodeIds) -> Self {
-        let mut v = Vec::with_capacity(2);
+        let mut node_ids = Vec::with_capacity(2);
         if let Some(node_id) = &value.ipn {
-            v.push(NodeId::Ipn(*node_id));
+            node_ids.push(NodeId::Ipn(*node_id));
         }
         if let Some(node_id) = &value.dtn {
-            v.push(NodeId::Dtn(node_id.clone()));
+            node_ids.push(NodeId::Dtn(node_id.clone()));
         }
-        v
+        node_ids
     }
 }
 
@@ -202,10 +207,10 @@ impl TryFrom<&[NodeId]> for NodeIds {
 }
 
 #[cfg(feature = "serde")]
-impl serde::Serialize for NodeIds {
+impl Serialize for NodeIds {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
-        S: serde::Serializer,
+        S: Serializer,
     {
         match (&self.ipn, &self.dtn) {
             (None, None) => unreachable!("NodeIds requires at least one scheme at construction"),
@@ -219,54 +224,51 @@ impl serde::Serialize for NodeIds {
 }
 
 #[cfg(feature = "serde")]
-impl<'de> serde::Deserialize<'de> for NodeIds {
+impl<'de> Deserialize<'de> for NodeIds {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
-        D: serde::Deserializer<'de>,
+        D: Deserializer<'de>,
     {
         struct AdminEndpointsVisitor;
 
-        impl<'de> serde::de::Visitor<'de> for AdminEndpointsVisitor {
+        impl<'de> Visitor<'de> for AdminEndpointsVisitor {
             type Value = NodeIds;
 
-            fn expecting(&self, formatter: &mut core::fmt::Formatter) -> core::fmt::Result {
+            fn expecting(&self, formatter: &mut Formatter) -> fmt::Result {
                 formatter.write_str("a single NodeId or a sequence of NodeIds")
             }
 
             fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
             where
-                E: serde::de::Error,
+                E: de::Error,
             {
                 [value.parse().map_err(E::custom)?]
                     .as_slice()
                     .try_into()
-                    .map_err(serde::de::Error::custom)
+                    .map_err(de::Error::custom)
             }
 
             fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
             where
-                A: serde::de::SeqAccess<'de>,
+                A: SeqAccess<'de>,
             {
                 let mut endpoints = Vec::with_capacity(seq.size_hint().unwrap_or(0));
                 while let Some(eid) = seq.next_element::<String>()? {
-                    endpoints.push(eid.parse().map_err(serde::de::Error::custom)?);
+                    endpoints.push(eid.parse().map_err(de::Error::custom)?);
                 }
-                endpoints
-                    .as_slice()
-                    .try_into()
-                    .map_err(serde::de::Error::custom)
+                endpoints.as_slice().try_into().map_err(de::Error::custom)
             }
 
             fn visit_none<E>(self) -> Result<Self::Value, E>
             where
-                E: serde::de::Error,
+                E: de::Error,
             {
                 Ok(NodeIds::default())
             }
 
             fn visit_unit<E>(self) -> Result<Self::Value, E>
             where
-                E: serde::de::Error,
+                E: de::Error,
             {
                 Ok(NodeIds::default())
             }
@@ -276,8 +278,8 @@ impl<'de> serde::Deserialize<'de> for NodeIds {
     }
 }
 
-impl core::fmt::Display for NodeIds {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl Display for NodeIds {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match (&self.ipn, &self.dtn) {
             (None, None) => write!(f, "[]"),
             (None, Some(node_id)) => write!(f, "[ {node_id} ]"),
@@ -291,9 +293,9 @@ impl core::fmt::Display for NodeIds {
 mod tests {
     use super::*;
 
-    fn ipn(alloc: u32, node: u32) -> NodeId {
+    fn ipn(allocator: u32, node: u32) -> NodeId {
         NodeId::Ipn(IpnNodeId {
-            allocator_id: alloc,
+            allocator_id: allocator,
             node_number: node,
         })
     }
@@ -304,38 +306,44 @@ mod tests {
         })
     }
 
-    // Two different IPN node IDs should be rejected.
     #[test]
-    fn test_single_scheme_enforce() {
-        let ids = [ipn(0, 1), ipn(0, 2)];
-        let result = NodeIds::try_from(ids.as_slice());
-        assert!(matches!(result, Err(Error::MultipleIpnNodeIds)));
+    fn two_node_ids_of_one_scheme_are_rejected() {
+        assert!(matches!(
+            NodeIds::try_from([ipn(0, 1), ipn(0, 2)].as_slice()),
+            Err(Error::MultipleIpnNodeIds)
+        ));
+        assert!(matches!(
+            NodeIds::try_from([dtn("node-a"), dtn("node-b")].as_slice()),
+            Err(Error::MultipleDtnNodeIds)
+        ));
 
-        // Same IPN ID twice should be OK (idempotent)
-        let ids = [ipn(0, 1), ipn(0, 1)];
-        assert!(NodeIds::try_from(ids.as_slice()).is_ok());
-
-        // Two different DTN node IDs should also be rejected
-        let ids = [dtn("node-a"), dtn("node-b")];
-        let result = NodeIds::try_from(ids.as_slice());
-        assert!(matches!(result, Err(Error::MultipleDtnNodeIds)));
-    }
-
-    // LocalNode should be rejected.
-    #[test]
-    fn test_invalid_types() {
-        let ids = [NodeId::LocalNode];
-        let result = NodeIds::try_from(ids.as_slice());
-        assert!(matches!(result, Err(Error::LocalNode)));
-
-        // LocalNode alongside a valid ID should also be rejected
-        let ids = [ipn(0, 1), NodeId::LocalNode];
-        let result = NodeIds::try_from(ids.as_slice());
-        assert!(matches!(result, Err(Error::LocalNode)));
+        let node_ids = NodeIds::try_from([ipn(0, 1), ipn(0, 1)].as_slice()).unwrap();
+        assert_eq!(
+            node_ids,
+            NodeIds {
+                ipn: Some(IpnNodeId {
+                    allocator_id: 0,
+                    node_number: 1,
+                }),
+                dtn: None,
+            }
+        );
     }
 
     #[test]
-    fn test_expand_local_node() {
+    fn local_node_is_rejected() {
+        assert!(matches!(
+            NodeIds::try_from([NodeId::LocalNode].as_slice()),
+            Err(Error::LocalNode)
+        ));
+        assert!(matches!(
+            NodeIds::try_from([ipn(0, 1), NodeId::LocalNode].as_slice()),
+            Err(Error::LocalNode)
+        ));
+    }
+
+    #[test]
+    fn local_node_expands_to_the_ipn_node_id() {
         let node_ids = NodeIds {
             ipn: Some(IpnNodeId {
                 allocator_id: 0,
@@ -343,20 +351,6 @@ mod tests {
             }),
             dtn: None,
         };
-
-        // LocalNode should expand to concrete IPN
-        assert_eq!(
-            node_ids.expand_local_node(&Eid::LocalNode(42)),
-            Some(Eid::Ipn {
-                fqnn: IpnNodeId {
-                    allocator_id: 0,
-                    node_number: 1,
-                },
-                service_number: 42,
-            })
-        );
-
-        // Non-LocalNode should return None
         let concrete = Eid::Ipn {
             fqnn: IpnNodeId {
                 allocator_id: 0,
@@ -364,11 +358,16 @@ mod tests {
             },
             service_number: 42,
         };
+
+        assert_eq!(
+            node_ids.expand_local_node(&Eid::LocalNode(42)),
+            Some(concrete.clone())
+        );
         assert_eq!(node_ids.expand_local_node(&concrete), None);
     }
 
     #[test]
-    fn test_expand_local_node_no_ipn() {
+    fn local_node_does_not_expand_without_an_ipn_node_id() {
         let node_ids = NodeIds {
             ipn: None,
             dtn: Some(DtnNodeId {
@@ -376,13 +375,11 @@ mod tests {
             }),
         };
 
-        // With no IPN node ID, LocalNode cannot be expanded
         assert_eq!(node_ids.expand_local_node(&Eid::LocalNode(42)), None);
     }
 
-    // Admin EID for IPN destination should use the IPN node ID with service 0.
     #[test]
-    fn test_admin_resolution_ipn() {
+    fn the_admin_endpoint_follows_the_destination_scheme() {
         let node_ids = NodeIds {
             ipn: Some(IpnNodeId {
                 allocator_id: 0,
@@ -393,11 +390,8 @@ mod tests {
             }),
         };
 
-        // 3-element IPN destination hits catch-all → Eid::Ipn admin endpoint
-        let dest: Eid = "ipn:0.5.42".parse().unwrap();
-        let admin = node_ids.get_admin_endpoint(&dest);
         assert_eq!(
-            admin,
+            node_ids.get_admin_endpoint(&"ipn:0.5.42".parse().unwrap()),
             Eid::Ipn {
                 fqnn: IpnNodeId {
                     allocator_id: 0,
@@ -406,18 +400,14 @@ mod tests {
                 service_number: 0,
             }
         );
-
-        // Legacy 2-element IPN destination → Eid::LegacyIpn admin endpoint
-        let legacy_dest = Eid::LegacyIpn {
-            fqnn: IpnNodeId {
-                allocator_id: 0,
-                node_number: 5,
-            },
-            service_number: 42,
-        };
-        let admin = node_ids.get_admin_endpoint(&legacy_dest);
         assert_eq!(
-            admin,
+            node_ids.get_admin_endpoint(&Eid::LegacyIpn {
+                fqnn: IpnNodeId {
+                    allocator_id: 0,
+                    node_number: 5,
+                },
+                service_number: 42,
+            }),
             Eid::LegacyIpn {
                 fqnn: IpnNodeId {
                     allocator_id: 0,
@@ -426,37 +416,24 @@ mod tests {
                 service_number: 0,
             }
         );
+        assert_eq!(
+            node_ids.get_admin_endpoint(&"dtn://mynode/svc".parse().unwrap()),
+            "dtn://mynode/".parse().unwrap()
+        );
     }
 
-    // Admin EID for DTN destination should use the DTN node ID.
     #[test]
-    fn test_admin_resolution_dtn() {
+    fn a_dtn_only_node_answers_every_destination_with_its_dtn_endpoint() {
         let node_ids = NodeIds {
-            ipn: Some(IpnNodeId {
-                allocator_id: 0,
-                node_number: 1,
-            }),
-            dtn: Some(DtnNodeId {
-                node_name: "mynode".into(),
-            }),
-        };
-
-        // DTN destination should resolve to DTN admin endpoint
-        let dest: Eid = "dtn://mynode/svc".parse().unwrap();
-        let admin = node_ids.get_admin_endpoint(&dest);
-        let expected: Eid = "dtn://mynode/".parse().unwrap();
-        assert_eq!(admin, expected);
-
-        // With only DTN node ID, any destination should resolve to DTN
-        let dtn_only = NodeIds {
             ipn: None,
             dtn: Some(DtnNodeId {
                 node_name: "solo".into(),
             }),
         };
-        let ipn_dest: Eid = "ipn:0.5.42".parse().unwrap();
-        let admin = dtn_only.get_admin_endpoint(&ipn_dest);
-        let expected: Eid = "dtn://solo/".parse().unwrap();
-        assert_eq!(admin, expected);
+
+        assert_eq!(
+            node_ids.get_admin_endpoint(&"ipn:0.5.42".parse().unwrap()),
+            "dtn://solo/".parse().unwrap()
+        );
     }
 }
