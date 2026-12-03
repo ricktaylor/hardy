@@ -139,7 +139,7 @@ impl Tcpclv4 {
     ///
     /// Dropping the returned future abandons the dial. A session it had already negotiated stays up, registered like any other, and [`sessions_closed`](Self::sessions_closed) waits for it.
     pub async fn connect(&self, remote_addr: &SocketAddr) -> cla::Result<()> {
-        let ctx = self.connection_context().ok_or_else(|| {
+        let context = self.connection_context().ok_or_else(|| {
             error!("connect called before on_register!");
             cla::Error::Disconnected
         })?;
@@ -150,7 +150,7 @@ impl Tcpclv4 {
         for _ in 0..5 {
             let conn = connection::connect::Connector {
                 tasks: self.tasks.clone(),
-                ctx: ctx.clone(),
+                context: context.clone(),
             };
             match conn.connect(remote_addr).await {
                 Ok(()) => return Ok(()),
@@ -199,13 +199,13 @@ impl Tcpclv4 {
                 .trace_expect("listener mutex poisoned"),
         );
         for listener in listeners {
-            let ctx = self
+            let context = self
                 .connection_context()
                 .trace_expect("start_listeners called before registration");
 
             let acceptor = connection::listen::Listener {
                 connection_rate_limit: self.connection_rate_limit,
-                ctx,
+                context,
             };
             self.tasks
                 .spawn(acceptor.listen(self.tasks.clone(), listener));
@@ -308,7 +308,7 @@ impl Cla for Tcpclv4 {
         total_len: u64,
         stream: &mut dyn hardy_bpa::stream::Receiver<cla::Segment>,
     ) -> cla::Result<ForwardBundleResult> {
-        let ctx = self.connection_context().ok_or_else(|| {
+        let context = self.connection_context().ok_or_else(|| {
             error!("forward called before on_register!");
             cla::Error::Disconnected
         })?;
@@ -328,7 +328,7 @@ impl Cla for Tcpclv4 {
         // permit bounds accepted-but-unresolved transfers per peer; awaiting
         // it withholds the verdict, which is the flow control back to the
         // BPA.
-        let permits = ctx.registry.transfer_permits(*remote_addr);
+        let permits = context.registry.transfer_permits(*remote_addr);
         let permit = permits
             .acquire_owned()
             .await
@@ -340,8 +340,8 @@ impl Cla for Tcpclv4 {
         self.tasks.spawn(async move {
             let _permit = permit;
 
-            let outcome = transmit(tasks, &ctx, remote_addr, bundle).await;
-            if let Err(e) = ctx.sink.transfer_outcome(&bundle_id, outcome).await {
+            let outcome = transmit(tasks, &context, remote_addr, bundle).await;
+            if let Err(e) = context.sink.transfer_outcome(&bundle_id, outcome).await {
                 debug!("Failed to report transfer outcome: {e}");
             }
         });
@@ -358,12 +358,12 @@ const DIAL_ATTEMPTS: usize = 5;
 /// has acknowledged all of it.
 async fn transmit(
     tasks: Arc<hardy_async::TaskPool>,
-    ctx: &connection::context::ConnectionContext,
+    context: &connection::context::ConnectionContext,
     remote_addr: SocketAddr,
     mut bundle: hardy_bpa::Bytes,
 ) -> TransferOutcome {
     for _ in 0..DIAL_ATTEMPTS {
-        bundle = match ctx
+        bundle = match context
             .registry
             .forward(&remote_addr, bundle, connection::OnBusy::Dial)
             .await
@@ -380,8 +380,8 @@ async fn transmit(
 
         // No dial lock means no dialled session has reached this address, an
         // accepted pool's or one with no pool: queue, never dial.
-        let Some(dial_lock) = ctx.registry.dial_lock(remote_addr) else {
-            return ctx
+        let Some(dial_lock) = context.registry.dial_lock(remote_addr) else {
+            return context
                 .registry
                 .forward(&remote_addr, bundle, connection::OnBusy::Queue)
                 .await
@@ -391,7 +391,7 @@ async fn transmit(
         let _dialing = dial_lock.lock().await;
         // Checked again under the lock: the previous holder's dial may have
         // registered a session this forward can use.
-        bundle = match ctx
+        bundle = match context
             .registry
             .forward(&remote_addr, bundle, connection::OnBusy::Dial)
             .await
@@ -402,11 +402,11 @@ async fn transmit(
 
         let conn = connection::connect::Connector {
             tasks: tasks.clone(),
-            ctx: ctx.clone(),
+            context: context.clone(),
         };
         match conn.connect(&remote_addr).await {
             Ok(()) => {}
-            Err(session::Error::PeerTimeout) if !ctx.registry.has_sessions(&remote_addr) => {
+            Err(session::Error::PeerTimeout) if !context.registry.has_sessions(&remote_addr) => {
                 // Nothing to fall back to: keep dialing
             }
             Err(e) => {
@@ -417,7 +417,7 @@ async fn transmit(
                 // asymmetric reachability that hold a session open without
                 // being able to accept another.
                 debug!("Dial to {remote_addr} failed: {e:?}; falling back to a busy session");
-                return ctx
+                return context
                     .registry
                     .forward(&remote_addr, bundle, connection::OnBusy::Queue)
                     .await
@@ -428,7 +428,8 @@ async fn transmit(
 
     // Repeated dial timeouts: last try on a busy session before
     // giving up on the transfer
-    ctx.registry
+    context
+        .registry
         .forward(&remote_addr, bundle, connection::OnBusy::Queue)
         .await
         .unwrap_or(TransferOutcome::Failed)

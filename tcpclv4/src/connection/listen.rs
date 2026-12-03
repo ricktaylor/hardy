@@ -40,14 +40,14 @@ impl tower::Service<()> for ListenerService {
 
 pub struct Listener {
     pub connection_rate_limit: core::num::NonZeroU32,
-    pub ctx: context::ConnectionContext,
+    pub context: context::ConnectionContext,
 }
 
 impl std::fmt::Debug for Listener {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Listener")
             .field("connection_rate_limit", &self.connection_rate_limit)
-            .field("ctx", &self.ctx)
+            .field("context", &self.context)
             .finish_non_exhaustive()
     }
 }
@@ -83,9 +83,9 @@ impl Listener {
                             Ok((stream,remote_addr)) => {
                                 debug!(%remote_addr, "New TCP connection");
                                 // Spawn immediately to prevent head-of-line blocking
-                                let ctx = self.ctx.clone();
+                                let context = self.context.clone();
                                 hardy_async::spawn!(tasks, "passive_session_task", async move {
-                                    ctx.new_contact(stream, remote_addr).await
+                                    context.new_contact(stream, remote_addr).await
                                 });
                             }
                             Err(e) => warn!("Failed to accept connection: {e}")
