@@ -1,0 +1,160 @@
+// The echo contract through the `Service` trait: which requests get no
+// response, and what the response reflects.
+
+use core::time::Duration;
+use std::sync::{Arc, Mutex};
+
+use hardy_bpa::{
+    Bytes, async_trait,
+    services::{Error, Result, Service as _, ServiceSink},
+    stream::{Receiver, Segment},
+};
+use hardy_bpv7::{
+    builder::Builder,
+    bundle::{Flags, Id},
+    creation_timestamp::CreationTimestamp,
+    eid::Eid,
+    parse::{Parsed, parse},
+};
+use hardy_echo_service::EchoService;
+use time::OffsetDateTime;
+
+// A `ServiceSink` that records the bytes of every bundle the service sends.
+struct RecordingSink(Arc<Mutex<Vec<Vec<u8>>>>);
+
+#[async_trait]
+impl ServiceSink for RecordingSink {
+    async fn unregister(&self) {}
+
+    async fn send(&self, stream: &mut dyn Receiver<Segment>) -> Result<Id> {
+        let mut buffer = Vec::new();
+        loop {
+            match stream.recv().await.map_err(|_| Error::StreamCancelled)? {
+                Segment::Next(bytes) => buffer.extend_from_slice(&bytes),
+                Segment::Final(bytes) => {
+                    buffer.extend_from_slice(&bytes);
+                    break;
+                }
+            }
+        }
+        self.0.lock().unwrap().push(buffer);
+        Ok(Id::default())
+    }
+}
+
+const ENDPOINT: &str = "ipn:2.1";
+const LIFETIME: Duration = Duration::from_secs(7200);
+
+fn request(source: Eid, flags: Flags) -> Box<[u8]> {
+    Builder::new(source, ENDPOINT.parse().unwrap())
+        .with_flags(flags)
+        .with_lifetime(LIFETIME)
+        .with_payload(b"echo-me".as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap()
+        .1
+}
+
+// Returns the bytes of every response the service sends for `data`.
+async fn deliver(data: &[u8]) -> Vec<Vec<u8>> {
+    let service = EchoService::new();
+    let responses = Arc::new(Mutex::new(Vec::new()));
+    service
+        .on_register(
+            &ENDPOINT.parse().unwrap(),
+            Box::new(RecordingSink(responses.clone())),
+        )
+        .await;
+
+    service
+        .on_deliver(
+            &Id::default(),
+            OffsetDateTime::UNIX_EPOCH,
+            data.len() as u64,
+            &mut Bytes::copy_from_slice(data),
+        )
+        .await
+        .unwrap();
+
+    responses.lock().unwrap().clone()
+}
+
+fn only_response(responses: &[Vec<u8>]) -> Parsed {
+    let [response] = responses else {
+        panic!("expected exactly one response, got {}", responses.len());
+    };
+    parse(Bytes::copy_from_slice(response)).unwrap()
+}
+
+// A bundle from the null endpoint has no return path.
+#[tokio::test]
+async fn no_response_to_the_null_source() {
+    let request = request(
+        Eid::Null,
+        Flags {
+            do_not_fragment: true,
+            ..Default::default()
+        },
+    );
+    assert!(deliver(&request).await.is_empty());
+}
+
+// Echoing an administrative record would reflect status reports and loop.
+#[tokio::test]
+async fn no_response_to_an_administrative_record() {
+    let request = request(
+        "ipn:1.1".parse().unwrap(),
+        Flags {
+            is_admin_record: true,
+            ..Default::default()
+        },
+    );
+    assert!(deliver(&request).await.is_empty());
+}
+
+#[tokio::test]
+async fn the_response_swaps_the_endpoints_and_reflects_the_payload() {
+    let request = request("ipn:1.1".parse().unwrap(), Flags::default());
+
+    let responses = deliver(&request).await;
+    let Parsed { data, bundle, .. } = only_response(&responses);
+    assert_eq!(bundle.primary.id.source, ENDPOINT.parse().unwrap());
+    assert_eq!(bundle.primary.destination, "ipn:1.1".parse().unwrap());
+    assert_eq!(bundle.primary.lifetime, LIFETIME);
+    assert_eq!(
+        bundle.blocks.get(&1).and_then(|block| block.payload(&data)),
+        Some(b"echo-me".as_slice())
+    );
+    assert_eq!(bundle.primary.flags, Flags::default());
+}
+
+// A request that asked for status reports gets a response that asks for the
+// same reports, sent to the same report-to endpoint.
+#[tokio::test]
+async fn the_response_mirrors_the_report_flags_and_report_to() {
+    let report_to: Eid = "ipn:9.9".parse().unwrap();
+    let request = Builder::new("ipn:1.1".parse().unwrap(), ENDPOINT.parse().unwrap())
+        .with_flags(Flags {
+            delivery_report_requested: true,
+            report_status_time: true,
+            ..Default::default()
+        })
+        .with_report_to(report_to.clone())
+        .with_lifetime(LIFETIME)
+        .with_payload(b"echo-me".as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap()
+        .1;
+
+    let responses = deliver(&request).await;
+    let Parsed { bundle, .. } = only_response(&responses);
+    assert_eq!(
+        bundle.primary.flags,
+        Flags {
+            delivery_report_requested: true,
+            report_status_time: true,
+            ..Default::default()
+        }
+    );
+    assert_eq!(bundle.primary.report_to, report_to);
+}
