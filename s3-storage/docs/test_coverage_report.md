@@ -23,7 +23,7 @@ The `BundleStorage` trait contract is verified by the shared storage harness (5 
 
 ### Generic harness tests (via `tests/storage/`)
 
-4 integration tests run against S3/MinIO via `storage_blob_tests_async!(s3, ...)`. See [`PLAN-STORE-01`](../../tests/storage/docs/test_plan.md) §3.5 for registration details and §5 for test scenarios.
+4 integration tests run against S3/MinIO via `storage_blob_tests!(s3, async ...)`. See [`PLAN-STORE-01`](../../tests/storage/docs/test_plan.md) §3.5 for registration details and §5 for test scenarios.
 
 Each test uses a unique key prefix (`test-{uuid}`) for isolation within the shared bucket. All 4 pass. No failures or skips.
 

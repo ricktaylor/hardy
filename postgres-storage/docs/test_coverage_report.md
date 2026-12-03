@@ -20,7 +20,7 @@ The `MetadataStorage` trait contract is verified by the shared storage harness (
 
 ### Generic harness tests (via `tests/storage/`)
 
-17 integration tests run against PostgreSQL: 14 via `storage_meta_tests_async!(postgres, ...)` and the three recovery tests (META-05, META-12, META-13) via `storage_recovery_tests!`. See [`PLAN-STORE-01`](../../tests/storage/docs/test_plan.md) §3.2 for registration details and §4 for test scenarios.
+17 integration tests run against PostgreSQL: 14 via `storage_meta_tests!(postgres, async ...)` and the three recovery tests (META-05, META-12, META-13) via `storage_recovery_tests!`. See [`PLAN-STORE-01`](../../tests/storage/docs/test_plan.md) §3.2 for registration details and §4 for test scenarios.
 
 Each test creates an isolated database with a random name (`hardy_test_{uuid}`) and drops it on completion. All 17 pass. No failures or skips.
 
