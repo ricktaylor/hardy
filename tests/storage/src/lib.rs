@@ -7,6 +7,7 @@ use hardy_bpa::{
     stream::{SendError, Sender},
 };
 use hardy_bpv7::creation_timestamp::CreationTimestamp;
+use hardy_sqlite_storage::SqliteStorage;
 
 pub mod bundle_suite;
 pub mod fixtures;
@@ -80,9 +81,7 @@ pub fn memory_meta_setup() -> ((), Arc<dyn MetadataStorage>) {
 
 pub fn sqlite_meta_setup() -> (tempfile::TempDir, Arc<dyn MetadataStorage>) {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        hardy_sqlite_storage::SqliteStorage::new(Some(dir.path().into()), None, true).unwrap(),
-    );
+    let store = Arc::new(SqliteStorage::new(Some(dir.path().into()), None, true).unwrap());
     (dir, store)
 }
 

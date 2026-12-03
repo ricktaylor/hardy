@@ -1,4 +1,4 @@
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension as _};
 #[cfg(feature = "instrument")]
 use tracing::instrument;
 
@@ -18,14 +18,14 @@ struct Migration {
 const MIGRATIONS: &[Migration] = &include!(concat!(env!("OUT_DIR"), "/migrations.rs"));
 
 #[cfg_attr(feature = "instrument", instrument(skip(conn)))]
-pub fn migrate(conn: &mut rusqlite::Connection, upgrade: bool) -> Result<(), MigrationError> {
+pub fn migrate(conn: &mut Connection, upgrade: bool) -> Result<(), MigrationError> {
     migrate_with(conn, MIGRATIONS, upgrade)
 }
 
 // Brings the database to the schema `migrations` ends at: checks the ones
 // it has already had against the list, then applies the rest if `upgrade`.
 fn migrate_with(
-    conn: &mut rusqlite::Connection,
+    conn: &mut Connection,
     migrations: &[Migration],
     upgrade: bool,
 ) -> Result<(), MigrationError> {
@@ -153,11 +153,13 @@ fn migrate_with(
 
 #[cfg(test)]
 mod tests {
+    use rusqlite::Connection;
+
     use super::{MIGRATIONS, migrate, migrate_with};
     use crate::MigrationError;
 
-    fn open_memory_db() -> rusqlite::Connection {
-        rusqlite::Connection::open_in_memory().unwrap()
+    fn open_memory_db() -> Connection {
+        Connection::open_in_memory().unwrap()
     }
 
     // SQL-02: Fresh migration creates schema and records version.
@@ -277,7 +279,7 @@ mod tests {
     }
 
     // The migrations recorded as applied, by sequence number.
-    fn applied(conn: &rusqlite::Connection) -> Vec<isize> {
+    fn applied(conn: &Connection) -> Vec<isize> {
         conn.prepare("SELECT seq_no FROM schema_versions ORDER BY seq_no")
             .unwrap()
             .query_map([], |row| row.get(0))
@@ -287,7 +289,7 @@ mod tests {
     }
 
     // The names of the indexes on `bundles` that the schema created.
-    fn bundle_indexes(conn: &rusqlite::Connection) -> Vec<String> {
+    fn bundle_indexes(conn: &Connection) -> Vec<String> {
         conn.prepare(
             "SELECT name FROM pragma_index_list('bundles') WHERE origin = 'c' ORDER BY name",
         )
@@ -300,7 +302,7 @@ mod tests {
 
     // A store behind by `pending` migrations: migrated with a build that
     // ended that many short of this one.
-    fn store_behind_by(pending: usize) -> rusqlite::Connection {
+    fn store_behind_by(pending: usize) -> Connection {
         let mut conn = open_memory_db();
         let earlier = &MIGRATIONS[..MIGRATIONS.len() - pending];
         migrate_with(&mut conn, earlier, true).unwrap();
@@ -337,7 +339,7 @@ mod tests {
     }
 
     // The schema objects a store holds, apart from its migration record.
-    fn schema(conn: &rusqlite::Connection) -> Vec<(String, String, Option<String>)> {
+    fn schema(conn: &Connection) -> Vec<(String, String, Option<String>)> {
         conn.prepare(
             "SELECT type, name, sql FROM sqlite_master WHERE name != 'schema_versions' ORDER BY type, name",
         )
@@ -442,7 +444,7 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "Database schema history does not match this build: it lacks migration '{name}'; wipe the metadata store, or run the build that wrote it"
+                "database schema history does not match this build: it lacks migration '{name}'; wipe the metadata store, or run the build that wrote it"
             )
         );
         assert_eq!((applied(&conn), schema(&conn)), (history, objects));

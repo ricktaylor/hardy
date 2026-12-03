@@ -1,5 +1,5 @@
 use std::{
-    fmt,
+    fmt::{self, Debug, Display, Formatter},
     fs::create_dir_all,
     path::{Path, PathBuf},
     rc::Rc,
@@ -12,18 +12,18 @@ use hardy_bpa::{
     storage::{self, ConfirmResponse, MetadataStorage},
     stream::Sender,
 };
-// `eid::Error` is aliased: `Error` here is the crate's own open error.
 use hardy_bpv7::{
     bundle::Id,
     creation_timestamp::CreationTimestamp,
     dtn_time::DtnTime,
-    eid::{Eid, Error as EidError},
+    eid::{self, Eid},
 };
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Row,
     types::Value,
     vtab::array::{Array, load_module},
 };
+use serde_json::{from_slice, to_vec};
 use time::UtcOffset;
 #[cfg(feature = "instrument")]
 use tracing::instrument;
@@ -33,8 +33,8 @@ use super::{Error, migrate::migrate, reader_pool::ReaderPool, writer::Writer};
 
 const DEFAULT_DB_NAME: &str = "metadata.db";
 
-// Twice the write statements the store prepares, so none is ever evicted
-// and prepared again.
+/// Twice the write statements the store prepares, so none is ever evicted
+/// and prepared again.
 const WRITER_STATEMENTS: usize = 32;
 
 const PAGE_SIZE: usize = 64;
@@ -82,7 +82,7 @@ impl SqliteStorage {
     ///
     /// # Errors
     ///
-    /// Returns [`Error`] if the directory or database can't be created or
+    /// Returns [`enum@Error`] if the directory or database can't be created or
     /// opened, the schema check refuses the store
     /// ([`Error::Migration`]), or the writer's threads can't start.
     pub fn new(
@@ -170,8 +170,8 @@ fn open_write_connection(path: &Path, mut upgrade: bool) -> Result<Connection, E
     Ok(connection)
 }
 
-// Status codes are stored: they are append-only, never renumbered
-// (`status_codec_numbering_is_frozen` pins them).
+/// A status as its code and three parameters. Codes are append-only, never
+/// renumbered (`status_codec_numbering_is_frozen` pins them).
 type StatusColumns = (i64, Option<i64>, Option<i64>, Option<String>);
 
 fn from_status(status: &BundleStatus) -> StatusColumns {
@@ -207,8 +207,8 @@ fn from_status(status: &BundleStatus) -> StatusColumns {
     }
 }
 
-// A record's status columns as stored. `status_param3` is bytes because
-// TEXT in a STRICT table is not necessarily valid UTF-8.
+/// A record's status columns as stored. `status_param3` is bytes because
+/// TEXT in a STRICT table is not necessarily valid UTF-8.
 struct StoredStatus {
     code: Option<i64>,
     param1: Option<i64>,
@@ -217,8 +217,8 @@ struct StoredStatus {
 }
 
 impl StoredStatus {
-    // Reads the columns `status_code, status_param1, status_param2,
-    // status_param3`, in that order from `first`.
+    /// Reads the columns `status_code, status_param1, status_param2,
+    /// status_param3`, in that order from `first`.
     fn read(row: &Row<'_>, first: usize) -> rusqlite::Result<Self> {
         Ok(Self {
             code: row.get(first)?,
@@ -232,8 +232,8 @@ impl StoredStatus {
     }
 }
 
-// Decodes record `record`'s status. A parameter the status code does not
-// use is ignored.
+/// Decodes record `record`'s status. A parameter the status code does not
+/// use is ignored.
 fn to_status(record: i64, stored: StoredStatus) -> Result<BundleStatus, UnreadableError> {
     let Some(code) = stored.code else {
         return Err(UnreadableError::NoStatusCode { record });
@@ -279,7 +279,7 @@ fn to_status(record: i64, stored: StoredStatus) -> Result<BundleStatus, Unreadab
     })
 }
 
-// The parameters of record `record`'s status, whose code is `code`.
+/// The parameters of record `record`'s status, whose code is `code`.
 struct Params {
     record: i64,
     code: i64,
@@ -326,19 +326,24 @@ impl Params {
 /// nothing, and the record is left as it is for the operator to repair.
 #[derive(thiserror::Error)]
 enum UnreadableError {
+    /// The stored bundle is not the JSON this build writes.
     #[error("metadata record {record} cannot be read: its stored bundle does not decode: {source}")]
     Bundle {
         record: i64,
         source: serde_json::Error,
     },
+    /// The record holds a bundle but its status code is NULL.
     #[error("metadata record {record} cannot be read: it holds a bundle but no status code")]
     NoStatusCode { record: i64 },
+    /// The status code is not one this build writes.
     #[error("metadata record {record} cannot be read: status code {code} is unknown")]
     UnknownStatusCode { record: i64, code: i64 },
+    /// A parameter the status code needs is NULL.
     #[error(
         "metadata record {record} cannot be read: status code {code} has no status_param{param}"
     )]
     MissingParam { record: i64, code: i64, param: u8 },
+    /// A numeric parameter does not fit the field it decodes into.
     #[error(
         "metadata record {record} cannot be read: status_param{param} is {value}, out of range for status code {code}"
     )]
@@ -348,26 +353,28 @@ enum UnreadableError {
         param: u8,
         value: i64,
     },
+    /// The text parameter holds bytes that are not UTF-8.
     #[error("metadata record {record} cannot be read: status_param3 is not UTF-8")]
     Param3NotUtf8 { record: i64 },
+    /// The text parameter does not parse as an EID.
     #[error("metadata record {record} cannot be read: status_param3 is not an EID: {source}")]
-    Param3NotEid { record: i64, source: EidError },
+    Param3NotEid { record: i64, source: eid::Error },
 }
 
 // The BPA stops on a storage error with `trace_expect`, which prints the
 // error's `Debug`, so the operator reads the sentence that names the record.
-impl fmt::Debug for UnreadableError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
+impl Debug for UnreadableError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        Display::fmt(self, f)
     }
 }
 
 fn decode_stored(record: i64, blob: &[u8]) -> Result<StoredBundle, UnreadableError> {
-    serde_json::from_slice(blob).map_err(|source| UnreadableError::Bundle { record, source })
+    from_slice(blob).map_err(|source| UnreadableError::Bundle { record, source })
 }
 
-// A record as read from the columns `id, bundle, status_code,
-// status_param1, status_param2, status_param3`, in that order from `first`.
+/// A record as read from the columns `id, bundle, status_code,
+/// status_param1, status_param2, status_param3`, in that order from `first`.
 struct RecordRow {
     id: i64,
     blob: Vec<u8>,
@@ -430,9 +437,9 @@ const POLL_PENDING_SQL: &str = "SELECT id, bundle, status_code, status_param1, s
     ORDER BY received_at ASC
     LIMIT ?5";
 
-// The status index orders received_at before status_param3 so that this
-// shape, which leaves status_param3 unconstrained, is still served in index
-// order.
+/// The poll_pending page shape that leaves `status_param3` open. The status
+/// index orders `received_at` before `status_param3`, so this shape is still
+/// served in index order.
 const POLL_FORWARD_PENDING_SQL: &str =
     "SELECT id, bundle, status_code, status_param1, status_param2, status_param3 FROM bundles
     WHERE bundle IS NOT NULL AND status_code = ?1 AND status_param1 IS ?2 AND status_param2 IS ?3
@@ -443,7 +450,7 @@ const POLL_FORWARD_PENDING_SQL: &str =
 impl MetadataStorage for SqliteStorage {
     #[cfg_attr(feature = "instrument", instrument(skip_all,fields(bundle.id = %bundle_id)))]
     async fn get(&self, bundle_id: &Id) -> storage::Result<Option<Bundle>> {
-        let id = serde_json::to_vec(bundle_id)?;
+        let id = to_vec(bundle_id)?;
         let record = self
             .read(move |conn| {
                 conn.prepare_cached(SELECT_RECORD_SQL)?
@@ -464,8 +471,8 @@ impl MetadataStorage for SqliteStorage {
         let received_at = bundle.metadata.received_at();
         let (status_code, status_param1, status_param2, status_param3) =
             from_status(&bundle.status);
-        let id = serde_json::to_vec(bundle.id())?;
-        let bundle = serde_json::to_vec(&StoredBundleRef::from(bundle))?;
+        let id = to_vec(bundle.id())?;
+        let bundle = to_vec(&StoredBundleRef::from(bundle))?;
         self.write(move |conn| {
             conn.prepare_cached(
                 "INSERT OR IGNORE INTO bundles (bundle_id,bundle,expiry,received_at,status_code,status_param1,status_param2,status_param3) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -487,7 +494,7 @@ impl MetadataStorage for SqliteStorage {
         let (expected_code, expected_param1, expected_param2, expected_param3) =
             from_status(expected);
         let (status_code, status_param1, status_param2, status_param3) = from_status(status);
-        let id = serde_json::to_vec(bundle_id)?;
+        let id = to_vec(bundle_id)?;
         self.write(move |conn| {
             conn.prepare_cached(
                 "UPDATE bundles SET status_code = ?2, status_param1 = ?3, status_param2 = ?4, status_param3 = ?5 \
@@ -514,7 +521,7 @@ impl MetadataStorage for SqliteStorage {
     async fn tombstone_if(&self, bundle_id: &Id, expected: &BundleStatus) -> storage::Result<bool> {
         let (expected_code, expected_param1, expected_param2, expected_param3) =
             from_status(expected);
-        let id = serde_json::to_vec(bundle_id)?;
+        let id = to_vec(bundle_id)?;
         self.write(move |conn| {
             conn.prepare_cached(
                 "UPDATE bundles SET bundle = NULL, status_code = NULL, status_param1 = NULL, status_param2 = NULL, status_param3 = NULL \
@@ -535,7 +542,7 @@ impl MetadataStorage for SqliteStorage {
 
     #[cfg_attr(feature = "instrument", instrument(skip_all,fields(bundle.id = %bundle_id)))]
     async fn tombstone(&self, bundle_id: &Id) -> storage::Result<()> {
-        let id = serde_json::to_vec(bundle_id)?;
+        let id = to_vec(bundle_id)?;
         if self
             .write(move |conn| {
                 conn.prepare_cached(
@@ -563,7 +570,7 @@ impl MetadataStorage for SqliteStorage {
 
     #[cfg_attr(feature = "instrument", instrument(skip_all,fields(bundle.id = %bundle_id)))]
     async fn confirm_exists(&self, bundle_id: &Id) -> storage::Result<Option<ConfirmResponse>> {
-        let id = serde_json::to_vec(bundle_id)?;
+        let id = to_vec(bundle_id)?;
         // The record is decoded before its mark is deleted, so one that
         // cannot be read fails the write and is left marked, as it was.
         let bundle = self
@@ -605,10 +612,9 @@ impl MetadataStorage for SqliteStorage {
                 }
                 let page: Array = Rc::new(ids);
 
-                // Read the records before tombstoning them, since RETURNING
-                // on an UPDATE yields the updated (NULL) column values, and
-                // decode them all first, so a record that cannot be read
-                // fails the write with its page unclaimed and untouched.
+                // RETURNING on an UPDATE yields the tombstoned NULLs, so the
+                // page is read and decoded first; a record that cannot be
+                // read fails the write with its page untouched.
                 let bundles = conn
                     .prepare_cached(
                         "SELECT id, bundle, status_code, status_param1, status_param2, status_param3 FROM bundles WHERE id IN rarray(?1) AND bundle IS NOT NULL ORDER BY id",
@@ -700,11 +706,9 @@ impl MetadataStorage for SqliteStorage {
     async fn poll_expiry(&self, stream: &dyn Sender<Bundle>) -> storage::Result<()> {
         let (new_code, _, _, _) = from_status(&BundleStatus::New);
 
-        // Keyset pages, fetched only while the consumer takes each one whole.
-        // The cursor compares the TEXT `expiry` lexicographically, which is
-        // chronological because `insert` normalizes it to UTC; an expression
-        // like `datetime(expiry)` would forfeit `idx_bundles_expiry` and
-        // truncate sub-second precision.
+        // The keyset cursor compares the TEXT `expiry` as text, which is
+        // chronological because `insert` normalizes it to UTC, and keeps
+        // `idx_bundles_expiry` usable where `datetime(expiry)` would not.
         let mut cursor: Option<(String, i64)> = None;
         loop {
             let page_cursor = cursor.clone();
@@ -862,10 +866,9 @@ impl MetadataStorage for SqliteStorage {
         let key = from_status(status);
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
 
-        // A ForwardPending record's param3 is its own resolved adjacency,
-        // which the caller's queue key can't name, so it is not filtered on
-        // (`BundleStatus::same_queue`), and each record's status is read
-        // from its own row.
+        // A ForwardPending record's `status_param3` is its own adjacency, which
+        // the caller's queue key cannot name (`BundleStatus::same_queue`), so
+        // the page leaves it open and reads each record's status from its row.
         let forward_pending = matches!(status, BundleStatus::ForwardPending { .. });
         let records = self
             .read(move |conn| {
@@ -890,15 +893,20 @@ impl MetadataStorage for SqliteStorage {
 
 #[cfg(test)]
 mod tests {
-    use std::{fmt, sync::Arc, time::Duration};
+    use std::{fmt, path::Path, sync::Arc, time::Duration};
 
     use hardy_bpa::{
         bundle::{Bundle, BundleMetadata, BundleStatus, Origin},
         storage::{self, MetadataStorage},
         stream::{SendError, Sender},
     };
-    use hardy_bpv7::{creation_timestamp::CreationTimestamp, dtn_time::DtnTime, eid::Eid};
-    use rusqlite::{Error as SqliteError, ErrorCode};
+    use hardy_bpv7::{
+        builder::Builder, creation_timestamp::CreationTimestamp, dtn_time::DtnTime, eid::Eid,
+    };
+    use rusqlite::{Connection, ErrorCode};
+    use serde_json::to_vec;
+    // Aliased beside std's `Duration`, which the timeouts take.
+    use time::{Duration as TimeDuration, OffsetDateTime};
     use tokio::time::timeout;
 
     use super::{
@@ -928,9 +936,6 @@ mod tests {
     }
 
     fn make_bundle(dest_service: u64) -> Bundle {
-        // Local: the module's `Builder` is tokio's runtime builder.
-        use hardy_bpv7::builder::Builder;
-
         let source: Eid = "ipn:1.0".parse().unwrap();
         let dest: Eid = format!("ipn:2.{dest_service}").parse().unwrap();
         let (raw, _data) = Builder::new(source, dest)
@@ -956,7 +961,7 @@ mod tests {
             SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
                 .unwrap();
 
-        let conn = rusqlite::Connection::open(dir.path().join("test.db")).unwrap();
+        let conn = Connection::open(dir.path().join("test.db")).unwrap();
         let mode: String = conn
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))
             .unwrap();
@@ -1132,9 +1137,9 @@ mod tests {
 
     // Rewrites the record holding `bundle`, in the database under `dir`,
     // with `set`, an SQL assignment list, and returns the record's id.
-    fn damage(dir: &std::path::Path, bundle: &Bundle, set: &str) -> i64 {
-        let conn = rusqlite::Connection::open(dir.join("test.db")).unwrap();
-        let key = serde_json::to_vec(bundle.id()).unwrap();
+    fn damage(dir: &Path, bundle: &Bundle, set: &str) -> i64 {
+        let conn = Connection::open(dir.join("test.db")).unwrap();
+        let key = to_vec(bundle.id()).unwrap();
         conn.execute(
             &format!("UPDATE bundles SET {set} WHERE bundle_id = ?1"),
             [&key],
@@ -1410,7 +1415,7 @@ mod tests {
         bundle.status = BundleStatus::Waiting;
         assert!(store.insert(&bundle).await.unwrap());
 
-        // Fills the waiting queue
+        // The poll fills the waiting queue.
         let sink = VecSink::new();
         store.poll_waiting(&sink).await.unwrap();
         assert_eq!(sink.into_inner().len(), 1, "should poll 1 waiting bundle");
@@ -1557,11 +1562,9 @@ mod tests {
         );
     }
 
-    // The poll_pending page query must be served in index order: a plan
-    // with a TEMP B-TREE re-sorts the whole backlog per drain page, an
-    // O(B^2) drain in exactly the overload regime the poller exists for
-    // (see schemas/02_reingest_and_live_row_indexes.sql for the index
-    // rationale).
+    // A TEMP B-TREE in this plan re-sorts the whole backlog per drain page,
+    // an O(B^2) drain under overload (see the indexes in
+    // schemas/02_reingest_and_live_row_indexes.sql).
     #[test]
     fn poll_pending_plan_has_no_temp_btree() {
         let dir = tempfile::tempdir().unwrap();
@@ -1569,7 +1572,7 @@ mod tests {
             SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
                 .unwrap();
 
-        let conn = rusqlite::Connection::open(dir.path().join("test.db")).unwrap();
+        let conn = Connection::open(dir.path().join("test.db")).unwrap();
         let plan: Vec<String> = conn
             .prepare(&format!("EXPLAIN QUERY PLAN {POLL_PENDING_SQL}"))
             .unwrap()
@@ -1690,7 +1693,7 @@ mod tests {
         }
     }
 
-    // SQL-39: each way a status fails to decode, named with its record.
+    // SQL-39: Each way a status fails to decode, named with its record.
     #[test]
     fn a_status_that_does_not_decode_names_the_record_and_the_cause() {
         let cases: [(StoredStatus, &str); 7] = [
@@ -1742,7 +1745,7 @@ mod tests {
         assert_eq!(format!("{error:?}"), error.to_string());
     }
 
-    fn index_entries(conn: &rusqlite::Connection, index: &str) -> i64 {
+    fn index_entries(conn: &Connection, index: &str) -> i64 {
         conn.query_row(
             "SELECT sum(ncell) FROM dbstat WHERE name = ?1 AND pagetype = 'leaf'",
             [index],
@@ -1768,7 +1771,7 @@ mod tests {
         dead.status = BundleStatus::Waiting;
         assert!(storage.insert(&dead).await.unwrap());
 
-        let conn = rusqlite::Connection::open(dir.path().join("test.db")).unwrap();
+        let conn = Connection::open(dir.path().join("test.db")).unwrap();
         assert_eq!(index_entries(&conn, "idx_bundles_expiry"), 2);
         assert_eq!(index_entries(&conn, "idx_bundles_status_received"), 2);
 
@@ -1793,7 +1796,7 @@ mod tests {
             SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
                 .unwrap();
 
-        let conn = rusqlite::Connection::open(dir.path().join("test.db")).unwrap();
+        let conn = Connection::open(dir.path().join("test.db")).unwrap();
         let plan: Vec<String> = conn
             .prepare(&format!("EXPLAIN QUERY PLAN {POLL_EXPIRY_SQL}"))
             .unwrap()
@@ -1817,7 +1820,7 @@ mod tests {
                 .unwrap();
 
         // One full page, inserted first so it holds the lowest row ids
-        // and is claimed first, then one orphan behind it
+        // and is claimed first, then one orphan behind it.
         let tombstoned: Vec<_> = (0..PAGE_SIZE as u64).map(make_bundle).collect();
         for bundle in &tombstoned {
             assert!(storage.insert(bundle).await.unwrap());
@@ -1852,8 +1855,8 @@ mod tests {
 
     // Counts the records still holding a bundle, and the marks, in the
     // database under `dir`.
-    fn live_and_marked(dir: &std::path::Path) -> (i64, i64) {
-        let conn = rusqlite::Connection::open(dir.join("test.db")).unwrap();
+    fn live_and_marked(dir: &Path) -> (i64, i64) {
+        let conn = Connection::open(dir.join("test.db")).unwrap();
         let count = |sql| conn.query_row(sql, [], |row| row.get(0)).unwrap();
         (
             count("SELECT count(*) FROM bundles WHERE bundle IS NOT NULL"),
@@ -1861,7 +1864,7 @@ mod tests {
         )
     }
 
-    // SQL-47: a store behind this build is refused by returning the error,
+    // SQL-47: A store behind this build is refused by returning the error,
     // with the remedy in its text, not by stopping the process.
     #[test]
     fn opening_a_store_behind_this_build_returns_the_refusal() {
@@ -1874,7 +1877,7 @@ mod tests {
             )
         };
         drop(open(true).unwrap());
-        rusqlite::Connection::open(dir.path().join("test.db"))
+        Connection::open(dir.path().join("test.db"))
             .unwrap()
             .execute_batch(
                 "DELETE FROM schema_versions WHERE seq_no = (SELECT max(seq_no) FROM schema_versions)",
@@ -1890,11 +1893,11 @@ mod tests {
         ));
         assert_eq!(
             error.to_string(),
-            "Database schema requires updating: open it with upgrading enabled (hardy-bpa-server's --upgrade-store)"
+            "database schema requires updating: open it with upgrading enabled (hardy-bpa-server's --upgrade-store)"
         );
     }
 
-    // SQL-46: a failure to mark the records comes back to the caller, which
+    // SQL-46: A failure to mark the records comes back to the caller, which
     // decides what it means; the marks are all or nothing.
     #[tokio::test]
     async fn start_recovery_returns_a_failure_to_mark() {
@@ -1903,7 +1906,7 @@ mod tests {
             SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
                 .unwrap();
         assert!(storage.insert(&make_bundle(0)).await.unwrap());
-        rusqlite::Connection::open(dir.path().join("test.db"))
+        Connection::open(dir.path().join("test.db"))
             .unwrap()
             .execute_batch("DROP TABLE unconfirmed_bundles")
             .unwrap();
@@ -1912,10 +1915,10 @@ mod tests {
             .start_recovery()
             .await
             .expect_err("marking fails without its table")
-            .downcast::<SqliteError>()
+            .downcast::<rusqlite::Error>()
             .expect("the writer returns SQLite's own error");
         match *error {
-            SqliteError::SqliteFailure(failure, Some(message)) => {
+            rusqlite::Error::SqliteFailure(failure, Some(message)) => {
                 assert_eq!(failure.code, ErrorCode::Unknown);
                 assert_eq!(message, "no such table: unconfirmed_bundles");
             }
@@ -1988,7 +1991,7 @@ mod tests {
             unreadable(storage.confirm_exists(bundle.id()).await),
             unknown_status_code(record, 99)
         );
-        let code: i64 = rusqlite::Connection::open(dir.path().join("test.db"))
+        let code: i64 = Connection::open(dir.path().join("test.db"))
             .unwrap()
             .query_row(
                 "SELECT status_code FROM bundles WHERE id = ?1",
@@ -2048,15 +2051,13 @@ mod tests {
 
     #[tokio::test]
     async fn poll_waiting_reads_past_a_page_tombstoned_since_queueing() {
-        use time::{Duration, OffsetDateTime};
-
         let dir = tempfile::tempdir().unwrap();
         let storage =
             SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
                 .unwrap();
 
         // A consumer that has gone: the poll queues every waiting record,
-        // claims the first page, and stops at its first send
+        // claims the first page, and stops at its first send.
         struct Gone;
         #[hardy_bpa::async_trait]
         impl Sender<Bundle> for Gone {
@@ -2065,14 +2066,16 @@ mod tests {
             }
         }
 
-        // Received a second apart, so the queue's received_at order is fixed:
-        // two pages, then the last bundle
+        // Received a second apart, so the queue's `received_at` order is
+        // fixed: two pages, then the last bundle.
         let start = OffsetDateTime::now_utc();
         let waiting: Vec<_> = (0..2 * PAGE_SIZE as u64 + 1)
             .map(|n| {
                 let mut bundle = make_bundle(n);
-                bundle.metadata =
-                    BundleMetadata::new(start + Duration::seconds(n as i64), Origin::Originated);
+                bundle.metadata = BundleMetadata::new(
+                    start + TimeDuration::seconds(n as i64),
+                    Origin::Originated,
+                );
                 bundle.status = BundleStatus::Waiting;
                 bundle
             })
@@ -2081,15 +2084,15 @@ mod tests {
             assert!(storage.insert(bundle).await.unwrap());
         }
         within_timeout(storage.poll_waiting(&Gone)).await.unwrap();
-        let queued: i64 = rusqlite::Connection::open(dir.path().join("test.db"))
+        let queued: i64 = Connection::open(dir.path().join("test.db"))
             .unwrap()
             .query_row("SELECT count(*) FROM waiting_queue", [], |row| row.get(0))
             .unwrap();
         assert_eq!(queued, PAGE_SIZE as i64 + 1);
 
-        // The second page and the last bundle are still queued. Tombstone
-        // both pages, so the next poll's first claimed page holds nothing
-        // live and the refresh queues none of the first page again
+        // The second page and the last bundle are still queued. With both
+        // pages tombstoned, the next poll's first claimed page holds nothing
+        // live, and its refresh queues none of the first page again.
         for bundle in &waiting[..2 * PAGE_SIZE] {
             storage.tombstone(bundle.id()).await.unwrap();
         }
@@ -2116,7 +2119,7 @@ mod tests {
         let mut bundle = make_bundle(0);
         bundle.status = BundleStatus::Dispatching;
         assert!(storage.insert(&bundle).await.unwrap());
-        let conn = rusqlite::Connection::open(dir.path().join("test.db")).unwrap();
+        let conn = Connection::open(dir.path().join("test.db")).unwrap();
         conn.execute(
             "INSERT INTO waiting_queue (id, received_at) SELECT id, received_at FROM bundles",
             [],
@@ -2142,7 +2145,7 @@ mod tests {
             SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
                 .unwrap();
 
-        let conn = rusqlite::Connection::open(dir.path().join("test.db")).unwrap();
+        let conn = Connection::open(dir.path().join("test.db")).unwrap();
         let indexes: Vec<(String, bool)> = conn
             .prepare(
                 "SELECT name, partial FROM pragma_index_list('bundles')

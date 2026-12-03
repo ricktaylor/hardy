@@ -12,6 +12,8 @@ mod builder;
 mod status;
 mod storage;
 
+use sqlx::migrate::MigrateError;
+
 pub use self::builder::PostgresStorageBuilder;
 pub use self::storage::PostgresStorage;
 
@@ -38,10 +40,10 @@ pub enum Error {
     #[error(
         "database schema history does not match this build ({0}); wipe the metadata store, or run the build that wrote it"
     )]
-    History(sqlx::migrate::MigrateError),
+    History(MigrateError),
     /// A schema migration failed.
     #[error(transparent)]
-    Migration(#[from] sqlx::migrate::MigrateError),
+    Migration(#[from] MigrateError),
     /// An underlying `sqlx` database error.
     #[error(transparent)]
     Sqlx(#[from] sqlx::Error),

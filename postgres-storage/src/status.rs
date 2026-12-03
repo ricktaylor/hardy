@@ -1,10 +1,10 @@
-use core::fmt;
+use core::fmt::{self, Debug, Display, Formatter};
 
 use hardy_bpa::bundle::BundleStatus;
 use hardy_bpv7::{
     creation_timestamp::CreationTimestamp,
     dtn_time::DtnTime,
-    eid::{Eid, Error as EidError},
+    eid::{self, Eid},
 };
 
 /// Mirrors the `bundle_status` postgres enum for type-safe binding and decoding.
@@ -119,36 +119,41 @@ impl StatusFields {
 /// nothing, and the record is left as it is for the operator to repair.
 #[derive(thiserror::Error)]
 pub enum UnreadableError {
+    /// The stored bundle is not the JSON this build writes.
     #[error("metadata record {record} cannot be read: its stored bundle does not decode: {source}")]
     Bundle {
         record: i64,
         source: serde_json::Error,
     },
+    /// A column the status needs is NULL.
     #[error("metadata record {record} cannot be read: its {column} is NULL")]
     NullColumn { record: i64, column: &'static str },
+    /// A numeric column does not fit the field it decodes into.
     #[error("metadata record {record} cannot be read: its {column} is {value}, out of range")]
     OutOfRange {
         record: i64,
         column: &'static str,
         value: i64,
     },
+    /// A text column does not parse as an EID.
     #[error("metadata record {record} cannot be read: its {column} is not an EID: {source}")]
     NotAnEid {
         record: i64,
         column: &'static str,
-        source: EidError,
+        source: eid::Error,
     },
 }
 
 // The BPA stops on a storage error with `trace_expect`, which prints the
 // error's `Debug`, so the operator reads the sentence that names the record.
-impl fmt::Debug for UnreadableError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
+impl Debug for UnreadableError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        Display::fmt(self, f)
     }
 }
 
-// A status column of record `record`.
+/// Decodes the status columns of record `record`, naming it and the column
+/// in each error.
 struct Column {
     record: i64,
 }

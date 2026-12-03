@@ -5,6 +5,7 @@ use hardy_cbor::{
     encode::emit,
 };
 use hex_literal::hex;
+use serde_json::{from_str, to_string};
 
 // Parse a string EID, re-encode it as CBOR, decode it again, and check
 // the displayed form of the result.
@@ -103,8 +104,8 @@ fn unknown_scheme_text_roundtrip() {
 fn unknown_scheme_serde_roundtrip() {
     for ssp in unknown_ssps() {
         let eid = unknown(5, &ssp);
-        let json = serde_json::to_string(&eid).unwrap();
-        assert_eq!(serde_json::from_str::<Eid>(&json).unwrap(), eid);
+        let json = to_string(&eid).unwrap();
+        assert_eq!(from_str::<Eid>(&json).unwrap(), eid);
     }
 }
 

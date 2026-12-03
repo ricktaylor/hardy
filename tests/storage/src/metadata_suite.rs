@@ -1,4 +1,5 @@
 use hardy_bpv7::eid::{Eid, UnknownSsp};
+use time::OffsetDateTime;
 
 use super::*;
 use fixtures;
@@ -169,7 +170,7 @@ fn unknown_eid(scheme: u64, ssp: &[u8]) -> Eid {
 
 /// META-06: Poll Waiting (FIFO)
 pub async fn meta_06_poll_waiting_fifo(store: Arc<dyn MetadataStorage>) {
-    let now = time::OffsetDateTime::now_utc();
+    let now = OffsetDateTime::now_utc();
     let earlier = now - time::Duration::seconds(100);
     let later = now + time::Duration::seconds(100);
 
@@ -199,7 +200,7 @@ pub async fn meta_06_poll_waiting_fifo(store: Arc<dyn MetadataStorage>) {
 
 /// META-07: Poll Expiry
 pub async fn meta_07_poll_expiry(store: Arc<dyn MetadataStorage>) {
-    let now = time::OffsetDateTime::now_utc();
+    let now = OffsetDateTime::now_utc();
 
     let bundle_a = fixtures::bundle_with_expiry(
         BundleStatus::Waiting,
@@ -272,7 +273,7 @@ pub async fn meta_07_poll_expiry(store: Arc<dyn MetadataStorage>) {
 
 /// META-08: Poll Pending (FIFO & Limit)
 pub async fn meta_08_poll_pending_limit(store: Arc<dyn MetadataStorage>) {
-    let now = time::OffsetDateTime::now_utc();
+    let now = OffsetDateTime::now_utc();
     let earlier = now - time::Duration::seconds(100);
     let later = now + time::Duration::seconds(100);
 
@@ -331,7 +332,7 @@ pub async fn meta_08_poll_pending_limit(store: Arc<dyn MetadataStorage>) {
 
 /// META-09: Poll Pending (Exact Match)
 pub async fn meta_09_poll_pending_exact_match(store: Arc<dyn MetadataStorage>) {
-    let now = time::OffsetDateTime::now_utc();
+    let now = OffsetDateTime::now_utc();
 
     let next_hop: hardy_bpv7::eid::Eid = "ipn:7.0".parse().unwrap();
     let status_a = BundleStatus::ForwardPending {
@@ -406,7 +407,7 @@ pub async fn meta_10_poll_adu_fragments(store: Arc<dyn MetadataStorage>) {
 
 /// META-14: Poll Service Waiting (FIFO & filtering by service)
 pub async fn meta_14_poll_service_waiting(store: Arc<dyn MetadataStorage>) {
-    let now = time::OffsetDateTime::now_utc();
+    let now = OffsetDateTime::now_utc();
     let earlier = now - time::Duration::seconds(100);
     let later = now + time::Duration::seconds(100);
 
@@ -462,7 +463,7 @@ pub async fn meta_14_poll_service_waiting(store: Arc<dyn MetadataStorage>) {
 
 /// META-11: Reset Peer Queue
 pub async fn meta_11_reset_peer_queue(store: Arc<dyn MetadataStorage>) {
-    let now = time::OffsetDateTime::now_utc();
+    let now = OffsetDateTime::now_utc();
 
     let status_100 = BundleStatus::ForwardPending {
         peer: 100,
@@ -503,7 +504,7 @@ pub async fn meta_11_reset_peer_queue(store: Arc<dyn MetadataStorage>) {
 
 /// META-16: Reset Service Queue (the unregistration sweep)
 pub async fn meta_16_reset_service_queue(store: Arc<dyn MetadataStorage>) {
-    let now = time::OffsetDateTime::now_utc();
+    let now = OffsetDateTime::now_utc();
 
     let service_a: hardy_bpv7::eid::Eid = "ipn:60.1".parse().unwrap();
     let service_b: hardy_bpv7::eid::Eid = "ipn:60.2".parse().unwrap();
@@ -586,7 +587,7 @@ fn forward_pending() -> BundleStatus {
 /// confirmed reports it exactly once. Only applicable to persistent
 /// backends.
 pub async fn meta_12_recovery(store: Arc<dyn MetadataStorage>) {
-    let bundle = fixtures::bundle_with_status(forward_pending(), time::OffsetDateTime::now_utc());
+    let bundle = fixtures::bundle_with_status(forward_pending(), OffsetDateTime::now_utc());
     assert!(store.insert(&bundle).await.unwrap());
 
     store.start_recovery().await.unwrap();
@@ -613,7 +614,7 @@ pub async fn meta_12_recovery(store: Arc<dyn MetadataStorage>) {
 /// orphan: `remove_unconfirmed()` reports it to the stream and removes it.
 /// Only applicable to persistent backends.
 pub async fn meta_13_remove_unconfirmed(store: Arc<dyn MetadataStorage>) {
-    let orphan = fixtures::bundle_with_status(forward_pending(), time::OffsetDateTime::now_utc());
+    let orphan = fixtures::bundle_with_status(forward_pending(), OffsetDateTime::now_utc());
     let confirmed = fixtures::random_bundle();
     assert!(store.insert(&orphan).await.unwrap());
     assert!(store.insert(&confirmed).await.unwrap());

@@ -36,7 +36,7 @@ pub use self::storage::SqliteStorage;
 #[derive(Debug, Error)]
 pub enum Error {
     /// The directory that holds the database could not be created.
-    #[error("Failed to create the metadata store directory {}", dir.display())]
+    #[error("failed to create the metadata store directory {}", dir.display())]
     CreateDir {
         /// The directory.
         dir: PathBuf,
@@ -45,7 +45,7 @@ pub enum Error {
         source: io::Error,
     },
     /// The database could not be opened or created.
-    #[error("Failed to open the metadata store database {}", path.display())]
+    #[error("failed to open the metadata store database {}", path.display())]
     Open {
         /// The database file.
         path: PathBuf,
@@ -54,21 +54,24 @@ pub enum Error {
         source: rusqlite::Error,
     },
     /// The connection's settings could not be applied.
-    #[error("Failed to prepare the metadata store database")]
+    #[error("failed to prepare the metadata store database")]
     Prepare(#[source] rusqlite::Error),
     /// SQLite's `rarray` table-valued function could not be loaded.
-    #[error("Failed to load SQLite's array module")]
+    #[error("failed to load SQLite's array module")]
     ArrayModule(#[source] rusqlite::Error),
     /// The schema check refused the store, or a migration failed.
     #[error(transparent)]
     Migration(#[from] MigrationError),
     /// The thread that checkpoints the write-ahead log could not start.
-    #[error("Failed to start the metadata checkpoint thread")]
+    #[error("failed to start the metadata checkpoint thread")]
     Checkpointer(#[source] rusqlite::Error),
     /// The thread that runs every write could not start.
-    #[error("Failed to start the metadata writer thread")]
+    #[error("failed to start the metadata writer thread")]
     WriterThread(#[source] io::Error),
 }
+
+/// The result of opening a store.
+pub type Result<T> = core::result::Result<T, Error>;
 
 /// Why the schema check refused a store, or a migration failed.
 ///
@@ -84,25 +87,25 @@ pub enum MigrationError {
     /// The store lacks one of this build's migrations up to the newest one
     /// it records.
     #[error(
-        "Database schema history does not match this build: it lacks migration '{0}'; wipe the metadata store, or run the build that wrote it"
+        "database schema history does not match this build: it lacks migration '{0}'; wipe the metadata store, or run the build that wrote it"
     )]
     MissingHistoric(String),
 
     /// The store records a migration this build does not have.
     #[error(
-        "Database schema history does not match this build: it has unknown migration '{0}'; wipe the metadata store, or run the build that wrote it"
+        "database schema history does not match this build: it has unknown migration '{0}'; wipe the metadata store, or run the build that wrote it"
     )]
     ExtraHistoric(String),
 
     /// A migration the store records differs from this build's.
     #[error(
-        "Database schema history does not match this build: migration '{0}' differs; wipe the metadata store, or run the build that wrote it"
+        "database schema history does not match this build: migration '{0}' differs; wipe the metadata store, or run the build that wrote it"
     )]
     AlteredHistoric(String),
 
     /// The store is behind this build, and upgrading was not enabled.
     #[error(
-        "Database schema requires updating: open it with upgrading enabled (hardy-bpa-server's --upgrade-store)"
+        "database schema requires updating: open it with upgrading enabled (hardy-bpa-server's --upgrade-store)"
     )]
     UpdateRequired,
 }

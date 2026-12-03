@@ -33,9 +33,11 @@ pub enum Error {
     #[error("unknown-scheme SSP is not a single CBOR data item")]
     InvalidSsp,
 
+    /// An unknown-scheme EID's text form has digits that are not hex.
     #[error("unknown-scheme SSP is not hex")]
     InvalidSspHex,
 
+    /// An unknown-scheme text form names the `dtn` or `ipn` scheme.
     #[error("scheme {0} has a text form of its own, not the unknown-scheme one")]
     KnownSchemeAsUnknown(u64),
 

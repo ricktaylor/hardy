@@ -136,10 +136,9 @@ impl core::str::FromStr for Eid {
     }
 }
 
-// Reads the rest of an unknown-scheme EID's text form,
-// `unknown(<scheme>):h'<hex>'`, the inverse of its `Display`. Schemes 1 and
-// 2 are refused, since dtn and ipn EIDs have text forms of their own and
-// one EID must have one text form.
+/// Parses the rest of an unknown-scheme EID's text form,
+/// `unknown(<scheme>):h'<hex>'`, the inverse of its `Display`. Schemes 1 and
+/// 2 are refused: one EID has one text form, and `dtn` and `ipn` have theirs.
 fn parse_unknown(rest: &str) -> Result<Eid, Error> {
     let malformed = || Error::ParseError(format!("not an unknown-scheme EID: unknown({rest}"));
     let (scheme, hex) = rest.split_once("):h'").ok_or_else(malformed)?;

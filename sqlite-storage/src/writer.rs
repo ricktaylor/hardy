@@ -33,9 +33,7 @@ use tokio::sync::{
     oneshot::{Sender, channel},
 };
 
-// The crate's open error is aliased: `Error` here is a failed write's.
 use super::{
-    Error as OpenError,
     checkpoint::Checkpointer,
     retry::{RETRY, is_recoverable},
     thread::JoinOnDrop,
@@ -79,11 +77,11 @@ pub struct Writer {
 impl Writer {
     // Starts the writer thread on `conn`, the store's writing connection
     // to the database at `path`.
-    pub fn new(conn: Connection, path: &Path) -> Result<Self, OpenError> {
-        let checkpointer = Checkpointer::start(&conn, path).map_err(OpenError::Checkpointer)?;
+    pub fn new(conn: Connection, path: &Path) -> Result<Self, crate::Error> {
+        let checkpointer = Checkpointer::start(&conn, path).map_err(crate::Error::Checkpointer)?;
         let (queue, jobs) = unbounded_channel();
         let thread = JoinOnDrop::spawn("sqlite-writer", move || run(conn, jobs, checkpointer))
-            .map_err(OpenError::WriterThread)?;
+            .map_err(crate::Error::WriterThread)?;
         Ok(Self {
             queue,
             _thread: thread,

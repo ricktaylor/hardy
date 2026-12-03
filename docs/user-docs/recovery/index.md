@@ -133,7 +133,7 @@ SQLite uses Write-Ahead Logging (WAL) mode. All writes run on a single writer th
 A store whose schema is behind this build is refused at startup, before anything changes, until the node runs with `--upgrade-store`. The server prints the reason and exits with status 1:
 
 ```text
-Error: Database schema requires updating: open it with upgrading enabled (hardy-bpa-server's --upgrade-store)
+Error: database schema requires updating: open it with upgrading enabled (hardy-bpa-server's --upgrade-store)
 ```
 
 ### PostgreSQL
