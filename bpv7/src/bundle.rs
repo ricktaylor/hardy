@@ -4,17 +4,34 @@
 //! [`crate::parse`]; the BPSec validation/transform primitives in
 //! [`crate::checks`] and [`crate::rewrite`].
 
-use alloc::collections::{BTreeMap, BTreeSet};
-use core::hash::{Hash, Hasher};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, BTreeSet},
+    string::String,
+    vec::Vec,
+};
+use core::{
+    fmt::{self, Display, Formatter},
+    hash::{Hash, Hasher},
+};
 
 use base64::prelude::*;
-use hardy_cbor::decode::{self, FromCbor};
+use hardy_cbor::{
+    decode::{self, FromCbor, parse, parse_array},
+    encode::{Encoder, ToCbor, emit},
+};
 
-use super::*;
 #[cfg(feature = "serde")]
 use crate::block::is_zero;
 use crate::{
+    Error, HashMap,
+    block::{Block, Type},
     bpsec::{bcb, bib},
+    bundle_age::BundleAge,
+    creation_timestamp::CreationTimestamp,
+    eid::Eid,
+    error::parse_canonical,
+    hop_info::HopInfo,
     primary_block::PrimaryBlock,
 };
 
@@ -37,7 +54,7 @@ pub struct Bundle {
     /// extensions = 2+). `blocks[0]` is the primary block in raw form, kept for
     /// byte-exact access (e.g. BPSec primary-block AAD); [`primary`](Self::primary)
     /// above is the same block decoded.
-    pub blocks: HashMap<u64, block::Block>,
+    pub blocks: HashMap<u64, Block>,
 }
 
 impl Bundle {
@@ -49,7 +66,7 @@ impl Bundle {
     /// bundle, and a bundle SHALL be an indefinite-length CBOR array,
     /// closed by exactly one "break" byte after the last block. The
     /// encoded length is therefore the payload block's bundle-absolute
-    /// [`extent`](block::Block::extent) end plus one.
+    /// [`extent`](Block::extent) end plus one.
     ///
     /// Canonical CBOR gives the payload a definite-length head, so the
     /// value is known once the block headers have been parsed — no payload
@@ -127,18 +144,18 @@ impl Bundle {
                     return false;
                 }
                 let eq = match bt {
-                    block::Type::BlockIntegrity if blk_a.bcb.is_none() && blk_b.bcb.is_none() => {
+                    Type::BlockIntegrity if blk_a.bcb.is_none() && blk_b.bcb.is_none() => {
                         bpsec_block_eq::<bib::OperationSet>(
                             blk_a, self_data, blk_b, other_data, &index_a, &index_b,
                         )
                     }
-                    block::Type::BlockSecurity => bpsec_block_eq::<bcb::OperationSet>(
+                    Type::BlockSecurity => bpsec_block_eq::<bcb::OperationSet>(
                         blk_a, self_data, blk_b, other_data, &index_a, &index_b,
                     ),
                     // Known extension blocks compare by decoded content, so a
                     // non-canonical re-encoding of the same value is equal.
                     // Encrypted bodies are opaque — fall through to raw bytes.
-                    block::Type::PreviousNode | block::Type::BundleAge | block::Type::HopCount
+                    Type::PreviousNode | Type::BundleAge | Type::HopCount
                         if blk_a.bcb.is_none() && blk_b.bcb.is_none() =>
                     {
                         known_extension_eq(*bt, blk_a, self_data, blk_b, other_data)
@@ -155,8 +172,8 @@ impl Bundle {
 
     /// Group block numbers by type code, each list sorted ascending. The
     /// primary block (number 0) is handled separately and excluded.
-    pub fn blocks_by_type(&self) -> BTreeMap<u64, (block::Type, Vec<u64>)> {
-        let mut map: BTreeMap<u64, (block::Type, Vec<u64>)> = BTreeMap::new();
+    pub fn blocks_by_type(&self) -> BTreeMap<u64, (Type, Vec<u64>)> {
+        let mut map: BTreeMap<u64, (Type, Vec<u64>)> = BTreeMap::new();
         for (&bn, blk) in &self.blocks {
             if bn == 0 {
                 continue;
@@ -176,11 +193,9 @@ impl Bundle {
 
 /// Map each block number to its (type, position-within-type) so that
 /// BPSec targets resolve across renumbering and reordering.
-fn build_index(
-    by_type: &BTreeMap<u64, (block::Type, Vec<u64>)>,
-) -> BTreeMap<u64, (block::Type, usize)> {
+fn build_index(by_type: &BTreeMap<u64, (Type, Vec<u64>)>) -> BTreeMap<u64, (Type, usize)> {
     let mut index = BTreeMap::new();
-    index.insert(0, (block::Type::Primary, 0));
+    index.insert(0, (Type::Primary, 0));
     for (bt, bns) in by_type.values() {
         for (idx, bn) in bns.iter().enumerate() {
             index.insert(*bn, (*bt, idx));
@@ -190,7 +205,7 @@ fn build_index(
 }
 
 /// Compare a block's raw payload bytes.
-fn block_data_eq(blk_a: &block::Block, data_a: &[u8], blk_b: &block::Block, data_b: &[u8]) -> bool {
+fn block_data_eq(blk_a: &Block, data_a: &[u8], blk_b: &Block, data_b: &[u8]) -> bool {
     match (blk_a.payload(data_a), blk_b.payload(data_b)) {
         (Some(a), Some(b)) => a == b,
         _ => false,
@@ -200,19 +215,19 @@ fn block_data_eq(blk_a: &block::Block, data_a: &[u8], blk_b: &block::Block, data
 /// Compare a known extension block (PreviousNode / BundleAge / HopCount)
 /// by its decoded value rather than its wire bytes.
 fn known_extension_eq(
-    bt: block::Type,
-    blk_a: &block::Block,
+    bt: Type,
+    blk_a: &Block,
     data_a: &[u8],
-    blk_b: &block::Block,
+    blk_b: &Block,
     data_b: &[u8],
 ) -> bool {
     let (Some(a_body), Some(b_body)) = (blk_a.payload(data_a), blk_b.payload(data_b)) else {
         return false;
     };
     match bt {
-        block::Type::PreviousNode => decoded_eq::<eid::Eid>(a_body, b_body),
-        block::Type::BundleAge => decoded_eq::<bundle_age::BundleAge>(a_body, b_body),
-        block::Type::HopCount => decoded_eq::<hop_info::HopInfo>(a_body, b_body),
+        Type::PreviousNode => decoded_eq::<Eid>(a_body, b_body),
+        Type::BundleAge => decoded_eq::<BundleAge>(a_body, b_body),
+        Type::HopCount => decoded_eq::<HopInfo>(a_body, b_body),
         _ => block_data_eq(blk_a, data_a, blk_b, data_b),
     }
 }
@@ -239,14 +254,14 @@ where
 /// [`bpsec_block_eq`].
 trait OperationSet: FromCbor<Error: From<decode::Error>> {
     type Operation;
-    fn source(&self) -> &eid::Eid;
+    fn source(&self) -> &Eid;
     fn operations(&self) -> &HashMap<u64, Self::Operation>;
     fn operation_eq(a: &Self::Operation, b: &Self::Operation) -> bool;
 }
 
 impl OperationSet for bib::OperationSet {
     type Operation = bib::Operation;
-    fn source(&self) -> &eid::Eid {
+    fn source(&self) -> &Eid {
         &self.source
     }
     fn operations(&self) -> &HashMap<u64, Self::Operation> {
@@ -265,7 +280,7 @@ impl OperationSet for bib::OperationSet {
 
 impl OperationSet for bcb::OperationSet {
     type Operation = bcb::Operation;
-    fn source(&self) -> &eid::Eid {
+    fn source(&self) -> &Eid {
         &self.source
     }
     fn operations(&self) -> &HashMap<u64, Self::Operation> {
@@ -286,17 +301,17 @@ impl OperationSet for bcb::OperationSet {
 /// EID, same target set (resolved to type + position), and equal
 /// per-target operations.
 fn bpsec_block_eq<S: OperationSet>(
-    blk_a: &block::Block,
+    blk_a: &Block,
     data_a: &[u8],
-    blk_b: &block::Block,
+    blk_b: &Block,
     data_b: &[u8],
-    index_a: &BTreeMap<u64, (block::Type, usize)>,
-    index_b: &BTreeMap<u64, (block::Type, usize)>,
+    index_a: &BTreeMap<u64, (Type, usize)>,
+    index_b: &BTreeMap<u64, (Type, usize)>,
 ) -> bool {
     let (Some(a_data), Some(b_data)) = (blk_a.payload(data_a), blk_b.payload(data_b)) else {
         return false;
     };
-    let (Ok(set_a), Ok(set_b)) = (decode::parse::<S>(a_data), decode::parse::<S>(b_data)) else {
+    let (Ok(set_a), Ok(set_b)) = (parse::<S>(a_data), parse::<S>(b_data)) else {
         return false;
     };
 
@@ -333,8 +348,8 @@ fn bpsec_block_eq<S: OperationSet>(
 /// that don't resolve (a dangling target is caught elsewhere).
 fn resolve_targets(
     targets: &BTreeSet<&u64>,
-    index: &BTreeMap<u64, (block::Type, usize)>,
-) -> BTreeSet<(block::Type, usize)> {
+    index: &BTreeMap<u64, (Type, usize)>,
+) -> BTreeSet<(Type, usize)> {
     targets
         .iter()
         .filter_map(|&&bn| index.get(&bn).copied())
@@ -356,10 +371,17 @@ pub struct FragmentInfo {
 
 /// Contains the [`Id`] struct for uniquely identifying a bundle and related helpers.
 pub mod id {
-    use super::*;
+    use alloc::boxed::Box;
+
+    use base64::DecodeError;
+    // This module's own `Error` keeps the bare name, so the CBOR one is
+    // aliased.
+    use hardy_cbor::decode::Error as CborError;
     use thiserror::Error;
 
-    /// Errors that can occur when parsing a bundle [`Id`] from a key.
+    use crate::eid;
+
+    /// Errors that can occur when parsing a bundle [`Id`](super::Id) from a key.
     #[derive(Error, Debug)]
     pub enum Error {
         /// The key string is malformed and cannot be parsed.
@@ -368,7 +390,7 @@ pub mod id {
 
         /// The key is not valid Base64.
         #[error("bad base64 encoding: {0}")]
-        BadBase64(base64::DecodeError),
+        BadBase64(DecodeError),
 
         /// A field within the decoded CBOR data is invalid.
         #[error("failed to decode {field}: {source}")]
@@ -387,7 +409,7 @@ pub mod id {
 
         /// An error occurred during CBOR decoding.
         #[error(transparent)]
-        InvalidCBOR(#[from] hardy_cbor::decode::Error),
+        InvalidCBOR(#[from] CborError),
     }
 
     impl From<crate::Error> for Error {
@@ -418,9 +440,9 @@ impl<T, E: Into<id::Error>> CaptureFieldIdErr<T> for Result<T, E> {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Id {
     /// The EID of the node that created the bundle.
-    pub source: eid::Eid,
+    pub source: Eid,
     /// The creation timestamp, including a sequence number for uniqueness.
-    pub timestamp: creation_timestamp::CreationTimestamp,
+    pub timestamp: CreationTimestamp,
     /// Fragmentation information, if this bundle is a fragment.
     #[cfg_attr(
         feature = "serde",
@@ -434,7 +456,7 @@ impl Id {
     ///
     /// This is useful for using the bundle ID as a key in databases or other systems.
     pub fn from_key(k: &str) -> Result<Self, id::Error> {
-        hardy_cbor::decode::parse_array(
+        parse_array(
             &BASE64_URL_SAFE_NO_PAD
                 .decode(k)
                 .map_err(id::Error::BadBase64)?,
@@ -469,22 +491,22 @@ impl Id {
     pub fn to_key(&self) -> String {
         BASE64_URL_SAFE_NO_PAD.encode(
             if let Some(fragment_info) = &self.fragment_info {
-                hardy_cbor::encode::emit(&(
+                emit(&(
                     &self.source,
                     &self.timestamp,
                     fragment_info.offset,
                     fragment_info.total_adu_length,
                 ))
             } else {
-                hardy_cbor::encode::emit(&(&self.source, &self.timestamp))
+                emit(&(&self.source, &self.timestamp))
             }
             .0,
         )
     }
 }
 
-impl core::fmt::Display for Id {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl Display for Id {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         if let Some(fi) = &self.fragment_info {
             write!(
                 f,
@@ -737,19 +759,19 @@ impl From<&Flags> for u64 {
     }
 }
 
-impl hardy_cbor::encode::ToCbor for Flags {
+impl ToCbor for Flags {
     type Result = ();
 
-    fn to_cbor(&self, encoder: &mut hardy_cbor::encode::Encoder) -> Self::Result {
+    fn to_cbor(&self, encoder: &mut Encoder) -> Self::Result {
         encoder.emit(&u64::from(self))
     }
 }
 
-impl hardy_cbor::decode::FromCbor for Flags {
+impl FromCbor for Flags {
     type Error = Error;
 
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
-        let (value, len) = crate::error::parse_canonical::<u64, Error>(data, Error::NotCanonical)?;
+        let (value, len) = parse_canonical::<u64, Error>(data, Error::NotCanonical)?;
         Ok((value.into(), true, len))
     }
 }

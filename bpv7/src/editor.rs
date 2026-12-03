@@ -1,12 +1,24 @@
-use alloc::borrow::Cow;
-use core::ops::Range;
+use alloc::{borrow::Cow, boxed::Box, vec::Vec};
+use core::{cmp::Reverse, ops::Range, time::Duration};
 
 use bytes::Bytes;
-use hardy_cbor::decode::parse_exact;
+use hardy_cbor::{decode::parse_exact, encode::emit};
 use thiserror::Error;
 
-use super::*;
-use crate::reader::{Availability, Reader};
+// Both flag sets are in play here: the bundle's in the primary block, the
+// block's in each extension block.
+use crate::{
+    HashMap, HashSet,
+    block::{BibCoverage, Block, Flags as BlockFlags, Payload, Type},
+    bpsec::{self, bcb, bib},
+    builder,
+    bundle::{Bundle, Flags as BundleFlags, FragmentInfo},
+    crc::CrcType,
+    creation_timestamp::CreationTimestamp,
+    eid::Eid,
+    primary_block::PrimaryBlock,
+    reader::{Availability, Reader},
+};
 
 /// Errors that can occur when editing a bundle.
 #[derive(Debug, Error)]
@@ -14,7 +26,7 @@ pub enum Error {
     /// The bundle already holds a block of this type, which may appear only
     /// once.
     #[error("attempt to add duplicate block of type {0:?}")]
-    IllegalDuplicate(block::Type),
+    IllegalDuplicate(Type),
 
     /// Every block number is in use, so no further block can be added.
     #[error("no more available block numbers")]
@@ -79,8 +91,8 @@ impl From<bpsec::Error> for Error {
     }
 }
 
-impl From<error::Error> for Error {
-    fn from(e: error::Error) -> Self {
+impl From<crate::Error> for Error {
+    fn from(e: crate::Error) -> Self {
         Error::Builder(builder::Error::InternalError(e))
     }
 }
@@ -257,7 +269,7 @@ impl Chunk {
         primary: (u64, Chunk),
         extensions: Vec<(u64, Chunk)>,
         payload: (u64, Chunk),
-        bundle: Option<&mut bundle::Bundle>,
+        bundle: Option<&mut Bundle>,
     ) -> Vec<Chunk> {
         let mut unchanged: Vec<(u64, Range<usize>)> = Vec::with_capacity(extensions.len());
         let mut new_chunks: Vec<(u64, Box<[u8]>)> = Vec::with_capacity(extensions.len());
@@ -273,7 +285,7 @@ impl Chunk {
 
         // Sort new chunks by size descending for best-fit gap filling, then
         // block number ascending as a tiebreak for deterministic output.
-        new_chunks.sort_by_key(|(bn, b)| (core::cmp::Reverse(b.len()), *bn));
+        new_chunks.sort_by_key(|(bn, b)| (Reverse(b.len()), *bn));
 
         let mut ordered: Vec<(u64, Chunk)> = Vec::with_capacity(unchanged.len() + new_chunks.len());
         let mut prev_end: Option<usize> = None;
@@ -352,20 +364,20 @@ impl Chunk {
 /// [`BPSecEditor::remove_integrity`](crate::bpsec::edit::BPSecEditor::remove_integrity)
 /// and [`remove_encryption`](crate::bpsec::edit::remove_encryption).
 pub struct Editor<'a> {
-    original: &'a bundle::Bundle,
+    original: &'a Bundle,
     source_data: &'a [u8],
     /// Primary-block edits staged via `with_*` methods. `Some` =
     /// caller has modified at least one primary field; `None` = use
     /// `original.primary` verbatim. Isomorphic to a `PrimaryBlock`
     /// because that's exactly what the edits collectively form.
-    primary: Option<primary_block::PrimaryBlock>,
+    primary: Option<PrimaryBlock>,
     blocks: HashMap<u64, BlockTemplate<'a>>,
-    bib_overrides: HashMap<u64, block::BibCoverage>,
+    bib_overrides: HashMap<u64, BibCoverage>,
     bcb_overrides: HashMap<u64, Option<u64>>,
 }
 
 enum BlockTemplate<'a> {
-    Keep(block::Type),
+    Keep(Type),
     Update(builder::BlockTemplate<'a>),
     Insert(builder::BlockTemplate<'a>),
 }
@@ -383,7 +395,7 @@ impl<'a> Editor<'a> {
     /// Create a new `Editor` for the given `bundle`.
     ///
     /// The `source_data` is the serialized form of the `bundle`.
-    pub fn new(original: &'a bundle::Bundle, source_data: &'a [u8]) -> Self {
+    pub fn new(original: &'a Bundle, source_data: &'a [u8]) -> Self {
         Self {
             blocks: original
                 .blocks
@@ -398,7 +410,7 @@ impl<'a> Editor<'a> {
         }
     }
 
-    fn primary_block(&mut self) -> Result<&mut primary_block::PrimaryBlock, Error> {
+    fn primary_block(&mut self) -> Result<&mut PrimaryBlock, Error> {
         // Refused while a BIB still targets the primary, judged by the
         // primary's current coverage rather than the BIB's template: an
         // edit that strips another target from the same BIB rewrites that
@@ -412,7 +424,7 @@ impl<'a> Editor<'a> {
         Ok(self.primary_block_unchecked())
     }
 
-    fn primary_block_unchecked(&mut self) -> &mut primary_block::PrimaryBlock {
+    fn primary_block_unchecked(&mut self) -> &mut PrimaryBlock {
         self.primary
             .get_or_insert_with(|| self.original.primary.clone())
     }
@@ -421,7 +433,7 @@ impl<'a> Editor<'a> {
     /// longer holds it. An earlier edit's strip records the new coverage in
     /// the overrides and leaves the block's stamps stale: the BIB or BCB they
     /// name may be gone, and its number reused by an unrelated block.
-    fn current_coverage(&self, block_number: u64) -> Option<(block::BibCoverage, Option<u64>)> {
+    fn current_coverage(&self, block_number: u64) -> Option<(BibCoverage, Option<u64>)> {
         let (block, _) = self.block(block_number)?;
         Some((
             self.bib_overrides
@@ -442,9 +454,7 @@ impl<'a> Editor<'a> {
             None => &self.original.blocks.get(&0)?.bib,
         };
         match coverage {
-            block::BibCoverage::Some(bib_num) if self.blocks.contains_key(bib_num) => {
-                Some(*bib_num)
-            }
+            BibCoverage::Some(bib_num) if self.blocks.contains_key(bib_num) => Some(*bib_num),
             _ => None,
         }
     }
@@ -466,15 +476,15 @@ impl<'a> Editor<'a> {
                     return false;
                 };
                 match block.block_type {
-                    block::Type::BlockIntegrity => payload
-                        .and_then(|p| parse_exact::<bpsec::bib::OperationSet>(p).ok())
+                    Type::BlockIntegrity => payload
+                        .and_then(|p| parse_exact::<bib::OperationSet>(p).ok())
                         .is_none_or(|opset| {
                             opset.operations.iter().any(|(target, operation)| {
                                 live(target) && operation.scope_includes_primary()
                             })
                         }),
-                    block::Type::BlockSecurity => payload
-                        .and_then(|p| parse_exact::<bpsec::bcb::OperationSet>(p).ok())
+                    Type::BlockSecurity => payload
+                        .and_then(|p| parse_exact::<bcb::OperationSet>(p).ok())
                         .is_none_or(|opset| {
                             opset.operations.iter().any(|(target, operation)| {
                                 live(target) && operation.scope_includes_primary()
@@ -496,7 +506,7 @@ impl<'a> Editor<'a> {
     /// scope includes it (see [`Editor`]). The editor comes back with the
     /// error for reuse.
     #[allow(clippy::result_large_err)]
-    pub fn with_bundle_flags(mut self, flags: bundle::Flags) -> Result<Self, (Self, Error)> {
+    pub fn with_bundle_flags(mut self, flags: BundleFlags) -> Result<Self, (Self, Error)> {
         match self.primary_block() {
             Ok(pb) => {
                 pb.flags = flags.canonicalize();
@@ -506,7 +516,7 @@ impl<'a> Editor<'a> {
         }
     }
 
-    /// Sets the [`crc::CrcType`] for this [`Editor`].
+    /// Sets the [`CrcType`] for this [`Editor`].
     ///
     /// # Errors
     ///
@@ -515,7 +525,7 @@ impl<'a> Editor<'a> {
     /// scope includes it (see [`Editor`]). The editor comes back with the
     /// error for reuse.
     #[allow(clippy::result_large_err)]
-    pub fn with_bundle_crc_type(mut self, crc_type: crc::CrcType) -> Result<Self, (Self, Error)> {
+    pub fn with_bundle_crc_type(mut self, crc_type: CrcType) -> Result<Self, (Self, Error)> {
         match self.primary_block() {
             Ok(pb) => {
                 pb.crc_type = crc_type;
@@ -534,10 +544,7 @@ impl<'a> Editor<'a> {
     /// scope includes it (see [`Editor`]). The editor comes back with the
     /// error for reuse.
     #[allow(clippy::result_large_err)]
-    pub fn with_timestamp(
-        mut self,
-        timestamp: creation_timestamp::CreationTimestamp,
-    ) -> Result<Self, (Self, Error)> {
+    pub fn with_timestamp(mut self, timestamp: CreationTimestamp) -> Result<Self, (Self, Error)> {
         match self.primary_block() {
             Ok(pb) => {
                 pb.id.timestamp = timestamp;
@@ -547,7 +554,7 @@ impl<'a> Editor<'a> {
         }
     }
 
-    /// Sets the source [`eid::Eid`] for this [`Editor`].
+    /// Sets the source [`Eid`] for this [`Editor`].
     ///
     /// # Errors
     ///
@@ -556,7 +563,7 @@ impl<'a> Editor<'a> {
     /// scope includes it (see [`Editor`]). The editor comes back with the
     /// error for reuse.
     #[allow(clippy::result_large_err)]
-    pub fn with_source(mut self, source: eid::Eid) -> Result<Self, (Self, Error)> {
+    pub fn with_source(mut self, source: Eid) -> Result<Self, (Self, Error)> {
         match self.primary_block() {
             Ok(pb) => {
                 pb.id.source = source;
@@ -566,7 +573,7 @@ impl<'a> Editor<'a> {
         }
     }
 
-    /// Sets the destination [`eid::Eid`] for this [`Editor`].
+    /// Sets the destination [`Eid`] for this [`Editor`].
     ///
     /// # Errors
     ///
@@ -575,7 +582,7 @@ impl<'a> Editor<'a> {
     /// scope includes it (see [`Editor`]). The editor comes back with the
     /// error for reuse.
     #[allow(clippy::result_large_err)]
-    pub fn with_destination(mut self, destination: eid::Eid) -> Result<Self, (Self, Error)> {
+    pub fn with_destination(mut self, destination: Eid) -> Result<Self, (Self, Error)> {
         match self.primary_block() {
             Ok(pb) => {
                 pb.destination = destination;
@@ -585,7 +592,7 @@ impl<'a> Editor<'a> {
         }
     }
 
-    /// Sets the report_to [`eid::Eid`] for this [`Editor`].
+    /// Sets the report_to [`Eid`] for this [`Editor`].
     ///
     /// # Errors
     ///
@@ -594,7 +601,7 @@ impl<'a> Editor<'a> {
     /// scope includes it (see [`Editor`]). The editor comes back with the
     /// error for reuse.
     #[allow(clippy::result_large_err)]
-    pub fn with_report_to(mut self, report_to: eid::Eid) -> Result<Self, (Self, Error)> {
+    pub fn with_report_to(mut self, report_to: Eid) -> Result<Self, (Self, Error)> {
         match self.primary_block() {
             Ok(pb) => {
                 pb.report_to = report_to;
@@ -613,10 +620,10 @@ impl<'a> Editor<'a> {
     /// scope includes it (see [`Editor`]). The editor comes back with the
     /// error for reuse.
     #[allow(clippy::result_large_err)]
-    pub fn with_lifetime(mut self, lifetime: core::time::Duration) -> Result<Self, (Self, Error)> {
+    pub fn with_lifetime(mut self, lifetime: Duration) -> Result<Self, (Self, Error)> {
         match self.primary_block() {
             Ok(pb) => {
-                pb.lifetime = lifetime.min(core::time::Duration::from_millis(u64::MAX));
+                pb.lifetime = lifetime.min(Duration::from_millis(u64::MAX));
                 Ok(self)
             }
             Err(e) => Err((self, e)),
@@ -634,7 +641,7 @@ impl<'a> Editor<'a> {
     #[allow(clippy::result_large_err)]
     pub fn with_fragment_info(
         mut self,
-        fragment_info: Option<bundle::FragmentInfo>,
+        fragment_info: Option<FragmentInfo>,
     ) -> Result<Self, (Self, Error)> {
         self.primary_block_unchecked().id.fragment_info = fragment_info;
         Ok(self)
@@ -647,21 +654,18 @@ impl<'a> Editor<'a> {
     ///
     /// On error, returns the editor along with the error so it can be reused for recovery.
     #[allow(clippy::result_large_err)]
-    pub fn push_block(self, block_type: block::Type) -> Result<BlockBuilder<'a>, (Self, Error)> {
+    pub fn push_block(self, block_type: Type) -> Result<BlockBuilder<'a>, (Self, Error)> {
         // Canonicalized so an `Unrecognised` alias of a reserved code cannot
         // bypass the variant-matched refusals and singleton rules below.
         let block_type = block_type.canonicalize();
         match block_type {
-            block::Type::Primary => {
+            Type::Primary => {
                 return Err((self, Error::PrimaryBlock));
             }
-            block::Type::BlockIntegrity | block::Type::BlockSecurity => {
+            Type::BlockIntegrity | Type::BlockSecurity => {
                 return Err((self, Error::SecurityBlock));
             }
-            block::Type::Payload
-            | block::Type::BundleAge
-            | block::Type::HopCount
-            | block::Type::PreviousNode => {
+            Type::Payload | Type::BundleAge | Type::HopCount | Type::PreviousNode => {
                 for template in self.blocks.values() {
                     match template {
                         BlockTemplate::Keep(t) if t == &block_type => {
@@ -685,10 +689,7 @@ impl<'a> Editor<'a> {
     /// Allocate the next available block number and return a builder.
     /// No policy checks — used internally and by Signer/Encryptor.
     #[allow(clippy::result_large_err)]
-    pub(crate) fn alloc_block(
-        self,
-        block_type: block::Type,
-    ) -> Result<BlockBuilder<'a>, (Self, Error)> {
+    pub(crate) fn alloc_block(self, block_type: Type) -> Result<BlockBuilder<'a>, (Self, Error)> {
         let mut block_number = 2u64;
         while self.blocks.contains_key(&block_number) {
             block_number = match block_number.checked_add(1) {
@@ -719,11 +720,11 @@ impl<'a> Editor<'a> {
     ///
     /// On error, returns the editor along with the error so it can be reused for recovery.
     #[allow(clippy::result_large_err)]
-    pub fn insert_block(self, block_type: block::Type) -> Result<BlockBuilder<'a>, (Self, Error)> {
+    pub fn insert_block(self, block_type: Type) -> Result<BlockBuilder<'a>, (Self, Error)> {
         let block_type = block_type.canonicalize();
         match block_type {
-            block::Type::Primary => return Err((self, Error::PrimaryBlock)),
-            block::Type::BlockIntegrity | block::Type::BlockSecurity => {
+            Type::Primary => return Err((self, Error::PrimaryBlock)),
+            Type::BlockIntegrity | Type::BlockSecurity => {
                 return Err((self, Error::SecurityBlock));
             }
             _ => {}
@@ -782,10 +783,10 @@ impl<'a> Editor<'a> {
             return Err((self, Error::NoSuchBlock(block_number)));
         };
         match block_type {
-            block::Type::Primary => {
+            Type::Primary => {
                 return Err((self, Error::PrimaryBlock));
             }
-            block::Type::BlockIntegrity | block::Type::BlockSecurity => {
+            Type::BlockIntegrity | Type::BlockSecurity => {
                 return Err((self, Error::SecurityBlock));
             }
             _ => {}
@@ -795,10 +796,10 @@ impl<'a> Editor<'a> {
         };
 
         match bib {
-            block::BibCoverage::Maybe => {
+            BibCoverage::Maybe => {
                 return Err((self, bpsec::Error::MaybeHasBib(block_number).into()));
             }
-            block::BibCoverage::Some(bib_num) => {
+            BibCoverage::Some(bib_num) => {
                 if self
                     .current_coverage(bib_num)
                     .is_some_and(|(_, bcb)| bcb.is_some())
@@ -807,7 +808,7 @@ impl<'a> Editor<'a> {
                 }
                 self = self.remove_from_bib_targets(block_number, bib_num)?;
             }
-            block::BibCoverage::None => {}
+            BibCoverage::None => {}
         }
 
         if let Some(bcb_num) = bcb {
@@ -825,7 +826,7 @@ impl<'a> Editor<'a> {
     /// encrypted BIB covers.
     pub(crate) fn set_bib_target(&mut self, target_block: u64, bib_block: u64) {
         self.bib_overrides
-            .insert(target_block, block::BibCoverage::Some(bib_block));
+            .insert(target_block, BibCoverage::Some(bib_block));
     }
 
     /// Record that a BCB covers the given target block.
@@ -845,17 +846,13 @@ impl<'a> Editor<'a> {
     /// bundle agree on the CRC-removed form. Bypasses the BIB-protection
     /// check — the caller is adding that very BIB.
     #[cfg(feature = "bpsec")]
-    pub(crate) fn set_canonical_primary(
-        &mut self,
-        primary: primary_block::PrimaryBlock,
-        data: Cow<'a, [u8]>,
-    ) {
+    pub(crate) fn set_canonical_primary(&mut self, primary: PrimaryBlock, data: Cow<'a, [u8]>) {
         self.blocks.insert(
             0,
             BlockTemplate::Update(builder::BlockTemplate::new(
-                block::Type::Primary,
-                block::Flags::default(),
-                crc::CrcType::None,
+                Type::Primary,
+                BlockFlags::default(),
+                CrcType::None,
                 Some(data),
             )),
         );
@@ -874,7 +871,7 @@ impl<'a> Editor<'a> {
         let (is_new, template) = match self.blocks.get(&block_number) {
             None => return Err((self, Error::NoSuchBlock(block_number))),
             Some(BlockTemplate::Keep(t)) => {
-                if let &block::Type::Primary = t {
+                if let &Type::Primary = t {
                     return Err((self, Error::PrimaryBlock));
                 }
                 let block = match self.original.blocks.get(&block_number) {
@@ -940,19 +937,16 @@ impl<'a> Editor<'a> {
             // removing a BCB here would leave its targets holding
             // ciphertext with no covering BCB, and removing a BIB would
             // silently strip integrity protection.
-            if matches!(
-                block.block_type,
-                block::Type::BlockIntegrity | block::Type::BlockSecurity
-            ) {
+            if matches!(block.block_type, Type::BlockIntegrity | Type::BlockSecurity) {
                 return Err((self, Error::SecurityBlock));
             }
         }
         if let Some((bib, _)) = self.current_coverage(block_number) {
             match bib {
-                block::BibCoverage::Maybe => {
+                BibCoverage::Maybe => {
                     return Err((self, bpsec::Error::MaybeHasBib(block_number).into()));
                 }
-                block::BibCoverage::Some(bib) => {
+                BibCoverage::Some(bib) => {
                     if self
                         .current_coverage(bib)
                         .is_some_and(|(_, bcb)| bcb.is_some())
@@ -960,7 +954,7 @@ impl<'a> Editor<'a> {
                         return Err((self, Error::BibIsEncrypted(block_number)));
                     }
                 }
-                block::BibCoverage::None => {}
+                BibCoverage::None => {}
             }
         }
         // The BCB case needs no key: dropping a target from a BCB's target
@@ -974,7 +968,7 @@ impl<'a> Editor<'a> {
         // The block's current security references, read BEFORE removing it.
         let (bib, bcb) = self
             .current_coverage(block_number)
-            .unwrap_or((block::BibCoverage::None, None));
+            .unwrap_or((BibCoverage::None, None));
 
         // Removing a BIB outright orphans its targets' coverage stamps, as
         // `remove_from_bib_targets` only handles the target-removed
@@ -987,20 +981,20 @@ impl<'a> Editor<'a> {
         // node cannot vouch for.
         let mut bib_targets: Vec<u64> = Vec::new();
         if let Some((block, Some(payload))) = self.block(block_number)
-            && matches!(block.block_type, block::Type::BlockIntegrity)
-            && let Ok(opset) = parse_exact::<bpsec::bib::OperationSet>(payload)
+            && matches!(block.block_type, Type::BlockIntegrity)
+            && let Ok(opset) = parse_exact::<bib::OperationSet>(payload)
         {
             bib_targets.extend(opset.operations.keys().copied());
         }
         for target in bib_targets {
             let covered_by_this = match self.bib_overrides.get(&target) {
-                Some(cov) => matches!(cov, block::BibCoverage::Some(n) if *n == block_number),
+                Some(cov) => matches!(cov, BibCoverage::Some(n) if *n == block_number),
                 None => self.block(target).is_some_and(
-                    |(b, _)| matches!(b.bib, block::BibCoverage::Some(n) if n == block_number),
+                    |(b, _)| matches!(b.bib, BibCoverage::Some(n) if n == block_number),
                 ),
             };
             if covered_by_this {
-                self.bib_overrides.insert(target, block::BibCoverage::None);
+                self.bib_overrides.insert(target, BibCoverage::None);
             }
         }
 
@@ -1008,7 +1002,7 @@ impl<'a> Editor<'a> {
         // remove it from the templates, so a failed strip returns an editor
         // that still holds the block.
         if self.blocks.contains_key(&block_number) {
-            if let block::BibCoverage::Some(bib) = bib {
+            if let BibCoverage::Some(bib) = bib {
                 self = self.remove_from_bib_targets(block_number, bib)?;
             }
 
@@ -1033,12 +1027,12 @@ impl<'a> Editor<'a> {
         bib_block: u64,
     ) -> Result<Self, (Self, Error)> {
         if let Some((_, Some(bib_payload))) = self.block(bib_block) {
-            let mut opset = match parse_exact::<bpsec::bib::OperationSet>(bib_payload) {
+            let mut opset = match parse_exact::<bib::OperationSet>(bib_payload) {
                 Ok(opset) => opset,
                 Err(e) => {
                     return Err((
                         self,
-                        error::Error::InvalidField {
+                        crate::Error::InvalidField {
                             field: "BIB Abstract Syntax Block",
                             source: Box::new(e.into()),
                         }
@@ -1053,15 +1047,14 @@ impl<'a> Editor<'a> {
                 } else {
                     self = self
                         .update_block_inner(bib_block)?
-                        .with_data(hardy_cbor::encode::emit(&opset).0.into())
+                        .with_data(emit(&opset).0.into())
                         .rebuild();
                 }
 
                 // The target is no longer covered by this BIB. Clear its
                 // coverage so `rebuild_bundle()` does not report a dangling
                 // reference to a BIB that has been removed or rewritten.
-                self.bib_overrides
-                    .insert(target_block, block::BibCoverage::None);
+                self.bib_overrides.insert(target_block, BibCoverage::None);
             }
         }
         Ok(self)
@@ -1076,12 +1069,12 @@ impl<'a> Editor<'a> {
         bcb_block: u64,
     ) -> Result<Self, (Self, Error)> {
         if let Some((_, Some(bcb_payload))) = self.block(bcb_block) {
-            let mut opset = match parse_exact::<bpsec::bcb::OperationSet>(bcb_payload) {
+            let mut opset = match parse_exact::<bcb::OperationSet>(bcb_payload) {
                 Ok(opset) => opset,
                 Err(e) => {
                     return Err((
                         self,
-                        error::Error::InvalidField {
+                        crate::Error::InvalidField {
                             field: "BCB Abstract Syntax Block",
                             source: Box::new(e.into()),
                         }
@@ -1096,7 +1089,7 @@ impl<'a> Editor<'a> {
                 } else {
                     self = self
                         .update_block_inner(bcb_block)?
-                        .with_data(hardy_cbor::encode::emit(&opset).0.into())
+                        .with_data(emit(&opset).0.into())
                         .rebuild();
                 }
 
@@ -1108,10 +1101,7 @@ impl<'a> Editor<'a> {
 
     /// Resolve a block number to its current `Block` header + payload
     /// view, accounting for any in-flight Keep / Update / Insert template.
-    pub(crate) fn block(
-        &'a self,
-        block_number: u64,
-    ) -> Option<(&'a block::Block, Option<&'a [u8]>)> {
+    pub(crate) fn block(&'a self, block_number: u64) -> Option<(&'a Block, Option<&'a [u8]>)> {
         match self.blocks.get(&block_number)? {
             BlockTemplate::Keep(_) => {
                 let block = self.original.blocks.get(&block_number)?;
@@ -1146,9 +1136,9 @@ impl<'a> Editor<'a> {
     /// final primary forbids `report_on_failure` (RFC 9171 §4.2.3-4/-5) and
     /// a block carries it, whether an edit set the flag or a kept block
     /// carried it under the primary the edits replaced.
-    pub fn rebuild_bundle(mut self) -> Result<(bundle::Bundle, Vec<Chunk>), Error> {
+    pub fn rebuild_bundle(mut self) -> Result<(Bundle, Vec<Chunk>), Error> {
         self.check_report_on_failure()?;
-        let mut blocks_out: HashMap<u64, block::Block> = HashMap::new();
+        let mut blocks_out: HashMap<u64, Block> = HashMap::new();
 
         let primary_block = self.blocks.remove(&0).expect("No primary block!");
 
@@ -1159,10 +1149,7 @@ impl<'a> Editor<'a> {
             // `extent` here is a placeholder — the offset-fixup loop in
             // `assemble` rewrites it once all chunks are placed. Only
             // `data` (= 0..len) needs to be correct in the meantime.
-            blocks_out.insert(
-                0,
-                primary_block::PrimaryBlock::as_block(primary.crc_type, 0..len),
-            );
+            blocks_out.insert(0, PrimaryBlock::as_block(primary.crc_type, 0..len));
             (primary, (0u64, Chunk::New(primary_bytes.into())))
         } else if let BlockTemplate::Update(template) = primary_block {
             // Caller supplied raw primary bytes directly (e.g. via the
@@ -1173,7 +1160,7 @@ impl<'a> Editor<'a> {
             let len = primary_bytes.len();
             blocks_out.insert(
                 0,
-                primary_block::PrimaryBlock::as_block(self.original.primary.crc_type, 0..len),
+                PrimaryBlock::as_block(self.original.primary.crc_type, 0..len),
             );
             (
                 self.original.primary.clone(),
@@ -1184,11 +1171,11 @@ impl<'a> Editor<'a> {
                 .original
                 .blocks
                 .get(&0)
-                .ok_or(Error::from(error::Error::Altered))?;
+                .ok_or(Error::from(crate::Error::Altered))?;
             blocks_out.insert(0, block.clone());
             let extent = usize::try_from(block.extent.start)
                 .and_then(|s| usize::try_from(block.extent.end).map(|e| s..e))
-                .map_err(|_| Error::from(error::Error::Altered))?;
+                .map_err(|_| Error::from(crate::Error::Altered))?;
             (
                 self.original.primary.clone(),
                 (0u64, Chunk::Unchanged(extent)),
@@ -1218,7 +1205,7 @@ impl<'a> Editor<'a> {
             }
         }
 
-        let mut bundle_out = bundle::Bundle {
+        let mut bundle_out = Bundle {
             primary: primary_out,
             blocks: blocks_out,
         };
@@ -1260,10 +1247,10 @@ impl<'a> Editor<'a> {
                 .original
                 .blocks
                 .get(&0)
-                .ok_or(Error::from(error::Error::Altered))?;
+                .ok_or(Error::from(crate::Error::Altered))?;
             let extent = usize::try_from(block.extent.start)
                 .and_then(|s| usize::try_from(block.extent.end).map(|e| s..e))
-                .map_err(|_| Error::from(error::Error::Altered))?;
+                .map_err(|_| Error::from(crate::Error::Altered))?;
             (0u64, Chunk::Unchanged(extent))
         };
 
@@ -1323,7 +1310,7 @@ impl<'a> Editor<'a> {
         &self,
         block_number: u64,
         template: BlockTemplate,
-    ) -> Result<(block::Block, Chunk), Error> {
+    ) -> Result<(Block, Chunk), Error> {
         if let BlockTemplate::Update(template) | BlockTemplate::Insert(template) = template {
             let (block, bytes) = template.build_to_vec(block_number).map_err(Error::from)?;
             Ok((block, Chunk::New(bytes.into())))
@@ -1332,22 +1319,22 @@ impl<'a> Editor<'a> {
                 .original
                 .blocks
                 .get(&block_number)
-                .ok_or(Error::from(error::Error::Altered))?
+                .ok_or(Error::from(crate::Error::Altered))?
                 .clone();
             let extent = usize::try_from(block.extent.start)
                 .and_then(|s| usize::try_from(block.extent.end).map(|e| s..e))
-                .map_err(|_| Error::from(error::Error::Altered))?;
+                .map_err(|_| Error::from(crate::Error::Altered))?;
             Ok((block, Chunk::Unchanged(extent)))
         }
     }
 }
 
 impl<'a> BlockBuilder<'a> {
-    fn new(editor: Editor<'a>, block_number: u64, block_type: block::Type) -> Self {
+    fn new(editor: Editor<'a>, block_number: u64, block_type: Type) -> Self {
         Self {
             template: builder::BlockTemplate::new(
                 block_type,
-                block::Flags::default(),
+                BlockFlags::default(),
                 editor.original.primary.crc_type,
                 None,
             ),
@@ -1373,13 +1360,13 @@ impl<'a> BlockBuilder<'a> {
 
     /// Set the `Flags` for this block, canonicalized so an alias bit in
     /// `unrecognised` counts as the flag it encodes.
-    pub fn with_flags(mut self, flags: block::Flags) -> Self {
+    pub fn with_flags(mut self, flags: BlockFlags) -> Self {
         self.template.block.flags = flags.canonicalize();
         self
     }
 
     /// Set the `CrcType` for this block.
-    pub fn with_crc_type(mut self, crc_type: crc::CrcType) -> Self {
+    pub fn with_crc_type(mut self, crc_type: CrcType) -> Self {
         self.template.block.crc_type = crc_type;
         self
     }
@@ -1415,12 +1402,12 @@ pub(crate) struct EditorReader<'a> {
 }
 
 impl<'a> Reader<'a> for EditorReader<'a> {
-    fn block(&'a self, block_number: u64) -> Option<(&'a block::Block, Availability<'a>)> {
+    fn block(&'a self, block_number: u64) -> Option<(&'a Block, Availability<'a>)> {
         let (block, payload) = self.editor.block(block_number)?;
         Some((
             block,
             payload
-                .map(block::Payload::Borrowed)
+                .map(Payload::Borrowed)
                 .map_or(Availability::NotResident, Availability::Available),
         ))
     }

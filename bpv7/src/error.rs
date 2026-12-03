@@ -3,10 +3,13 @@
 //! The `Error` enum covers a wide range of issues that can occur during bundle
 //! processing, from parsing errors to semantic validation failures.
 
+use alloc::boxed::Box;
+
+// The crate's own `Error` keeps the bare name, so the CBOR one is aliased.
 use hardy_cbor::decode::{Error as CborError, Untagged};
 use thiserror::Error;
 
-use super::*;
+use crate::{block::Type, bpsec, crc, eid, status_report};
 
 /// The primary error type for the `bpv7` crate.
 #[derive(Error, Debug)]
@@ -41,7 +44,7 @@ pub enum Error {
 
     /// Indicates that a block has an invalid block number for its type.
     #[error("{1:?} block cannot be block number {0}")]
-    InvalidBlockNumber(u64, block::Type),
+    InvalidBlockNumber(u64, Type),
 
     /// Indicates that the fragment information is invalid (e.g., offset is greater than total length).
     #[error("invalid fragment information: offset {0}, total length {1}")]
@@ -54,7 +57,7 @@ pub enum Error {
 
     /// Indicates that a bundle has multiple blocks of a type that should be unique.
     #[error("bundle has multiple {0:?} blocks")]
-    DuplicateBlocks(block::Type),
+    DuplicateBlocks(Type),
 
     /// Indicates that the region before the payload block's data runs past
     /// the 256 MiB implementation bound. Everything before the payload body —

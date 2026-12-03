@@ -7,13 +7,24 @@
 //!
 //! [RFC 9171]: https://www.rfc-editor.org/rfc/rfc9171.html
 
-use super::*;
+use alloc::boxed::Box;
 
 use bytes::{Bytes, BytesMut};
-use hardy_cbor::decode::{Error as CborError, Head, Marker, Untagged};
+// The crate's own `Error` keeps the bare name, so the CBOR one is aliased.
+use hardy_cbor::decode::{self, Array, Error as CborError, FromCbor, Head, Marker, Untagged};
 use smallvec::SmallVec;
 
-use crate::{error::CaptureFieldErr, primary_block::PrimaryBlock, reader::PlainReader};
+use crate::{
+    Error, HashMap, HashSet,
+    block::{BibCoverage, Block, Flags, Type},
+    bpsec::{self, bcb, bib},
+    bundle::Bundle,
+    crc::{self, CrcType, Digest},
+    eid,
+    error::CaptureFieldErr as _,
+    primary_block::PrimaryBlock,
+    reader::PlainReader,
+};
 
 struct BlockHeader {
     /// `true` if the block array uses indefinite-length encoding (a trailing
@@ -23,15 +34,15 @@ struct BlockHeader {
     /// `from_cbor`.
     is_indefinite: bool,
     number: u64,
-    block_type: block::Type,
-    flags: block::Flags,
-    crc_type: crc::CrcType,
+    block_type: Type,
+    flags: Flags,
+    crc_type: CrcType,
     /// The block payload, relative to the start of the block.
     data_start: u64,
     data_end: u64,
 }
 
-impl hardy_cbor::decode::FromCbor for BlockHeader {
+impl FromCbor for BlockHeader {
     type Error = Error;
 
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
@@ -49,24 +60,24 @@ impl hardy_cbor::decode::FromCbor for BlockHeader {
         };
         let expected_count = data[0];
 
-        let block_type: block::Type = parse_canonical(data, &mut offset, "block type")?;
+        let block_type: Type = parse_canonical(data, &mut offset, "block type")?;
 
         let block_number: u64 = parse_canonical(data, &mut offset, "block number")?;
         match (block_number, block_type) {
-            (1, block::Type::Payload) => {}
-            (0 | 1, _) | (_, block::Type::Primary | block::Type::Payload) => {
+            (1, Type::Payload) => {}
+            (0 | 1, _) | (_, Type::Primary | Type::Payload) => {
                 return Err(Error::InvalidBlockNumber(block_number, block_type));
             }
             _ => {}
         }
 
-        let flags: block::Flags = parse_canonical(data, &mut offset, "block flags")?;
+        let flags: Flags = parse_canonical(data, &mut offset, "block flags")?;
 
-        let crc_type: crc::CrcType = parse_canonical(data, &mut offset, "block crc type")?;
+        let crc_type: CrcType = parse_canonical(data, &mut offset, "block crc type")?;
 
         match (expected_count, crc_type) {
-            (0x85, crc::CrcType::None) => {}
-            (0x86, t) if !matches!(t, crc::CrcType::None) => {}
+            (0x85, CrcType::None) => {}
+            (0x86, t) if !matches!(t, CrcType::None) => {}
             (0x9F, _) => {}
             _ => return Err(Error::InvalidCBOR(CborError::AdditionalItems)),
         }
@@ -93,7 +104,7 @@ impl hardy_cbor::decode::FromCbor for BlockHeader {
             return Err(Error::NotCanonical);
         }
         let (marker, s, l): (Head, bool, usize) =
-            hardy_cbor::decode::parse(&data[offset..]).map_field_err::<Error>("block data")?;
+            decode::parse(&data[offset..]).map_field_err::<Error>("block data")?;
         if !s {
             return Err(Error::InvalidField {
                 field: "block data",
@@ -152,9 +163,9 @@ pub struct Parsed {
     /// The structural bundle (primary block + blocks map).
     pub bundle: Bundle,
     /// Decoded BCB OperationSets, keyed by BCB block number.
-    pub bcbs: HashMap<u64, bpsec::bcb::OperationSet>,
+    pub bcbs: HashMap<u64, bcb::OperationSet>,
     /// Decoded BIB OperationSets, keyed by BIB block number.
-    pub bibs: HashMap<u64, bpsec::bib::OperationSet>,
+    pub bibs: HashMap<u64, bib::OperationSet>,
 }
 
 enum State {
@@ -217,8 +228,8 @@ pub enum ParserProgress {
 pub struct PayloadTail {
     /// `None` when the payload block declared no CRC; otherwise pre-fed the
     /// block header + body prefix, and consumed by `verify_crc`.
-    digest: Option<crc::Digest>,
-    crc_type: crc::CrcType,
+    digest: Option<Digest>,
+    crc_type: CrcType,
     is_indefinite: bool,
     phase: TailPhase,
     /// Body bytes not yet seen (decrements through the `Body` phase).
@@ -250,27 +261,27 @@ enum TailPhase {
 }
 
 /// Wire width of the CRC value for `crc_type` (0 if none).
-fn crc_value_len(crc_type: crc::CrcType) -> usize {
+fn crc_value_len(crc_type: CrcType) -> usize {
     match crc_type {
-        crc::CrcType::CRC16_X25 => 2,
-        crc::CrcType::CRC32_CASTAGNOLI => 4,
+        CrcType::CRC16_X25 => 2,
+        CrcType::CRC32_CASTAGNOLI => 4,
         _ => 0,
     }
 }
 
 /// CBOR byte-string head for the CRC value (`0x42` for CRC-16, `0x44` for
 /// CRC-32). Only meaningful — and only consulted — when a CRC is present.
-fn crc_head_byte(crc_type: crc::CrcType) -> u8 {
+fn crc_head_byte(crc_type: CrcType) -> u8 {
     match crc_type {
-        crc::CrcType::CRC16_X25 => 0x42,
-        crc::CrcType::CRC32_CASTAGNOLI => 0x44,
+        CrcType::CRC16_X25 => 0x42,
+        CrcType::CRC32_CASTAGNOLI => 0x44,
         _ => 0,
     }
 }
 
 /// The phase that follows the payload body, given the trailer shape.
-fn after_body(crc_type: crc::CrcType, is_indefinite: bool) -> TailPhase {
-    if !matches!(crc_type, crc::CrcType::None) {
+fn after_body(crc_type: CrcType, is_indefinite: bool) -> TailPhase {
+    if !matches!(crc_type, CrcType::None) {
         TailPhase::CrcHead
     } else if is_indefinite {
         TailPhase::BlockBreak
@@ -281,8 +292,8 @@ fn after_body(crc_type: crc::CrcType, is_indefinite: bool) -> TailPhase {
 
 impl PayloadTail {
     fn new(
-        digest: Option<crc::Digest>,
-        crc_type: crc::CrcType,
+        digest: Option<Digest>,
+        crc_type: CrcType,
         is_indefinite: bool,
         body_remaining: u64,
         remaining: u64,
@@ -471,7 +482,7 @@ pub struct BundleParser {
     /// MUST appear at most once per bundle. Tracked as a small set
     /// during the streaming walk; `insert` returning `false` is the
     /// duplicate detection.
-    unique_blocks: HashSet<block::Type>,
+    unique_blocks: HashSet<Type>,
 
     /// Block numbers of every BIB encountered, recorded in walk
     /// order. BIBs are NOT parsed inline because a BIB may itself be
@@ -491,7 +502,7 @@ pub struct BundleParser {
     /// so we can parse them inline during `parse_blocks`. Consumed by
     /// `finish()` for BCB cross-block validation and to mark BCB
     /// coverage on target blocks before the BIB pass runs.
-    bcbs: HashMap<u64, bpsec::bcb::OperationSet>,
+    bcbs: HashMap<u64, bcb::OperationSet>,
 
     /// Set when the payload block's tail is the caller's — not complete in
     /// the buffer, or failed on what is: the CRC continuation, fed whatever
@@ -654,7 +665,7 @@ impl BundleParser {
     fn validate_bpsec_structure(
         &mut self,
         data: &[u8],
-    ) -> Result<HashMap<u64, bpsec::bib::OperationSet>, Error> {
+    ) -> Result<HashMap<u64, bib::OperationSet>, Error> {
         let pending_bibs = core::mem::take(&mut self.pending_bibs);
         let bundle = self
             .bundle
@@ -697,7 +708,7 @@ impl BundleParser {
             // Bound the slice to the body: `OperationSet::from_cbor` parses
             // a sequence, which requires `offset == data.len()` at
             // completion, so the whole bundle would trip `AdditionalItems`.
-            let ops: bpsec::bib::OperationSet =
+            let ops: bib::OperationSet =
                 parse_canonical(&data[..body_end], &mut o, "BIB operation set")?;
             debug_assert_eq!(o, body_end);
 
@@ -714,7 +725,7 @@ impl BundleParser {
                     .blocks
                     .get_mut(&target_number)
                     .expect("OperationSet::check verified every target exists")
-                    .bib = block::BibCoverage::Some(bib_block_number);
+                    .bib = BibCoverage::Some(bib_block_number);
             }
 
             bibs.insert(bib_block_number, ops);
@@ -730,13 +741,10 @@ impl BundleParser {
         if has_undecryptable_bibs {
             for block in bundle.blocks.values_mut() {
                 if block.bcb.is_some()
-                    && !matches!(
-                        block.block_type,
-                        block::Type::BlockIntegrity | block::Type::BlockSecurity
-                    )
-                    && matches!(block.bib, block::BibCoverage::None)
+                    && !matches!(block.block_type, Type::BlockIntegrity | Type::BlockSecurity)
+                    && matches!(block.bib, BibCoverage::None)
                 {
-                    block.bib = block::BibCoverage::Maybe;
+                    block.bib = BibCoverage::Maybe;
                 }
             }
         }
@@ -803,11 +811,11 @@ impl BundleParser {
         self.bundle = Some(Bundle {
             blocks: [(
                 0,
-                block::Block {
-                    block_type: block::Type::Primary,
-                    flags: block::Flags::primary(),
+                Block {
+                    block_type: Type::Primary,
+                    flags: Flags::primary(),
                     crc_type: primary.crc_type,
-                    bib: block::BibCoverage::None,
+                    bib: BibCoverage::None,
                     bcb: None,
                     extent: block_start as u64..offset as u64,
                     data: 0..(offset - block_start) as u64,
@@ -872,7 +880,7 @@ impl BundleParser {
             // step, as a `NeedMore` below re-parses the block from
             // `block_start` on the next push.
             match header.block_type {
-                block::Type::PreviousNode | block::Type::BundleAge | block::Type::HopCount
+                Type::PreviousNode | Type::BundleAge | Type::HopCount
                     if self.unique_blocks.contains(&header.block_type) =>
                 {
                     return Err(Error::DuplicateBlocks(header.block_type));
@@ -902,7 +910,7 @@ impl BundleParser {
                 .checked_add(trailer_len as u64)
                 .ok_or(Error::InvalidCBOR(CborError::TooBig))?;
 
-            let is_payload = matches!(header.block_type, block::Type::Payload);
+            let is_payload = matches!(header.block_type, Type::Payload);
 
             // Everything before the payload body — every extension block
             // and the payload block's header — must end within
@@ -924,9 +932,9 @@ impl BundleParser {
             let mut payload_tail = None;
             if is_payload {
                 let digest = match header.crc_type {
-                    crc::CrcType::None => None,
+                    CrcType::None => None,
                     _ => {
-                        let mut digest = crc::Digest::new(header.crc_type)?;
+                        let mut digest = Digest::new(header.crc_type)?;
                         digest.push(&data[block_start..offset]);
                         Some(digest)
                     }
@@ -968,7 +976,7 @@ impl BundleParser {
                 offset = new_offset;
                 debug_assert_eq!(offset as u64, extent_end);
                 if let Some(crc_value_start) = crc_value_start {
-                    let mut digest = crc::Digest::new(header.crc_type)?;
+                    let mut digest = Digest::new(header.crc_type)?;
                     digest.push(&data[block_start..crc_value_start]);
                     let crc_value_end = digest.push_zeros() + crc_value_start;
                     digest.push(&data[crc_value_end..offset]);
@@ -988,14 +996,14 @@ impl BundleParser {
             // range is stashed for `finish` to decide, once BCB coverage on
             // each block is known.
             let bcb_ops = match header.block_type {
-                block::Type::BlockSecurity => {
+                Type::BlockSecurity => {
                     let mut o = block_start
                         + usize::try_from(header.data_start).map_err(|_| CborError::TooBig)?;
                     let body_end = block_start
                         + usize::try_from(header.data_end).map_err(|_| CborError::TooBig)?;
                     // See the BIB call in `finish` for the slice-bound
                     // rationale.
-                    Some(parse_canonical::<bpsec::bcb::OperationSet>(
+                    Some(parse_canonical::<bcb::OperationSet>(
                         &data[..body_end],
                         &mut o,
                         "BCB operation set",
@@ -1006,13 +1014,13 @@ impl BundleParser {
 
             // Past every fallible step for this block — record it.
             match header.block_type {
-                block::Type::PreviousNode | block::Type::BundleAge | block::Type::HopCount => {
+                Type::PreviousNode | Type::BundleAge | Type::HopCount => {
                     self.unique_blocks.insert(header.block_type);
                 }
-                block::Type::BlockIntegrity => {
+                Type::BlockIntegrity => {
                     self.pending_bibs.push(header.number);
                 }
-                block::Type::BlockSecurity => {
+                Type::BlockSecurity => {
                     self.bcbs.insert(
                         header.number,
                         bcb_ops.expect("BlockSecurity always decodes ops above"),
@@ -1022,11 +1030,11 @@ impl BundleParser {
             }
             bundle.blocks.insert(
                 header.number,
-                block::Block {
+                Block {
                     block_type: header.block_type,
                     flags: header.flags,
                     crc_type: header.crc_type,
-                    bib: block::BibCoverage::None,
+                    bib: BibCoverage::None,
                     bcb: None,
                     extent: block_start_u64..extent_end,
                     data: header.data_start..header.data_end,
@@ -1099,12 +1107,12 @@ fn bpsec_need_more(e: &bpsec::Error) -> Option<usize> {
 /// string (head byte 0x42 / 0x44 + 2 / 4 value bytes, §4.2.2) and an
 /// optional `0xFF` break if the block array used indefinite-length
 /// encoding.
-fn trailer_byte_len(crc_type: crc::CrcType, is_indefinite_array: bool) -> usize {
+fn trailer_byte_len(crc_type: CrcType, is_indefinite_array: bool) -> usize {
     let crc_len = match crc_type {
-        crc::CrcType::None => 0,
-        crc::CrcType::CRC16_X25 => 3,
-        crc::CrcType::CRC32_CASTAGNOLI => 5,
-        crc::CrcType::Unrecognised(_) => 0,
+        CrcType::None => 0,
+        CrcType::CRC16_X25 => 3,
+        CrcType::CRC32_CASTAGNOLI => 5,
+        CrcType::Unrecognised(_) => 0,
     };
     crc_len + if is_indefinite_array { 1 } else { 0 }
 }
@@ -1120,14 +1128,14 @@ fn trailer_byte_len(crc_type: crc::CrcType, is_indefinite_array: bool) -> usize 
 fn try_consume_block_after_body(
     data: &[u8],
     mut offset: usize,
-    crc_type: crc::CrcType,
+    crc_type: CrcType,
     is_indefinite_array: bool,
 ) -> Result<(usize, Option<usize>), Error> {
     let crc_value_start = match crc_type {
-        crc::CrcType::None => None,
-        crc::CrcType::CRC16_X25 => Some(consume_crc(data, &mut offset, 0x42, 2)?),
-        crc::CrcType::CRC32_CASTAGNOLI => Some(consume_crc(data, &mut offset, 0x44, 4)?),
-        crc::CrcType::Unrecognised(t) => return Err(crc::Error::InvalidType(t).into()),
+        CrcType::None => None,
+        CrcType::CRC16_X25 => Some(consume_crc(data, &mut offset, 0x42, 2)?),
+        CrcType::CRC32_CASTAGNOLI => Some(consume_crc(data, &mut offset, 0x44, 4)?),
+        CrcType::Unrecognised(t) => return Err(crc::Error::InvalidType(t).into()),
     };
 
     if is_indefinite_array {
@@ -1181,14 +1189,13 @@ fn consume_crc(
 /// its own hand-rolled guard in `BlockHeader::from_cbor` instead.
 fn parse_canonical<T>(data: &[u8], offset: &mut usize, field: &'static str) -> Result<T, Error>
 where
-    T: hardy_cbor::decode::FromCbor,
-    <T as hardy_cbor::decode::FromCbor>::Error: From<CborError>,
-    Error: From<<T as hardy_cbor::decode::FromCbor>::Error>,
+    T: FromCbor,
+    <T as FromCbor>::Error: From<CborError>,
+    Error: From<<T as FromCbor>::Error>,
 {
-    let (Untagged(v), s, l): (Untagged<T>, bool, usize) =
-        hardy_cbor::decode::parse(&data[*offset..])
-            .map_err(Error::from)
-            .map_field_err::<Error>(field)?;
+    let (Untagged(v), s, l): (Untagged<T>, bool, usize) = decode::parse(&data[*offset..])
+        .map_err(Error::from)
+        .map_field_err::<Error>(field)?;
     if !s {
         return Err(Error::InvalidField {
             field,
@@ -1208,14 +1215,11 @@ where
 /// needed. Still decodes through [`Untagged`] — §4.1 has no carveout for
 /// tags. The strict counterpart (shortest-form required) is
 /// [`crate::error::require_canonical`].
-pub(super) fn parse_item<T>(
-    block: &mut hardy_cbor::decode::Array<'_>,
-    field: &'static str,
-) -> Result<(T, bool), Error>
+pub(super) fn parse_item<T>(block: &mut Array<'_>, field: &'static str) -> Result<(T, bool), Error>
 where
-    T: hardy_cbor::decode::FromCbor,
-    <T as hardy_cbor::decode::FromCbor>::Error: From<CborError>,
-    Error: From<<T as hardy_cbor::decode::FromCbor>::Error>,
+    T: FromCbor,
+    <T as FromCbor>::Error: From<CborError>,
+    Error: From<<T as FromCbor>::Error>,
 {
     let (Untagged(v), s): (Untagged<T>, bool) = block.parse().map_field_err::<Error>(field)?;
     Ok((v, s))
@@ -1232,7 +1236,7 @@ where
 /// reject path stays free of attacker-driven work and allocation.
 #[cold]
 fn slow_block_array_error(data: &[u8]) -> Error {
-    match hardy_cbor::decode::parse::<(Head, bool, usize)>(data) {
+    match decode::parse::<(Head, bool, usize)>(data) {
         Ok((marker, _, _)) => match marker.marker {
             Marker::Array(Some(7..)) => Error::InvalidCBOR(CborError::AdditionalItems),
             Marker::Array(Some(_)) => Error::InvalidCBOR(CborError::NoMoreItems),

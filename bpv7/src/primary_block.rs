@@ -5,27 +5,45 @@
 //!
 //! [RFC 9171]: https://www.rfc-editor.org/rfc/rfc9171.html
 
-use super::*;
-use crate::error::{CaptureFieldErr, require_canonical};
-use hardy_cbor::decode::Error as CborError;
+use alloc::vec::Vec;
+use core::{ops::Range, time::Duration};
+
+// The crate's own `Error` keeps the bare name, so the CBOR one is aliased.
+use hardy_cbor::{
+    decode::{Error as CborError, FromCbor, Value, parse_array},
+    encode::emit_array,
+};
+
+// Both flag sets are in play here: the bundle's in the primary block, the
+// block's in the `Block` the primary is viewed as.
+use crate::{
+    Error,
+    block::{Block, Flags as BlockFlags, Type},
+    bundle::{Flags as BundleFlags, FragmentInfo, Id},
+    crc::{self, CrcType, Digest, append_crc_value},
+    creation_timestamp::CreationTimestamp,
+    eid::Eid,
+    error::{CaptureFieldErr as _, require_canonical},
+    parse::parse_item,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 /// The BPv7 primary block (RFC 9171 §4.2): the bundle's identifying header.
 pub struct PrimaryBlock {
     /// Bundle processing control flags.
-    pub flags: bundle::Flags,
+    pub flags: BundleFlags,
     /// Bundle identity: source EID, creation timestamp, and fragment info.
     #[cfg_attr(feature = "serde", serde(flatten))]
-    pub id: bundle::Id,
+    pub id: Id,
     /// CRC type protecting the primary block.
-    pub crc_type: crc::CrcType,
+    pub crc_type: CrcType,
     /// Destination EID.
-    pub destination: eid::Eid,
+    pub destination: Eid,
     /// Report-to EID for status reports.
-    pub report_to: eid::Eid,
+    pub report_to: Eid,
     /// Bundle lifetime from creation, after which it may be deleted.
-    pub lifetime: core::time::Duration,
+    pub lifetime: Duration,
 }
 
 impl PrimaryBlock {
@@ -34,11 +52,11 @@ impl PrimaryBlock {
     /// `bundle.primary.emit()`; builder constructs a `PrimaryBlock`
     /// from its fields.
     pub fn emit(&self) -> Result<Vec<u8>, Error> {
-        crc::append_crc_value(
+        append_crc_value(
             self.crc_type,
-            hardy_cbor::encode::emit_array(
+            emit_array(
                 Some({
-                    let mut count = if matches!(self.crc_type, crc::CrcType::None) {
+                    let mut count = if matches!(self.crc_type, CrcType::None) {
                         8
                     } else {
                         9
@@ -63,7 +81,7 @@ impl PrimaryBlock {
                         a.emit(&fragment_info.total_adu_length);
                     }
 
-                    if !matches!(self.crc_type, crc::CrcType::None) {
+                    if !matches!(self.crc_type, CrcType::None) {
                         a.skip_value();
                     }
                 },
@@ -73,11 +91,11 @@ impl PrimaryBlock {
     }
 }
 
-impl hardy_cbor::decode::FromCbor for PrimaryBlock {
+impl FromCbor for PrimaryBlock {
     type Error = Error;
 
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
-        hardy_cbor::decode::parse_array(data, |block, s, tags| {
+        parse_array(data, |block, s, tags| {
             // RFC 9171 §4.1 prohibits indefinite-length items for no
             // field, but tags are still rejected. The canonical flag
             // accumulates across all fields, so BPSec callers can detect
@@ -96,26 +114,21 @@ impl hardy_cbor::decode::FromCbor for PrimaryBlock {
                 return Err(Error::InvalidVersion(version));
             }
 
-            let flags: bundle::Flags = require_canonical(
+            let flags: BundleFlags = require_canonical(
                 block,
                 "bundle processing control flags",
                 Error::NotCanonical,
             )?;
-            let crc_type: crc::CrcType = require_canonical(block, "crc type", Error::NotCanonical)?;
+            let crc_type: CrcType = require_canonical(block, "crc type", Error::NotCanonical)?;
 
-            let (destination, dest_s) =
-                parse::parse_item::<eid::Eid>(block, "destination endpoint id")?;
-            let (source, src_s) = parse::parse_item::<eid::Eid>(block, "source endpoint id")?;
-            let (report_to, rpt_s) = parse::parse_item::<eid::Eid>(block, "report-to endpoint id")?;
-            let (timestamp, ts_s) =
-                parse::parse_item::<creation_timestamp::CreationTimestamp>(block, "timestamp")?;
+            let (destination, dest_s) = parse_item::<Eid>(block, "destination endpoint id")?;
+            let (source, src_s) = parse_item::<Eid>(block, "source endpoint id")?;
+            let (report_to, rpt_s) = parse_item::<Eid>(block, "report-to endpoint id")?;
+            let (timestamp, ts_s) = parse_item::<CreationTimestamp>(block, "timestamp")?;
             canonical &= dest_s & src_s & rpt_s & ts_s;
 
-            let lifetime = core::time::Duration::from_millis(require_canonical(
-                block,
-                "lifetime",
-                Error::NotCanonical,
-            )?);
+            let lifetime =
+                Duration::from_millis(require_canonical(block, "lifetime", Error::NotCanonical)?);
 
             let fragment_info = if !flags.is_fragment {
                 None
@@ -126,7 +139,7 @@ impl hardy_cbor::decode::FromCbor for PrimaryBlock {
                 if offset > total_adu_length {
                     return Err(Error::InvalidFragmentInfo(offset, total_adu_length));
                 }
-                Some(bundle::FragmentInfo {
+                Some(FragmentInfo {
                     offset,
                     total_adu_length,
                 })
@@ -138,7 +151,7 @@ impl hardy_cbor::decode::FromCbor for PrimaryBlock {
                     if !s || !tags.is_empty() {
                         return Err(Error::NotCanonical);
                     }
-                    if let hardy_cbor::decode::Value::Bytes(crc) = value {
+                    if let Value::Bytes(crc) = value {
                         Ok(crc.start + crc_start..crc.end + crc_start)
                     } else {
                         Err(Error::InvalidCBOR(CborError::IncorrectType(
@@ -151,11 +164,11 @@ impl hardy_cbor::decode::FromCbor for PrimaryBlock {
                 let crc_end = block.offset();
 
                 match (crc_type, crc_value) {
-                    (crc::CrcType::None, None) => Ok(()),
-                    (crc::CrcType::None, Some(_)) => Err(crc::Error::UnexpectedCrcValue.into()),
+                    (CrcType::None, None) => Ok(()),
+                    (CrcType::None, Some(_)) => Err(crc::Error::UnexpectedCrcValue.into()),
                     (_, None) => Err(crc::Error::MissingCrc.into()),
                     (crc_type, Some(crc)) => {
-                        let mut digest = crc::Digest::new(crc_type)?;
+                        let mut digest = Digest::new(crc_type)?;
                         digest.push(&data[0..crc.start]);
                         digest.push_zeros();
                         digest.push(&data[crc.end..crc_end]);
@@ -171,7 +184,7 @@ impl hardy_cbor::decode::FromCbor for PrimaryBlock {
             Ok((
                 PrimaryBlock {
                     flags,
-                    id: bundle::Id {
+                    id: Id {
                         source,
                         timestamp,
                         fragment_info,
@@ -189,7 +202,7 @@ impl hardy_cbor::decode::FromCbor for PrimaryBlock {
 }
 
 impl PrimaryBlock {
-    /// Build a [`block::Block`] entry for a freshly-emitted primary
+    /// Build a [`Block`] entry for a freshly-emitted primary
     /// block. `extent` is the absolute byte range in the bundle's wire
     /// stream — caller must pass the `Range` returned by the CBOR
     /// encoder's `emit` call (the primary block sits after the outer
@@ -198,11 +211,11 @@ impl PrimaryBlock {
     /// `data` is set to `0..extent.len()` per the primary-block
     /// convention (no inner CBOR wrapper — the whole primary block IS
     /// the data, head byte included).
-    pub fn as_block(crc_type: crc::CrcType, extent: core::ops::Range<usize>) -> block::Block {
+    pub fn as_block(crc_type: CrcType, extent: Range<usize>) -> Block {
         let len = extent.len() as u64;
-        block::Block {
-            block_type: block::Type::Primary,
-            flags: block::Flags::primary(),
+        Block {
+            block_type: Type::Primary,
+            flags: BlockFlags::primary(),
             crc_type,
             data: 0..len,
             extent: extent.start as u64..extent.end as u64,
