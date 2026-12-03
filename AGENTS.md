@@ -58,12 +58,14 @@ The rule text lives only in its guide; this is an index.
 - **C13** MUST search the workspace, `std`, and the RFCs for an existing name before coining one
 - **C14** MUST organise `use` statements into up to three blank-line-separated blocks: standard library, third-party, local
 - **C19** MUST import every item and write its name at the use site; only a C52 collision is module-qualified, and macro paths and `Type::assoc` need no import of their own
+- **C71** SHOULD name a local closure only for a predicate the function applies more than once
 - **C61** MUST NOT name a type with a noise word; name it for what it is or what it adds
 - **C62** MUST NOT name a function with a vague verb; name it for its effect or its result
 - **C64** MUST NOT name a variable for its type or with a vague word; name it for its meaning
 - **C65** MUST NOT prefix a field or a variant with the name of its enclosing type
 - **C67** MUST NOT rename a Rust concept; call it, and what happens to it, what the Reference and the Book call it
 - **C22** MUST set an item's visibility at its own definition, never indirectly through re-exports
+- **C72** MUST mark a method `pub(crate)` on a type that escapes its private module, unless the method is public API
 - **C25** MUST define error types as `thiserror` enums with an `#[error("…")]` message and a `///` doc line on every variant
 - **C31** MUST NOT cast a `u64` read from the wire to `usize` with `as`; compare in `u64`, then `try_from`
 - **C33** MUST import from `core` and `alloc`, not `std`, in `no_std` crates

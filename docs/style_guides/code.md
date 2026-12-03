@@ -32,6 +32,14 @@ A raw integer carries no meaning the compiler can check (C-NEWTYPE). A duration 
 
 A clone that only silences the borrow checker hides an ownership question the code should answer (Book ch. 4). Clippy's `redundant_clone` catches the simplest case.
 
+### C71 SHOULD name a local closure only for a predicate the function applies more than once
+
+Project rule. A closure bound to a name costs the reader a lookup, so it has to earn its place. A predicate applied once is written inline where it applies, with its comment; a predicate two functions share is a private function of the module, its comment stated once rather than a closure written again in each. A closure takes no boolean parameter (`encrypted(true)` says nothing at the call site), returns no `Option` its callers read only through `is_some`, and takes no `&&T` parameter shaped for `.filter`: write the `.filter(|x| …)` inline instead. Closures that are the thing itself stay: a key provider, a sort key, a `map_err` conversion, a constructor handed to a combinator.
+
+**Do.** `ops.iter().filter(|op| op.is_unsupported())`
+
+**Don't.** `let unsupported = |op: &&Operation| op.is_unsupported();` applied once; `let encrypted = |covered: bool| …;` called as `encrypted(true)`
+
 ## Toolchain
 
 `rust-toolchain.toml` pins `stable`. The edition and MSRV live once in the workspace [`Cargo.toml`](../../Cargo.toml).
@@ -287,6 +295,12 @@ Project rule: `pub` or `pub(crate)` on the item is the single source of truth.
 
 The enclosing module already caps visibility (Clippy `redundant_pub_crate`).
 
+**Exceptions.** A method on a type that escapes the module: C72.
+
+### C72 MUST mark a method `pub(crate)` on a type that escapes its private module, unless the method is public API
+
+Project rule. A private module caps only the paths that name an item. A type that escapes it through a public signature, as an enum variant's payload, a public field, or a return type, carries its methods with it, so a `pub` method on it can be called wherever a value of the type can be reached. Its associated functions, which need the type's path, stay plain `pub` (C23).
+
 ## Errors
 
 ### C25 MUST define error types as `thiserror` enums with an `#[error("…")]` message and a `///` doc line on every variant
@@ -512,9 +526,10 @@ Placement, synchronisation, and assertions: the [test style guide](tests.md). Th
 
 - [ ] Do `cargo fmt --check` and Clippy under `-D warnings` pass, with every suppression an `#[expect(lint, reason = "…")]` on one item? (C8, C9)
 - [ ] Is every name a word from `std`, the RFCs, or this crate, with no noise-word type, vague-verb function, type-prefixed field, or type-named variable? (C13, C61, C62, C64, C65)
+- [ ] Is every named local closure a predicate the function applies more than once? (C71)
 - [ ] Are `use` statements in three ordered blocks, one nested `use` per crate, none inside a function, and every glob one of the four allowed? (C14, C15, C16, C18)
 - [ ] Is every item imported and written by name, every collision aliased `<Origin><Name>` or, for a role-named pair or two modules' `Error`/`Result`, written through its module, and every methods-only trait imported as `_`? (C19, C20, C52, C53)
-- [ ] Is visibility set at each definition, with plain `pub` inside private modules, and every re-export at a module or crate root? (C22, C23, C24)
+- [ ] Is visibility set at each definition, with plain `pub` inside private modules except a method on a type that escapes one, and every re-export at a module or crate root? (C22, C23, C24, C72)
 - [ ] Are errors `thiserror` enums with a lowercase `#[error]` message and a doc line per variant, and does no parser `panic!` on wire input? (C25, C30)
 - [ ] Is every `u64` read from the wire compared in `u64` and converted with `try_from`, never `as usize`? (C31)
 - [ ] Does every comment say something the code cannot, as a sentence about the present code, with `// SAFETY:` above each `unsafe` and each `TODO` naming its tracker? (C38, C54, C55, C57, C58, C67, C70)
