@@ -10,6 +10,7 @@ use core::{
 use hardy_bpa::{
     Bytes, async_trait,
     bpa::{Bpa, BpaRegistration},
+    bundle::{Bundle, BundleMetadata, BundleStatus},
     cla,
     filter::{
         Classifier, ClassifyContext, RewriteContext, Rewriter, Verdict, pack::FilterPack,
@@ -18,8 +19,11 @@ use hardy_bpa::{
     node_ids::NodeIds,
     routing::{RouteAction, RoutingAgent, RoutingSink, StaticRoutingAgent},
     services,
-    storage::{BundleMemStorage, BundleStorage, MetadataMemStorage, MetadataStorage},
-    stream::{Receiver, Segment, buffer_stream},
+    storage::{
+        BundleMemStorage, BundleStorage, MetadataMemStorage, MetadataStorage,
+        Result as StorageResult,
+    },
+    stream::{Receiver, Segment, Sender as StreamSender, buffer_stream},
 };
 use hardy_bpv7::{
     block::{Flags as BlockFlags, Type},
@@ -6333,4 +6337,275 @@ async fn app_send_streamed_default_buffers_and_delegates() {
         })
     ));
     assert!(sent_rx.is_empty(), "a violating stream never reaches send");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admit_and_resolve_avoid_redundant_metadata_writes() {
+    struct RecordingMetadata {
+        inner: MetadataMemStorage,
+        ops: Mutex<Vec<String>>,
+        poll_tx: flume::Sender<()>,
+        poll_rx: flume::Receiver<()>,
+    }
+
+    impl RecordingMetadata {
+        fn new() -> Arc<Self> {
+            let (poll_tx, poll_rx) = flume::unbounded();
+            Arc::new(Self {
+                inner: MetadataMemStorage::new(None),
+                ops: Mutex::new(Vec::new()),
+                poll_tx,
+                poll_rx,
+            })
+        }
+
+        fn tag(status: &BundleStatus) -> &'static str {
+            match status {
+                BundleStatus::New => "New",
+                BundleStatus::Waiting => "Waiting",
+                BundleStatus::WaitingForService { .. } => "WaitingForService",
+                BundleStatus::Dispatching => "Dispatching",
+                BundleStatus::DispatchPending => "DispatchPending",
+                BundleStatus::ForwardPending { .. } => "ForwardPending",
+                BundleStatus::ForwardAckPending { .. } => "ForwardAckPending",
+                BundleStatus::DeliverPending { .. } => "DeliverPending",
+                BundleStatus::DeliveryAckPending { .. } => "DeliveryAckPending",
+                BundleStatus::AduFragment { .. } => "AduFragment",
+            }
+        }
+    }
+
+    #[async_trait]
+    impl MetadataStorage for RecordingMetadata {
+        async fn get(&self, bundle_id: &Id) -> StorageResult<Option<Bundle>> {
+            self.inner.get(bundle_id).await
+        }
+
+        async fn insert(&self, bundle: &Bundle) -> StorageResult<bool> {
+            self.ops
+                .lock()
+                .unwrap()
+                .push(format!("insert({})", Self::tag(&bundle.status)));
+            self.inner.insert(bundle).await
+        }
+
+        async fn swap_status(
+            &self,
+            bundle_id: &Id,
+            expected: &BundleStatus,
+            status: &BundleStatus,
+        ) -> StorageResult<bool> {
+            self.ops.lock().unwrap().push(format!(
+                "swap({}->{})",
+                Self::tag(expected),
+                Self::tag(status)
+            ));
+            self.inner.swap_status(bundle_id, expected, status).await
+        }
+
+        async fn tombstone_if(
+            &self,
+            bundle_id: &Id,
+            expected: &BundleStatus,
+        ) -> StorageResult<bool> {
+            self.ops
+                .lock()
+                .unwrap()
+                .push(format!("tombstone_if({})", Self::tag(expected)));
+            self.inner.tombstone_if(bundle_id, expected).await
+        }
+
+        async fn tombstone(&self, bundle_id: &Id) -> StorageResult<()> {
+            self.ops.lock().unwrap().push("tombstone".to_string());
+            self.inner.tombstone(bundle_id).await
+        }
+
+        async fn start_recovery(&self) {
+            self.inner.start_recovery().await;
+        }
+
+        async fn confirm_exists(
+            &self,
+            bundle_id: &Id,
+        ) -> StorageResult<Option<(BundleMetadata, BundleStatus)>> {
+            self.inner.confirm_exists(bundle_id).await
+        }
+
+        async fn remove_unconfirmed(&self, stream: &dyn StreamSender<Bundle>) -> StorageResult<()> {
+            self.inner.remove_unconfirmed(stream).await
+        }
+
+        async fn reset_peer_queue(&self, peer: u32) -> StorageResult<u64> {
+            self.inner.reset_peer_queue(peer).await
+        }
+
+        async fn reset_peer_ack_pending(&self, peer: u32) -> StorageResult<u64> {
+            self.inner.reset_peer_ack_pending(peer).await
+        }
+
+        async fn reset_service_queue(&self, service: &Eid) -> StorageResult<u64> {
+            self.inner.reset_service_queue(service).await
+        }
+
+        async fn poll_expiry(&self, stream: &dyn StreamSender<Bundle>) -> StorageResult<()> {
+            self.inner.poll_expiry(stream).await
+        }
+
+        async fn poll_waiting(&self, stream: &dyn StreamSender<Bundle>) -> StorageResult<()> {
+            let res = self.inner.poll_waiting(stream).await;
+            let _ = self.poll_tx.send(());
+            res
+        }
+
+        async fn poll_service_waiting(
+            &self,
+            source: Eid,
+            stream: &dyn StreamSender<Bundle>,
+        ) -> StorageResult<()> {
+            self.inner.poll_service_waiting(source, stream).await
+        }
+
+        async fn poll_adu_fragments(
+            &self,
+            stream: &dyn StreamSender<Bundle>,
+            status: &BundleStatus,
+        ) -> StorageResult<()> {
+            self.inner.poll_adu_fragments(stream, status).await
+        }
+
+        async fn poll_pending(
+            &self,
+            stream: &dyn StreamSender<Bundle>,
+            status: &BundleStatus,
+            limit: usize,
+        ) -> StorageResult<()> {
+            self.inner.poll_pending(stream, status, limit).await
+        }
+    }
+
+    let metadata = RecordingMetadata::new();
+    let node_ids = NodeIds::try_from(
+        [NodeId::Ipn(IpnNodeId {
+            allocator_id: 0,
+            node_number: 1,
+        })]
+        .as_slice(),
+    )
+    .unwrap();
+    let bpa = Bpa::builder()
+        .node_ids(node_ids)
+        .metadata_storage(metadata.clone())
+        .build()
+        .await
+        .unwrap();
+    bpa.start(false).await;
+
+    let (cla, forwarded_rx) = PipelineCla::new();
+    bpa.register_cla(
+        "cla".to_string(),
+        cla.clone(),
+        None,
+        cla::ClaInit::default(),
+    )
+    .await
+    .unwrap();
+    cla.sink
+        .get()
+        .unwrap()
+        .add_peer(
+            cla::ClaAddress::Private("peer".as_bytes().into()),
+            &[NodeId::Ipn(IpnNodeId {
+                allocator_id: 0,
+                node_number: 2,
+            })],
+        )
+        .await
+        .unwrap();
+
+    // 1. Routed forward: insert(ForwardPending) -> swap(ForwardPending->ForwardAckPending) -> tombstone_if(ForwardAckPending).
+    let (_, data) = Builder::new("ipn:0.3.1".parse().unwrap(), "ipn:0.2.1".parse().unwrap())
+        .with_payload(Cow::Borrowed(b"forward-once".as_slice()))
+        .build(CreationTimestamp::now())
+        .unwrap();
+    assert_eq!(
+        cla.sink
+            .get()
+            .unwrap()
+            .dispatch(None, None, &mut Bytes::from(data))
+            .await
+            .unwrap(),
+        cla::Acceptance::Accepted
+    );
+    // The timeout only bounds a regression.
+    tokio::time::timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("forwarded bundle timed out")
+        .unwrap();
+
+    // Wait for completion resolution via shutdown barrier, then verify the exact write sequence.
+    bpa.shutdown().await;
+    assert_eq!(
+        metadata.ops.lock().unwrap().as_slice(),
+        [
+            "insert(ForwardPending)",
+            "swap(ForwardPending->ForwardAckPending)",
+            "tombstone_if(ForwardAckPending)",
+        ]
+    );
+
+    // 2. Unrouted arrival: inserts directly into Waiting with zero swap_status calls.
+    let wait_meta = RecordingMetadata::new();
+    let wait_bpa = Bpa::builder()
+        .node_ids(
+            NodeIds::try_from(
+                [NodeId::Ipn(IpnNodeId {
+                    allocator_id: 0,
+                    node_number: 1,
+                })]
+                .as_slice(),
+            )
+            .unwrap(),
+        )
+        .metadata_storage(wait_meta.clone())
+        .build()
+        .await
+        .unwrap();
+    wait_bpa.start(false).await;
+    let (wait_cla, _) = PipelineCla::new();
+    wait_bpa
+        .register_cla(
+            "cla".to_string(),
+            wait_cla.clone(),
+            None,
+            cla::ClaInit::default(),
+        )
+        .await
+        .unwrap();
+    // Wait for Rib::start's startup poll_waiting scan to finish before admitting the
+    // unrouted bundle, so it doesn't concurrently re-park the Waiting entry.
+    // The timeout only bounds a regression.
+    tokio::time::timeout(Duration::from_secs(5), wait_meta.poll_rx.recv_async())
+        .await
+        .expect("startup poll_waiting timed out")
+        .expect("poll notification channel closed");
+
+    let (_, unrouted) = Builder::new("ipn:0.3.1".parse().unwrap(), "ipn:0.99.1".parse().unwrap())
+        .with_payload(Cow::Borrowed(b"park-once".as_slice()))
+        .build(CreationTimestamp::now())
+        .unwrap();
+    assert_eq!(
+        wait_cla
+            .sink
+            .get()
+            .unwrap()
+            .dispatch(None, None, &mut Bytes::from(unrouted))
+            .await
+            .unwrap(),
+        cla::Acceptance::Accepted
+    );
+    wait_bpa.shutdown().await;
+    assert_eq!(
+        wait_meta.ops.lock().unwrap().as_slice(),
+        ["insert(Waiting)"]
+    );
 }

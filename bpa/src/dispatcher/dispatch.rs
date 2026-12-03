@@ -92,38 +92,149 @@ impl Dispatcher {
             .await
     }
 
-    // Execute an input door's routing decision of record, after the
-    // metadata insert, on the door's task. The decision was made at the
-    // pre-drain gate, so it is made again if the table changed during the
-    // drain: a route withdrawn meanwhile must not carry the bundle. That
-    // narrows the window to the one dispatch always has, from here to the
-    // hand-off, without closing it. The arms whose cost scales with
-    // embedder callbacks or the payload — the admin endpoint, and a
-    // fragment's reassembly, which may complete the ADU — go through the
-    // dispatch queue to the processing pool, so the door's caller (a CLA
-    // session awaiting its acknowledgement) waits on nothing heavier than a
-    // status swap and a queue push. The queue send never awaits a pool
-    // permit, so this is safe from pool tasks too.
-    pub(super) async fn execute_admitted(
+    fn no_route_status(&self, bundle: &bundle::Bundle) -> bundle::BundleStatus {
+        let key = bundle.metadata.routing_key();
+        let service = match key.unknown_table() {
+            Some(_) => None,
+            None => self
+                .node_ids
+                .local_service_eid(key.lookup_eid(&bundle.primary().destination)),
+        };
+        match service {
+            Some(service) => bundle::BundleStatus::WaitingForService { service },
+            None => bundle::BundleStatus::Waiting,
+        }
+    }
+
+    // Persist an admitted bundle directly in its target queue/park status
+    // when the routing decision allows it, avoiding the `Dispatching` ->
+    // target `swap_status` round-trip. Re-decides if the table changed during
+    // the drain, and returns `Err(bundle)` if `insert_metadata` refuses the
+    // bundle as a duplicate.
+    //
+    // Err(bundle) deliberately hands ownership back to the caller so it can
+    // clean up staged data; boxing it would tax every admission.
+    #[allow(clippy::result_large_err)]
+    pub(super) async fn admit_and_dispatch(
         &self,
-        bundle: bundle::Bundle,
+        mut bundle: bundle::Bundle,
         mut decision: routing::Decision,
-    ) {
+    ) -> core::result::Result<(), bundle::Bundle> {
+        enum AdmitPlan {
+            Dispatch(routing::Decision),
+            EnqueueDispatch,
+            EnqueueDeliver {
+                service: Arc<services::registry::Service>,
+                seen: routing::RibSnapshot,
+            },
+            EnqueueForward {
+                sender: storage::channel::Sender,
+                seen: routing::RibSnapshot,
+            },
+            Parked(routing::RibSnapshot),
+        }
+
         if self.rib.table_changed_since(&decision.seen) {
             debug!("Routing changed during the drain, deciding again");
             decision = self.rib.decide(&bundle);
         }
 
-        match decision.action {
-            Some(routing::DispatchAction::AdminEndpoint) => self.dispatch_bundle(bundle).await,
-            Some(routing::DispatchAction::Deliver(_)) if bundle.id().fragment_info.is_some() => {
-                self.dispatch_bundle(bundle).await
+        let plan = if bundle.has_expired()
+            || matches!(decision.action, Some(routing::DispatchAction::Drop(_)))
+        {
+            bundle.status = bundle::BundleStatus::Dispatching;
+            AdmitPlan::Dispatch(decision)
+        } else {
+            match decision.action {
+                Some(routing::DispatchAction::AdminEndpoint) => {
+                    bundle.status = bundle::BundleStatus::DispatchPending;
+                    AdmitPlan::EnqueueDispatch
+                }
+                Some(routing::DispatchAction::Deliver(_))
+                    if bundle.id().fragment_info.is_some() =>
+                {
+                    bundle.status = bundle::BundleStatus::DispatchPending;
+                    AdmitPlan::EnqueueDispatch
+                }
+                Some(routing::DispatchAction::Deliver(service)) => {
+                    if service.is_closing() {
+                        bundle.status = bundle::BundleStatus::WaitingForService {
+                            service: service.eid().clone(),
+                        };
+                        AdmitPlan::Parked(decision.seen)
+                    } else {
+                        bundle.status = service.queue_status().clone();
+                        AdmitPlan::EnqueueDeliver {
+                            service,
+                            seen: decision.seen,
+                        }
+                    }
+                }
+                Some(routing::DispatchAction::Forward { peer, next_hop }) => {
+                    match self.cla_registry().prepare_forward(peer, next_hop) {
+                        Some((sender, status)) => {
+                            bundle.status = status;
+                            AdmitPlan::EnqueueForward {
+                                sender,
+                                seen: decision.seen,
+                            }
+                        }
+                        None => {
+                            bundle.status = bundle::BundleStatus::Waiting;
+                            AdmitPlan::Parked(decision.seen)
+                        }
+                    }
+                }
+                None => {
+                    bundle.status = self.no_route_status(&bundle);
+                    AdmitPlan::Parked(decision.seen)
+                }
+                Some(routing::DispatchAction::Drop(_)) => {
+                    unreachable!("Drop arm handled above")
+                }
             }
-            _ => {
-                self.execute_dispatch_action(bundle, decision, self.cla_registry())
-                    .await
-            }
+        };
+
+        if !self.store.insert_metadata(&bundle).await {
+            return Err(bundle);
         }
+
+        metrics::gauge!("bpa.bundle.status", "state" => crate::otel_metrics::status_label(&bundle.status)).increment(1.0);
+
+        match plan {
+            AdmitPlan::Dispatch(decision) => {
+                self.execute_dispatch_action(bundle, decision, self.cla_registry())
+                    .await;
+            }
+            AdmitPlan::EnqueueDispatch => {
+                if self.dispatch_tx.enqueue(bundle).is_err() {
+                    debug!("Dispatch queue closed, bundle dropped");
+                }
+            }
+            AdmitPlan::EnqueueDeliver { service, seen } => {
+                if let Err(bundle) = service.enqueue_inserted(bundle) {
+                    debug!("Service delivery queue closed, parking bundle");
+                    self.park_bundle(
+                        bundle,
+                        bundle::BundleStatus::WaitingForService {
+                            service: service.eid().clone(),
+                        },
+                        &seen,
+                    )
+                    .await;
+                }
+            }
+            AdmitPlan::EnqueueForward { sender, seen } => {
+                if let Err(storage::channel::SendError(bundle)) = sender.enqueue(bundle) {
+                    debug!("CLA forward failed, returning bundle to Waiting");
+                    self.park_bundle(bundle, bundle::BundleStatus::Waiting, &seen)
+                        .await;
+                }
+            }
+            AdmitPlan::Parked(seen) => self.finish_parked(bundle, &seen).await,
+        }
+
+        Ok(())
     }
 
     // Execute a routing decision. Shared by `process_bundle` (which routes
@@ -208,17 +319,7 @@ impl Dispatcher {
                 // default, which no registration can satisfy.
                 debug!("Storing bundle until a forwarding opportunity arises");
 
-                let key = bundle.metadata.routing_key();
-                let service = match key.unknown_table() {
-                    Some(_) => None,
-                    None => self
-                        .node_ids
-                        .local_service_eid(key.lookup_eid(&bundle.primary().destination)),
-                };
-                let parked = match service {
-                    Some(service) => bundle::BundleStatus::WaitingForService { service },
-                    None => bundle::BundleStatus::Waiting,
-                };
+                let parked = self.no_route_status(&bundle);
                 self.park_bundle(bundle, parked, &seen).await
             }
         }

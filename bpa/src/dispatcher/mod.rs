@@ -249,7 +249,7 @@ impl Dispatcher {
         }
         metrics::counter!("bpa.bundle.dropped", "reason" => crate::otel_metrics::reason_label(&reason)).increment(1);
         self.report_bundle_deletion(&bundle, reason).await;
-        self.delete_bundle(bundle).await
+        self.delete_tombstoned_bundle(bundle).await
     }
 
     /// Park a claimed bundle for a future opportunity, closing the
@@ -282,6 +282,16 @@ impl Dispatcher {
             return;
         }
 
+        self.finish_parked(bundle, seen).await
+    }
+
+    /// Post-commit park step: re-dispatch once if the routing table changed
+    /// since `seen`, otherwise register the bundle with the expiry reaper.
+    pub(super) async fn finish_parked(
+        &self,
+        mut bundle: bundle::Bundle,
+        seen: &routing::RibSnapshot,
+    ) {
         if self.rib.table_changed_since(seen)
             && self
                 .store
@@ -303,11 +313,16 @@ impl Dispatcher {
 
     #[cfg_attr(feature = "instrument", instrument(skip(self, bundle)))]
     async fn delete_bundle(&self, bundle: bundle::Bundle) {
+        self.store.tombstone_metadata(bundle.id()).await;
+        self.delete_tombstoned_bundle(bundle).await;
+    }
+
+    #[cfg_attr(feature = "instrument", instrument(skip(self, bundle)))]
+    async fn delete_tombstoned_bundle(&self, bundle: bundle::Bundle) {
         // Delete the bundle from the bundle store
         if let Some(storage_name) = &bundle.metadata.storage_name {
             self.store.delete_data(storage_name).await;
         }
-        self.store.tombstone_metadata(bundle.id()).await;
 
         metrics::gauge!("bpa.bundle.status", "state" => crate::otel_metrics::status_label(&bundle.status)).decrement(1.0);
     }
@@ -343,7 +358,7 @@ impl Dispatcher {
                 // 'dropped bundle'.
                 self.report_bundle_deletion(&bundle, ReasonCode::NoAdditionalInformation)
                     .await;
-                self.delete_bundle(bundle).await
+                self.delete_tombstoned_bundle(bundle).await
             }
             OfferOutcome::Dropped(bundle, Some(reason)) => self.drop_bundle(bundle, reason).await,
             OfferOutcome::Dropped(bundle, None) => self.delete_bundle(bundle).await,
@@ -482,12 +497,20 @@ impl Dispatcher {
 // Fixtures shared by the dispatcher's submodule tests.
 #[cfg(test)]
 pub mod tests {
-    use hardy_bpv7::eid::{IpnNodeId, NodeId};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use hardy_bpv7::{
+        builder::Builder,
+        bundle::Id,
+        creation_timestamp::CreationTimestamp,
+        eid::{IpnNodeId, NodeId},
+    };
 
     use super::*;
     use crate::{
         node_ids::NodeIds,
-        storage::{BundleMemStorage, MetadataMemStorage},
+        storage::{BundleMemStorage, BundleStorage, MetadataMemStorage},
+        stream::Sender as StreamSender,
     };
 
     // A dispatcher over the given stores, with no filters, no legacy peers
@@ -533,5 +556,168 @@ pub mod tests {
             filters,
         );
         dispatcher
+    }
+
+    #[tokio::test]
+    async fn drop_bundle_tombstones_once() {
+        struct CountingMetadata {
+            inner: MetadataMemStorage,
+            tombstone_if_calls: AtomicUsize,
+            tombstone_calls: AtomicUsize,
+        }
+
+        #[crate::async_trait]
+        impl storage::MetadataStorage for CountingMetadata {
+            async fn get(&self, bundle_id: &Id) -> storage::Result<Option<bundle::Bundle>> {
+                self.inner.get(bundle_id).await
+            }
+            async fn insert(&self, bundle: &bundle::Bundle) -> storage::Result<bool> {
+                self.inner.insert(bundle).await
+            }
+            async fn swap_status(
+                &self,
+                bundle_id: &Id,
+                expected: &bundle::BundleStatus,
+                status: &bundle::BundleStatus,
+            ) -> storage::Result<bool> {
+                self.inner.swap_status(bundle_id, expected, status).await
+            }
+            async fn tombstone_if(
+                &self,
+                bundle_id: &Id,
+                expected: &bundle::BundleStatus,
+            ) -> storage::Result<bool> {
+                self.tombstone_if_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.tombstone_if(bundle_id, expected).await
+            }
+            async fn tombstone(&self, bundle_id: &Id) -> storage::Result<()> {
+                self.tombstone_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.tombstone(bundle_id).await
+            }
+            async fn start_recovery(&self) {
+                self.inner.start_recovery().await;
+            }
+            async fn confirm_exists(
+                &self,
+                bundle_id: &Id,
+            ) -> storage::Result<Option<(bundle::BundleMetadata, bundle::BundleStatus)>>
+            {
+                self.inner.confirm_exists(bundle_id).await
+            }
+            async fn remove_unconfirmed(
+                &self,
+                stream: &dyn StreamSender<bundle::Bundle>,
+            ) -> storage::Result<()> {
+                self.inner.remove_unconfirmed(stream).await
+            }
+            async fn reset_peer_queue(&self, peer: u32) -> storage::Result<u64> {
+                self.inner.reset_peer_queue(peer).await
+            }
+            async fn reset_peer_ack_pending(&self, peer: u32) -> storage::Result<u64> {
+                self.inner.reset_peer_ack_pending(peer).await
+            }
+            async fn reset_service_queue(&self, service: &Eid) -> storage::Result<u64> {
+                self.inner.reset_service_queue(service).await
+            }
+            async fn poll_expiry(
+                &self,
+                stream: &dyn StreamSender<bundle::Bundle>,
+            ) -> storage::Result<()> {
+                self.inner.poll_expiry(stream).await
+            }
+            async fn poll_waiting(
+                &self,
+                stream: &dyn StreamSender<bundle::Bundle>,
+            ) -> storage::Result<()> {
+                self.inner.poll_waiting(stream).await
+            }
+            async fn poll_service_waiting(
+                &self,
+                source: Eid,
+                stream: &dyn StreamSender<bundle::Bundle>,
+            ) -> storage::Result<()> {
+                self.inner.poll_service_waiting(source, stream).await
+            }
+            async fn poll_adu_fragments(
+                &self,
+                stream: &dyn StreamSender<bundle::Bundle>,
+                status: &bundle::BundleStatus,
+            ) -> storage::Result<()> {
+                self.inner.poll_adu_fragments(stream, status).await
+            }
+            async fn poll_pending(
+                &self,
+                stream: &dyn StreamSender<bundle::Bundle>,
+                status: &bundle::BundleStatus,
+                limit: usize,
+            ) -> storage::Result<()> {
+                self.inner.poll_pending(stream, status, limit).await
+            }
+        }
+
+        let metadata_store = Arc::new(CountingMetadata {
+            inner: MetadataMemStorage::new(None),
+            tombstone_if_calls: AtomicUsize::new(0),
+            tombstone_calls: AtomicUsize::new(0),
+        });
+        let data_store = Arc::new(BundleMemStorage::new(None, None));
+        let store = Arc::new(storage::store::Store::new(
+            NonZeroUsize::new(16).unwrap(),
+            metadata_store.clone(),
+            data_store.clone(),
+        ));
+        let node_ids = Arc::new(
+            NodeIds::try_from(
+                [NodeId::Ipn(IpnNodeId {
+                    allocator_id: 0,
+                    node_number: 1,
+                })]
+                .as_slice(),
+            )
+            .unwrap(),
+        );
+        let rib = routing::RibBuilder::new()
+            .build(node_ids.clone(), store.clone())
+            .await
+            .unwrap();
+        let (dispatcher, _start) = Dispatcher::new(
+            Config {
+                status_reports: false,
+                poll_channel_depth: NonZeroUsize::new(16).unwrap(),
+                processing_pool_size: NonZeroUsize::new(4).unwrap(),
+                max_bundle_size: None,
+                primary_block_integrity: false,
+                bundle_age_required: false,
+                ipn_legacy_peers: Vec::new(),
+            },
+            node_ids,
+            store.clone(),
+            rib,
+            Arc::new(crate::keys::NullKeyProvider),
+            crate::filter::pack::chains::FilterChains::freeze(Vec::new()),
+        );
+
+        let (bpv7, data) = Builder::new("ipn:0.2.1".parse().unwrap(), "ipn:0.3.2".parse().unwrap())
+            .with_payload(b"drop-once".as_slice().into())
+            .build(CreationTimestamp::now())
+            .unwrap();
+        let storage_name = data_store.save(Bytes::from(data)).await.unwrap();
+        let mut metadata = bundle::BundleMetadata::originated();
+        metadata.storage_name = Some(storage_name);
+        let bundle = bundle::Bundle {
+            bpv7,
+            metadata,
+            status: bundle::BundleStatus::Waiting,
+        };
+        let bundle_id = bundle.id().clone();
+        assert!(store.insert_metadata(&bundle).await);
+
+        dispatcher
+            .drop_bundle(bundle, ReasonCode::LifetimeExpired)
+            .await;
+
+        assert_eq!(metadata_store.tombstone_if_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(metadata_store.tombstone_calls.load(Ordering::Relaxed), 0);
+        assert!(store.get_metadata(&bundle_id).await.is_none());
     }
 }

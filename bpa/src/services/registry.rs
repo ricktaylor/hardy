@@ -69,6 +69,24 @@ impl Service {
             .map_err(|storage::channel::SendError(b)| b)
     }
 
+    pub(crate) fn is_closing(&self) -> bool {
+        self.tx.is_closing()
+    }
+
+    pub(crate) fn queue_status(&self) -> &bundle::BundleStatus {
+        self.tx.queue_status()
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn enqueue_inserted(
+        &self,
+        bundle: bundle::Bundle,
+    ) -> core::result::Result<(), bundle::Bundle> {
+        self.tx
+            .enqueue(bundle)
+            .map_err(|storage::channel::SendError(b)| b)
+    }
+
     /// The canonical registration EID.
     pub fn eid(&self) -> &Eid {
         &self.eid

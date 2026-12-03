@@ -173,6 +173,17 @@ struct ObservedMetadata {
     parked_tx: flume::Sender<BundleStatus>,
 }
 
+impl ObservedMetadata {
+    fn notify_if_parked(&self, status: &BundleStatus) {
+        if matches!(
+            status,
+            BundleStatus::Waiting | BundleStatus::WaitingForService { .. }
+        ) {
+            let _ = self.parked_tx.send(status.clone());
+        }
+    }
+}
+
 #[async_trait]
 impl MetadataStorage for ObservedMetadata {
     async fn get(&self, bundle_id: &Id) -> StorageResult<Option<Bundle>> {
@@ -180,7 +191,11 @@ impl MetadataStorage for ObservedMetadata {
     }
 
     async fn insert(&self, bundle: &Bundle) -> StorageResult<bool> {
-        self.inner.insert(bundle).await
+        let inserted = self.inner.insert(bundle).await?;
+        if inserted {
+            self.notify_if_parked(&bundle.status);
+        }
+        Ok(inserted)
     }
 
     async fn swap_status(
@@ -190,13 +205,8 @@ impl MetadataStorage for ObservedMetadata {
         status: &BundleStatus,
     ) -> StorageResult<bool> {
         let swapped = self.inner.swap_status(bundle_id, expected, status).await?;
-        if swapped
-            && matches!(
-                status,
-                BundleStatus::Waiting | BundleStatus::WaitingForService { .. }
-            )
-        {
-            let _ = self.parked_tx.send(status.clone());
+        if swapped {
+            self.notify_if_parked(status);
         }
         Ok(swapped)
     }
