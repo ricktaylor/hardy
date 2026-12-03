@@ -223,9 +223,8 @@ impl RouteTable {
                                 let sub_result = self.find_recurse(via, reflect, trail);
                                 trail.pop();
 
-                                // Each peer's resolved next-hop is carried up unchanged: it is
-                                // the adjacent neighbour EID recorded at the Forward base case,
-                                // which egress filters need, not this intermediate via.
+                                // The next-hop stays the adjacent neighbour recorded at the
+                                // Forward base case, which egress filters need, not this via.
                                 match sub_result {
                                     Some(LookupResult::Forward(sub_peer, sub_next)) => {
                                         sorted_insert(&mut peers, sub_peer, sub_next);
@@ -293,14 +292,10 @@ impl RouteTable {
     }
 }
 
-/// Cycle-detection trail for the recursive via walk. Via chains are short,
-/// so the inline capacity keeps the common lookup allocation-free; it is used
-/// only as a set (membership, push on descent, pop on return).
+// Via chains are short, so the inline capacity keeps a lookup allocation-free.
 pub(super) type Trail<'a> = SmallVec<[&'a Eid; 4]>;
 
-/// Candidate next-hop peers accumulated during a lookup. The non-ECMP case
-/// resolves to zero or one peer, which the inline capacity holds without
-/// allocating.
+// The non-ECMP case resolves to at most one peer, held inline.
 type Peers<'a> = SmallVec<[(u32, &'a Eid); 2]>;
 
 fn sorted_insert<'a>(peers: &mut Peers<'a>, peer: u32, next_hop: &'a Eid) {
@@ -371,8 +366,6 @@ mod tests {
         assert!(table.remove(&"ipn:0.2.*".parse().unwrap(), &e, 0));
     }
 
-    // The vias impacted by a change are those of routes at the same or a
-    // lower priority whose pattern is within the changed one.
     #[test]
     fn test_impacted_subsets() {
         let mut table = make_table();
@@ -511,8 +504,6 @@ mod tests {
     fn test_union_route_member_specificity() {
         let mut table = make_table();
 
-        // A union pairing a specific member with a broad one: the broad
-        // member must not drag the specific member's selection rank down.
         let union: EidPattern = "ipn:0.2.*|ipn:**".parse().unwrap();
         let union_entry = entry(Action::Internal(InternalAction::Forward(1)), "union");
         assert!(
@@ -521,8 +512,7 @@ mod tests {
                 .unwrap()
         );
 
-        // Strictly broader than the union's ipn:0.2.* member, strictly
-        // narrower than its ipn:** member.
+        // Broader than the union's ipn:0.2.* member, narrower than its ipn:**.
         table
             .insert(
                 "ipn:0.*.*".parse().unwrap(),
@@ -531,15 +521,12 @@ mod tests {
             )
             .unwrap();
 
-        // ipn:0.2.5 matches both routes; the union's matching member is the
-        // most specific pattern in the table and must win.
         let to: Eid = "ipn:0.2.5".parse().unwrap();
         match table.find_recurse(&to, false, &mut Trail::new()) {
             Some(LookupResult::Forward(peer, _)) => assert_eq!(peer, 1),
             other => panic!("unexpected lookup result: {other:?}"),
         }
 
-        // The union's broad member routes independently.
         let elsewhere: Eid = "ipn:7.7.7".parse().unwrap();
         match table.find_recurse(&elsewhere, false, &mut Trail::new()) {
             Some(LookupResult::Forward(peer, _)) => assert_eq!(peer, 1),
