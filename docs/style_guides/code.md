@@ -80,7 +80,7 @@ The hyphen-to-underscore mapping is Cargo's; the prefix is a project rule.
 
 ### C13 MUST search the workspace, `std`, and the RFCs for an existing name before coining one
 
-Project rule. A new concept needs a name; an existing one has one already. One concept, one name: a bundle is never a message, an EID never an address, a CLA never a transport. Abbreviations are the ones `std` and the RFCs use. Measured over `core`, `alloc`, and `std`, the common ones are `len`, `buf`, `ptr`, `src`, `dst`, `idx`, `res`, `ret`, `msg`, `iter`, `cfg`, `fmt`, and `cx` for a `Context`; `cnt`, `ctx`, and `tmp` do not occur. The RFCs add `eid`, `cla`, `adu`, `bib`, `bcb`.
+Project rule. A new concept needs a name; an existing one has one already. One concept, one name: a bundle is never a message, an EID never an address, a CLA never a transport. Abbreviations are the ones `std` and the RFCs use. Measured over `core`, `alloc`, and `std`, the common ones are `len`, `buf`, `ptr`, `src`, `dst`, `idx`, `res`, `ret`, `msg`, `iter`, `cfg`, `fmt`, and `cx` for a `Context`; `cnt`, `ctx`, and `tmp` do not occur. The channel vocabulary is `std::sync::mpsc`'s: `tx`, `rx`, `send`, `recv`. The RFCs add `eid`, `cla`, `adu`, `bib`, `bcb`.
 
 ### C61 MUST NOT name a type with a noise word; name it for what it is or what it adds
 
@@ -116,11 +116,13 @@ A field accessor is the field's name, never `get_<field>` (C-GETTER); the contai
 
 `std`'s practice, measured over its 2,020 `let` bindings: a type suffix (`_vec`, `_str`, `_flag`) occurs once, `my_` never, `tmp` once, `ctx` never. Words `std` uses freely stay: `res`, `ret`, `result`, `val`, `data`, `len`, `new_len`, `s1`/`s2`. A transformed value shadows its source: `let guess: u32 = guess.trim().parse()?;` (Book ch. 2). A single letter is common in `std` for a loop index, a closure or short function's parameter (`f`, `s`, `v`, `n`), a generic `T`, or a lifetime `'a`; anything that lives longer than a few lines is a word.
 
-**Do.** `let guess: u32 = guess.trim().parse()?;`
+A value whose kind Rust or a dependency already names takes that name, never a paraphrase of it. Before renaming a binding the check below flags, look for the name rather than coin one: first in the workspace, for another binding of the same type or call, then in the defining crate's docs. Three kinds account for most invented names. A future held for a later poll takes the name of the call that made it, shadowing the call where it is the same word, as tokio's docs write `let sleep = sleep(d); tokio::pin!(sleep);`: `recv`, `send`, `sleep`. A lock guard or other RAII value is `guard`, as `std` writes `let guard = mutex.lock()?;`, or `_guard` when it is only held; never `_`, which drops it at once. A spawned task's handle is `handle`.
 
-**Don't.** `let parsed_guess = …`, `let lines_vec = …`, `let tmp = read_lines()`, `let ctx = …`
+**Do.** `let guess: u32 = guess.trim().parse()?;`, `let recv = rx.recv(); pin_mut!(recv);`, `let guard = RemoveOnDrop::new(&path);`
 
-**Check.** `git ls-files '*.rs' | xargs grep -nE '\blet (mut )?([a-z_]+_(vec|str|string|arr|opt|flag)|ctx|tmp|temp|my_[a-z]+)\b'` prints nothing for the files you changed.
+**Don't.** `let parsed_guess = …`, `let lines_vec = …`, `let tmp = read_lines()`, `let ctx = …`, `let recv_fut = rx.recv()`, `let receiving = rx.recv()`, `let removal = RemoveOnDrop::new(&path)`
+
+**Check.** `git ls-files '*.rs' | xargs grep -nE '\blet (mut )?([a-z_]+_(vec|str|string|arr|opt|flag|fut|future|guard)|ctx|tmp|temp|my_[a-z]+)\b'` prints nothing for the files you changed.
 
 ### C65 MUST NOT prefix a field or a variant with the name of its enclosing type
 
