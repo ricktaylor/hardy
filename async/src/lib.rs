@@ -1,38 +1,55 @@
-/*!
-Runtime-agnostic async primitives for Hardy DTN.
-
-This crate provides abstractions over async runtime primitives to enable
-potential future support for alternative runtimes (smol, Embassy, etc.)
-while currently using tokio.
-
-# Features
-
-- **TaskPool**: Manages cancellable tasks with graceful shutdown
-- **BoundedTaskPool**: TaskPool with concurrency limits via semaphore
-- **JoinHandle**: Abstracted task handle type for runtime portability
-
-# Example
-
-```no_run
-use hardy_async::TaskPool;
-
-let pool = TaskPool::new();
-let cancel = pool.cancel_token().clone();
-
-pool.spawn(async move {
-    loop {
-        tokio::select! {
-            _ = do_work() => {}
-            _ = cancel.cancelled() => break,
-        }
-    }
-});
-
-# async fn do_work() {}
-```
-*/
+//! Runtime-agnostic async primitives for Hardy DTN.
+//!
+//! This crate provides abstractions over async runtime primitives to enable
+//! potential future support for alternative runtimes (smol, Embassy, etc.)
+//! while currently using tokio. A runtime backend feature is required: a
+//! build that enables none fails to compile.
+//!
+//! # Key Types
+//!
+//! - [`TaskPool`] — manages cancellable tasks with graceful shutdown
+//! - [`BoundedTaskPool`] — a [`TaskPool`] with concurrency limits via a semaphore
+//! - [`CancellationToken`] and [`JoinHandle`] — the runtime's primitives behind one name
+//! - [`Notify`] — task notification primitive
+//! - [`channel`] — bounded and unbounded channels
+//! - [`time`] — runtime-agnostic `sleep`
+//! - [`sync`] — blocking and spin-locked synchronisation primitives
+//!
+//! # Feature Flags
+//!
+//! - `tokio` — the Tokio runtime backend; implies `std` (default)
+//! - `std` — the flume-backed [`channel`] module, `std`-based locks in [`sync`], and OS thread count queries
+//! - `watcher` — the filesystem `watcher` module; implies `std`
+//! - `signal` — the `signal` module for full-OS binaries; implies `tokio` and enables tokio's signal handling, which `tokio` alone does not
+//! - `instrument` — span instrumentation in the `spawn!` macro via `tracing/attributes`
+//!
+//! # Examples
+//!
+//! ```no_run
+//! use hardy_async::TaskPool;
+//!
+//! let pool = TaskPool::new();
+//! let cancel = pool.cancel_token().clone();
+//!
+//! pool.spawn(async move {
+//!     loop {
+//!         tokio::select! {
+//!             _ = do_work() => {}
+//!             _ = cancel.cancelled() => break,
+//!         }
+//!     }
+//! });
+//!
+//! # async fn do_work() {}
+//! ```
 
 extern crate alloc;
+
+// The API does not vary with the backend: every runtime-backed module is
+// declared unconditionally, so a build with no backend feature is rejected
+// here by name, ahead of the items that cannot resolve.
+#[cfg(not(feature = "tokio"))]
+compile_error!("hardy-async needs a runtime backend: enable the `tokio` feature");
 
 mod spawn;
 
