@@ -1,14 +1,13 @@
-//! Retrying a store step whose failure may clear by itself.
+//! Retries for store operations whose failure may clear on its own.
 //!
-//! The store's threads keep trying while a failure may clear: a full disk,
-//! a shortage of memory or of file descriptors, or an I/O error other than a
-//! failed sync. Once the retry policy's time is up, and at once for any
-//! other failure, the step's error stands, and the failure is treated as
-//! one that will not clear.
+//! A full disk, a shortage of memory or file descriptors, or an I/O error
+//! other than a failed sync is retried at a fixed delay until it clears or
+//! the maximum elapsed time is reached. Any other failure is returned at
+//! once.
 //!
-//! The pause between retries is fixed. Nothing retried here is contended,
-//! so spacing the retries out would not help a failure clear; a short pause
-//! notices it has cleared soon after it does.
+//! The delay is fixed because nothing retried here is contended: backing off
+//! would not help the failure clear, and a short delay notices promptly when
+//! it has.
 
 use std::{
     thread::sleep,
@@ -21,65 +20,68 @@ use rusqlite::{
 };
 use tracing::{debug, error, warn};
 
-// How a store thread retries a step that failed in a way that may clear.
+// A fixed-delay retry policy with a maximum elapsed time.
 #[derive(Clone, Copy)]
 pub struct Retry {
-    // The pause before each retry: a failure that clears holds the step up
-    // for at most this much longer than it lasts.
-    pause: Duration,
-    // How long the step may spend pausing before its failure stands. Time
-    // the step itself takes to fail is not counted.
-    budget: Duration,
+    // The delay before each retry.
+    delay: Duration,
+    // The total delay after which a failure is returned. Time spent in the
+    // operation itself does not count.
+    max_elapsed_time: Duration,
 }
 
-// Pauses of 100 ms, for a minute.
+// A 100 ms delay, for up to a minute.
 #[cfg(not(test))]
 pub const RETRY: Retry = Retry {
-    pause: Duration::from_millis(100),
-    budget: Duration::from_secs(60),
+    delay: Duration::from_millis(100),
+    max_elapsed_time: Duration::from_secs(60),
 };
 
-// Tests pause a millisecond at a time, for a few retries.
+// A 1 ms delay, for up to five retries.
 #[cfg(test)]
 pub const RETRY: Retry = Retry {
-    pause: Duration::from_millis(1),
-    budget: Duration::from_millis(5),
+    delay: Duration::from_millis(1),
+    max_elapsed_time: Duration::from_millis(5),
 };
 
 impl Retry {
-    // Runs `step` until it succeeds, fails in a way that will not clear, or
-    // has spent its budget, and returns its last result. `what` names the
-    // step in the log.
-    pub fn run<T>(self, what: &str, mut step: impl FnMut() -> SqliteResult<T>) -> SqliteResult<T> {
-        let mut paused = Duration::ZERO;
+    // Runs `op` until it succeeds, fails unrecoverably, or has been delayed
+    // for `max_elapsed_time` in total, and returns the last result. `name`
+    // identifies the operation in log messages.
+    pub fn run<T>(self, name: &str, mut op: impl FnMut() -> SqliteResult<T>) -> SqliteResult<T> {
+        let mut elapsed = Duration::ZERO;
         loop {
-            let e = match step() {
+            let e = match op() {
                 Err(e) if is_recoverable(&e) => e,
                 result => return result,
             };
-            if paused >= self.budget {
-                error!("{what} still failing after {paused:?}: {e}");
+            if elapsed >= self.max_elapsed_time {
+                error!("{name} still failing after {elapsed:?}: {e}");
                 return Err(e);
             }
-            if paused.is_zero() {
-                warn!("{what} failed, retrying for up to {:?}: {e}", self.budget);
+            if elapsed.is_zero() {
+                warn!(
+                    "{name} failed, retrying for up to {:?}: {e}",
+                    self.max_elapsed_time
+                );
             } else {
-                debug!("{what} failed again: {e}");
+                debug!("{name} failed again: {e}");
             }
-            let started = Instant::now();
-            sleep(self.pause.min(self.budget - paused));
-            paused += started.elapsed();
+            let now = Instant::now();
+            sleep(self.delay.min(self.max_elapsed_time - elapsed));
+            elapsed += now.elapsed();
         }
     }
 }
 
-// Whether a step lost a race for one of the database's locks.
+// Returns `true` if the failure is a lost race for one of the database's
+// locks.
 pub fn is_busy(e: &SqliteError) -> bool {
     e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
 }
 
-// Whether a failure may clear by itself, so that the step that hit it is
-// worth running again.
+// Returns `true` if the failure may clear by itself, so the operation is
+// worth retrying.
 //
 // A failed sync is not: the kernel may have dropped the pages it could not
 // write, so a later sync that succeeds proves nothing about them. Nor is
@@ -126,50 +128,50 @@ mod tests {
         SqliteError::SqliteFailure(SqliteCode::new(code), None)
     }
 
-    // A step that fails in a way that may clear is run again, until it
+    // An operation that fails in a way that may clear is retried until it
     // succeeds.
     #[test]
     fn a_recoverable_failure_is_retried_until_it_clears() {
-        let mut runs = 0;
-        let result = RETRY.run("a step", || {
-            runs += 1;
-            if runs < 3 {
+        let mut attempts = 0;
+        let result = RETRY.run("an operation", || {
+            attempts += 1;
+            if attempts < 3 {
                 Err(failure(SQLITE_FULL))
             } else {
-                Ok(runs)
+                Ok(attempts)
             }
         });
         assert_eq!(result.unwrap(), 3);
     }
 
-    // A step still failing once the budget is spent returns its failure.
+    // A failure that outlasts `max_elapsed_time` stands.
     #[test]
-    fn a_failure_that_outlasts_the_budget_stands() {
-        let mut runs = 0;
-        let result = RETRY.run("a step", || -> SqliteResult<()> {
-            runs += 1;
+    fn a_failure_that_outlasts_max_elapsed_time_stands() {
+        let mut attempts = 0;
+        let result = RETRY.run("an operation", || -> SqliteResult<()> {
+            attempts += 1;
             Err(failure(SQLITE_FULL))
         });
         assert_eq!(
             result.unwrap_err().sqlite_error_code(),
             Some(ErrorCode::DiskFull)
         );
-        assert!(runs > 1);
+        assert!(attempts > 1);
     }
 
-    // A step that fails in a way that will not clear is run once.
+    // An operation that fails in a way that will not clear runs once.
     #[test]
     fn an_unrecoverable_failure_is_not_retried() {
-        let mut runs = 0;
-        let result = RETRY.run("a step", || -> SqliteResult<()> {
-            runs += 1;
+        let mut attempts = 0;
+        let result = RETRY.run("an operation", || -> SqliteResult<()> {
+            attempts += 1;
             Err(failure(SQLITE_CORRUPT))
         });
         assert_eq!(
             result.unwrap_err().sqlite_error_code(),
             Some(ErrorCode::DatabaseCorrupt)
         );
-        assert_eq!(runs, 1);
+        assert_eq!(attempts, 1);
     }
 
     // A full disk, a shortage of memory or file descriptors, and I/O errors

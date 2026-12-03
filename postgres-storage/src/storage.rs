@@ -4,7 +4,7 @@ use hardy_bpa::{
     storage::{self, ConfirmResponse},
     stream::{Sender, send_all},
 };
-use hardy_bpv7::eid::Eid;
+use hardy_bpv7::{bundle::Id, eid::Eid};
 use serde_json::{from_slice, to_vec};
 use sqlx::{
     FromRow, PgPool, Postgres,
@@ -190,7 +190,7 @@ fn decode_record(
 #[async_trait]
 impl storage::MetadataStorage for PostgresStorage {
     #[cfg_attr(feature = "instrument", instrument(skip_all, fields(bundle.id = %bundle_id)))]
-    async fn get(&self, bundle_id: &hardy_bpv7::bundle::Id) -> storage::Result<Option<Bundle>> {
+    async fn get(&self, bundle_id: &Id) -> storage::Result<Option<Bundle>> {
         let bundle_key = bundle_id.to_key();
 
         let row = query_as::<_, MetadataRow>(
@@ -256,7 +256,7 @@ impl storage::MetadataStorage for PostgresStorage {
     #[cfg_attr(feature = "instrument", instrument(skip_all, fields(bundle.id = %bundle_id)))]
     async fn swap_status(
         &self,
-        bundle_id: &hardy_bpv7::bundle::Id,
+        bundle_id: &Id,
         expected: &BundleStatus,
         status: &BundleStatus,
     ) -> storage::Result<bool> {
@@ -309,11 +309,7 @@ impl storage::MetadataStorage for PostgresStorage {
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip_all, fields(bundle.id = %bundle_id)))]
-    async fn tombstone_if(
-        &self,
-        bundle_id: &hardy_bpv7::bundle::Id,
-        expected: &BundleStatus,
-    ) -> storage::Result<bool> {
+    async fn tombstone_if(&self, bundle_id: &Id, expected: &BundleStatus) -> storage::Result<bool> {
         let bundle_key = bundle_id.to_key();
         let expected = status::StatusFields::try_from(expected)?;
 
@@ -346,7 +342,7 @@ impl storage::MetadataStorage for PostgresStorage {
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip_all, fields(bundle.id = %bundle_id)))]
-    async fn tombstone(&self, bundle_id: &hardy_bpv7::bundle::Id) -> storage::Result<()> {
+    async fn tombstone(&self, bundle_id: &Id) -> storage::Result<()> {
         let bundle_key = bundle_id.to_key();
 
         // Delete the metadata row; bundles row is kept permanently so its UNIQUE
@@ -368,10 +364,7 @@ impl storage::MetadataStorage for PostgresStorage {
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip_all, fields(bundle.id = %bundle_id)))]
-    async fn confirm_exists(
-        &self,
-        bundle_id: &hardy_bpv7::bundle::Id,
-    ) -> storage::Result<Option<ConfirmResponse>> {
+    async fn confirm_exists(&self, bundle_id: &Id) -> storage::Result<Option<ConfirmResponse>> {
         let bundle_key = bundle_id.to_key();
 
         // Atomic: SELECT + DELETE in one transaction so a concurrent
@@ -607,10 +600,10 @@ impl storage::MetadataStorage for PostgresStorage {
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
     async fn poll_service_waiting(
         &self,
-        source: hardy_bpv7::eid::Eid,
+        source: Eid,
         stream: &dyn Sender<Bundle>,
     ) -> storage::Result<()> {
-        let source_str = source.to_string();
+        let service_eid = source.to_string();
         let bundle_status = BundleStatus::WaitingForService { service: source };
 
         let mut conn = begin_snapshot(&self.pool).await?;
@@ -629,7 +622,7 @@ impl storage::MetadataStorage for PostgresStorage {
                  LIMIT $5",
             )
             .bind(status::BundleStatusKind::WaitingForService)
-            .bind(&source_str)
+            .bind(&service_eid)
             .bind(last_received_at)
             .bind(last_id)
             .bind(self.poll_page_size)

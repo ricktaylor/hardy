@@ -217,15 +217,14 @@ struct StoredStatus {
 }
 
 impl StoredStatus {
-    /// Reads the columns `status_code, status_param1, status_param2,
-    /// status_param3`, in that order from `first`.
-    fn read(row: &Row<'_>, first: usize) -> rusqlite::Result<Self> {
+    /// Reads the four `status_*` columns by name.
+    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
-            code: row.get(first)?,
-            param1: row.get(first + 1)?,
-            param2: row.get(first + 2)?,
+            code: row.get("status_code")?,
+            param1: row.get("status_param1")?,
+            param2: row.get("status_param2")?,
             param3: row
-                .get_ref(first + 3)?
+                .get_ref("status_param3")?
                 .as_bytes_or_null()?
                 .map(<[u8]>::to_vec),
         })
@@ -373,23 +372,27 @@ fn decode_stored(record: i64, blob: &[u8]) -> Result<StoredBundle, UnreadableErr
     from_slice(blob).map_err(|source| UnreadableError::Bundle { record, source })
 }
 
-/// A record as read from the columns `id, bundle, status_code,
-/// status_param1, status_param2, status_param3`, in that order from `first`.
+/// A record read by name from `id`, `bundle` and the four `status_*` columns,
+/// which every query building one must select.
 struct RecordRow {
     id: i64,
     blob: Vec<u8>,
     status: StoredStatus,
 }
 
-impl RecordRow {
-    fn read(row: &Row<'_>, first: usize) -> rusqlite::Result<Self> {
+impl TryFrom<&Row<'_>> for RecordRow {
+    type Error = rusqlite::Error;
+
+    fn try_from(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
-            id: row.get(first)?,
-            blob: row.get(first + 1)?,
-            status: StoredStatus::read(row, first + 2)?,
+            id: row.get("id")?,
+            blob: row.get("bundle")?,
+            status: StoredStatus::read(row)?,
         })
     }
+}
 
+impl RecordRow {
     fn decode(self) -> Result<Bundle, UnreadableError> {
         let stored = decode_stored(self.id, &self.blob)?;
         Ok(stored.into_bundle(to_status(self.id, self.status)?))
@@ -406,7 +409,7 @@ fn read_pending_page(
     let (code, param1, param2, param3) = key;
     conn.prepare_cached(POLL_PENDING_SQL)?
         .query_map((code, param1, param2, param3, limit), |row| {
-            RecordRow::read(row, 0)
+            RecordRow::try_from(row)
         })?
         .collect()
 }
@@ -418,7 +421,9 @@ fn read_forward_pending_page(
 ) -> rusqlite::Result<Vec<RecordRow>> {
     let (code, param1, param2, _) = key;
     conn.prepare_cached(POLL_FORWARD_PENDING_SQL)?
-        .query_map((code, param1, param2, limit), |row| RecordRow::read(row, 0))?
+        .query_map((code, param1, param2, limit), |row| {
+            RecordRow::try_from(row)
+        })?
         .collect()
 }
 
@@ -454,7 +459,7 @@ impl MetadataStorage for SqliteStorage {
         let record = self
             .read(move |conn| {
                 conn.prepare_cached(SELECT_RECORD_SQL)?
-                    .query_row((&id,), |row| RecordRow::read(row, 0))
+                    .query_row((&id,), |row| RecordRow::try_from(row))
                     .optional()
                     .map_err(Into::into)
             })
@@ -577,7 +582,7 @@ impl MetadataStorage for SqliteStorage {
             .write(move |conn| {
                 let Some(record) = conn
                     .prepare_cached(SELECT_RECORD_SQL)?
-                    .query_row((&id,), |row| RecordRow::read(row, 0))
+                    .query_row((&id,), |row| RecordRow::try_from(row))
                     .optional()?
                 else {
                     return Ok(None);
@@ -619,8 +624,7 @@ impl MetadataStorage for SqliteStorage {
                     .prepare_cached(
                         "SELECT id, bundle, status_code, status_param1, status_param2, status_param3 FROM bundles WHERE id IN rarray(?1) AND bundle IS NOT NULL ORDER BY id",
                     )?
-                    .query_map([&page], |row| RecordRow::read(row, 0))?
-                    .map(|record| Ok(record?.decode()?))
+                    .query_and_then([&page], |row| Ok(RecordRow::try_from(row)?.decode()?))?
                     .collect::<storage::Result<Vec<_>>>()?;
 
                 conn.prepare_cached(
@@ -715,7 +719,7 @@ impl MetadataStorage for SqliteStorage {
                     let (expiry, id) = page_cursor.unwrap_or_default();
                     conn.prepare_cached(POLL_EXPIRY_SQL)?
                         .query_map((expiry, id, PAGE_SIZE as i64, new_code), |row| {
-                            Ok((row.get::<_, String>(0)?, RecordRow::read(row, 1)?))
+                            Ok((row.get::<_, String>("expiry")?, RecordRow::try_from(row)?))
                         })?
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(Into::into)
@@ -913,6 +917,16 @@ mod tests {
     };
     use crate::{Error, MigrationError};
 
+    // A sink whose consumer has disconnected: every send fails.
+    struct DisconnectedSink;
+
+    #[hardy_bpa::async_trait]
+    impl Sender<Bundle> for DisconnectedSink {
+        async fn send(&self, item: Bundle) -> Result<(), SendError<Bundle>> {
+            Err(SendError(item))
+        }
+    }
+
     struct VecSink<T>(std::sync::Mutex<Vec<T>>);
 
     impl<T> VecSink<T> {
@@ -941,10 +955,9 @@ mod tests {
             .build(CreationTimestamp::now())
             .unwrap();
 
-        // The storage tests below only read `bundle.id()`, so we
-        // skip the parse round-trip and use Builder's structural output
-        // directly. (Editor-touching tests still need to re-parse for
-        // wire-aligned block numbers.)
+        // The tests read only `bundle.id()`, so the builder's output is used
+        // without the parse round-trip; a test that edits blocks must
+        // re-parse to get wire-aligned block numbers.
         Bundle {
             bpv7: raw,
             metadata: BundleMetadata::originated(),
@@ -2054,18 +2067,9 @@ mod tests {
             SqliteStorage::new(Some(dir.path().to_path_buf()), Some("test.db".into()), true)
                 .unwrap();
 
-        // A consumer that has gone: the poll queues every waiting record,
-        // claims the first page, and stops at its first send.
-        struct Gone;
-        #[hardy_bpa::async_trait]
-        impl Sender<Bundle> for Gone {
-            async fn send(&self, item: Bundle) -> Result<(), SendError<Bundle>> {
-                Err(SendError(item))
-            }
-        }
-
-        // Received a second apart, so the queue's `received_at` order is
-        // fixed: two pages, then the last bundle.
+        // The poll queues every waiting record, claims the first page, and
+        // stops at its first send. Received a second apart, so the queue's
+        // `received_at` order is fixed: two pages, then the last bundle.
         let start = OffsetDateTime::now_utc();
         let waiting: Vec<_> = (0..2 * PAGE_SIZE as u64 + 1)
             .map(|n| {
@@ -2081,7 +2085,9 @@ mod tests {
         for bundle in &waiting {
             assert!(storage.insert(bundle).await.unwrap());
         }
-        within_timeout(storage.poll_waiting(&Gone)).await.unwrap();
+        within_timeout(storage.poll_waiting(&DisconnectedSink))
+            .await
+            .unwrap();
         let queued: i64 = Connection::open(dir.path().join("test.db"))
             .unwrap()
             .query_row("SELECT count(*) FROM waiting_queue", [], |row| row.get(0))

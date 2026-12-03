@@ -71,7 +71,7 @@ All 17 pass. No failures or skips.
 | `a_failing_cycle_is_retried_until_the_policy_gives_up` | SQL-23 | The checkpoint thread retries a failing cycle, then returns the failure |
 | `a_failed_checkpoint_aborts_the_process` | SQL-23 | A checkpoint that keeps failing aborts the process |
 | `a_recoverable_failure_is_retried_until_it_clears` | SQL-24 | A failure that may clear is retried until it does |
-| `a_failure_that_outlasts_the_budget_stands` | SQL-24 | The failure stands once the budget is spent |
+| `a_failure_that_outlasts_max_elapsed_time_stands` | SQL-24 | The failure stands once the maximum elapsed time is spent |
 | `an_unrecoverable_failure_is_not_retried` | SQL-24 | A failure that will not clear runs once |
 | `a_failed_sync_is_unrecoverable` | SQL-24 | Which failures may clear |
 | `a_batch_that_fails_until_the_failure_clears_runs_again` | SQL-24 | The batch runs again; each write takes effect once |
