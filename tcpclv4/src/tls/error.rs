@@ -2,9 +2,9 @@
 //! directory names it, so certificate problems stay attributable to the
 //! exact path that caused them.
 
-use std::path::PathBuf;
+use std::{io, path::PathBuf};
 
-use rustls::pki_types::pem;
+use rustls::{pki_types::pem, server::VerifierBuilderError};
 use thiserror::Error;
 
 /// Shorthand for results whose error is [`enum@Error`].
@@ -51,7 +51,7 @@ pub enum Error {
     BuildClientVerifier {
         path: PathBuf,
         #[source]
-        source: rustls::server::VerifierBuilderError,
+        source: VerifierBuilderError,
     },
 
     /// No trust anchor was chained before building.
@@ -75,7 +75,7 @@ pub enum Error {
     ReadCaCerts {
         path: PathBuf,
         #[source]
-        source: std::io::Error,
+        source: io::Error,
     },
 
     /// The trust store rejected a parsed CA certificate.

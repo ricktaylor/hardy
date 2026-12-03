@@ -84,10 +84,14 @@ mod tests {
     //! does the listener request and verify dialers' certificates, per
     //! policy.
 
-    use std::path::{Path, PathBuf};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
 
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
     use rustls::pki_types::ServerName;
+    use tokio::io::duplex;
 
     use super::{ClientAuth, Tls};
 
@@ -110,8 +114,8 @@ mod tests {
             let ca = params.self_signed(&ca_key).unwrap();
 
             let ca_dir = dir.path().join(format!("{name}-ca"));
-            std::fs::create_dir(&ca_dir).unwrap();
-            std::fs::write(ca_dir.join("ca.pem"), ca.pem()).unwrap();
+            fs::create_dir(&ca_dir).unwrap();
+            fs::write(ca_dir.join("ca.pem"), ca.pem()).unwrap();
 
             Self {
                 dir,
@@ -131,8 +135,8 @@ mod tests {
 
             let cert_path = self.dir.path().join(format!("{name}.crt"));
             let key_path = self.dir.path().join(format!("{name}.key"));
-            std::fs::write(&cert_path, cert.pem()).unwrap();
-            std::fs::write(&key_path, key.serialize_pem()).unwrap();
+            fs::write(&cert_path, cert.pem()).unwrap();
+            fs::write(&key_path, key.serialize_pem()).unwrap();
             (cert_path, key_path)
         }
     }
@@ -142,7 +146,7 @@ mod tests {
     // completed the handshake, an `Err` from either (a refused client
     // certificate, an untrusted server) fails it.
     async fn handshakes(server: &Tls, client: &Tls) -> Result<(), String> {
-        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (client_io, server_io) = duplex(16 * 1024);
         let acceptor = server.acceptor().expect("server material has an identity");
         let connector = client.connector();
         let server_name = ServerName::try_from(SERVER_NAME).unwrap();

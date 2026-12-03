@@ -1,9 +1,35 @@
-use std::collections::VecDeque;
+use core::time::Duration;
+use std::{
+    collections::VecDeque,
+    io::{self, ErrorKind},
+    sync::Arc,
+};
 
-use futures::StreamExt;
-use tokio_util::bytes::{Bytes, BytesMut};
+use futures::{Stream, StreamExt as _};
+use hardy_bpa::cla::{Acceptance, ClaAddress, Sink, TransferOutcome};
+use hardy_bpv7::eid::NodeId;
+use tokio::{
+    spawn,
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
+    time::timeout,
+};
+use tokio_util::{
+    bytes::{Bytes, BytesMut},
+    sync::CancellationToken,
+};
+use trace_err::*;
+#[cfg(feature = "instrument")]
+use tracing::{Instrument, Span, instrument};
+use tracing::{debug, error, warn};
 
-use super::*;
+use crate::{
+    codec::{
+        self, Message, MessageRejectMessage, MessageRejectionReasonCode, MessageType,
+        SessionTermMessage, SessionTermReasonCode, TransferAckMessage, TransferRefuseMessage,
+        TransferRefuseReasonCode, TransferSegmentMessage, TransferSegmentMessageFlags,
+    },
+    writer::{SendError, WriterHandle},
+};
 
 // Number of queued ingest items (acknowledgments and completed bundles)
 // before the session reader stops draining the socket, applying TCP
@@ -47,12 +73,12 @@ pub enum Error {
     /// The peer sent SESS_TERM. Teardown completes in-flight transfers and
     /// replies per RFC 9174 Section 6.1.
     #[error("peer has started to end the session: {0:?}")]
-    PeerTerminated(codec::SessionTermMessage),
+    PeerTerminated(SessionTermMessage),
 
     /// This side is ending the session. Teardown sends SESS_TERM with the
     /// carried reason and drains the peer's remaining messages.
     #[error("shutdown connection: {0:?}")]
-    LocalShutdown(codec::SessionTermReasonCode),
+    LocalShutdown(SessionTermReasonCode),
 
     /// The writer task has already closed (transport write failure seen
     /// there first, or cancellation). Teardown skips the SESS_TERM
@@ -69,7 +95,7 @@ pub enum Error {
     /// Transport I/O failed. An `UnexpectedEof` is a peer that vanished
     /// without a TLS close_notify: handled as a hangup.
     #[error("transport I/O failed: {0}")]
-    Io(#[from] std::io::Error),
+    Io(#[from] io::Error),
 
     /// The peer sent bytes that do not decode as TCPCLv4. The transport is
     /// alive, the dialect is not: teardown sends SESS_TERM (Unknown).
@@ -86,7 +112,7 @@ impl Error {
             Error::WriterClosed => "writer_closed".to_string(),
             Error::IngestStopped => "ingest_stopped".to_string(),
             Error::PeerHangup => "hangup".to_string(),
-            Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => "hangup".to_string(),
+            Error::Io(e) if e.kind() == ErrorKind::UnexpectedEof => "hangup".to_string(),
             Error::Io(_) => "io_error".to_string(),
             Error::Codec(_) => "codec_error".to_string(),
             Error::PeerTimeout => "peer_timeout".to_string(),
@@ -105,11 +131,11 @@ impl From<codec::Error> for Error {
     }
 }
 
-impl From<writer::SendError<codec::Error>> for Error {
-    fn from(e: writer::SendError<codec::Error>) -> Self {
+impl From<SendError<codec::Error>> for Error {
+    fn from(e: SendError<codec::Error>) -> Self {
         match e {
-            writer::SendError::Closed => Error::WriterClosed,
-            writer::SendError::Transport(e) => e.into(),
+            SendError::Closed => Error::WriterClosed,
+            SendError::Transport(e) => e.into(),
         }
     }
 }
@@ -120,7 +146,7 @@ impl From<writer::SendError<codec::Error>> for Error {
 // queue of these is the acknowledgment matcher: acks must arrive in
 // exactly this order.
 struct XferAck {
-    flags: codec::TransferSegmentMessageFlags,
+    flags: TransferSegmentMessageFlags,
     transfer_id: u64,
     acknowledged_length: usize,
 }
@@ -128,7 +154,7 @@ struct XferAck {
 // Outcome of processing a peer message while a transfer is being sent.
 enum SendState {
     Continue,
-    Refused(codec::TransferRefuseReasonCode),
+    Refused(TransferRefuseReasonCode),
 }
 
 // Every XFER_ACK emitted flows through this queue, not just final ones:
@@ -138,15 +164,15 @@ enum SendState {
 // acknowledgments.
 pub enum Ingest {
     // Acknowledge a non-final segment.
-    Ack(codec::TransferAckMessage),
+    Ack(TransferAckMessage),
     // Dispatch a completed bundle to the BPA, then acknowledge its final
     // segment. The final acknowledgment transfers responsibility for the
     // bundle to this node — the peer deletes its copy on receipt — so it is
     // only sent once dispatch has completed.
     Dispatch {
-        bundle: hardy_bpa::Bytes,
-        ack: codec::TransferAckMessage,
-        _permit: tokio::sync::OwnedSemaphorePermit,
+        bundle: Bytes,
+        ack: TransferAckMessage,
+        _permit: OwnedSemaphorePermit,
     },
 }
 
@@ -167,12 +193,12 @@ pub enum Ingest {
 // acknowledged: the peer retains responsibility for the bundle and will
 // retransmit.
 async fn run_ingest(
-    mut queue: tokio::sync::mpsc::Receiver<Ingest>,
-    sink: Arc<dyn hardy_bpa::cla::Sink>,
-    peer_node: Option<hardy_bpv7::eid::NodeId>,
-    peer_addr: Option<hardy_bpa::cla::ClaAddress>,
-    writer: writer::WriterHandle<codec::Error>,
-    cancel_token: tokio_util::sync::CancellationToken,
+    mut queue: mpsc::Receiver<Ingest>,
+    sink: Arc<dyn Sink>,
+    peer_node: Option<NodeId>,
+    peer_addr: Option<ClaAddress>,
+    writer: WriterHandle<codec::Error>,
+    cancel_token: CancellationToken,
 ) {
     while let Some(item) = queue.recv().await {
         let ack = match item {
@@ -191,23 +217,21 @@ async fn run_ingest(
                     .dispatch(peer_node.as_ref(), peer_addr.as_ref(), &mut bundle)
                     .await
                 {
-                    Ok(hardy_bpa::cla::Acceptance::Accepted) => {
+                    Ok(Acceptance::Accepted) => {
                         metrics::counter!("tcpclv4.transfers.received").increment(1);
                         ack
                     }
-                    Ok(hardy_bpa::cla::Acceptance::Refused) => {
+                    Ok(Acceptance::Refused) => {
                         // Withhold the final ack and refuse the transfer
                         // instead; the peer retains responsibility for the
                         // bundle.
                         debug!("BPA refused bundle acceptance, refusing transfer");
                         metrics::counter!("tcpclv4.transfers.dispatch_refused").increment(1);
                         if !writer
-                            .feed(codec::Message::TransferRefuse(
-                                codec::TransferRefuseMessage {
-                                    transfer_id: ack.transfer_id,
-                                    reason_code: codec::TransferRefuseReasonCode::NotAcceptable,
-                                },
-                            ))
+                            .feed(Message::TransferRefuse(TransferRefuseMessage {
+                                transfer_id: ack.transfer_id,
+                                reason_code: TransferRefuseReasonCode::NotAcceptable,
+                            }))
                             .await
                         {
                             debug!("Writer closed, stopping ingest");
@@ -225,7 +249,7 @@ async fn run_ingest(
             }
         };
 
-        if !writer.feed(codec::Message::TransferAck(ack)).await {
+        if !writer.feed(Message::TransferAck(ack)).await {
             debug!("Writer closed, stopping ingest");
             cancel_token.cancel();
             return;
@@ -236,22 +260,17 @@ async fn run_ingest(
 /// Keepalives are filtered out, and a peer silent for twice the keepalive
 /// interval times out. A free function so a caller can select over it while
 /// holding borrows of other [`Session`] fields (e.g. the writer).
-async fn next_msg<R>(
-    reader: &mut R,
-    keepalive_interval: Option<tokio::time::Duration>,
-) -> Result<codec::Message, Error>
+async fn next_msg<R>(reader: &mut R, keepalive_interval: Option<Duration>) -> Result<Message, Error>
 where
-    R: futures::Stream<Item = Result<codec::Message, codec::Error>> + core::marker::Unpin,
+    R: Stream<Item = Result<Message, codec::Error>> + Unpin,
 {
     loop {
         let msg = if let Some(keepalive_interval) = keepalive_interval {
-            match tokio::time::timeout(keepalive_interval.saturating_mul(2), reader.next()).await {
+            match timeout(keepalive_interval.saturating_mul(2), reader.next()).await {
                 Err(_) => {
-                    return Err(Error::LocalShutdown(
-                        codec::SessionTermReasonCode::IdleTimeout,
-                    ));
+                    return Err(Error::LocalShutdown(SessionTermReasonCode::IdleTimeout));
                 }
-                Ok(Some(Ok(codec::Message::Keepalive))) => continue,
+                Ok(Some(Ok(Message::Keepalive))) => continue,
                 Ok(msg) => msg,
             }
         } else {
@@ -273,56 +292,50 @@ where
 // keepalives and acknowledgment processing continue while the BPA is busy.
 pub struct Session<R>
 where
-    R: futures::Stream<Item = Result<codec::Message, codec::Error>> + core::marker::Unpin,
+    R: Stream<Item = Result<Message, codec::Error>> + Unpin,
 {
     reader: R,
-    writer: writer::WriterHandle<codec::Error>,
-    sink: Arc<dyn hardy_bpa::cla::Sink>,
-    peer_node: Option<hardy_bpv7::eid::NodeId>,
-    peer_addr: Option<hardy_bpa::cla::ClaAddress>,
-    keepalive_interval: Option<tokio::time::Duration>,
+    writer: WriterHandle<codec::Error>,
+    sink: Arc<dyn Sink>,
+    peer_node: Option<NodeId>,
+    peer_addr: Option<ClaAddress>,
+    keepalive_interval: Option<Duration>,
     segment_mtu: usize,
     transfer_mru: usize,
-    from_sink: tokio::sync::mpsc::Receiver<(
-        hardy_bpa::Bytes,
-        tokio::sync::oneshot::Sender<hardy_bpa::cla::TransferOutcome>,
-    )>,
+    from_sink: mpsc::Receiver<(Bytes, oneshot::Sender<TransferOutcome>)>,
     transfer_id: u64,
     acks: VecDeque<XferAck>,
     ingress_bundle: Option<BytesMut>,
     // Transfer id whose remaining segments are being swallowed after an
     // XFER_REFUSE (over-MRU)
     refusing: Option<u64>,
-    ingest_tx: tokio::sync::mpsc::Sender<Ingest>,
+    ingest_tx: mpsc::Sender<Ingest>,
     // The CLA-wide token, distinct from this session's child token below: the
     // graceful-teardown skip must only trigger on CLA shutdown, not when the
     // ingest task cancelled just this session
-    cla_cancel_token: tokio_util::sync::CancellationToken,
-    dispatch_permits: Arc<tokio::sync::Semaphore>,
-    cancel_token: tokio_util::sync::CancellationToken,
+    cla_cancel_token: CancellationToken,
+    dispatch_permits: Arc<Semaphore>,
+    cancel_token: CancellationToken,
 }
 
 impl<R> Session<R>
 where
-    R: futures::Stream<Item = Result<codec::Message, codec::Error>> + core::marker::Unpin,
+    R: Stream<Item = Result<Message, codec::Error>> + Unpin,
 {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         reader: R,
-        writer: writer::WriterHandle<codec::Error>,
-        sink: Arc<dyn hardy_bpa::cla::Sink>,
-        peer_node: Option<hardy_bpv7::eid::NodeId>,
-        peer_addr: Option<hardy_bpa::cla::ClaAddress>,
-        keepalive_interval: Option<tokio::time::Duration>,
+        writer: WriterHandle<codec::Error>,
+        sink: Arc<dyn Sink>,
+        peer_node: Option<NodeId>,
+        peer_addr: Option<ClaAddress>,
+        keepalive_interval: Option<Duration>,
         segment_mtu: usize,
         transfer_mru: usize,
-        from_sink: tokio::sync::mpsc::Receiver<(
-            hardy_bpa::Bytes,
-            tokio::sync::oneshot::Sender<hardy_bpa::cla::TransferOutcome>,
-        )>,
-        cancel_token: tokio_util::sync::CancellationToken,
-    ) -> (Self, tokio::sync::mpsc::Receiver<Ingest>) {
-        let (ingest_tx, ingest_rx) = tokio::sync::mpsc::channel(INGEST_QUEUE_DEPTH);
+        from_sink: mpsc::Receiver<(Bytes, oneshot::Sender<TransferOutcome>)>,
+        cancel_token: CancellationToken,
+    ) -> (Self, mpsc::Receiver<Ingest>) {
+        let (ingest_tx, ingest_rx) = mpsc::channel(INGEST_QUEUE_DEPTH);
         // Each session gets its own child token: the ingest task cancels it
         // to terminate just this session on failure, while CLA-wide
         // cancellation still propagates down from the parent.
@@ -345,9 +358,7 @@ where
                 refusing: None,
                 ingest_tx,
                 cla_cancel_token,
-                dispatch_permits: Arc::new(tokio::sync::Semaphore::new(
-                    INGEST_MAX_PENDING_DISPATCH,
-                )),
+                dispatch_permits: Arc::new(Semaphore::new(INGEST_MAX_PENDING_DISPATCH)),
                 cancel_token,
             },
             ingest_rx,
@@ -356,14 +367,14 @@ where
 
     async fn reject_msg(
         &mut self,
-        reason_code: codec::MessageRejectionReasonCode,
+        reason_code: MessageRejectionReasonCode,
         rejected_message: u8,
     ) -> Result<(), Error> {
         // WriterHandle::send's SendError (closed or transport failure)
         // converts into the session outcome, so `?` cannot silently skip
         // the closed case
         self.writer
-            .send(codec::Message::Reject(codec::MessageRejectMessage {
+            .send(Message::Reject(MessageRejectMessage {
                 reason_code,
                 rejected_message,
             }))
@@ -371,16 +382,16 @@ where
         Ok(())
     }
 
-    async fn unexpected_msg(&mut self, rejected_message: codec::MessageType) -> Result<(), Error> {
+    async fn unexpected_msg(&mut self, rejected_message: MessageType) -> Result<(), Error> {
         self.reject_msg(
-            codec::MessageRejectionReasonCode::Unexpected,
+            MessageRejectionReasonCode::Unexpected,
             rejected_message as u8,
         )
         .await
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
-    async fn on_transfer(&mut self, msg: codec::TransferSegmentMessage) -> Result<(), Error> {
+    async fn on_transfer(&mut self, msg: TransferSegmentMessage) -> Result<(), Error> {
         if msg.message_flags.start {
             self.refusing = None;
             if self.ingress_bundle.take().is_some() {
@@ -391,7 +402,7 @@ where
                 // than rejected one by one.
                 self.refusing = (!msg.message_flags.end).then_some(msg.transfer_id);
                 debug!("Out of order segment received");
-                return self.unexpected_msg(codec::MessageType::XFER_SEGMENT).await;
+                return self.unexpected_msg(MessageType::XFER_SEGMENT).await;
             }
             self.ingress_bundle = Some(BytesMut::with_capacity(msg.data.len()));
         } else if self.refusing == Some(msg.transfer_id) {
@@ -404,7 +415,7 @@ where
 
         let Some(bundle) = &mut self.ingress_bundle else {
             debug!("Unexpected segment received");
-            return self.unexpected_msg(codec::MessageType::XFER_SEGMENT).await;
+            return self.unexpected_msg(MessageType::XFER_SEGMENT).await;
         };
 
         if msg.data.len() + bundle.len() > self.transfer_mru {
@@ -416,12 +427,10 @@ where
 
             debug!("Segment received beyond the negotiated MRU");
             self.writer
-                .send(codec::Message::TransferRefuse(
-                    codec::TransferRefuseMessage {
-                        transfer_id: msg.transfer_id,
-                        reason_code: codec::TransferRefuseReasonCode::NotAcceptable,
-                    },
-                ))
+                .send(Message::TransferRefuse(TransferRefuseMessage {
+                    transfer_id: msg.transfer_id,
+                    reason_code: TransferRefuseReasonCode::NotAcceptable,
+                }))
                 .await?;
             return Ok(());
         }
@@ -439,7 +448,7 @@ where
         // acknowledgments in segment-arrival order while dispatching
         // completed bundles off the reader path.
         let end = msg.message_flags.end;
-        let ack = codec::TransferAckMessage {
+        let ack = TransferAckMessage {
             transfer_id: msg.transfer_id,
             message_flags: msg.message_flags,
             acknowledged_length,
@@ -475,17 +484,17 @@ where
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
-    async fn on_peer_msg_while_sending(&mut self, msg: codec::Message) -> Result<SendState, Error> {
+    async fn on_peer_msg_while_sending(&mut self, msg: Message) -> Result<SendState, Error> {
         match msg {
-            codec::Message::SessionTerm(msg) => {
+            Message::SessionTerm(msg) => {
                 debug!("Peer has started to end the session: {msg:?}");
                 Err(Error::PeerTerminated(msg))
             }
-            codec::Message::TransferSegment(msg) => {
+            Message::TransferSegment(msg) => {
                 self.on_transfer(msg).await?;
                 Ok(SendState::Continue)
             }
-            codec::Message::TransferAck(msg) => {
+            Message::TransferAck(msg) => {
                 if let Some(ack) = self.acks.pop_front() {
                     if ack.transfer_id != msg.transfer_id {
                         debug!(
@@ -510,14 +519,14 @@ where
                 }
 
                 self.reject_msg(
-                    codec::MessageRejectionReasonCode::Unexpected,
-                    codec::MessageType::XFER_ACK as u8,
+                    MessageRejectionReasonCode::Unexpected,
+                    MessageType::XFER_ACK as u8,
                 )
                 .await?;
 
-                Err(Error::LocalShutdown(codec::SessionTermReasonCode::Unknown))
+                Err(Error::LocalShutdown(SessionTermReasonCode::Unknown))
             }
-            codec::Message::TransferRefuse(msg) => {
+            Message::TransferRefuse(msg) => {
                 if let Some(ack) = self.acks.front() {
                     if ack.transfer_id == msg.transfer_id {
                         // RFC 9174 Section 5.2.4: a refusing peer refuses the
@@ -526,15 +535,15 @@ where
                         self.acks.retain(|a| a.transfer_id != msg.transfer_id);
 
                         metrics::counter!("tcpclv4.transfers.refused", "reason" => match msg.reason_code {
-                            codec::TransferRefuseReasonCode::Unknown => "unknown",
-                            codec::TransferRefuseReasonCode::Completed => "completed",
-                            codec::TransferRefuseReasonCode::NoResources => "no_resources",
-                            codec::TransferRefuseReasonCode::Retransmit => "retransmit",
-                            codec::TransferRefuseReasonCode::NotAcceptable => "not_acceptable",
-                            codec::TransferRefuseReasonCode::ExtensionFailure => "extension_failure",
-                            codec::TransferRefuseReasonCode::SessionTerminating => "session_terminating",
-                            codec::TransferRefuseReasonCode::Unassigned(_) => "unassigned",
-                            codec::TransferRefuseReasonCode::Private(_) => "private",
+                            TransferRefuseReasonCode::Unknown => "unknown",
+                            TransferRefuseReasonCode::Completed => "completed",
+                            TransferRefuseReasonCode::NoResources => "no_resources",
+                            TransferRefuseReasonCode::Retransmit => "retransmit",
+                            TransferRefuseReasonCode::NotAcceptable => "not_acceptable",
+                            TransferRefuseReasonCode::ExtensionFailure => "extension_failure",
+                            TransferRefuseReasonCode::SessionTerminating => "session_terminating",
+                            TransferRefuseReasonCode::Unassigned(_) => "unassigned",
+                            TransferRefuseReasonCode::Private(_) => "private",
                         }).increment(1);
                         return Ok(SendState::Refused(msg.reason_code));
                     }
@@ -547,12 +556,12 @@ where
                 }
 
                 self.reject_msg(
-                    codec::MessageRejectionReasonCode::Unexpected,
-                    codec::MessageType::XFER_REFUSE as u8,
+                    MessageRejectionReasonCode::Unexpected,
+                    MessageType::XFER_REFUSE as u8,
                 )
                 .await?;
 
-                Err(Error::LocalShutdown(codec::SessionTermReasonCode::Unknown))
+                Err(Error::LocalShutdown(SessionTermReasonCode::Unknown))
             }
             msg => {
                 self.unexpected_msg(msg.message_type()).await?;
@@ -566,9 +575,9 @@ where
         &mut self,
         transfer_id: u64,
         cumulative_acknowledged_length: usize,
-        flags: codec::TransferSegmentMessageFlags,
+        flags: TransferSegmentMessageFlags,
         data: Bytes,
-    ) -> Result<Option<codec::TransferRefuseReasonCode>, Error> {
+    ) -> Result<Option<TransferRefuseReasonCode>, Error> {
         self.acks.push_back(XferAck {
             flags: flags.clone(),
             transfer_id,
@@ -576,14 +585,12 @@ where
         });
 
         let last = flags.end;
-        let mut msg = Some(codec::Message::TransferSegment(
-            codec::TransferSegmentMessage {
-                message_flags: flags,
-                transfer_id,
-                data,
-                ..Default::default()
-            },
-        ));
+        let mut msg = Some(Message::TransferSegment(TransferSegmentMessage {
+            message_flags: flags,
+            transfer_id,
+            data,
+            ..Default::default()
+        }));
 
         // Feed the segment once the writer has room, processing inbound
         // messages while waiting: a full writer must never stop the reader,
@@ -600,7 +607,7 @@ where
                     match r {
                         Err(Error::Codec(codec::Error::InvalidMessageType(rejected_message))) => {
                             self.reject_msg(
-                                codec::MessageRejectionReasonCode::UnknownType,
+                                MessageRejectionReasonCode::UnknownType,
                                 rejected_message,
                             )
                             .await?;
@@ -646,7 +653,7 @@ where
     async fn send_once(
         &mut self,
         mut bundle: Bytes,
-    ) -> Result<Option<codec::TransferRefuseReasonCode>, Error> {
+    ) -> Result<Option<TransferRefuseReasonCode>, Error> {
         // RFC 9174 Section 5.2.1: every segment of a transfer carries the
         // same Transfer ID.
         let transfer_id = self.transfer_id;
@@ -662,7 +669,7 @@ where
                 .send_segment(
                     transfer_id,
                     cumulative_acknowledged_length,
-                    codec::TransferSegmentMessageFlags {
+                    TransferSegmentMessageFlags {
                         start,
                         end: false,
                         ..Default::default()
@@ -682,7 +689,7 @@ where
         self.send_segment(
             transfer_id,
             cumulative_acknowledged_length,
-            codec::TransferSegmentMessageFlags {
+            TransferSegmentMessageFlags {
                 start,
                 end: true,
                 ..Default::default()
@@ -701,41 +708,41 @@ where
     async fn forward_to_peer(
         &mut self,
         bundle: Bytes,
-        result: tokio::sync::oneshot::Sender<hardy_bpa::cla::TransferOutcome>,
+        result: oneshot::Sender<TransferOutcome>,
     ) -> Result<(), Error> {
         // A Transfer ID must be allocated without rollover (RFC 9174
         // Section 5.2.1).
         if self.transfer_id == u64::MAX {
             debug!("Out of Transfer Ids, closing session");
             return Err(Error::LocalShutdown(
-                codec::SessionTermReasonCode::ResourceExhaustion,
+                SessionTermReasonCode::ResourceExhaustion,
             ));
         }
 
         loop {
             match self.send_once(bundle.clone()).await? {
-                None | Some(codec::TransferRefuseReasonCode::Completed) => {
+                None | Some(TransferRefuseReasonCode::Completed) => {
                     metrics::counter!("tcpclv4.transfers.sent").increment(1);
-                    _ = result.send(hardy_bpa::cla::TransferOutcome::Completed);
+                    _ = result.send(TransferOutcome::Completed);
                     return Ok(());
                 }
-                Some(codec::TransferRefuseReasonCode::Retransmit) => {
+                Some(TransferRefuseReasonCode::Retransmit) => {
                     continue;
                 }
-                Some(codec::TransferRefuseReasonCode::NoResources) => {
+                Some(TransferRefuseReasonCode::NoResources) => {
                     return Err(Error::LocalShutdown(
-                        codec::SessionTermReasonCode::ResourceExhaustion,
+                        SessionTermReasonCode::ResourceExhaustion,
                     ));
                 }
                 _ => {
-                    return Err(Error::LocalShutdown(codec::SessionTermReasonCode::Unknown));
+                    return Err(Error::LocalShutdown(SessionTermReasonCode::Unknown));
                 }
             }
         }
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
-    async fn shutdown(&mut self, reason_code: codec::SessionTermReasonCode) {
+    async fn shutdown(&mut self, reason_code: SessionTermReasonCode) {
         // Closing the sink queue stops further transfers.
         self.from_sink.close();
 
@@ -746,17 +753,12 @@ where
             return;
         }
 
-        let msg = codec::SessionTermMessage {
+        let msg = SessionTermMessage {
             reason_code,
             ..Default::default()
         };
 
-        if self
-            .writer
-            .send(codec::Message::SessionTerm(msg))
-            .await
-            .is_ok()
-        {
+        if self.writer.send(Message::SessionTerm(msg)).await.is_ok() {
             let cancel_token = self.cancel_token.clone();
             loop {
                 tokio::select! {
@@ -765,7 +767,7 @@ where
                     }
                     result = self.recv_from_peer() => {
                         if match result {
-                            Ok(codec::Message::SessionTerm(msg)) => {
+                            Ok(Message::SessionTerm(msg)) => {
                                 // A non-reply here is a crossing termination:
                                 // the peer sent its own SESS_TERM before
                                 // seeing ours. RFC 9174 Section 6.1: an
@@ -775,7 +777,7 @@ where
                                 let _ = msg;
                                 break;
                             }
-                            Ok(codec::Message::TransferSegment(msg)) => self.on_transfer(msg).await,
+                            Ok(Message::TransferSegment(msg)) => self.on_transfer(msg).await,
                             Ok(msg) => self.unexpected_msg(msg.message_type()).await,
                             Err(e) => Err(e),
                         }
@@ -790,7 +792,7 @@ where
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
-    async fn on_terminate(&mut self, mut msg: codec::SessionTermMessage) {
+    async fn on_terminate(&mut self, mut msg: SessionTermMessage) {
         self.from_sink.close();
 
         // RFC 9174 Section 6.1: no new outgoing transfers once the session
@@ -799,26 +801,18 @@ where
         while self.from_sink.recv().await.is_some() {}
 
         msg.message_flags.reply = true;
-        if self
-            .writer
-            .send(codec::Message::SessionTerm(msg))
-            .await
-            .is_ok()
-        {
+        if self.writer.send(Message::SessionTerm(msg)).await.is_ok() {
             while !self.acks.is_empty() {
                 if match self.recv_from_peer().await {
-                    Ok(codec::Message::TransferSegment(msg)) => {
+                    Ok(Message::TransferSegment(msg)) => {
                         if msg.message_flags.start {
                             // Peer has started a new transfer in the 'Ending' state
                             if self
                                 .writer
-                                .send(codec::Message::TransferRefuse(
-                                    codec::TransferRefuseMessage {
-                                        transfer_id: msg.transfer_id,
-                                        reason_code:
-                                            codec::TransferRefuseReasonCode::SessionTerminating,
-                                    },
-                                ))
+                                .send(Message::TransferRefuse(TransferRefuseMessage {
+                                    transfer_id: msg.transfer_id,
+                                    reason_code: TransferRefuseReasonCode::SessionTerminating,
+                                }))
                                 .await
                                 .is_ok()
                             {
@@ -841,15 +835,12 @@ where
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
-    async fn recv_from_peer(&mut self) -> Result<codec::Message, Error> {
+    async fn recv_from_peer(&mut self) -> Result<Message, Error> {
         loop {
             match next_msg(&mut self.reader, self.keepalive_interval).await {
                 Err(Error::Codec(codec::Error::InvalidMessageType(rejected_message))) => {
-                    self.reject_msg(
-                        codec::MessageRejectionReasonCode::UnknownType,
-                        rejected_message,
-                    )
-                    .await?;
+                    self.reject_msg(MessageRejectionReasonCode::UnknownType, rejected_message)
+                        .await?;
                 }
                 r => return r,
             }
@@ -857,7 +848,7 @@ where
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
-    pub async fn run(mut self, ingest_rx: tokio::sync::mpsc::Receiver<Ingest>) {
+    pub async fn run(mut self, ingest_rx: mpsc::Receiver<Ingest>) {
         // Dispatch to the BPA is delegated to the ingest task so the reader
         // below never blocks on the BPA: see run_ingest
         let ingest = run_ingest(
@@ -871,12 +862,12 @@ where
         #[cfg(feature = "instrument")]
         let ingest = {
             let span = tracing::trace_span!(parent: None, "session_ingest");
-            span.follows_from(tracing::Span::current());
-            tracing::Instrument::instrument(ingest, span)
+            span.follows_from(Span::current());
+            Instrument::instrument(ingest, span)
         };
         // Spawned directly (not in a TaskPool) - the session owns the ingest
         // task's lifecycle via the queue and joins it before closing
-        let ingest = tokio::spawn(ingest);
+        let ingest = spawn(ingest);
 
         let cancel_token = self.cancel_token.clone();
         let e = loop {
@@ -886,7 +877,7 @@ where
             let msg = tokio::select! {
                 _ = cancel_token.cancelled() => {
                     if self.cla_cancel_token.is_cancelled() {
-                        Err(Error::LocalShutdown(codec::SessionTermReasonCode::Unknown))
+                        Err(Error::LocalShutdown(SessionTermReasonCode::Unknown))
                     } else {
                         // Only the ingest task cancels the session's own token
                         Err(Error::IngestStopped)
@@ -899,14 +890,14 @@ where
                         };
                         Err(e)
                     }
-                    None => Err(Error::LocalShutdown(codec::SessionTermReasonCode::Unknown)),
+                    None => Err(Error::LocalShutdown(SessionTermReasonCode::Unknown)),
                 },
                 r = next_msg(&mut self.reader, self.keepalive_interval) => r,
             };
 
             if let Err(e) = match msg {
-                Ok(codec::Message::TransferSegment(msg)) => self.on_transfer(msg).await,
-                Ok(codec::Message::SessionTerm(msg)) => {
+                Ok(Message::TransferSegment(msg)) => self.on_transfer(msg).await,
+                Ok(Message::SessionTerm(msg)) => {
                     debug!("Peer has started to end the session: {msg:?}");
                     Err(Error::PeerTerminated(msg))
                 }
@@ -915,11 +906,8 @@ where
                     // Reject-and-continue, mirroring recv_from_peer: an
                     // unknown message type must not be fatal only when the
                     // session happens to be idle
-                    self.reject_msg(
-                        codec::MessageRejectionReasonCode::UnknownType,
-                        rejected_message,
-                    )
-                    .await
+                    self.reject_msg(MessageRejectionReasonCode::UnknownType, rejected_message)
+                        .await
                 }
                 Err(e) => Err(e),
             } {
@@ -940,10 +928,10 @@ where
                 debug!("Writer closed, ending session");
             }
             Error::IngestStopped => {
-                self.shutdown(codec::SessionTermReasonCode::ResourceExhaustion)
+                self.shutdown(SessionTermReasonCode::ResourceExhaustion)
                     .await;
             }
-            Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            Error::Io(e) if e.kind() == ErrorKind::UnexpectedEof => {
                 debug!("Peer closed connection (UnexpectedEof), ending session");
             }
             Error::Io(e) => {
@@ -951,7 +939,7 @@ where
             }
             Error::Codec(e) => {
                 debug!("Peer sent invalid data: {e:?}, shutting down session");
-                self.shutdown(codec::SessionTermReasonCode::Unknown).await;
+                self.shutdown(SessionTermReasonCode::Unknown).await;
             }
             Error::PeerHangup => {
                 debug!("Peer hung up, ending session");
@@ -961,7 +949,7 @@ where
                 // with the handshake, but the session loop maps its own
                 // timeouts and cancellation before reaching here
                 debug!("Session failed: {e:?}, shutting down session");
-                self.shutdown(codec::SessionTermReasonCode::Unknown).await;
+                self.shutdown(SessionTermReasonCode::Unknown).await;
             }
         }
 
@@ -981,19 +969,30 @@ where
 
 #[cfg(test)]
 mod tests {
+    use core::mem::take;
     use std::sync::Mutex;
 
+    use futures::stream::{empty, unfold};
+    use hardy_bpa::{
+        async_trait,
+        cla::{self, Segment},
+        stream::{Receiver, concat_stream},
+    };
+    use hardy_bpv7::bundle::Id;
+    use tokio::time::sleep;
+
     use super::*;
+    use crate::writer::WriteCommand;
 
     struct MockSink {
         fail: bool,
         refuse: bool,
-        delay: Option<tokio::time::Duration>,
-        dispatched: Mutex<Vec<hardy_bpa::Bytes>>,
+        delay: Option<Duration>,
+        dispatched: Mutex<Vec<Bytes>>,
     }
 
     impl MockSink {
-        fn new(fail: bool, delay: Option<tokio::time::Duration>) -> Arc<Self> {
+        fn new(fail: bool, delay: Option<Duration>) -> Arc<Self> {
             Arc::new(Self {
                 fail,
                 refuse: false,
@@ -1013,51 +1012,44 @@ mod tests {
         }
     }
 
-    #[hardy_bpa::async_trait]
-    impl hardy_bpa::cla::Sink for MockSink {
+    #[async_trait]
+    impl cla::Sink for MockSink {
         async fn unregister(&self) {}
 
         async fn dispatch(
             &self,
-            _peer_node: Option<&hardy_bpv7::eid::NodeId>,
-            _peer_addr: Option<&hardy_bpa::cla::ClaAddress>,
-            stream: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment>,
-        ) -> hardy_bpa::cla::Result<hardy_bpa::cla::Acceptance> {
-            let Ok(bundle) = hardy_bpa::stream::concat_stream(stream, usize::MAX).await else {
-                return Ok(hardy_bpa::cla::Acceptance::Refused);
+            _peer_node: Option<&NodeId>,
+            _peer_addr: Option<&ClaAddress>,
+            stream: &mut dyn Receiver<Segment>,
+        ) -> cla::Result<Acceptance> {
+            let Ok(bundle) = concat_stream(stream, usize::MAX).await else {
+                return Ok(Acceptance::Refused);
             };
             if let Some(delay) = self.delay {
-                tokio::time::sleep(delay).await;
+                sleep(delay).await;
             }
             if self.fail {
-                return Err(hardy_bpa::cla::Error::Disconnected);
+                return Err(cla::Error::Disconnected);
             }
             if self.refuse {
-                return Ok(hardy_bpa::cla::Acceptance::Refused);
+                return Ok(Acceptance::Refused);
             }
             self.dispatched.lock().unwrap().push(bundle);
-            Ok(hardy_bpa::cla::Acceptance::Accepted)
+            Ok(Acceptance::Accepted)
         }
 
-        async fn add_peer(
-            &self,
-            _cla_addr: hardy_bpa::cla::ClaAddress,
-            _node_ids: &[hardy_bpv7::eid::NodeId],
-        ) -> hardy_bpa::cla::Result<bool> {
+        async fn add_peer(&self, _cla_addr: ClaAddress, _node_ids: &[NodeId]) -> cla::Result<bool> {
             Ok(true)
         }
 
-        async fn remove_peer(
-            &self,
-            _cla_addr: &hardy_bpa::cla::ClaAddress,
-        ) -> hardy_bpa::cla::Result<bool> {
+        async fn remove_peer(&self, _cla_addr: &ClaAddress) -> cla::Result<bool> {
             Ok(true)
         }
         async fn transfer_outcome(
             &self,
-            _bundle_id: &hardy_bpv7::bundle::Id,
-            _outcome: hardy_bpa::cla::TransferOutcome,
-        ) -> hardy_bpa::cla::Result<()> {
+            _bundle_id: &Id,
+            _outcome: TransferOutcome,
+        ) -> cla::Result<()> {
             Ok(())
         }
     }
@@ -1066,11 +1058,11 @@ mod tests {
     // desynchronise the acknowledgment matcher and tear the session down.
     #[tokio::test]
     async fn refuse_clears_all_expectations_for_refused_transfer() {
-        let (writer_tx, _writer_rx) = tokio::sync::mpsc::channel(16);
-        let (_sink_tx, from_sink) = tokio::sync::mpsc::channel(1);
+        let (writer_tx, _writer_rx) = mpsc::channel(16);
+        let (_sink_tx, from_sink) = mpsc::channel(1);
         let (mut session, _ingest_rx) = Session::new(
-            futures::stream::empty::<Result<codec::Message, codec::Error>>(),
-            writer::WriterHandle::new(writer_tx),
+            empty::<Result<Message, codec::Error>>(),
+            WriterHandle::new(writer_tx),
             MockSink::new(false, None),
             None,
             None,
@@ -1078,12 +1070,12 @@ mod tests {
             1024,
             1 << 20,
             from_sink,
-            tokio_util::sync::CancellationToken::new(),
+            CancellationToken::new(),
         );
 
         for (transfer_id, end) in [(7, false), (7, true), (8, false)] {
             session.acks.push_back(XferAck {
-                flags: codec::TransferSegmentMessageFlags {
+                flags: TransferSegmentMessageFlags {
                     start: false,
                     end,
                     ..Default::default()
@@ -1094,18 +1086,16 @@ mod tests {
         }
 
         let r = session
-            .on_peer_msg_while_sending(codec::Message::TransferRefuse(
-                codec::TransferRefuseMessage {
-                    transfer_id: 7,
-                    reason_code: codec::TransferRefuseReasonCode::NotAcceptable,
-                },
-            ))
+            .on_peer_msg_while_sending(Message::TransferRefuse(TransferRefuseMessage {
+                transfer_id: 7,
+                reason_code: TransferRefuseReasonCode::NotAcceptable,
+            }))
             .await
             .expect("a matched refuse must not error");
 
         assert!(matches!(
             r,
-            SendState::Refused(codec::TransferRefuseReasonCode::NotAcceptable)
+            SendState::Refused(TransferRefuseReasonCode::NotAcceptable)
         ));
         assert_eq!(
             session.acks.len(),
@@ -1115,10 +1105,10 @@ mod tests {
         assert_eq!(session.acks[0].transfer_id, 8);
     }
 
-    fn ack(transfer_id: u64, start: bool, end: bool, len: u64) -> codec::TransferAckMessage {
-        codec::TransferAckMessage {
+    fn ack(transfer_id: u64, start: bool, end: bool, len: u64) -> TransferAckMessage {
+        TransferAckMessage {
             transfer_id,
-            message_flags: codec::TransferSegmentMessageFlags {
+            message_flags: TransferSegmentMessageFlags {
                 start,
                 end,
                 ..Default::default()
@@ -1132,26 +1122,26 @@ mod tests {
     // ingest has read every queued message.
     #[tokio::test(start_paused = true)]
     async fn ingest_preserves_ack_order_across_dispatch() {
-        let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel(16);
-        let writer = writer::WriterHandle::<codec::Error>::new(writer_tx);
-        let sink = MockSink::new(false, Some(tokio::time::Duration::from_millis(20)));
-        let permits = Arc::new(tokio::sync::Semaphore::new(INGEST_MAX_PENDING_DISPATCH));
+        let (writer_tx, mut writer_rx) = mpsc::channel(16);
+        let writer = WriterHandle::<codec::Error>::new(writer_tx);
+        let sink = MockSink::new(false, Some(Duration::from_millis(20)));
+        let permits = Arc::new(Semaphore::new(INGEST_MAX_PENDING_DISPATCH));
 
-        let (tx, rx) = tokio::sync::mpsc::channel(INGEST_QUEUE_DEPTH);
-        let task = tokio::spawn(run_ingest(
+        let (tx, rx) = mpsc::channel(INGEST_QUEUE_DEPTH);
+        let task = spawn(run_ingest(
             rx,
             sink.clone(),
             None,
             None,
             writer,
-            tokio_util::sync::CancellationToken::new(),
+            CancellationToken::new(),
         ));
 
         tx.send(Ingest::Ack(ack(0, true, false, 100)))
             .await
             .unwrap();
         tx.send(Ingest::Dispatch {
-            bundle: hardy_bpa::Bytes::from_static(b"bundle-0"),
+            bundle: Bytes::from_static(b"bundle-0"),
             ack: ack(0, false, true, 200),
             _permit: permits.clone().acquire_owned().await.unwrap(),
         })
@@ -1163,8 +1153,8 @@ mod tests {
 
         let mut acks = Vec::new();
         while let Some(cmd) = writer_rx.recv().await {
-            if let writer::WriteCommand::Feed {
-                msg: codec::Message::TransferAck(a),
+            if let WriteCommand::Feed {
+                msg: Message::TransferAck(a),
             } = cmd
             {
                 acks.push(a);
@@ -1186,23 +1176,23 @@ mod tests {
     // The session observes the closed ingest queue as a send error.
     #[tokio::test]
     async fn ingest_stops_unacknowledged_on_dispatch_failure() {
-        let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel(16);
-        let writer = writer::WriterHandle::<codec::Error>::new(writer_tx);
+        let (writer_tx, mut writer_rx) = mpsc::channel(16);
+        let writer = WriterHandle::<codec::Error>::new(writer_tx);
         let sink = MockSink::new(true, None);
-        let permits = Arc::new(tokio::sync::Semaphore::new(INGEST_MAX_PENDING_DISPATCH));
+        let permits = Arc::new(Semaphore::new(INGEST_MAX_PENDING_DISPATCH));
 
-        let (tx, rx) = tokio::sync::mpsc::channel(INGEST_QUEUE_DEPTH);
-        let task = tokio::spawn(run_ingest(
+        let (tx, rx) = mpsc::channel(INGEST_QUEUE_DEPTH);
+        let task = spawn(run_ingest(
             rx,
             sink,
             None,
             None,
             writer,
-            tokio_util::sync::CancellationToken::new(),
+            CancellationToken::new(),
         ));
 
         tx.send(Ingest::Dispatch {
-            bundle: hardy_bpa::Bytes::from_static(b"lost"),
+            bundle: Bytes::from_static(b"lost"),
             ack: ack(0, true, true, 4),
             _permit: permits.clone().acquire_owned().await.unwrap(),
         })
@@ -1220,14 +1210,14 @@ mod tests {
     // over-cap reconnect and retransmit loop.
     #[tokio::test]
     async fn ingest_refusal_withholds_ack_without_teardown() {
-        let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel(16);
-        let writer = writer::WriterHandle::<codec::Error>::new(writer_tx);
+        let (writer_tx, mut writer_rx) = mpsc::channel(16);
+        let writer = WriterHandle::<codec::Error>::new(writer_tx);
         let sink = MockSink::refusing();
-        let permits = Arc::new(tokio::sync::Semaphore::new(INGEST_MAX_PENDING_DISPATCH));
-        let cancel_token = tokio_util::sync::CancellationToken::new();
+        let permits = Arc::new(Semaphore::new(INGEST_MAX_PENDING_DISPATCH));
+        let cancel_token = CancellationToken::new();
 
-        let (tx, rx) = tokio::sync::mpsc::channel(INGEST_QUEUE_DEPTH);
-        let task = tokio::spawn(run_ingest(
+        let (tx, rx) = mpsc::channel(INGEST_QUEUE_DEPTH);
+        let task = spawn(run_ingest(
             rx,
             sink.clone(),
             None,
@@ -1237,7 +1227,7 @@ mod tests {
         ));
 
         tx.send(Ingest::Dispatch {
-            bundle: hardy_bpa::Bytes::from_static(b"over-cap"),
+            bundle: Bytes::from_static(b"over-cap"),
             ack: ack(0, true, true, 8),
             _permit: permits.clone().acquire_owned().await.unwrap(),
         })
@@ -1254,13 +1244,13 @@ mod tests {
 
         let mut msgs = Vec::new();
         while let Some(cmd) = writer_rx.recv().await {
-            if let writer::WriteCommand::Feed { msg } = cmd {
+            if let WriteCommand::Feed { msg } = cmd {
                 msgs.push(msg);
             }
         }
         let [
-            codec::Message::TransferRefuse(refuse),
-            codec::Message::TransferAck(later_ack),
+            Message::TransferRefuse(refuse),
+            Message::TransferAck(later_ack),
         ] = msgs.as_slice()
         else {
             panic!("expected exactly XFER_REFUSE then the later ack, got {msgs:?}");
@@ -1268,7 +1258,7 @@ mod tests {
         assert_eq!(refuse.transfer_id, 0);
         assert!(matches!(
             refuse.reason_code,
-            codec::TransferRefuseReasonCode::NotAcceptable
+            TransferRefuseReasonCode::NotAcceptable
         ));
         assert_eq!(
             (later_ack.transfer_id, later_ack.acknowledged_length),
@@ -1280,14 +1270,13 @@ mod tests {
     // SendError maps to WriterClosed or through the same normalization.
     #[test]
     fn error_conversions_normalize_io() {
-        let e: Error = codec::Error::Io(std::io::Error::other("boom")).into();
+        let e: Error = codec::Error::Io(io::Error::other("boom")).into();
         assert!(matches!(e, Error::Io(_)));
 
-        let e: Error = writer::SendError::<codec::Error>::Closed.into();
+        let e: Error = SendError::<codec::Error>::Closed.into();
         assert!(matches!(e, Error::WriterClosed));
 
-        let e: Error =
-            writer::SendError::Transport(codec::Error::Io(std::io::Error::other("boom"))).into();
+        let e: Error = SendError::Transport(codec::Error::Io(io::Error::other("boom"))).into();
         assert!(matches!(e, Error::Io(_)));
     }
 
@@ -1298,13 +1287,10 @@ mod tests {
         assert_eq!(Error::IngestStopped.reason(), "ingest_stopped");
         assert_eq!(Error::PeerHangup.reason(), "hangup");
         assert_eq!(
-            Error::Io(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)).reason(),
+            Error::Io(io::Error::from(ErrorKind::UnexpectedEof)).reason(),
             "hangup"
         );
-        assert_eq!(
-            Error::Io(std::io::Error::other("boom")).reason(),
-            "io_error"
-        );
+        assert_eq!(Error::Io(io::Error::other("boom")).reason(), "io_error");
         assert_eq!(
             Error::Codec(codec::Error::InvalidMessageType(9)).reason(),
             "codec_error"
@@ -1313,12 +1299,12 @@ mod tests {
 
     #[tokio::test]
     async fn reject_msg_reports_writer_closed() {
-        let (writer_tx, writer_rx) = tokio::sync::mpsc::channel(16);
+        let (writer_tx, writer_rx) = mpsc::channel(16);
         drop(writer_rx);
-        let (_sink_tx, from_sink) = tokio::sync::mpsc::channel(1);
+        let (_sink_tx, from_sink) = mpsc::channel(1);
         let (mut session, _ingest_rx) = Session::new(
-            futures::stream::empty::<Result<codec::Message, codec::Error>>(),
-            writer::WriterHandle::new(writer_tx),
+            empty::<Result<Message, codec::Error>>(),
+            WriterHandle::new(writer_tx),
             MockSink::new(false, None),
             None,
             None,
@@ -1326,12 +1312,12 @@ mod tests {
             1024,
             1 << 20,
             from_sink,
-            tokio_util::sync::CancellationToken::new(),
+            CancellationToken::new(),
         );
 
         assert!(matches!(
             session
-                .reject_msg(codec::MessageRejectionReasonCode::Unexpected, 0)
+                .reject_msg(MessageRejectionReasonCode::Unexpected, 0)
                 .await,
             Err(Error::WriterClosed)
         ));
@@ -1345,17 +1331,17 @@ mod tests {
     // sent. Acks are generated from received segments, never precomputed, so
     // the test cannot drift from the production framing.
     async fn run_send_once(bundle_len: usize, mtu: usize) -> Vec<(usize, bool, bool)> {
-        let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel(16);
-        let (ack_tx, ack_rx) = tokio::sync::mpsc::channel::<codec::Message>(16);
+        let (writer_tx, mut writer_rx) = mpsc::channel(16);
+        let (ack_tx, ack_rx) = mpsc::channel::<Message>(16);
         let segments = Arc::new(Mutex::new(Vec::new()));
 
         let pump_segments = segments.clone();
-        let pump = tokio::spawn(async move {
+        let pump = spawn(async move {
             let mut cumulative = 0u64;
             while let Some(cmd) = writer_rx.recv().await {
                 match cmd {
-                    writer::WriteCommand::Feed {
-                        msg: codec::Message::TransferSegment(seg),
+                    WriteCommand::Feed {
+                        msg: Message::TransferSegment(seg),
                     } => {
                         cumulative += seg.data.len() as u64;
                         pump_segments.lock().unwrap().push((
@@ -1365,7 +1351,7 @@ mod tests {
                         ));
                         let end = seg.message_flags.end;
                         _ = ack_tx
-                            .send(codec::Message::TransferAck(codec::TransferAckMessage {
+                            .send(Message::TransferAck(TransferAckMessage {
                                 transfer_id: seg.transfer_id,
                                 message_flags: seg.message_flags,
                                 acknowledged_length: cumulative,
@@ -1375,20 +1361,20 @@ mod tests {
                             break;
                         }
                     }
-                    writer::WriteCommand::Close => break,
+                    WriteCommand::Close => break,
                     _ => {}
                 }
             }
         });
 
-        let reader = Box::pin(futures::stream::unfold(ack_rx, |mut rx| async move {
+        let reader = Box::pin(unfold(ack_rx, |mut rx| async move {
             rx.recv().await.map(|m| (Ok(m), rx))
         }));
 
-        let (_sink_tx, from_sink) = tokio::sync::mpsc::channel(1);
+        let (_sink_tx, from_sink) = mpsc::channel(1);
         let (mut session, _ingest_rx) = Session::new(
             reader,
-            writer::WriterHandle::new(writer_tx),
+            WriterHandle::new(writer_tx),
             MockSink::new(false, None),
             None,
             None,
@@ -1396,11 +1382,11 @@ mod tests {
             mtu,
             1 << 20,
             from_sink,
-            tokio_util::sync::CancellationToken::new(),
+            CancellationToken::new(),
         );
 
-        let refused = tokio::time::timeout(
-            tokio::time::Duration::from_secs(5),
+        let refused = timeout(
+            Duration::from_secs(5),
             session.send_once(Bytes::from(vec![0u8; bundle_len])),
         )
         .await
@@ -1414,7 +1400,7 @@ mod tests {
 
         drop(session);
         _ = pump.await;
-        core::mem::take(&mut *segments.lock().unwrap())
+        take(&mut *segments.lock().unwrap())
     }
 
     // A bundle at or under the MTU ships as one START+END segment.

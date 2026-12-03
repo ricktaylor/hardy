@@ -1,20 +1,31 @@
-use super::*;
+use core::{fmt::Debug, time::Duration};
 
-use crate::session::Error;
+use futures::{Sink, SinkExt, StreamExt};
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+use tracing::debug;
+#[cfg(feature = "instrument")]
+use tracing::instrument;
+
+use crate::{
+    codec::{
+        self, Message, MessageRejectMessage, MessageRejectionReasonCode, SessionTermMessage,
+        SessionTermReasonCode,
+    },
+    session,
+};
 
 #[cfg_attr(feature = "instrument", instrument(skip(transport, cancel_token)))]
 pub async fn terminate<T>(
     mut transport: T,
-    reason_code: codec::SessionTermReasonCode,
-    reply_timeout: tokio::time::Duration,
-    cancel_token: &tokio_util::sync::CancellationToken,
+    reason_code: SessionTermReasonCode,
+    reply_timeout: Duration,
+    cancel_token: &CancellationToken,
 ) where
-    T: futures::StreamExt<Item = Result<codec::Message, codec::Error>>
-        + futures::SinkExt<codec::Message>
-        + std::marker::Unpin,
-    <T as futures::Sink<codec::Message>>::Error: std::fmt::Debug,
+    T: StreamExt<Item = Result<Message, codec::Error>> + SinkExt<Message> + Unpin,
+    <T as Sink<Message>>::Error: Debug,
 {
-    let msg = codec::SessionTermMessage {
+    let msg = SessionTermMessage {
         reason_code,
         ..Default::default()
     };
@@ -22,7 +33,7 @@ pub async fn terminate<T>(
     expected_reply.message_flags.reply = true;
 
     if transport
-        .send(codec::Message::SessionTerm(msg))
+        .send(Message::SessionTerm(msg))
         .await
         .inspect_err(|e| {
             debug!("Failed to send session terminate message: {e:?}");
@@ -35,13 +46,13 @@ pub async fn terminate<T>(
                     debug!("Failed to read next message: {e:?}");
                     break;
                 }
-                Ok(codec::Message::SessionTerm(mut msg)) => {
+                Ok(Message::SessionTerm(mut msg)) => {
                     if !msg.message_flags.reply {
                         // The peer sent its own SESS_TERM rather than a
                         // reply to this one, so this one acknowledges it.
                         msg.message_flags.reply = true;
                         transport
-                            .send(codec::Message::SessionTerm(msg))
+                            .send(Message::SessionTerm(msg))
                             .await
                             .unwrap_or_else(|e| {
                                 debug!("Failed to send termination message to peer: {e:?}");
@@ -57,8 +68,8 @@ pub async fn terminate<T>(
                     debug!("Unexpected message while waiting for SESS_TERM reply: {msg:?}");
 
                     if let Err(e) = transport
-                        .send(codec::Message::Reject(codec::MessageRejectMessage {
-                            reason_code: codec::MessageRejectionReasonCode::Unexpected,
+                        .send(Message::Reject(MessageRejectMessage {
+                            reason_code: MessageRejectionReasonCode::Unexpected,
                             rejected_message: msg.message_type() as u8,
                         }))
                         .await
@@ -79,23 +90,23 @@ pub async fn terminate<T>(
 #[cfg_attr(feature = "instrument", instrument(skip(transport, cancel_token)))]
 pub async fn next_with_timeout<T>(
     transport: &mut T,
-    read_timeout: tokio::time::Duration,
-    cancel_token: &tokio_util::sync::CancellationToken,
-) -> Result<codec::Message, Error>
+    read_timeout: Duration,
+    cancel_token: &CancellationToken,
+) -> Result<Message, session::Error>
 where
-    T: futures::StreamExt<Item = Result<codec::Message, codec::Error>> + std::marker::Unpin,
+    T: StreamExt<Item = Result<Message, codec::Error>> + Unpin,
 {
     tokio::select! {
-        r = tokio::time::timeout(read_timeout, transport.next()) => match r {
+        r = timeout(read_timeout, transport.next()) => match r {
             Ok(Some(Ok(m))) => {
                 Ok(m)
             }
             Ok(Some(Err(e))) => {
                 Err(e.into())
             }
-            Ok(None) => Err(Error::PeerHangup),
-            Err(_) => Err(Error::PeerTimeout)
+            Ok(None) => Err(session::Error::PeerHangup),
+            Err(_) => Err(session::Error::PeerTimeout)
         },
-        _ = cancel_token.cancelled() => Err(Error::ShuttingDown)
+        _ = cancel_token.cancelled() => Err(session::Error::ShuttingDown)
     }
 }

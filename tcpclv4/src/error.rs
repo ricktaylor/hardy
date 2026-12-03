@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::{io, net::SocketAddr};
 
 use crate::{session, tls};
 
@@ -19,7 +19,7 @@ pub enum Error {
     BindListener {
         address: SocketAddr,
         #[source]
-        source: std::io::Error,
+        source: io::Error,
     },
 
     /// Listeners are configured with TLS required but no identity to

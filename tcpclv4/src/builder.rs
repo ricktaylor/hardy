@@ -1,8 +1,10 @@
 //! [`Tcpclv4Builder`]: the fluent constructor for a [`Tcpclv4`].
 
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener};
-use std::sync::Arc;
+use std::{
+    net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener},
+    sync::Arc,
+};
 
 use tracing::{debug, warn};
 
