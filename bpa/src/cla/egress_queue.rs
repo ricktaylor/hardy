@@ -1,8 +1,16 @@
+use core::num::NonZeroU32;
+
 use super::*;
+use crate::{
+    Arc,
+    bundle::Bundle,
+    dispatcher::Dispatcher,
+    policy::{self, EgressQueueSet},
+};
 
 struct Shared {
     cla: Arc<dyn Cla>,
-    dispatcher: Arc<dispatcher::Dispatcher>,
+    dispatcher: Arc<Dispatcher>,
     peer: u32,
     cla_addr: ClaAddress,
 }
@@ -14,7 +22,7 @@ struct EgressQueue {
 
 #[async_trait]
 impl policy::EgressQueue for EgressQueue {
-    async fn forward(&self, bundle: bundle::Bundle) {
+    async fn forward(&self, bundle: Bundle) {
         self.shared
             .dispatcher
             .forward_bundle(
@@ -36,15 +44,12 @@ impl EgressQueue {
 
 pub fn new_queue_set(
     cla: Arc<dyn Cla>,
-    dispatcher: Arc<dispatcher::Dispatcher>,
+    dispatcher: Arc<Dispatcher>,
     peer: u32,
     cla_addr: ClaAddress,
-    lane_count: Option<core::num::NonZeroU32>,
-) -> policy::EgressQueueSet {
-    // A queue is instantiated eagerly per declared lane, so the count a CLA
-    // declares directly sizes an allocation here — cap it to keep an absurd
-    // declaration from becoming a resource bomb. Lane indices are u32 on the
-    // trait surface; an over-declared count is clamped rather than wrapped.
+    lane_count: Option<NonZeroU32>,
+) -> EgressQueueSet {
+    // A queue is allocated eagerly per declared lane, so the count is capped.
     const MAX_EAGER_LANE_QUEUES: u32 = 256;
     let lane_count = lane_count.map_or(0, |n| n.get()).min(MAX_EAGER_LANE_QUEUES);
     let shared = Arc::new(Shared {
@@ -54,7 +59,7 @@ pub fn new_queue_set(
         cla_addr,
     });
 
-    policy::EgressQueueSet {
+    EgressQueueSet {
         next_free: EgressQueue::create(shared.clone(), None),
         pinned: (0..lane_count)
             .map(|i| (i, EgressQueue::create(shared.clone(), Some(i))))
