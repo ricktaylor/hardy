@@ -15,17 +15,14 @@ impl Dispatcher {
                         source: bundle.id().source.clone(),
                         timestamp: bundle.id().timestamp.clone(),
                     };
-                    // Conditional park, like every other park: the reaper
-                    // can resolve the fragment at any await, and the park
-                    // must not resurrect a tombstone. Losing the swap means
-                    // another resolver got there first.
+                    // The park must not resurrect a tombstone.
                     if self.store.swap_status(&mut bundle, &status).await {
                         return self.store.watch_bundle(bundle).await;
                     }
                     return;
                 }
                 ReassemblyResult::Failed => {
-                    debug!("Fragment reassembly failed for bundle {}", bundle.id());
+                    debug!(bundle_id = %bundle.id(), "Fragment reassembly failed");
                     return;
                 }
                 ReassemblyResult::Done {
@@ -40,20 +37,12 @@ impl Dispatcher {
 
         let metadata = BundleMetadata::new(received_at, origin);
 
-        // Box::pin breaks the async cycle: process_received_bundle reaches
-        // execute_dispatch_action, whose Deliver-fragment arm is this
-        // function. The cycle is never taken: the input doors queue a
-        // fragment for the pool, and a reassembled whole cannot be a
-        // fragment again. The reassembled bytes are handed as the bundle
-        // stream and the pipeline's spool saves an admitted bundle fresh;
-        // the pre-stored safety copy (which bridges the crash window between
-        // fragment deletion and admission) is stranded in every outcome and
-        // deleted below — a crash before the delete re-admits it as a
-        // restart orphan, where it loses as a duplicate.
+        // `Box::pin` breaks the async cycle through `execute_dispatch_action`'s
+        // Deliver-fragment arm; a reassembled whole cannot be a fragment
+        // again. The spool saves an admitted bundle fresh, so the pre-stored
+        // copy is deleted below in every outcome.
         match Box::pin(self.process_received_bundle(&mut data, metadata)).await {
             Received::Dispatched | Received::Disposed => {}
-            // A reassembled ADU has no live transfer to refuse (the one
-            // reachable refusal is the size cap — the refusal site logs it).
             Received::Refused => {
                 warn!("Reassembled bundle refused, deleted");
             }

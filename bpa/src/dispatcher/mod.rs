@@ -1,11 +1,34 @@
 use core::num::{NonZeroU64, NonZeroUsize};
 
 use futures::join;
-use hardy_bpv7::{eid::Eid, status_report::ReasonCode};
+use hardy_async::{
+    BoundedTaskPool, TaskPool, channel::bounded, closeable::Receiver, sync::spin::Once,
+};
+// `Bpv7Bundle` is the wire-format bundle, and `Bpv7Error` its error;
+// `Bundle` and `Error` are this crate's.
+use hardy_bpv7::{
+    Bundle as Bpv7Bundle, Error as Bpv7Error,
+    block::Payload,
+    bpsec::{DecryptingReader, edit::BPSecEditor as _, key::KeySource},
+    editor::{Chunk, Editor},
+    eid::Eid,
+    parse::{Parsed, parse},
+    status_report::ReasonCode,
+};
 use hardy_eid_patterns::EidPattern;
 
 use super::*;
-use crate::filter::pack::chains::FilterChains;
+use crate::{
+    bundle::{Bundle, BundleMetadata, BundleStatus},
+    cla::registry::ClaRegistry,
+    filter::pack::chains::FilterChains,
+    keys::KeyProvider,
+    node_ids::NodeIds,
+    otel_metrics::{reason_label, status_label},
+    routing::{Rib, RibSnapshot},
+    services::registry::Service,
+    storage::{channel::Sender, store::Store},
+};
 
 mod admin;
 mod deliver;
@@ -18,84 +41,74 @@ mod report;
 mod restart;
 mod validate;
 
-// The default bound on a single reassembled bundle. Streaming producers
-// dissolved the transport-level caps that used to bound ingress implicitly,
-// so the concat chokepoint enforces one; sized generously above the old
-// 16 MiB wire cap to leave room for large ADUs. The cap is admission
-// policy, and the end-state default is "no policy" (`None`) — this default
-// exists only while ingress accumulates whole bundles in memory.
+// Admission policy while ingress accumulates whole bundles in memory; the
+// end state is no policy (`None`).
 const DEFAULT_MAX_BUNDLE_SIZE: NonZeroU64 = NonZeroU64::new(64 * 1024 * 1024).unwrap();
 
-// The allocator's per-allocation limit (`isize::MAX` bytes) is the largest
-// bound a single in-memory accumulation can reach, so any configured cap is
-// clamped to it once, at construction. The clamp buys two invariants: the
-// advertised and enforced values are the same number by construction, and
-// narrowing the cap into the `usize` domain cannot fail.
+// A configured cap is clamped to the allocator's per-allocation limit at
+// construction, so the advertised and enforced values are one number and
+// the cap always fits a `usize`.
 const ADDRESSABLE_CAP: NonZeroU64 = NonZeroU64::new(isize::MAX as u64).unwrap();
 
 /// The dispatcher's plain configuration values, gathered by the builder.
+#[derive(Debug)]
 pub struct Config {
+    /// Whether status reports are generated at all.
     pub status_reports: bool,
+    /// The depth of each storage-backed queue's channel.
     pub poll_channel_depth: NonZeroUsize,
+    /// The number of bundles processed concurrently.
     pub processing_pool_size: NonZeroUsize,
+    /// The largest bundle admitted; `None` takes the private default.
     pub max_bundle_size: Option<NonZeroU64>,
-    /// Pre-drain gate: require primary-block integrity protection
-    /// (RFC 9171 §4.3.1).
+    /// Whether a primary block must carry integrity protection
+    /// ([RFC 9171 Section 4.3.1]).
+    ///
+    /// [RFC 9171 Section 4.3.1]: https://datatracker.ietf.org/doc/html/rfc9171#section-4.3.1
     pub primary_block_integrity: bool,
-    /// Pre-drain gate: require a Bundle Age block on clockless bundles
-    /// (RFC 9171 §4.4.2).
+    /// Whether a clockless bundle must carry a Bundle Age block
+    /// ([RFC 9171 Section 4.4.2]).
+    ///
+    /// [RFC 9171 Section 4.4.2]: https://datatracker.ietf.org/doc/html/rfc9171#section-4.4.2
     pub bundle_age_required: bool,
-    /// Peers whose next hop requires legacy 2-element IPN EID encoding in
-    /// the per-hop rewrite stage.
+    /// Peers whose next hop requires the legacy 2-element IPN EID encoding.
     pub ipn_legacy_peers: Vec<EidPattern>,
 }
 
-/// The resolution of a hand-off offer: every exit of `offer_to_cla` and
-/// `offer_to_service` is one of these variants, consumed exactly once by
-/// `Dispatcher::resolve_offer`. `ForwardAckPending`/`DeliveryAckPending`
-/// have no storage poller and the reaper defers their expiry, so a claim an
-/// offer left unresolved would be a bundle invisible until restart — this
-/// return type makes that unwritable.
+/// The resolution of a hand-off offer, consumed exactly once by
+/// `Dispatcher::resolve_offer`. `ForwardAckPending` and `DeliveryAckPending`
+/// have no storage poller and the reaper defers their expiry, so a claim
+/// left unresolved would be a bundle invisible until restart.
 #[must_use = "a hand-off claim must be resolved"]
 enum OfferOutcome {
-    /// The hand-off completed: the bundle left the node (transfer) or was
-    /// consumed by the service (delivery).
-    Completed(bundle::Bundle),
-    /// Terminal failure: drop with the reason (reported), or delete
-    /// silently when the filter gave none.
-    Dropped(bundle::Bundle, Option<ReasonCode>),
-    /// Park for a future opportunity, closing the park-vs-poll window
-    /// against the routing snapshot captured when the flight began.
-    Parked(bundle::Bundle, bundle::BundleStatus, routing::RibSnapshot),
-    /// Deliberate detach: the CLA owns the transfer (`Accepted`) and
-    /// resolves the claim later via `transfer_outcome`.
-    Detached(bundle::Bundle),
-    /// Re-enter dispatch for a fresh routing decision.
-    Redispatch(bundle::Bundle),
+    Completed(Bundle),
+    /// Dropped with the reason (reported), or deleted silently when the
+    /// filter gave none.
+    Dropped(Bundle, Option<ReasonCode>),
+    /// Parked under the routing snapshot captured when the flight began.
+    Parked(Bundle, BundleStatus, RibSnapshot),
+    /// The CLA owns the transfer (`Accepted`) and resolves the claim later
+    /// through `transfer_outcome`.
+    Detached(Bundle),
+    Redispatch(Bundle),
 }
 
-/// Which hand-off produced an [`OfferOutcome`] — completion reports and
-/// counters differ.
 enum OfferKind {
     Forward,
     Delivery,
 }
 
 pub(crate) struct Dispatcher {
-    tasks: hardy_async::TaskPool,
-    processing_pool: hardy_async::BoundedTaskPool,
-    store: Arc<storage::store::Store>,
-    rib: Arc<routing::Rib>,
-    key_provider: Arc<dyn keys::KeyProvider>,
+    tasks: TaskPool,
+    processing_pool: BoundedTaskPool,
+    store: Arc<Store>,
+    rib: Arc<Rib>,
+    key_provider: Arc<dyn KeyProvider>,
     filters: FilterChains,
-    cla_registry: hardy_async::sync::spin::Once<Arc<cla::registry::ClaRegistry>>,
-
-    // Dispatch queue
-    dispatch_tx: storage::channel::Sender,
-
-    // Config options
+    cla_registry: Once<Arc<ClaRegistry>>,
+    dispatch_tx: Sender,
     status_reports: bool,
-    node_ids: Arc<node_ids::NodeIds>,
+    node_ids: Arc<NodeIds>,
     poll_channel_depth: usize,
     max_bundle_size: Option<NonZeroU64>,
     primary_block_integrity: bool,
@@ -104,51 +117,42 @@ pub(crate) struct Dispatcher {
 }
 
 impl Dispatcher {
-    /// Construct the dispatcher and return it with a deferred-start closure
-    /// for the dispatch-queue consumer.
-    ///
-    /// The closure demands the CLA registry by value and wires it before
-    /// spawning the consumer, because the dispatch channel's storage poller
-    /// recovers persisted `DispatchPending` bundles as soon as the consumer
-    /// drains them, and processing one dereferences the registry. It owns
-    /// the channel receiver, so a second start path cannot exist.
+    /// The returned closure wires the CLA registry before it spawns the
+    /// dispatch-queue consumer: the channel's storage poller recovers
+    /// persisted `DispatchPending` bundles as soon as the consumer drains
+    /// them, and processing one dereferences the registry.
     pub fn new(
         config: Config,
-        node_ids: Arc<node_ids::NodeIds>,
-        store: Arc<storage::store::Store>,
-        rib: Arc<routing::Rib>,
-        key_provider: Arc<dyn keys::KeyProvider>,
+        node_ids: Arc<NodeIds>,
+        store: Arc<Store>,
+        rib: Arc<Rib>,
+        key_provider: Arc<dyn KeyProvider>,
         filters: FilterChains,
-    ) -> (Arc<Self>, impl FnOnce(Arc<cla::registry::ClaRegistry>)) {
+    ) -> (Arc<Self>, impl FnOnce(Arc<ClaRegistry>)) {
         if config.status_reports {
             warn!("Bundle status reports are enabled");
         }
 
-        let poll_channel_depth_usize: usize = config.poll_channel_depth.into();
+        let poll_channel_depth: usize = config.poll_channel_depth.into();
 
-        // Create the dispatch queue channel. DispatchPending marks "queued":
-        // the consumer claims each bundle to Dispatching on dequeue, so the
-        // channel's storage poller (which recovers by this status) can never
-        // re-queue a bundle that is already being processed.
-        let (dispatch_tx, dispatch_rx) = store.channel(
-            bundle::BundleStatus::DispatchPending,
-            poll_channel_depth_usize,
-        );
+        // The consumer claims each bundle to Dispatching on dequeue, so the
+        // storage poller, which recovers DispatchPending, never re-queues a
+        // bundle already being processed.
+        let (dispatch_tx, dispatch_rx) =
+            store.channel(BundleStatus::DispatchPending, poll_channel_depth);
 
         let dispatcher = Arc::new(Self {
-            tasks: hardy_async::TaskPool::new(),
-            processing_pool: hardy_async::BoundedTaskPool::new(config.processing_pool_size),
+            tasks: TaskPool::new(),
+            processing_pool: BoundedTaskPool::new(config.processing_pool_size),
             store,
             rib,
             key_provider,
             filters,
-            cla_registry: hardy_async::sync::spin::Once::new(),
+            cla_registry: Once::new(),
             dispatch_tx,
             status_reports: config.status_reports,
             node_ids,
-            poll_channel_depth: poll_channel_depth_usize,
-            // Interim: an unset cap takes the private default while ingress
-            // buffers in memory; streaming makes "no policy" the default.
+            poll_channel_depth,
             max_bundle_size: Some(
                 config
                     .max_bundle_size
@@ -160,32 +164,29 @@ impl Dispatcher {
             ipn_legacy_peers: config.ipn_legacy_peers,
         });
 
-        let d = dispatcher.clone();
-        (dispatcher, move |cla_registry| {
-            d.cla_registry.call_once(|| cla_registry);
-            let dispatcher = d.clone();
-            hardy_async::spawn!(d.tasks, "dispatch_queue_consumer", async move {
-                dispatcher.run_dispatch_queue(dispatch_rx).await
-            });
-        })
+        let start = {
+            let dispatcher = dispatcher.clone();
+            move |cla_registry| {
+                dispatcher.cla_registry.call_once(|| cla_registry);
+                let consumer = dispatcher.clone();
+                hardy_async::spawn!(dispatcher.tasks, "dispatch_queue_consumer", async move {
+                    consumer.run_dispatch_queue(dispatch_rx).await
+                });
+            }
+        };
+        (dispatcher, start)
     }
 
-    // The dispatch size-cap policy, folded into the effective value
-    // advertised to CLAs at registration; `None` = no policy.
+    /// `None` is no policy.
     pub(crate) fn max_bundle_size(&self) -> Option<NonZeroU64> {
         self.max_bundle_size
     }
 
-    // The cap in the wire domain, where declared lengths are compared: no
-    // policy leaves only the allocator's addressable bound, and any
-    // configured cap was clamped to it at construction.
     fn max_bundle_size_wire(&self) -> u64 {
         self.max_bundle_size.unwrap_or(ADDRESSABLE_CAP).get()
     }
 
-    // The cap as an in-memory accumulation bound: the wire cap, which the
-    // construction-time clamp guarantees fits a `usize`.
-    // TODO: interim seam — the streaming pipeline derives the whole-bundle
+    // TODO: interim seam; the streaming pipeline derives the whole-bundle
     // length in the u64 domain and spools payloads to storage, removing this
     // usize-domain bound entirely (see docs/streaming_pipeline_design.md).
     fn max_bundle_size_mem(&self) -> usize {
@@ -193,9 +194,7 @@ impl Dispatcher {
             .trace_expect("cap clamped to the addressable bound at construction")
     }
 
-    fn cla_registry(&self) -> &Arc<cla::registry::ClaRegistry> {
-        // Other readers (poll_waiting, driven from Rib::start) cannot be
-        // proven wired by the type system; this expect is the backstop.
+    fn cla_registry(&self) -> &Arc<ClaRegistry> {
         self.cla_registry
             .get()
             .trace_expect("CLA registry not initialized")
@@ -207,12 +206,9 @@ impl Dispatcher {
         self.tasks.shutdown().await;
     }
 
-    /// Load bundle data, dropping the bundle with `DepletedStorage` if the
-    /// data is missing and the bundle has not yet expired. Expired-and-missing
-    /// bundles are left for the reaper to handle (it will drop them with
-    /// `LifetimeExpired`).
+    /// An expired bundle whose data is missing is left to the reaper.
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
-    async fn load_data_or_drop(&self, bundle: bundle::Bundle) -> Option<(bundle::Bundle, Bytes)> {
+    async fn load_data_or_drop(&self, bundle: Bundle) -> Option<(Bundle, Bytes)> {
         let storage_name = bundle
             .metadata
             .storage_name
@@ -223,7 +219,6 @@ impl Dispatcher {
             Some(data) => Some((bundle, data)),
             None => {
                 if !bundle.has_expired() {
-                    // Bundle data was deleted while queued - not reaped
                     self.drop_bundle(bundle, ReasonCode::DepletedStorage).await;
                 }
                 None
@@ -231,52 +226,29 @@ impl Dispatcher {
         }
     }
 
-    // Every drop is a terminal resolution, claimed with a conditional
-    // tombstone. Callers own their bundle through the pipeline's claim
-    // discipline, but the reaper expires bundles regardless of owner, so
-    // any drop can race it, and it races them. Losing the claim means
-    // another resolver's deletion report has gone out; this one stays
-    // silent rather than contradict it. Callers therefore pass a bundle
-    // whose metadata is already stored, with a current status snapshot.
+    /// The reaper expires bundles regardless of owner, so any drop can race
+    /// it; the loser stays silent rather than contradict the winner's
+    /// deletion report. Callers pass a bundle whose metadata is stored, with
+    /// a current status snapshot.
     #[cfg_attr(feature = "instrument", instrument(skip(self, bundle)))]
-    pub async fn drop_bundle(&self, bundle: bundle::Bundle, reason: ReasonCode) {
+    pub async fn drop_bundle(&self, bundle: Bundle, reason: ReasonCode) {
         if !self.store.tombstone_if(&bundle).await {
-            debug!(
-                "Drop of bundle {} lost the resolution race, ignored",
-                bundle.id()
-            );
+            debug!(bundle_id = %bundle.id(), "Drop lost the resolution race, ignored");
             return;
         }
-        metrics::counter!("bpa.bundle.dropped", "reason" => crate::otel_metrics::reason_label(&reason)).increment(1);
+        metrics::counter!("bpa.bundle.dropped", "reason" => reason_label(&reason)).increment(1);
         self.report_bundle_deletion(&bundle, reason).await;
         self.delete_bundle(bundle).await
     }
 
-    /// Park a claimed bundle for a future opportunity, closing the
-    /// park-vs-poll window.
-    ///
-    /// The park is a conditional swap: the reaper or a sweep can resolve the
-    /// bundle at any await, and a park must never resurrect a tombstone. On
-    /// a win, if the route table changed while the bundle was in flight
-    /// (`seen` is captured when the flight begins), the event's poll took
-    /// its snapshot before this park was visible and cannot have seen the
-    /// bundle — so re-enter dispatch once instead of sleeping. Re-dispatch
-    /// only fires when the table actually changed, so a deterministic
-    /// failure cannot spin; and a racing poll that *did* see the park
-    /// arbitrates through the claim-back CAS, so exactly one side proceeds.
-    ///
-    /// A re-dispatch discards the in-hand copy and re-enters from the
-    /// persisted representation: parks persist status only, and a failure
-    /// exit may hand in a bundle carrying in-memory rewrites (hop count,
-    /// filter mutations) whose block extents no longer index the stored
-    /// bytes. Reloading here keeps that invariant in one place instead of
-    /// at every caller's exit.
-    pub async fn park_bundle(
-        &self,
-        mut bundle: bundle::Bundle,
-        parked: bundle::BundleStatus,
-        seen: &routing::RibSnapshot,
-    ) {
+    /// A park must never resurrect a tombstone. If the table changed while
+    /// the bundle was in flight, the change's poll cannot have seen this
+    /// park, so dispatch re-enters once; a racing poll that did see it
+    /// arbitrates through the claim-back swap. The re-dispatch reloads the
+    /// persisted record: parks persist status only, and the in-hand copy may
+    /// carry in-memory rewrites whose extents no longer index the stored
+    /// bytes.
+    pub async fn park_bundle(&self, mut bundle: Bundle, parked: BundleStatus, seen: &RibSnapshot) {
         if !self.store.swap_status(&mut bundle, &parked).await {
             debug!("Bundle already resolved, dropping duplicate copy");
             return;
@@ -285,12 +257,10 @@ impl Dispatcher {
         if self.rib.table_changed_since(seen)
             && self
                 .store
-                .swap_status(&mut bundle, &bundle::BundleStatus::Dispatching)
+                .swap_status(&mut bundle, &BundleStatus::Dispatching)
                 .await
         {
             let Some(bundle) = self.store.get_metadata(bundle.id()).await else {
-                // Someone resolved the bundle after the swap (e.g. the
-                // reaper dropped it as expired); their resolution stands.
                 debug!("Re-dispatch lost the bundle to a concurrent resolution");
                 return;
             };
@@ -302,30 +272,25 @@ impl Dispatcher {
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip(self, bundle)))]
-    async fn delete_bundle(&self, bundle: bundle::Bundle) {
-        // Delete the bundle from the bundle store
+    async fn delete_bundle(&self, bundle: Bundle) {
         if let Some(storage_name) = &bundle.metadata.storage_name {
             self.store.delete_data(storage_name).await;
         }
         self.store.tombstone_metadata(bundle.id()).await;
 
-        metrics::gauge!("bpa.bundle.status", "state" => crate::otel_metrics::status_label(&bundle.status)).decrement(1.0);
+        metrics::gauge!("bpa.bundle.status", "state" => status_label(&bundle.status))
+            .decrement(1.0);
     }
 
-    /// Resolve a hand-off offer's outcome — the single consumer of
-    /// [`OfferOutcome`], shared by forwarding and delivery.
     async fn resolve_offer(&self, kind: OfferKind, outcome: OfferOutcome) {
         match outcome {
             OfferOutcome::Completed(bundle) => {
-                // The terminal claim is a conditional tombstone: a
-                // concurrent resolver (a peer sweep mid-transfer, a restart
-                // re-park) may have got there first, and losing the claim
-                // means its resolution has gone out — this one stays silent
-                // rather than contradict it.
+                // A concurrent resolver may have got there first; the loser
+                // stays silent rather than contradict its report.
                 if !self.store.tombstone_if(&bundle).await {
                     debug!(
-                        "Hand-off completion for {} lost the resolution race, ignored",
-                        bundle.id()
+                        bundle_id = %bundle.id(),
+                        "Hand-off completion lost the resolution race, ignored"
                     );
                     return;
                 }
@@ -339,8 +304,8 @@ impl Dispatcher {
                         self.report_bundle_delivery(&bundle).await;
                     }
                 }
-                // Not drop_bundle(): a completed hand-off is not a
-                // 'dropped bundle'.
+                // Not `drop_bundle`: a completed hand-off is not a dropped
+                // bundle.
                 self.report_bundle_deletion(&bundle, ReasonCode::NoAdditionalInformation)
                     .await;
                 self.delete_bundle(bundle).await
@@ -351,47 +316,25 @@ impl Dispatcher {
                 self.park_bundle(bundle, parked, &seen).await
             }
             OfferOutcome::Detached(bundle) => {
-                // The counterparty owns the hand-off and resolves the claim
-                // later (`transfer_outcome`). The watch stays armed even
-                // though the expiry pass defers this status: if a peer
-                // sweep parks the bundle before its expiry, the live entry
-                // still reaps it promptly.
+                // The watch stays armed though expiry defers this status: a
+                // peer sweep parking the bundle before its expiry still reaps
+                // it promptly.
                 self.store.watch_bundle(bundle).await
             }
             OfferOutcome::Redispatch(bundle) => self.dispatch_bundle(bundle).await,
         }
     }
 
-    /// Create a per-service delivery channel: the hybrid storage channel
-    /// whose target status is `DeliverPending { service }`. The channel's
-    /// creation-time poll recovers any bundle already persisted in that
-    /// status for this EID. The sender becomes the `Service`'s constructor
-    /// argument; the receiver goes to
-    /// [`start_delivery_queue`](Self::start_delivery_queue) once the
-    /// service is published.
-    pub fn new_delivery_channel(
-        &self,
-        service_eid: &Eid,
-    ) -> (
-        storage::channel::Sender,
-        hardy_async::closeable::Receiver<bundle::Bundle>,
-    ) {
+    pub fn new_delivery_channel(&self, service_eid: &Eid) -> (Sender, Receiver<Bundle>) {
         self.store.channel(
-            bundle::BundleStatus::DeliverPending {
+            BundleStatus::DeliverPending {
                 service: service_eid.clone(),
             },
             self.poll_channel_depth,
         )
     }
 
-    /// Spawn a published service's delivery consumer. Mirrors the per-peer
-    /// egress queues (`cla::peers`), including their serialization: one
-    /// delivery at a time per service, in queue order.
-    pub fn start_delivery_queue(
-        self: &Arc<Self>,
-        service: Arc<services::registry::Service>,
-        rx: hardy_async::closeable::Receiver<bundle::Bundle>,
-    ) {
+    pub fn start_delivery_queue(self: &Arc<Self>, service: Arc<Service>, rx: Receiver<Bundle>) {
         let dispatcher = self.clone();
         hardy_async::spawn!(self.tasks, "delivery_queue_poller", async move {
             while let Ok(bundle) = rx.recv().await {
@@ -401,7 +344,7 @@ impl Dispatcher {
     }
 
     pub async fn poll_service_waiting(self: &Arc<Self>, source: &Eid) {
-        let (stream, rx) = hardy_async::channel::bounded::<bundle::Bundle>(self.poll_channel_depth);
+        let (stream, rx) = bounded::<Bundle>(self.poll_channel_depth);
 
         let dispatcher = self.clone();
 
@@ -414,13 +357,11 @@ impl Dispatcher {
             },
             async {
                 while let Ok(mut bundle) = rx.recv().await {
-                    // Claim the bundle out of WaitingForService: overlapping
-                    // polls (a re-registering service) or a concurrent cancel
-                    // must not dispatch — and potentially deliver — the same
-                    // bundle twice
+                    // Overlapping polls (a re-registering service) must not
+                    // deliver the same bundle twice.
                     if !dispatcher
                         .store
-                        .swap_status(&mut bundle, &bundle::BundleStatus::Dispatching)
+                        .swap_status(&mut bundle, &BundleStatus::Dispatching)
                         .await
                     {
                         debug!("Service-waiting bundle already claimed, skipping");
@@ -432,42 +373,47 @@ impl Dispatcher {
         );
     }
 
-    fn key_provider(
-        &self,
-    ) -> impl Fn(&hardy_bpv7::Bundle, &[u8]) -> Box<dyn hardy_bpv7::bpsec::key::KeySource> + Clone + '_
-    {
+    fn key_provider(&self) -> impl Fn(&Bpv7Bundle, &[u8]) -> Box<dyn KeySource> + Clone + '_ {
         |bundle, data| self.key_provider.key_source(bundle, data)
     }
 
-    fn key_source(
-        &self,
-        bundle: &hardy_bpv7::Bundle,
-        data: &[u8],
-    ) -> Box<dyn hardy_bpv7::bpsec::key::KeySource> {
+    fn key_source(&self, bundle: &Bpv7Bundle, data: &[u8]) -> Box<dyn KeySource> {
         self.key_provider.key_source(bundle, data)
     }
 
-    // Applies the §E block removals the ingress gate deferred (RFC 9172
-    // §5.1.1 failure-drops and honoured `delete_block_on_failure` unknowns)
-    // to a bundle's wire form for one output attempt, ahead of the door's
-    // filter chain; the stored bundle keeps the blocks. The rebuilt block map
-    // replaces the record's, so the pair stays consistent (the primary is
-    // never replaced). Nothing scheduled costs one branch. bpv7's cascade
-    // retains, rather than fails on, a removal it cannot complete for want of
-    // a key; the bytes were validated at ingress, so any failure here is a
-    // BPA bug or storage corruption, and fatal.
-    fn strip_removed_blocks(&self, bundle: &mut bundle::Bundle, data: Bytes) -> Bytes {
-        use hardy_bpv7::bpsec::edit::BPSecEditor;
+    /// The parse's operation sets hold `Rc` and are `!Send`; they are
+    /// dropped here, before any caller's await.
+    fn decrypt_payload(&self, data: Bytes) -> Result<Bytes, Bpv7Error> {
+        let Parsed {
+            data,
+            bundle: raw,
+            bcbs,
+            ..
+        } = parse(data)?;
+        let key_source = self.key_source(&raw, &data);
+        match DecryptingReader::new(&raw.blocks, &data, &bcbs, &*key_source)
+            .into_block_data(1)
+            .and_then(|payload| payload.ok_or(Bpv7Error::Altered))?
+        {
+            Payload::Borrowed(payload) => Ok(data.slice_ref(payload)),
+            Payload::Decrypted(payload) => Ok(Bytes::from_owner(payload)),
+        }
+    }
 
+    /// Applies the block removals the ingress gate deferred to one output
+    /// attempt's wire form; the stored bundle keeps the blocks. The bytes
+    /// were validated at ingress, so a failure here is a BPA bug or storage
+    /// corruption, and fatal.
+    fn strip_removed_blocks(&self, bundle: &mut Bundle, data: Bytes) -> Bytes {
         if bundle.metadata.to_remove.is_empty() {
             return data;
         }
-        let hardy_bpv7::parse::Parsed {
+        let Parsed {
             data, bundle: raw, ..
-        } = hardy_bpv7::parse::parse(data).trace_expect("The stored bundle's bytes do not decode");
+        } = parse(data).trace_expect("The stored bundle's bytes do not decode");
         let key_source = self.key_source(&raw, &data);
         let to_remove = bundle.metadata.to_remove.iter().copied().collect();
-        let (editor, _) = hardy_bpv7::editor::Editor::new(&raw, &data)
+        let (editor, _) = Editor::new(&raw, &data)
             .remove_blocks(to_remove, key_source.as_ref())
             .map_err(|(_, e)| e)
             .trace_expect("The scheduled block removals failed");
@@ -475,28 +421,26 @@ impl Dispatcher {
             .rebuild_bundle()
             .trace_expect("The scheduled block removals failed to rebuild the bundle");
         bundle.bpv7.blocks = stripped.blocks;
-        hardy_bpv7::editor::Chunk::flatten_bytes(chunks, data)
+        Chunk::flatten_bytes(chunks, data)
     }
 }
 
-// Fixtures shared by the dispatcher's submodule tests.
 #[cfg(test)]
 pub mod tests {
     use hardy_bpv7::eid::{IpnNodeId, NodeId};
 
     use super::*;
     use crate::{
-        node_ids::NodeIds,
+        keys::NullKeyProvider,
+        routing::RibBuilder,
         storage::{BundleMemStorage, MetadataMemStorage},
     };
 
-    // A dispatcher over the given stores, with no filters, no legacy peers
-    // and no status reports.
     pub async fn dispatcher(
         metadata_store: Arc<MetadataMemStorage>,
         data_store: Arc<BundleMemStorage>,
     ) -> Arc<Dispatcher> {
-        let store = Arc::new(storage::store::Store::new(
+        let store = Arc::new(Store::new(
             NonZeroUsize::new(16).unwrap(),
             metadata_store,
             data_store,
@@ -511,11 +455,11 @@ pub mod tests {
             )
             .unwrap(),
         );
-        let rib = routing::RibBuilder::new()
+        let rib = RibBuilder::new()
             .build(node_ids.clone(), store.clone())
             .await
             .unwrap();
-        let filters = crate::filter::pack::chains::FilterChains::freeze(Vec::new());
+        let filters = FilterChains::freeze(Vec::new());
         let (dispatcher, _start) = Dispatcher::new(
             Config {
                 status_reports: false,
@@ -529,7 +473,7 @@ pub mod tests {
             node_ids,
             store,
             rib,
-            Arc::new(crate::keys::NullKeyProvider),
+            Arc::new(NullKeyProvider),
             filters,
         );
         dispatcher
