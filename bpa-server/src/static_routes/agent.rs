@@ -86,9 +86,10 @@ enum Load {
     Reload,
 }
 
-// Brings the installed routes in line with the file. A file that is missing,
-// or cannot be read or parsed, leaves the installed routes as they are; an
-// empty file withdraws them.
+/// Brings the installed routes in line with the file.
+///
+/// A file that is missing, or cannot be read or parsed, leaves the installed
+/// routes as they are. An empty file withdraws them.
 async fn reload_routes(
     routes_file: &Path,
     priority: u32,
@@ -101,7 +102,7 @@ async fn reload_routes(
     };
     let new_routes = with_resolved_priority(new_routes, priority);
 
-    let (to_remove, to_add, unchanged) = {
+    let (to_remove, to_add, len) = {
         let routes = routes.lock().unwrap();
         let to_remove: Vec<_> = routes
             .iter()
@@ -118,21 +119,21 @@ async fn reload_routes(
             .into_iter()
             .filter(|r| !routes.iter().any(|r2| r == r2))
             .collect();
-        let unchanged = routes.len() - to_remove.len();
-        (to_remove, to_add, unchanged)
+        (to_remove, to_add, routes.len())
     };
 
-    let withdrawn = withdraw_routes(sink, &to_remove).await;
-    let accepted = install_routes(sink, to_add).await;
+    let removals = withdraw_routes(sink, &to_remove).await;
+    let additions = install_routes(sink, to_add).await;
     info!(
-        "Static routes loaded: {} added, {} removed, {unchanged} unchanged",
-        accepted.len(),
-        withdrawn.len()
+        "Static routes loaded: {} added, {} removed, {} unchanged",
+        additions.len(),
+        removals.len(),
+        len - to_remove.len()
     );
 
     let mut routes = routes.lock().unwrap();
-    routes.retain(|r| !withdrawn.contains(r));
-    routes.extend(accepted);
+    routes.retain(|r| !removals.contains(r));
+    routes.extend(additions);
 }
 
 async fn load_routes(routes_file: &Path, load: Load) -> Option<Vec<StaticRoute>> {
@@ -159,9 +160,9 @@ async fn load_routes(routes_file: &Path, load: Load) -> Option<Vec<StaticRoute>>
     }
 }
 
-// Resolves each route's priority against the agent's default as the file is
-// loaded, so a route that names the default and one that leaves it out
-// compare equal, and an edit from one to the other changes nothing.
+/// Resolves each route's priority against the agent's default as the file is
+/// loaded, so a route that names the default and one that leaves it out
+/// compare equal, and an edit from one to the other changes nothing.
 fn with_resolved_priority(routes: Vec<StaticRoute>, priority: u32) -> Vec<StaticRoute> {
     routes
         .into_iter()
@@ -172,38 +173,42 @@ fn with_resolved_priority(routes: Vec<StaticRoute>, priority: u32) -> Vec<Static
         .collect()
 }
 
-// A route whose withdrawal fails stays tracked, so the next reload tries it
-// again.
+/// Returns the routes the RIB withdrew.
+///
+/// A route whose withdrawal fails stays tracked, so the next reload tries it
+/// again.
 async fn withdraw_routes(sink: &dyn RoutingSink, routes: &[StaticRoute]) -> Vec<StaticRoute> {
-    let mut withdrawn = Vec::new();
+    let mut removals = Vec::new();
     for r in routes {
         let priority = r.priority.expect("priorities are resolved at load");
         match sink.remove_route(&r.pattern, &r.action, priority).await {
-            Ok(_) => withdrawn.push(r.clone()),
+            Ok(_) => removals.push(r.clone()),
             Err(e) => warn!(
                 "Failed to withdraw static route {} => {}: {e}",
                 r.pattern, r.action
             ),
         }
     }
-    withdrawn
+    removals
 }
 
-// A rejected route stays untracked, so each reload tries it and warns again
-// instead of treating a route the RIB refused as installed.
+/// Returns the routes the RIB accepted.
+///
+/// A rejected route stays untracked, so each reload tries it and warns again
+/// instead of treating a route the RIB refused as installed.
 async fn install_routes(sink: &dyn RoutingSink, routes: Vec<StaticRoute>) -> Vec<StaticRoute> {
-    let mut accepted = Vec::new();
+    let mut additions = Vec::new();
     for r in routes {
         let priority = r.priority.expect("priorities are resolved at load");
         match sink
             .add_route(r.pattern.clone(), r.action.clone(), priority)
             .await
         {
-            Ok(_) => accepted.push(r),
+            Ok(_) => additions.push(r),
             Err(e) => warn!("Rejected static route {} => {}: {e}", r.pattern, r.action),
         }
     }
-    accepted
+    additions
 }
 
 #[hardy_async::async_trait]
@@ -244,7 +249,7 @@ mod tests {
     };
 
     use hardy_bpa::routing::{Error, Result};
-    use tempfile::TempDir;
+    use tempfile::{TempDir, tempdir};
 
     use super::*;
 
@@ -333,7 +338,7 @@ mod tests {
 
     impl Fixture {
         fn with_file(contents: &str) -> Self {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = tempdir().unwrap();
             let path = dir.path().join("static_routes");
             fs::write(&path, contents).unwrap();
             Self {

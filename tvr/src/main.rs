@@ -1,9 +1,11 @@
+use std::{path::PathBuf, sync::Arc};
+
 use clap::Parser;
 use hardy_async::TaskPool;
 use hardy_bpa::bpa::BpaRegistration;
-use std::path::PathBuf;
-use std::sync::Arc;
 use tracing::{error, info};
+
+use self::contact_plan::{Load, reload};
 
 mod config;
 mod contact_plan;
@@ -120,12 +122,12 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
 
     if let Some(contact_plan) = &config.contact_plan {
         let source = format!("file:{}", contact_plan.display());
-        contact_plan::reload(
+        reload(
             contact_plan,
             &source,
             config.priority,
             &scheduler_handle,
-            contact_plan::Load::Startup,
+            Load::Startup,
         )
         .await;
         if let Some(watch_mode) = config.watch.into() {
@@ -146,14 +148,7 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
                     let source = source.clone();
                     let scheduler = scheduler.clone();
                     async move {
-                        contact_plan::reload(
-                            &plan,
-                            &source,
-                            priority,
-                            &scheduler,
-                            contact_plan::Load::Reload,
-                        )
-                        .await;
+                        reload(&plan, &source, priority, &scheduler, Load::Reload).await;
                     }
                 })
                 .await;

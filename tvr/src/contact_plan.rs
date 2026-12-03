@@ -4,20 +4,27 @@ use std::{
 };
 
 use thiserror::Error;
+use tokio::fs::read_to_string;
 use tracing::{debug, error, info, warn};
 
-use crate::{contacts::Contact, parser, scheduler::SchedulerHandle};
+use crate::{contacts::Contact, parser::parse_contacts, scheduler::SchedulerHandle};
 
 #[derive(Debug, Error)]
 pub enum LoadError {
+    /// The file does not exist.
     #[error("'{0}' not found")]
     NotFound(PathBuf),
 
-    // The cause is in the message, which is what the logs print, so it is
-    // not also a `#[source]`, which would print it twice in a chain.
+    /// The file could not be read.
+    ///
+    /// The cause is in the message, which is what the logs print, so it is
+    /// not also a `#[source]`, which would print it twice in a chain.
     #[error("failed to read '{path}': {error}")]
     Io { path: PathBuf, error: io::Error },
 
+    /// The file does not parse.
+    ///
+    /// `errors` holds the rendered diagnostics.
     #[error("failed to parse '{path}':\n{errors}")]
     Parse { path: PathBuf, errors: String },
 }
@@ -28,9 +35,11 @@ pub enum Load {
     Reload,
 }
 
-// What a missing or bad file means is the caller's to decide.
+/// Reads and parses a contact plan file.
+///
+/// What a missing or bad file means is the caller's to decide.
 pub async fn load(path: &Path) -> Result<Vec<Contact>, LoadError> {
-    let input = tokio::fs::read_to_string(path)
+    let input = read_to_string(path)
         .await
         .map_err(|error| match error.kind() {
             ErrorKind::NotFound => LoadError::NotFound(path.to_path_buf()),
@@ -39,15 +48,16 @@ pub async fn load(path: &Path) -> Result<Vec<Contact>, LoadError> {
                 error,
             },
         })?;
-    parser::parse_contacts(&input).map_err(|errors| LoadError::Parse {
+    parse_contacts(&input).map_err(|errors| LoadError::Parse {
         path: path.to_path_buf(),
         errors: errors.join("\n"),
     })
 }
 
-// Brings the scheduler in line with the contact plan file. A file that is
-// missing, or cannot be read or parsed, leaves the current contacts in
-// place; an empty file withdraws them.
+/// Brings the scheduler in line with the contact plan file.
+///
+/// A file that is missing, or cannot be read or parsed, leaves the current
+/// contacts in place. An empty file withdraws them.
 pub async fn reload(
     path: &Path,
     source: &str,
@@ -90,9 +100,9 @@ pub async fn reload(
     }
 }
 
-// Resolves each contact's priority against the default as the plan is
-// loaded, so a contact that names the default and one that leaves it out
-// compare equal, and an edit from one to the other changes nothing.
+/// Resolves each contact's priority against the default as the plan is
+/// loaded, so a contact that names the default and one that leaves it out
+/// compare equal, and an edit from one to the other changes nothing.
 fn with_resolved_priority(contacts: Vec<Contact>, priority: u32) -> Vec<Contact> {
     contacts
         .into_iter()
@@ -114,10 +124,10 @@ mod tests {
     use hardy_async::{TaskPool, async_trait};
     use hardy_bpa::routing::{Result, RouteAction, RoutingSink};
     use hardy_eid_patterns::EidPattern;
-    use tempfile::TempDir;
+    use tempfile::{TempDir, tempdir};
 
     use super::*;
-    use crate::scheduler;
+    use crate::scheduler::{channel, start};
 
     const SOURCE: &str = "file:test";
     const PRIORITY: u32 = 100;
@@ -192,14 +202,14 @@ mod tests {
 
     impl Fixture {
         fn with_plan(contents: &str) -> Self {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = tempdir().unwrap();
             let path = dir.path().join("contact_plan");
             fs::write(&path, contents).unwrap();
 
             let sink = Arc::new(RecordingSink::default());
             let tasks = TaskPool::new();
-            let (scheduler, rx) = scheduler::channel();
-            scheduler::start(rx, sink.clone(), &tasks);
+            let (scheduler, rx) = channel();
+            start(rx, sink.clone(), &tasks);
 
             Self {
                 _dir: dir,

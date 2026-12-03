@@ -7,6 +7,7 @@ use chumsky::prelude::*;
 use hardy_bpa::routing::RouteAction;
 use hardy_eid_patterns::EidPattern;
 use thiserror::Error;
+use tokio::fs::read_to_string;
 
 use super::agent::StaticRoute;
 
@@ -183,25 +184,31 @@ fn format_error(input: &str, error: &Rich<'_, char, Span>) -> String {
     format!("line {line_num}: {error}\n  {source_line}\n  {caret}")
 }
 
-// Why a routes file could not be loaded.
 #[derive(Debug, Error)]
 pub enum LoadError {
+    /// The file does not exist.
     #[error("'{0}' not found")]
     NotFound(PathBuf),
 
-    // The cause is in the message, which is what the logs print, so it is
-    // not also a `#[source]`, which would print it twice in a chain.
+    /// The file could not be read.
+    ///
+    /// The cause is in the message, which is what the logs print, so it is
+    /// not also a `#[source]`, which would print it twice in a chain.
     #[error("failed to read '{path}': {error}")]
     Io { path: PathBuf, error: io::Error },
 
+    /// The file does not parse.
+    ///
+    /// `errors` holds the rendered diagnostics.
     #[error("failed to parse '{path}':\n{errors}")]
     Parse { path: PathBuf, errors: String },
 }
 
-// Reads and parses the routes file. What a missing or bad file means is the
-// caller's to decide.
+/// Reads and parses the routes file.
+///
+/// What a missing or bad file means is the caller's to decide.
 pub async fn load_routes(routes_file: &Path) -> Result<Vec<StaticRoute>, LoadError> {
-    let input = tokio::fs::read_to_string(routes_file)
+    let input = read_to_string(routes_file)
         .await
         .map_err(|error| match error.kind() {
             ErrorKind::NotFound => LoadError::NotFound(routes_file.to_path_buf()),
