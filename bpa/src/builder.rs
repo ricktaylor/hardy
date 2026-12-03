@@ -1,3 +1,4 @@
+use alloc::sync::Arc;
 use core::num::{NonZeroU64, NonZeroUsize};
 
 use hardy_async::available_parallelism;
@@ -6,7 +7,7 @@ use hardy_bpv7::eid::Service as ServiceId;
 use hardy_eid_patterns::EidPattern;
 
 use crate::{
-    Arc, Error,
+    Error,
     bpa::Bpa,
     cla::{Cla, ClaInit, registry::ClaRegistryBuilder},
     dispatcher::{Config as DispatcherConfig, Dispatcher},
@@ -299,12 +300,8 @@ impl BpaBuilder {
             &store,
         );
 
-        // TODO: Dispatcher and ClaRegistry still reference each other: the
-        // registry holds the dispatcher, and the dispatcher late-binds the
-        // registry through its Once cell — readers driven from Rib::start
-        // (poll_waiting) rest on a runtime expect rather than the type
-        // system. The start closure fixes the wiring order; the cycle
-        // itself remains to be dissolved.
+        // TODO(TODO.md "Dispatcher and ClaRegistry reference each other"):
+        // the start closure fixes the wiring order, not the cycle.
         start_dispatcher(cla_registry.clone());
 
         Ok(Bpa::from_parts(
