@@ -1,18 +1,11 @@
 //! Bundle Processing Agent library implementing RFC 9171.
 //!
-//! The crate is the core of a DTN node: bundle processing ([`bpa`]), the
-//! storage abstractions ([`storage`]), the routing infrastructure
-//! ([`routing`]), the filter subsystem ([`filter`]), which is the embedder's
-//! extension point on the pipeline, and the registries for services
-//! ([`services`]) and convergence-layer adapters ([`cla`]). `no_std`
-//! support is aspirational: the code is written for `no_std` plus `alloc`,
-//! but the default build requires Tokio, and therefore `std`, and the
-//! `metrics` crate is `std`-only until a `hardy-metrics` facade provides
-//! no-op shims. An embedded target without OS-provided entropy supplies a
-//! `getrandom` custom backend; one without native 64-bit atomics enables
-//! `critical-section` and provides a critical-section implementation from
-//! its HAL. The [`hardy_bpv7`] documentation gives the detailed
-//! instructions.
+//! The crate is the core of a DTN node: bundle processing, storage and
+//! routing abstractions, the filter subsystem, and the registries for
+//! services and convergence-layer adapters. It is written for `no_std`
+//! plus `alloc`, but the default build requires Tokio, and therefore
+//! `std`; an embedded target follows the [`hardy_bpv7`] instructions for
+//! entropy and atomics.
 //!
 //! # Key types
 //!
@@ -75,8 +68,6 @@ pub type Error = Box<dyn core::error::Error + Send + Sync>;
 #[cfg(not(feature = "std"))]
 use alloc::collections::{BTreeMap, BTreeSet, btree_map};
 use alloc::sync::{Arc, Weak};
-// The collections are named once here so the `no_std` build swaps in
-// hashbrown's maps for every module at once.
 #[cfg(feature = "std")]
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map, hash_map};
 
@@ -87,6 +78,5 @@ use trace_err::*;
 use tracing::instrument;
 use tracing::{debug, error, info, warn};
 
-// Dependency types that appear in the public API (C24).
 pub use bytes::{Bytes, BytesMut};
 pub use hardy_async::async_trait;

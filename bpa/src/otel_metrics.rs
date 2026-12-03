@@ -2,13 +2,9 @@ use hardy_bpv7::status_report::ReasonCode;
 
 use crate::bundle::BundleStatus;
 
-/// Initialise all BPA metric descriptions.
-///
-/// Call once during `Bpa::start()`. Descriptions are registered with the global
-/// `metrics` recorder so that OTEL instruments are created with correct units
-/// and descriptions on first use.
+/// Registers every BPA metric's description with the global `metrics`
+/// recorder; called once, from `Bpa::start`.
 pub fn init() {
-    // -- A. Bundle Reception (CLA ingress) --
     metrics::describe_counter!(
         "bpa.bundle.received",
         metrics::Unit::Count,
@@ -30,7 +26,6 @@ pub fn init() {
         "Bundles dropped as duplicates at reception"
     );
 
-    // -- B. Bundle Origination (service/app ingress) --
     metrics::describe_counter!(
         "bpa.bundle.originated",
         metrics::Unit::Count,
@@ -47,14 +42,12 @@ pub fn init() {
         "Originations refused before storage with a reason code (invalid raw bundle, admission gates, filter chain, route Drop, or payload verdict), labelled by reason code"
     );
 
-    // -- C. Bundle Status Gauges --
     metrics::describe_gauge!(
         "bpa.bundle.status",
         metrics::Unit::Count,
         "Live bundles by pipeline state"
     );
 
-    // -- D. Bundle Lifecycle Events --
     metrics::describe_counter!(
         "bpa.bundle.delivered",
         metrics::Unit::Count,
@@ -86,7 +79,6 @@ pub fn init() {
         "Reassembly failures (reconstituted bundle invalid)"
     );
 
-    // -- E. Filters --
     metrics::describe_counter!(
         "bpa.filter.filtered",
         metrics::Unit::Count,
@@ -98,7 +90,6 @@ pub fn init() {
         "Rewriter edits applied, one per editing link (by hook)"
     );
 
-    // -- F. Administrative Records --
     metrics::describe_counter!(
         "bpa.admin_record.received",
         metrics::Unit::Count,
@@ -120,7 +111,6 @@ pub fn init() {
         "Status reports received (by type)"
     );
 
-    // -- G. Storage --
     metrics::describe_counter!(
         "bpa.store.cache.hits",
         metrics::Unit::Count,
@@ -137,7 +127,6 @@ pub fn init() {
         "Bundles that bypassed the cache due to size"
     );
 
-    // -- G. In-memory storage backends --
     metrics::describe_gauge!(
         "bpa.mem_store.bundles",
         metrics::Unit::Count,
@@ -164,7 +153,6 @@ pub fn init() {
         "Tombstone entries in memory metadata storage"
     );
 
-    // -- H. Registries --
     metrics::describe_gauge!(
         "bpa.cla.registered",
         metrics::Unit::Count,
@@ -191,7 +179,6 @@ pub fn init() {
         "FIB entries from CLA peers (by CLA)"
     );
 
-    // -- I. Restart/Recovery --
     metrics::describe_counter!(
         "bpa.restart.duplicate",
         metrics::Unit::Count,
@@ -209,8 +196,7 @@ pub fn init() {
     );
 }
 
-/// Convert an optional ReasonCode to a static label string for the `"reason"` label
-/// on `bpa.bundle.dropped`.
+/// The `reason` label of `bpa.bundle.dropped`.
 pub fn reason_label(reason: &ReasonCode) -> &'static str {
     match reason {
         ReasonCode::NoAdditionalInformation => "no_info",
@@ -234,8 +220,7 @@ pub fn reason_label(reason: &ReasonCode) -> &'static str {
     }
 }
 
-/// Convert a BundleStatus to a static label string for the `"state"` label
-/// on `bpa.bundle.status`.
+/// The `state` label of `bpa.bundle.status`.
 pub fn status_label(status: &BundleStatus) -> &'static str {
     match status {
         BundleStatus::New => "received",
