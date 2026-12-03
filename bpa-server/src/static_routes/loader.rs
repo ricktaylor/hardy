@@ -1,4 +1,5 @@
 use std::{
+    fmt::{self, Debug, Formatter},
     io::{self, ErrorKind},
     path::{Path, PathBuf},
 };
@@ -27,19 +28,27 @@ fn pattern<'a>() -> impl Parser<'a, &'a str, EidPattern, Extra<'a>> {
         .labelled("EID pattern")
 }
 
-fn keyword<'a>(word: &'a str) -> impl Parser<'a, &'a str, (), Extra<'a>> {
-    any()
-        .filter(|c: &char| c.is_ascii_alphabetic())
-        .repeated()
-        .exactly(word.len())
-        .to_slice()
-        .try_map(move |s: &str, span| {
-            if s.eq_ignore_ascii_case(word) {
-                Ok(())
-            } else {
-                Err(Rich::custom(span, format!("expected '{word}'")))
-            }
-        })
+/// A keyword that matches a word whatever its ASCII case.
+#[derive(Clone, Copy)]
+struct AnyCase(&'static str);
+
+/// Prints the keyword itself rather than the wrapper: chumsky shows an
+/// expected keyword through `Debug`.
+impl Debug for AnyCase {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl PartialEq<&str> for AnyCase {
+    fn eq(&self, other: &&str) -> bool {
+        self.0.eq_ignore_ascii_case(other)
+    }
+}
+
+/// Matches a whole keyword, so `dropped` is not `drop` followed by `ped`.
+fn keyword<'a>(word: &'static str) -> impl Parser<'a, &'a str, (), Extra<'a>> {
+    text::ascii::keyword(AnyCase(word)).ignored()
 }
 
 fn drop_action<'a>() -> impl Parser<'a, &'a str, RouteAction, Extra<'a>> {
@@ -467,5 +476,21 @@ mod test {
         let lines: Vec<_> = diagnostic.lines().collect();
         assert_eq!(lines[1], "  ipn:*.*.* Broken", "{diagnostic}");
         assert!(lines[0].starts_with("line 2: "), "{diagnostic}");
+    }
+
+    // A word that starts with `drop` is reported where it starts, not as
+    // `drop` followed by `ped`.
+    #[test]
+    fn a_keyword_is_matched_whole() {
+        let input = "ipn:1.*.* dropped";
+        let errors = routes(DEFAULT_PRIORITY)
+            .parse(input)
+            .into_result()
+            .unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            format_error(input, &line_starts(input), &errors[0]),
+            "line 1: found 'd' expected inline whitespace, or action\n  ipn:1.*.* dropped\n            ^"
+        );
     }
 }

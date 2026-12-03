@@ -24,6 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - A static-routes parse error shows its line cut to a window around the caret, counted in characters. An error past column 65,535 used to panic while its caret was built, and a file whose lines end in a carriage return alone reports the right line number.
+- A word in the static-routes file that starts with a keyword, such as `dropped`, is reported where the word starts, not as `drop` followed by `ped`.
 - A watched static-routes file that fails to read or parse on reload keeps the installed routes. Previously the error became an empty route list, so one bad edit withdrew every static route, operator `drop` routes included.
 - An edit that only names the default priority on a static route, or drops it, no longer withdraws and re-adds the route.
 
