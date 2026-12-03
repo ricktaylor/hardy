@@ -2,7 +2,8 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use core::ops::RangeInclusive;
-use hardy_cbor::encode::{Encoder, Raw};
+use hardy_cbor::decode::{Error, FromCbor, Value, parse_array, parse_value};
+use hardy_cbor::encode::{Encoder, Raw, ToCbor};
 use thiserror::Error;
 
 #[cfg(feature = "dtn-pat-item")]
@@ -15,11 +16,11 @@ use crate::{
 // Implementation of CBOR serialization/parsing for EID patterns (currently only for IPN scheme).
 // Follows the format from: https://datatracker.ietf.org/doc/html/draft-ietf-dtn-eid-pattern-11#section-2.4.4
 
-// Errors produced by parsing EID patterns from CBOR.
+/// Errors produced by parsing EID patterns from CBOR.
 #[derive(Error, Debug)]
 pub enum PatternDecodeError {
     #[error(transparent)]
-    InvalidCBOR(#[from] hardy_cbor::decode::Error),
+    InvalidCBOR(#[from] Error),
     #[error("Unexpected scheme number: {0}")]
     UnexpectedSchemeNumber(u64),
     #[error("Encountered indefinite or empty array while trying to parse IPN range.")]
@@ -30,7 +31,9 @@ pub enum PatternDecodeError {
     ValueOutOfRange,
 }
 
-impl hardy_cbor::encode::ToCbor for EidPattern {
+pub type Result<T, E = PatternDecodeError> = core::result::Result<T, E>;
+
+impl ToCbor for EidPattern {
     type Result = ();
 
     fn to_cbor(&self, encoder: &mut Encoder) -> Self::Result {
@@ -49,14 +52,13 @@ impl hardy_cbor::encode::ToCbor for EidPattern {
     }
 }
 
-impl hardy_cbor::decode::FromCbor for EidPattern {
+impl FromCbor for EidPattern {
     type Error = PatternDecodeError;
 
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
-        hardy_cbor::decode::parse_value(data, |v, s, t| match v {
-            hardy_cbor::decode::Value::True => Ok((EidPattern(Repr::Any), s)),
-            hardy_cbor::decode::Value::Array(arr) => {
-                // TODO: Add test for checking this case.
+        parse_value(data, |v, s, t| match v {
+            Value::True => Ok((EidPattern(Repr::Any), s)),
+            Value::Array(arr) => {
                 if arr.at_end()? {
                     return Err(PatternDecodeError::IndefiniteOrEmptyArray);
                 }
@@ -67,9 +69,10 @@ impl hardy_cbor::decode::FromCbor for EidPattern {
                 }
                 Ok((EidPattern(Repr::Set(parsed_patterns.into_boxed_slice())), s))
             }
-            _ => Err(PatternDecodeError::InvalidCBOR(
-                hardy_cbor::decode::Error::IncorrectType("True, Array", v.item_type(t)),
-            )),
+            _ => Err(PatternDecodeError::InvalidCBOR(Error::IncorrectType(
+                "True, Array",
+                v.item_type(t),
+            ))),
         })
         .map(|((value, shortest), len)| (value, shortest, len))
     }
@@ -86,7 +89,7 @@ impl EidPatternItem {
     }
 }
 
-impl hardy_cbor::encode::ToCbor for EidPatternItem {
+impl ToCbor for EidPatternItem {
     type Result = ();
 
     fn to_cbor(&self, encoder: &mut Encoder) -> Self::Result {
@@ -129,21 +132,25 @@ impl hardy_cbor::encode::ToCbor for EidPatternItem {
     }
 }
 
-impl hardy_cbor::decode::FromCbor for EidPatternItem {
+impl FromCbor for EidPatternItem {
     type Error = PatternDecodeError;
 
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
-        hardy_cbor::decode::parse_array(data, |arr, s, _| {
+        parse_array(data, |arr, s, _| {
+            if arr.at_end()? {
+                return Err(PatternDecodeError::IndefiniteOrEmptyArray);
+            }
             let mut shortest = s;
+            // NOTE: There are two cases:
+            // Any-SSP schemes start with [null, ..., ].
+            // Scheme-specific items: [scheme_id, ..., ] for concretely defined schemes.
             let (scheme_id, hs): (Option<u64>, bool) = arr.parse_value(|v, hs, t| match v {
-                hardy_cbor::decode::Value::Null => Ok((None, hs)),
-                hardy_cbor::decode::Value::UnsignedInteger(u) => Ok((Some(u), hs)),
-                _ => Err(PatternDecodeError::InvalidCBOR(
-                    hardy_cbor::decode::Error::IncorrectType(
-                        "Null, Unsigned Integer",
-                        v.item_type(t),
-                    ),
-                )),
+                Value::Null => Ok((None, hs)),
+                Value::UnsignedInteger(u) => Ok((Some(u), hs)),
+                _ => Err(PatternDecodeError::InvalidCBOR(Error::IncorrectType(
+                    "Null, Unsigned Integer",
+                    v.item_type(t),
+                ))),
             })?;
             shortest &= hs;
 
@@ -152,19 +159,32 @@ impl hardy_cbor::decode::FromCbor for EidPatternItem {
                 Some(n) => return Err(PatternDecodeError::UnexpectedSchemeNumber(n)),
                 None => {
                     let (item, is) = arr.parse_value(|v, is, t| match v {
-                        hardy_cbor::decode::Value::UnsignedInteger(u) => {
-                            Ok((EidPatternItem::AnyNumericScheme(u), is))
-                        }
-                        hardy_cbor::decode::Value::Text(txt) => {
+                        Value::UnsignedInteger(u) => match u {
+                            #[cfg(feature = "dtn-pat-item")]
+                            1 => Ok((EidPatternItem::DtnPatternItem(DtnPatternItem::Any), is)),
+                            2 => Ok((
+                                EidPatternItem::IpnPatternItem(IpnPatternItem {
+                                    allocator_id: IpnPattern::Wildcard,
+                                    node_number: IpnPattern::Wildcard,
+                                    service_number: IpnPattern::Wildcard,
+                                }),
+                                is,
+                            )),
+                            n => Ok((EidPatternItem::AnyNumericScheme(n), is)),
+                        },
+                        Value::Text(txt) => {
                             Ok((EidPatternItem::AnyTextScheme(txt.to_string()), is))
                         }
-                        _ => Err(PatternDecodeError::InvalidCBOR(
-                            hardy_cbor::decode::Error::IncorrectType(
-                                "Unsigned Integer, Text",
-                                v.item_type(t),
-                            ),
-                        )),
+                        _ => Err(PatternDecodeError::InvalidCBOR(Error::IncorrectType(
+                            "Unsigned Integer, Text",
+                            v.item_type(t),
+                        ))),
                     })?;
+
+                    // NOTE: If the encoded Any-SSP item has multiple scheme ids or specifies
+                    // different variants of same scheme, the first item is decoded
+                    // and the rest are skipped.
+                    arr.skip_to_end(32)?;
                     shortest &= is;
                     item
                 }
@@ -175,7 +195,7 @@ impl hardy_cbor::decode::FromCbor for EidPatternItem {
     }
 }
 
-impl hardy_cbor::encode::ToCbor for IpnPatternItem {
+impl ToCbor for IpnPatternItem {
     type Result = ();
 
     fn to_cbor(&self, encoder: &mut Encoder) -> Self::Result {
@@ -187,11 +207,11 @@ impl hardy_cbor::encode::ToCbor for IpnPatternItem {
     }
 }
 
-impl hardy_cbor::decode::FromCbor for IpnPatternItem {
+impl FromCbor for IpnPatternItem {
     type Error = PatternDecodeError;
 
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
-        hardy_cbor::decode::parse_array(data, |arr, s, _| {
+        parse_array(data, |arr, s, _| {
             Ok((
                 IpnPatternItem {
                     allocator_id: arr.parse()?,
@@ -205,7 +225,7 @@ impl hardy_cbor::decode::FromCbor for IpnPatternItem {
     }
 }
 
-impl hardy_cbor::encode::ToCbor for IpnPattern {
+impl ToCbor for IpnPattern {
     type Result = ();
 
     fn to_cbor(&self, encoder: &mut Encoder) -> Self::Result {
@@ -255,22 +275,19 @@ impl hardy_cbor::encode::ToCbor for IpnPattern {
     }
 }
 
-impl hardy_cbor::decode::FromCbor for IpnPattern {
+impl FromCbor for IpnPattern {
     type Error = PatternDecodeError;
 
     fn from_cbor(data: &[u8]) -> Result<(IpnPattern, bool, usize), Self::Error> {
-        hardy_cbor::decode::parse_value(data, |v, s, t| match v {
-            hardy_cbor::decode::Value::True => Ok((IpnPattern::Wildcard, s)),
-            hardy_cbor::decode::Value::UnsignedInteger(uint) => {
-                // TODO: Add test to check if it works.
-                Ok((
-                    IpnPattern::Single(
-                        u32::try_from(uint).map_err(|_| PatternDecodeError::ValueOutOfRange)?,
-                    ),
-                    s,
-                ))
-            }
-            hardy_cbor::decode::Value::Array(arr) => {
+        parse_value(data, |v, s, t| match v {
+            Value::True => Ok((IpnPattern::Wildcard, s)),
+            Value::UnsignedInteger(uint) => Ok((
+                IpnPattern::Single(
+                    u32::try_from(uint).map_err(|_| PatternDecodeError::ValueOutOfRange)?,
+                ),
+                s,
+            )),
+            Value::Array(arr) => {
                 let arr_len = arr
                     .count()
                     .ok_or(PatternDecodeError::IndefiniteOrEmptyArray)?;
@@ -287,14 +304,11 @@ impl hardy_cbor::decode::FromCbor for IpnPattern {
                 if arr_len == 2 {
                     let first_v: u32 = arr.parse()?;
                     let second_v: u32 = arr.parse()?;
-                    // TODO: Add tests checking it works.
-                    return Ok((
-                        canonicalize_ipn_range(Vec::from([first_v
-                            ..=first_v
-                                .checked_add(second_v)
-                                .ok_or(PatternDecodeError::RangeDecodeOverflow)?])),
-                        s,
-                    ));
+                    let last_v = first_v
+                        .checked_add(second_v)
+                        .ok_or(PatternDecodeError::RangeDecodeOverflow)?;
+                    let range = first_v..=last_v;
+                    return Ok((canonicalize_ipn_range(Vec::from([range])), s));
                 }
                 // NOTE: Decoding each interval depends on the offset and previously decoded interval.
                 // The code could be cosmetically refined and simplified.
@@ -309,7 +323,6 @@ impl hardy_cbor::decode::FromCbor for IpnPattern {
                     parsed_ranges.push(first_v..=first_v);
                     shift = first_v;
                 } else {
-                    // TODO: Add tests for range decode overflow.
                     parsed_ranges.push(
                         first_v
                             ..=first_v
@@ -326,7 +339,8 @@ impl hardy_cbor::decode::FromCbor for IpnPattern {
                     if arr.at_end()? {
                         parsed_ranges.push(
                             first_v
-                                .checked_add(shift + 2)
+                                .checked_add(2)
+                                .and_then(|v| v.checked_add(shift))
                                 .ok_or(PatternDecodeError::RangeDecodeOverflow)?
                                 ..=u32::MAX,
                         );
@@ -337,36 +351,41 @@ impl hardy_cbor::decode::FromCbor for IpnPattern {
 
                     if second_v == 0 {
                         let x = first_v
-                            .checked_add(shift + 2)
+                            .checked_add(2)
+                            .and_then(|v| v.checked_add(shift))
                             .ok_or(PatternDecodeError::RangeDecodeOverflow)?;
                         parsed_ranges.push(x..=x);
 
                         shift = shift
-                            .checked_add(first_v + 2)
+                            .checked_add(2)
+                            .and_then(|v| v.checked_add(first_v))
                             .ok_or(PatternDecodeError::RangeDecodeOverflow)?;
                     } else {
                         parsed_ranges.push(
                             first_v
-                                .checked_add(2 + shift)
+                                .checked_add(2)
+                                .and_then(|v| v.checked_add(shift))
                                 .ok_or(PatternDecodeError::RangeDecodeOverflow)?
                                 ..=first_v
-                                    .checked_add(2 + shift + second_v)
+                                    .checked_add(2)
+                                    .and_then(|v| v.checked_add(shift))
+                                    .and_then(|v| v.checked_add(second_v))
                                     .ok_or(PatternDecodeError::RangeDecodeOverflow)?,
                         );
 
                         shift = shift
-                            .checked_add(first_v + 2 + second_v)
+                            .checked_add(2)
+                            .and_then(|v| v.checked_add(first_v))
+                            .and_then(|v| v.checked_add(second_v))
                             .ok_or(PatternDecodeError::RangeDecodeOverflow)?;
                     }
                 }
                 Ok((canonicalize_ipn_range(parsed_ranges), s))
             }
-            _ => Err(PatternDecodeError::InvalidCBOR(
-                hardy_cbor::decode::Error::IncorrectType(
-                    "True, UnsignedInteger, Array",
-                    v.item_type(t),
-                ),
-            )),
+            _ => Err(PatternDecodeError::InvalidCBOR(Error::IncorrectType(
+                "True, UnsignedInteger, Array",
+                v.item_type(t),
+            ))),
         })
         .map(|((value, shortest), len)| (value, shortest, len))
     }
@@ -375,6 +394,7 @@ impl hardy_cbor::decode::FromCbor for IpnPattern {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hardy_cbor::decode::parse;
 
     #[test]
     fn test_ranges_encoding() {
@@ -425,88 +445,77 @@ mod tests {
         encoder.emit(&ipn_range_1);
         let serialized = encoder.build();
         assert_eq!(serialized, [0x82, 0x00, 0x01]);
-        let parsed_ipn = hardy_cbor::decode::parse::<IpnPattern>(&serialized)
-            .expect("Failed while parsing IpnRange");
+        let parsed_ipn = parse::<IpnPattern>(&serialized).expect("Failed while parsing IpnRange");
         assert_eq!(ipn_range_1, parsed_ipn);
 
         let mut encoder = Encoder::new();
         encoder.emit(&ipn_range_2);
         let serialized = encoder.build();
         assert_eq!(serialized, [0x81, 0x00]);
-        let parsed_ipn = hardy_cbor::decode::parse::<IpnPattern>(&serialized)
-            .expect("Failed while parsing IpnRange");
+        let parsed_ipn = parse::<IpnPattern>(&serialized).expect("Failed while parsing IpnRange");
         assert_eq!(ipn_range_2, parsed_ipn);
 
         let mut encoder = Encoder::new();
         encoder.emit(&ipn_range_3);
         let serialized = encoder.build();
         assert_eq!(serialized, [0x81, 0x07]);
-        let parsed_ipn = hardy_cbor::decode::parse::<IpnPattern>(&serialized)
-            .expect("Failed while parsing IpnRange");
+        let parsed_ipn = parse::<IpnPattern>(&serialized).expect("Failed while parsing IpnRange");
         assert_eq!(ipn_range_3, parsed_ipn);
 
         let mut encoder = Encoder::new();
         encoder.emit(&ipn_range_4);
         let serialized = encoder.build();
         assert_eq!(serialized, [0x86, 0x08, 0x01, 0x00, 0x00, 0x0A, 0x02]);
-        let parsed_ipn = hardy_cbor::decode::parse::<IpnPattern>(&serialized)
-            .expect("Failed while parsing IpnRange");
+        let parsed_ipn = parse::<IpnPattern>(&serialized).expect("Failed while parsing IpnRange");
         assert_eq!(ipn_range_4, parsed_ipn);
 
         let mut encoder = Encoder::new();
         encoder.emit(&ipn_range_5);
         let serialized = encoder.build();
         assert_eq!(serialized, [0x86, 0x01, 0x00, 0x04, 0x02, 0x04, 0x00]);
-        let parsed_ipn = hardy_cbor::decode::parse::<IpnPattern>(&serialized)
-            .expect("Failed while parsing IpnRange");
+        let parsed_ipn = parse::<IpnPattern>(&serialized).expect("Failed while parsing IpnRange");
         assert_eq!(ipn_range_5, parsed_ipn);
 
         let mut encoder = Encoder::new();
         encoder.emit(&ipn_range_6);
         let serialized = encoder.build();
         assert_eq!(serialized, [0x85, 0x01, 0x00, 0x04, 0x02, 0x04]);
-        let parsed_ipn = hardy_cbor::decode::parse::<IpnPattern>(&serialized)
-            .expect("Failed while parsing IpnRange");
+        let parsed_ipn = parse::<IpnPattern>(&serialized).expect("Failed while parsing IpnRange");
         assert_eq!(ipn_range_6, parsed_ipn);
 
         let mut encoder = Encoder::new();
         encoder.emit(&ipn_range_7);
         let serialized = encoder.build();
         assert_eq!(serialized, [0x86, 0x01, 0x00, 0x04, 0x02, 0x04, 0x04]);
-        let parsed_ipn = hardy_cbor::decode::parse::<IpnPattern>(&serialized)
-            .expect("Failed while parsing IpnRange");
+        let parsed_ipn = parse::<IpnPattern>(&serialized).expect("Failed while parsing IpnRange");
         assert_eq!(ipn_range_7, parsed_ipn);
 
         let mut encoder = Encoder::new();
         encoder.emit(&ipn_range_8);
         let serialized = encoder.build();
         assert_eq!(serialized, [0x86, 0x01, 0x01, 0x03, 0x02, 0x04, 0x00]);
-        let parsed_ipn = hardy_cbor::decode::parse::<IpnPattern>(&serialized)
-            .expect("Failed while parsing IpnRange");
+        let parsed_ipn = parse::<IpnPattern>(&serialized).expect("Failed while parsing IpnRange");
         assert_eq!(ipn_range_8, parsed_ipn);
 
         let mut encoder = Encoder::new();
         encoder.emit(&ipn_range_9);
         let serialized = encoder.build();
         assert_eq!(serialized, [0x85, 0x01, 0x01, 0x03, 0x02, 0x04]);
-        let parsed_ipn = hardy_cbor::decode::parse::<IpnPattern>(&serialized)
-            .expect("Failed while parsing IpnRange");
+        let parsed_ipn = parse::<IpnPattern>(&serialized).expect("Failed while parsing IpnRange");
         assert_eq!(ipn_range_9, parsed_ipn);
 
         let mut encoder = Encoder::new();
         encoder.emit(&ipn_range_10);
         let serialized = encoder.build();
         assert_eq!(serialized, [0x86, 0x01, 0x01, 0x03, 0x02, 0x04, 0x04]);
-        let parsed_ipn = hardy_cbor::decode::parse::<IpnPattern>(&serialized)
-            .expect("Failed while parsing IpnRange");
+        let parsed_ipn = parse::<IpnPattern>(&serialized).expect("Failed while parsing IpnRange");
         assert_eq!(ipn_range_10, parsed_ipn);
 
         let mut encoder = Encoder::new();
         encoder.emit(&ipn_range_11);
         let serialized = encoder.build();
         assert_eq!(serialized, [0x84, 0x00, 0x0A, 0x08, 0x14]);
-        let parsed_ipn = hardy_cbor::decode::parse::<IpnPattern>(&serialized)
-            .expect("Failed while parsing IpnRange");
+        let parsed_ipn = parse::<IpnPattern>(&serialized).expect("Failed while parsing IpnRange");
         assert_eq!(ipn_range_11, parsed_ipn);
     }
 
@@ -520,8 +529,8 @@ mod tests {
         let mut encoder = Encoder::new();
         encoder.emit(&ipn_item);
         let serialized = encoder.build();
-        let parsed_ipn = hardy_cbor::decode::parse::<IpnPatternItem>(&serialized)
-            .expect("Failed while parsing IpnItem");
+        let parsed_ipn =
+            parse::<IpnPatternItem>(&serialized).expect("Failed while parsing IpnItem");
         assert_eq!(parsed_ipn, ipn_item);
         let ipn_item = IpnPatternItem {
             allocator_id: IpnPattern::Wildcard,
@@ -531,8 +540,8 @@ mod tests {
         let mut encoder = Encoder::new();
         encoder.emit(&ipn_item);
         let serialized = encoder.build();
-        let parsed_ipn = hardy_cbor::decode::parse::<IpnPatternItem>(&serialized)
-            .expect("Failed while parsing IpnItem");
+        let parsed_ipn =
+            parse::<IpnPatternItem>(&serialized).expect("Failed while parsing IpnItem");
         assert_eq!(parsed_ipn, ipn_item);
         let ipn_item = IpnPatternItem {
             allocator_id: IpnPattern::Single(1),
@@ -542,8 +551,8 @@ mod tests {
         let mut encoder = Encoder::new();
         encoder.emit(&ipn_item);
         let serialized = encoder.build();
-        let parsed_ipn = hardy_cbor::decode::parse::<IpnPatternItem>(&serialized)
-            .expect("Failed while parsing IpnItem");
+        let parsed_ipn =
+            parse::<IpnPatternItem>(&serialized).expect("Failed while parsing IpnItem");
         assert_eq!(parsed_ipn, ipn_item);
         let ipn_item = IpnPatternItem {
             allocator_id: IpnPattern::Single(1),
@@ -553,8 +562,8 @@ mod tests {
         let mut encoder = Encoder::new();
         encoder.emit(&ipn_item);
         let serialized = encoder.build();
-        let parsed_ipn = hardy_cbor::decode::parse::<IpnPatternItem>(&serialized)
-            .expect("Failed while parsing IpnItem");
+        let parsed_ipn =
+            parse::<IpnPatternItem>(&serialized).expect("Failed while parsing IpnItem");
         assert_eq!(parsed_ipn, ipn_item);
         let ipn_item = IpnPatternItem {
             allocator_id: IpnPattern::Wildcard,
@@ -564,8 +573,8 @@ mod tests {
         let mut encoder = Encoder::new();
         encoder.emit(&ipn_item);
         let serialized = encoder.build();
-        let parsed_ipn = hardy_cbor::decode::parse::<IpnPatternItem>(&serialized)
-            .expect("Failed while parsing IpnItem");
+        let parsed_ipn =
+            parse::<IpnPatternItem>(&serialized).expect("Failed while parsing IpnItem");
         assert_eq!(parsed_ipn, ipn_item);
         let ipn_item = IpnPatternItem {
             allocator_id: IpnPattern::Range(Vec::from([IpnInterval::Range(1..=5)])),
@@ -575,8 +584,8 @@ mod tests {
         let mut encoder = Encoder::new();
         encoder.emit(&ipn_item);
         let serialized = encoder.build();
-        let parsed_ipn = hardy_cbor::decode::parse::<IpnPatternItem>(&serialized)
-            .expect("Failed while parsing IpnItem");
+        let parsed_ipn =
+            parse::<IpnPatternItem>(&serialized).expect("Failed while parsing IpnItem");
         assert_eq!(parsed_ipn, ipn_item);
         let ipn_item = IpnPatternItem {
             allocator_id: IpnPattern::Single(1),
@@ -586,8 +595,8 @@ mod tests {
         let mut encoder = Encoder::new();
         encoder.emit(&ipn_item);
         let serialized = encoder.build();
-        let parsed_ipn = hardy_cbor::decode::parse::<IpnPatternItem>(&serialized)
-            .expect("Failed while parsing IpnItem");
+        let parsed_ipn =
+            parse::<IpnPatternItem>(&serialized).expect("Failed while parsing IpnItem");
         assert_eq!(parsed_ipn, ipn_item);
         let ipn_item = IpnPatternItem {
             allocator_id: IpnPattern::Single(1),
@@ -597,8 +606,8 @@ mod tests {
         let mut encoder = Encoder::new();
         encoder.emit(&ipn_item);
         let serialized = encoder.build();
-        let parsed_ipn = hardy_cbor::decode::parse::<IpnPatternItem>(&serialized)
-            .expect("Failed while parsing IpnItem");
+        let parsed_ipn =
+            parse::<IpnPatternItem>(&serialized).expect("Failed while parsing IpnItem");
         assert_eq!(parsed_ipn, ipn_item);
         let ipn_item = IpnPatternItem {
             allocator_id: IpnPattern::Range(Vec::from([IpnInterval::Range(1..=5)])),
@@ -608,8 +617,8 @@ mod tests {
         let mut encoder = Encoder::new();
         encoder.emit(&ipn_item);
         let serialized = encoder.build();
-        let parsed_ipn = hardy_cbor::decode::parse::<IpnPatternItem>(&serialized)
-            .expect("Failed while parsing IpnItem");
+        let parsed_ipn =
+            parse::<IpnPatternItem>(&serialized).expect("Failed while parsing IpnItem");
         assert_eq!(parsed_ipn, ipn_item);
         let ipn_item = IpnPatternItem {
             allocator_id: IpnPattern::Wildcard,
@@ -619,8 +628,8 @@ mod tests {
         let mut encoder = Encoder::new();
         encoder.emit(&ipn_item);
         let serialized = encoder.build();
-        let parsed_ipn = hardy_cbor::decode::parse::<IpnPatternItem>(&serialized)
-            .expect("Failed while parsing IpnItem");
+        let parsed_ipn =
+            parse::<IpnPatternItem>(&serialized).expect("Failed while parsing IpnItem");
         assert_eq!(parsed_ipn, ipn_item);
 
         let ipn_item = IpnPatternItem {
@@ -631,8 +640,8 @@ mod tests {
         let mut encoder = Encoder::new();
         encoder.emit(&ipn_item);
         let serialized = encoder.build();
-        let parsed_ipn = hardy_cbor::decode::parse::<IpnPatternItem>(&serialized)
-            .expect("Failed while parsing IpnItem");
+        let parsed_ipn =
+            parse::<IpnPatternItem>(&serialized).expect("Failed while parsing IpnItem");
         assert_eq!(parsed_ipn, ipn_item);
         let ipn_item = IpnPatternItem {
             allocator_id: IpnPattern::Single(4294967295),
@@ -642,20 +651,21 @@ mod tests {
         let mut encoder = Encoder::new();
         encoder.emit(&ipn_item);
         let serialized = encoder.build();
-        let parsed_ipn = hardy_cbor::decode::parse::<IpnPatternItem>(&serialized)
-            .expect("Failed while parsing IpnItem");
+        let parsed_ipn =
+            parse::<IpnPatternItem>(&serialized).expect("Failed while parsing IpnItem");
         assert_eq!(parsed_ipn, ipn_item);
         let ipn_item = IpnPatternItem {
             allocator_id: IpnPattern::Single(1),
             node_number: IpnPattern::Single(2),
             service_number: IpnPattern::Single(4294967295),
+            // NOTE: The specification specifies Service Number, with domain 0 to 2^64-1 inclusive.
             // service_number: IpnPattern::Single(18446744073709551615),
         };
         let mut encoder = Encoder::new();
         encoder.emit(&ipn_item);
         let serialized = encoder.build();
-        let parsed_ipn = hardy_cbor::decode::parse::<IpnPatternItem>(&serialized)
-            .expect("Failed while parsing IpnItem");
+        let parsed_ipn =
+            parse::<IpnPatternItem>(&serialized).expect("Failed while parsing IpnItem");
         assert_eq!(parsed_ipn, ipn_item);
     }
 
@@ -665,91 +675,295 @@ mod tests {
         let mut encoder = Encoder::new();
         encoder.emit(&eid_pattern);
         let serialized = encoder.build();
-        let parsed_pattern = hardy_cbor::decode::parse::<EidPattern>(&serialized)
-            .expect("Failed while parsing EidPattern");
+        let parsed_pattern =
+            parse::<EidPattern>(&serialized).expect("Failed while parsing EidPattern");
         assert_eq!(parsed_pattern, eid_pattern);
 
         let eid_pattern: EidPattern = "ipn:[1,5].[1-2,5-9].[1,5-9]".parse().unwrap();
         let mut encoder = Encoder::new();
         encoder.emit(&eid_pattern);
         let serialized = encoder.build();
-        let parsed_pattern = hardy_cbor::decode::parse::<EidPattern>(&serialized)
-            .expect("Failed while parsing EidPattern");
+        let parsed_pattern =
+            parse::<EidPattern>(&serialized).expect("Failed while parsing EidPattern");
         assert_eq!(parsed_pattern, eid_pattern);
 
         let eid_pattern: EidPattern = "ipn:[1-2,5].[1,5,9].[1-2,5-9,12+]".parse().unwrap();
         let mut encoder = Encoder::new();
         encoder.emit(&eid_pattern);
         let serialized = encoder.build();
-        let parsed_pattern = hardy_cbor::decode::parse::<EidPattern>(&serialized)
-            .expect("Failed while parsing EidPattern");
+        let parsed_pattern =
+            parse::<EidPattern>(&serialized).expect("Failed while parsing EidPattern");
         assert_eq!(parsed_pattern, eid_pattern);
 
         let eid_pattern: EidPattern = "ipn:1.[1,5+].[1-2,5+]".parse().unwrap();
         let mut encoder = Encoder::new();
         encoder.emit(&eid_pattern);
         let serialized = encoder.build();
-        let parsed_pattern = hardy_cbor::decode::parse::<EidPattern>(&serialized)
-            .expect("Failed while parsing EidPattern");
+        let parsed_pattern =
+            parse::<EidPattern>(&serialized).expect("Failed while parsing EidPattern");
         assert_eq!(parsed_pattern, eid_pattern);
 
         let eid_pattern: EidPattern = "ipn:[0,2].[0-1,3-4].[0-5,10]".parse().unwrap();
         let mut encoder = Encoder::new();
         encoder.emit(&eid_pattern);
         let serialized = encoder.build();
-        let parsed_pattern = hardy_cbor::decode::parse::<EidPattern>(&serialized)
-            .expect("Failed while parsing EidPattern");
+        let parsed_pattern =
+            parse::<EidPattern>(&serialized).expect("Failed while parsing EidPattern");
         assert_eq!(parsed_pattern, eid_pattern);
 
         let eid_pattern: EidPattern = "ipn:[0,2,4,6,8,10,12,14,16,18,20].2.2".parse().unwrap();
         let mut encoder = Encoder::new();
         encoder.emit(&eid_pattern);
         let serialized = encoder.build();
-        let parsed_pattern = hardy_cbor::decode::parse::<EidPattern>(&serialized)
-            .expect("Failed while parsing EidPattern");
+        let parsed_pattern =
+            parse::<EidPattern>(&serialized).expect("Failed while parsing EidPattern");
         assert_eq!(parsed_pattern, eid_pattern);
 
         let eid_pattern: EidPattern = "ipn:1.2.3|ipn:4.5.6".parse().unwrap();
         let mut encoder = Encoder::new();
         encoder.emit(&eid_pattern);
         let serialized = encoder.build();
-        let parsed_pattern = hardy_cbor::decode::parse::<EidPattern>(&serialized)
-            .expect("Failed while parsing EidPattern");
+        let parsed_pattern =
+            parse::<EidPattern>(&serialized).expect("Failed while parsing EidPattern");
         assert_eq!(parsed_pattern, eid_pattern);
 
         let eid_pattern: EidPattern = "ipn:1.2.3|ipn:4.5.6|ipn:7.8.9".parse().unwrap();
         let mut encoder = Encoder::new();
         encoder.emit(&eid_pattern);
         let serialized = encoder.build();
-        let parsed_pattern = hardy_cbor::decode::parse::<EidPattern>(&serialized)
-            .expect("Failed while parsing EidPattern");
+        let parsed_pattern =
+            parse::<EidPattern>(&serialized).expect("Failed while parsing EidPattern");
         assert_eq!(parsed_pattern, eid_pattern);
 
         let eid_pattern: EidPattern = "ipn:1.2.[1-5]|ipn:*.*.*|ipn:7.8.9".parse().unwrap();
         let mut encoder = Encoder::new();
         encoder.emit(&eid_pattern);
         let serialized = encoder.build();
-        let parsed_pattern = hardy_cbor::decode::parse::<EidPattern>(&serialized)
-            .expect("Failed while parsing EidPattern");
+        let parsed_pattern =
+            parse::<EidPattern>(&serialized).expect("Failed while parsing EidPattern");
         assert_eq!(parsed_pattern, eid_pattern);
 
         let eid_pattern: EidPattern = "ipn:[1,5-9].[0,3+].[2-4,10,20+]".parse().unwrap();
         let mut encoder = Encoder::new();
         encoder.emit(&eid_pattern);
         let serialized = encoder.build();
-        let parsed_pattern = hardy_cbor::decode::parse::<EidPattern>(&serialized)
-            .expect("Failed while parsing EidPattern");
+        let parsed_pattern =
+            parse::<EidPattern>(&serialized).expect("Failed while parsing EidPattern");
         assert_eq!(parsed_pattern, eid_pattern);
     }
 
-    // #[test]
-    fn _test_any_ssp_roundtrip() {
+    #[test]
+    fn test_any_ssp_roundtrip() {
         let eid_pattern: EidPattern = "dtn:**".parse().unwrap();
         let mut encoder = Encoder::new();
         encoder.emit(&eid_pattern);
         let serialized = encoder.build();
-        let parsed_pattern = hardy_cbor::decode::parse::<EidPattern>(&serialized)
-            .expect("Failed while parsing EidPattern");
+        let parsed_pattern =
+            parse::<EidPattern>(&serialized).expect("Failed while parsing EidPattern");
         assert_eq!(parsed_pattern, eid_pattern);
+    }
+
+    // NOTE: Uses work-around at line 185 for skipping to the end of the array.
+    #[test]
+    fn test_decode_any_ssp_multiple_ids() {
+        let serialized = [0x81, 0x83, 0xF6, 0x02, 0x63, b'i', b'p', b'n'];
+        assert_eq!(
+            parse::<EidPattern>(&serialized).unwrap(),
+            "ipn:**".parse().unwrap()
+        );
+    }
+
+    // EidPatternItem variants.
+
+    #[test]
+    fn test_any_scheme_roundtrip() {
+        let any_pattern = EidPattern(Repr::Any);
+        let mut encoder = Encoder::new();
+        encoder.emit(&any_pattern);
+        let serialized = encoder.build();
+        let parsed_pattern =
+            parse::<EidPattern>(&serialized).expect("Failed while parsing EidPattern");
+        assert_eq!(parsed_pattern, any_pattern);
+    }
+
+    #[test]
+    fn test_any_numeric_scheme_roundtrip() {
+        let any_numeric_scheme =
+            EidPattern(Repr::Set(Box::new([EidPatternItem::AnyNumericScheme(
+                65536,
+            )])));
+        let mut encoder = Encoder::new();
+        encoder.emit(&any_numeric_scheme);
+        let serialized = encoder.build();
+        let parsed_pattern =
+            parse::<EidPattern>(&serialized).expect("Failed while parsing EidPattern");
+        assert_eq!(parsed_pattern, any_numeric_scheme);
+    }
+
+    #[test]
+    fn test_any_text_scheme_roundtrip() {
+        let any_text_scheme = EidPattern(Repr::Set(Box::new([EidPatternItem::AnyTextScheme(
+            "example-scheme".to_string(),
+        )])));
+        let mut encoder = Encoder::new();
+        encoder.emit(&any_text_scheme);
+        let serialized = encoder.build();
+        let parsed_pattern =
+            parse::<EidPattern>(&serialized).expect("Failed while parsing EidPattern");
+        assert_eq!(parsed_pattern, any_text_scheme);
+    }
+
+    #[test]
+    fn test_any_ssp_ipn_normalizes() {
+        // [null, 2] must decode to the same value as "ipn:**".
+        let serialized = [0x81, 0x82, 0xF6, 0x02];
+        let parsed = parse::<EidPattern>(&serialized).unwrap();
+        let expected: EidPattern = "ipn:**".parse().unwrap();
+        assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn test_any_ssp_dtn_roundtrip() {
+        // Must work with and without dtn-pat-item.
+        let any_dtn_scheme: EidPattern = "dtn:**".parse().unwrap();
+        let mut encoder = Encoder::new();
+        encoder.emit(&any_dtn_scheme);
+        let serialized = encoder.build();
+        #[cfg(feature = "dtn-pat-item")]
+        assert_eq!(serialized, [0x81, 0x82, 0xF6, 0x01]);
+        #[cfg(not(feature = "dtn-pat-item"))]
+        assert_eq!(serialized, [0x81, 0x82, 0xF6, 0x63, b'd', b't', b'n']);
+    }
+
+    // Decoding errors.
+
+    #[test]
+    fn test_decode_unexpected_scheme_number() {
+        let serialized = [0x81, 0x82, 0x05, 0x01];
+        let res = parse::<EidPattern>(&serialized);
+        assert!(matches!(
+            res,
+            Err(PatternDecodeError::UnexpectedSchemeNumber(5))
+        ));
+    }
+
+    #[test]
+    fn test_decode_ipn_field_overflow() {
+        // [2, [4294967296, 0, 0]]: allocator one above u32::MAX.
+        let serialized = [
+            0x81, 0x82, 0x02, 0x83, 0x1B, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00,
+        ];
+        let res = parse::<EidPattern>(&serialized);
+        assert!(matches!(res, Err(PatternDecodeError::ValueOutOfRange)));
+    }
+
+    // TODO: Adjust after Match None pattern is implemented accodring to the specification.
+    #[test]
+    fn test_decode_empty_array() {
+        // []: an array with no elements.
+        let err = parse::<EidPattern>(&[0x80]).unwrap_err();
+        assert!(
+            matches!(err, PatternDecodeError::IndefiniteOrEmptyArray),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_decode_empty_item_array() {
+        // [[]]: an element array with no elements.
+        let err = parse::<EidPattern>(&[0x81, 0x80]).unwrap_err();
+        assert!(
+            matches!(err, PatternDecodeError::IndefiniteOrEmptyArray),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_decode_empty_range_array() {
+        // [[2, [1, 2, []]]]: a range with no least value.
+        let err = parse::<EidPattern>(&[0x81, 0x82, 0x02, 0x83, 0x01, 0x02, 0x80]).unwrap_err();
+        assert!(
+            matches!(err, PatternDecodeError::IndefiniteOrEmptyArray),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_decode_allocator_above_u32() {
+        // [[2, [4294967296, 0, 0]]]
+        let bytes = [
+            0x81, 0x82, 0x02, 0x83, 0x1B, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00,
+        ];
+        let err = parse::<EidPattern>(&bytes).unwrap_err();
+        assert!(
+            matches!(err, PatternDecodeError::ValueOutOfRange),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_decode_node_above_u32() {
+        // [[2, [0, 4294967296, 0]]]
+        let bytes = [
+            0x81, 0x82, 0x02, 0x83, 0x00, 0x1B, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0x00,
+        ];
+        let err = parse::<EidPattern>(&bytes).unwrap_err();
+        assert!(
+            matches!(err, PatternDecodeError::ValueOutOfRange),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    // Decoding to canonical form.
+
+    #[test]
+    fn test_decode_single_value_range_is_single() {
+        // [[2, [1, 2, [10, 0]]]] must equal "ipn:1.2.10" (Single(10))
+        let parsed =
+            parse::<EidPattern>(&[0x81, 0x82, 0x02, 0x83, 0x01, 0x02, 0x82, 0x0A, 0x00]).unwrap();
+        let expected: EidPattern = "ipn:1.2.10".parse().unwrap();
+        assert_eq!(parsed, expected);
+    }
+
+    // Overflowing ranges.
+    #[test]
+    fn test_decode_range_end_overflows() {
+        // [[2, [1, [u32::MAX, 1], 2]]]: start + width = 4294967296, which exceeds u32::MAX
+        let bytes = [
+            0x81, 0x82, 0x02, 0x83, 0x01, 0x82, 0x1A, 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x02,
+        ];
+        let err = parse::<EidPattern>(&bytes).unwrap_err();
+        assert!(
+            matches!(err, PatternDecodeError::RangeDecodeOverflow),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_decode_next_interval_start_overflows() {
+        // [[2, [1, [0, u32::MAX, 0, 0], 2]]]: the first interval is 0..=u32::MAX,
+        // so the excluded stretch after it would start at u32::MAX + 1.
+        let bytes = [
+            0x81, 0x82, 0x02, 0x83, 0x01, 0x84, 0x00, 0x1A, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00,
+            0x02,
+        ];
+        let err = parse::<EidPattern>(&bytes).unwrap_err();
+        println!("{:?}", err);
+        assert!(
+            matches!(err, PatternDecodeError::RangeDecodeOverflow),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_decode_range_ending_exactly_at_u32_max_is_ok() {
+        // [[2, [1, [u32::MAX - 1, 1], 2]]]: ends exactly at u32::MAX must not overflow.
+        let bytes = [
+            0x81, 0x82, 0x02, 0x83, 0x01, 0x82, 0x1A, 0xFF, 0xFF, 0xFF, 0xFE, 0x01, 0x02,
+        ];
+        assert!(parse::<EidPattern>(&bytes).is_ok());
     }
 }
