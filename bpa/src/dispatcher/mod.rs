@@ -427,14 +427,88 @@ impl Dispatcher {
 
 #[cfg(test)]
 pub mod tests {
-    use hardy_bpv7::eid::{IpnNodeId, NodeId};
+    use core::num::NonZeroU64;
+
+    use hardy_bpv7::{
+        bpsec::no_keys,
+        bundle::Id,
+        eid::{IpnNodeId, NodeId},
+    };
 
     use super::*;
     use crate::{
+        bundle::parse::parse_validate_with_provider,
+        cla::{Cla, ClaAddress, ForwardBundleResult, Segment, Sink},
         keys::NullKeyProvider,
         routing::RibBuilder,
-        storage::{BundleMemStorage, MetadataMemStorage},
+        storage::{BundleMemStorage, BundleStorage, MetadataMemStorage, MetadataStorage},
+        stream,
     };
+
+    // A CLA that records each offered bundle id and keeps its sink.
+    pub struct RecordingCla {
+        pub sink: Once<Box<dyn Sink>>,
+        pub offers_tx: flume::Sender<Id>,
+    }
+
+    impl RecordingCla {
+        pub fn new() -> (Arc<Self>, flume::Receiver<Id>) {
+            let (offers_tx, offers_rx) = flume::bounded(16);
+            (
+                Arc::new(Self {
+                    sink: Once::new(),
+                    offers_tx,
+                }),
+                offers_rx,
+            )
+        }
+    }
+
+    #[async_trait]
+    impl Cla for RecordingCla {
+        async fn on_register(
+            &self,
+            sink: Box<dyn Sink>,
+            _node_ids: &[NodeId],
+            _max_bundle_size: Option<NonZeroU64>,
+        ) {
+            self.sink.call_once(|| sink);
+        }
+
+        async fn on_unregister(&self) {}
+
+        async fn forward(
+            &self,
+            _lane: Option<u32>,
+            _cla_addr: &ClaAddress,
+            bundle_id: &Id,
+            _total_len: u64,
+            _stream: &mut dyn stream::Receiver<Segment>,
+        ) -> cla::Result<ForwardBundleResult> {
+            let _ = self.offers_tx.send(bundle_id.clone());
+            Ok(ForwardBundleResult::Sent)
+        }
+    }
+
+    // Stores `data` and inserts its metadata at `status`, as a stop would
+    // leave them.
+    pub async fn insert_stored(
+        metadata_store: &dyn MetadataStorage,
+        data_store: &dyn BundleStorage,
+        data: Bytes,
+        status: BundleStatus,
+    ) -> Bundle {
+        let storage_name = data_store.save(data.clone()).await.unwrap();
+        let mut metadata = BundleMetadata::originated();
+        metadata.storage_name = Some(storage_name);
+        let bundle = Bundle {
+            bpv7: parse_validate_with_provider(data, no_keys).unwrap(),
+            metadata,
+            status,
+        };
+        assert!(metadata_store.insert(&bundle).await.unwrap());
+        bundle
+    }
 
     pub async fn dispatcher(
         metadata_store: Arc<MetadataMemStorage>,
