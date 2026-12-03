@@ -2131,6 +2131,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hardy-frame"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures",
+ "futures-core",
+ "portable-atomic",
+ "thiserror",
+]
+
+[[package]]
 name = "hardy-localdisk-storage"
 version = "0.6.0"
 dependencies = [
