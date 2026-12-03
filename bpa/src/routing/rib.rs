@@ -275,7 +275,7 @@ impl Rib {
         self.tasks.shutdown().await;
     }
 
-    /// Route `bundle` against the current table, pairing the result with
+    /// Routes `bundle` against the current table, pairing the result with
     /// the table it walked.
     #[cfg_attr(feature = "instrument", instrument(skip_all,fields(bundle.id = %bundle.id())))]
     pub fn decide(&self, bundle: &Bundle) -> Decision {
@@ -329,7 +329,7 @@ impl Rib {
         }
     }
 
-    /// Capture an identity token for the current route table contents.
+    /// Captures an identity token for the current route table contents.
     ///
     /// Every table mutation publishes a fresh `Arc` (and no-op mutations
     /// publish nothing), so comparing tokens detects whether *any* routing
@@ -420,7 +420,7 @@ impl Rib {
         };
 
         if matches!(action, Action::Route(_)) {
-            // Preempt any queues now resolving through the new route
+            // Queues now resolving through the new route are preempted.
             for v in vias {
                 if let Some(peers) = self.find_peers(&v) {
                     self.reset_peer_queues(peers).await;
@@ -428,7 +428,8 @@ impl Rib {
             }
         }
 
-        // notify if not AdminEndpoint
+        // The admin endpoint's entries exist from construction, so no Waiting
+        // bundle awaits them.
         if !matches!(action, Action::Internal(InternalAction::AdminEndpoint)) {
             self.request_poll();
         }
@@ -612,12 +613,7 @@ impl Rib {
     }
 
     pub(crate) async fn shutdown_agents(&self) {
-        let agents = {
-            let mut locked = self.agents.lock();
-            let mut v = Vec::with_capacity(locked.len());
-            v.extend(locked.drain());
-            v
-        };
+        let agents = self.agents.lock().drain().collect::<Vec<_>>();
 
         if !agents.is_empty() {
             metrics::gauge!("bpa.rib.agents").decrement(agents.len() as f64);
@@ -672,16 +668,18 @@ impl Rib {
 
 #[cfg(test)]
 mod tests {
-    use core::num::NonZeroUsize;
+    use core::{num::NonZeroUsize, pin::pin};
 
+    use futures::poll;
     use hardy_bpv7::eid::{IpnNodeId, Service as EidService};
 
     use super::*;
-    use crate::bundle::tests::test_bundle;
-    use crate::filter::slots::MetadataDelta;
-    use crate::services::registry::ServiceImpl;
-    use crate::services::tests::NullService;
-    use crate::storage::{BundleMemStorage, MetadataMemStorage};
+    use crate::{
+        bundle::{BundleStatus, tests::test_bundle},
+        filter::slots::MetadataDelta,
+        services::{registry::ServiceImpl, tests::NullService},
+        storage::{BundleMemStorage, MetadataMemStorage},
+    };
 
     fn make_store() -> Arc<Store> {
         Arc::new(Store::new(
@@ -707,12 +705,12 @@ mod tests {
         make_rib_from(make_store())
     }
 
-    /// A complete `Service` for route entries: `Service::new` demands the
-    /// delivery queue and canonical EID, so the test wires a real channel.
+    // A complete `Service` for route entries: `Service::new` demands the
+    // delivery queue and canonical EID, so the test wires a real channel.
     fn make_service(store: &Arc<Store>, eid: &str) -> Arc<Service> {
         let eid: Eid = eid.parse().unwrap();
         let (tx, _rx) = store.channel(
-            crate::bundle::BundleStatus::DeliverPending {
+            BundleStatus::DeliverPending {
                 service: eid.clone(),
             },
             1,
@@ -935,18 +933,14 @@ mod tests {
         add_local_forward(&rib, ipn_node(11), 11);
 
         let bundle = make_bundle("ipn:0.50.1");
-        let result1 = rib.decide(&bundle).action;
-        let peer1 = match result1 {
-            Some(DispatchAction::Forward { peer: p, .. }) => p,
-            other => panic!("Expected Forward, got {other:?}"),
+        let Some(DispatchAction::Forward { peer: peer1, .. }) = rib.decide(&bundle).action else {
+            panic!("expected Forward");
         };
 
         let mut bundle2 = make_bundle("ipn:0.50.1");
         bundle2.bpv7.primary.id = bundle.id().clone();
-        let result2 = rib.decide(&bundle2).action;
-        let peer2 = match result2 {
-            Some(DispatchAction::Forward { peer: p, .. }) => p,
-            other => panic!("Expected Forward, got {other:?}"),
+        let Some(DispatchAction::Forward { peer: peer2, .. }) = rib.decide(&bundle2).action else {
+            panic!("expected Forward");
         };
 
         assert_eq!(peer1, peer2, "ECMP selection must be deterministic");
@@ -980,9 +974,12 @@ mod tests {
         // no route of its own — the key selects the group.
         let mut bundle = make_bundle("ipn:0.60.1");
         set_routing(&mut bundle, None, Some("ipn:0.50.7"));
-        let keyed_off_destination = match rib.decide(&bundle).action {
-            Some(DispatchAction::Forward { peer, .. }) => peer,
-            other => panic!("Expected Forward, got {other:?}"),
+        let Some(DispatchAction::Forward {
+            peer: keyed_off_destination,
+            ..
+        }) = rib.decide(&bundle).action
+        else {
+            panic!("expected Forward");
         };
         assert!(
             keyed_off_destination == 10 || keyed_off_destination == 11,
@@ -994,16 +991,14 @@ mod tests {
         // RoutingKey, provided the walks resolve to the same group. This
         // holds for every hash seed — lookup state is not hash input.
         let bundle = make_bundle("ipn:0.50.1");
-        let unkeyed = match rib.decide(&bundle).action {
-            Some(DispatchAction::Forward { peer, .. }) => peer,
-            other => panic!("Expected Forward, got {other:?}"),
+        let Some(DispatchAction::Forward { peer: unkeyed, .. }) = rib.decide(&bundle).action else {
+            panic!("expected Forward");
         };
         let mut keyed = make_bundle("ipn:0.50.1");
         keyed.bpv7.primary.id = bundle.id().clone();
         set_routing(&mut keyed, Some(TableId::DEFAULT), Some("ipn:0.50.7"));
-        let keyed = match rib.decide(&keyed).action {
-            Some(DispatchAction::Forward { peer, .. }) => peer,
-            other => panic!("Expected Forward, got {other:?}"),
+        let Some(DispatchAction::Forward { peer: keyed, .. }) = rib.decide(&keyed).action else {
+            panic!("expected Forward");
         };
         assert_eq!(
             unkeyed, keyed,
@@ -1015,33 +1010,26 @@ mod tests {
     fn test_ecmp_direct_forwards() {
         let rib = make_rib();
 
-        // Two direct forward peers for the same node (redundant CLA links)
+        // Two direct forward peers for the same node: redundant CLA links.
         add_local_forward(&rib, ipn_node(2), 42);
         add_local_forward(&rib, ipn_node(2), 43);
 
-        // find_peers returns both
         let peers = rib.find_peers(&"ipn:0.2.1".parse().unwrap());
         assert_eq!(peers, Some([42, 43].into()));
 
-        // find resolves deterministically to one of them
         let bundle = make_bundle("ipn:0.2.1");
-        let result = rib.decide(&bundle).action;
-        let peer = match result {
-            Some(DispatchAction::Forward { peer: p, .. }) => p,
-            other => panic!("Expected Forward, got {other:?}"),
+        let Some(DispatchAction::Forward { peer, .. }) = rib.decide(&bundle).action else {
+            panic!("expected Forward");
         };
         assert!(
             peer == 42 || peer == 43,
             "Peer must be one of the direct forwards, got {peer}"
         );
 
-        // Same bundle deterministically picks the same peer
         let mut bundle2 = make_bundle("ipn:0.2.1");
         bundle2.bpv7.primary.id = bundle.id().clone();
-        let result2 = rib.decide(&bundle2).action;
-        let peer2 = match result2 {
-            Some(DispatchAction::Forward { peer: p, .. }) => p,
-            other => panic!("Expected Forward, got {other:?}"),
+        let Some(DispatchAction::Forward { peer: peer2, .. }) = rib.decide(&bundle2).action else {
+            panic!("expected Forward");
         };
         assert_eq!(peer, peer2, "ECMP selection must be deterministic");
     }
@@ -1252,8 +1240,8 @@ mod tests {
         // reset_peer_queues() flips nothing.
         add_local_forward(&rib, ipn_node(2), 42);
 
-        let mut notified = core::pin::pin!(rib.poll_waiting_notify.notified());
-        assert!(futures::poll!(notified.as_mut()).is_pending());
+        let mut notified = pin!(rib.poll_waiting_notify.notified());
+        assert!(poll!(notified.as_mut()).is_pending());
 
         rib.add(
             "ipn:0.7.*".parse().unwrap(),
@@ -1265,7 +1253,7 @@ mod tests {
         .unwrap();
 
         assert!(
-            futures::poll!(notified.as_mut()).is_ready(),
+            poll!(notified.as_mut()).is_ready(),
             "Route add must wake the Waiting poller even when no peer queue was preempted"
         );
     }

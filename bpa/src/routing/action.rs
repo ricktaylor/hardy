@@ -7,8 +7,12 @@ use crate::{Arc, services::registry::Service};
 /// What routing agents configure. Validated on insert into the route table.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RouteAction {
+    /// Forward towards a next-hop EID, which the table resolves in turn;
+    /// the null endpoint and the local node are rejected.
     Via(Eid),
+    /// Forward back towards the node the bundle came from.
     Reflect,
+    /// Drop the bundle, with a status report reason when one is wanted.
     Drop(Option<ReasonCode>),
 }
 
@@ -125,7 +129,6 @@ impl PartialOrd for Action {
 
 impl Ord for Action {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Drop < AdminEndpoint < Local < Forward < Reflect < Via
         let rank = |a: &Action| -> u8 {
             match a {
                 Action::Route(RouteAction::Drop(_)) => 0,

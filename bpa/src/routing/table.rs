@@ -8,8 +8,10 @@ use tracing::trace;
 #[cfg(feature = "instrument")]
 use tracing::instrument;
 
-use super::action::{Action, InternalAction, RouteAction};
-use super::{Error, Result};
+use super::{
+    Error, Result,
+    action::{Action, InternalAction, RouteAction},
+};
 use crate::{
     Arc, BTreeMap, BTreeSet, HashSet, btree_map, node_ids::NodeIds, services::registry::Service,
 };
@@ -195,7 +197,7 @@ impl RouteTable {
     ) -> Option<LookupResult<'a>> {
         trace!("Looking for route for {to}");
 
-        let mut peers: PeerVec<'a> = SmallVec::new();
+        let mut peers: Peers<'a> = SmallVec::new();
         for entries in self.routes.values() {
             for (pattern, actions) in entries {
                 if pattern.matches(to) {
@@ -221,9 +223,9 @@ impl RouteTable {
                                 let sub_result = self.find_recurse(via, reflect, trail);
                                 trail.pop();
 
-                                // Carry each peer's resolved next-hop up unchanged: it is the
-                                // adjacent neighbour EID recorded at the Forward base case, which
-                                // is what egress filters need, not this intermediate via.
+                                // Each peer's resolved next-hop is carried up unchanged: it is
+                                // the adjacent neighbour EID recorded at the Forward base case,
+                                // which egress filters need, not this intermediate via.
                                 match sub_result {
                                     Some(LookupResult::Forward(sub_peer, sub_next)) => {
                                         sorted_insert(&mut peers, sub_peer, sub_next);
@@ -299,9 +301,9 @@ pub(super) type Trail<'a> = SmallVec<[&'a Eid; 4]>;
 /// Candidate next-hop peers accumulated during a lookup. The non-ECMP case
 /// resolves to zero or one peer, which the inline capacity holds without
 /// allocating.
-type PeerVec<'a> = SmallVec<[(u32, &'a Eid); 2]>;
+type Peers<'a> = SmallVec<[(u32, &'a Eid); 2]>;
 
-fn sorted_insert<'a>(peers: &mut PeerVec<'a>, peer: u32, next_hop: &'a Eid) {
+fn sorted_insert<'a>(peers: &mut Peers<'a>, peer: u32, next_hop: &'a Eid) {
     if let Err(idx) = peers.binary_search_by_key(&peer, |(p, _)| *p) {
         peers.insert(idx, (peer, next_hop));
     }
@@ -309,9 +311,10 @@ fn sorted_insert<'a>(peers: &mut PeerVec<'a>, peer: u32, next_hop: &'a Eid) {
 
 #[cfg(test)]
 mod tests {
+    use hardy_bpv7::eid::IpnNodeId;
+
     use super::*;
     use crate::node_ids::NodeIds;
-    use hardy_bpv7::eid::IpnNodeId;
 
     fn make_table() -> RouteTable {
         RouteTable::new(Arc::new(NodeIds {
@@ -331,9 +334,10 @@ mod tests {
     }
 
     #[test]
-    // Service's Hash/Eq/Ord are keyed on service_id only; the registration
-    // cancellation token's interior mutability never participates.
-    #[allow(clippy::mutable_key_type)]
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "Service's Hash, Eq and Ord are keyed on service_id only; the registration token's interior mutability never participates"
+    )]
     fn test_admin_endpoint_at_construction() {
         let table = make_table();
         let entries = table.routes.get(&0).unwrap();
@@ -367,6 +371,8 @@ mod tests {
         assert!(table.remove(&"ipn:0.2.*".parse().unwrap(), &e, 0));
     }
 
+    // The vias impacted by a change are those of routes at the same or a
+    // lower priority whose pattern is within the changed one.
     #[test]
     fn test_impacted_subsets() {
         let mut table = make_table();
@@ -389,14 +395,27 @@ mod tests {
             )
             .unwrap();
 
-        assert!(table.routes.contains_key(&10));
-        assert!(table.routes.contains_key(&20));
+        assert_eq!(
+            table.impacted_vias(&"ipn:*.*".parse().unwrap(), 10),
+            ["ipn:0.2.0".parse().unwrap()].into()
+        );
+        assert!(
+            table
+                .impacted_vias(&"ipn:0.3.*".parse().unwrap(), 10)
+                .is_empty()
+        );
+        assert!(
+            table
+                .impacted_vias(&"ipn:*.*".parse().unwrap(), 11)
+                .is_empty()
+        );
     }
 
     #[test]
-    // Service's Hash/Eq/Ord are keyed on service_id only; the registration
-    // cancellation token's interior mutability never participates.
-    #[allow(clippy::mutable_key_type)]
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "Service's Hash, Eq and Ord are keyed on service_id only; the registration token's interior mutability never participates"
+    )]
     fn test_local_action_sort() {
         let admin = Action::Internal(InternalAction::AdminEndpoint);
         let forward_1 = Action::Internal(InternalAction::Forward(1));
@@ -431,9 +450,10 @@ mod tests {
     }
 
     #[test]
-    // Service's Hash/Eq/Ord are keyed on service_id only; the registration
-    // cancellation token's interior mutability never participates.
-    #[allow(clippy::mutable_key_type)]
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "Service's Hash, Eq and Ord are keyed on service_id only; the registration token's interior mutability never participates"
+    )]
     fn test_route_entry_sort() {
         let mut set = BTreeSet::new();
 
@@ -475,9 +495,10 @@ mod tests {
     }
 
     #[test]
-    // Service's Hash/Eq/Ord are keyed on service_id only; the registration
-    // cancellation token's interior mutability never participates.
-    #[allow(clippy::mutable_key_type)]
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "Service's Hash, Eq and Ord are keyed on service_id only; the registration token's interior mutability never participates"
+    )]
     fn test_entry_dedup() {
         let mut set = BTreeSet::new();
         let e1 = entry(Action::Route(RouteAction::Reflect), "src");
@@ -525,7 +546,6 @@ mod tests {
             other => panic!("unexpected lookup result: {other:?}"),
         }
 
-        // Removing the union removes every member.
         assert!(table.remove(&union, &union_entry, 10));
         assert!(
             table
