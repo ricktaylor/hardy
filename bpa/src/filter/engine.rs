@@ -1,23 +1,11 @@
 //! The chain runner: executes the frozen per-hook chains inline.
 //!
-//! Filter invocations are synchronous and the reader borrows the caller's
-//! decoded bundle, buffer, BCB OperationSets, and key source — borrows that
-//! cannot cross a spawn boundary — so every chain runs inline on the calling
-//! task. An empty chain costs one branch: nothing is parsed and nothing is
-//! allocated. A Rewriter that edits costs a full copy of the wire form — the
-//! edits are materialised before the next link reads them — so each editing
-//! link adds one bundle's size to the attempt's peak memory, on every attempt.
-//!
-//! Every runner returns the bundle to the caller with its outcome, so a
-//! claimed bundle's status is always resolved by the site that claimed it:
-//! no re-fetch, no restore path. No chain has an error path. The input
-//! runners decode nothing themselves, running on the door's own header
-//! decode. The output chains' bytes were validated at ingress, so an output
-//! chain that cannot decode them has met a BPA bug or storage corruption;
-//! and a Rewriter execution failure means a rewrite that was meant to work
-//! has not. Either way processing beyond it is undefined, and the engine
-//! panics, which aborts the process — the fail-fast rule, by analogy with a
-//! storage fault.
+//! The reader borrows the caller's decoded bundle, buffer, BCB OperationSets
+//! and key source, which cannot cross a spawn boundary, so every chain runs
+//! on the calling task. Every runner returns the bundle with its outcome, so
+//! the site that claimed the bundle resolves its status. No chain has an
+//! error path: an output chain whose bytes do not decode, or a Rewriter
+//! whose accepted edit fails to materialise, panics and aborts the process.
 
 use core::{fmt::Debug, mem::take};
 
@@ -44,26 +32,23 @@ use crate::{
     keys::KeyProvider,
 };
 
-// One spelling per hook, shared by the metric labels and diagnostics.
 const INGRESS: &str = "ingress";
 const ORIGINATE: &str = "originate";
 const EGRESS: &str = "egress";
 const DELIVER: &str = "deliver";
 
-/// A hook chain's verdict over a bundle, which travels back to its
-/// claimant with it.
+/// A hook chain's verdict over a bundle, returned to its claimant with it.
+#[derive(Debug)]
 pub enum ChainOutcome {
-    /// The bundle passed the chain; the pair remains consistent (a Rewriter
-    /// pass returns the rewritten bytes and re-indexed block map).
+    /// The bundle passed the chain; a Rewriter pass returns the rewritten
+    /// bytes and the re-indexed block map.
     Continue(Bundle, Bytes),
     /// A filter dropped the bundle, optionally with a status-report reason.
     Drop(Bundle, Option<ReasonCode>),
 }
 
-// The key source for one decoded pass. A BPSec-free bundle never consults
-// keys — decrypted reads exist only for blocks under a BCB, and a Rewriter
-// cannot add one — so it skips the provider round-trip. One helper for every
-// pass, so the input and output paths cannot diverge.
+// Decrypted reads exist only for blocks under a BCB, and a Rewriter cannot
+// add one, so a BPSec-free bundle never consults the provider.
 fn derive_keys(
     bcbs: &HashMap<u64, bcb::OperationSet>,
     bundle: &Bundle,
@@ -77,9 +62,7 @@ fn derive_keys(
     }
 }
 
-// The payload's resident prefix, for the contexts' `payload_peek`: none for a
-// payload with no peekable prefix (`peekable_payload`). Compared in u64 first:
-// the payload's range is wire-derived.
+// The payload's range is wire-derived, so it is compared in u64 first.
 fn resident_payload_prefix<'a>(bundle: &Bundle, buf: &'a [u8]) -> Option<&'a [u8]> {
     let block = peekable_payload(&bundle.bpv7)?;
     let body = block.payload_range();
@@ -92,16 +75,14 @@ fn resident_payload_prefix<'a>(bundle: &Bundle, buf: &'a [u8]) -> Option<&'a [u8
     buf.get(start..end)
 }
 
-/// The engine's one spelling of the Verifier pass, returning the first
-/// Drop verdict's reason (`None` = every Verifier passed).
 fn check_verifiers(
     verifiers: &[VerifierEntry],
     hook: &'static str,
-    ctx: &VerifyContext<'_>,
+    cx: &VerifyContext<'_>,
 ) -> Option<Option<ReasonCode>> {
     for entry in verifiers {
-        if let Verdict::Drop(reason) = entry.verifier.verify(ctx) {
-            debug!("Verifier '{}' dropped bundle: {reason:?}", entry.label);
+        if let Verdict::Drop(reason) = entry.verifier.verify(cx) {
+            debug!(label = %entry.label, ?reason, "Verifier dropped the bundle");
             metrics::counter!("bpa.filter.filtered", "hook" => hook).increment(1);
             return Some(reason);
         }
@@ -109,28 +90,20 @@ fn check_verifiers(
     None
 }
 
-// A Rewriter execution failure: logged, then the panic that aborts the
-// process. Cold, and the only place the message is formatted, so the
-// success path pays for no diagnostics.
+// Cold, and the only place the message is formatted, so the success path
+// pays for no diagnostics.
 #[cold]
 fn rewriter_failed(label: &str, what: &str, e: impl Debug) -> ! {
-    error!("Rewriter '{label}' {what}: {e:?}");
+    error!(label, error = ?e, "Rewriter {what}");
     panic!("Rewriter '{label}' {what}: {e:?}")
 }
 
-// An output chain's bytes failing the engine's own decode: they were
-// validated at ingress and come back from storage, so the failure is a BPA
-// bug or storage corruption.
-// Logged, then the panic that aborts the process.
 #[cold]
 fn output_undecodable(hook: &str, e: impl Debug) -> ! {
-    error!("The {hook} chain's bytes do not decode: {e:?}");
+    error!(hook, error = ?e, "The output chain's bytes do not decode");
     panic!("The {hook} chain's bytes do not decode: {e:?}")
 }
 
-// An output chain's state after its Rewriter stage: the bundle and the wire
-// form the last link left, with the decode products and key source derived
-// from that form, which the Deliver Verifiers read.
 struct Rewritten {
     bundle: Bundle,
     buf: Bytes,
@@ -139,11 +112,8 @@ struct Rewritten {
 }
 
 impl FilterChains {
-    /// Runs the Ingress chain (Verifiers, then Classifiers) on the resident
-    /// buffer `data`, with the BCB OperationSets the gate's header pass
-    /// decoded. `data` is the resident prefix: the headers and whatever of the
-    /// payload has arrived, at least the peek the gate holds. A filter reading
-    /// a payload not all resident gets the reader's `NotResident`.
+    /// Runs the Ingress chain on the resident prefix `data`, with the BCB
+    /// OperationSets the gate's header pass decoded.
     pub(crate) fn run_ingress(
         &self,
         bundle: Bundle,
@@ -157,18 +127,12 @@ impl FilterChains {
         self.run_input_decoded(&self.ingress, INGRESS, bundle, data, bcbs, key_provider)
     }
 
-    /// Whether the Ingress chain has any registered links. The streaming gate
-    /// checks this to skip the pre-drain header re-decode and clone entirely
-    /// when nothing would run.
     pub(crate) fn has_ingress(&self) -> bool {
         !self.ingress.verifiers.is_empty() || !self.ingress.classifiers.is_empty()
     }
 
-    /// Runs the Originate chain (Verifiers, then Classifiers) on the
-    /// resident buffer `data` and its already-decoded BCB OperationSets —
-    /// the resident prefix at the originate door's admission stage, with
-    /// the declared peek held, exactly as [`run_ingress`](Self::run_ingress)
-    /// at the CLA gate.
+    /// Runs the Originate chain on the resident prefix `data`, with the BCB
+    /// OperationSets the door's header pass decoded.
     pub(crate) fn run_originate(
         &self,
         bundle: Bundle,
@@ -182,17 +146,12 @@ impl FilterChains {
         self.run_input_decoded(&self.originate, ORIGINATE, bundle, data, bcbs, key_provider)
     }
 
-    /// Whether the Originate chain has any registered links, for the
-    /// originate door's short-circuit — the twin of
-    /// [`has_ingress`](Self::has_ingress).
     pub(crate) fn has_originate(&self) -> bool {
         !self.originate.verifiers.is_empty() || !self.originate.classifiers.is_empty()
     }
 
-    /// Runs the Egress chain: Rewriters sequentially, each invocation's
-    /// edits materialised into the wire form before the next reads it.
-    /// Nothing at Egress drops a bundle, so the chain returns the rewritten
-    /// pair.
+    /// Runs the Egress chain; nothing at Egress drops a bundle, so it
+    /// returns the rewritten pair.
     pub(crate) fn run_egress(
         &self,
         bundle: Bundle,
@@ -214,7 +173,7 @@ impl FilterChains {
         (bundle, buf)
     }
 
-    /// Runs the Deliver chain: Rewriters sequentially, then Verifiers.
+    /// Runs the Deliver chain.
     pub(crate) fn run_deliver(
         &self,
         bundle: Bundle,
@@ -256,10 +215,6 @@ impl FilterChains {
         ChainOutcome::Continue(bundle, buf)
     }
 
-    // The Verifier-then-Classifier pass over a resident buffer whose BCB
-    // OperationSets are already decoded — both input doors thread in the set
-    // from their one header decode (`buf` is the resident prefix, and a
-    // payload not all resident reads as the reader's `NotResident`).
     fn run_input_decoded(
         &self,
         chain: &InputChain,
@@ -271,9 +226,8 @@ impl FilterChains {
     ) -> ChainOutcome {
         let keys = derive_keys(bcbs, &bundle, &buf, key_provider);
 
-        // The reader lends the *wire* view only, so one reader — and its
-        // decrypt memo — serves the whole pass: the delta applications
-        // below touch `bundle.metadata`, a disjoint borrow.
+        // One reader serves the whole pass: it borrows the wire view, and the
+        // delta applications below borrow `bundle.metadata`, disjointly.
         let reader = DecryptingReader::new(&bundle.bpv7.blocks, &buf, bcbs, &*keys);
         let peek = resident_payload_prefix(&bundle, &buf);
 
@@ -286,13 +240,11 @@ impl FilterChains {
         }
 
         for entry in chain.classifiers.iter() {
-            // Each delta is applied before the next link runs: a Classifier
-            // sees the metadata its predecessors wrote.
-            let ctx = ClassifyContext::new(&bundle.bpv7, &reader, &bundle.metadata, peek);
-            match entry.classifier.classify(&ctx) {
+            let cx = ClassifyContext::new(&bundle.bpv7, &reader, &bundle.metadata, peek);
+            match entry.classifier.classify(&cx) {
                 Verdict::Continue(delta) => bundle.metadata.apply(delta),
                 Verdict::Drop(reason) => {
-                    debug!("Classifier '{}' dropped bundle: {reason:?}", entry.label);
+                    debug!(label = %entry.label, ?reason, "Classifier dropped the bundle");
                     metrics::counter!("bpa.filter.filtered", "hook" => hook).increment(1);
                     return ChainOutcome::Drop(bundle, reason);
                 }
@@ -303,9 +255,8 @@ impl FilterChains {
     }
 }
 
-// The Rewriter stage both output chains share. The parse and key source are
-// the loop's invariant: derived once before the first link, and re-derived
-// only when an edit materialises new bytes.
+// The parse and key source are the loop's invariant, re-derived only when an
+// edit materialises new bytes.
 fn rewrite(
     rewriters: &[RewriterEntry],
     hook: &'static str,
@@ -322,34 +273,23 @@ fn rewrite(
     let mut keys = derive_keys(&bcbs, &bundle, &buf, key_provider);
 
     for entry in rewriters {
-        // The context, its reader and its editor are rebuilt per link
-        // because the wire view they lend is exactly what an accepted edit
-        // replaces (buf, block map, keys). The editor's edits are
-        // materialised before the context's borrows end. A Rewriter
-        // execution failure aborts: like a storage fault, an edit that was
-        // meant to work and has not leaves every subsequent processing step
-        // undefined — there is no error a caller could react to
-        // appropriately.
         let finished = {
             let reader = DecryptingReader::new(&bundle.bpv7.blocks, &buf, &bcbs, &*keys);
-            let mut ctx = RewriteContext::new(
+            let mut cx = RewriteContext::new(
                 &bundle.bpv7,
                 &reader,
                 &bundle.metadata,
                 boundary,
                 ExtensionEditor::new(&bundle.bpv7, &buf),
             );
-            entry.rewriter.rewrite(&mut ctx);
-            ctx.into_editor()
+            entry.rewriter.rewrite(&mut cx);
+            cx.into_editor()
                 .finish()
                 .unwrap_or_else(|e| rewriter_failed(&entry.label, "failed", e))
         };
         if let Some((new_bundle, chunks)) = finished {
-            // Keep the (bundle, data) pair consistent for the next link: the
-            // rebuilt block map indexes the rewritten bytes, and keeps the
-            // BPSec coverage stamps of the blocks it carried over. The
-            // record's primary — and with it the bundle id every store
-            // operation is keyed on — is never replaced.
+            // The record's primary, and with it the bundle id every store
+            // operation is keyed on, is never replaced.
             let flat = Chunk::flatten_bytes(chunks, take(&mut buf));
             let Parsed {
                 data: new_buf,
@@ -375,11 +315,10 @@ fn rewrite(
 
 #[cfg(test)]
 mod tests {
+    use alloc::borrow::Cow;
     #[cfg(feature = "rfc9173")]
     use core::num::NonZeroU8;
     use core::sync::atomic::{AtomicUsize, Ordering};
-
-    use alloc::borrow::Cow;
 
     use hardy_async::sync::spin::Mutex;
     // Aliased: the wire bundle, beside the record `Bundle` from `super`.
@@ -421,8 +360,6 @@ mod tests {
             .with_payload(Cow::Borrowed(b"engine-test"))
             .build(CreationTimestamp::now())
             .unwrap();
-        // Parse so the bundle, its resident bytes, and the BCB OperationSets
-        // all come from one decode pass — as they do at every real hook.
         let Parsed {
             bundle, data, bcbs, ..
         } = parse(Bytes::from(data)).unwrap();
@@ -446,20 +383,18 @@ mod tests {
     struct SlotWriter(&'static Slot<u32>, u32);
 
     impl Classifier for SlotWriter {
-        fn classify(&self, _ctx: &ClassifyContext<'_>) -> Verdict<MetadataDelta> {
+        fn classify(&self, _cx: &ClassifyContext<'_>) -> Verdict<MetadataDelta> {
             let mut delta = MetadataDelta::default();
             delta.set(self.0, &self.1);
             Verdict::Continue(delta)
         }
     }
 
-    // Drops unless the slot already carries the expected value — proves the
-    // preceding link's delta was applied before this invocation.
     struct SlotExpecter(&'static Slot<u32>, u32);
 
     impl Classifier for SlotExpecter {
-        fn classify(&self, ctx: &ClassifyContext<'_>) -> Verdict<MetadataDelta> {
-            if ctx.metadata().slot(self.0) == Some(self.1) {
+        fn classify(&self, cx: &ClassifyContext<'_>) -> Verdict<MetadataDelta> {
+            if cx.metadata().slot(self.0) == Some(self.1) {
                 Verdict::Continue(MetadataDelta::default())
             } else {
                 Verdict::Drop(Some(ReasonCode::NoAdditionalInformation))
@@ -483,12 +418,11 @@ mod tests {
         assert_eq!(bundle.metadata.slot(&MARK), Some(7));
     }
 
-    // Drops if the slot is set: proves no Classifier has run before it.
     struct UnclassifiedVerifier(&'static Slot<u32>);
 
     impl Verifier for UnclassifiedVerifier {
-        fn verify(&self, ctx: &VerifyContext<'_>) -> Verdict {
-            match ctx.metadata().slot(self.0) {
+        fn verify(&self, cx: &VerifyContext<'_>) -> Verdict {
+            match cx.metadata().slot(self.0) {
                 None => Verdict::Continue(()),
                 Some(_) => Verdict::Drop(None),
             }
@@ -498,8 +432,8 @@ mod tests {
     #[test]
     fn input_verifiers_run_before_classifiers() {
         let mut pack = FilterPack::new("test");
-        // The Classifier is registered first: the stage order, not the call
-        // order, keeps the Verifier ahead of it.
+        // The stage order, not the registration order, keeps the Verifier
+        // ahead of the Classifier.
         pack.ingress_classifier("writer", SlotWriter(&MARK, 7));
         pack.ingress_verifier("unclassified", UnclassifiedVerifier(&MARK));
         let chains = freeze(pack);
@@ -513,9 +447,6 @@ mod tests {
         assert_eq!(bundle.metadata.slot(&MARK), Some(7));
     }
 
-    // Chain order is registration order across packs too: a Classifier in
-    // the first pack writes the slot an expecter in the second requires, so
-    // the pair passes frozen in that order and drops frozen the other way.
     #[test]
     fn chain_order_spans_packs_in_registration_order() {
         let packs = || {
@@ -546,7 +477,7 @@ mod tests {
     struct DropVerifier;
 
     impl Verifier for DropVerifier {
-        fn verify(&self, _ctx: &VerifyContext<'_>) -> Verdict {
+        fn verify(&self, _cx: &VerifyContext<'_>) -> Verdict {
             Verdict::Drop(Some(ReasonCode::BlockUnintelligible))
         }
     }
@@ -566,12 +497,10 @@ mod tests {
         assert_eq!(reason, Some(ReasonCode::BlockUnintelligible));
     }
 
-    // Counts its invocations, so one shared instance can be seen serving
-    // two hooks.
     struct CountingVerifier(AtomicUsize);
 
     impl Verifier for CountingVerifier {
-        fn verify(&self, _ctx: &VerifyContext<'_>) -> Verdict {
+        fn verify(&self, _cx: &VerifyContext<'_>) -> Verdict {
             self.0.fetch_add(1, Ordering::Relaxed);
             Verdict::Continue(())
         }
@@ -579,7 +508,6 @@ mod tests {
 
     #[test]
     fn boxed_and_shared_filters_register() {
-        // A filter built from configuration arrives as a boxed trait object.
         let boxed: Box<dyn Verifier> = Box::new(DropVerifier);
         let mut pack = FilterPack::new("test");
         pack.ingress_verifier("boxed", boxed);
@@ -593,7 +521,6 @@ mod tests {
         };
         assert_eq!(reason, Some(ReasonCode::BlockUnintelligible));
 
-        // One instance behind an `Arc` serves two hooks.
         let shared = Arc::new(CountingVerifier(AtomicUsize::new(0)));
         let mut pack = FilterPack::new("test");
         pack.ingress_verifier("shared", shared.clone());
@@ -617,19 +544,16 @@ mod tests {
     struct BlockInserter;
 
     impl Rewriter for BlockInserter {
-        fn rewrite(&self, ctx: &mut RewriteContext<'_>) {
-            if let Boundary::Egress { next_hop } = ctx.boundary() {
+        fn rewrite(&self, cx: &mut RewriteContext<'_>) {
+            if let Boundary::Egress { next_hop } = cx.boundary() {
                 assert_eq!(next_hop, &"ipn:2.0".parse::<Eid>().unwrap());
             }
             assert!(
-                ctx.reader()
+                cx.reader()
                     .block_header(1)
                     .is_some_and(|b| b.block_type == block::Type::Payload)
             );
-            // A refusal is a Rewriter's no-match path, never a panic (a
-            // panicking filter aborts the node); the tests below check the
-            // insert landed.
-            let _ = ctx.editor().insert(
+            _ = cx.editor().insert(
                 CUSTOM_BLOCK,
                 block::Flags::default(),
                 CrcType::None,
@@ -638,15 +562,12 @@ mod tests {
         }
     }
 
-    // Gates on the predecessor's edit being visible with consistent extents:
-    // the inserted block decodes from the rewritten bytes, and the payload
-    // still reads back intact.
     struct BlockExpecter;
 
     impl Verifier for BlockExpecter {
-        fn verify(&self, ctx: &VerifyContext<'_>) -> Verdict {
-            let reader = ctx.reader();
-            let Some((&number, _)) = ctx
+        fn verify(&self, cx: &VerifyContext<'_>) -> Verdict {
+            let reader = cx.reader();
+            let Some((&number, _)) = cx
                 .bundle()
                 .blocks
                 .iter()
@@ -682,7 +603,6 @@ mod tests {
             panic!("the verifier must have seen the inserted block");
         };
 
-        // The returned pair reparses: the rewrite really is on the wire.
         let Parsed { bundle: raw, .. } = parse(data).unwrap();
         assert!(raw.blocks.values().any(|b| b.block_type == CUSTOM_BLOCK));
         assert!(
@@ -694,8 +614,6 @@ mod tests {
         );
     }
 
-    // The Egress chain hands back the rewritten pair with no gate after it:
-    // the returned block map must index the returned bytes.
     #[test]
     fn egress_returns_a_consistent_rewritten_pair() {
         let mut pack = FilterPack::new("test");
@@ -723,8 +641,8 @@ mod tests {
     struct PayloadAttacker;
 
     impl Rewriter for PayloadAttacker {
-        fn rewrite(&self, ctx: &mut RewriteContext<'_>) {
-            let editor = ctx.editor();
+        fn rewrite(&self, cx: &mut RewriteContext<'_>) {
+            let editor = cx.editor();
             assert!(matches!(
                 editor.insert(
                     block::Type::BlockIntegrity,
@@ -755,13 +673,9 @@ mod tests {
         else {
             panic!("a Rewriter has no verdict, so the chain continues");
         };
-        // Nothing was edited: the bytes pass through unchanged.
         assert_eq!(out, data);
     }
 
-    // Counts key-source derivations: the output chain's parse and key
-    // source are a loop invariant, so a chain of non-editing links derives
-    // exactly once however many links run.
     struct CountingProvider(AtomicUsize);
 
     impl KeyProvider for CountingProvider {
@@ -774,18 +688,17 @@ mod tests {
     struct NoopRewriter;
 
     impl Rewriter for NoopRewriter {
-        fn rewrite(&self, _ctx: &mut RewriteContext<'_>) {}
+        fn rewrite(&self, _cx: &mut RewriteContext<'_>) {}
     }
 
     struct PassVerifier;
 
     impl Verifier for PassVerifier {
-        fn verify(&self, _ctx: &VerifyContext<'_>) -> Verdict {
+        fn verify(&self, _cx: &VerifyContext<'_>) -> Verdict {
             Verdict::Continue(())
         }
     }
 
-    // Two non-editing Rewriters and a Verifier at Deliver.
     fn passing_deliver_chain() -> FilterChains {
         let mut pack = FilterPack::new("test");
         pack.deliver_rewriter("noop-a", NoopRewriter);
@@ -810,16 +723,15 @@ mod tests {
         );
     }
 
-    // A bundle carrying a BCB (over its Hop Count block, under a generated
-    // key), so a pass over it derives keys.
+    // A bundle carrying a BCB over its Hop Count block, so a pass over it
+    // derives keys.
     #[cfg(feature = "rfc9173")]
     fn bcb_test_bundle() -> (Bundle, Bytes) {
-        // Immaterial key value: nothing decrypts, the bundle only has to
-        // carry a BCB; generated per the no-literal-keys rule.
-        let mut k = vec![0u8; 32];
-        SysRng.try_fill_bytes(&mut k).unwrap();
+        // Immaterial key material: nothing decrypts.
+        let mut material = vec![0u8; 32];
+        SysRng.try_fill_bytes(&mut material).unwrap();
         let key = Key {
-            key_type: Type::octet_sequence(k),
+            key_type: Type::octet_sequence(material),
             key_algorithm: None,
             enc_algorithm: Some(EncAlgorithm::A256GCM),
             operations: Some([Operation::Encrypt].into_iter().collect()),
@@ -881,7 +793,6 @@ mod tests {
         );
     }
 
-    // Records the block count of every bundle it derives a key source for.
     #[cfg(feature = "rfc9173")]
     struct BlockCountProvider(Mutex<Vec<usize>>);
 
@@ -893,10 +804,6 @@ mod tests {
         }
     }
 
-    // The provider receives the block map, so the re-derivation after an
-    // edit must see the rebuilt one: keys derived against the stale map
-    // would serve the rest of the chain. The bundle carries a BCB, so the
-    // pass derives keys at all.
     #[cfg(feature = "rfc9173")]
     #[test]
     fn keys_rederive_against_the_rewritten_block_map() {
@@ -914,16 +821,12 @@ mod tests {
         assert_eq!(*provider.0.lock(), [before, before + 1]);
     }
 
-    // The bundle one byte short: it no longer decodes.
     fn truncated_bundle() -> (Bundle, Bytes) {
         let (bundle, data, _) = test_bundle();
         let data = data.slice(..data.len() - 1);
         (bundle, data)
     }
 
-    // An output chain's bytes were validated at ingress, so failing its
-    // decode is a BPA bug or storage corruption: fatal, never a park. The
-    // panic is caught here because the chain runs outside a pipeline task.
     #[test]
     #[should_panic(expected = "The egress chain's bytes do not decode")]
     fn undecodable_egress_bytes_are_fatal() {
