@@ -18,21 +18,21 @@ use crate::{
 #[derive(Debug, Error)]
 pub enum Error {
     /// The target block number is not a valid encryption target (e.g., it is a BPSec block).
-    #[error("Invalid block target {0}, BCB block")]
+    #[error("invalid block target {0}, BCB block")]
     InvalidTarget(u64),
 
     /// The target block is already encrypted by another BCB.
-    #[error("Block target {0} is already the target of a BCB")]
+    #[error("block target {0} is already the target of a BCB")]
     AlreadyEncrypted(u64),
 
     /// The BIB over the target, named here, also signs the primary block.
     /// Encrypting the target encrypts that BIB and every block it covers
     /// (RFC 9172 §3.9), and a BCB cannot target the primary block.
-    #[error("BIB {0} over the target also covers the primary block, which a BCB cannot target")]
+    #[error("the BIB {0} over the target also covers the primary block, which a BCB cannot target")]
     BibCoversPrimary(u64),
 
     /// Encryption of fragmented bundles is not supported (RFC 9172 Section 5).
-    #[error("Bundle is a fragment")]
+    #[error("bundle is a fragment")]
     FragmentedBundle,
 
     /// An error occurred while editing the bundle.

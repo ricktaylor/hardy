@@ -12,31 +12,31 @@ use super::*;
 #[derive(Error, Debug)]
 pub enum Error {
     /// Indicates that there is additional data after the end of a CBOR array in a bundle.
-    #[error("Bundle has additional data after end of CBOR array")]
+    #[error("bundle has additional data after end of CBOR array")]
     AdditionalData,
 
     /// Indicates that the bundle protocol version is unsupported.
-    #[error("Unsupported bundle protocol version {0}")]
+    #[error("unsupported bundle protocol version {0}")]
     InvalidVersion(u64),
 
     /// Indicates that the data begins with CBOR unsigned integer 6 — the
     /// first byte of an RFC 5050 (BPv6) primary block — rather than the
     /// outer array of a BPv7 bundle.
-    #[error("Possible BPv6 bundle")]
+    #[error("possible BPv6 bundle")]
     PossibleBpv6,
 
     /// Indicates that the data begins with a byte that cannot start a BPv7
     /// bundle: the outer item is not the RFC 9171 §4.1 indefinite-length
     /// CBOR array. Carries the offending first byte.
-    #[error("Not a BPv7 bundle (first byte {0:#04x})")]
+    #[error("not a BPv7 bundle (first byte {0:#04x})")]
     NotABundle(u8),
 
     /// Indicates that a bundle is missing the required payload block.
-    #[error("Bundle has no payload block")]
+    #[error("bundle has no payload block")]
     MissingPayload,
 
     /// Indicates that a bundle has more than one block with the same block number.
-    #[error("Bundle has more than one block with block number {0}")]
+    #[error("bundle has more than one block with block number {0}")]
     DuplicateBlockNumber(u64),
 
     /// Indicates that a block has an invalid block number for its type.
@@ -44,16 +44,16 @@ pub enum Error {
     InvalidBlockNumber(u64, block::Type),
 
     /// Indicates that the fragment information is invalid (e.g., offset is greater than total length).
-    #[error("Invalid fragment information: offset {0}, total length {1}")]
+    #[error("invalid fragment information: offset {0}, total length {1}")]
     InvalidFragmentInfo(u64, u64),
 
     /// Indicates that a Hop Count Block has a hop limit outside the
     /// RFC 9171 §4.4.3 range (1 through 255).
-    #[error("Hop Count Block has invalid hop limit {0} (must be in range 1..=255)")]
+    #[error("hop count block has invalid hop limit {0} (must be in range 1..=255)")]
     InvalidHopLimit(u64),
 
     /// Indicates that a bundle has multiple blocks of a type that should be unique.
-    #[error("Bundle has multiple {0:?} blocks")]
+    #[error("bundle has multiple {0:?} blocks")]
     DuplicateBlocks(block::Type),
 
     /// Indicates that the region before the payload block's data runs past
@@ -64,20 +64,20 @@ pub enum Error {
     /// Detected from the declared lengths alone, before any body byte
     /// arrives.
     #[error(
-        "The region before the payload data ends at byte {0}, beyond the 256 MiB implementation bound"
+        "the region before the payload data ends at byte {0}, beyond the 256 MiB implementation bound"
     )]
     PrePayloadTooLarge(u64),
 
     /// Indicates that a block has an unsupported block type or block content sub-type.
-    #[error("Block {0} has an unsupported block type or block content sub-type")]
+    #[error("block {0} has an unsupported block type or block content sub-type")]
     Unsupported(u64),
 
     /// Indicates that a bundle or block has an invalid combination of flags.
-    #[error("Invalid bundle or block flag combination")]
+    #[error("invalid bundle or block flag combination")]
     InvalidFlags,
 
     /// Indicates that a bundle has been altered since it was parsed.
-    #[error("Bundle has been altered since parsing")]
+    #[error("bundle has been altered since parsing")]
     Altered,
 
     /// Indicates that the bundle bytes violate the canonical CBOR encoding
@@ -86,12 +86,12 @@ pub enum Error {
     /// block-type-specific data byte string, malformed CRC byte string head,
     /// or unexpected CBOR tags (refused from the tag's first byte, without
     /// reading the run).
-    #[error("Bundle violates RFC 9171 canonical CBOR encoding requirements")]
+    #[error("bundle violates RFC 9171 canonical CBOR encoding requirements")]
     NotCanonical,
 
     /// Indicates that a bundle does not contain a block
     /// Usually returned from an accessor function, such as decrypt_block
-    #[error("Bundle does not contain block {0}")]
+    #[error("bundle does not contain block {0}")]
     MissingBlock(u64),
 
     /// An error related to BPSec processing.
@@ -115,7 +115,7 @@ pub enum Error {
     InvalidCBOR(hardy_cbor::decode::Error),
 
     /// A generic error for when parsing a specific field fails.
-    #[error("Failed to parse {field}: {source}")]
+    #[error("failed to parse {field}: {source}")]
     InvalidField {
         /// The name of the field that failed to parse.
         field: &'static str,

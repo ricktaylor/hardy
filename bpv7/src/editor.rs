@@ -10,46 +10,46 @@ use crate::reader::{Availability, Reader};
 
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("Attempt to add duplicate block of type {0:?}")]
+    #[error("attempt to add duplicate block of type {0:?}")]
     IllegalDuplicate(block::Type),
 
-    #[error("No more available block numbers")]
+    #[error("no more available block numbers")]
     OutOfBlockNumbers,
 
-    #[error("Cannot edit the primary block")]
+    #[error("cannot edit the primary block")]
     PrimaryBlock,
 
-    #[error("Cannot remove the payload block")]
+    #[error("cannot remove the payload block")]
     PayloadBlock,
 
-    #[error("No such block number {0}")]
+    #[error("no such block number {0}")]
     NoSuchBlock(u64),
 
-    #[error("Block {0} is protected by an encrypted BIB; use remove_integrity() first")]
+    #[error("block {0} is protected by an encrypted BIB; use remove_integrity() first")]
     BibIsEncrypted(u64),
 
-    #[error("Primary block is protected by a BIB; use remove_integrity(0) first")]
+    #[error("primary block is protected by a BIB; use remove_integrity(0) first")]
     PrimaryBlockHasBib,
 
     /// A change to the primary block's bytes would break an operation whose
     /// scope includes the primary block, as RFC 9173's default scope does:
     /// one held by security block `{0}`, the lowest such block, which may
     /// be an encrypted BIB whose scope cannot be read.
-    #[error("Security block {0} has an operation whose scope includes the primary block")]
+    #[error("security block {0} has an operation whose scope includes the primary block")]
     PrimaryInSecurityScope(u64),
 
     #[error(
-        "Cannot decrypt BIB {0} that targets the decrypted block; this would violate RFC 9172 §3.8"
+        "cannot decrypt BIB {0} that targets the decrypted block; this would violate RFC 9172 §3.8"
     )]
     CannotDecryptRelatedBib(u64),
 
-    #[error("Security blocks (BIB/BCB) must be managed via Signer/Encryptor, not the Editor")]
+    #[error("security blocks (BIB/BCB) must be managed via Signer/Encryptor, not the Editor")]
     SecurityBlock,
 
     /// A block carries `report_on_failure` on a bundle whose final primary
     /// forbids it (RFC 9171 §4.2.3-4/-5); refused when the bundle is rebuilt,
     /// naming the lowest such block.
-    #[error("Block {0} requests report_on_failure, which the bundle forbids")]
+    #[error("block {0} requests report_on_failure, which the bundle forbids")]
     ReportOnFailureForbidden(u64),
 
     #[error(transparent)]

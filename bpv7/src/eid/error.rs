@@ -3,28 +3,28 @@ use alloc::{boxed::Box, string::String};
 use thiserror::Error;
 #[derive(Error, Debug)]
 pub enum Error {
-    #[error("Invalid ipn allocator id {0}")]
+    #[error("invalid ipn allocator id {0}")]
     IpnInvalidAllocatorId(u64),
 
-    #[error("Invalid ipn node number {0}")]
+    #[error("invalid ipn node number {0}")]
     IpnInvalidNodeNumber(u64),
 
-    #[error("Invalid ipn service number {0}")]
+    #[error("invalid ipn service number {0}")]
     IpnInvalidServiceNumber(u64),
 
-    #[error("Unsupported EID scheme {0}")]
+    #[error("unsupported EID scheme {0}")]
     UnsupportedScheme(u64),
 
-    #[error("Not a NodeId")]
+    #[error("not a NodeId")]
     InvalidNodeId,
 
-    #[error("NodeID and Service have different schemes")]
+    #[error("the node id and the service have different schemes")]
     MismatchedService,
 
-    #[error("Parse error: {0}")]
+    #[error("parse error: {0}")]
     ParseError(String),
 
-    #[error("Failed to parse {field}: {source}")]
+    #[error("failed to parse {field}: {source}")]
     InvalidField {
         field: &'static str,
         source: Box<Error>,
@@ -45,7 +45,7 @@ pub enum Error {
     /// from RFC 9171 §4.1 — non-shortest scalar encoding, non-shortest
     /// array head, or unexpected tags in an EID field (refused from the
     /// tag's first byte, without reading the run).
-    #[error("EID violates RFC 9171 canonical CBOR encoding requirements")]
+    #[error("the EID violates RFC 9171 canonical CBOR encoding requirements")]
     NotCanonical,
 
     #[error(transparent)]

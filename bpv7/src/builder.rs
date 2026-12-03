@@ -7,15 +7,15 @@ use thiserror::Error;
 use crate::{HashMap, block, bundle, crc, creation_timestamp, eid, error, hop_info, primary_block};
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("Cannot add a primary block")]
+    #[error("cannot add a primary block")]
     PrimaryBlock,
 
-    #[error("No block specific data set")]
+    #[error("no block specific data set")]
     NoBlockData,
 
     /// A declared payload length whose wire form would end past `u64::MAX`
     /// ([`Builder::build_stream`]).
-    #[error("A payload of {0} bytes carries the bundle's wire form past u64::MAX")]
+    #[error("a payload of {0} bytes carries the bundle's wire form past u64::MAX")]
     PayloadLengthOverflow(u64),
 
     #[error(transparent)]

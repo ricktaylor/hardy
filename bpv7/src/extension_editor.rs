@@ -57,20 +57,20 @@ pub enum Error {
     /// The operation names a block kind outside the extension scope: the
     /// payload and primary blocks are never editable here, and BIB/BCB
     /// are the BPSec seams' monopoly.
-    #[error("An ExtensionEditor cannot edit {0:?} blocks")]
+    #[error("an ExtensionEditor cannot edit {0:?} blocks")]
     ReservedType(Type),
 
     /// The operation targets the primary (0) or payload (1) block.
-    #[error("An ExtensionEditor cannot edit block {0}")]
+    #[error("an ExtensionEditor cannot edit block {0}")]
     ReservedBlock(u64),
 
     /// The target is not one of the bundle's blocks.
-    #[error("No such block number {0}")]
+    #[error("no such block number {0}")]
     NoSuchBlock(u64),
 
     /// The target block is under existing BPSec coverage — or may be,
     /// when undecryptable BIBs leave coverage unprovable.
-    #[error("Block {0} is under BPSec coverage and cannot be edited")]
+    #[error("block {0} is under BPSec coverage and cannot be edited")]
     Covered(u64),
 
     /// The edit would produce a bundle the structural parser rejects,

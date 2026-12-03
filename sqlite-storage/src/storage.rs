@@ -1776,7 +1776,7 @@ mod tests {
             ),
             (
                 stored(Some(5), None, None, Some(b"not an eid")),
-                "status_param3 is not an EID: Parse error: not an eid\n^\n",
+                "status_param3 is not an EID: parse error: not an eid\n^\n",
             ),
         ];
         for (status, cause) in cases {

@@ -19,15 +19,15 @@ use crate::{
 #[derive(Error, Debug)]
 pub enum Error {
     /// Indicates that an unknown administrative record type was encountered.
-    #[error("Unknown administrative record type {0}")]
+    #[error("unknown administrative record type {0}")]
     UnknownAdminRecordType(u64),
 
     /// Indicates that a reserved and unassigned reason code (255) was used.
-    #[error("Reserved Status Report Reason Code (255)")]
+    #[error("reserved status report reason code (255)")]
     ReservedStatusReportReason,
 
     /// Error resulting from a failure to parse a field within the status report.
-    #[error("Failed to parse {field}: {source}")]
+    #[error("failed to parse {field}: {source}")]
     InvalidField {
         field: &'static str,
         source: Box<Error>,
@@ -45,7 +45,7 @@ pub enum Error {
     /// from RFC 9171 §4.1 — non-shortest scalar encoding, non-shortest
     /// array head, or unexpected tags in a status-report field (refused
     /// from the tag's first byte, without reading the run).
-    #[error("Status report violates RFC 9171 canonical CBOR encoding requirements")]
+    #[error("status report violates RFC 9171 canonical CBOR encoding requirements")]
     NotCanonical,
 
     /// Error resulting from invalid CBOR data.

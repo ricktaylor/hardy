@@ -19,20 +19,20 @@ use crate::{
 #[derive(Debug, Error)]
 pub enum Error {
     /// The target block number is not a valid signing target (e.g., it is a BPSec block).
-    #[error("Invalid block target {0}, either BCB or BIB block")]
+    #[error("invalid block target {0}, either BCB or BIB block")]
     InvalidTarget(u64),
 
     /// The target block already has integrity protection from another BIB,
     /// or is already queued for signing in this session.
-    #[error("Block target {0} is already signed, or queued for signing")]
+    #[error("block target {0} is already signed, or queued for signing")]
     AlreadySigned(u64),
 
     /// The target block is encrypted by a BCB; sign before encrypting.
-    #[error("Block target {0} is already the target of a BCB")]
+    #[error("block target {0} is already the target of a BCB")]
     EncryptedTarget(u64),
 
     /// Signing fragmented bundles is not supported (RFC 9172 Section 5).
-    #[error("Bundle is a fragment")]
+    #[error("bundle is a fragment")]
     FragmentedBundle,
 
     /// An error occurred while editing the bundle.

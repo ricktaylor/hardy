@@ -5,104 +5,104 @@ use thiserror::Error;
 use crate::bpsec::{Context, key};
 #[derive(Error, Debug)]
 pub enum Error {
-    #[error("Block is not the target of a BCB")]
+    #[error("block is not the target of a BCB")]
     NotEncrypted,
 
-    #[error("Block is not the target of a BIB")]
+    #[error("block is not the target of a BIB")]
     NotSigned,
 
-    #[error("Block {0} may be protected by an encrypted BIB that couldn't be decrypted")]
+    #[error("block {0} may be protected by an encrypted BIB that couldn't be decrypted")]
     MaybeHasBib(u64),
 
-    #[error("Cannot remove BCB {0} without also removing all of its targets")]
+    #[error("cannot remove BCB {0} without also removing all of its targets")]
     StrandsCiphertext(u64),
 
-    #[error("Mismatch Target and Results arrays")]
+    #[error("mismatched targets and results arrays")]
     MismatchedTargetResult,
 
-    #[error("The security target block is not in the bundle")]
+    #[error("the security target block is not in the bundle")]
     MissingSecurityTarget,
 
-    #[error("Invalid Null or LocalNode security source")]
+    #[error("invalid Null or LocalNode security source")]
     InvalidSecuritySource,
 
-    #[error("BIBs must not target BIBs or BCBs")]
+    #[error("a BIB must not target a BIB or a BCB")]
     InvalidBIBTarget,
 
-    #[error("Unrecognised BPSec context")]
+    #[error("unrecognised BPSec context")]
     UnrecognisedContext(u64),
 
-    #[error("The target block has a CRC")]
+    #[error("the target block has a CRC")]
     CrcPresent,
 
-    #[error("BCBs must not target other BCBs or the primary block")]
+    #[error("a BCB must not target another BCB or the primary block")]
     InvalidBCBTarget,
 
-    #[error("A BCB targeting a BIB must share at least one target with it")]
+    #[error("a BCB targeting a BIB must share at least one target with it")]
     BCBMustShareTarget,
 
     #[error(
-        "Processing failed on an extension block that has 'Delete block on failure' flag set, but is the target of a BCB"
+        "processing failed on an extension block that has 'Delete block on failure' flag set, but is the target of a BCB"
     )]
     InvalidTargetFlags,
 
-    #[error("Invalid security context parameter id {0}")]
+    #[error("invalid security context parameter id {0}")]
     InvalidContextParameter(u64),
 
-    #[error("Invalid AES-GCM IV length {0}, must be 8-16 bytes (RFC 9173 Section 4.3.1)")]
+    #[error("invalid AES-GCM IV length {0}, must be 8-16 bytes (RFC 9173 Section 4.3.1)")]
     InvalidIvLength(usize),
 
-    #[error("Missing security context parameter id {0}")]
+    #[error("missing security context parameter id {0}")]
     MissingContextParameter(u64),
 
-    #[error("Invalid security context result id {0}")]
+    #[error("invalid security context result id {0}")]
     InvalidContextResult(u64),
 
-    #[error("Missing security context result id {0}")]
+    #[error("missing security context result id {0}")]
     MissingContextResult(u64),
 
     #[error(
-        "BCBs must have the 'Block must be replicated in every fragment' flag set if one of the targets is the payload block"
+        "a BCB must have the 'Block must be replicated in every fragment' flag set if one of its targets is the payload block"
     )]
     BCBMustReplicate,
 
     #[error(
-        "BCBs must not have the 'Block must be removed from bundle if it can't be processed' flag set."
+        "a BCB must not have the 'Block must be removed from bundle if it can't be processed' flag set"
     )]
     BCBDeleteFlag,
 
-    #[error("BIBs that target blocks that are targets of BCBs must also be encrypted")]
+    #[error("a BIB that targets a BCB target must also be encrypted")]
     BIBMustBeEncrypted,
 
     #[error(
-        "The same security service must not be applied to a security target more than once in a bundle"
+        "the same security service must not be applied to a security target more than once in a bundle"
     )]
     DuplicateOpTarget,
 
-    #[error("No targets in BPSec extension block")]
+    #[error("no targets in BPSec extension block")]
     NoTargets,
 
-    #[error("Invalid context {0:?}")]
+    #[error("invalid context {0:?}")]
     InvalidContext(Context),
 
-    #[error("Decryption failed")]
+    #[error("decryption failed")]
     DecryptionFailed,
 
-    #[error("No key was provided for the operation")]
+    #[error("no key was provided for the operation")]
     NoKey,
 
-    #[error("Integrity check failed")]
+    #[error("integrity check failed")]
     IntegrityCheckFailed,
 
     /// This type is deliberately opaque as to avoid potential side-channel
     /// leakage (e.g. padding oracle).
-    #[error("Encryption failed")]
+    #[error("encryption failed")]
     EncryptionFailed,
 
-    #[error("Invalid key material {1:?} for operation {0:?}")]
+    #[error("invalid key material {1:?} for operation {0:?}")]
     InvalidKey(key::Operation, key::Key),
 
-    #[error("Failed to parse {field}: {source}")]
+    #[error("failed to parse {field}: {source}")]
     InvalidField {
         field: &'static str,
         source: Box<Error>,
@@ -111,14 +111,14 @@ pub enum Error {
     #[error(transparent)]
     InvalidEid(#[from] crate::eid::Error),
 
-    #[error("BPSec block violates RFC 9172 canonical CBOR encoding requirements")]
+    #[error("the BPSec block violates RFC 9172 canonical CBOR encoding requirements")]
     NotCanonical,
 
-    #[error("Unsupported operation")]
+    #[error("unsupported operation")]
     UnsupportedOperation,
 
     #[error(
-        "BPSec parameter/result range {start}..{end} does not fit in source data of {source_len} bytes"
+        "the BPSec parameter/result range {start}..{end} does not fit in source data of {source_len} bytes"
     )]
     SourceOutOfRange {
         start: usize,
@@ -129,7 +129,7 @@ pub enum Error {
     #[error(transparent)]
     InvalidCBOR(hardy_cbor::decode::Error),
 
-    #[error("Underlying cryptographic operation failed: {0}")]
+    #[error("underlying cryptographic operation failed: {0}")]
     Algorithm(String),
 }
 

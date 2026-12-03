@@ -17,19 +17,19 @@ const CASTAGNOLI: ::crc::Crc<u32> = ::crc::Crc::<u32>::new(&::crc::CRC_32_ISCSI)
 #[derive(Error, Debug)]
 pub enum Error {
     /// Indicates that an invalid or unsupported CRC type was specified.
-    #[error("Invalid CRC Type {0}")]
+    #[error("invalid CRC type {0}")]
     InvalidType(u64),
 
     /// Indicates that a block has a CRC value but no CRC type was specified.
-    #[error("Block has a CRC value with no CRC type specified")]
+    #[error("block has a CRC value with no CRC type specified")]
     UnexpectedCrcValue,
 
     /// Indicates that the calculated CRC value does not match the one in the block.
-    #[error("Incorrect CRC value")]
+    #[error("incorrect CRC value")]
     IncorrectCrc,
 
     /// Indicates that a CRC value was expected but not found.
-    #[error("Missing CRC value")]
+    #[error("missing CRC value")]
     MissingCrc,
 
     /// An error occurred during CBOR decoding.

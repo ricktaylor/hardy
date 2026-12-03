@@ -1122,15 +1122,10 @@ fn test_encrypt_bib_directly_fails() {
         &enc_key,
     );
 
-    // Should fail with InvalidTarget error
-    let Err((_, e)) = result else {
-        panic!("Expected encrypt_block to fail when directly targeting a BIB");
-    };
-    assert!(
-        e.to_string().contains("Invalid block target"),
-        "Expected InvalidTarget error, got: {}",
-        e
-    );
+    assert!(matches!(
+        result,
+        Err((_, encryptor::Error::InvalidTarget(n))) if n == bib_block_num
+    ));
 }
 
 #[test]

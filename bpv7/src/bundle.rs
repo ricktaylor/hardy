@@ -363,15 +363,15 @@ pub mod id {
     #[derive(Error, Debug)]
     pub enum Error {
         /// The key string is malformed and cannot be parsed.
-        #[error("Bad bundle id key")]
+        #[error("bad bundle id key")]
         BadKey,
 
         /// The key is not valid Base64.
-        #[error("Bad base64 encoding: {0}")]
+        #[error("bad base64 encoding: {0}")]
         BadBase64(base64::DecodeError),
 
         /// A field within the decoded CBOR data is invalid.
-        #[error("Failed to decode {field}: {source}")]
+        #[error("failed to decode {field}: {source}")]
         InvalidField {
             field: &'static str,
             source: Box<Error>,
