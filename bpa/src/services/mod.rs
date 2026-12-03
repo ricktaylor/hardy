@@ -8,110 +8,107 @@ use core::{
 use hardy_async::async_trait;
 use hardy_bpv7::{bundle::Id, eid::Eid, status_report::ReasonCode};
 use thiserror::Error;
+use time::OffsetDateTime;
 
-use crate::Bytes;
+use crate::{
+    Bytes, node_ids,
+    stream::{BufferError, Receiver, Segment, buffer_stream},
+};
 
 /// A specialized `Result` type for service operations.
 pub type Result<T> = core::result::Result<T, Error>;
 
-/// Errors that can occur during service registration and bundle sending.
+/// Errors of service registration and bundle sending.
 #[derive(Debug, Error)]
 pub enum Error {
-    /// The requested service id is already registered by another service.
-    #[error("There is already a service registered as {0}")]
+    /// The service ID is already registered.
+    #[error("there is already a service registered as {0}")]
     ServiceIdInUse(String),
 
-    /// The provided DTN service name is syntactically invalid.
-    #[error("Invalid dtn service name {0}")]
+    /// The dtn service name is not valid.
+    #[error("invalid dtn service name {0}")]
     DtnInvalidServiceName(String),
 
-    /// The service id denotes the node's administrative endpoint, which is
-    /// structurally registered and cannot be claimed by a service
-    /// (RFC 9758 Section 5.7).
-    #[error("Service id {0} identifies the administrative endpoint (RFC 9758 Section 5.7)")]
+    /// The service ID denotes the node's administrative endpoint, which no
+    /// service can claim (RFC 9758 Section 5.7).
+    #[error("service id {0} identifies the administrative endpoint (RFC 9758 Section 5.7)")]
     AdministrativeEndpoint(String),
 
-    /// No IPN node ID is configured on this BPA, so IPN services cannot register.
-    #[error("There is no ipn node id configured")]
+    /// No ipn node ID is configured, so no ipn service can register.
+    #[error("there is no ipn node id configured")]
     NoIpnNodeId,
 
-    /// No DTN node ID is configured on this BPA, so DTN services cannot register.
-    #[error("There is no dtn node id configured")]
+    /// No dtn node ID is configured, so no dtn service can register.
+    #[error("there is no dtn node id configured")]
     NoDtnNodeId,
 
     /// The sink has been dropped or the BPA has shut down.
-    #[error("The sink is disconnected")]
+    #[error("the sink is disconnected")]
     Disconnected,
 
-    /// The payload exceeds a size limit; `max` is the limit exceeded:
-    ///
-    /// * the BPA's `max_bundle_size`, against a bundle's declared wire size
-    ///   at either originate door or an ADU send's declared `total_len`,
-    ///   before a payload byte is pulled, or against the bytes a drain has
-    ///   taken;
-    /// * an ADU send's declared `total_len`, when its stream delivers more;
-    /// * a transport-backed sink's (e.g. gRPC) pre-flight limit, instead of
-    ///   letting the oversized message break the underlying stream.
-    ///
-    /// The fields are wire-size-domain `u64`.
-    #[error("Payload too large: {size} bytes exceeds the maximum of {max} bytes")]
-    PayloadTooLarge { size: u64, max: u64 },
+    /// The payload exceeds `max`: the BPA's `max_bundle_size`, a stream's
+    /// declared `total_len`, or a transport sink's own limit.
+    #[error("payload too large: {size} bytes exceeds the maximum of {max} bytes")]
+    PayloadTooLarge {
+        /// The size that crossed the limit.
+        size: u64,
+        /// The limit crossed.
+        max: u64,
+    },
 
     /// A bundle stream completed with fewer bytes than its declared
-    /// `total_len`. An implementation may size buffers — or frame a
-    /// transfer — from the declared length before pulling the first
-    /// segment, so an under-delivering producer is rejected at the seam.
-    /// The fields are wire-size-domain `u64`.
-    #[error("Bundle stream delivered {size} bytes of the {expected} declared")]
-    PayloadUnderrun { size: u64, expected: u64 },
+    /// `total_len`.
+    #[error("bundle stream delivered {size} bytes of the {expected} declared")]
+    PayloadUnderrun {
+        /// The bytes delivered.
+        size: u64,
+        /// The declared `total_len`.
+        expected: u64,
+    },
 
-    /// A stream declared a `total_len` too large to address in memory on
-    /// this target: no buffer can hold it, so the stream is rejected
-    /// before the first segment is pulled.
+    /// A stream declared a `total_len` too large to address on this
+    /// target.
     #[error("declared length of {total_len} bytes is unaddressable on this target")]
-    PayloadUnaddressable { total_len: u64 },
+    PayloadUnaddressable {
+        /// The declared length.
+        total_len: u64,
+    },
 
-    /// The node ID configuration doesn't support the requested service scheme.
+    /// The node ID configuration does not support the service's scheme.
     #[error(transparent)]
-    NodeId(#[from] crate::node_ids::Error),
+    NodeId(#[from] node_ids::Error),
 
-    /// The bundle's destination EID is not valid for sending.
-    #[error("Invalid bundle destination {0}")]
+    /// The destination EID is not valid for sending.
+    #[error("invalid bundle destination {0}")]
     InvalidDestination(Eid),
 
-    /// The bundle is a fragment. Fragmentation is a forwarding-time action
-    /// (RFC 9171 §5.8) — a source never emits fragments — so the raw
-    /// originate door rejects a service-built fragment outright.
-    #[error("Cannot originate a bundle fragment")]
+    /// The bundle is a fragment, which a source never emits (RFC 9171
+    /// Section 5.8).
+    #[error("cannot originate a bundle fragment")]
     FragmentedBundle,
 
-    /// The bundle stream was cancelled: the producer dropped its sender
-    /// before delivering the final segment, so no complete bundle arrived.
-    #[error("The bundle stream was cancelled before completion")]
+    /// The producer dropped its sender before the final segment.
+    #[error("the bundle stream was cancelled before completion")]
     StreamCancelled,
 
-    /// The bundle was dropped before it was stored — by an Originate filter,
-    /// an origination gate check (an expired lifetime, an exhausted hop
-    /// limit, or a failed RFC 9171 validity check), or an explicit Drop
-    /// route — with an optional reason code.
-    #[error("Bundle dropped{}", DroppedReason(.0))]
+    /// The bundle was dropped before it was stored: by an Originate
+    /// filter, an origination gate check, or an explicit Drop route.
+    #[error("bundle dropped{}", DroppedReason(.0))]
     Dropped(Option<ReasonCode>),
 
     /// A bundle with the same identity already exists in storage.
-    #[error("Duplicate bundle already exists")]
+    #[error("duplicate bundle already exists")]
     DuplicateBundle,
 
-    /// The bundle failed BPv7 validation during parsing or construction.
+    /// The bundle failed BPv7 validation.
     #[error(transparent)]
     InvalidBundle(#[from] hardy_bpv7::Error),
 
-    /// An internal error from an underlying subsystem.
+    /// An error of an underlying subsystem.
     #[error(transparent)]
     Internal(#[from] Box<dyn core::error::Error + Send + Sync>),
 }
 
-// The `Dropped` message's tail: the reason code when the drop gave one,
-// nothing otherwise.
 struct DroppedReason<'a>(&'a Option<ReasonCode>);
 
 impl Display for DroppedReason<'_> {
@@ -123,9 +120,8 @@ impl Display for DroppedReason<'_> {
     }
 }
 
-/// The kind of bundle status event being reported to a service.
-///
-/// These correspond to the four status assertions defined in RFC 9171 Section 6.1.1.
+/// The bundle status event reported to a service: the four status
+/// assertions of RFC 9171 Section 6.1.1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusNotify {
     /// The bundle was received by the reporting node.
@@ -138,113 +134,75 @@ pub enum StatusNotify {
     Deleted,
 }
 
-impl From<crate::stream::BufferError> for Error {
-    fn from(e: crate::stream::BufferError) -> Self {
+impl From<BufferError> for Error {
+    fn from(e: BufferError) -> Self {
         match e {
-            crate::stream::BufferError::Cancelled => Error::StreamCancelled,
-            crate::stream::BufferError::TooLarge { size, max } => Error::PayloadTooLarge {
+            BufferError::Cancelled => Error::StreamCancelled,
+            BufferError::TooLarge { size, max } => Error::PayloadTooLarge {
                 size: size as u64,
                 max: max as u64,
             },
-            crate::stream::BufferError::Underrun { size, expected } => Error::PayloadUnderrun {
+            BufferError::Underrun { size, expected } => Error::PayloadUnderrun {
                 size: size as u64,
                 expected: expected as u64,
             },
-            crate::stream::BufferError::Unaddressable { total_len } => {
-                Error::PayloadUnaddressable { total_len }
-            }
+            BufferError::Unaddressable { total_len } => Error::PayloadUnaddressable { total_len },
         }
     }
 }
 
-/// High-level application trait for services that work with payloads only.
+/// A payload-level endpoint: it receives decoded payloads and sends data the
+/// BPA wraps in bundles. For raw bundle access, see [`Service`].
 ///
-/// Applications receive decoded payloads and send data that the BPA wraps in bundles.
-/// This hides bundle structure details, suitable for most user services.
-///
-/// For services that need raw bundle access, see [`Service`].
-///
-/// # Sink Lifecycle
-///
-/// The Application receives an [`ApplicationSink`] in [`on_register`](Self::on_register)
-/// which it **must store** for its entire active lifetime.
-///
-/// **Critical**: If the Sink is dropped (either explicitly or by not storing it), the BPA
-/// interprets this as the Application requesting disconnection and will call
-/// [`on_unregister`](Self::on_unregister). This means `on_register` must store the Sink
-/// before returning.
-///
-/// Two disconnection paths exist:
-/// - **App-initiated**: Application drops its Sink or calls `sink.unregister()` → BPA calls `on_unregister()`
-/// - **BPA-initiated**: BPA shuts down → calls `on_unregister()` → Sink becomes non-functional
+/// The application stores the [`ApplicationSink`] it receives in
+/// [`on_register`](Self::on_register) for its active lifetime: a dropped
+/// sink unregisters it. After unregistration every sink operation fails
+/// with [`Error::Disconnected`].
 #[async_trait]
 pub trait Application: Send + Sync {
-    /// Called when the Application is registered with the BPA.
-    ///
-    /// **Important**: The `sink` must be stored for the Application's entire active lifetime.
-    /// Dropping the sink triggers automatic unregistration.
-    ///
-    /// # Arguments
-    /// * `source` - The endpoint ID assigned to this application
-    /// * `sink` - Communication channel back to the BPA. Must be stored.
+    /// Called once the application is registered under `source`, with the
+    /// `sink` it stores.
     async fn on_register(&self, source: &Eid, sink: Box<dyn ApplicationSink>);
 
-    /// Called when the Application is being unregistered.
-    ///
-    /// This is called in two scenarios:
-    /// 1. The Application dropped its Sink (app-initiated disconnection)
-    /// 2. The BPA is shutting down (BPA-initiated disconnection)
+    /// Called when the application is unregistered, by its own request or
+    /// the BPA's shutdown.
     async fn on_unregister(&self);
 
-    /// Called when a bundle payload is delivered to this application as a stream of segments.
+    /// Called with a payload delivered to this application as a stream of
+    /// `total_len` bytes, whose source endpoint is `bundle_id.source`.
     ///
-    /// The implementation pulls
-    /// [`Segment::Next`](crate::stream::Segment::Next) items from `stream`
-    /// until [`Segment::Final`](crate::stream::Segment::Final) (which may
-    /// carry empty bytes) completes the delivery. The source endpoint of
-    /// the payload is `bundle_id.source`.
-    ///
-    /// A pull returning `Err(`[`RecvError`](crate::stream::RecvError)`)`
-    /// before `Final` means the producer aborted the delivery: the
-    /// implementation must not act on the partial payload and must not
-    /// return `Ok`. Returning `Err` parks the bundle as
-    /// `WaitingForService`; a subsequent registration on the same EID
-    /// re-delivers it.
-    ///
-    /// `total_len` is the exact number of payload bytes the stream will
-    /// deliver — the sum of all segment payload lengths — carried as `u64`
-    /// so it remains valid on 32-bit targets. An implementation may size
-    /// buffers from it before pulling the first segment.
-    ///
-    /// An implementation that needs the whole payload in memory buffers the
-    /// stream with [`stream::buffer_stream`](crate::stream::buffer_stream),
-    /// whose errors convert into this module's [`enum@Error`] via `?`.
+    /// The implementation pulls until [`Segment::Final`]. An
+    /// `Err(`[`RecvError`](crate::stream::RecvError)`)` before `Final` is an
+    /// aborted delivery, which must not be acted on or answered `Ok`.
+    /// Returning `Err` parks the bundle until a service registers on the
+    /// same EID again. [`buffer_stream`] gathers the whole payload, with
+    /// errors that convert into this module's [`enum@Error`].
     async fn on_deliver(
         &self,
         bundle_id: &Id,
-        expiry: time::OffsetDateTime,
+        expiry: OffsetDateTime,
         ack_requested: bool,
         total_len: u64,
-        stream: &mut dyn crate::stream::Receiver<crate::stream::Segment>,
+        stream: &mut dyn Receiver<Segment>,
     ) -> Result<()>;
 
-    /// Called when a status report is received for a bundle sent by this application.
+    /// Called with a status report received for a bundle this application
+    /// sent.
     async fn on_status_notify(
         &self,
         bundle_id: &Id,
         from: &Eid,
         kind: StatusNotify,
         reason: ReasonCode,
-        timestamp: Option<time::OffsetDateTime>,
+        timestamp: Option<OffsetDateTime>,
     );
 }
 
-/// Options controlling bundle construction when sending via [`ApplicationSink::send`].
-///
-/// All fields default to `false`.
+/// Options of a bundle built by [`ApplicationSink::send`]; every field
+/// defaults to `false`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SendOptions {
-    /// Set the "do not fragment" bundle processing flag (RFC 9171 Section 4.2.3).
+    /// Set the "do not fragment" flag (RFC 9171 Section 4.2.3).
     pub do_not_fragment: bool,
     /// Request an application-level acknowledgement from the destination.
     pub request_ack: bool,
@@ -254,30 +212,20 @@ pub struct SendOptions {
     pub notify_reception: bool,
     /// Request a "forwarded" status report from each forwarding node.
     pub notify_forwarding: bool,
-    /// Request a "delivered" status report when the bundle reaches its destination.
+    /// Request a "delivered" status report from the destination.
     pub notify_delivery: bool,
     /// Request a "deleted" status report if the bundle is deleted.
     pub notify_deletion: bool,
 }
 
-/// Sink for high-level applications to send payloads.
-///
-/// This is provided to [`Application::on_register`] and must be stored for the
-/// Application's entire active lifetime. Dropping the Sink triggers automatic
-/// unregistration.
-///
-/// # Lifecycle
-///
-/// - **App drops Sink**: BPA detects the drop and calls [`Application::on_unregister`]
-/// - **BPA shuts down**: BPA calls [`Application::on_unregister`], then Sink operations return [`Error::Disconnected`]
+/// An [`Application`]'s channel back to the BPA, stored for the
+/// application's active lifetime.
 #[async_trait]
 pub trait ApplicationSink: Send + Sync {
-    /// Explicitly unregisters the associated Application from the BPA.
-    ///
-    /// This is equivalent to dropping the Sink, but allows explicit cleanup timing.
+    /// Unregisters the application; the same as dropping the sink.
     async fn unregister(&self);
 
-    /// Sends a payload to a destination, wrapped in a bundle by the BPA.
+    /// Sends a payload to `destination`, wrapped in a bundle by the BPA.
     async fn send(
         &self,
         destination: Eid,
@@ -286,174 +234,87 @@ pub trait ApplicationSink: Send + Sync {
         options: Option<SendOptions>,
     ) -> Result<Id>;
 
-    /// Sends a payload supplied as a segment stream, wrapped in a bundle
-    /// by the BPA.
+    /// Sends a payload supplied as a one-shot stream of exactly `total_len`
+    /// bytes, wrapped in a bundle by the BPA.
     ///
-    /// The stream must deliver exactly `total_len` payload bytes — the
-    /// declaration frames the bundle's wire form before the first segment
-    /// is pulled — and the stream is one-shot: an over- or
-    /// under-delivering producer is rejected
-    /// ([`PayloadTooLarge`](Error::PayloadTooLarge) /
-    /// [`PayloadUnderrun`](Error::PayloadUnderrun)), a producer that goes
-    /// away before its final segment cancels the send
+    /// An over- or under-delivering producer is rejected
+    /// ([`PayloadTooLarge`](Error::PayloadTooLarge),
+    /// [`PayloadUnderrun`](Error::PayloadUnderrun)), one that goes away
+    /// before its final segment cancels the send
     /// ([`StreamCancelled`](Error::StreamCancelled)), and a
-    /// creation-timestamp collision surfaces as
-    /// [`DuplicateBundle`](Error::DuplicateBundle) (vanishingly rare; the
-    /// caller may resend).
-    ///
-    /// The provided implementation buffers the stream
-    /// ([`buffer_stream`](crate::stream::buffer_stream)) and delegates to
-    /// [`send`](Self::send), with the same error surface; the BPA's own
-    /// sink streams end to end.
+    /// creation-timestamp collision is [`DuplicateBundle`](Error::DuplicateBundle).
+    /// The provided implementation buffers the stream and delegates to
+    /// [`send`](Self::send).
     async fn send_streamed(
         &self,
         destination: Eid,
         total_len: u64,
-        stream: &mut dyn crate::stream::Receiver<crate::stream::Segment>,
+        stream: &mut dyn Receiver<Segment>,
         lifetime: Duration,
         options: Option<SendOptions>,
     ) -> Result<Id> {
-        let data = crate::stream::buffer_stream(stream, total_len).await?;
+        let data = buffer_stream(stream, total_len).await?;
         self.send(destination, data, lifetime, options).await
     }
 }
 
-/// Low-level service trait with raw bundle access.
+/// A bundle-level endpoint: it receives raw bundle bytes and sends bundles
+/// it built itself, which the BPA parses and validates.
 ///
-/// Unlike [`Application`] which receives only payload, `Service` receives
-/// the raw bundle bytes. This enables system services like echo that need
-/// to inspect/modify bundle structure. Services can parse the bundle
-/// themselves with [`hardy_bpv7::parse::parse`] for a structural parse, then
-/// apply the [`hardy_bpv7::checks`] primitives (e.g. `verify`) if they have
-/// key access.
-///
-/// # Sink Lifecycle
-///
-/// The Service receives a [`ServiceSink`] in [`on_register`](Self::on_register)
-/// which it **must store** for its entire active lifetime.
-///
-/// **Critical**: If the Sink is dropped (either explicitly or by not storing it), the BPA
-/// interprets this as the Service requesting disconnection and will call
-/// [`on_unregister`](Self::on_unregister). This means `on_register` must store the Sink
-/// before returning.
-///
-/// Two disconnection paths exist:
-/// - **Service-initiated**: Service drops its Sink or calls `sink.unregister()` → BPA calls `on_unregister()`
-/// - **BPA-initiated**: BPA shuts down → calls `on_unregister()` → Sink becomes non-functional
-///
-/// # Example
-///
-/// ```ignore
-/// struct MyService {
-///     sink: Once<Box<dyn ServiceSink>>,
-/// }
-///
-/// impl Service for MyService {
-///     async fn on_register(&self, _endpoint: &Eid, sink: Box<dyn ServiceSink>) {
-///         self.sink.call_once(|| sink);  // Store it
-///     }
-///     // ...
-/// }
-/// ```
+/// The service stores the [`ServiceSink`] it receives in
+/// [`on_register`](Self::on_register) for its active lifetime: a dropped
+/// sink unregisters it. After unregistration every sink operation fails
+/// with [`Error::Disconnected`].
 #[async_trait]
 pub trait Service: Send + Sync {
-    /// Called when service is registered with the BPA.
-    ///
-    /// **Important**: The `sink` must be stored for the Service's entire active lifetime.
-    /// Dropping the sink triggers automatic unregistration.
-    ///
-    /// # Arguments
-    /// * `endpoint` - The endpoint ID assigned to this service
-    /// * `sink` - Communication channel back to the BPA. Must be stored.
+    /// Called once the service is registered under `endpoint`, with the
+    /// `sink` it stores.
     async fn on_register(&self, endpoint: &Eid, sink: Box<dyn ServiceSink>);
 
-    /// Called when the Service is being unregistered.
-    ///
-    /// This is called in two scenarios:
-    /// 1. The Service dropped its Sink (service-initiated disconnection)
-    /// 2. The BPA is shutting down (BPA-initiated disconnection)
+    /// Called when the service is unregistered, by its own request or the
+    /// BPA's shutdown.
     async fn on_unregister(&self);
 
-    /// Called when a bundle is delivered to this service as a stream of segments.
+    /// Called with a bundle delivered to this service as a stream of
+    /// `total_len` bytes.
     ///
-    /// The stream carries the raw bundle bytes (the service can parse them
-    /// if needed); `bundle_id` is the identity of the delivered bundle and
-    /// `expiry` is calculated from bundle metadata by the dispatcher. The
-    /// implementation pulls
-    /// [`Segment::Next`](crate::stream::Segment::Next) items from `stream`
-    /// until [`Segment::Final`](crate::stream::Segment::Final) (which may
-    /// carry empty bytes) completes the delivery.
-    ///
-    /// A pull returning `Err(`[`RecvError`](crate::stream::RecvError)`)`
-    /// before `Final` means the producer aborted the delivery: the
-    /// implementation must not act on the partial bundle and must not
-    /// return `Ok`. Returning `Err` parks the bundle as
-    /// `WaitingForService`; a subsequent registration on the same EID
-    /// re-delivers it.
-    ///
-    /// `total_len` is the exact number of bundle bytes the stream will
-    /// deliver — the sum of all segment payload lengths — carried as `u64`
-    /// so it remains valid on 32-bit targets. An implementation may size
-    /// buffers from it before pulling the first segment.
-    ///
-    /// An implementation that needs the whole bundle in memory buffers the
-    /// stream with [`stream::buffer_stream`](crate::stream::buffer_stream),
-    /// whose errors convert into this module's [`enum@Error`] via `?`.
+    /// The implementation pulls until [`Segment::Final`]. An
+    /// `Err(`[`RecvError`](crate::stream::RecvError)`)` before `Final` is an
+    /// aborted delivery, which must not be acted on or answered `Ok`.
+    /// Returning `Err` parks the bundle until a service registers on the
+    /// same EID again. [`buffer_stream`] gathers the whole bundle, with
+    /// errors that convert into this module's [`enum@Error`].
     async fn on_deliver(
         &self,
         bundle_id: &Id,
-        expiry: time::OffsetDateTime,
+        expiry: OffsetDateTime,
         total_len: u64,
-        stream: &mut dyn crate::stream::Receiver<crate::stream::Segment>,
+        stream: &mut dyn Receiver<Segment>,
     ) -> Result<()>;
 
-    /// Called when status report received for a sent bundle
+    /// Called with a status report received for a bundle this service sent.
     async fn on_status_notify(
         &self,
         bundle_id: &Id,
         from: &Eid,
         kind: StatusNotify,
         reason: ReasonCode,
-        timestamp: Option<time::OffsetDateTime>,
+        timestamp: Option<OffsetDateTime>,
     );
 }
 
-/// Sink for low-level services to send raw bundles.
-///
-/// Unlike [`ApplicationSink`] which takes destination/payload/options,
-/// `ServiceSink` accepts raw bundle bytes. The service uses `bpv7::Builder`
-/// to construct bundles; BPA parses and validates (security boundary).
-///
-/// This is provided to [`Service::on_register`] and must be stored for the
-/// Service's entire active lifetime. Dropping the Sink triggers automatic
-/// unregistration.
-///
-/// # Lifecycle
-///
-/// - **Service drops Sink**: BPA detects the drop and calls [`Service::on_unregister`]
-/// - **BPA shuts down**: BPA calls [`Service::on_unregister`], then Sink operations return [`Error::Disconnected`]
+/// A [`Service`]'s channel back to the BPA, stored for the service's active
+/// lifetime.
 #[async_trait]
 pub trait ServiceSink: Send + Sync {
-    /// Explicitly unregisters the associated Service from the BPA.
-    ///
-    /// This is equivalent to dropping the Sink, but allows explicit cleanup timing.
+    /// Unregisters the service; the same as dropping the sink.
     async fn unregister(&self);
 
-    /// Sends a bundle as a stream of [`Segment`](crate::stream::Segment)s.
-    ///
-    /// The service delivers `bpv7::Builder`-constructed bundle bytes segment
-    /// by segment, and the BPA parses and validates the assembled bundle
-    /// (security boundary - services are not trusted). Dropping the sender
-    /// before a [`Segment::Final`](crate::stream::Segment::Final) cancels
-    /// the send and returns [`Error::StreamCancelled`].
-    ///
-    /// A caller holding a complete bundle in memory sends it as a
-    /// one-segment stream, since `Bytes` implements [`stream::Receiver`](crate::stream::Receiver):
-    /// `sink.send(&mut data).await`.
-    async fn send(
-        &self,
-        stream: &mut dyn crate::stream::Receiver<crate::stream::Segment>,
-    ) -> Result<Id>;
+    /// Sends a bundle as a stream of [`Segment`]s, which the BPA parses and
+    /// validates. Dropping the producer before [`Segment::Final`] cancels the
+    /// send with [`Error::StreamCancelled`]. A complete bundle in memory is
+    /// sent as `sink.send(&mut data)`, since `Bytes` is a [`Receiver`].
+    async fn send(&self, stream: &mut dyn Receiver<Segment>) -> Result<Id>;
 }
 
 #[cfg(test)]
@@ -465,23 +326,26 @@ pub(crate) mod tests {
     #[async_trait]
     impl Service for NullService {
         async fn on_register(&self, _: &Eid, _: Box<dyn ServiceSink>) {}
+
         async fn on_unregister(&self) {}
+
         async fn on_deliver(
             &self,
             _: &Id,
-            _: time::OffsetDateTime,
+            _: OffsetDateTime,
             _: u64,
-            _: &mut dyn crate::stream::Receiver<crate::stream::Segment>,
+            _: &mut dyn Receiver<Segment>,
         ) -> Result<()> {
             Ok(())
         }
+
         async fn on_status_notify(
             &self,
             _: &Id,
             _: &Eid,
             _: StatusNotify,
             _: ReasonCode,
-            _: Option<time::OffsetDateTime>,
+            _: Option<OffsetDateTime>,
         ) {
         }
     }
