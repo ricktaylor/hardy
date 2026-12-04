@@ -47,7 +47,6 @@ The metrics bridge tests (§3.1 onwards) are located in `otel/src/metrics_otel.r
 | **Unknown input refused** | `unknown_names_are_refused` | parse `banana`, `""`, `0`, `6`, `warning` | `ParseLogLevelError` naming the input |
 | **Display** | `display_writes_the_lowercase_name` | `to_string()` | The lowercase name |
 | **Conversion and comparison** | `converts_to_and_compares_with_a_level` | `Level::from`; `==` and `!=` against a `Level`, either side | The wrapped level; equal to it alone |
-| **Deserialize** (`serde`) | `deserializes_from_a_name` | `"debug"` | `Level::DEBUG` |
 | **Serialize round trip** (`serde`) | `serializes_the_lowercase_name_and_parses_back` | serialize then parse each level | The lowercase name; the same level back |
 | **Deserialize refused** (`serde`) | `an_unknown_name_is_refused` | `"banana"` | The `ParseLogLevelError` message |
 
@@ -133,6 +132,6 @@ The metrics bridge tests (§3.1 onwards) are located in `otel/src/metrics_otel.r
 
 * **Command:** `cargo test -p hardy-otel --all-features`, and `cargo test -p hardy-otel` for the `LogLevel` tests without `serde` and the console `init` tests.
 
-* **Pass Criteria:** All 37 tests listed above other than the console `init` tests must return `ok` under `--all-features`, and those 2 without it.
+* **Pass Criteria:** All 36 tests listed above other than the console `init` tests must return `ok` under `--all-features`, and those 2 without it.
 
 * **Coverage Target:** 100% line coverage for `src/metrics_otel.rs` (all `GaugeFn`, `CounterFn`, `HistogramFn` trait methods and `Recorder` registration methods exercised).
