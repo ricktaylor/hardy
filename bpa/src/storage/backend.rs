@@ -51,17 +51,14 @@ pub type ConfirmResponse = (BundleMetadata, BundleStatus);
 /// can no longer read an older store's records removes or rewrites them as it upgrades it.
 #[async_trait]
 pub trait MetadataStorage: Send + Sync {
-    /// Retrieves the metadata for the bundle with the given `bundle_id`, or
-    /// `None` if no entry exists.
+    /// Returns `None` when no entry exists.
     async fn get(&self, bundle_id: &Id) -> Result<Option<Bundle>>;
 
-    /// Inserts a new bundle's metadata, returning whether it was newly
-    /// inserted (`false` if an entry already exists).
+    /// Returns `false` when an entry already exists.
     async fn insert(&self, bundle: &Bundle) -> Result<bool>;
 
-    /// Updates the status of the bundle with the given `bundle_id` only if
-    /// its current status equals `expected`, returning whether the swap was
-    /// applied.
+    /// Swaps the status only if the current status equals `expected`, and
+    /// returns whether it did.
     ///
     /// The compare-and-swap must be atomic with respect to concurrent status
     /// writes and `tombstone`: callers use it to arbitrate between an
@@ -75,9 +72,8 @@ pub trait MetadataStorage: Send + Sync {
         status: &BundleStatus,
     ) -> Result<bool>;
 
-    /// Removes the metadata for the bundle with the given `bundle_id` and
-    /// leaves a tombstone, only if its current status equals `expected`,
-    /// returning whether the bundle was tombstoned.
+    /// Tombstones the bundle only if its current status equals `expected`,
+    /// and returns whether it did.
     ///
     /// The conditional, terminal form of `swap_status`, with the same
     /// atomicity requirement: callers use it when the resolution of a race is
@@ -85,17 +81,14 @@ pub trait MetadataStorage: Send + Sync {
     /// status that another queue's poller could recover.
     async fn tombstone_if(&self, bundle_id: &Id, expected: &BundleStatus) -> Result<bool>;
 
-    /// Removes any metadata for the given `bundle_id` and leaves a "tombstone".
+    /// Deletes unconditionally and leaves a tombstone, which refuses
+    /// re-insertion and further processing. A missing bundle is not an error.
     ///
-    /// A tombstone marks the bundle as deleted, preventing it from being
-    /// re-inserted or processed further. Does not error if the bundle does
-    /// not exist.
-    ///
-    /// Unconditional — delete wins every race. Use for deletions whose
-    /// authority does not depend on the bundle's current state: expiry,
-    /// operator drop, or completing a bundle the caller has already claimed.
-    /// Use [`Self::tombstone_if`] when the authority to delete derives from
-    /// the bundle still being in an expected state.
+    /// Delete wins every race, so this is for a deletion whose authority does
+    /// not depend on the bundle's current state: expiry, an operator drop, or
+    /// completing a bundle the caller has already claimed. An authority that
+    /// derives from the bundle still being in an expected state uses
+    /// [`tombstone_if`](Self::tombstone_if).
     async fn tombstone(&self, bundle_id: &Id) -> Result<()>;
 
     /// Begins the startup recovery protocol by marking all existing metadata
@@ -209,20 +202,18 @@ pub type RecoveryResponse = (Arc<str>, OffsetDateTime);
 /// than returning a collection. See the [`MetadataStorage`] trait docs for the rationale.
 #[async_trait]
 pub trait BundleStorage: Send + Sync {
-    /// Recovers bundles from the bundle storage, pushing each to `stream`.
-    /// Stops early if `stream.send` returns `Err(SendError(_))`.
+    /// Pushes every stored bundle to `stream`, stopping early once
+    /// `stream.send` returns `Err(SendError(_))`.
     async fn recover(&self, stream: &dyn Sender<RecoveryResponse>) -> Result<()>;
 
-    /// Loads the bundle stored under `storage_name`, or `None` if absent.
+    /// Returns `None` when nothing is stored under `storage_name`.
     ///
     /// Loading is non-destructive: repeated loads of the same name return
     /// the same data until [`delete`](BundleStorage::delete). Stored data is
     /// never rewritten in place. The BPA re-loads on every forwarding retry.
     async fn load(&self, storage_name: &str) -> Result<Option<Bytes>>;
 
-    /// Saves bundle `data`, returning the generated storage name.
     async fn save(&self, data: Bytes) -> Result<Arc<str>>;
 
-    /// Deletes the bundle stored under `storage_name`.
     async fn delete(&self, storage_name: &str) -> Result<()>;
 }

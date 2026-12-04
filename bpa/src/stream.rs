@@ -33,8 +33,8 @@ impl<T: Debug> core::error::Error for SendError<T> {}
 /// and a sender may be shared.
 #[async_trait]
 pub trait Sender<T>: Send + Sync {
-    /// Pushes `item` to the consumer; `Err(SendError(item))` once the
-    /// consumer has gone away, after which the producer stops.
+    /// Fails with `Err(SendError(item))` once the consumer has gone away,
+    /// after which the producer stops.
     async fn send(&self, item: T) -> Result<(), SendError<T>>;
 }
 
@@ -48,7 +48,7 @@ impl<T: Send + 'static> Sender<T> for channel::Sender<T> {
 }
 
 /// Sends every item in order, stopping at the first one the consumer does
-/// not take, which is returned; the items after it are dropped.
+/// not take, which is returned, and the items after it are dropped.
 pub async fn send_all<T, S: Sender<T> + ?Sized>(
     stream: &S,
     items: impl IntoIterator<Item = T>,
@@ -74,12 +74,12 @@ impl core::error::Error for RecvError {}
 
 /// The pull side of a stream: a producer of items the consumer drains one
 /// by one with [`recv`](Self::recv). Each `recv` removes an item, so it
-/// takes `&mut self` and exactly one consumer drains a stream; a bounded
+/// takes `&mut self` and exactly one consumer drains a stream. A bounded
 /// underlying channel backpressures the producer.
 #[async_trait]
 pub trait Receiver<T>: Send {
-    /// Pulls the next item; `Err(RecvError)` once the producer has gone
-    /// away, after which the consumer stops.
+    /// Fails with `Err(RecvError)` once the producer has gone away, after
+    /// which the consumer stops.
     async fn recv(&mut self) -> Result<T, RecvError>;
 }
 
@@ -116,9 +116,7 @@ impl<T: Send> Receiver<T> for CancellableReceiver<'_, T> {
 /// `Final` has truncated the bundle, which consumers treat as an error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Segment {
-    /// The next segment of the bundle.
     Next(Bytes),
-    /// The last segment of the bundle.
     Final(Bytes),
 }
 

@@ -96,9 +96,8 @@ impl fmt::Debug for BundleMemStorage {
 }
 
 impl BundleMemStorage {
-    /// Creates a store holding at most `capacity_bytes` of bundle data and
-    /// at least `min_bundles` bundles regardless; `None` applies the store's
-    /// own default for either.
+    /// Holds at least `min_bundles` bundles regardless of `capacity_bytes`.
+    /// `None` applies the store's own default for either.
     pub fn new(capacity_bytes: Option<NonZeroUsize>, min_bundles: Option<NonZeroUsize>) -> Self {
         let capacity = capacity_bytes.unwrap_or(DEFAULT_CAPACITY);
         warn!(
@@ -185,7 +184,7 @@ impl BundleStorage for BundleMemStorage {
     }
 
     /// The entry stays until [`delete`](BundleStorage::delete), so a
-    /// forwarding retry can load it again; the retained reference makes an
+    /// forwarding retry can load it again. The retained reference makes an
     /// editor copy rather than rewrite the buffer in place.
     async fn load(&self, storage_name: &str) -> Result<Option<Bytes>> {
         Ok(self

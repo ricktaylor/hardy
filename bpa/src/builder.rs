@@ -26,8 +26,7 @@ use crate::{
     },
 };
 
-/// Builds a [`Bpa`]; obtained from [`Bpa::builder`]. Every setting's
-/// default is documented on its method.
+/// Every setting's default is documented on its method.
 #[must_use = "a builder does nothing until build() is called"]
 pub struct BpaBuilder {
     status_reports: bool,
@@ -77,51 +76,48 @@ impl BpaBuilder {
         }
     }
 
-    /// Sets the bundle storage backend; the default is an in-memory store,
-    /// which is never cached. A configured backend is cached unless
-    /// [`no_cache`](Self::no_cache) is called.
+    /// The default is an in-memory store, which is never cached. A
+    /// configured backend is cached unless [`no_cache`](Self::no_cache) is
+    /// called.
     pub fn bundle_storage(mut self, bundle_storage: Arc<dyn BundleStorage>) -> Self {
         self.bundle_storage = Some(bundle_storage);
         self
     }
 
-    /// Sets the metadata storage backend; the default is an in-memory
-    /// store.
+    /// The default is an in-memory store.
     pub fn metadata_storage(mut self, metadata_storage: Arc<dyn MetadataStorage>) -> Self {
         self.metadata_storage = Some(metadata_storage);
         self
     }
 
-    /// Enables or disables status reports (RFC 9171 Section 6.1); disabled
-    /// by default.
+    /// Status reports (RFC 9171 Section 6.1) are disabled by default.
     pub fn status_reports(mut self, v: bool) -> Self {
         self.status_reports = v;
         self
     }
 
-    /// Sets the depth of the channels the storage pollers feed; the default
-    /// is 16.
+    /// The depth of the channels the storage pollers feed. The default is
+    /// 16.
     pub fn poll_channel_depth(mut self, v: NonZeroUsize) -> Self {
         self.poll_channel_depth = v;
         self
     }
 
-    /// Sets the size of the dispatcher's processing pool; the default is
-    /// four times the available parallelism.
+    /// The default is four times the available parallelism.
     pub fn processing_pool_size(mut self, v: NonZeroUsize) -> Self {
         self.processing_pool_size = v;
         self
     }
 
-    /// Sets the bundle cache's capacity, in entries; unset applies the
-    /// cache's own default.
+    /// The bundle cache's capacity, in entries. Unset applies the cache's
+    /// own default.
     pub fn lru_capacity(mut self, v: NonZeroUsize) -> Self {
         self.lru_capacity = Some(v);
         self
     }
 
-    /// Sets the maximum size, in bytes, of a single bundle at any ingress
-    /// door; unbounded by default.
+    /// Caps a single bundle at any ingress door, in bytes. Unbounded by
+    /// default.
     ///
     /// An over-cap or truncated CLA transfer is answered
     /// [`Acceptance::Refused`](crate::cla::Acceptance), and an over-cap
@@ -133,35 +129,34 @@ impl BpaBuilder {
         self
     }
 
-    /// Sets the largest bundle size eligible for caching, in bytes; unset
-    /// applies the cache's own default.
+    /// Caps the bundles eligible for caching, in bytes. Unset applies the
+    /// cache's own default.
     pub fn max_cached_bundle_size(mut self, v: NonZeroUsize) -> Self {
         self.max_cached_bundle_size = Some(v);
         self
     }
 
-    /// Disables the bundle storage cache.
     pub fn no_cache(mut self) -> Self {
         self.cache_disabled = true;
         self
     }
 
-    /// Sets the node's administrative endpoints; the default is a random
-    /// IPN node ID in the Experimental Use allocator range.
+    /// The default is a random IPN node ID in the Experimental Use allocator
+    /// range.
     pub fn node_ids(mut self, v: NodeIds) -> Self {
         self.node_ids = v;
         self
     }
 
-    /// Sets the RIB priority of the local-delivery routes service
-    /// registrations add; the default is 1.
+    /// The RIB priority of the local-delivery routes service registrations
+    /// add. The default is 1.
     pub fn service_priority(mut self, priority: u32) -> Self {
         self.rib_builder.service_priority(priority);
         self
     }
 
-    /// Registers a CLA, initialised when the BPA is built; `init` is its
-    /// set-once declarations ([`ClaInit`]).
+    /// The CLA is initialised when the BPA is built, with `init` as its
+    /// set-once declarations.
     ///
     /// # Panics
     ///
@@ -179,7 +174,7 @@ impl BpaBuilder {
         self
     }
 
-    /// Registers a service, initialised when the BPA is built.
+    /// The service is initialised when the BPA is built.
     ///
     /// # Panics
     ///
@@ -192,36 +187,33 @@ impl BpaBuilder {
         self
     }
 
-    /// Registers a routing agent, initialised when the BPA is built.
+    /// The agent is initialised when the BPA is built.
     pub fn routing_agent(mut self, name: impl Into<String>, agent: Arc<dyn RoutingAgent>) -> Self {
         self.rib_builder.insert(name.into(), agent);
         self
     }
 
-    /// Sets the key provider for BPSec operations; the default provides no
-    /// keys.
+    /// The default provides no keys.
     pub fn key_provider(mut self, provider: Arc<dyn KeyProvider>) -> Self {
         self.key_provider = provider;
         self
     }
 
-    /// Sets whether an inbound bundle's primary block must carry integrity
-    /// protection, a CRC or BIB coverage (RFC 9171 Section 4.3.1); required
-    /// by default.
+    /// Integrity protection is a CRC or BIB coverage (RFC 9171 Section
+    /// 4.3.1). Required by default.
     pub fn primary_block_integrity(mut self, enabled: bool) -> Self {
         self.primary_block_integrity = enabled;
         self
     }
 
-    /// Sets whether an inbound clockless bundle must carry a Bundle Age
-    /// block (RFC 9171 Section 4.4.2); required by default.
+    /// A Bundle Age block (RFC 9171 Section 4.4.2) is required of a
+    /// clockless bundle by default.
     pub fn bundle_age_required(mut self, enabled: bool) -> Self {
         self.bundle_age_required = enabled;
         self
     }
 
-    /// Sets the peers that require the legacy 2-element IPN EID encoding: a
-    /// bundle forwarded to a next hop matching any of `patterns` has its
+    /// A bundle forwarded to a next hop matching any of `patterns` has its
     /// `Ipn` source and destination re-encoded as `LegacyIpn` on the wire
     /// only. A bundle whose BPSec operations cover the primary block cannot
     /// be re-encoded and is deleted at such a next hop, reporting
@@ -231,17 +223,13 @@ impl BpaBuilder {
         self
     }
 
-    /// Adds a filter pack, whose registrations join the per-hook chains in
-    /// registration order within the pack and in call order across packs.
+    /// The pack's registrations join the per-hook chains in registration
+    /// order within the pack and in call order across packs.
     pub fn add_filters(mut self, pack: FilterPack) -> Self {
         self.filter_packs.push(pack);
         self
     }
 
-    /// Consumes the builder and constructs the BPA.
-    ///
-    /// # Errors
-    ///
     /// Fails when a configured service's ID cannot be resolved against the
     /// node IDs, or a configured routing agent fails to register.
     pub async fn build(self) -> Result<Bpa, Error> {

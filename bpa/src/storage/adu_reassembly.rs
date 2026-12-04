@@ -21,8 +21,8 @@ use crate::{
 
 /// The outcome of [`Store::adu_reassemble`].
 pub enum ReassemblyResult {
-    /// Not all sibling fragments have arrived; the fragment data is still in
-    /// storage, and the caller parks the bundle as `AduFragment`.
+    /// Sibling fragments are still missing: the fragment data stays in
+    /// storage and the caller parks the bundle as `AduFragment`.
     NotReady,
     /// All fragments arrived and the ADU was reassembled. `received_at` and
     /// `origin` are the earliest fragment's: a later arrival time would
@@ -34,7 +34,7 @@ pub enum ReassemblyResult {
         origin: Origin,
     },
     /// All fragments arrived but reassembly failed on corrupt or misaligned
-    /// data. The fragment data is already deleted; the caller drops the
+    /// data. The fragment data is already deleted, and the caller drops the
     /// trigger bundle.
     Failed,
 }

@@ -208,8 +208,7 @@ impl ClaRegistryBuilder {
         Ok(())
     }
 
-    /// Builds the running registry with the configured CLAs parked until
-    /// [`ClaRegistry::start`].
+    /// The configured CLAs stay parked until [`ClaRegistry::start`].
     pub fn build(
         self,
         node_ids: &Arc<NodeIds>,
@@ -299,7 +298,7 @@ impl ClaRegistry {
         self.tasks.shutdown().await;
     }
 
-    /// Registers a CLA and activates it at once.
+    /// Activates the CLA at once.
     pub async fn register(
         self: &Arc<Self>,
         name: String,

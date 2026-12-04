@@ -59,8 +59,8 @@ pub enum Verdict<T = ()> {
     ///
     /// With `Some(reason)`, the Ingress and Deliver hooks generate an
     /// [RFC 9171 Section 5.10] deletion status report per the bundle's
-    /// report-request flags; at Originate the reason returns to the caller
-    /// in [`services::Error::Dropped`](crate::services::Error). With `None`
+    /// report-request flags, and at Originate the reason returns to the
+    /// caller in [`services::Error::Dropped`](crate::services::Error). With `None`
     /// the drop is silent even when the bundle's flags request reporting.
     ///
     /// [RFC 9171 Section 5.10]: https://datatracker.ietf.org/doc/html/rfc9171#section-5.10
@@ -226,7 +226,7 @@ impl<'a> RewriteContext<'a> {
     }
 
     /// The wire bundle as this invocation received it. Edits made through
-    /// [`editor`](Self::editor) do not show here; the next link sees them.
+    /// [`editor`](Self::editor) do not show here, and the next link sees them.
     #[must_use]
     pub fn bundle(&self) -> &'a Bundle {
         self.bundle
@@ -245,7 +245,6 @@ impl<'a> RewriteContext<'a> {
         self.metadata
     }
 
-    /// The boundary this invocation runs at.
     #[must_use]
     pub fn boundary(&self) -> Boundary<'a> {
         self.boundary
@@ -278,19 +277,15 @@ impl Debug for RewriteContext<'_> {
 /// on another filter having run. There is no Egress Verifier: per-adjacency
 /// policy belongs to routing, content policy to an Ingress Verifier.
 pub trait Verifier: Send + Sync {
-    /// Inspects the bundle and returns [`Verdict::Continue`] to accept it
-    /// or [`Verdict::Drop`] to reject it.
     fn verify(&self, cx: &VerifyContext<'_>) -> Verdict;
 }
 
 /// An annotating input filter for the Ingress and Originate hooks.
 ///
-/// Classifiers run in sequence; each sees the deltas the preceding links of
-/// the pass applied, and the record changes only through the returned
+/// Classifiers run in sequence, each seeing the deltas the preceding links
+/// of the pass applied, and the record changes only through the returned
 /// delta.
 pub trait Classifier: Send + Sync {
-    /// Inspects the bundle and returns the metadata changes to apply
-    /// ([`Verdict::Continue`]) or drops the bundle ([`Verdict::Drop`]).
     fn classify(&self, cx: &ClassifyContext<'_>) -> Verdict<slots::MetadataDelta>;
 }
 
@@ -299,16 +294,14 @@ pub trait Classifier: Send + Sync {
 /// next hop, and Deliver strips transport-scoped blocks before a bundle is
 /// handed to a local raw-bundle [`Service`](crate::services::Service).
 ///
-/// A Rewriter has no verdict; an [`ExtensionEditor`] refusal is its
+/// A Rewriter has no verdict: an [`ExtensionEditor`] refusal is its
 /// no-match path. Each Rewriter sees its predecessors' edits. At Egress the
 /// BPA's per-hop writes ([RFC 9171 Section 5.4]) run after the chain and
 /// supersede its edits to the blocks they cover.
 ///
 /// [RFC 9171 Section 5.4]: https://datatracker.ietf.org/doc/html/rfc9171#section-5.4
 pub trait Rewriter: Send + Sync {
-    /// Edits extension blocks through the context's
-    /// [`editor`](RewriteContext::editor); the engine materialises the
-    /// accepted edits when it returns.
+    /// The engine materialises the accepted edits when this returns.
     fn rewrite(&self, cx: &mut RewriteContext<'_>);
 }
 

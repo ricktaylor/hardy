@@ -70,7 +70,7 @@ impl Dispatcher {
     /// send is rejected with nothing persisted. The bundle id is unique by
     /// construction, so [`DuplicateBundle`](Error::DuplicateBundle) can
     /// only be a collision with a pre-restart bundle after a wall clock
-    /// stepped backwards; the caller may resend.
+    /// stepped backwards, and the caller may resend.
     #[cfg_attr(feature = "instrument", instrument(skip(self, stream)))]
     pub async fn originate_streamed(
         &self,
@@ -443,8 +443,8 @@ impl LengthViolation {
 
 /// Presents a [`Builder::build_stream`] output as one `Receiver<Segment>`
 /// carrying the whole wire form. The trailer owns the declared-length count
-/// and the payload CRC as the bytes flow; a violation ends the stream and
-/// is recorded for `into_violation`, while a producer that goes away ends it
+/// and the payload CRC as the bytes flow. A violation ends the stream and
+/// is recorded for `into_violation`, and a producer that goes away ends it
 /// without one.
 struct BuiltReceiver<'a> {
     inner: &'a mut dyn Receiver<Segment>,
@@ -453,8 +453,8 @@ struct BuiltReceiver<'a> {
     /// `None` once the inner `Final` has been absorbed: nothing further is
     /// pulled.
     trailer: Option<PayloadTrailer>,
-    /// The finished trailer's bytes, the stream's `Final`; `None` until the
-    /// inner `Final`, and once yielded.
+    /// The finished trailer's bytes, the stream's `Final`. `None` until the
+    /// inner `Final` arrives, and again once yielded.
     closing: Option<Bytes>,
     declared: u64,
     violation: Option<LengthViolation>,

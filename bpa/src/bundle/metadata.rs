@@ -20,7 +20,7 @@ use crate::{
     routing::{RoutingKey, TableId},
 };
 
-/// The origin of a bundle in this BPA's custody; write-once.
+/// A bundle's provenance, written once at arrival.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum Origin {
@@ -132,8 +132,8 @@ pub struct BundleMetadata {
 }
 
 impl BundleMetadata {
-    /// Creates a record from explicit arrival facts; live traffic uses
-    /// [`ingress`](Self::ingress) or [`originated`](Self::originated).
+    /// Live traffic uses [`ingress`](Self::ingress) or
+    /// [`originated`](Self::originated).
     pub fn new(received_at: OffsetDateTime, origin: Origin) -> Self {
         Self {
             provenance: Provenance {
@@ -147,7 +147,7 @@ impl BundleMetadata {
         }
     }
 
-    /// Creates the record of a bundle arriving from a peer now.
+    /// Stamps the arrival with the current time.
     pub fn ingress(
         cla: Arc<str>,
         peer_node: Option<NodeId>,
@@ -163,19 +163,17 @@ impl BundleMetadata {
         )
     }
 
-    /// Creates the record of a bundle sourced at this node now.
+    /// Stamps the origination with the current time.
     pub fn originated() -> Self {
         Self::new(OffsetDateTime::now_utc(), Origin::Originated)
     }
 
-    /// Sets the decoded extension fields.
     #[must_use]
     pub fn with_extensions(mut self, extensions: ExtensionFields) -> Self {
         self.extensions = extensions;
         self
     }
 
-    /// The instant the bundle entered this BPA's custody.
     pub fn received_at(&self) -> OffsetDateTime {
         self.provenance.received_at
     }
@@ -187,9 +185,8 @@ impl BundleMetadata {
         super::creation_time(primary, self.extensions.age, self.received_at())
     }
 
-    /// The instant the bundle's lifetime ends:
-    /// [`creation_time`](Self::creation_time) plus the primary block's
-    /// lifetime, saturating.
+    /// Returns [`creation_time`](Self::creation_time) plus the primary
+    /// block's lifetime, saturating.
     pub fn expiry(&self, primary: &PrimaryBlock) -> OffsetDateTime {
         super::expiry(primary, self.extensions.age, self.received_at())
     }
@@ -199,7 +196,6 @@ impl BundleMetadata {
         self.expiry(primary) <= OffsetDateTime::now_utc()
     }
 
-    /// The way the bundle entered this BPA's custody.
     pub fn origin(&self) -> &Origin {
         &self.provenance.origin
     }
@@ -219,14 +215,14 @@ impl BundleMetadata {
         self.classification.routing.table.as_ref()
     }
 
-    /// Reads an annotation slot; `None` when it is unset, or when the stored
-    /// bytes no longer decode as `T` after a declaration changed type.
+    /// Returns `None` for an unset slot, or when the stored bytes no longer
+    /// decode as `T` after a declaration changed type.
     pub fn slot<T: SlotValue>(&self, slot: &Slot<T>) -> Option<T> {
         parse_exact(self.classification.slots.get(slot.name())?).ok()
     }
 
-    /// Reads a text slot as a borrow of the stored bytes; `None` when it is
-    /// unset or not exactly one untagged definite-length text string.
+    /// Borrows the stored bytes. Returns `None` for an unset slot, or one
+    /// that is not exactly one untagged definite-length text string.
     pub fn slot_str(&self, slot: &Slot<String>) -> Option<&str> {
         let data = self.classification.slots.get(slot.name())?;
         let (head, _, offset) = parse::<(Head, bool, usize)>(data).ok()?;
@@ -243,8 +239,8 @@ impl BundleMetadata {
         from_utf8(&data[offset..end]).ok()
     }
 
-    /// Reads a blob slot as a borrow of the stored bytes; `None` when it is
-    /// unset or not exactly one untagged definite-length byte string.
+    /// Borrows the stored bytes. Returns `None` for an unset slot, or one
+    /// that is not exactly one untagged definite-length byte string.
     pub fn slot_bytes(&self, slot: &Slot<Blob>) -> Option<&[u8]> {
         let data = self.classification.slots.get(slot.name())?;
         let (head, _, offset) = parse::<(Head, bool, usize)>(data).ok()?;
@@ -261,9 +257,9 @@ impl BundleMetadata {
         data.get(offset..end)
     }
 
-    /// Applies a Classifier's delta, the only write path into the
-    /// classification: last writer wins per slot and per routing field, and
-    /// a `None` routing field preserves the stored value.
+    /// The only write path into the classification: last writer wins per
+    /// slot and per routing field, and a `None` routing field preserves the
+    /// stored value.
     pub(crate) fn apply(&mut self, delta: MetadataDelta) {
         for write in delta.slots {
             self.classification.slots.insert(write.name, write.value);

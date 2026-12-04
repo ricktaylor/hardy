@@ -142,8 +142,8 @@ impl fmt::Debug for MetadataMemStorage {
 }
 
 impl MetadataMemStorage {
-    /// Creates a store holding at most `max_bundles` entries (live bundles
-    /// plus tombstones); `None` applies the store's own default.
+    /// `max_bundles` counts live bundles and tombstones together. `None`
+    /// applies the store's own default.
     pub fn new(max_bundles: Option<NonZeroUsize>) -> Self {
         let max_bundles = max_bundles.unwrap_or(DEFAULT_MAX_BUNDLES);
         warn!(

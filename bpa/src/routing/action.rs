@@ -9,8 +9,8 @@ use crate::services::registry::Service;
 /// into the route table.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RouteAction {
-    /// Forward towards a next-hop EID, which the table resolves in turn;
-    /// the null endpoint and the local node are rejected.
+    /// Forward towards a next hop the table resolves in turn. The null
+    /// endpoint and the local node are rejected.
     Via(Eid),
     /// Forward back towards the node the bundle came from.
     Reflect,

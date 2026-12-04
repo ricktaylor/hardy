@@ -104,7 +104,7 @@ impl<T> Debug for Slot<T> {
 }
 
 impl<T> Slot<T> {
-    /// The constructor behind [`slot!`](crate::slot); declare slots with the
+    /// The constructor behind [`slot!`](crate::slot). Declare slots with the
     /// macro.
     #[doc(hidden)]
     #[must_use]
@@ -126,8 +126,8 @@ impl<T> Slot<T> {
 pub struct MetadataDelta {
     pub(crate) slots: Vec<SlotWrite>,
     /// The table half of the bundle's `{table, key}` routing inputs. `Some`
-    /// writes the persisted value, last writer wins across the chain; `None`
-    /// preserves it.
+    /// writes the persisted value, last writer wins across the chain, and
+    /// `None` preserves it.
     pub route_table: Option<TableId>,
     /// The key half: the EID the RIB walk looks up in place of the
     /// destination, with the same write semantics as `route_table`. A key
@@ -137,7 +137,7 @@ pub struct MetadataDelta {
 }
 
 impl MetadataDelta {
-    /// Stages a slot write; within one delta the last write to a slot wins.
+    /// Within one delta the last write to a slot wins.
     pub fn set<T: SlotValue>(&mut self, slot: &Slot<T>, value: &T) {
         self.slots.push(SlotWrite {
             name: slot.name,

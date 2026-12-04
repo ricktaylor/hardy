@@ -15,11 +15,10 @@ pub mod null_policy;
 /// One instance serves one peer, so per-peer scheduler state lives in it.
 #[async_trait]
 pub trait FlowController: Send + Sync {
-    /// Returns the policy queue the next bundle is assigned to, an index in
-    /// `0..queue_count()`; the caller clamps an out-of-range index to 0.
+    /// Returns an index in `0..queue_count()`. The caller clamps an
+    /// out-of-range index to 0.
     fn queue_for(&self) -> u32;
 
-    /// Forwards a bundle from the policy queue `queue`.
     async fn forward(&self, queue: u32, bundle: Bundle);
 }
 
@@ -27,13 +26,11 @@ pub trait FlowController: Send + Sync {
 /// queues, prioritised and scheduled.
 #[async_trait]
 pub trait FlowControllerFactory: Send + Sync {
-    /// Returns the number of egress queues the policy manages. Only index 0
-    /// is guaranteed to exist: it is the clamp target for an out-of-range
-    /// assignment.
+    /// Only index 0 is guaranteed to exist: it is the clamp target for an
+    /// out-of-range assignment.
     fn queue_count(&self) -> NonZeroU32;
 
-    /// Creates the [`FlowController`] that applies this policy to one CLA,
-    /// transmitting through `queues`.
+    /// The controller serves one CLA and transmits through `queues`.
     async fn new_controller(&self, queues: EgressQueueSet) -> Arc<dyn FlowController>;
 }
 
@@ -41,7 +38,6 @@ pub trait FlowControllerFactory: Send + Sync {
 /// transmission: pinned to a declared lane, or the next free lane.
 #[async_trait]
 pub trait EgressQueue: Send + Sync {
-    /// Enqueues a bundle for transmission under this queue's lane directive.
     async fn forward(&self, bundle: Bundle);
 }
 
@@ -49,9 +45,8 @@ pub trait EgressQueue: Send + Sync {
 /// lane directive. The non-optional `next_free` is the contract that every
 /// policy has somewhere to transmit without lane pinning.
 pub struct EgressQueueSet {
-    /// The next-free-lane queue.
     pub next_free: Arc<dyn EgressQueue>,
-    /// The pinned per-lane queues, keyed by declared lane index.
+    /// Keyed by declared lane index.
     pub pinned: HashMap<u32, Arc<dyn EgressQueue>>,
 }
 

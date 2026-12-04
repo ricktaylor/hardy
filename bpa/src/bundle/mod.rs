@@ -24,9 +24,7 @@ use time::{Duration, OffsetDateTime};
 /// [`StoredBundle`] and [`StoredBundleRef`], which carry no status.
 #[derive(Debug, Clone)]
 pub struct Bundle {
-    /// The parsed BPv7 bundle.
     pub bpv7: Bpv7Bundle,
-    /// The BPA-local metadata.
     pub metadata: BundleMetadata,
     /// The processing status, which backends keep in typed columns of
     /// their own and re-impose through [`StoredBundle::into_bundle`].
@@ -76,8 +74,7 @@ impl<'a> From<&'a Bundle> for StoredBundleRef<'a> {
 }
 
 impl Bundle {
-    /// Wraps a wire bundle with its metadata; the status starts
-    /// [`New`](BundleStatus::New).
+    /// Creates a record whose status is [`New`](BundleStatus::New).
     pub fn new(bpv7: Bpv7Bundle, metadata: BundleMetadata) -> Self {
         Self {
             bpv7,
@@ -86,12 +83,10 @@ impl Bundle {
         }
     }
 
-    /// The bundle's ID.
     pub fn id(&self) -> &Id {
         &self.bpv7.primary.id
     }
 
-    /// The bundle's primary block.
     pub fn primary(&self) -> &PrimaryBlock {
         &self.bpv7.primary
     }
@@ -107,9 +102,8 @@ impl Bundle {
         )
     }
 
-    /// The instant the bundle's lifetime ends:
-    /// [`creation_time`](Self::creation_time) plus the primary block's
-    /// lifetime, saturating.
+    /// Returns [`creation_time`](Self::creation_time) plus the primary
+    /// block's lifetime, saturating.
     pub fn expiry(&self) -> OffsetDateTime {
         expiry(
             self.primary(),

@@ -30,8 +30,7 @@ use tracing::debug;
 use super::{ExtensionFields, expiry};
 use crate::{HashMap, HashSet, cla::Segment, stream::Receiver};
 
-/// Extracts the well-known extension-block fields from a freshly built
-/// bundle, which needs no keyed validation.
+/// A freshly built bundle needs no keyed validation.
 pub fn extract_from_built(bundle: &Bpv7Bundle, data: &[u8]) -> Result<ExtensionFields, Bpv7Error> {
     extract_extension_block_fields(data, &bundle.blocks, &HashMap::<u64, &[u8]>::new())
 }
@@ -169,7 +168,7 @@ fn is_liveness_critical(block_type: block::Type, is_clocked: bool) -> bool {
 }
 
 /// Rejects a bundle whose liveness-critical extension block could not be
-/// decrypted for want of a key; `nokey` is `VerifyFacts::nokey_ext`.
+/// decrypted for want of a key.
 pub fn reject_undecryptable_liveness(
     nokey: &[(u64, block::Type)],
     is_clocked: bool,
@@ -196,8 +195,8 @@ pub struct HeaderVerify {
     pub report: ReceptionReport,
     /// One incremental verifier per BIB left targeting the not-yet-resident
     /// payload, with its BIB's block number. Begun here, where the `!Send`
-    /// key source exists; only these `Send` verifiers cross the drain's
-    /// awaits.
+    /// key source exists, so that only these `Send` verifiers cross the
+    /// drain's awaits.
     pub deferred_verifiers: Vec<(u64, bib::Verifier)>,
 }
 
@@ -259,13 +258,12 @@ pub enum HeaderFailure {
         /// The caller's bound.
         max: u64,
     },
-    /// A structural or keyed-validation failure; `report` carries the
-    /// recoverable bundle, the reception facts established before the
-    /// failure, and the deletion reason, when the bundle ID survived.
+    /// A structural or keyed-validation failure of a completed transfer.
     Invalid {
         /// The parse or verification failure.
         error: Bpv7Error,
-        /// The report the CLA ingress door emits for the drop.
+        /// The drop's report, with the reception facts established before
+        /// the failure, when the bundle ID survived.
         report: Option<(Bpv7Bundle, ReceptionReport, ReasonCode)>,
     },
 }

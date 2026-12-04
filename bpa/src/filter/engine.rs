@@ -40,7 +40,7 @@ const DELIVER: &str = "deliver";
 /// A hook chain's verdict over a bundle, returned to its claimant with it.
 #[derive(Debug)]
 pub enum ChainOutcome {
-    /// The bundle passed the chain; a Rewriter pass returns the rewritten
+    /// The bundle passed the chain. A Rewriter pass returns the rewritten
     /// bytes and the re-indexed block map.
     Continue(Bundle, Bytes),
     /// A filter dropped the bundle, optionally with a status-report reason.
@@ -112,8 +112,8 @@ struct Rewritten {
 }
 
 impl FilterChains {
-    /// Runs the Ingress chain on the resident prefix `data`, with the BCB
-    /// OperationSets the gate's header pass decoded.
+    /// `data` is the resident prefix, and the operation sets are the gate's
+    /// header-pass decode.
     pub(crate) fn run_ingress(
         &self,
         bundle: Bundle,
@@ -131,8 +131,8 @@ impl FilterChains {
         !self.ingress.verifiers.is_empty() || !self.ingress.classifiers.is_empty()
     }
 
-    /// Runs the Originate chain on the resident prefix `data`, with the BCB
-    /// OperationSets the door's header pass decoded.
+    /// `data` is the resident prefix, and the operation sets are the door's
+    /// header-pass decode.
     pub(crate) fn run_originate(
         &self,
         bundle: Bundle,
@@ -150,8 +150,8 @@ impl FilterChains {
         !self.originate.verifiers.is_empty() || !self.originate.classifiers.is_empty()
     }
 
-    /// Runs the Egress chain; nothing at Egress drops a bundle, so it
-    /// returns the rewritten pair.
+    /// Nothing at Egress drops a bundle, so the rewritten pair always
+    /// returns.
     pub(crate) fn run_egress(
         &self,
         bundle: Bundle,
@@ -173,7 +173,6 @@ impl FilterChains {
         (bundle, buf)
     }
 
-    /// Runs the Deliver chain.
     pub(crate) fn run_deliver(
         &self,
         bundle: Bundle,

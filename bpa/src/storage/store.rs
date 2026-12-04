@@ -33,10 +33,9 @@ pub struct Store {
 }
 
 impl Store {
-    /// Creates a store over the given backends.
-    ///
-    /// The `bundle_storage` may be a [`CachedBundleStorage`](super::CachedBundleStorage)
-    /// over the real backend.
+    /// `bundle_storage` may be a
+    /// [`CachedBundleStorage`](super::CachedBundleStorage) over the real
+    /// backend.
     pub fn new(
         reaper_cache_size: NonZeroUsize,
         metadata_storage: Arc<dyn MetadataStorage>,
@@ -58,11 +57,9 @@ impl Store {
         }
     }
 
-    /// Starts the storage subsystem's tasks.
-    ///
-    /// With `recover_storage`, runs crash recovery first and awaits its
-    /// completion, so the store is quiescent while recovery's checkpoint
-    /// resets run (see [`recover`](Self::recover)); then spawns the reaper.
+    /// With `recover_storage`, crash recovery runs to completion first, so
+    /// the store is quiescent while recovery's checkpoint resets run (see
+    /// [`recover`](Self::recover)), and the reaper is spawned after it.
     pub async fn start(self: &Arc<Self>, dispatcher: Arc<Dispatcher>, recover_storage: bool) {
         if recover_storage {
             self.recover(&dispatcher).await;
@@ -83,8 +80,7 @@ impl Store {
         self.reaper.watch(&bundle, true);
     }
 
-    /// Stores a bundle's data and metadata, recording the storage name in
-    /// the bundle's metadata.
+    /// Records the storage name in the bundle's metadata.
     ///
     /// Returns `false` if, and only if, a duplicate bundle already exists: a
     /// backend failure aborts, like every other storage call, so `false`
@@ -114,13 +110,9 @@ impl Store {
         }
     }
 
-    /// Saves bundle data assembled from a segment stream, bounded by
-    /// `max_size`, and returns the storage name and total size.
-    ///
-    /// Nothing is persisted on [`ConcatError`]; a verdict the caller settles
+    /// Nothing is persisted on [`ConcatError`]: a verdict the caller settles
     /// after the stream is consumed owes the discard itself through
-    /// [`delete_data`](Self::delete_data). See
-    /// `docs/streaming_pipeline_design.md`.
+    /// [`delete_data`](Self::delete_data) (`docs/streaming_pipeline_design.md`).
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
     pub async fn save_stream(
         &self,
@@ -132,7 +124,6 @@ impl Store {
         Ok((self.save_data(data).await, len))
     }
 
-    /// Loads bundle data by storage name.
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
     pub async fn load_data(&self, storage_name: &str) -> Option<Bytes> {
         self.bundle_storage
@@ -158,8 +149,9 @@ impl Store {
     }
 
     /// Returns `true` if `bundle_id` was recently committed, or refused as a
-    /// duplicate, by this node. A hit is definitive; a miss means nothing, and
-    /// settles at [`insert_metadata`](Self::insert_metadata)'s atomic refusal.
+    /// duplicate, by this node. A hit is definitive. A miss means nothing,
+    /// and settles at [`insert_metadata`](Self::insert_metadata)'s atomic
+    /// refusal.
     pub fn seen_recently(&self, bundle_id: &Id) -> bool {
         // `get`, not `peek`: an actively replayed id stays hot.
         self.recent.lock().get(bundle_id).is_some()

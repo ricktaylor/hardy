@@ -35,15 +35,14 @@ struct Admitted {
     decision: Decision,
 }
 
-/// `Dispatched` and `Disposed` are both acceptance; `Refused` is the one
-/// non-acceptance outcome.
+/// `Refused` is the one non-acceptance outcome.
 #[derive(Debug)]
 pub(super) enum Received {
     Dispatched,
-    /// Accepted and disposed of internally, reports emitted where possible;
+    /// Accepted and disposed of internally, with reports where possible and
     /// nothing dispatched.
     Disposed,
-    /// The transfer could not be taken (truncation, the size cap); its
+    /// The transfer could not be taken (truncation, the size cap), so its
     /// custodian keeps responsibility.
     Refused,
 }
@@ -51,7 +50,7 @@ pub(super) enum Received {
 impl Dispatcher {
     /// The acceptance verdict of the `cla::Sink::dispatch` contract: an
     /// invalid bundle is accepted and terminated, as refusing it would
-    /// invite the previous node to resend identical bytes forever; only
+    /// invite the previous node to resend identical bytes forever. Only
     /// truncation and the size cap refuse.
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
     pub async fn receive_bundle(

@@ -58,8 +58,8 @@ pub(crate) fn service_is_admin_endpoint(service_id: &Service) -> bool {
 /// (RFC 9758 Section 5.7), `dtn` (RFC 9171 Section 4.2.5.1.1), or both,
 /// and at least one.
 ///
-/// They are the node's configured identity (RFC 9171 Section 3.2); every
-/// other EID identifying the node is derived from them. [`Default`]
+/// They are the node's configured identity (RFC 9171 Section 3.2), and
+/// every other EID identifying the node is derived from them. [`Default`]
 /// generates a random ipn node ID in the Experimental Use allocator range.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeIds {
@@ -119,7 +119,7 @@ impl NodeIds {
     }
 
     /// Returns the `Ipn` form of a `LocalNode` EID under this node's ipn
-    /// node ID; `None` for any other EID, or with no ipn node ID.
+    /// node ID, and `None` for any other EID or with no ipn node ID.
     pub(crate) fn expand_local_node(&self, eid: &Eid) -> Option<Eid> {
         match eid {
             Eid::LocalNode(service_number) => Some(Eid::Ipn {
@@ -130,7 +130,6 @@ impl NodeIds {
         }
     }
 
-    /// Returns the EID of `service_id` on this node.
     pub(crate) fn resolve_eid(&self, service_id: &Service) -> Result<Eid, Error> {
         match service_id {
             Service::Ipn(n) => Ok(Eid::Ipn {

@@ -205,12 +205,10 @@ pub struct Reservation<'a> {
 }
 
 impl Reservation<'_> {
-    /// The reserved peer id.
     pub fn id(&self) -> u32 {
         self.id
     }
 
-    /// Publishes a peer under the reserved id.
     pub fn publish(mut self, peer: Arc<Peer>) {
         let mut inner = self.table.inner.write();
         inner.reserved.remove(&self.id);

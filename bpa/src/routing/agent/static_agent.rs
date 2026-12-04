@@ -42,7 +42,6 @@ impl fmt::Debug for StaticRoutingAgent {
 }
 
 impl StaticRoutingAgent {
-    /// Creates an agent installing each `(pattern, action, priority)` route.
     pub fn new(routes: &[(EidPattern, RouteAction, u32)]) -> Self {
         Self {
             routes: routes.to_vec(),

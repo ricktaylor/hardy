@@ -29,7 +29,7 @@ pub struct InputChain {
     pub verifiers: Box<[VerifierEntry]>,
     pub classifiers: Box<[ClassifierEntry]>,
     /// The largest payload peek the chain's registrations declare, which the
-    /// hook's door holds before the chain runs; 0 for an empty chain.
+    /// hook's door holds before the chain runs. An empty chain declares 0.
     pub peek: usize,
 }
 

@@ -64,8 +64,8 @@ impl Service {
         })
     }
 
-    /// Queues a bundle for delivery; `Err(bundle)` hands it back for parking
-    /// once the queue has closed at unregistration.
+    /// `Err(bundle)` hands the bundle back for parking once the queue has
+    /// closed at unregistration.
     #[expect(
         clippy::result_large_err,
         reason = "the bundle rides back to the caller; boxing it would tax every call site"
@@ -272,9 +272,8 @@ impl ServiceRegistryBuilder {
         Ok(())
     }
 
-    /// Builds the registry with its registrations parked until
-    /// [`ServiceRegistry::start`]; the configuration errors surface here,
-    /// where the build can fail.
+    /// The registrations stay parked until [`ServiceRegistry::start`]. The
+    /// configuration errors surface here, where the build can fail.
     pub fn build(self, node_ids: &NodeIds) -> services::Result<Arc<ServiceRegistry>> {
         for (service_id, _) in &self.services {
             node_ids.resolve_eid(service_id)?;
@@ -302,9 +301,8 @@ pub struct ServiceRegistry {
 }
 
 impl ServiceRegistry {
-    /// Activates the parked registrations in configuration order; called
-    /// once storage recovery has completed, which a live registration would
-    /// race.
+    /// Activates the parked registrations in configuration order, once
+    /// storage recovery has completed: a live registration would race it.
     pub async fn start(
         self: &Arc<Self>,
         node_ids: &NodeIds,

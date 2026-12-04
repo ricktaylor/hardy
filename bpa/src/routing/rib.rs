@@ -51,9 +51,9 @@ use crate::{
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct RoutingKey {
-    /// The routing table to walk; `None` and [`TableId::DEFAULT`] both
-    /// select the default table. While only the default exists, any other
-    /// table is a strict no-match and the bundle waits.
+    /// The routing table to walk. `None` and [`TableId::DEFAULT`] both
+    /// select the default table, and while only the default exists any
+    /// other table is a strict no-match and the bundle waits.
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Option::is_none")
@@ -248,8 +248,6 @@ impl Rib {
         self.tasks.shutdown().await;
     }
 
-    /// Routes `bundle` against the current table, pairing the result with
-    /// the table it walked.
     #[cfg_attr(feature = "instrument", instrument(skip_all,fields(bundle.id = %bundle.id())))]
     pub fn decide(&self, bundle: &Bundle) -> Decision {
         let table = self.snapshot.load_full();
@@ -296,8 +294,7 @@ impl Rib {
         }
     }
 
-    /// Captures an identity token for the current route table; the token
-    /// holds the table alive, so a later comparison is ABA-free.
+    /// The token holds the table alive, so a later comparison is ABA-free.
     pub fn table_snapshot(&self) -> RibSnapshot {
         RibSnapshot(self.snapshot.load_full())
     }

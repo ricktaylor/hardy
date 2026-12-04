@@ -59,8 +59,7 @@ impl Debug for FilterPack {
 }
 
 impl FilterPack {
-    /// Creates a pack named `name`, the prefix of its registrations'
-    /// diagnostic labels.
+    /// `name` prefixes the registrations' diagnostic labels.
     pub fn new(name: &str) -> Self {
         Self {
             name: name.into(),
@@ -74,7 +73,7 @@ impl FilterPack {
         }
     }
 
-    /// Appends a [`Verifier`] to the Ingress chain, with no payload peek.
+    /// Declares no payload peek.
     pub fn ingress_verifier(
         &mut self,
         label: &str,
@@ -83,8 +82,6 @@ impl FilterPack {
         self.ingress_verifier_with_peek(label, verifier, 0)
     }
 
-    /// Appends a [`Verifier`] to the Ingress chain, declaring a `peek`-byte
-    /// payload prefix.
     pub fn ingress_verifier_with_peek(
         &mut self,
         label: &str,
@@ -96,7 +93,7 @@ impl FilterPack {
         self
     }
 
-    /// Appends a [`Verifier`] to the Originate chain, with no payload peek.
+    /// Declares no payload peek.
     pub fn originate_verifier(
         &mut self,
         label: &str,
@@ -105,8 +102,6 @@ impl FilterPack {
         self.originate_verifier_with_peek(label, verifier, 0)
     }
 
-    /// Appends a [`Verifier`] to the Originate chain, declaring a
-    /// `peek`-byte payload prefix.
     pub fn originate_verifier_with_peek(
         &mut self,
         label: &str,
@@ -118,7 +113,6 @@ impl FilterPack {
         self
     }
 
-    /// Appends a [`Verifier`] to the Deliver chain.
     pub fn deliver_verifier(
         &mut self,
         label: &str,
@@ -129,7 +123,7 @@ impl FilterPack {
         self
     }
 
-    /// Appends a [`Classifier`] to the Ingress chain, with no payload peek.
+    /// Declares no payload peek.
     pub fn ingress_classifier(
         &mut self,
         label: &str,
@@ -138,8 +132,6 @@ impl FilterPack {
         self.ingress_classifier_with_peek(label, classifier, 0)
     }
 
-    /// Appends a [`Classifier`] to the Ingress chain, declaring a
-    /// `peek`-byte payload prefix.
     pub fn ingress_classifier_with_peek(
         &mut self,
         label: &str,
@@ -151,8 +143,7 @@ impl FilterPack {
         self
     }
 
-    /// Appends a [`Classifier`] to the Originate chain, with no payload
-    /// peek.
+    /// Declares no payload peek.
     pub fn originate_classifier(
         &mut self,
         label: &str,
@@ -161,8 +152,6 @@ impl FilterPack {
         self.originate_classifier_with_peek(label, classifier, 0)
     }
 
-    /// Appends a [`Classifier`] to the Originate chain, declaring a
-    /// `peek`-byte payload prefix.
     pub fn originate_classifier_with_peek(
         &mut self,
         label: &str,
@@ -174,14 +163,12 @@ impl FilterPack {
         self
     }
 
-    /// Appends a [`Rewriter`] to the Egress chain.
     pub fn egress_rewriter(&mut self, label: &str, rewriter: impl Rewriter + 'static) -> &mut Self {
         let entry = self.rewriter_entry(label, rewriter);
         self.egress_rewriters.push(entry);
         self
     }
 
-    /// Appends a [`Rewriter`] to the Deliver chain.
     pub fn deliver_rewriter(
         &mut self,
         label: &str,

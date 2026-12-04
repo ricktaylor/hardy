@@ -2,8 +2,8 @@ use hardy_bpv7::status_report::ReasonCode;
 
 use crate::bundle::BundleStatus;
 
-/// Registers every BPA metric's description with the global `metrics`
-/// recorder; called once, from `Bpa::start`.
+/// Registers every metric's description with the global `metrics`
+/// recorder. Called once, from `Bpa::start`.
 pub fn init() {
     metrics::describe_counter!(
         "bpa.bundle.received",

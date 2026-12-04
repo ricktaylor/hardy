@@ -156,14 +156,14 @@ impl Sender {
         self.send_to(bundle, status).await
     }
 
-    /// The channel's target status, with a placeholder for any per-bundle
-    /// field; [`send_to`](Self::send_to) supplies each bundle's real record.
+    /// The target status, with a placeholder for any per-bundle field that
+    /// [`send_to`](Self::send_to) supplies.
     pub fn queue_status(&self) -> &BundleStatus {
         &self.shared.status
     }
 
-    /// Offers a bundle with its full per-bundle assignment record; `status`
-    /// must name this channel's queue ([`same_queue`](BundleStatus::same_queue)).
+    /// `status` must name this channel's queue
+    /// ([`same_queue`](BundleStatus::same_queue)).
     #[expect(
         clippy::result_large_err,
         reason = "SendError carries the bundle so the caller recovers it; a Box would tax every send"
@@ -241,8 +241,6 @@ fn should_reopen(buffered: usize, cap: usize) -> bool {
 }
 
 impl Store {
-    /// Creates a hybrid channel with the given target status and memory
-    /// capacity.
     pub fn channel(
         self: &Arc<Self>,
         status: BundleStatus,

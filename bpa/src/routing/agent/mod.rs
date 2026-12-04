@@ -16,7 +16,7 @@ pub type Result<T> = core::result::Result<T, self::Error>;
 /// Errors that can occur during routing agent operations.
 #[derive(Debug, Error)]
 pub enum Error {
-    /// An attempt was made to register a routing agent with a name already in use.
+    /// The name is already registered.
     #[error("duplicate routing agent name {0}")]
     AlreadyExists(String),
 
@@ -24,11 +24,11 @@ pub enum Error {
     #[error("the sink is disconnected")]
     Disconnected,
 
-    /// A route was rejected because the next-hop is the null endpoint.
+    /// The next hop is the null endpoint.
     #[error("route via the null endpoint rejected")]
     NullNextHop,
 
-    /// A route was rejected because the next-hop resolves to the local node.
+    /// The next hop resolves to the local node.
     #[error("route via own node {0} rejected")]
     ViaOwnNode(Eid),
 
@@ -43,15 +43,15 @@ pub enum Error {
 /// The agent stores the [`RoutingSink`] it receives in
 /// [`on_register`](Self::on_register) for its active lifetime. Dropping the
 /// sink, or calling [`RoutingSink::unregister`], unregisters the agent and
-/// removes its routes; the BPA also unregisters every agent at shutdown.
+/// removes its routes, and the BPA unregisters every agent at shutdown.
 #[async_trait]
 pub trait RoutingAgent: Send + Sync {
-    /// Called when the agent is registered. `sink` is its channel to the
-    /// RIB, and `node_ids` are the BPA's own node identifiers.
+    /// `sink` is the agent's channel to the RIB, and `node_ids` are the
+    /// BPA's own node identifiers.
     async fn on_register(&self, sink: Box<dyn RoutingSink>, node_ids: &[NodeId]);
 
-    /// Called when the agent is unregistered, at its own request or at BPA
-    /// shutdown; the BPA removes its routes after this returns.
+    /// Follows the agent's own request or the BPA's shutdown. The BPA
+    /// removes the agent's routes after this returns.
     async fn on_unregister(&self);
 }
 
@@ -65,7 +65,7 @@ pub trait RoutingSink: Send + Sync {
     /// Unregisters the agent, as dropping the sink does.
     async fn unregister(&self);
 
-    /// Adds a route; `true` if it was not already present.
+    /// Returns `true` if the route was not already present.
     async fn add_route(
         &self,
         pattern: EidPattern,
@@ -73,7 +73,7 @@ pub trait RoutingSink: Send + Sync {
         priority: u32,
     ) -> Result<bool>;
 
-    /// Removes the route matching all three fields; `true` if it was found.
+    /// Returns `true` if a route matching all three fields was found.
     async fn remove_route(
         &self,
         pattern: &EidPattern,

@@ -40,7 +40,6 @@ impl policy::FlowController for FlowController {
 pub struct FlowControllerFactory {}
 
 impl FlowControllerFactory {
-    /// Creates the null egress policy.
     pub fn new() -> Self {
         Self::default()
     }

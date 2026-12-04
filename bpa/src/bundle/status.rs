@@ -14,14 +14,14 @@ pub enum BundleStatus {
     /// [`Dispatching`](Self::Dispatching) on dequeue, and the storage poller
     /// recovers only this status, so an in-flight bundle is never re-queued.
     DispatchPending,
-    /// A routing decision in flight; the outcome moves the bundle on at
+    /// A routing decision in flight, whose outcome moves the bundle on at
     /// once.
     Dispatching,
     /// Queued for forwarding to a CLA peer.
     ForwardPending {
         /// The CLA peer the bundle is queued for.
         peer: u32,
-        /// The policy queue within the peer's egress queues; queue 0 always
+        /// The policy queue within the peer's egress queues. Queue 0 always
         /// exists.
         queue: u32,
         /// The adjacency EID the routing decision resolved: part of the
@@ -36,7 +36,7 @@ pub enum BundleStatus {
         /// The CLA peer the transfer was accepted for.
         peer: u32,
     },
-    /// Queued in a local service's delivery channel; swept to
+    /// Queued in a local service's delivery channel, swept to
     /// [`WaitingForService`](Self::WaitingForService) when the service
     /// unregisters or the BPA restarts.
     DeliverPending {
@@ -59,8 +59,8 @@ pub enum BundleStatus {
     },
     /// Waiting for a forwarding opportunity.
     Waiting,
-    /// Parked until a service registers for the endpoint; recovered by the
-    /// registration-time poll.
+    /// Parked until a service registers for the endpoint, which the
+    /// registration-time poll recovers.
     WaitingForService {
         /// The canonical registration EID of the awaited service.
         service: Eid,

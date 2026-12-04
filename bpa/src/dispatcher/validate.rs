@@ -30,7 +30,7 @@ pub enum ValidationFailure {
     #[error("invalid payload bytes: {0}")]
     Invalid(Bpv7Error),
     /// A deferred payload BIB failed integrity over the streamed body
-    /// (RFC 9172 Section 5.1.1); the bundle is accepted and dropped.
+    /// (RFC 9172 Section 5.1.1), so the bundle is accepted and dropped.
     #[error("deferred payload BIB {bib} failed integrity over the streamed body")]
     IntegrityFailed { bib: u64 },
 }
@@ -54,11 +54,11 @@ enum Progress {
 }
 
 /// Yields the resident head first, then feeds each streamed segment to the
-/// [`PayloadTail`] and the deferred verifiers before passing it on; a bad
+/// [`PayloadTail`] and the deferred verifiers before passing it on. A bad
 /// byte surfaces as a failed pull, categorised by `finish`.
 pub struct ValidatingReceiver<'a> {
     inner: &'a mut dyn Receiver<Segment>,
-    /// Validated by the header pass, never absorbed; may include payload
+    /// Validated by the header pass and never absorbed. May include payload
     /// bytes, or the whole bundle.
     head: Option<Bytes>,
     /// `None` when the bundle arrived complete in `head`: the inner stream
@@ -70,8 +70,8 @@ pub struct ValidatingReceiver<'a> {
 }
 
 impl<'a> ValidatingReceiver<'a> {
-    /// `head[payload_start..]` is absorbed into the verifiers here; the
-    /// `PayloadTail` was fed it in the header pass. A `tail` that already
+    /// Absorbs `head[payload_start..]` into the verifiers, as the
+    /// `PayloadTail` already was in the header pass. A `tail` that already
     /// failed on the resident bytes reports it at the first absorbed
     /// segment.
     pub fn new(

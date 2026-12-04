@@ -11,7 +11,7 @@ use super::*;
 use crate::bundle::parse::{ReceptionReport, extract_from_built};
 
 impl Dispatcher {
-    /// A null report-to requests nothing; the [RFC 9171 Section 5.6] Step 4
+    /// A null report-to requests nothing. The [RFC 9171 Section 5.6] Step 4
     /// block-flag path reaches here with no bundle-level request.
     ///
     /// [RFC 9171 Section 5.6]: https://datatracker.ietf.org/doc/html/rfc9171#section-5.6

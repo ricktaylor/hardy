@@ -64,7 +64,7 @@ pub struct Config {
     pub poll_channel_depth: NonZeroUsize,
     /// The number of bundles processed concurrently.
     pub processing_pool_size: NonZeroUsize,
-    /// The largest bundle admitted; `None` takes the private default.
+    /// The largest bundle admitted. `None` takes the private default.
     pub max_bundle_size: Option<NonZeroU64>,
     /// Requires integrity protection on the primary block when set
     /// ([RFC 9171 Section 4.3.1]).
@@ -231,7 +231,7 @@ impl Dispatcher {
     }
 
     /// The reaper expires bundles regardless of owner, so any drop can race
-    /// it; the loser stays silent rather than contradict the winner's
+    /// it, and the loser stays silent rather than contradict the winner's
     /// deletion report. Callers pass a bundle whose metadata is stored, with
     /// a current status snapshot.
     #[cfg_attr(feature = "instrument", instrument(skip(self, bundle)))]
@@ -247,7 +247,7 @@ impl Dispatcher {
 
     /// A park must never resurrect a tombstone. If the table changed while
     /// the bundle was in flight, the change's poll cannot have seen this
-    /// park, so dispatch re-enters once; a racing poll that did see it
+    /// park, so dispatch re-enters once. A racing poll that did see it
     /// arbitrates through the claim-back swap. The re-dispatch reloads the
     /// persisted record: parks persist status only, and the in-hand copy may
     /// carry in-memory rewrites whose extents no longer index the stored
@@ -385,7 +385,7 @@ impl Dispatcher {
         self.key_provider.key_source(bundle, data)
     }
 
-    /// The parse's operation sets hold `Rc` and are `!Send`; they are
+    /// The parse's operation sets hold `Rc` and are `!Send`, so they are
     /// dropped here, before any caller's await.
     fn decrypt_payload(&self, data: Bytes) -> Result<Bytes, Bpv7Error> {
         let Parsed {
@@ -404,9 +404,9 @@ impl Dispatcher {
         }
     }
 
-    /// Applies the block removals the ingress gate deferred to one output
-    /// attempt's wire form; the stored bundle keeps the blocks. The bytes
-    /// were validated at ingress, so a failure here is a BPA bug or storage
+    /// Only this attempt's wire form loses the blocks the ingress gate
+    /// deferred removing, and the stored bundle keeps them. The bytes were
+    /// validated at ingress, so a failure here is a BPA bug or storage
     /// corruption, and fatal.
     fn strip_removed_blocks(&self, bundle: &mut Bundle, data: Bytes) -> Bytes {
         if bundle.metadata.to_remove.is_empty() {

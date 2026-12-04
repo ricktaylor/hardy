@@ -31,9 +31,7 @@ impl fmt::Debug for CachedBundleStorage {
 }
 
 impl CachedBundleStorage {
-    /// Wraps `inner` with an LRU cache holding at most `lru_capacity`
-    /// entries, caching bundles up to `max_bundle_size` bytes. `None` for
-    /// either knob applies the cache's own default.
+    /// `None` for either knob applies the cache's own default.
     pub fn new(
         inner: Arc<dyn BundleStorage>,
         lru_capacity: Option<NonZeroUsize>,
@@ -60,7 +58,7 @@ impl BundleStorage for CachedBundleStorage {
     }
 
     /// A hit pops the entry, so the returned [`Bytes`] is usually uniquely
-    /// owned and an editor can mutate it in place; the inner backend's copy
+    /// owned and an editor can mutate it in place. The inner backend's copy
     /// keeps the load non-destructive, which is why a miss does not
     /// re-populate the cache.
     async fn load(&self, storage_name: &str) -> Result<Option<Bytes>> {

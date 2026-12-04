@@ -32,7 +32,7 @@ pub trait BpaRegistration: Send + Sync {
     /// returns the BPA's node IDs.
     ///
     /// Implementations drive [`cla::Cla::on_register`] to completion before
-    /// returning. `init` is snapshotted at registration; its
+    /// returning. `init` is snapshotted at registration, and its
     /// `max_bundle_size` is folded with the BPA's own cap into the value
     /// `on_register` delivers, while dispatch enforces the BPA's cap alone.
     async fn register_cla(
@@ -43,33 +43,29 @@ pub trait BpaRegistration: Send + Sync {
         init: ClaInit,
     ) -> cla::Result<Vec<NodeId>>;
 
-    /// Registers a low-level service, and returns its endpoint ID.
     async fn register_service(
         &self,
         service_id: ServiceId,
         service: Arc<dyn Service>,
     ) -> services::Result<Eid>;
 
-    /// Registers a payload-level application, and returns its endpoint ID.
     async fn register_application(
         &self,
         service_id: ServiceId,
         application: Arc<dyn Application>,
     ) -> services::Result<Eid>;
 
-    /// Registers a low-level service under a dynamically assigned service
-    /// ID, and returns its endpoint ID.
+    /// The service ID is assigned dynamically.
     async fn register_dynamic_service(&self, service: Arc<dyn Service>) -> services::Result<Eid>;
 
-    /// Registers a payload-level application under a dynamically assigned
-    /// service ID, and returns its endpoint ID.
+    /// The service ID is assigned dynamically.
     async fn register_dynamic_application(
         &self,
         application: Arc<dyn Application>,
     ) -> services::Result<Eid>;
 
-    /// Registers a routing agent under the unique `name`, the source its
-    /// routes are recorded under, and returns the BPA's node IDs.
+    /// `name` is unique, and the source the agent's routes are recorded
+    /// under.
     async fn register_routing_agent(
         &self,
         name: String,
@@ -106,13 +102,10 @@ impl Bpa {
         }
     }
 
-    /// Returns a builder holding the default configuration.
     pub fn builder() -> BpaBuilder {
         BpaBuilder::new()
     }
 
-    /// Starts the BPA.
-    ///
     /// With `recover_storage`, storage recovery runs to completion first:
     /// its checkpoint resets assume a quiescent store, so CLAs and services
     /// are registered only after `start` resolves.
@@ -134,9 +127,8 @@ impl Bpa {
         self.rib.start(self.dispatcher.clone());
     }
 
-    /// Stops the BPA: the bundle sources (routing agents, CLAs, services)
-    /// before the dispatcher drains the in-flight bundles, then the RIB and
-    /// the store.
+    /// Stops the bundle sources (routing agents, CLAs, services) before the
+    /// dispatcher drains the in-flight bundles, then the RIB and the store.
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
     pub async fn shutdown(&self) {
         self.rib.shutdown_agents().await;

@@ -160,12 +160,10 @@ impl From<BufferError> for Error {
 /// with [`Error::Disconnected`].
 #[async_trait]
 pub trait Application: Send + Sync {
-    /// Called once the application is registered under `source`, with the
-    /// `sink` it stores.
+    /// `source` is the EID the application was registered under.
     async fn on_register(&self, source: &Eid, sink: Box<dyn ApplicationSink>);
 
-    /// Called when the application is unregistered, by its own request or
-    /// the BPA's shutdown.
+    /// Follows the application's own request or the BPA's shutdown.
     async fn on_unregister(&self);
 
     /// Called with a payload delivered to this application as a stream of
@@ -186,8 +184,7 @@ pub trait Application: Send + Sync {
         stream: &mut dyn Receiver<Segment>,
     ) -> Result<()>;
 
-    /// Called with a status report received for a bundle this application
-    /// sent.
+    /// The report concerns a bundle this application sent.
     async fn on_status_notify(
         &self,
         bundle_id: &Id,
@@ -198,23 +195,24 @@ pub trait Application: Send + Sync {
     );
 }
 
-/// Options of a bundle built by [`ApplicationSink::send`]; every field
+/// The options of a bundle built by [`ApplicationSink::send`]. Every field
 /// defaults to `false`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SendOptions {
-    /// Set the "do not fragment" flag (RFC 9171 Section 4.2.3).
+    /// The "do not fragment" flag (RFC 9171 Section 4.2.3).
     pub do_not_fragment: bool,
-    /// Request an application-level acknowledgement from the destination.
+    /// An application-level acknowledgement is requested from the
+    /// destination.
     pub request_ack: bool,
-    /// Include timestamps in status reports (RFC 9171 Section 6.1.1).
+    /// Status reports carry timestamps (RFC 9171 Section 6.1.1).
     pub report_status_time: bool,
-    /// Request a "received" status report from each forwarding node.
+    /// A "received" status report is requested from each forwarding node.
     pub notify_reception: bool,
-    /// Request a "forwarded" status report from each forwarding node.
+    /// A "forwarded" status report is requested from each forwarding node.
     pub notify_forwarding: bool,
-    /// Request a "delivered" status report from the destination.
+    /// A "delivered" status report is requested from the destination.
     pub notify_delivery: bool,
-    /// Request a "deleted" status report if the bundle is deleted.
+    /// A "deleted" status report is requested if the bundle is deleted.
     pub notify_deletion: bool,
 }
 
@@ -222,10 +220,10 @@ pub struct SendOptions {
 /// application's active lifetime.
 #[async_trait]
 pub trait ApplicationSink: Send + Sync {
-    /// Unregisters the application; the same as dropping the sink.
+    /// The same as dropping the sink.
     async fn unregister(&self);
 
-    /// Sends a payload to `destination`, wrapped in a bundle by the BPA.
+    /// The BPA wraps the payload in a bundle.
     async fn send(
         &self,
         destination: Eid,
@@ -234,8 +232,7 @@ pub trait ApplicationSink: Send + Sync {
         options: Option<SendOptions>,
     ) -> Result<Id>;
 
-    /// Sends a payload supplied as a one-shot stream of exactly `total_len`
-    /// bytes, wrapped in a bundle by the BPA.
+    /// The stream must deliver exactly `total_len` bytes.
     ///
     /// An over- or under-delivering producer is rejected
     /// ([`PayloadTooLarge`](Error::PayloadTooLarge),
@@ -267,12 +264,10 @@ pub trait ApplicationSink: Send + Sync {
 /// with [`Error::Disconnected`].
 #[async_trait]
 pub trait Service: Send + Sync {
-    /// Called once the service is registered under `endpoint`, with the
-    /// `sink` it stores.
+    /// `endpoint` is the EID the service was registered under.
     async fn on_register(&self, endpoint: &Eid, sink: Box<dyn ServiceSink>);
 
-    /// Called when the service is unregistered, by its own request or the
-    /// BPA's shutdown.
+    /// Follows the service's own request or the BPA's shutdown.
     async fn on_unregister(&self);
 
     /// Called with a bundle delivered to this service as a stream of
@@ -292,7 +287,7 @@ pub trait Service: Send + Sync {
         stream: &mut dyn Receiver<Segment>,
     ) -> Result<()>;
 
-    /// Called with a status report received for a bundle this service sent.
+    /// The report concerns a bundle this service sent.
     async fn on_status_notify(
         &self,
         bundle_id: &Id,
@@ -307,7 +302,7 @@ pub trait Service: Send + Sync {
 /// lifetime.
 #[async_trait]
 pub trait ServiceSink: Send + Sync {
-    /// Unregisters the service; the same as dropping the sink.
+    /// The same as dropping the sink.
     async fn unregister(&self);
 
     /// Sends a bundle as a stream of [`Segment`]s, which the BPA parses and

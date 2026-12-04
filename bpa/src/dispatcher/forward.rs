@@ -144,9 +144,8 @@ impl Dispatcher {
         }
     }
 
-    /// Resolves a deferred transfer outcome for a bundle `cla` answered
-    /// `Accepted`. The snapshot checks only filter; the status-conditioned
-    /// swap is the arbiter.
+    /// The snapshot checks only filter: the status-conditioned swap
+    /// arbitrates.
     #[cfg_attr(feature = "instrument", instrument(skip_all, fields(bundle.id = %bundle_id)))]
     pub async fn transfer_outcome(
         &self,

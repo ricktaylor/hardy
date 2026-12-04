@@ -68,9 +68,8 @@ impl Reaper {
         }
     }
 
-    /// Adds a bundle to the cache. With `cap`, a full cache takes the bundle
-    /// only in place of a later entry; without it, the cache grows past
-    /// `cache_size`.
+    /// With `cap`, a full cache takes the bundle only in place of a later
+    /// entry. Without it, the cache grows past `cache_size`.
     pub fn watch(&self, bundle: &Bundle, cap: bool) {
         let new_entry = CacheEntry {
             expiry: bundle.expiry(),
