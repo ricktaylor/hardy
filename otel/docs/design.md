@@ -95,7 +95,7 @@ Both builds expose the same `init(pkg_name, pkg_ver, level) -> Result<OtelGuard,
 
 ## Integration
 
-hardy-bpa-server, hardy-tcpclv4-server, and hardy-tvr each depend on hardy-otel unconditionally for `LogLevel` and `init()`, and carry an `otel` feature that enables `hardy-otel/otlp`, on by default in hardy-bpa-server. Each calls `init()` at startup with its configured `log-level` and holds the guard for its lifetime. Building with `--no-default-features` (plus whichever other features are wanted) leaves the OpenTelemetry stack out and logs to the console only.
+hardy-bpa-server, hardy-tcpclv4-server, and hardy-tvr each depend on hardy-otel unconditionally for `LogLevel` and `init()`, and carry an `otel` feature, on by default, that enables `hardy-otel/otlp`. Each calls `init()` at startup with its configured `log-level` and holds the guard for its lifetime. Building with `--no-default-features` (plus whichever other features are wanted) leaves the OpenTelemetry stack out and logs to the console only.
 
 The mtcp interop CLA uses the core alone.
 
