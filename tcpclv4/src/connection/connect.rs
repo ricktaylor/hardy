@@ -393,7 +393,7 @@ impl Connector {
 
 #[cfg(test)]
 mod tests {
-    use tokio::net::TcpListener;
+    use tokio::{net::TcpListener, spawn};
 
     use super::*;
     use crate::connection::context::tests::test_context;
@@ -405,7 +405,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let server = tokio::spawn(async move {
+        let server = spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut header = [0u8; 6];
             stream.read_exact(&mut header).await.unwrap();

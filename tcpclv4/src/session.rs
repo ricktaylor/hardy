@@ -105,7 +105,7 @@ pub enum Error {
 
 impl Error {
     /// Label for the `tcpclv4.session.terminated` metric.
-    pub fn reason(&self) -> String {
+    pub(crate) fn reason(&self) -> String {
         match self {
             Error::PeerTerminated(msg) => format!("{:?}", msg.reason_code),
             Error::LocalShutdown(code) => format!("{code:?}"),

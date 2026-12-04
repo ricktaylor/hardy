@@ -1,12 +1,13 @@
-use std::path::PathBuf;
+use std::{env, path::PathBuf};
 
 use hardy_tcpclv4::config::Config as ClaConfig;
 use serde::{Deserialize, Serialize};
 use tracing::Level;
 
 mod log_level_serde {
-    use serde::{Deserialize, Deserializer, Serializer};
     use std::str::FromStr;
+
+    use serde::{Deserialize, Deserializer, Serializer};
     use tracing::Level;
 
     pub fn serialize<S>(level: &Level, serializer: S) -> Result<S::Ok, S::Error>
@@ -37,7 +38,7 @@ fn default_config_dir() -> PathBuf {
     return directories::BaseDirs::new()
         .map(|dirs| dirs.data_local_dir().join("hardy"))
         .unwrap_or_else(|| {
-            std::env::current_exe()
+            env::current_exe()
                 .ok()
                 .and_then(|p| p.parent().map(|p| p.to_path_buf()))
                 .unwrap_or_else(|| PathBuf::from("."))
@@ -118,7 +119,7 @@ impl Config {
         const CONFIG_FILE_VAR: &str = "HARDY_TCPCLV4_CONFIG_FILE";
 
         let config_file = config_file
-            .or_else(|| std::env::var(CONFIG_FILE_VAR).ok().map(PathBuf::from))
+            .or_else(|| env::var(CONFIG_FILE_VAR).ok().map(PathBuf::from))
             .unwrap_or_else(default_config_path);
 
         let source_file = config::File::with_name(&config_file.to_string_lossy());
@@ -126,7 +127,7 @@ impl Config {
         // it from the override source so the strict schema does not refuse
         // it as an unknown `config-file` key. Iterating the OS environment
         // skips non-Unicode variables instead of panicking on them.
-        let overrides: config::Map<String, String> = std::env::vars_os()
+        let overrides: config::Map<String, String> = env::vars_os()
             .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
             .filter(|(key, _)| key != CONFIG_FILE_VAR)
             .collect();
@@ -154,7 +155,9 @@ mod tests {
     use std::{
         env::{remove_var, set_var},
         ffi::OsStr,
+        fs,
         io::Write,
+        net::SocketAddr,
     };
 
     use hardy_async::TaskPool;
@@ -171,7 +174,7 @@ mod tests {
     fn write_and_load(name: &str, content: &str) -> Config {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(name);
-        std::fs::write(&path, content).unwrap();
+        fs::write(&path, content).unwrap();
         Config::load(Some(path)).unwrap()
     }
 
@@ -244,7 +247,7 @@ keepalive-interval = 30
         assert_eq!(config.log_level, Level::DEBUG);
         assert_eq!(
             config.cla.listeners.unwrap(),
-            vec![std::net::SocketAddr::from(([0, 0, 0, 0], 9999))]
+            vec![SocketAddr::from(([0, 0, 0, 0], 9999))]
         );
         assert_eq!(config.cla.segment_mru, Some(NonZeroU64::new(8192).unwrap()));
         assert_eq!(
@@ -296,7 +299,7 @@ cla:
     fn env_overrides_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.toml");
-        let mut f = std::fs::File::create(&path).unwrap();
+        let mut f = fs::File::create(&path).unwrap();
         writeln!(
             f,
             r#"
@@ -335,7 +338,7 @@ log-level = "warn"
     fn env_overrides_nested_fields() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.toml");
-        std::fs::write(&path, "").unwrap();
+        fs::write(&path, "").unwrap();
 
         let _env = EnvGuard::set(&[("HARDY_TCPCLV4_CLA__SEGMENT_MRU", "32768")]);
         let config = Config::load(Some(path)).unwrap();
@@ -354,7 +357,7 @@ log-level = "warn"
     fn config_file_env_var_is_not_a_schema_key() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("via-env.toml");
-        std::fs::write(&path, "log-level = \"warn\"\n").unwrap();
+        fs::write(&path, "log-level = \"warn\"\n").unwrap();
 
         let _env = EnvGuard::set(&[("HARDY_TCPCLV4_CONFIG_FILE", &path)]);
         let result = Config::load(None);
@@ -377,7 +380,7 @@ log-level = "warn"
     fn invalid_log_level_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.toml");
-        std::fs::write(&path, "log-level = \"banana\"").unwrap();
+        fs::write(&path, "log-level = \"banana\"").unwrap();
         let result = Config::load(Some(path));
         assert!(result.is_err());
     }
@@ -388,7 +391,7 @@ log-level = "warn"
     fn negative_segment_mru_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.toml");
-        std::fs::write(&path, "[cla]\nsegment-mru = -1").unwrap();
+        fs::write(&path, "[cla]\nsegment-mru = -1").unwrap();
         let result = Config::load(Some(path));
         assert!(result.is_err());
     }
@@ -425,7 +428,7 @@ log-level = "warn"
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join(name);
-            std::fs::write(&path, format!("[cla]\n{content}")).unwrap();
+            fs::write(&path, format!("[cla]\n{content}")).unwrap();
             let Err(err) = Config::load(Some(path)) else {
                 panic!("{name}: expected a parse error");
             };
@@ -440,7 +443,7 @@ log-level = "warn"
     fn invalid_listener_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.toml");
-        std::fs::write(&path, "[cla]\nlisteners = [\"not-an-address\"]").unwrap();
+        fs::write(&path, "[cla]\nlisteners = [\"not-an-address\"]").unwrap();
         let result = Config::load(Some(path));
         assert!(result.is_err());
     }
@@ -508,7 +511,7 @@ cla:
     fn lone_identity_half_rejected_at_parse() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lone-cert-half.toml");
-        std::fs::write(
+        fs::write(
             &path,
             "[cla.tls]\ninsecure-skip-verify = true\n\n[cla.tls.identity]\ncert-file = \"c.pem\"\n",
         )
@@ -525,7 +528,7 @@ cla:
     fn malformed_toml_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.toml");
-        std::fs::write(&path, "bpa-address = \n").unwrap();
+        fs::write(&path, "bpa-address = \n").unwrap();
         let result = Config::load(Some(path));
         assert!(result.is_err());
     }
@@ -536,7 +539,7 @@ cla:
     fn malformed_yaml_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.yaml");
-        std::fs::write(&path, "bpa-address: [broken\n").unwrap();
+        fs::write(&path, "bpa-address: [broken\n").unwrap();
         let result = Config::load(Some(path));
         assert!(result.is_err());
     }
@@ -549,7 +552,7 @@ cla:
     fn unknown_fields_are_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("extra.toml");
-        std::fs::write(&path, "log-level = \"warn\"\nthis-does-not-exist = 42\n").unwrap();
+        fs::write(&path, "log-level = \"warn\"\nthis-does-not-exist = 42\n").unwrap();
         let Err(err) = Config::load(Some(path)) else {
             panic!("expected a parse error");
         };
@@ -563,7 +566,7 @@ cla:
         // among the known keys listed, the hint an operator migrating an
         // old file needs.
         let path = dir.path().join("address.toml");
-        std::fs::write(&path, "[cla]\naddress = \"127.0.0.1:4556\"\n").unwrap();
+        fs::write(&path, "[cla]\naddress = \"127.0.0.1:4556\"\n").unwrap();
         let Err(err) = Config::load(Some(path)) else {
             panic!("expected a parse error");
         };
@@ -577,7 +580,7 @@ cla:
         // is refused with the deliberately loud key named in the known list,
         // not silently ignored.
         let path = dir.path().join("bare-insecure.toml");
-        std::fs::write(&path, "[cla.tls]\ninsecure = true\n").unwrap();
+        fs::write(&path, "[cla.tls]\ninsecure = true\n").unwrap();
         let Err(err) = Config::load(Some(path)) else {
             panic!("expected a parse error");
         };
@@ -593,7 +596,7 @@ cla:
     fn a_flat_tcpclv4_key_points_at_cla() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("flat.toml");
-        std::fs::write(&path, "segment-mru = 8192\n").unwrap();
+        fs::write(&path, "segment-mru = 8192\n").unwrap();
         let Err(err) = Config::load(Some(path)) else {
             panic!("a top-level TCPCLv4 key must be refused");
         };
@@ -601,7 +604,7 @@ cla:
         assert!(err.contains("segment-mru") && err.contains("cla"), "{err}");
 
         let path = dir.path().join("flat-env.toml");
-        std::fs::write(&path, "").unwrap();
+        fs::write(&path, "").unwrap();
         let result = {
             let _env = EnvGuard::set(&[("HARDY_TCPCLV4_SEGMENT_MRU", "8192")]);
             Config::load(Some(path))
@@ -628,7 +631,7 @@ cla:
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("coerce-env.toml");
-        std::fs::write(&path, "[cla.tls]\ninsecure-skip-verify = true\n").unwrap();
+        fs::write(&path, "[cla.tls]\ninsecure-skip-verify = true\n").unwrap();
         let _env = EnvGuard::set(&[("HARDY_TCPCLV4_CLA__TLS__REQUIRED", "1")]);
         let result = Config::load(Some(path));
 
@@ -675,7 +678,7 @@ cla:
     fn keepalive_null_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("null-keepalive.yaml");
-        std::fs::write(&path, "cla:\n  keepalive-interval: null\n").unwrap();
+        fs::write(&path, "cla:\n  keepalive-interval: null\n").unwrap();
         let Err(err) = Config::load(Some(path)) else {
             panic!("expected a parse error");
         };

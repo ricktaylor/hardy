@@ -375,6 +375,7 @@ mod tests {
 
     use futures::Sink;
     use tokio::{
+        spawn,
         sync::mpsc::{UnboundedReceiver, UnboundedSender, channel, unbounded_channel},
         time::{Duration, Instant},
     };
@@ -447,7 +448,7 @@ mod tests {
         let start = Instant::now();
         let (sink, mut events) = recording_sink(false);
         let (handle, writer) = create_writer(sink, Some(interval), CancellationToken::new());
-        let task = tokio::spawn(writer.run());
+        let task = spawn(writer.run());
 
         assert!(matches!(
             events.recv().await,
@@ -499,7 +500,7 @@ mod tests {
 
         let (sink, mut events) = recording_sink(false);
         let writer = SessionWriter::new(sink, rx, None, CancellationToken::new());
-        let task = tokio::spawn(writer.run());
+        let task = spawn(writer.run());
 
         assert!(matches!(events.recv().await, Some(SinkEvent::Msg(_))));
         assert!(matches!(events.recv().await, Some(SinkEvent::Msg(_))));
@@ -514,7 +515,7 @@ mod tests {
     async fn run_reports_transport_failure_and_closes() {
         let (sink, mut events) = recording_sink(true);
         let (handle, writer) = create_writer(sink, None, CancellationToken::new());
-        let task = tokio::spawn(writer.run());
+        let task = spawn(writer.run());
 
         assert!(matches!(
             handle.send(Message::Keepalive).await,
@@ -530,7 +531,7 @@ mod tests {
         let token = CancellationToken::new();
         let (sink, mut events) = recording_sink(false);
         let (_handle, writer) = create_writer(sink, None, token.clone());
-        let task = tokio::spawn(writer.run());
+        let task = spawn(writer.run());
 
         token.cancel();
         task.await.unwrap();

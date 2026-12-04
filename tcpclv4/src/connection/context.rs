@@ -138,7 +138,7 @@ impl ConnectionContext {
         debug!(%local_addr, %remote_addr, "Contact header received");
 
         // Sent before the version check, so a peer on another version still
-        // sees ours.
+        // sees this side's header.
         if let Err(e) = stream.write_all(&self.accepting_contact_header()).await {
             debug!(%local_addr, %remote_addr, "Failed to send contact header: {e}");
             return;
@@ -497,7 +497,7 @@ pub mod tests {
     #[tokio::test]
     async fn passive_rejects_bad_magic_without_a_reply() {
         let (mut client, server, peer_addr) = socket_pair().await;
-        let contact = tokio::spawn(test_context(None).new_contact(server, peer_addr));
+        let contact = spawn(test_context(None).new_contact(server, peer_addr));
 
         client.write_all(b"xxx!\x04\x00").await.unwrap();
         let mut reply = Vec::new();
@@ -511,7 +511,7 @@ pub mod tests {
     #[tokio::test]
     async fn passive_version_mismatch_terminates() {
         let (mut client, server, peer_addr) = socket_pair().await;
-        let contact = tokio::spawn(test_context(None).new_contact(server, peer_addr));
+        let contact = spawn(test_context(None).new_contact(server, peer_addr));
 
         client.write_all(b"dtn!\x05\x00").await.unwrap();
 
@@ -541,7 +541,7 @@ pub mod tests {
                 .build()
                 .unwrap(),
         );
-        let contact = tokio::spawn(test_context(Some(tls)).new_contact(server, peer_addr));
+        let contact = spawn(test_context(Some(tls)).new_contact(server, peer_addr));
 
         client.write_all(b"dtn!\x04\x00").await.unwrap();
 
