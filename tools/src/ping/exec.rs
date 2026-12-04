@@ -1,4 +1,9 @@
+use anyhow::Context;
 use hardy_bpa::bpa::BpaRegistration;
+use hardy_proto::server::ClaServiceImpl;
+use tokio::net::TcpListener;
+use tonic::transport::{Server, server::TcpIncoming};
+use tracing::error;
 
 use super::*;
 
@@ -155,24 +160,23 @@ async fn exec_external_cla(
     args: &Command,
     bpa: &alloc::sync::Arc<hardy_bpa::bpa::Bpa>,
 ) -> anyhow::Result<ExitCode> {
-    // Serve the CLA surface of the in-process BPA over gRPC, so the
-    // external CLA binary can register against it. The listener is
-    // bound before the CLA is spawned, so the port is ready to dial.
+    // The in-process BPA serves its CLA API over gRPC for the external CLA
+    // to register through. The listener is bound before the CLA process is
+    // spawned, so its dial cannot precede the port.
     let tasks = hardy_async::TaskPool::new();
-    let listener = tokio::net::TcpListener::bind(args.grpc_listen)
+    let listener = TcpListener::bind(args.grpc_listen)
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to bind gRPC listener: {e}"))?;
-    let incoming = tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true));
-    let service =
-        hardy_proto::server::ClaServiceImpl::new(bpa.clone(), tasks.clone()).into_server();
+        .context("Failed to bind gRPC listener")?;
+    let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+    let service = ClaServiceImpl::new(bpa.clone(), tasks.clone()).into_server();
     let cancel = tasks.cancel_token().clone();
     hardy_async::spawn!(tasks, "grpc_server", async move {
-        if let Err(e) = tonic::transport::Server::builder()
+        if let Err(e) = Server::builder()
             .add_service(service)
             .serve_with_incoming_shutdown(incoming, cancel.cancelled())
             .await
         {
-            tracing::error!("gRPC server failed: {e}");
+            error!(error = %e, "gRPC server failed");
         }
     });
 

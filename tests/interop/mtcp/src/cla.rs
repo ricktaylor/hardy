@@ -47,7 +47,6 @@ impl hardy_bpa::cla::Cla for Cla {
             }
         }
 
-        // Start listener if address is configured
         if let Some(address) = self.config.address {
             let max_bundle_size = max_bundle_size.map_or(0, NonZeroU64::get);
             let listener = listen::Listener {

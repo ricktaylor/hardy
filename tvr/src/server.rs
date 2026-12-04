@@ -5,13 +5,14 @@ use hardy_async::TaskPool;
 use hardy_bpa::routing::RouteAction;
 use tokio::sync::oneshot;
 use tonic::transport::{Server, server::TcpIncoming};
-// `tonic::Status` is the in-process status; the aliased one is its wire
-// form, the `google.rpc.Status` message carried in `ServerMessage`.
+// The `google.rpc.Status` message is aliased beside `tonic::Status`.
 use tonic_types::pb::Status as RpcStatus;
 use tracing::{debug, info, warn};
 
-use crate::contacts::{Contact, Schedule, TvrAgent};
-use crate::cron::CronExpr;
+use crate::{
+    contacts::{Contact, Schedule, TvrAgent},
+    cron::CronExpr,
+};
 
 mod proto {
     pub mod tvr {
@@ -21,7 +22,7 @@ mod proto {
 
 use proto::tvr::*;
 
-// The wire form of a status, as carried in a `ServerMessage`.
+// The `google.rpc.Status` carried in a `ServerMessage`.
 fn rpc_status(status: tonic::Status) -> RpcStatus {
     RpcStatus {
         code: status.code().into(),
@@ -384,13 +385,11 @@ async fn handle_message(
     }
 }
 
-// Create and start the TVR gRPC server. The listener is bound here, so
-// a bad or occupied address fails startup rather than a spawned task.
-// A serve failure after that is sent on the returned channel: the main
-// loop waits on it alongside the routing session and exits nonzero with
-// it, so the daemon does not run on without its control plane. A
-// cancel-driven shutdown ends the serve task cleanly, which drops the
-// sender without firing it.
+/// Binds the listener and spawns the TVR gRPC server on `tasks`.
+///
+/// Binding here makes a bad or occupied address fail startup rather than
+/// the spawned task. A later serve failure is sent on the returned channel;
+/// a cancel-driven shutdown drops the sender without sending.
 pub fn start(
     listen_addr: SocketAddr,
     agent: &Arc<TvrAgent>,

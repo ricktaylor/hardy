@@ -69,18 +69,21 @@ impl Tcpclv4Server {
         })
     }
 
-    /// Registers with the BPA, dials the static peers, then holds the
-    /// registration handle until its session ends: the pool's cancellation
-    /// token, which the composition root wires signals to, a clean close, or
-    /// a lost connection.
+    /// Registers with the BPA, dials the static peers and awaits the
+    /// registration handle.
+    ///
+    /// The handle resolves when the pool is cancelled, which the composition
+    /// root wires signals to, when the BPA closes the session, or when the
+    /// connection is lost. Only the first is `Ok`: the other two leave the
+    /// CLA unregistered with nothing here to re-register it, so the exit
+    /// status tells a supervisor to restart the process.
     pub async fn run(self) -> anyhow::Result<()> {
         info!("Connecting to BPA at {}", self.bpa_endpoint.uri());
 
         let client = BpaClient::with_endpoint(self.bpa_endpoint.clone(), self.tasks.clone());
 
-        // Registration returns once the handshake completes, and a failure
-        // returns here. The session runs on the pool. There is no automatic
-        // re-registration; a supervisor restarts the process.
+        // `register_cla` returns once the handshake completes; the session
+        // then runs on the pool.
         let handle = client
             .register_cla(self.cla_name.clone(), self.cla.clone(), self.cla.cla_init())
             .await
@@ -95,7 +98,7 @@ impl Tcpclv4Server {
                 .collect::<Vec<_>>()
         );
 
-        // Peering is a transport concern of the CLA entity, independent of
+        // The static peers are dialled by the CLA entity, independently of
         // the BPA registration.
         for peer in &self.peers {
             let cla = self.cla.clone();
@@ -108,11 +111,8 @@ impl Tcpclv4Server {
 
         info!("Started successfully");
 
-        // The handle resolves `Ok` only for an ending this process asked for
-        // (the pool's cancellation); the BPA closing the session or a lost
-        // connection is an error, so the exit code tells a supervisor to
-        // restart the process. The registration ran its own `on_unregister`,
-        // so the teardown left is the remaining tasks.
+        // The session has run `on_unregister` by the time the handle
+        // resolves, so only the remaining tasks are shut down.
         let result = handle.await;
         self.tasks.shutdown().await;
         info!("Stopped");

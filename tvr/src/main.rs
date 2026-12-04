@@ -2,7 +2,8 @@ use std::{path::PathBuf, sync::Arc};
 
 use anyhow::Context;
 use clap::Parser;
-use hardy_async::TaskPool;
+use hardy_async::{TaskPool, signal::listen_for_cancel};
+use hardy_proto::client::BpaClient;
 use tracing::{error, info};
 
 mod config;
@@ -50,6 +51,15 @@ async fn main() -> anyhow::Result<()> {
     inner_main(config).await.inspect_err(|e| error!("{e:#}"))
 }
 
+/// Runs the agent until its routing session or its gRPC server ends.
+///
+/// The exit status tells a supervisor whether to restart the process. The
+/// session resolves `Ok` only when this process cancelled the pool, on
+/// SIGINT or SIGTERM. The BPA closing the session or a lost connection is an
+/// error: the BPA withdraws this agent's routes with the session and nothing
+/// here re-installs them. A gRPC serve failure is an error for the same
+/// reason, since nothing restarts the control plane; a serve task that ends
+/// cleanly drops its sender, which only disables that branch of the select.
 async fn inner_main(config: config::Config) -> anyhow::Result<()> {
     // Describe metrics
     metrics::describe_gauge!(
@@ -84,8 +94,8 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
         "Contact plan file reload attempts"
     );
 
-    // The scheduler handle is usable at once; its task starts once the
-    // registration has supplied the sink.
+    // The scheduler handle is usable at once; its task starts once
+    // registration has set the sink.
     let (scheduler_handle, scheduler_rx) = scheduler::channel();
 
     // Create the routing agent
@@ -95,18 +105,17 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
     ));
 
     let tasks = TaskPool::new();
-    hardy_async::signal::listen_for_cancel(&tasks);
+    listen_for_cancel(&tasks);
 
     // Connect to BPA and register as a RoutingAgent
     info!("Connecting to BPA at {}", config.bpa_address);
 
-    let client = hardy_proto::client::BpaClient::new(config.bpa_address, tasks.clone())
-        .context("Invalid BPA address")?;
+    let client =
+        BpaClient::new(config.bpa_address, tasks.clone()).context("Invalid BPA address")?;
 
-    // Registration returns once the handshake completes, so the sink is
-    // stored and the node ids are known before the scheduler starts. The
-    // session runs on the pool; there is no automatic re-registration, a
-    // supervisor restarts the process.
+    // `register_routing_agent` returns once the handshake completes, so the
+    // sink is set before the scheduler starts; the session then runs on the
+    // pool.
     let handle = client
         .register_routing_agent(config.agent_name.clone(), agent.clone())
         .await
@@ -121,7 +130,6 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
             .collect::<Vec<_>>()
     );
 
-    // The sink is set, so the scheduler task can start.
     {
         let sink = agent
             .sink()
@@ -214,18 +222,7 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
 
     info!("Started successfully");
 
-    // Whichever ends first decides the exit: the routing session or the
-    // gRPC server. The session resolves on every ending, `Ok` only for
-    // one this process asked for: the signal path (SIGINT/SIGTERM cancel
-    // the pool, which ends the session). The BPA closing the session or a
-    // lost connection is an error: the routes are withdrawn with the
-    // session and nothing here re-installs them, so the exit code tells a
-    // supervisor to restart the process. The stream teardown is the
-    // unregistration: the BPA withdraws this agent's routes on it. A serve
-    // failure is an error for the same reason: the control plane is gone
-    // and nothing restarts it. A serve task that ends cleanly drops its
-    // sender, which only disables that branch, so the session still
-    // decides the exit.
+    // The first ending decides the exit status (see `inner_main`).
     let result = tokio::select! {
         result = handle.join() => result.context("Routing session ended"),
         Ok(e) = &mut serve_failure_rx => Err(e),

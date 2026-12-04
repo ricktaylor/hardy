@@ -9,9 +9,10 @@ use std::{path::PathBuf, sync::Arc};
 
 use anyhow::Context;
 use clap::Parser;
-use hardy_async::{TaskPool, sync::spin::Once};
+use hardy_async::{TaskPool, signal::listen_for_cancel, sync::spin::Once};
 use hardy_bpa::cla::{ClaAddressType, ClaInit};
 use hardy_bpv7::eid::NodeId;
+use hardy_proto::client::BpaClient;
 use tracing::{debug, error, info, warn};
 
 const PKG_NAME: &str = env!("CARGO_PKG_NAME");
@@ -56,19 +57,15 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
     let cla = Arc::new(cla::Cla::new(config.cla));
 
     let tasks = TaskPool::new();
-    hardy_async::signal::listen_for_cancel(&tasks);
+    listen_for_cancel(&tasks);
 
     info!("Connecting to BPA at {}", config.bpa_address);
 
-    let client = hardy_proto::client::BpaClient::new(config.bpa_address, tasks.clone())
-        .context("Invalid BPA address")?;
+    let client =
+        BpaClient::new(config.bpa_address, tasks.clone()).context("Invalid BPA address")?;
 
-    // Registration returns once the handshake completes, and a failure
-    // returns here. The session runs on the pool until the pool is
-    // cancelled, the BPA closes it, or the connection is lost. There is no
-    // automatic re-registration, a supervisor restarts the process. The
-    // session runs its own `on_unregister`, so teardown here is just the
-    // pool.
+    // `register_cla` returns once the handshake completes; the session then
+    // runs on the pool.
     let handle = client
         .register_cla(config.cla_name.clone(), cla.clone(), init)
         .await
@@ -83,10 +80,9 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
             .collect::<Vec<_>>()
     );
 
-    // The handle resolves `Ok` only for an ending this process asked for
-    // (here, the pool's cancellation); the BPA closing the session or
-    // losing the connection is an error, so the exit code tells a
-    // supervisor to restart us.
+    // `Ok` means this process cancelled the pool; the BPA closing the session
+    // or a lost connection leaves the CLA unregistered, so the exit status
+    // tells a supervisor to restart the process.
     let result = handle.await;
     tasks.shutdown().await;
     info!("Stopped");
