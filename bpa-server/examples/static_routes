@@ -28,8 +28,8 @@ ipn:3.*.* via ipn:3.1.0 priority 50
 # Drop traffic to a decommissioned node
 ipn:4.*.* drop
 
-# Drop with a specific BPv7 reason code (3 = NoKnownRouteToDestinationFromHere)
-ipn:99.*.* drop 3
+# Drop with a specific BPv7 reason code (6 = NoKnownRouteToDestinationFromHere)
+ipn:99.*.* drop 6
 
 # Reflect unroutable DTN bundles back to sender (low priority catch-all)
 dtn://**/** reflect priority 1000
