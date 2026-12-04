@@ -88,8 +88,6 @@ Open items from the `refactor/filters` deep review routed to this ledger rather 
 
 **delivery_queue.rs synchronizes on a sleep-poll loop (F-08).** `await_status` polls on a 50 ms sleep, violating the deterministic-test rule (the two pipeline.rs sleep deviations are acknowledged debt, not licence for a third). Fix shape per the sibling suites' delegating-wrapper pattern (`dispatch_queue.rs`'s `InjectingStorage`): a `SignallingStorage` whose `swap_status` and `reset_service_queue` send `()` after delegating — the bulk `reset_service_queue` matters, it writes the awaited `WaitingForService` transition without ever calling `swap_status` — and an event-driven read-then-`recv_async` loop under a regression-bounding timeout. Belongs with the pipeline de-flake pass above.
 
-**htb_policy.rs/tbf_policy.rs are never-compiled orphans (OF-07).** Their premise (runtime-registered policy modules) is gone; delete both files and the four commented-out `mod` lines — [`policy_subsystem_redesign.md`](policy_subsystem_redesign.md) is the live home for scheduler designs.
-
 **`BpaBuilder::{cla, service}` panic on duplicate names via `.expect` although `build()` returns `Result` (OF-08).** Reachable from bpa-server YAML; the branch's own freeze-in-build pattern is the template for returning the error instead.
 
 **`Bpa::start(bool)` is an opaque flag (OF-09).** Delete the parameter: `start()` always soft-recovers, and hard repair becomes a separate `repair()` entry point. ~65 call sites, so it rides a release boundary. Target shape: `async fn start(&self) -> Result<()>` is phase-ordered — soft recovery to completion, then subsystem start (reaper, RIB), then the registration doors open — and a CLA, service, or routing-agent registration before that returns a typed `NotStarted` error, so a recycled peer id can never observe a dead peer's rows. `async fn repair(&self) -> Result<RepairReport>` is the only recovery path allowed to delete data, runnable instead of or before `start()`; `RepairReport` counts `confirmed`, `junk`, `duplicates`, `orphans` and `data_lost`, with a one-line `Display` summary. `start` and `repair` are mutually exclusive one-shot passes (`AlreadyStarted`), and `shutdown` closes the registration doors first, so a racing registration gets a typed error rather than an emptied registry. Hold the lifecycle state as an enum, and name the methods symmetrically.
@@ -129,3 +127,19 @@ Items the external reviews of the filter subsystem (2026-09-30, and its 2026-10-
 **No block-count cap.** The in-memory `Block` map costs ~774 B per wire block, so 262,146 tiny extension blocks in a 3.8 MB bundle take ~53× the wire size in heap before any filter runs, and the work, though linear, is synchronous (2.5 s measured, inside an async task with no yield point). Each editing Rewriter adds a full wire-form copy per attempt — a factor streamed egress shrinks to the header region (`streaming_pipeline_design.md` Phase B). A configurable maximum block count at the pre-drain gate, beside `max_bundle_size` and the RFC 9171 gates, would cap both; whether a cap conflicts with any conformance requirement is unchecked.
 
 **The post-registration poll can re-attempt a fresh park.** `register_service` spawns `poll_service_waiting` asynchronously; landing after a bundle parks `WaitingForService`, it re-dispatches the bundle at once — one redundant attempt (failing the same way if the failure is deterministic), and a non-determinism tests must synchronise around (`bpa/tests/filter_dispositions.rs` waits on the park swap itself). The RIB's Waiting poller skips stale wakes since `Rib::request_poll`; the service poll has no equivalent.
+
+## Dispatcher and ClaRegistry reference each other
+
+The registry holds the dispatcher, and the dispatcher late-binds the registry through a `Once` cell, so readers driven from `Rib::start` (`poll_waiting`) rest on a runtime `expect` rather than the type system. `BpaBuilder::build`'s start closure fixes the wiring order (`src/builder.rs`); the cycle itself remains to be dissolved.
+
+## The in-memory bundle size bound is an interim seam
+
+`Dispatcher::max_bundle_size_mem` bounds in-memory accumulation in the `usize` domain. The streaming pipeline derives the whole-bundle length in the u64 domain and spools payloads to storage, which removes the bound ([`streaming_pipeline_design.md`](streaming_pipeline_design.md)).
+
+## An undecryptable payload has no policy
+
+When the admin or delivery path cannot decrypt a payload for lack of a key (`bpsec::Error::NoKey`), the bundle parks, in `Waiting` on the admin path so each routing event retries, and in `WaitingForService` on the delivery path until a registration brings keys, in both cases until it expires (`src/dispatcher/admin.rs`, `src/dispatcher/deliver.rs`). Whether to report, drop or forward such a bundle instead is undecided. A payload that fails decryption for any other reason is dropped with `BlockUnintelligible`; the alternative not built is to wrap it as a "Junk Bundle Payload" and forward it to a lost+found endpoint.
+
+## The fuzz harness has no clock or route messages
+
+`bpa/fuzz`'s `Msg` has no `TickTimer` to advance a mock clock for the expiry logic, and no `UpdateRoute` to change routes while bundles are being processed.

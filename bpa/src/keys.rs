@@ -1,37 +1,25 @@
 use alloc::boxed::Box;
-use hardy_bpv7::bpsec::key::{KeySet, KeySource};
-/// Selects the key material to use for a given bundle.
-///
-/// The flow/context-level selector: it may inspect the bundle — its source, or
-/// an extension block carrying a security context — to choose which set of keys
-/// applies to this bundle's flow, and returns a [`KeySource`] scoped to that
-/// choice. Distinct from [`KeySource`], which resolves an individual key from
-/// the security *source* EID — the node that applied the protection, which under
-/// RFC 9172 need not be the bundle source. The split lets key material be chosen
-/// per flow while keys are still matched per security block.
-///
-/// [`KeySource`]: hardy_bpv7::bpsec::key::KeySource
+
+use hardy_bpv7::{
+    Bundle,
+    bpsec::key::{KeySet, KeySource},
+};
+
+/// Selects the key material for a bundle: the flow-level choice of a
+/// [`KeySource`], which then resolves individual keys per security block
+/// from the security source EID.
 pub trait KeyProvider: Send + Sync {
-    /// Returns the [`KeySource`] to use for this bundle.
-    ///
-    /// The bundle argument is the structural [`hardy_bpv7::Bundle`]
-    /// (primary block + blocks map), and `data` its resident bytes. At an
-    /// input door `data` may be only a prefix — the header blocks and
-    /// whatever of the payload has arrived — so a block's extent can run
-    /// past its end; at the output doors it is the whole bundle. The decoded
-    /// extension fields (`previous_node`, `age`, `hop_count`) are *not*
-    /// available here — keyed BPSec hasn't run yet — so an implementation
-    /// that needs them must decode the relevant extension blocks itself.
-    ///
-    /// [`KeySource`]: hardy_bpv7::bpsec::key::KeySource
-    fn key_source(&self, bundle: &hardy_bpv7::Bundle, data: &[u8]) -> Box<dyn KeySource>;
+    /// `data` is the bundle's resident bytes. At an input door it may be
+    /// only a prefix of the bundle, and the decoded extension fields are not
+    /// yet available.
+    fn key_source(&self, bundle: &Bundle, data: &[u8]) -> Box<dyn KeySource>;
 }
 
-/// The default [`KeyProvider`]: no keys, every BPSec lookup is NoKey.
+/// The default [`KeyProvider`]: no keys.
 pub(crate) struct NullKeyProvider;
 
 impl KeyProvider for NullKeyProvider {
-    fn key_source(&self, _bundle: &hardy_bpv7::Bundle, _data: &[u8]) -> Box<dyn KeySource> {
+    fn key_source(&self, _bundle: &Bundle, _data: &[u8]) -> Box<dyn KeySource> {
         Box::new(KeySet::EMPTY)
     }
 }

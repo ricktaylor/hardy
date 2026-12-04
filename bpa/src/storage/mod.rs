@@ -19,13 +19,7 @@ pub(crate) mod channel;
 pub(crate) mod recover;
 pub(crate) mod store;
 
-// Re-exports
-
-/// In-memory [`BundleStorage`] backend, suitable for testing and ephemeral deployments.
-pub use self::bundle_mem::BundleMemStorage;
-/// In-memory [`MetadataStorage`] backend, suitable for testing and ephemeral deployments.
-pub use self::metadata_mem::MetadataMemStorage;
-
-pub use self::bundle_cache::CachedBundleStorage;
-
-pub use self::backend::*;
+pub use self::{
+    backend::*, bundle_cache::CachedBundleStorage, bundle_mem::BundleMemStorage,
+    metadata_mem::MetadataMemStorage,
+};

@@ -1,113 +1,73 @@
-//! BPA-local keyed Bundle parse pipelines. Each composes the per-section
-//! [`hardy_bpv7::checks`] helpers and returns the structurally-parsed
-//! `Bundle` together with the §D-decoded extension fields the BPA records in
-//! metadata.
-//!
-//! Two entry points. Neither canonicalises: non-canonical CBOR is rejected at
-//! parse (RFC 9171 §4.1), and rewriting it is a configurable mutating-filter
-//! concern (see `docs/streaming_pipeline_design.md` §5.2.2), not parser work.
-//!
-//! * [`parse_validate_with_provider`] — one-shot keyed validation of a complete
-//!   buffer, no block removal. It returns the list of BCB-protected well-known
-//!   extension blocks that couldn't be decrypted (no key); the caller decides
-//!   what to do with it. Its one remaining caller is `dispatcher::restart`'s
-//!   reconcile walk, which ignores the list (re-check stored data on startup,
-//!   tolerating a since-rotated key). The streamed pass applies the liveness
-//!   policy itself via [`reject_undecryptable_liveness`].
-//! * [`parse_headers`] — the streaming ingress header pass, which the gate can
-//!   early-reject on before the payload is spooled. It classifies and
-//!   *schedules* the removals — the `delete_block_on_failure`-flagged unknowns
-//!   and the §5.1.1 failure-drops ([`HeaderVerify::to_remove`]) — and, in the
-//!   same keyed pass, begins incremental verification of the BIB targets
-//!   deferred to the not-yet-resident payload
-//!   ([`HeaderVerify::deferred_verifiers`], via
-//!   [`hardy_bpv7::checks::begin_payload_verification`]); the dispatcher's
-//!   payload drain feeds those as the payload streams. The bundle is
-//!   **stored as received** — no editing on input — so the removals ride the
-//!   metadata and are applied per attempt at the output doors, ahead of each
-//!   door's filter chain, where the BPSec cascade for a BCB-covered BIB
-//!   whose target list shrinks runs. Used by
-//!   `dispatcher::ingress`; on a keyed failure returns the recoverable bundle
-//!   so the caller can emit a status report.
+//! The BPA's keyed bundle parse pipelines over [`hardy_bpv7::checks`]:
+//! [`parse_validate_with_provider`], the one-shot validation of a complete
+//! buffer, and [`parse_headers`], the streaming ingress header pass the gate
+//! early-rejects on before the payload is spooled. Neither canonicalises:
+//! non-canonical CBOR is rejected at parse (RFC 9171 Section 4.1).
 
 use core::mem::take;
 
 use bytes::{Bytes, BytesMut};
+// Aliased: `hardy_cbor::decode::Error` is the other error met here.
 use hardy_bpv7::{
-    Bundle as Bpv7Bundle, block, bpsec, bundle_age, checks, parse, status_report::ReasonCode,
+    Bundle as Bpv7Bundle, Error as Bpv7Error,
+    block::{self, Block},
+    bpsec::{
+        self, bcb, bib,
+        key::{KeySet, KeySource},
+    },
+    bundle_age::BundleAge,
+    checks::{
+        Classification, begin_payload_verification, classify_unsupported,
+        classify_unsupported_and_verdict, verify,
+    },
+    parse::{self, BundleParser, Parsed, ParserProgress, PayloadTail},
+    status_report::ReasonCode,
 };
+use hardy_cbor::decode::{Error as CborError, FromCbor, parse_exact};
 use time::OffsetDateTime;
 use tracing::debug;
 
 use super::{ExtensionFields, expiry};
 use crate::{HashMap, HashSet, cla::Segment, stream::Receiver};
 
-// ---------------------------------------------------------------------------
-// Shared helpers
-// ---------------------------------------------------------------------------
-
-/// Extract the well-known extension-block fields from freshly-built `Builder`
-/// output — a structural `Bundle` plus its wire bytes — so any PreviousNode /
-/// BundleAge / HopCount the builder emitted reaches the bundle's metadata. Used
-/// by the locally-originated paths (`dispatcher::originate`,
-/// `dispatcher::report`) that build a bundle and immediately wrap it; the keyed
-/// parse pipelines ([`parse_validate_with_provider`], [`parse_headers`]) would
-/// do this same extraction after redundant BPSec validation a freshly-built
-/// bundle doesn't need.
-pub fn extract_from_built(
-    bundle: &Bpv7Bundle,
-    data: &[u8],
-) -> Result<ExtensionFields, hardy_bpv7::Error> {
+/// A freshly built bundle needs no keyed validation.
+pub fn extract_from_built(bundle: &Bpv7Bundle, data: &[u8]) -> Result<ExtensionFields, Bpv7Error> {
     extract_extension_block_fields(data, &bundle.blocks, &HashMap::<u64, &[u8]>::new())
 }
 
-/// Map a keyed-validation error to the status-report reason BPA emits with the
-/// deletion notice. Used by [`parse_headers`] and the payload drain's
-/// `ValidationFailure::reason_code` (crate-internal, in `dispatcher`).
+/// Maps a keyed-validation error to the deletion reason the BPA reports.
 ///
-/// The RFC 9172 codes selectable here are the ones detectable without security
-/// policy: `UnknownSecurityOperation` (an operation this node cannot understand
-/// — unknown context id or parameter) and `FailedSecurityOperation` (an
-/// operation that failed to verify/decrypt). `Missing`/`Unexpected` need
-/// verifier/acceptor role policy that does not exist yet, and `Conflicting`
-/// (BPSec protocol violations between operations) is rejected by the
-/// structural parser before any reportable bundle exists. Per RFC 9172 §7.1,
-/// policy SHOULD gate when security reason codes are sent at all; the global
-/// `status_reports` switch is that gate for now.
-pub fn status_report_reason_for(error: &hardy_bpv7::Error) -> ReasonCode {
+/// Only the RFC 9172 codes detectable without security policy are selected:
+/// `Missing` and `Unexpected` need a verifier or acceptor role, and
+/// `Conflicting` is rejected by the structural parser before any
+/// reportable bundle exists.
+pub fn status_report_reason_for(error: &Bpv7Error) -> ReasonCode {
     match error {
-        hardy_bpv7::Error::Unsupported(_) => ReasonCode::BlockUnsupported,
-        hardy_bpv7::Error::InvalidBPSec(
+        Bpv7Error::Unsupported(_) => ReasonCode::BlockUnsupported,
+        Bpv7Error::InvalidBPSec(
             bpsec::Error::UnrecognisedContext(_) | bpsec::Error::UnsupportedOperation,
         ) => ReasonCode::UnknownSecurityOperation,
-        hardy_bpv7::Error::InvalidBPSec(
+        Bpv7Error::InvalidBPSec(
             bpsec::Error::DecryptionFailed | bpsec::Error::IntegrityCheckFailed,
         ) => ReasonCode::FailedSecurityOperation,
         _ => ReasonCode::BlockUnintelligible,
     }
 }
 
-/// The §5.6 reception-reporting facts the header verify established: what
-/// reason the reception assertion carries, and whether a block's own
-/// `report_on_failure` flag demands the report be emitted regardless of the
-/// bundle-level receipt flag (§5.6 Step 4's block-flag-alone trigger). The
-/// nonsense states — a demanded "No additional information", a non-demanded
-/// "Block unsupported" — are unrepresentable.
+/// The reception-reporting facts the header verification established
+/// (RFC 9171 Section 5.6): the reason the reception assertion carries, and
+/// whether a block's `report_on_failure` flag demands the report regardless
+/// of the bundle-level receipt flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceptionReport {
-    /// Nothing beyond §5.6 Step 2: reason "No additional information",
-    /// emitted only when the bundle requests reception reports.
+    /// Reason "No additional information", emitted only when the bundle
+    /// requests reception reports.
     Requested,
-    /// A §5.1.1 failure-drop was scheduled: reason "Failed security
-    /// operation", still bundle-flag-gated (RFC 9172 keeps failure
-    /// reporting at requested-MAY level).
+    /// An RFC 9172 Section 5.1.1 failure-drop was scheduled: reason "Failed
+    /// security operation", still bundle-flag-gated.
     FailureDropped,
-    /// A block's `report_on_failure` flag demands the report: emitted even
-    /// when the bundle-level receipt flag is clear. Carries "Block
-    /// unsupported" / "Unknown security operation" — or "Failed security
-    /// operation" when a failure-drop also fired and outranks them in the
-    /// record's one reason slot. Never produced for an admin-record or
-    /// anonymous bundle: the parser rejects the flag combination (§4.2.4).
+    /// A block's `report_on_failure` flag demands the report, with the
+    /// carried reason.
     Demanded(ReasonCode),
 }
 
@@ -121,21 +81,18 @@ impl ReceptionReport {
         }
     }
 
-    /// §5.6 Step 4's block-flag-alone trigger: the report is emitted even
-    /// when the bundle-level receipt flag is clear.
+    /// Returns `true` if the report is emitted even when the bundle-level
+    /// receipt flag is clear (RFC 9171 Section 5.6 Step 4).
     pub fn demanded(&self) -> bool {
         matches!(self, Self::Demanded(_))
     }
 }
 
-/// Reception-reporting facts from the §A `report_on_failure` classification
-/// plus the §5.1.1 failure-drop outcome. The RFC 9172 security codes outrank
-/// the generic RFC 9171 block code when several fire: a dropped corrupt
-/// operation is the most material event, then an operation this node cannot
-/// understand, then an unrecognised plain block — but only the block-flag
-/// facts make the report [`Demanded`](ReceptionReport::Demanded).
+/// The reception report for a classification and the failure-drop outcome.
+/// A failed security operation outranks an unknown one, which outranks an
+/// unsupported block, in the report's one reason slot.
 pub fn reception_report_for(
-    classification: &checks::Classification,
+    classification: &Classification,
     failure_dropped: bool,
 ) -> ReceptionReport {
     let demanded =
@@ -153,20 +110,9 @@ pub fn reception_report_for(
     }
 }
 
-// The report for a header-pass rejection that precedes the keyed header
-// verification: the parsed bundle, the reception facts its own blocks
-// establish (the §A classification's `report_on_failure` flags), and the
-// deletion reason `error` maps to.
-fn reported_drop(
-    parsed: parse::Parsed,
-    error: &hardy_bpv7::Error,
-) -> (Bpv7Bundle, ReceptionReport, ReasonCode) {
-    let (classification, _) = checks::classify_unsupported_and_verdict(
-        &parsed.bundle.blocks,
-        &parsed.bcbs,
-        &parsed.bibs,
-        &[],
-    );
+fn reported_drop(parsed: Parsed, error: &Bpv7Error) -> (Bpv7Bundle, ReceptionReport, ReasonCode) {
+    let (classification, _) =
+        classify_unsupported_and_verdict(&parsed.bundle.blocks, &parsed.bcbs, &parsed.bibs, &[]);
     (
         parsed.bundle,
         reception_report_for(&classification, false),
@@ -174,29 +120,18 @@ fn reported_drop(
     )
 }
 
-// ---------------------------------------------------------------------------
-// Validate — one-shot keyed validation of a complete buffer, no rewriting
-// ---------------------------------------------------------------------------
-
-/// One-shot keyed validation of a complete in-memory bundle, returning the
-/// re-validated structural [`Bpv7Bundle`]. The §D extension-field decode still
-/// runs — a corrupt well-known block rejects the bundle — but neither the
-/// decoded fields nor the §C8 no-key facts are returned: the sole caller,
-/// restart's stored-data re-check, deliberately ignores both, tolerating a
-/// key that has since rotated away (soft NoKey).
-///
-/// No block removal, no rewriting — non-canonical CBOR is rejected at parse
-/// (RFC 9171 §4.1), and re-emitting it is a configurable mutating-filter concern
-/// (see `docs/streaming_pipeline_design.md` §5.2.2), not standard-parser work.
-#[allow(clippy::result_large_err)]
+/// Validates a complete in-memory bundle under the provider's keys and
+/// returns it. The decoded extension fields and the no-key facts are
+/// discarded: the one caller, restart's stored-data re-check, tolerates a
+/// key that has since rotated away.
 pub fn parse_validate_with_provider<F>(
     data: Bytes,
     key_provider: F,
-) -> Result<Bpv7Bundle, hardy_bpv7::Error>
+) -> Result<Bpv7Bundle, Bpv7Error>
 where
-    F: FnOnce(&Bpv7Bundle, &[u8]) -> Box<dyn bpsec::key::KeySource>,
+    F: FnOnce(&Bpv7Bundle, &[u8]) -> Box<dyn KeySource>,
 {
-    let parse::Parsed {
+    let Parsed {
         data,
         mut bundle,
         bcbs: bcb_ops,
@@ -204,16 +139,11 @@ where
     } = parse::parse(data)?;
     let key_source = keys_for(&bcb_ops, &bib_ops, key_provider, &bundle, &data);
 
-    // §A — no removals scheduled, but `?` still catches an Unsupported
-    // `delete_bundle_on_failure` block.
-    checks::classify_unsupported(&bundle.blocks, &bcb_ops, &bib_ops, &[])?;
+    classify_unsupported(&bundle.blocks, &bcb_ops, &bib_ops, &[])?;
 
-    // §B + §C8 + §C7 — composed keyed verification. A §C8 decrypt failure is
-    // rejected. (A complete buffer, so `verify` drains the op-maps fully — block
-    // 1 is verified inline.)
     let mut decrypted = HashMap::new();
     let no_updates = HashMap::new();
-    let facts = checks::verify(
+    let facts = verify(
         &data,
         &*key_source,
         &mut bundle.blocks,
@@ -226,36 +156,23 @@ where
         return Err(bpsec::Error::DecryptionFailed.into());
     }
 
-    // §D — decode the extension fields purely as validation: a corrupt
-    // well-known block rejects the bundle; the decoded values are discarded.
     extract_extension_block_fields(&data, &bundle.blocks, &decrypted).map(|_| bundle)
 }
 
-/// A liveness-critical extension block a forwarding node can't process without
-/// its plaintext: on a bundle with no creation clock, `BundleAge`, its only
-/// expiry signal, which every forwarder MUST increase (RFC 9171 §4.4.2,
-/// §5.4). Such a block is fatal whether it's undecipherable (no key) or
-/// corrupt (failed authentication): either way the node can't determine
-/// expiry or write the next age. Contrast a non-liveness block, where the two
-/// failure modes diverge — a corrupt one is stripped (RFC 9172 §5.1.1), an
-/// undecipherable one is forwarded intact for a downstream security acceptor.
-///
-/// `HopCount` is not liveness-critical: its increment is a SHOULD (RFC 9171
-/// §4.4.3), so a node that can't read it neither enforces the hop limit nor
-/// increments the count, and forwards the block unchanged.
+// A Bundle Age on an unclocked bundle is its only expiry signal, which
+// every forwarder must increase (RFC 9171 Sections 4.4.2 and 5.4); a Hop
+// Count's increment is a SHOULD (Section 4.4.3), so an unreadable one is
+// forwarded unchanged.
 fn is_liveness_critical(block_type: block::Type, is_clocked: bool) -> bool {
     !is_clocked && matches!(block_type, block::Type::BundleAge)
 }
 
-/// Call-site NoKey policy: reject a bundle carrying a liveness-critical extension
-/// block that couldn't be decrypted (no key) — see [`is_liveness_critical`].
-/// `nokey` is `VerifyFacts::nokey_ext`.
-/// A node that accepts/forwards applies this; a restart re-check tolerates a
-/// key that has since rotated away and skips it.
+/// Rejects a bundle whose liveness-critical extension block could not be
+/// decrypted for want of a key.
 pub fn reject_undecryptable_liveness(
     nokey: &[(u64, block::Type)],
     is_clocked: bool,
-) -> Result<(), hardy_bpv7::Error> {
+) -> Result<(), Bpv7Error> {
     if nokey
         .iter()
         .any(|(_, block_type)| is_liveness_critical(*block_type, is_clocked))
@@ -265,47 +182,27 @@ pub fn reject_undecryptable_liveness(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Streaming ingress — the pre-drain header pass. The gate early-rejects on it
-// before the payload is spooled; the dispatcher's drain then streams and
-// verifies the payload.
-// ---------------------------------------------------------------------------
-
-/// Result of the pre-drain header pass: everything the streaming gate needs to
-/// decide whether to drain, plus the inputs the dispatcher's payload drain
-/// needs to finish once the payload streams.
+/// The result of the header pass: what the gate decides on, and what the
+/// payload drain needs to finish.
 pub struct HeaderVerify {
+    /// The structural bundle, with BIB coverage stamped.
     pub bundle: Bpv7Bundle,
+    /// The decoded extension fields.
     pub extensions: ExtensionFields,
-    /// Unrecognised / unsupported blocks scheduled for removal: the output
-    /// doors drop them per attempt (`BundleMetadata::to_remove`).
+    /// The blocks scheduled for removal at the output doors.
     pub to_remove: HashSet<u64>,
-    /// The §5.6 reception-reporting facts (see [`reception_report_for`]).
-    /// Carried on the reception assertion whether the bundle is accepted or
-    /// rejected downstream — Step 4's facts precede either outcome — though
-    /// a reject's deletion reason takes the report's one reason slot when
-    /// both are asserted.
+    /// The reception-reporting facts.
     pub report: ReceptionReport,
-    /// One incremental verifier per BIB op-set `checks::verify` left targeting
-    /// the not-yet-resident payload (block 1), each paired with its BIB's
-    /// block number for failure attribution. Begun (via
-    /// [`hardy_bpv7::checks::begin_payload_verification`]) inside the header
-    /// pass, where the key source already exists: the `!Send` source is
-    /// resolved once per bundle and stays sync-scoped — only these `Send`
-    /// verifiers (carrying copied key material, the recorded exception) cross
-    /// the drain's `await`s. The dispatcher's payload drain feeds and settles
-    /// them. Empty when the payload was resident. A block-1 *BCB* (payload
-    /// confidentiality) needs no deferral — it's decrypted at delivery via
-    /// [`hardy_bpv7::bpsec::DecryptingReader`].
-    pub deferred_verifiers: Vec<(u64, bpsec::bib::Verifier)>,
+    /// One incremental verifier per BIB left targeting the not-yet-resident
+    /// payload, with its BIB's block number. Begun here, where the `!Send`
+    /// key source exists, so that only these `Send` verifiers cross the
+    /// drain's awaits.
+    pub deferred_verifiers: Vec<(u64, bib::Verifier)>,
 }
 
 impl HeaderVerify {
-    /// Header-only early-reject reason, if any: the bundle is past its lifetime
-    /// (the shared [`expiry`] rule, so the gate and the post-store expiry
-    /// checkpoints agree), or a Hop Count block has reached its limit. Computed
-    /// straight off the parsed primary + extracted extension fields, so the
-    /// streaming gate can run it before the payload is drained.
+    /// The header-only early-reject reason: the lifetime has passed, or a
+    /// Hop Count has reached its limit.
     pub fn gate_reason(&self, received_at: OffsetDateTime) -> Option<ReasonCode> {
         if expiry(&self.bundle.primary, self.extensions.age, received_at)
             <= OffsetDateTime::now_utc()
@@ -324,81 +221,66 @@ impl HeaderVerify {
     }
 }
 
-// The key source for one keyed pass. A bundle with no BCB or BIB consults no
-// keys, so it skips the provider round-trip, as the filter engine's passes
-// do.
+// A bundle with no BCB or BIB consults no keys.
 fn keys_for<F>(
-    bcb_ops: &HashMap<u64, bpsec::bcb::OperationSet>,
-    bib_ops: &HashMap<u64, bpsec::bib::OperationSet>,
+    bcb_ops: &HashMap<u64, bcb::OperationSet>,
+    bib_ops: &HashMap<u64, bib::OperationSet>,
     key_provider: F,
     bundle: &Bpv7Bundle,
     data: &[u8],
-) -> Box<dyn bpsec::key::KeySource>
+) -> Box<dyn KeySource>
 where
-    F: FnOnce(&Bpv7Bundle, &[u8]) -> Box<dyn bpsec::key::KeySource>,
+    F: FnOnce(&Bpv7Bundle, &[u8]) -> Box<dyn KeySource>,
 {
     if bcb_ops.is_empty() && bib_ops.is_empty() {
-        Box::new(bpsec::key::KeySet::EMPTY)
+        Box::new(KeySet::EMPTY)
     } else {
         key_provider(bundle, data)
     }
 }
 
-/// Why [`parse_headers`] failed. The first two are the CLA's business —
-/// the transfer must not be acknowledged ([`Cancelled`](Self::Cancelled)) or
-/// must be refused ([`TooLarge`](Self::TooLarge)) — while
-/// [`Invalid`](Self::Invalid) is an internal drop: the transfer itself
-/// completed, the content is just not a valid bundle.
-// The recoverable bundle rides the cold error path by value — the same
-// trade recorded by the `result_large_err` allow on `parse_headers`.
-#[allow(clippy::large_enum_variant)]
+/// An error from [`parse_headers`]. [`Cancelled`](Self::Cancelled) and
+/// [`TooLarge`](Self::TooLarge) are the CLA's business: the transfer is not
+/// acknowledged, or is refused. [`Invalid`](Self::Invalid) is an internal
+/// drop of a completed transfer.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the error carries the bundle back on the cold path"
+)]
 pub enum HeaderFailure {
     /// The producer went away before the bundle completed.
     Cancelled,
-    /// The caller's size bound was crossed — by the accumulated stream, or
-    /// by the whole-bundle wire size the header chain declares (canonical
-    /// CBOR gives the payload a definite-length head, so the full size is
-    /// known before the payload arrives). `u64` end to end: a declared
-    /// size may exceed a 32-bit target's address space.
-    TooLarge { size: u64, max: u64 },
-    /// Structural or keyed-validation failure. `error` is the parse or
-    /// verification failure itself (the originate door surfaces it to the
-    /// caller); `report` carries the recoverable bundle, the reception facts
-    /// established before the failure, and the status-report reason when the
-    /// bundle id survived — the CLA ingress door reports the drop with it,
-    /// reception then deletion, the deletion citing the reason (RFC 9171
-    /// §5.6/§5.10).
+    /// The caller's size bound was crossed, by the accumulated stream or
+    /// by the whole-bundle size the header chain declares.
+    TooLarge {
+        /// The accumulated or declared size.
+        size: u64,
+        /// The caller's bound.
+        max: u64,
+    },
+    /// A structural or keyed-validation failure of a completed transfer.
     Invalid {
-        error: hardy_bpv7::Error,
+        /// The parse or verification failure.
+        error: Bpv7Error,
+        /// The drop's report, with the reception facts established before
+        /// the failure, when the bundle ID survived.
         report: Option<(Bpv7Bundle, ReceptionReport, ReasonCode)>,
     },
 }
 
-/// Drive the structural parser off the segment stream up to the parsed header
-/// chain (*without* draining a payload still to arrive), then run the keyed header
-/// verification against the resident bytes — the streaming gate's whole
-/// pre-drain stage in one call. The header verification begins incremental
-/// verification of the payload-block BIBs ([`HeaderVerify::deferred_verifiers`])
-/// for the dispatcher's streaming payload drain to feed and settle.
+/// Drives the structural parser off the segment stream up to the parsed
+/// header chain, holds the payload's first `peek` bytes, and runs the keyed
+/// header verification over the resident bytes.
 ///
-/// Before verifying, the pass holds the payload peek: it pulls segments until
-/// the payload's first `peek` bytes (all of it, if shorter) are resident, each
-/// fed through the tail, so the gate's chain can read them. A `peek` of 0, or
-/// a payload with no peekable prefix ([`peekable_payload`]: one a BCB covers,
-/// or a fragment past the payload's start), pulls nothing past the payload
-/// block's header.
-///
-/// `Ok` is the verified headers, the resident `Bytes` (the whole bundle when
-/// it completed in this pass, else the headers and whatever of the payload
-/// block has arrived), the payload `tail` the caller drains — the drain
-/// continues the byte count this pass starts against `max_size`, which here
-/// bounds hostile unbounded header chains and, once the chain parses,
-/// refuses a declared whole-bundle size over the bound before a single
-/// payload byte drains — and the header-region BCB OperationSets for the
-/// caller's Ingress gate chain, handed back from the one decode rather than
-/// re-derived. `Err` is a [`HeaderFailure`]; see its variants for who
-/// handles what.
-#[allow(clippy::result_large_err, clippy::type_complexity)]
+/// Returns the verified headers, the resident bytes, the payload tail the
+/// caller drains (`None` when the bundle completed here), and the
+/// header-region BCB operation sets for the ingress gate chain. `max_size`
+/// bounds the resident bytes and, once the header chain parses, the
+/// declared whole-bundle size.
+#[expect(
+    clippy::result_large_err,
+    reason = "the error carries the bundle back on the cold path"
+)]
 pub async fn parse_headers<F>(
     stream: &mut dyn Receiver<Segment>,
     max_size: u64,
@@ -408,18 +290,15 @@ pub async fn parse_headers<F>(
     (
         HeaderVerify,
         Bytes,
-        Option<parse::PayloadTail>,
-        HashMap<u64, bpsec::bcb::OperationSet>,
+        Option<PayloadTail>,
+        HashMap<u64, bcb::OperationSet>,
     ),
     HeaderFailure,
 >
 where
-    F: FnOnce(&Bpv7Bundle, &[u8]) -> Box<dyn bpsec::key::KeySource>,
+    F: FnOnce(&Bpv7Bundle, &[u8]) -> Box<dyn KeySource>,
 {
-    let mut parser = parse::BundleParser::default();
-    // Drive the parser up to the header chain. `headers` is the resident bytes
-    // (the whole bundle, or the `consumed` prefix of one still arriving);
-    // `tail` (if any) drains the rest back in `dispatcher::ingress`.
+    let mut parser = BundleParser::default();
     let mut arrival = Arrival {
         stream,
         total: 0,
@@ -428,17 +307,17 @@ where
     let (parsed, headers, tail) = loop {
         let (bytes, last) = arrival.next().await?;
         match parser.push(bytes) {
-            // The stream ended inside the header region: with no parsed
-            // headers there is no bundle id to report — the §4.1 discard.
-            Ok(parse::ParserProgress::NeedMore(n)) if last => {
+            // No parsed headers, so no bundle ID to report: the RFC 9171
+            // Section 4.1 discard.
+            Ok(ParserProgress::NeedMore(n)) if last => {
                 debug!("Truncated bundle: the stream ended inside its headers");
                 return Err(HeaderFailure::Invalid {
-                    error: hardy_cbor::decode::Error::NeedMoreData(n).into(),
+                    error: CborError::NeedMoreData(n).into(),
                     report: None,
                 });
             }
-            Ok(parse::ParserProgress::NeedMore(_)) => {}
-            Ok(parse::ParserProgress::Ready(whole)) => match parser.finish(whole.clone()) {
+            Ok(ParserProgress::NeedMore(_)) => {}
+            Ok(ParserProgress::Ready(whole)) => match parser.finish(whole.clone()) {
                 Ok(parsed) => {
                     break (
                         await_final(&mut *arrival.stream, parsed, last).await?,
@@ -454,10 +333,7 @@ where
                     });
                 }
             },
-            // A `Partial` from the stream's last segment is never handed to
-            // the payload drain, whose stream is exhausted; its headers
-            // parsed, so the drop is reported.
-            Ok(parse::ParserProgress::Partial { consumed, tail }) if last => {
+            Ok(ParserProgress::Partial { consumed, tail }) if last => {
                 let parsed = match parser.finish(consumed) {
                     Ok(parsed) => parsed,
                     Err(e) => {
@@ -470,18 +346,17 @@ where
                 };
                 return Err(tail_rejected_at_final(tail, parsed));
             }
-            Ok(parse::ParserProgress::Partial { consumed, tail }) => {
-                match parser.finish(consumed.clone()) {
-                    Ok(parsed) => break (parsed, consumed, Some(tail)),
-                    Err(e) => {
-                        debug!("Bundle BPSec structural validation failed: {e}");
-                        return Err(HeaderFailure::Invalid {
-                            error: e,
-                            report: None,
-                        });
-                    }
+            Ok(ParserProgress::Partial { consumed, tail }) => match parser.finish(consumed.clone())
+            {
+                Ok(parsed) => break (parsed, consumed, Some(tail)),
+                Err(e) => {
+                    debug!("Bundle BPSec structural validation failed: {e}");
+                    return Err(HeaderFailure::Invalid {
+                        error: e,
+                        report: None,
+                    });
                 }
-            }
+            },
             Err(e) => {
                 debug!("Bundle structural parse failed: {e}");
                 return Err(HeaderFailure::Invalid {
@@ -492,10 +367,8 @@ where
         }
     };
 
-    // The header chain declares the whole wire size, so the caller's bound
-    // applies to the full bundle here — resident or still on the wire —
-    // before a single payload byte is drained, and before any keyed work
-    // below is spent on a bundle that will be refused.
+    // The header chain declares the whole wire size, so an over-size bundle
+    // is refused before a payload byte is drained or keyed work is spent.
     let declared = parsed.bundle.encoded_len();
     if declared > max_size {
         return Err(HeaderFailure::TooLarge {
@@ -504,17 +377,12 @@ where
         });
     }
 
-    // The payload peek is held once the bundle is admissible by size, and
-    // before the keyed work, which then verifies over the held bytes too.
     let (parsed, headers, tail) = match tail {
         Some(tail) => hold_peek(&mut arrival, parsed, headers, tail, peek).await?,
         None => (parsed, headers, None),
     };
 
-    // Header verification (§A–§D) against the resident bytes. On a keyed failure
-    // the recoverable `bundle` is returned so the caller can report the drop;
-    // on success it moves into the returned `HeaderVerify`.
-    let parse::Parsed {
+    let Parsed {
         bundle,
         bcbs: bcb_ops,
         bibs: mut bib_ops,
@@ -522,9 +390,6 @@ where
     } = parsed;
     let key_source = keys_for(&bcb_ops, &bib_ops, key_provider, &bundle, &headers);
     match verify_headers(&headers, &*key_source, bundle, &bcb_ops, &mut bib_ops) {
-        // The header-region BCB OperationSets ride back to the caller for
-        // the Ingress gate chain, handed back from this one decode rather
-        // than re-derived from the prefix later.
         Ok(hv) => Ok((hv, headers, tail, bcb_ops)),
         Err((bundle, error, reception)) => {
             debug!("Invalid bundle received: {error}");
@@ -537,23 +402,25 @@ where
     }
 }
 
-// A bundle complete before its stream's `Final` commits only once the stream
-// confirms the end: until then the producer can still abandon the transfer.
-// Empty `Next` segments are padding the `Segment` contract allows; a byte past
-// the outer break is reported as the payload drain reports one.
-#[allow(clippy::result_large_err)]
+// A bundle complete before the stream's `Final` commits only once the
+// stream confirms the end: until then the producer can still abandon the
+// transfer.
+#[expect(
+    clippy::result_large_err,
+    reason = "the error carries the bundle back on the cold path"
+)]
 async fn await_final(
     stream: &mut dyn Receiver<Segment>,
-    parsed: parse::Parsed,
+    parsed: Parsed,
     mut ended: bool,
-) -> Result<parse::Parsed, HeaderFailure> {
+) -> Result<Parsed, HeaderFailure> {
     while !ended {
         match stream.recv().await {
             Ok(Segment::Next(b)) if b.is_empty() => {}
             Ok(Segment::Final(b)) if b.is_empty() => ended = true,
             Ok(_) => {
                 debug!("Bytes follow a complete bundle");
-                let error = hardy_bpv7::Error::AdditionalData;
+                let error = Bpv7Error::AdditionalData;
                 let report = Some(reported_drop(parsed, &error));
                 return Err(HeaderFailure::Invalid { error, report });
             }
@@ -566,10 +433,9 @@ async fn await_final(
     Ok(parsed)
 }
 
-// The arrival as the header pass pulls it: each segment counts against the
-// caller's size bound, a count the payload drain continues. Every return from
-// the pass leaves exactly the counted bytes resident (`headers.len() ==
-// total`), so the drain counts on from the resident bytes.
+// The arrival as the header pass pulls it. Every return from the pass
+// leaves exactly `total` bytes resident, so the payload drain continues the
+// count from the resident bytes.
 struct Arrival<'s> {
     stream: &'s mut dyn Receiver<Segment>,
     total: u64,
@@ -577,9 +443,10 @@ struct Arrival<'s> {
 }
 
 impl Arrival<'_> {
-    // The next segment's bytes, and whether it is the stream's `Final`. A
-    // producer gone away is `Cancelled`, a count past the bound `TooLarge`.
-    #[allow(clippy::result_large_err)]
+    #[expect(
+        clippy::result_large_err,
+        reason = "the error carries the bundle back on the cold path"
+    )]
     async fn next(&mut self) -> Result<(Bytes, bool), HeaderFailure> {
         let (bytes, last) = match self.stream.recv().await {
             Ok(Segment::Next(b)) => (b, false),
@@ -600,10 +467,7 @@ impl Arrival<'_> {
     }
 }
 
-// A complete transfer whose payload block the tail did not accept — the
-// stream ended inside it, or a trailer check failed on the bytes that came —
-// reported as the payload drain reports the same failure.
-fn tail_rejected_at_final(tail: parse::PayloadTail, parsed: parse::Parsed) -> HeaderFailure {
+fn tail_rejected_at_final(tail: PayloadTail, parsed: Parsed) -> HeaderFailure {
     let error = tail
         .finish()
         .expect_err("a tail incomplete at `Final` is unfinished or failed");
@@ -612,12 +476,10 @@ fn tail_rejected_at_final(tail: parse::PayloadTail, parsed: parse::Parsed) -> He
     HeaderFailure::Invalid { error, report }
 }
 
-/// The payload block, when the bytes resident ahead of its body's end are the
-/// payload's own prefix: `None` for a payload a BCB covers, which no filter
-/// reads, and for a fragment past the payload's start, whose bytes are not
-/// the payload's prefix. The rule the header pass's hold and the filters'
-/// `payload_peek` share.
-pub fn peekable_payload(bundle: &Bpv7Bundle) -> Option<&block::Block> {
+/// The payload block when its resident bytes are the payload's own prefix:
+/// `None` for a payload a BCB covers, and for a fragment past the payload's
+/// start.
+pub fn peekable_payload(bundle: &Bpv7Bundle) -> Option<&Block> {
     let later_fragment = bundle
         .primary
         .id
@@ -633,30 +495,22 @@ pub fn peekable_payload(bundle: &Bpv7Bundle) -> Option<&block::Block> {
         .filter(|payload| payload.bcb.is_none())
 }
 
-// The header pass's result before keyed verification: the parsed bundle, its
-// resident bytes, and the payload tail still to drain, if any.
-type Resident = (parse::Parsed, Bytes, Option<parse::PayloadTail>);
+type Resident = (Parsed, Bytes, Option<PayloadTail>);
 
-// Holds the payload peek: pulls segments until the payload's first `peek`
-// bytes (all of it, if shorter) are resident, and returns them with
-// `consumed` as the resident bytes. Each pulled segment is fed to `tail`,
-// which runs on it the checks the drain would run on the same bytes, so a
-// trailer failure here is reported at once. A tail that completes leaves the
-// whole bundle resident, and it commits on the stream's `Final` as one that
-// arrived whole does.
-#[allow(clippy::result_large_err)]
+// Pulls segments until the payload's first `peek` bytes are resident, each
+// fed to `tail` so a trailer failure is reported at once.
+#[expect(
+    clippy::result_large_err,
+    reason = "the error carries the bundle back on the cold path"
+)]
 async fn hold_peek(
     arrival: &mut Arrival<'_>,
-    mut parsed: parse::Parsed,
+    mut parsed: Parsed,
     consumed: Bytes,
-    mut tail: parse::PayloadTail,
+    mut tail: PayloadTail,
     peek: usize,
 ) -> Result<Resident, HeaderFailure> {
-    // A `Partial` has parsed the payload block's header, so its data range
-    // is known though its bytes are not all resident. Nothing is held for a
-    // payload with no peekable prefix (`peekable_payload`), nor, defensively,
-    // for a missing payload block, which a `Partial` never has. Compared in
-    // u64: the range is wire-derived.
+    // Compared in u64: the range is wire-derived.
     let held_to = peekable_payload(&parsed.bundle).map_or(0, |payload| {
         let body = payload.payload_range();
         body.start + (peek as u64).min(body.end - body.start)
@@ -664,10 +518,8 @@ async fn hold_peek(
     if consumed.len() as u64 >= held_to {
         return Ok((parsed, consumed, Some(tail)));
     }
-    // Nothing downstream reads the parse's own view of the buffer. Dropping
-    // it leaves `consumed` uniquely held when the parser owned the buffer, so
-    // the hold extends it in place; when one segment held the whole header
-    // region, `consumed` still shares it, and the hold copies.
+    // Dropping the parse's view of the buffer leaves `consumed` uniquely
+    // held when the parser owned it, so the hold extends it in place.
     drop(take(&mut parsed.data));
     let mut held = consumed
         .try_into_mut()
@@ -694,26 +546,19 @@ async fn hold_peek(
     }
 }
 
-/// Header verification (§A classify → §B/§C8/§C7 verify → §D extract) against the
-/// resident `headers` buffer — the `consumed` prefix of a bundle still
-/// arriving, or the whole bundle otherwise. Takes the structural bundle by value
-/// and returns it inside the assembled [`HeaderVerify`] (BIB coverage stamps
-/// applied, and one begun incremental verifier per block-1 (payload) op-set
-/// the keyed verify deferred, for the dispatcher's payload drain to feed as
-/// the payload streams; the §E removals are deferred to the output doors
-/// too). On a keyed failure the recoverable bundle rides the error, with the
-/// reception facts established before it.
-#[allow(clippy::result_large_err)]
+// On a keyed failure the recoverable bundle rides the error with the
+// reception facts established before it.
+#[expect(
+    clippy::result_large_err,
+    reason = "the error carries the bundle back on the cold path"
+)]
 fn verify_headers(
     headers: &[u8],
-    key_source: &dyn bpsec::key::KeySource,
+    key_source: &dyn KeySource,
     bundle: Bpv7Bundle,
-    bcb_ops: &HashMap<u64, bpsec::bcb::OperationSet>,
-    bib_ops: &mut HashMap<u64, bpsec::bib::OperationSet>,
-) -> Result<HeaderVerify, (Bpv7Bundle, hardy_bpv7::Error, ReceptionReport)> {
-    // Assembled up front with empty facts; the verification closure fills
-    // them in place (keeping `?` ergonomics — its borrow ends at the call),
-    // and the recoverable bundle rides whichever arm results.
+    bcb_ops: &HashMap<u64, bcb::OperationSet>,
+    bib_ops: &mut HashMap<u64, bib::OperationSet>,
+) -> Result<HeaderVerify, (Bpv7Bundle, Bpv7Error, ReceptionReport)> {
     let mut hv = HeaderVerify {
         bundle,
         extensions: ExtensionFields::default(),
@@ -723,12 +568,10 @@ fn verify_headers(
     };
 
     let verified = (|hv: &mut HeaderVerify| {
-        // §A — classify; collect deletables. The report_* facts stand from
-        // here, so every rejection below — a block demanding the bundle's
-        // deletion (RFC 9171 §5.6 Step 4 reports, then deletes) or a keyed
-        // failure — still honours a block's report demand.
+        // The report facts stand from here, so a rejection below still
+        // honours a block's report demand (RFC 9171 Section 5.6 Step 4).
         let (classification, delete_bundle) =
-            checks::classify_unsupported_and_verdict(&hv.bundle.blocks, bcb_ops, bib_ops, &[]);
+            classify_unsupported_and_verdict(&hv.bundle.blocks, bcb_ops, bib_ops, &[]);
         hv.report = reception_report_for(&classification, false);
         if let Some(error) = delete_bundle {
             return Err(error);
@@ -741,14 +584,9 @@ fn verify_headers(
             bib_ops.remove(n);
         }
 
-        // §B + §C8 + §C7 — composed keyed verification. NoKey on §C8 is fatal for
-        // an unclocked BundleAge; a §C8/§B decrypt failure is rejected.
-        // `verify` drains the deferred block-1 (payload) op-sets out of `bib_ops`,
-        // handing them back owned in `facts.deferred_bibs`; `bcb_ops` is only
-        // borrowed.
         let mut decrypted = HashMap::new();
         let to_update_seed: HashMap<u64, Vec<u8>> = HashMap::new();
-        let facts = checks::verify(
+        let facts = verify(
             headers,
             key_source,
             &mut hv.bundle.blocks,
@@ -758,21 +596,12 @@ fn verify_headers(
             &to_update_seed,
         )?;
 
-        // RFC 9172 §5.1.1 failure-drop. `facts.failed` carries only blocks whose
-        // ciphertext failed authentication (corrupt) — undecipherable (NoKey) blocks
-        // go to `facts.nokey_ext` and are handled below. A corrupt *payload* (block 1)
-        // discards the whole bundle; a corrupt *non-payload* target is discarded and
-        // the bundle forwarded (applied in the §E rewrite via `to_remove`). Only the
-        // failed target is queued: the editor cascade strips it from its covering
-        // BCB's OperationSet and drops the BCB only once it empties. A shared BCB
-        // with a surviving co-target must stay — the payload is decrypted only at
-        // delivery, so it always survives here, and naming the BCB itself in the
-        // request would strand its ciphertext (`StrandsCiphertext`), which the
-        // output doors' removal cascade refuses on every attempt. §C8 never
-        // decrypts the payload and a payload BCB is decrypted at delivery, so
-        // the block-1 branch is defensive. A corrupt liveness-critical target
-        // can't be stripped-and-forwarded — see `is_liveness_critical` — so
-        // it's fatal, exactly as its undecipherable counterpart is below.
+        // RFC 9172 Section 5.1.1: a corrupt non-payload target is dropped
+        // and the bundle forwarded; a corrupt payload, or a corrupt
+        // liveness-critical target, which cannot be stripped and forwarded,
+        // is fatal. Only the target is queued: naming a shared BCB would
+        // strand its surviving co-target's ciphertext, which the output
+        // doors' removal cascade refuses.
         let is_clocked = hv.bundle.primary.id.timestamp.is_clocked();
         for &target in &facts.failed {
             if target == 1
@@ -786,35 +615,20 @@ fn verify_headers(
             }
             hv.to_remove.insert(target);
         }
-        // Anything still in `facts.failed` here was queued for failure-drop (the
-        // fatal cases returned above) — surface that in the reception report.
         hv.report = reception_report_for(&classification, !facts.failed.is_empty());
 
-        // Ingress accepts/forwards, so an undecipherable liveness block is fatal; any
-        // other undecipherable block is forwarded intact for a downstream acceptor.
         reject_undecryptable_liveness(&facts.nokey_ext, is_clocked)?;
 
-        // §D — decode the well-known extension fields; the caller records them in
-        // the bundle's metadata. Decode only: no canonical re-emission is queued
-        // (non-canonical CBOR is rejected at parse). Extension blocks only —
-        // never the payload, so header-resident.
         hv.extensions = extract_extension_block_fields(headers, &hv.bundle.blocks, &decrypted)?;
 
-        // Begin incremental verification of the deferred block-1 (payload)
-        // targets here, where `key_source` already exists: the source
-        // (possibly an expensive provider lookup) is resolved once per
-        // bundle and never crosses an `await` — only the returned `Send`
-        // verifiers, carrying copied key material (the recorded exception),
-        // ride the async drain. Empty deferral (a resident payload) yields
-        // an empty vec.
-        hv.deferred_verifiers = checks::begin_payload_verification(
+        hv.deferred_verifiers = begin_payload_verification(
             headers,
             key_source,
             &hv.bundle.blocks,
             &facts.deferred_bibs,
         )?;
 
-        Ok::<_, hardy_bpv7::Error>(())
+        Ok::<_, Bpv7Error>(())
     })(&mut hv);
 
     match verified {
@@ -823,52 +637,31 @@ fn verify_headers(
     }
 }
 
-// ---------------------------------------------------------------------------
-// §D — extension-block field extraction
-//
-// Decodes the well-known PreviousNode / BundleAge / HopCount extension blocks
-// into typed values the BPA records in metadata. BPA policy — bpv7 keeps only
-// the structural parse + per-section BPSec primitives.
-// ---------------------------------------------------------------------------
-
-/// Decode one `PreviousNode` / `BundleAge` / `HopCount` field: the BCB-decrypted
-/// plaintext when §C8 supplied it (smuggling-checked via
-/// [`hardy_cbor::decode::parse_exact`]), else the block's wire payload via
-/// [`block::Block::extract`] (`None` for an encrypted block with no plaintext, or
-/// a not-resident payload). Selecting wire-vs-decrypted is BPA policy; the decode
-/// + smuggling check are bpv7's.
+// The BCB-decrypted plaintext when there is one, else the block's wire
+// payload; `None` for an encrypted block with no plaintext or a payload not
+// resident.
 fn decode_field<T>(
-    block: &block::Block,
+    block: &Block,
     source: &[u8],
     decrypted: Option<&[u8]>,
-) -> Result<Option<T>, hardy_bpv7::Error>
+) -> Result<Option<T>, Bpv7Error>
 where
-    T: hardy_cbor::decode::FromCbor,
-    T::Error: From<hardy_cbor::decode::Error>,
-    hardy_bpv7::Error: From<T::Error>,
+    T: FromCbor,
+    T::Error: From<CborError>,
+    Bpv7Error: From<T::Error>,
 {
     match decrypted {
-        Some(plaintext) => Ok(Some(hardy_cbor::decode::parse_exact(plaintext)?)),
-        // No plaintext from §C8: `extract` itself returns `Ok(None)` for a
-        // BCB-covered block (ciphertext in place) or a non-resident payload.
+        Some(plaintext) => Ok(Some(parse_exact(plaintext)?)),
         None => block.extract(source),
     }
 }
 
-/// Decode `PreviousNode` / `BundleAge` / `HopCount` block bodies into an
-/// [`ExtensionFields`]. Non-canonical encodings are rejected at decode
-/// (RFC 9171 §4.1), not re-emitted — canonicalisation is a configurable mutating
-/// filter. Generic over the decrypted-plaintext container so the BPSec
-/// `Zeroizing` type never needs naming here.
 fn extract_extension_block_fields<V: AsRef<[u8]>>(
     data: &[u8],
-    blocks: &HashMap<u64, block::Block>,
+    blocks: &HashMap<u64, Block>,
     decrypted_data: &HashMap<u64, V>,
-) -> Result<ExtensionFields, hardy_bpv7::Error> {
+) -> Result<ExtensionFields, Bpv7Error> {
     let mut out = ExtensionFields::default();
-
-    // Iterate `blocks` directly — no per-bundle `candidates` Vec to allocate
-    // (this runs for every bundle, and a Previous Node block is near-universal).
     for (&block_number, target_block) in blocks {
         let decrypted = decrypted_data.get(&block_number).map(AsRef::as_ref);
         match target_block.block_type {
@@ -876,8 +669,7 @@ fn extract_extension_block_fields<V: AsRef<[u8]>>(
                 out.previous_node = decode_field(target_block, data, decrypted)?;
             }
             block::Type::BundleAge => {
-                out.age = decode_field::<bundle_age::BundleAge>(target_block, data, decrypted)?
-                    .map(Into::into);
+                out.age = decode_field::<BundleAge>(target_block, data, decrypted)?.map(Into::into);
             }
             block::Type::HopCount => {
                 out.hop_count = decode_field(target_block, data, decrypted)?;
@@ -894,29 +686,33 @@ mod tests {
     use core::num::NonZeroU8;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
+    use hardy_async::channel::{self, bounded};
+    use hardy_bpv7::{
+        block::Flags,
+        builder::Builder,
+        bundle::FragmentInfo,
+        creation_timestamp::CreationTimestamp,
+        editor::{Chunk, Editor},
+    };
     #[cfg(feature = "rfc9173")]
     use hardy_bpv7::{
         bpsec::{
-            encryptor::{Context, Encryptor},
-            key::{EncAlgorithm, Key, KeySet, KeySource, Operation, Type},
+            // Aliased: the encryptor's and the signer's contexts both meet here.
+            encryptor::{Context as EncryptorContext, Encryptor},
+            key::{self, EncAlgorithm, Key, KeyAlgorithm, Operation},
+            signer::{Context as SignerContext, Signer},
         },
         hop_info::HopInfo,
     };
-    use hardy_bpv7::{builder::Builder, creation_timestamp::CreationTimestamp};
     use hex_literal::hex;
     #[cfg(feature = "rfc9173")]
     use rand::{TryRng, rngs::SysRng};
 
     use super::*;
 
-    // RFC 9172 §5.1.1 through the real ingress pipeline, with a *shared*
-    // BCB — the RFC 9173 Appendix A.4 wire vector, where one BCB (block 2)
-    // covers both the encrypted BIB (block 3) and the payload (block 1).
-    // Corrupting the BIB's ciphertext must failure-drop only the BIB: the
-    // §E cascade shrinks the shared BCB to the payload and the bundle
-    // survives. Queuing the shared BCB itself would strand the payload
-    // ciphertext (`StrandsCiphertext`), which the output doors' removal
-    // cascade refuses on every attempt.
+    // The RFC 9173 Appendix A.4 vector: one BCB (block 2) covers both the
+    // encrypted BIB (block 3) and the payload (block 1). Corrupting the BIB
+    // schedules only the BIB for the failure-drop; the shared BCB survives.
     #[cfg(feature = "rfc9173")]
     #[tokio::test]
     async fn multi_target_bcb_failure_drop_survives_ingress() {
@@ -930,8 +726,7 @@ mod tests {
              724e16e61f837488e127212b59ac91f8a86287b7d07630a122ff"
         )
         .to_vec();
-        // Flip one byte of the BIB's ciphertext: the block-3 body is the
-        // 70-byte string right after its `58 46` bytes header.
+        // The block-3 body is the 70-byte string after its `58 46` header.
         let pos = data
             .windows(2)
             .position(|w| w == hex!("5846"))
@@ -939,13 +734,11 @@ mod tests {
             + 2;
         data[pos] ^= 0x01;
 
-        // The Appendix A vector keys, raw (the JWK forms are base64url of
-        // these bytes).
-        fn keys() -> Box<dyn bpsec::key::KeySource> {
-            use bpsec::key::{EncAlgorithm, Key, KeyAlgorithm, KeySet, Operation, Type};
+        // The Appendix A keys, pinned by the vector's bytes.
+        fn keys() -> Box<dyn KeySource> {
             Box::new(KeySet::new(vec![
                 Key {
-                    key_type: Type::octet_sequence(hex!("1a2b1a2b1a2b1a2b1a2b1a2b1a2b1a2b")),
+                    key_type: key::Type::octet_sequence(hex!("1a2b1a2b1a2b1a2b1a2b1a2b1a2b1a2b")),
                     key_algorithm: Some(KeyAlgorithm::HS384),
                     enc_algorithm: None,
                     operations: Some([Operation::Verify].into_iter().collect()),
@@ -953,7 +746,9 @@ mod tests {
                     key_use: None,
                 },
                 Key {
-                    key_type: Type::octet_sequence(b"qwertyuiopasdfghqwertyuiopasdfgh".as_slice()),
+                    key_type: key::Type::octet_sequence(
+                        b"qwertyuiopasdfghqwertyuiopasdfgh".as_slice(),
+                    ),
                     key_algorithm: None,
                     enc_algorithm: Some(EncAlgorithm::A256GCM),
                     operations: Some([Operation::Decrypt].into_iter().collect()),
@@ -963,7 +758,7 @@ mod tests {
             ]))
         }
 
-        let (tx, mut rx) = hardy_async::channel::bounded(1);
+        let (tx, mut rx) = bounded(1);
         tx.send(Segment::Final(Bytes::from(data)))
             .await
             .expect("channel open");
@@ -973,13 +768,6 @@ mod tests {
             panic!("headers must verify: only the corrupt BIB target fails");
         };
         assert!(tail.is_none(), "the small bundle is fully resident");
-
-        // §5.1.1 failure-drop is *scheduled* at ingress, not applied: the
-        // bundle is stored as received and the corrupt target rides the removal
-        // set to the output doors, where the BPSec cascade runs per attempt
-        // (the shared BCB survives there, still covering the payload). A small
-        // resident bundle defers no payload BIB, so the header pass already
-        // holds the complete schedule.
         assert!(
             hv.deferred_verifiers.is_empty(),
             "a resident bundle defers no BIB"
@@ -998,15 +786,14 @@ mod tests {
         assert!(hv.bundle.blocks.contains_key(&1), "payload survives");
     }
 
-    // A peer's bundle whose Hop Count block is BCB-encrypted under a
-    // generated key: (bytes, the Hop Count's block number, the key).
+    // A peer's bundle whose Hop Count is BCB-encrypted under a generated
+    // key: the bytes, the Hop Count's block number, and the key.
     #[cfg(feature = "rfc9173")]
     fn encrypted_hop_count_bundle() -> (Bytes, u64, Key) {
-        // Immaterial key value: generated per the no-literal-keys rule.
         let mut key_bytes = vec![0u8; 32];
         SysRng.try_fill_bytes(&mut key_bytes).unwrap();
         let key = Key {
-            key_type: Type::octet_sequence(key_bytes),
+            key_type: key::Type::octet_sequence(key_bytes),
             key_algorithm: None,
             enc_algorithm: Some(EncAlgorithm::A256GCM),
             operations: Some(
@@ -1038,7 +825,7 @@ mod tests {
             Encryptor::new(&built, &data)
                 .encrypt_block(
                     hop_block,
-                    Context::AES_GCM(Default::default()),
+                    EncryptorContext::AES_GCM(Default::default()),
                     "ipn:0.2.1".parse().unwrap(),
                     &key,
                 )
@@ -1050,17 +837,15 @@ mod tests {
         (encrypted, hop_block, key)
     }
 
-    // The NoKey liveness policy through both real keyed pipelines: a
-    // BCB-encrypted Hop Count this node has no key for passes the header
-    // pass unread. Its increment is a SHOULD (RFC 9171 §4.4.3), so the node
-    // enforces no hop limit and forwards the block intact; only an unclocked
-    // Bundle Age is fatal. The one-shot validate path tolerates it too.
+    // RFC 9171 Section 4.4.3: a Hop Count's increment is a SHOULD, so an
+    // undecryptable one passes unread; only an unclocked Bundle Age is
+    // fatal.
     #[cfg(feature = "rfc9173")]
     #[tokio::test]
     async fn nokey_hop_count_passes_ingress_unread() {
         let (encrypted, hop_block, _) = encrypted_hop_count_bundle();
 
-        let (tx, mut rx) = hardy_async::channel::bounded(1);
+        let (tx, mut rx) = bounded(1);
         tx.send(Segment::Final(encrypted.clone()))
             .await
             .expect("channel open");
@@ -1084,7 +869,6 @@ mod tests {
             Ok(())
         ));
 
-        // BundleAge is liveness-critical only on an unclocked node.
         let age_fact = [(9, block::Type::BundleAge)];
         assert!(matches!(
             reject_undecryptable_liveness(&age_fact, true),
@@ -1092,34 +876,19 @@ mod tests {
         ));
         assert!(matches!(
             reject_undecryptable_liveness(&age_fact, false),
-            Err(hardy_bpv7::Error::InvalidBPSec(bpsec::Error::NoKey))
+            Err(Bpv7Error::InvalidBPSec(bpsec::Error::NoKey))
         ));
     }
 
-    // A keyed verification failure keeps the facts the §A classification
-    // established: an unrecognised block flagged `report_on_failure` still
-    // demands its reception report (RFC 9171 §5.6 Step 4) when a BIB over
-    // another block fails integrity, and the deletion cites the failed
-    // security operation.
+    // RFC 9171 Section 5.6 Step 4: a block's `report_on_failure` demand
+    // survives a keyed failure on another block.
     #[cfg(feature = "rfc9173")]
     #[tokio::test]
     async fn a_keyed_failure_keeps_the_block_facts() {
-        use hardy_bpv7::{
-            bpsec::{
-                key::{Key, KeyAlgorithm, KeySet, Operation, Type},
-                signer::{Context, Signer},
-            },
-            builder::Builder,
-            creation_timestamp::CreationTimestamp,
-        };
-        use rand::{TryRng, rngs::SysRng};
-
-        // Immaterial key value: generated, and bound once for the signer and
-        // the verifying key source.
         let mut k = vec![0u8; 32];
         SysRng.try_fill_bytes(&mut k).unwrap();
         let key = Key {
-            key_type: Type::octet_sequence(k),
+            key_type: key::Type::octet_sequence(k),
             key_algorithm: Some(KeyAlgorithm::HS256),
             enc_algorithm: None,
             operations: Some([Operation::Sign, Operation::Verify].into_iter().collect()),
@@ -1127,15 +896,13 @@ mod tests {
             key_use: None,
         };
 
-        // Block type 777 is signed and carries no flags; block type 999 asks
-        // for a report on failure.
         let (_, data) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
             .add_extension_block(block::Type::Unrecognised(777))
             .unwrap()
             .build(b"signed".as_slice().into())
             .add_extension_block(block::Type::Unrecognised(999))
             .unwrap()
-            .with_flags(block::Flags {
+            .with_flags(Flags {
                 report_on_failure: true,
                 ..Default::default()
             })
@@ -1154,7 +921,7 @@ mod tests {
         let signed = Signer::new(&built.bundle, &built.data)
             .sign_block(
                 signed_block,
-                Context::HMAC_SHA2(Default::default()),
+                SignerContext::HMAC_SHA2(Default::default()),
                 "ipn:1.2".parse().unwrap(),
                 &key,
             )
@@ -1163,7 +930,6 @@ mod tests {
             .rebuild()
             .expect("rebuild the signed bundle");
 
-        // Flip the signed block's first data byte.
         let at = parse::parse(Bytes::copy_from_slice(&signed))
             .unwrap()
             .bundle
@@ -1175,11 +941,11 @@ mod tests {
         let mut tampered = signed.to_vec();
         tampered[at] ^= 0xFF;
 
-        let (tx, mut rx) = hardy_async::channel::bounded(1);
+        let (tx, mut rx) = bounded(1);
         tx.send(Segment::Final(Bytes::from(tampered)))
             .await
             .expect("channel open");
-        let keys = move |_: &Bpv7Bundle, _: &[u8]| -> Box<dyn bpsec::key::KeySource> {
+        let keys = move |_: &Bpv7Bundle, _: &[u8]| -> Box<dyn KeySource> {
             Box::new(KeySet::new(vec![key]))
         };
         let Err(HeaderFailure::Invalid {
@@ -1196,9 +962,8 @@ mod tests {
         assert_eq!(reason, ReasonCode::FailedSecurityOperation);
     }
 
-    // RFC 9172 §5.1.1 for a Hop Count whose ciphertext fails authentication:
-    // not liveness-critical, so the header pass schedules it for removal with
-    // its security blocks, and the bundle survives, reporting the drop.
+    // RFC 9172 Section 5.1.1: a Hop Count whose ciphertext fails
+    // authentication is scheduled for removal and the bundle survives.
     #[cfg(feature = "rfc9173")]
     #[tokio::test]
     async fn corrupt_hop_count_is_scheduled_for_removal() {
@@ -1208,12 +973,11 @@ mod tests {
 
         let (encrypted, hop_block, key) = encrypted_hop_count_bundle();
         let target = parse::parse(encrypted.clone()).unwrap().bundle.blocks[&hop_block].clone();
-        // Flip the last ciphertext byte: the GCM check fails.
         let last = usize::try_from(target.payload_range().end).unwrap() - 1;
         let mut data = encrypted.to_vec();
         data[last] ^= 0x01;
 
-        let (tx, mut rx) = hardy_async::channel::bounded(1);
+        let (tx, mut rx) = bounded(1);
         tx.send(Segment::Final(Bytes::from(data)))
             .await
             .expect("channel open");
@@ -1229,9 +993,8 @@ mod tests {
 
     #[test]
     fn reception_report_precedence() {
-        let mut c = checks::Classification::default();
+        let mut c = Classification::default();
         assert_eq!(reception_report_for(&c, false), ReceptionReport::Requested);
-        // A failure-drop alone reports, but is not block-demanded.
         assert_eq!(
             reception_report_for(&c, true),
             ReceptionReport::FailureDropped
@@ -1246,8 +1009,6 @@ mod tests {
             reception_report_for(&c, false),
             ReceptionReport::Demanded(ReasonCode::UnknownSecurityOperation)
         );
-        // The failure-drop outranks in the reason slot without erasing the
-        // block's demand.
         assert_eq!(
             reception_report_for(&c, true),
             ReceptionReport::Demanded(ReasonCode::FailedSecurityOperation)
@@ -1257,7 +1018,7 @@ mod tests {
     #[test]
     fn security_errors_map_to_rfc9172_reasons() {
         assert_eq!(
-            status_report_reason_for(&hardy_bpv7::Error::Unsupported(2)),
+            status_report_reason_for(&Bpv7Error::Unsupported(2)),
             ReasonCode::BlockUnsupported
         );
         assert_eq!(
@@ -1282,8 +1043,6 @@ mod tests {
         );
     }
 
-    // A small bundle the header pass completes from one segment, with the
-    // structural bundle its id is read from.
     fn small_bundle() -> (Bpv7Bundle, Bytes) {
         let (bundle, data) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
             .with_payload(b"complete at head".as_slice().into())
@@ -1292,24 +1051,21 @@ mod tests {
         (bundle, Bytes::from(data))
     }
 
-    // A stream carrying `segments`, whose producer has gone away once they
-    // are drained.
-    async fn stream_of(segments: Vec<Segment>) -> hardy_async::channel::Receiver<Segment> {
-        let (tx, rx) = hardy_async::channel::bounded(segments.len());
+    // A stream whose producer has gone away once `segments` are drained.
+    async fn stream_of(segments: Vec<Segment>) -> channel::Receiver<Segment> {
+        let (tx, rx) = bounded(segments.len());
         for segment in segments {
             tx.send(segment).await.expect("channel open");
         }
         rx
     }
 
-    // A bundle with no BCB or BIB never consults the key provider: the
-    // header pass needs no keys for it.
     #[tokio::test]
     async fn header_pass_skips_keys_without_bpsec() {
         let calls = AtomicUsize::new(0);
-        let provider = |_: &Bpv7Bundle, _: &[u8]| -> Box<dyn bpsec::key::KeySource> {
+        let provider = |_: &Bpv7Bundle, _: &[u8]| -> Box<dyn KeySource> {
             calls.fetch_add(1, Ordering::Relaxed);
-            Box::new(bpsec::key::KeySet::EMPTY)
+            Box::new(KeySet::EMPTY)
         };
         let (_, data) = small_bundle();
         let mut rx = stream_of(vec![Segment::Final(data)]).await;
@@ -1319,8 +1075,6 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 
-    // A bundle complete on a non-final segment commits once `Final` follows,
-    // past any empty `Next` padding.
     #[tokio::test]
     async fn complete_at_head_commits_at_final() {
         let (_, data) = small_bundle();
@@ -1339,9 +1093,6 @@ mod tests {
         assert!(tail.is_none(), "nothing is left to drain");
     }
 
-    // A producer that goes away after a complete bundle but before `Final`
-    // has abandoned the transfer: cancelled, so the CLA refuses it and
-    // withholds its acknowledgement.
     #[tokio::test]
     async fn complete_at_head_without_final_is_cancelled() {
         let (_, data) = small_bundle();
@@ -1353,9 +1104,6 @@ mod tests {
         ));
     }
 
-    // Bytes after a complete bundle are trailing data: the bundle is
-    // dropped and reported, as the payload drain treats bytes past the
-    // outer break.
     #[tokio::test]
     async fn bytes_after_a_complete_bundle_are_invalid() {
         let (bundle, data) = small_bundle();
@@ -1380,12 +1128,12 @@ mod tests {
     }
 
     // A small bundle carrying an unrecognised block flagged
-    // `report_on_failure`: a reception report it demands (§5.6 Step 4).
+    // `report_on_failure` (RFC 9171 Section 5.6 Step 4).
     fn report_flagged_bundle() -> Bytes {
         let (_, data) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
             .add_extension_block(block::Type::Unrecognised(999))
             .unwrap()
-            .with_flags(block::Flags {
+            .with_flags(Flags {
                 report_on_failure: true,
                 ..Default::default()
             })
@@ -1396,8 +1144,6 @@ mod tests {
         Bytes::from(data)
     }
 
-    // Trailing bytes reject the bundle before any keyed verification runs,
-    // yet the report keeps the facts the bundle's own blocks establish.
     #[tokio::test]
     async fn bytes_after_a_complete_bundle_keep_the_block_facts() {
         let mut rx = stream_of(vec![
@@ -1420,14 +1166,10 @@ mod tests {
         assert_eq!(reason, ReasonCode::BlockUnintelligible);
     }
 
-    // A `Final` that ends the stream inside the payload block: the bundle is
-    // reported from its parsed headers, with the facts its blocks establish,
-    // as unintelligible.
     #[tokio::test]
     async fn a_short_final_is_reported_with_the_block_facts() {
         let data = report_flagged_bundle();
-        // Short by four bytes: inside the CRC value, as the payload's CRC-32
-        // trailer is `44 c0 c1 c2 c3 FF`.
+        // Four bytes short: inside the payload's CRC-32 trailer.
         let mut rx = stream_of(vec![Segment::Final(data.slice(..data.len() - 4))]).await;
 
         let Err(HeaderFailure::Invalid {
@@ -1444,8 +1186,8 @@ mod tests {
         assert_eq!(reason, ReasonCode::BlockUnintelligible);
     }
 
-    // A bundle whose 1000-byte payload counts up from 0, for the peek tests,
-    // with the offset its payload's data starts at.
+    // A bundle whose 1000-byte payload counts up from 0, and the offset its
+    // payload's data starts at.
     fn peek_bundle() -> (Bytes, usize) {
         let payload: Vec<u8> = (0..1000_u32).map(|i| i as u8).collect();
         let (bundle, data) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
@@ -1456,8 +1198,8 @@ mod tests {
         (Bytes::from(data), start)
     }
 
-    // `data` as a first segment ending where the payload's data starts, then
-    // `size`-byte segments, the last of them `Final`.
+    // `data` as a first segment ending where the payload's data starts,
+    // then `size`-byte segments, the last of them `Final`.
     fn segmented(data: &Bytes, start: usize, size: usize) -> Vec<Segment> {
         let mut segments = vec![Segment::Next(data.slice(..start))];
         let mut at = start;
@@ -1472,8 +1214,8 @@ mod tests {
         segments
     }
 
-    // `segments` with the bytes of its `Final` moved to a `Next`, closed by an
-    // empty `Final`.
+    // `segments` with the bytes of its `Final` moved to a `Next`, closed by
+    // an empty `Final`.
     fn final_apart(mut segments: Vec<Segment>) -> Vec<Segment> {
         let Some(Segment::Final(last)) = segments.pop() else {
             unreachable!("segmented ends in a Final");
@@ -1484,7 +1226,7 @@ mod tests {
     }
 
     // The segments a header pass left for the drain.
-    async fn left(rx: &mut hardy_async::channel::Receiver<Segment>) -> usize {
+    async fn left(rx: &mut channel::Receiver<Segment>) -> usize {
         let mut n = 0;
         while rx.recv().await.is_ok() {
             n += 1;
@@ -1492,8 +1234,6 @@ mod tests {
         n
     }
 
-    // A declared peek pulls segments until the payload's first `peek` bytes
-    // are resident, and no further: the rest is the drain's.
     #[tokio::test]
     async fn the_header_pass_holds_the_payload_peek() {
         let (data, start) = peek_bundle();
@@ -1512,8 +1252,6 @@ mod tests {
             data[..start + 200],
             "the held bytes are the bundle's"
         );
-        // Pulled: the header segment and the two body segments the peek
-        // needs.
         assert_eq!(
             left(&mut rx).await,
             count - 3,
@@ -1521,7 +1259,6 @@ mod tests {
         );
     }
 
-    // With no peek the header pass stops at the payload block's header.
     #[tokio::test]
     async fn no_peek_pulls_nothing_past_the_payload_header() {
         let (data, start) = peek_bundle();
@@ -1538,9 +1275,6 @@ mod tests {
         assert_eq!(left(&mut rx).await, count - 1);
     }
 
-    // A peek covering the whole payload holds its body and stops there: the
-    // trailer is the drain's. The 1000-byte body is ten 100-byte segments, so
-    // the last one held ends exactly at the body's end.
     #[tokio::test]
     async fn a_peek_covering_the_payload_holds_its_body() {
         let (data, start) = peek_bundle();
@@ -1554,11 +1288,6 @@ mod tests {
         assert_eq!(headers[..], data[..start + 1000], "the body is resident");
     }
 
-    // A segment that completes the peek and the bundle with it leaves the
-    // whole bundle resident: the tail completes, and the bundle commits on
-    // the stream's `Final`, as one that arrived whole does — whether the
-    // completing segment is the `Final` itself or a `Next` an empty `Final`
-    // follows.
     #[tokio::test]
     async fn a_peek_completing_the_bundle_holds_it_whole() {
         let (data, start) = peek_bundle();
@@ -1586,8 +1315,6 @@ mod tests {
         }
     }
 
-    // A peeked bundle complete before `Final` whose producer goes away has
-    // abandoned the transfer.
     #[tokio::test]
     async fn a_peek_completing_the_bundle_still_waits_for_final() {
         let (data, start) = peek_bundle();
@@ -1603,23 +1330,13 @@ mod tests {
         ));
     }
 
-    // A payload a BCB covers has no peek, so the header pass holds nothing
-    // for it, however large the declared peek.
     #[cfg(feature = "rfc9173")]
     #[tokio::test]
     async fn a_bcb_covered_payload_holds_no_peek() {
-        use hardy_bpv7::bpsec::{
-            encryptor::{Context, Encryptor},
-            key::{EncAlgorithm, Key, Operation, Type},
-        };
-        use rand::{TryRng, rngs::SysRng};
-
-        // Immaterial key value: the pass runs with `no_keys`, so the key
-        // only has to encrypt; generated per the no-literal-keys rule.
         let mut key_bytes = vec![0u8; 32];
         SysRng.try_fill_bytes(&mut key_bytes).unwrap();
         let key = Key {
-            key_type: Type::octet_sequence(key_bytes),
+            key_type: key::Type::octet_sequence(key_bytes),
             key_algorithm: None,
             enc_algorithm: Some(EncAlgorithm::A256GCM),
             operations: Some([Operation::Encrypt].into_iter().collect()),
@@ -1634,7 +1351,7 @@ mod tests {
             Encryptor::new(&built, &data)
                 .encrypt_block(
                     1,
-                    Context::AES_GCM(Default::default()),
+                    EncryptorContext::AES_GCM(Default::default()),
                     "ipn:1.2".parse().unwrap(),
                     &key,
                 )
@@ -1666,11 +1383,6 @@ mod tests {
     // `data` rebuilt as a fragment whose payload starts at `offset` of a
     // 4000-byte ADU.
     fn as_fragment(data: &Bytes, offset: u64) -> Bytes {
-        use hardy_bpv7::{
-            bundle::FragmentInfo,
-            editor::{Chunk, Editor},
-        };
-
         let parsed = parse::parse(data.clone()).unwrap();
         let chunks = Editor::new(&parsed.bundle, data)
             .with_fragment_info(Some(FragmentInfo {
@@ -1684,9 +1396,6 @@ mod tests {
         Bytes::from(Chunk::flatten(chunks, data).into_vec())
     }
 
-    // A fragment past the payload's start has no peek, so the header pass
-    // holds nothing for it; the first fragment's bytes are the payload's
-    // prefix and are held.
     #[tokio::test]
     async fn only_a_first_fragment_holds_the_peek() {
         let (data, _) = peek_bundle();
@@ -1711,8 +1420,6 @@ mod tests {
         }
     }
 
-    // A `Final` inside the peek, the payload short, is reported as a short
-    // `Final` after the header pass is.
     #[tokio::test]
     async fn a_final_inside_the_peek_is_reported() {
         let (data, start) = peek_bundle();
@@ -1729,9 +1436,6 @@ mod tests {
         assert_eq!(reason, ReasonCode::BlockUnintelligible);
     }
 
-    // A trailer the tail rejects while the peek is held is reported at once,
-    // before the stream's `Final`: a payload byte flipped fails the CRC when
-    // the segment completing the body brings the trailer too.
     #[tokio::test]
     async fn a_crc_mismatch_inside_the_peek_is_reported() {
         let (data, start) = peek_bundle();
@@ -1751,8 +1455,6 @@ mod tests {
         assert_eq!(left(&mut rx).await, 1, "the empty `Final` is left unpulled");
     }
 
-    // A bundle declaring more than the size bound is refused before the
-    // peek pulls a byte of its payload.
     #[tokio::test]
     async fn an_oversize_declaration_refuses_before_the_peek() {
         let (data, start) = peek_bundle();
@@ -1772,8 +1474,6 @@ mod tests {
         );
     }
 
-    // A producer that goes away while the peek is held has abandoned the
-    // transfer.
     #[tokio::test]
     async fn a_stream_cancelled_inside_the_peek_is_cancelled() {
         let (data, start) = peek_bundle();
@@ -1789,16 +1489,12 @@ mod tests {
         ));
     }
 
-    // The size bound applies to the declared whole-bundle size the moment
-    // the header chain parses, carried in u64: a payload head declaring
-    // 8 GiB refuses with the full declaration, from the head alone, before
-    // a payload byte arrives.
+    // A payload head declaring 8 GiB refuses from the head alone, with the
+    // full declaration carried in u64.
     #[tokio::test]
     async fn a_declaration_beyond_32_bits_refuses_at_the_header_pass() {
         let (data, start) = peek_bundle();
 
-        // Swap the payload's 1000-byte definite head for an 8 GiB one, and
-        // send nothing past it.
         assert_eq!(data[start - 3..start], hex!("59 03 E8"));
         let mut head = data[..start - 3].to_vec();
         head.extend_from_slice(&hex!("5B 00 00 00 02 00 00 00 00"));
@@ -1809,8 +1505,8 @@ mod tests {
         else {
             panic!("an over-declared bundle must refuse");
         };
-        // The bundle as built, less its 1000 payload bytes, with the head
-        // six bytes longer, plus the 8 GiB declared.
+        // The bundle as built, less its 1000 payload bytes, with the head six
+        // bytes longer, plus the 8 GiB declared.
         let declared = u64::try_from(data.len() - 1000 + 6).unwrap() + (8 << 30);
         assert_eq!(size, declared, "the declared wire size is reported");
         assert!(size > u64::from(u32::MAX));

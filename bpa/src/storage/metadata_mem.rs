@@ -1,4 +1,4 @@
-use core::num::NonZeroUsize;
+use core::{fmt, mem::take, num::NonZeroUsize};
 
 use hardy_async::{async_trait, sync::Mutex};
 use hardy_bpv7::{bundle::Id, eid::Eid};
@@ -12,19 +12,16 @@ use crate::{
     stream::Sender,
 };
 
-// Default maximum number of entries (live bundles plus tombstones) held
-// before the store evicts old entries to make room.
 const DEFAULT_MAX_BUNDLES: NonZeroUsize = NonZeroUsize::new(1_048_576).unwrap();
 
-// A watermark transition detected under the lock, logged after release.
+// Detected under the lock, logged after it is released.
 enum Edge {
     Enter { live: usize },
     Exit { live: usize, evicted_live: u64 },
 }
 
-// A live bundle, or a tombstone remembering a deletion (and the deleted
-// bundle's expiry time) so duplicates are refused for as long as one could
-// still legitimately arrive.
+// A tombstone keeps the deleted bundle's expiry so duplicates are refused
+// for as long as one could still arrive.
 enum Entry {
     Live(Box<Bundle>),
     Tombstone(OffsetDateTime),
@@ -48,21 +45,12 @@ struct Inner {
 }
 
 impl Inner {
-    // Insert or replace `value` under `key`, maintaining the live/tombstone
-    // counts and eviction metrics. Fresh entries land at the MRU end, so a
-    // just-written tombstone shields against a burst of duplicates of the
-    // deleted bundle. Only a tombstone whose bundle has already expired is
-    // demoted to the LRU tail, making expired tombstones the preferred
-    // capacity-eviction victims: a late duplicate of an expired bundle is
-    // itself expired and is refused by the ingress expiry check, so an
-    // expired tombstone guards nothing. The expiry test happens once, at
-    // write time; a tombstone that outlives its bundle's expiry in place
-    // simply ages out of the LRU normally.
+    // An expired tombstone is demoted to the LRU tail, as a late duplicate
+    // of an expired bundle is refused by the ingress expiry check anyway; a
+    // fresh one lands at the MRU end to shield a burst of duplicates.
     fn upsert(&mut self, key: Id, value: Entry) {
-        // Expiry wins: a live entry never replaces a tombstone. Without this,
-        // an unconditional metadata write racing a deletion (a transfer
-        // outcome or a rewrite against the reaper) re-installs the deleted
-        // bundle.
+        // A live entry never replaces a tombstone: an unconditional write
+        // racing a deletion would re-install the deleted bundle.
         if matches!(&value, Entry::Live(_))
             && matches!(self.entries.peek(&key), Some(Entry::Tombstone(_)))
         {
@@ -86,9 +74,7 @@ impl Inner {
                 Entry::Tombstone(_) => self.tombstones -= 1,
             },
             Some((_, evicted)) => match evicted {
-                // With no background sweep, expired bundles linger until
-                // evicted or reaped; discarding one is housekeeping, not
-                // data loss, so it stays out of the episode accounting.
+                // Discarding an expired bundle is housekeeping, not data loss.
                 Entry::Live(bundle) if bundle.has_expired() => {
                     self.live -= 1;
                     metrics::counter!("bpa.mem_metadata.evictions", "kind" => "expired")
@@ -116,9 +102,6 @@ impl Inner {
         metrics::gauge!("bpa.mem_metadata.tombstones").set(self.tombstones as f64);
     }
 
-    // Edge-triggered watermark detection with hysteresis: fires once when
-    // the live count crosses `high`, and once when it falls back below
-    // `low`, however many mutations happen in between.
     fn check_watermark(&mut self, high: usize, low: usize) -> Option<Edge> {
         if !self.near_capacity && self.live >= high {
             self.near_capacity = true;
@@ -127,7 +110,7 @@ impl Inner {
             self.near_capacity = false;
             Some(Edge::Exit {
                 live: self.live,
-                evicted_live: core::mem::take(&mut self.evicted_live),
+                evicted_live: take(&mut self.evicted_live),
             })
         } else {
             None
@@ -135,18 +118,11 @@ impl Inner {
     }
 }
 
-/// An in-memory [`MetadataStorage`] implementation backed by a bounded LRU cache.
+/// An in-memory [`MetadataStorage`] backed by a bounded LRU cache.
 ///
-/// Contents are not persisted: all metadata is lost on restart. Deletions
-/// are remembered as tombstones so duplicates of a deleted bundle are
-/// refused for as long as one could still legitimately arrive. When the
-/// cache is full, entries are evicted in least-recently-used order, except
-/// that a tombstone whose bundle has already expired is demoted to the LRU
-/// tail at write time and so is consumed first — it guards nothing, since a
-/// late duplicate of an expired bundle is itself expired and is refused by
-/// the ingress expiry check. A single `info!` line is emitted when the live
-/// bundle count crosses 95% of capacity, and another when it falls back
-/// below 90%, so sustained pressure does not flood the log.
+/// Nothing is persisted. Deletions are remembered as tombstones so
+/// duplicates of a deleted bundle are refused for as long as one could
+/// still arrive.
 pub struct MetadataMemStorage {
     inner: Mutex<Inner>,
     max_bundles: NonZeroUsize,
@@ -154,9 +130,20 @@ pub struct MetadataMemStorage {
     low_watermark: usize,
 }
 
+impl fmt::Debug for MetadataMemStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let inner = self.inner.lock();
+        f.debug_struct("MetadataMemStorage")
+            .field("max_bundles", &self.max_bundles)
+            .field("live", &inner.live)
+            .field("tombstones", &inner.tombstones)
+            .finish_non_exhaustive()
+    }
+}
+
 impl MetadataMemStorage {
-    /// Creates a store holding at most `max_bundles` entries (live bundles
-    /// plus tombstones); `None` applies the store's own default.
+    /// `max_bundles` counts live bundles and tombstones together. `None`
+    /// applies the store's own default.
     pub fn new(max_bundles: Option<NonZeroUsize>) -> Self {
         let max_bundles = max_bundles.unwrap_or(DEFAULT_MAX_BUNDLES);
         warn!(
@@ -229,8 +216,8 @@ impl MetadataStorage for MetadataMemStorage {
         let key = bundle.id().clone();
         let edge = {
             let mut inner = self.inner.lock();
-            // contains() leaves the LRU order untouched: a duplicate lookup
-            // must not promote an existing tombstone off the LRU tail.
+            // `contains` leaves the LRU order untouched, so a duplicate does
+            // not promote a tombstone off the tail.
             if inner.entries.contains(&key) {
                 return Ok(false);
             }
@@ -248,8 +235,7 @@ impl MetadataStorage for MetadataMemStorage {
         status: &BundleStatus,
     ) -> Result<bool> {
         let mut inner = self.inner.lock();
-        // peek_mut leaves the LRU order untouched on a miss, so a lost swap
-        // does not promote a tombstone off the LRU tail
+        // `peek_mut` leaves the LRU order untouched on a miss.
         let swapped = match inner.entries.peek_mut(bundle_id) {
             Some(Entry::Live(bundle)) if bundle.status == *expected => {
                 bundle.status = status.clone();
@@ -266,7 +252,7 @@ impl MetadataStorage for MetadataMemStorage {
     async fn tombstone_if(&self, bundle_id: &Id, expected: &BundleStatus) -> Result<bool> {
         let edge = {
             let mut inner = self.inner.lock();
-            // peek() leaves the LRU order untouched on a miss
+            // `peek` leaves the LRU order untouched on a miss.
             let expiry = match inner.entries.peek(bundle_id) {
                 Some(Entry::Live(bundle)) if bundle.status == *expected => bundle.expiry(),
                 _ => return Ok(false),
@@ -281,11 +267,8 @@ impl MetadataStorage for MetadataMemStorage {
     async fn tombstone(&self, bundle_id: &Id) -> Result<()> {
         let edge = {
             let mut inner = self.inner.lock();
-            // An id that is already gone (evicted under pressure) is not
-            // re-recorded: pushing its tombstone into a full cache can
-            // evict a live bundle, and the dedup protection for the deleted
-            // bundle was already forfeited when its entry was evicted.
-            // peek() leaves the LRU order untouched.
+            // A tombstone for an id already evicted would evict a live bundle
+            // from a full cache, and the protection it gave is already gone.
             let expiry = match inner.entries.peek(bundle_id) {
                 None => return Ok(()),
                 Some(Entry::Live(bundle)) => bundle.expiry(),
@@ -299,7 +282,6 @@ impl MetadataStorage for MetadataMemStorage {
     }
 
     async fn start_recovery(&self) -> Result<()> {
-        // No-op for in-memory store
         Ok(())
     }
 
@@ -453,7 +435,7 @@ impl MetadataStorage for MetadataMemStorage {
     async fn poll_pending(
         &self,
         stream: &dyn Sender<Bundle>,
-        state: &BundleStatus,
+        status: &BundleStatus,
         limit: usize,
     ) -> Result<()> {
         let mut entries: Vec<Bundle> = self
@@ -464,7 +446,7 @@ impl MetadataStorage for MetadataMemStorage {
             .filter_map(|(_, v)| v.live())
             // Queue-identity match: a ForwardPending record carries its own
             // per-bundle adjacency, which the caller's key cannot name.
-            .filter(|v| v.status.same_queue(state))
+            .filter(|v| v.status.same_queue(status))
             .cloned()
             .collect();
 
@@ -492,8 +474,10 @@ mod tests {
         test_bundle(&format!("ipn:0.{n}.1"), "ipn:0.99.1")
     }
 
-    // A full cache must evict an expired tombstone in preference to a live
-    // bundle, even though the tombstone was written most recently.
+    fn make_expired_bundle(n: u32) -> Bundle {
+        test_expired_bundle(&format!("ipn:0.{n}.1"), "ipn:0.99.1")
+    }
+
     #[tokio::test]
     async fn expired_tombstone_evicted_before_live() {
         let storage = small(3);
@@ -508,20 +492,14 @@ mod tests {
         assert!(storage.insert(&b).await.unwrap());
         assert!(storage.insert(&c).await.unwrap());
 
-        // a has already expired, so its tombstone is demoted at write time
         storage.tombstone(a.id()).await.unwrap();
 
-        // The cache is full: inserting d must evict a's expired tombstone,
-        // not the least-recently-used live bundle (b).
         assert!(storage.insert(&d).await.unwrap());
         assert!(storage.get(b.id()).await.unwrap().is_some());
         assert!(storage.get(c.id()).await.unwrap().is_some());
         assert!(storage.get(d.id()).await.unwrap().is_some());
     }
 
-    // An unexpired tombstone is live dedup state: it enters at the MRU end,
-    // outlives less recently touched live entries, and keeps refusing a
-    // burst of duplicates of the deleted bundle.
     #[tokio::test]
     async fn fresh_tombstone_shields_duplicates_over_live() {
         let storage = small(3);
@@ -536,20 +514,15 @@ mod tests {
         assert!(storage.insert(&b).await.unwrap());
         assert!(storage.insert(&c).await.unwrap());
 
-        // a has not expired: its tombstone lands at the MRU end
         storage.tombstone(a.id()).await.unwrap();
 
-        // Inserting d evicts the LRU live bundle (b), not the fresh tombstone
         assert!(storage.insert(&d).await.unwrap());
         assert!(storage.get(b.id()).await.unwrap().is_none());
         assert!(storage.get(c.id()).await.unwrap().is_some());
 
-        // The tombstone still refuses a duplicate of a
         assert!(!storage.insert(&a).await.unwrap());
     }
 
-    // With nothing tombstoned, capacity eviction takes the
-    // least-recently-used live bundle.
     #[tokio::test]
     async fn oldest_live_evicted_when_no_tombstones() {
         let storage = small(2);
@@ -564,8 +537,6 @@ mod tests {
         assert!(storage.get(c.id()).await.unwrap().is_some());
     }
 
-    // A duplicate of a tombstoned bundle is refused, and the refusal must
-    // not promote an expired tombstone off the LRU tail.
     #[tokio::test]
     async fn reinsert_of_tombstoned_id_refused_without_promotion() {
         let storage = small(3);
@@ -583,16 +554,12 @@ mod tests {
         storage.tombstone(a.id()).await.unwrap();
         assert!(!storage.insert(&a).await.unwrap());
 
-        // The expired tombstone must still be the next eviction victim.
         assert!(storage.insert(&d).await.unwrap());
         assert!(storage.get(b.id()).await.unwrap().is_some());
 
-        // The tombstone is gone with it, so a duplicate of a is accepted again.
         assert!(storage.insert(&a).await.unwrap());
     }
 
-    // Tombstoning an id that has already been evicted must not push a
-    // tombstone into the full cache and evict a live bundle with it.
     #[tokio::test]
     async fn tombstone_of_absent_id_does_not_evict_live() {
         let storage = small(2);
@@ -600,25 +567,16 @@ mod tests {
 
         assert!(storage.insert(&a).await.unwrap());
         assert!(storage.insert(&b).await.unwrap());
-        // The cache is full with no tombstones: inserting c evicts a
         assert!(storage.insert(&c).await.unwrap());
         assert!(storage.get(a.id()).await.unwrap().is_none());
 
         storage.tombstone(a.id()).await.unwrap();
 
-        // Both live bundles survive; the deletion went unrecorded, so a
-        // duplicate of a is accepted again.
         assert!(storage.get(b.id()).await.unwrap().is_some());
         assert!(storage.get(c.id()).await.unwrap().is_some());
         assert!(storage.insert(&a).await.unwrap());
     }
 
-    fn make_expired_bundle(n: u32) -> Bundle {
-        test_expired_bundle(&format!("ipn:0.{n}.1"), "ipn:0.99.1")
-    }
-
-    // Evicting a bundle that has already expired is housekeeping, not data
-    // loss: it must not count towards the episode's evicted-live tally.
     #[tokio::test]
     async fn expired_eviction_is_not_data_loss() {
         let storage = small(2);
@@ -632,20 +590,16 @@ mod tests {
         assert!(storage.insert(&a).await.unwrap());
         assert!(storage.insert(&b).await.unwrap());
 
-        // Evicts a, which is already expired
         assert!(storage.insert(&c).await.unwrap());
         assert_eq!(storage.evicted_live(), 0);
 
-        // Evicts b, which is live and unexpired
         assert!(storage.insert(&d).await.unwrap());
         assert_eq!(storage.evicted_live(), 1);
     }
 
-    // The episode is entered once at the high watermark and left once below
-    // the low watermark; the band between the two does not flap.
     #[tokio::test]
     async fn watermark_edges_are_hysteretic() {
-        // max 20: high watermark = 19 live, low watermark = 18 live
+        // The high watermark is 19 live bundles and the low one 18.
         let storage = small(20);
         let bundles: Vec<Bundle> = (1..=19).map(make_bundle).collect();
 
@@ -656,18 +610,13 @@ mod tests {
         storage.insert(&bundles[18]).await.unwrap();
         assert!(storage.near_capacity(), "19 of 20 live crosses 95%");
 
-        // 18 live == low watermark: still inside the hysteresis band
         storage.tombstone(bundles[0].id()).await.unwrap();
         assert!(storage.near_capacity());
 
-        // 17 live < 18 exits the episode
         storage.tombstone(bundles[1].id()).await.unwrap();
         assert!(!storage.near_capacity());
     }
 
-    // A status swap applies only when the current status matches the caller's
-    // expectation, and never against a tombstone: the arbiter for outcome
-    // resolution racing the peer sweeps and the expiry reaper.
     #[tokio::test]
     async fn swap_status_is_conditional() {
         let storage = MetadataMemStorage::new(None);
@@ -675,7 +624,6 @@ mod tests {
         bundle.status = BundleStatus::ForwardAckPending { peer: 7 };
         assert!(storage.insert(&bundle).await.unwrap());
 
-        // Wrong expectation: no swap
         assert!(
             !storage
                 .swap_status(
@@ -687,7 +635,6 @@ mod tests {
                 .unwrap()
         );
 
-        // Matching expectation: swap applies
         assert!(
             storage
                 .swap_status(
@@ -703,7 +650,6 @@ mod tests {
             BundleStatus::Dispatching
         );
 
-        // A duplicate resolution loses
         assert!(
             !storage
                 .swap_status(
@@ -715,7 +661,6 @@ mod tests {
                 .unwrap()
         );
 
-        // A deleted bundle swaps nothing
         storage.tombstone(bundle.id()).await.unwrap();
         assert!(
             !storage
@@ -729,9 +674,6 @@ mod tests {
         );
     }
 
-    // A conditional tombstone applies only when the current status matches
-    // the caller's expectation: the arbiter for resolutions whose action is
-    // the deletion itself.
     #[tokio::test]
     async fn tombstone_if_is_conditional() {
         let storage = MetadataMemStorage::new(None);
@@ -739,7 +681,6 @@ mod tests {
         bundle.status = BundleStatus::ForwardAckPending { peer: 7 };
         assert!(storage.insert(&bundle).await.unwrap());
 
-        // Wrong expectation: not tombstoned
         assert!(
             !storage
                 .tombstone_if(bundle.id(), &BundleStatus::Waiting)
@@ -748,7 +689,6 @@ mod tests {
         );
         assert!(storage.get(bundle.id()).await.unwrap().is_some());
 
-        // Matching expectation: tombstoned
         assert!(
             storage
                 .tombstone_if(bundle.id(), &BundleStatus::ForwardAckPending { peer: 7 },)
@@ -757,7 +697,6 @@ mod tests {
         );
         assert!(storage.get(bundle.id()).await.unwrap().is_none());
 
-        // A duplicate resolution loses
         assert!(
             !storage
                 .tombstone_if(bundle.id(), &BundleStatus::ForwardAckPending { peer: 7 },)
@@ -766,8 +705,6 @@ mod tests {
         );
     }
 
-    // Expiry wins: an unconditional metadata write arriving after deletion
-    // must not resurrect the bundle over its tombstone.
     #[tokio::test]
     async fn tombstone_is_never_downgraded() {
         let storage = MetadataMemStorage::new(None);

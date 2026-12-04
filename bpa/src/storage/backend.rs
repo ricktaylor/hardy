@@ -8,26 +8,29 @@
 //! `use hardy_bpa::storage::{MetadataStorage, BundleStorage}` or
 //! `use hardy_bpa::storage::backend::*`.
 
+use alloc::sync::Arc;
+use core::error;
+
 use hardy_async::async_trait;
 use hardy_bpv7::{bundle::Id, eid::Eid};
 use time::OffsetDateTime;
 
 use crate::{
-    Arc, Bytes,
+    Bytes,
     bundle::{Bundle, BundleMetadata, BundleStatus},
     stream::Sender,
 };
 
-/// Boxed error type used by storage trait methods.
-pub type Error = Box<dyn core::error::Error + Send + Sync>;
-/// Result alias for storage operations.
+/// The boxed error a storage backend returns.
+pub type Error = Box<dyn error::Error + Send + Sync>;
+/// The result of a storage operation.
 pub type Result<T> = core::result::Result<T, Error>;
 
 /// The stored record halves [`MetadataStorage::confirm_exists`] returns: the
 /// bundle's metadata and its typed status.
 pub type ConfirmResponse = (BundleMetadata, BundleStatus);
 
-/// The `MetadataStorage` trait defines the interface for storing and managing bundle metadata.
+/// The contract a bundle metadata backend implements.
 ///
 /// # Streaming Results
 ///
@@ -48,17 +51,14 @@ pub type ConfirmResponse = (BundleMetadata, BundleStatus);
 /// can no longer read an older store's records removes or rewrites them as it upgrades it.
 #[async_trait]
 pub trait MetadataStorage: Send + Sync {
-    /// Retrieves the metadata for the bundle with the given `bundle_id`, or
-    /// `None` if no entry exists.
+    /// Returns `None` when no entry exists.
     async fn get(&self, bundle_id: &Id) -> Result<Option<Bundle>>;
 
-    /// Inserts a new bundle's metadata, returning whether it was newly
-    /// inserted (`false` if an entry already exists).
+    /// Returns `false` when an entry already exists.
     async fn insert(&self, bundle: &Bundle) -> Result<bool>;
 
-    /// Updates the status of the bundle with the given `bundle_id` only if
-    /// its current status equals `expected`, returning whether the swap was
-    /// applied.
+    /// Swaps the status only if the current status equals `expected`, and
+    /// returns whether it did.
     ///
     /// The compare-and-swap must be atomic with respect to concurrent status
     /// writes and `tombstone`: callers use it to arbitrate between an
@@ -72,9 +72,8 @@ pub trait MetadataStorage: Send + Sync {
         status: &BundleStatus,
     ) -> Result<bool>;
 
-    /// Removes the metadata for the bundle with the given `bundle_id` and
-    /// leaves a tombstone, only if its current status equals `expected`,
-    /// returning whether the bundle was tombstoned.
+    /// Tombstones the bundle only if its current status equals `expected`,
+    /// and returns whether it did.
     ///
     /// The conditional, terminal form of `swap_status`, with the same
     /// atomicity requirement: callers use it when the resolution of a race is
@@ -82,17 +81,14 @@ pub trait MetadataStorage: Send + Sync {
     /// status that another queue's poller could recover.
     async fn tombstone_if(&self, bundle_id: &Id, expected: &BundleStatus) -> Result<bool>;
 
-    /// Removes any metadata for the given `bundle_id` and leaves a "tombstone".
+    /// Deletes unconditionally and leaves a tombstone, which refuses
+    /// re-insertion and further processing. A missing bundle is not an error.
     ///
-    /// A tombstone marks the bundle as deleted, preventing it from being
-    /// re-inserted or processed further. Does not error if the bundle does
-    /// not exist.
-    ///
-    /// Unconditional — delete wins every race. Use for deletions whose
-    /// authority does not depend on the bundle's current state: expiry,
-    /// operator drop, or completing a bundle the caller has already claimed.
-    /// Use [`Self::tombstone_if`] when the authority to delete derives from
-    /// the bundle still being in an expected state.
+    /// Delete wins every race, so this is for a deletion whose authority does
+    /// not depend on the bundle's current state: expiry, an operator drop, or
+    /// completing a bundle the caller has already claimed. An authority that
+    /// derives from the bundle still being in an expected state uses
+    /// [`tombstone_if`](Self::tombstone_if).
     async fn tombstone(&self, bundle_id: &Id) -> Result<()>;
 
     /// Begins the startup recovery protocol by marking all existing metadata
@@ -100,20 +96,18 @@ pub trait MetadataStorage: Send + Sync {
     /// bundle it finds in the bundle store, and finally calls
     /// `remove_unconfirmed()` to clean up any orphaned metadata.
     ///
-    /// A persistent backend that cannot mark its entries returns the error:
-    /// recovery without the marks would leave every orphan in place and say
-    /// nothing.
-    ///
-    /// Non-persistent backends should treat this as a no-op.
+    /// A persistent backend that cannot mark its entries returns the error;
+    /// a non-persistent backend treats this as a no-op.
     async fn start_recovery(&self) -> Result<()>;
 
-    /// Part of the startup recovery protocol. Called once per bundle after
-    /// `start_recovery()` as the BPA walks the bundle store and finds data on
-    /// disk. Confirms that the metadata entry for this bundle is still wanted,
-    /// and returns the stored record halves recovery needs — metadata and
-    /// status — so the BPA can resume processing. The wire bundle is not
-    /// returned: the caller has already re-parsed the bytes on disk, which
-    /// stay authoritative for the wire half.
+    /// Confirms that the metadata entry for a bundle found in the bundle
+    /// store is still wanted, and returns the stored record halves recovery
+    /// needs — metadata and status — so the BPA can resume processing.
+    ///
+    /// Called once per bundle after `start_recovery()` as the BPA walks the
+    /// bundle store. The wire bundle is not returned: the caller has already
+    /// re-parsed the bytes on disk, which stay authoritative for the wire
+    /// half.
     ///
     /// For persistent backends (e.g. SQLite), this removes the bundle from the
     /// "unconfirmed" set populated by `start_recovery()`. Any entries still in
@@ -127,11 +121,13 @@ pub trait MetadataStorage: Send + Sync {
     /// this returns `Ok(None)`.
     async fn confirm_exists(&self, bundle_id: &Id) -> Result<Option<ConfirmResponse>>;
 
-    /// Final step of the startup recovery protocol. Removes all metadata
-    /// entries that were not confirmed via `confirm_exists()` since the last
-    /// `start_recovery()` call, and pushes each removed record to `stream` so
-    /// the BPA can count it and send its deletion report. Stops early if
-    /// `stream.send` returns `Err(SendError(_))`.
+    /// Removes all metadata entries that were not confirmed via
+    /// `confirm_exists()` since the last `start_recovery()` call, and pushes
+    /// each removed record to `stream` so the BPA can count it and send its
+    /// deletion report. Stops early if `stream.send` returns
+    /// `Err(SendError(_))`.
+    ///
+    /// The final step of the startup recovery protocol.
     ///
     /// A record the backend cannot read fails the call, leaving that record,
     /// its mark, and every record not yet pushed to `stream` as they were
@@ -159,15 +155,10 @@ pub trait MetadataStorage: Send + Sync {
     /// themselves. Returns the number of bundles reset.
     async fn reset_service_queue(&self, service: &Eid) -> Result<u64>;
 
-    /// Pushes live bundles, ordered by expiry ascending, to `stream`, until
-    /// the rows are exhausted or `stream.send` returns `Err(SendError(_))`:
-    /// the consumer closes the stream once it has what it needs, so the
-    /// backend never decides how many rows matter — a status-blind ordered
-    /// scan. The one exclusion is `BundleStatus::New` (a record ingress has
-    /// not finished committing — storage lifecycle, not dispatch policy; it
-    /// retires with the planned removal of the persisted `New` status).
-    /// Which statuses defer expiry is the reaper's policy, applied
-    /// caller-side.
+    /// Pushes live bundles other than `BundleStatus::New`, ordered by expiry
+    /// ascending, to `stream`, until the rows are exhausted or `stream.send`
+    /// returns `Err(SendError(_))`: the consumer closes the stream once it
+    /// has what it needs, so the backend never decides how many rows matter.
     async fn poll_expiry(&self, stream: &dyn Sender<Bundle>) -> Result<()>;
 
     /// Pushes all `BundleStatus::Waiting` bundles, snapshotted at the time of
@@ -203,7 +194,7 @@ pub trait MetadataStorage: Send + Sync {
 /// A recovered bundle entry: `(storage_name, creation_time)`.
 pub type RecoveryResponse = (Arc<str>, OffsetDateTime);
 
-/// The `BundleStorage` trait defines the interface for storing and managing the binary data of bundles.
+/// The contract a bundle data backend implements.
 ///
 /// # Streaming Results
 ///
@@ -211,20 +202,18 @@ pub type RecoveryResponse = (Arc<str>, OffsetDateTime);
 /// than returning a collection. See the [`MetadataStorage`] trait docs for the rationale.
 #[async_trait]
 pub trait BundleStorage: Send + Sync {
-    /// Recovers bundles from the bundle storage, pushing each to `stream`.
-    /// Stops early if `stream.send` returns `Err(SendError(_))`.
+    /// Pushes every stored bundle to `stream`, stopping early once
+    /// `stream.send` returns `Err(SendError(_))`.
     async fn recover(&self, stream: &dyn Sender<RecoveryResponse>) -> Result<()>;
 
-    /// Loads the bundle stored under `storage_name`, or `None` if absent.
+    /// Returns `None` when nothing is stored under `storage_name`.
     ///
     /// Loading is non-destructive: repeated loads of the same name return
     /// the same data until [`delete`](BundleStorage::delete). Stored data is
     /// never rewritten in place. The BPA re-loads on every forwarding retry.
     async fn load(&self, storage_name: &str) -> Result<Option<Bytes>>;
 
-    /// Saves bundle `data`, returning the generated storage name.
     async fn save(&self, data: Bytes) -> Result<Arc<str>>;
 
-    /// Deletes the bundle stored under `storage_name`.
     async fn delete(&self, storage_name: &str) -> Result<()>;
 }

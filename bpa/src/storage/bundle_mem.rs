@@ -1,4 +1,5 @@
-use core::num::NonZeroUsize;
+use alloc::sync::Arc;
+use core::{fmt, mem::take, num::NonZeroUsize};
 
 use hardy_async::{async_trait, sync::Mutex};
 use lru::LruCache;
@@ -11,17 +12,13 @@ use time::OffsetDateTime;
 use tracing::{info, warn};
 
 use super::{BundleStorage, RecoveryResponse, Result};
-use crate::{Arc, Bytes, stream::Sender};
+use crate::{Bytes, stream::Sender};
 
-// Default maximum total bytes of bundle data held before
-// least-recently-used bundles are evicted: 256 MiB.
 const DEFAULT_CAPACITY: NonZeroUsize = NonZeroUsize::new(256 * 1_048_576).unwrap();
 
-// Default minimum number of bundles retained regardless of the byte
-// capacity.
 const DEFAULT_MIN_BUNDLES: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 
-// A watermark transition detected under the lock, logged after release.
+// Detected under the lock, logged after it is released.
 enum Edge {
     Enter {
         bytes: usize,
@@ -43,9 +40,6 @@ struct Inner {
 }
 
 impl Inner {
-    // Evict least-recently-used bundles until usage is back within
-    // `max_capacity`, never dropping below `min_bundles` entries. Evictions
-    // are accumulated into the episode counters for the watermark exit line.
     fn evict_to_capacity(&mut self, max_capacity: usize, min_bundles: usize) {
         while self.cache.len() > min_bundles && self.capacity > max_capacity {
             let Some((_, (_, d))) = self.cache.pop_lru() else {
@@ -58,9 +52,6 @@ impl Inner {
         }
     }
 
-    // Edge-triggered watermark detection with hysteresis: fires once when
-    // usage crosses `high`, and once when it falls back below `low`,
-    // however many mutations happen in between.
     fn check_watermark(&mut self, high: usize, low: usize) -> Option<Edge> {
         if !self.near_capacity && self.capacity >= high {
             self.near_capacity = true;
@@ -71,8 +62,8 @@ impl Inner {
             self.near_capacity = false;
             Some(Edge::Exit {
                 bytes: self.capacity,
-                evicted_count: core::mem::take(&mut self.evicted_count),
-                evicted_bytes: core::mem::take(&mut self.evicted_bytes),
+                evicted_count: take(&mut self.evicted_count),
+                evicted_bytes: take(&mut self.evicted_bytes),
             })
         } else {
             None
@@ -80,15 +71,10 @@ impl Inner {
     }
 }
 
-/// An in-memory [`BundleStorage`] implementation bounded by total byte
-/// capacity.
+/// An in-memory [`BundleStorage`] bounded by total byte capacity.
 ///
-/// Contents are not persisted: all bundle data is lost on restart. When
-/// usage exceeds the configured capacity, least-recently-used bundles are
-/// evicted — and since this store holds the only copy, eviction discards
-/// the bundle. A single `info!` line is emitted when usage crosses 95% of
-/// capacity, and another when it falls back below 90%, so sustained
-/// pressure does not flood the log.
+/// Nothing is persisted, and the store holds the only copy, so evicting a
+/// least-recently-used bundle over capacity discards it.
 pub struct BundleMemStorage {
     inner: Mutex<Inner>,
     max_capacity: NonZeroUsize,
@@ -97,12 +83,21 @@ pub struct BundleMemStorage {
     low_watermark: usize,
 }
 
+impl fmt::Debug for BundleMemStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let inner = self.inner.lock();
+        f.debug_struct("BundleMemStorage")
+            .field("max_capacity", &self.max_capacity)
+            .field("min_bundles", &self.min_bundles)
+            .field("bundles", &inner.cache.len())
+            .field("bytes", &inner.capacity)
+            .finish_non_exhaustive()
+    }
+}
+
 impl BundleMemStorage {
-    /// Creates a store holding at most `capacity_bytes` of bundle data,
-    /// retaining at least `min_bundles` bundles regardless of the byte
-    /// capacity (the floor of one entry guarantees a save can never evict
-    /// the bundle it has just stored). `None` applies the store's own
-    /// default for either knob.
+    /// Holds at least `min_bundles` bundles regardless of `capacity_bytes`.
+    /// `None` applies the store's own default for either.
     pub fn new(capacity_bytes: Option<NonZeroUsize>, min_bundles: Option<NonZeroUsize>) -> Self {
         let capacity = capacity_bytes.unwrap_or(DEFAULT_CAPACITY);
         warn!(
@@ -188,12 +183,9 @@ impl BundleStorage for BundleMemStorage {
         Ok(())
     }
 
-    // Bytes::clone is a refcount bump, not a data copy. The entry stays in
-    // the cache until delete() so the forwarding retry paths can load the
-    // data again after a failed CLA send. Because the cache retains a
-    // reference, editors rewriting loaded data take the copying
-    // Chunk::flatten path rather than mutating the buffer in place via
-    // try_into_mut() — the retained copy must survive the rewrite.
+    /// The entry stays until [`delete`](BundleStorage::delete), so a
+    /// forwarding retry can load it again. The retained reference makes an
+    /// editor copy rather than rewrite the buffer in place.
     async fn load(&self, storage_name: &str) -> Result<Option<Bytes>> {
         Ok(self
             .inner
@@ -206,7 +198,7 @@ impl BundleStorage for BundleMemStorage {
     async fn save(&self, data: Bytes) -> Result<Arc<str>> {
         let new_len = data.len();
 
-        let (storage_name, e1, e2) = loop {
+        let (storage_name, peak_edge, settled_edge) = loop {
             let mut inner = self.inner.lock();
             // Storage names only need to be unique, not unpredictable.
             let storage_name = Alphanumeric.sample_string(&mut inner.rng, 64);
@@ -225,21 +217,20 @@ impl BundleStorage for BundleMemStorage {
                 .saturating_sub(old_len)
                 .saturating_add(new_len);
 
-            // Check the enter edge at peak usage, before eviction pulls it
-            // back down: a large overshoot can drop straight through the
-            // hysteresis band, which the second check reports as an exit.
-            let e1 = inner.check_watermark(self.high_watermark, self.low_watermark);
+            // A large overshoot can drop straight through the hysteresis band,
+            // so the enter edge is checked before eviction pulls usage down.
+            let peak_edge = inner.check_watermark(self.high_watermark, self.low_watermark);
             inner.evict_to_capacity(self.max_capacity.into(), self.min_bundles);
-            let e2 = inner.check_watermark(self.high_watermark, self.low_watermark);
+            let settled_edge = inner.check_watermark(self.high_watermark, self.low_watermark);
 
             metrics::gauge!("bpa.mem_store.bundles").set(inner.cache.len() as f64);
             metrics::gauge!("bpa.mem_store.bytes").set(inner.capacity as f64);
 
-            break (storage_name, e1, e2);
+            break (storage_name, peak_edge, settled_edge);
         };
 
-        self.log_edge(e1);
-        self.log_edge(e2);
+        self.log_edge(peak_edge);
+        self.log_edge(settled_edge);
 
         Ok(storage_name.into())
     }
@@ -268,88 +259,69 @@ mod tests {
         BundleMemStorage::new(NonZeroUsize::new(capacity), NonZeroUsize::new(min_bundles))
     }
 
-    // When capacity is exceeded, the least-recently-used bundle is evicted.
-    // Nothing is load()ed between the saves, so LRU order here matches
-    // insertion order.
     #[tokio::test]
-    async fn test_eviction_policy_lru() {
-        // 100 bytes capacity, min 0 bundles (so eviction is purely capacity-driven)
+    async fn the_least_recently_used_bundle_is_evicted_over_capacity() {
         let storage = small(100, 1);
 
-        // Insert 3 bundles of 50 bytes each — total 150 > 100, so eviction should occur
         let name1 = storage.save(Bytes::from(vec![1u8; 50])).await.unwrap();
         let name2 = storage.save(Bytes::from(vec![2u8; 50])).await.unwrap();
-
-        // At this point, capacity = 100, exactly at limit
         let name3 = storage.save(Bytes::from(vec![3u8; 50])).await.unwrap();
 
-        // name3 pushed capacity to 150 > 100, so the LRU entry (name1) is evicted
         assert!(
             storage.load(&name1).await.unwrap().is_none(),
-            "LRU bundle should be evicted"
+            "the least recently used bundle is evicted"
         );
         assert!(storage.load(&name2).await.unwrap().is_some());
         assert!(storage.load(&name3).await.unwrap().is_some());
     }
 
-    // Eviction is LRU, not FIFO: load() promotes, so a recently read bundle
-    // outlives a later-inserted but never-read one.
     #[tokio::test]
     async fn load_promotes_against_eviction() {
         let storage = small(100, 1);
 
-        // Insert two bundles (50 bytes each, total 100 = at capacity)
         let name1 = storage.save(Bytes::from(vec![0xFFu8; 50])).await.unwrap();
         let name2 = storage.save(Bytes::from(vec![0x00u8; 50])).await.unwrap();
 
-        // Reading name1 promotes it: name2 is now the LRU entry
         assert!(storage.load(&name1).await.unwrap().is_some());
 
-        // Pushing over capacity evicts name2, not the first-inserted name1
         let name3 = storage.save(Bytes::from(vec![0xABu8; 50])).await.unwrap();
 
         assert!(
             storage.load(&name2).await.unwrap().is_none(),
-            "Least-recently-used entry should be evicted"
+            "the least recently used entry is evicted"
         );
         assert!(
             storage.load(&name1).await.unwrap().is_some(),
-            "Promoted entry should survive"
+            "the promoted entry survives"
         );
         assert!(storage.load(&name3).await.unwrap().is_some());
     }
 
-    // When min_bundles is set, eviction should not reduce count below that threshold
-    // even if byte capacity is exceeded.
     #[tokio::test]
-    async fn test_min_bundles_protection() {
-        // 100 bytes capacity, but min 3 bundles — count protection overrides byte quota
+    async fn min_bundles_are_kept_over_capacity() {
         let storage = small(100, 3);
 
         let name1 = storage.save(Bytes::from(vec![1u8; 50])).await.unwrap();
         let name2 = storage.save(Bytes::from(vec![2u8; 50])).await.unwrap();
         let name3 = storage.save(Bytes::from(vec![3u8; 50])).await.unwrap();
 
-        // Total capacity = 150 > 100, but we have exactly min_bundles (3) entries
-        // So no eviction should occur despite exceeding byte capacity
         assert!(
             storage.load(&name1).await.unwrap().is_some(),
-            "min_bundles should protect from eviction"
+            "min_bundles keeps the bundle from eviction"
         );
         assert!(storage.load(&name2).await.unwrap().is_some());
         assert!(storage.load(&name3).await.unwrap().is_some());
     }
 
-    // Verify NonZeroUsize handles >1TB capacity values without overflow.
     #[test]
-    fn test_large_quota_config() {
+    fn a_two_terabyte_capacity_keeps_its_watermarks() {
         let two_tb: usize = 2_000_000_000_000;
         let storage = BundleMemStorage::new(NonZeroUsize::new(two_tb), NonZeroUsize::new(1));
         assert_eq!(storage.max_capacity.get(), two_tb);
+        assert_eq!(storage.high_watermark, two_tb - two_tb / 20);
+        assert_eq!(storage.low_watermark, two_tb - two_tb / 10);
     }
 
-    // A save must never evict the bundle it has just stored, even when that
-    // bundle alone exceeds the whole byte capacity (min_bundles clamps to 1).
     #[tokio::test]
     async fn save_survives_its_own_eviction_pass() {
         let storage = small(100, 1);
@@ -364,11 +336,9 @@ mod tests {
         );
     }
 
-    // The episode is entered once at the high watermark and left once below
-    // the low watermark; the band between the two does not flap.
     #[tokio::test]
     async fn watermark_edges_are_hysteretic() {
-        // capacity 1000: high watermark = 950 bytes, low watermark = 900
+        // The high watermark is 950 bytes and the low one 900.
         let storage = small(1000, 1);
 
         let _name1 = storage.save(Bytes::from(vec![1u8; 500])).await.unwrap();
@@ -378,17 +348,14 @@ mod tests {
         let name3 = storage.save(Bytes::from(vec![3u8; 50])).await.unwrap();
         assert!(storage.near_capacity(), "990 of 1000 crosses 95%");
 
-        // 940 bytes == inside the hysteresis band: still near capacity
         storage.delete(&name3).await.unwrap();
         assert!(storage.near_capacity());
 
-        // 500 bytes < 900 exits the episode; nothing was ever evicted
         storage.delete(&name2).await.unwrap();
         assert!(!storage.near_capacity());
         assert_eq!(storage.evicted_count(), 0);
     }
 
-    // Evictions during an episode are tallied and reset when it ends.
     #[tokio::test]
     async fn exit_resets_episode_eviction_tally() {
         let storage = small(1000, 1);
@@ -398,27 +365,20 @@ mod tests {
         let _name3 = storage.save(Bytes::from(vec![3u8; 320])).await.unwrap();
         assert!(storage.near_capacity(), "960 of 1000 crosses 95%");
 
-        // 1280 bytes forces name1 out; 960 remains, inside the band
         let name4 = storage.save(Bytes::from(vec![4u8; 320])).await.unwrap();
         assert!(storage.near_capacity());
         assert_eq!(storage.evicted_count(), 1);
 
-        // 640 bytes < 900 exits the episode and resets the tally
         storage.delete(&name4).await.unwrap();
         assert!(!storage.near_capacity());
         assert_eq!(storage.evicted_count(), 0);
     }
 
-    // A save that overshoots capacity can evict so much that usage falls
-    // straight through the hysteresis band: the episode opens and closes
-    // within the one call, and the tally is reported and reset by the exit.
     #[tokio::test]
     async fn overshoot_enters_and_exits_in_one_save() {
         let storage = small(1000, 1);
 
         let _name1 = storage.save(Bytes::from(vec![1u8; 600])).await.unwrap();
-        // 1200 bytes crosses 95%, then evicting name1 drops usage to 600,
-        // below the 90% low watermark
         let _name2 = storage.save(Bytes::from(vec![2u8; 600])).await.unwrap();
 
         assert!(!storage.near_capacity());

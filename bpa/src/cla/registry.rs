@@ -1,15 +1,35 @@
-use core::num::NonZeroU32;
+use alloc::sync::{Arc, Weak};
+use core::{
+    cmp::Ordering,
+    fmt,
+    hash::{Hash, Hasher},
+    mem::take,
+    num::NonZeroU32,
+};
 
-use hardy_bpv7::eid::{Eid, NodeId};
+use hardy_async::{CancellationToken, TaskPool, sync::spin::Mutex};
+use hardy_bpv7::{
+    bundle::Id,
+    eid::{Eid, NodeId},
+};
+use tracing::{debug, error, info};
 
 use super::*;
+use crate::{
+    HashMap,
+    bundle::Bundle,
+    cla,
+    dispatcher::Dispatcher,
+    hash_map::Entry,
+    node_ids::NodeIds,
+    policy::{self, null_policy},
+    routing::Rib,
+    storage::store::Store,
+    stream::{CancellableReceiver, Receiver},
+};
 
-// CLA registry uses hardy_async::sync::spin::Mutex because:
-// 1. All operations are O(1) HashMap lookups/inserts
-// 2. No read-only access pattern (RwLock not needed)
-// 3. No blocking/RNG/iteration while holding lock
-// 4. Avoids OS mutex overhead on CLA lifecycle operations
-
+// Spin locks suffice: every operation is an O(1) `HashMap` access with no
+// await under the lock.
 pub struct Cla {
     pub cla: Arc<dyn cla::Cla>,
     pub policy: Arc<dyn policy::FlowControllerFactory>,
@@ -20,12 +40,10 @@ pub struct Cla {
     name: Arc<str>,
     // Cancelled at unregistration; every in-flight stream of this
     // registration races it and fails immediately.
-    cancel: hardy_async::CancellationToken,
-    // sync::spin::Mutex for O(1) peer HashMap operations
-    // Key: ClaAddress (primary key for a link-layer adjacency)
-    // Value: (known EIDs for the peer, peer_id in PeerTable)
-    // An empty EID vec means a Neighbour (EID not yet known; no RIB entry installed)
-    peers: hardy_async::sync::spin::Mutex<HashMap<ClaAddress, (Vec<NodeId>, u32)>>,
+    cancel: CancellationToken,
+    // Keyed by the adjacency's address: the peer's known EIDs (empty for a
+    // neighbour, which gets no RIB entry) and its id in the `PeerTable`.
+    peers: Mutex<HashMap<ClaAddress, (Vec<NodeId>, u32)>>,
 }
 
 impl PartialEq for Cla {
@@ -37,25 +55,25 @@ impl PartialEq for Cla {
 impl Eq for Cla {}
 
 impl PartialOrd for Cla {
-    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for Cla {
-    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> Ordering {
         self.name.cmp(&other.name)
     }
 }
 
-impl core::hash::Hash for Cla {
-    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+impl Hash for Cla {
+    fn hash<H: Hasher>(&self, state: &mut H) {
         self.name.hash(state);
     }
 }
 
-impl core::fmt::Debug for Cla {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Debug for Cla {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Cla")
             .field("name", &self.name)
             .field("peers", &self.peers)
@@ -64,8 +82,8 @@ impl core::fmt::Debug for Cla {
 }
 
 impl Cla {
-    // Whether `peer_id` is one of this CLA's peers — the ownership check for
-    // deferred transfer outcomes.
+    /// Returns `true` if `peer_id` is one of this CLA's peers: the ownership
+    /// check for deferred transfer outcomes.
     pub fn owns_peer(&self, peer_id: u32) -> bool {
         self.peers.lock().values().any(|(_, id)| *id == peer_id)
     }
@@ -76,7 +94,7 @@ type ClaMap = HashMap<String, Arc<Cla>>;
 struct Sink {
     cla: Weak<Cla>,
     registry: Arc<ClaRegistry>,
-    dispatcher: Arc<dispatcher::Dispatcher>,
+    dispatcher: Arc<Dispatcher>,
 }
 
 #[async_trait]
@@ -89,18 +107,15 @@ impl cla::Sink for Sink {
 
     async fn dispatch(
         &self,
-        peer_node: Option<&hardy_bpv7::eid::NodeId>,
+        peer_node: Option<&NodeId>,
         peer_addr: Option<&ClaAddress>,
-        stream: &mut dyn crate::stream::Receiver<Segment>,
+        stream: &mut dyn Receiver<Segment>,
     ) -> Result<cla::Acceptance> {
         let cla = self.cla.upgrade().ok_or(cla::Error::Disconnected)?;
 
-        // A CLA that unregisters mid-stream must not land its bundle: the
-        // registration's token races every pull, so teardown wakes this
-        // stream immediately — even parked behind a stalled producer — and
-        // the transfer surfaces as cancelled. Sink-side, so the dispatcher's
-        // stream consumers stay registration-agnostic.
-        let mut stream = crate::stream::CancellableReceiver {
+        // The registration's token races every pull, so a CLA that
+        // unregisters mid-stream cannot land its bundle.
+        let mut stream = CancellableReceiver {
             inner: stream,
             token: cla.cancel.clone(),
         };
@@ -109,9 +124,8 @@ impl cla::Sink for Sink {
             .receive_bundle(cla.name.clone(), peer_node, peer_addr, &mut stream)
             .await;
 
-        // A refusal caused by that teardown is not a verdict on the bundle
-        // — the registration died. Report the dead sink instead, so the CLA
-        // does not mistake its own unregistration for a per-bundle refusal.
+        // A refusal caused by that teardown is the registration dying, not
+        // a verdict on the bundle.
         if matches!(verdict, cla::Acceptance::Refused) && cla.cancel.is_cancelled() {
             return Err(cla::Error::Disconnected);
         }
@@ -138,7 +152,7 @@ impl cla::Sink for Sink {
 
     async fn transfer_outcome(
         &self,
-        bundle_id: &hardy_bpv7::bundle::Id,
+        bundle_id: &Id,
         outcome: cla::TransferOutcome,
     ) -> cla::Result<()> {
         let cla = self.cla.upgrade().ok_or(cla::Error::Disconnected)?;
@@ -160,14 +174,14 @@ impl Drop for Sink {
     }
 }
 
-// A CLA awaiting registration, held by the building-phase registry.
 struct PendingCla {
     cla: Arc<dyn cla::Cla>,
     policy: Option<Arc<dyn policy::FlowControllerFactory>>,
     init: ClaInit,
 }
 
-// CLA registry in the building phase — only insert() is available.
+/// The CLA registry while the BPA is built: CLAs are inserted here and
+/// activated by [`ClaRegistry::start`].
 pub struct ClaRegistryBuilder {
     clas: HashMap<String, PendingCla>,
 }
@@ -186,7 +200,7 @@ impl ClaRegistryBuilder {
         policy: Option<Arc<dyn policy::FlowControllerFactory>>,
         init: ClaInit,
     ) -> cla::Result<()> {
-        let hash_map::Entry::Vacant(e) = self.clas.entry(name.clone()) else {
+        let Entry::Vacant(e) = self.clas.entry(name.clone()) else {
             return Err(cla::Error::AlreadyExists(name));
         };
         info!("Inserted CLA: {name}");
@@ -194,51 +208,46 @@ impl ClaRegistryBuilder {
         Ok(())
     }
 
-    // Transition to the running registry with the configured CLAs parked.
-    // Activation happens in [`ClaRegistry::start`], after storage recovery:
-    // `Cla::on_register` opens listeners (tcpclv4), and registrations must
-    // not race the consistency check.
+    /// The configured CLAs stay parked until [`ClaRegistry::start`].
     pub fn build(
         self,
-        node_ids: &Arc<node_ids::NodeIds>,
+        node_ids: &Arc<NodeIds>,
         poll_channel_depth: usize,
-        rib: &Arc<routing::Rib>,
-        store: &Arc<storage::store::Store>,
+        rib: &Arc<Rib>,
+        store: &Arc<Store>,
     ) -> Arc<ClaRegistry> {
-        let peers = Arc::new(cla::peers::PeerTable::new());
+        let peers = Arc::new(peers::PeerTable::new());
         Arc::new(ClaRegistry {
             node_ids: node_ids.clone(),
-            clas: hardy_async::sync::spin::Mutex::new(Default::default()),
-            pending: hardy_async::sync::spin::Mutex::new(self.clas.into_iter().collect()),
+            clas: Mutex::new(Default::default()),
+            pending: Mutex::new(self.clas.into_iter().collect()),
             rib: rib.clone(),
             store: store.clone(),
             peers,
             poll_channel_depth,
-            tasks: hardy_async::TaskPool::new(),
+            tasks: TaskPool::new(),
         })
     }
 }
 
-// CLA registry in the running phase — full register/unregister available.
+/// The running CLA registry.
 pub struct ClaRegistry {
-    node_ids: Arc<node_ids::NodeIds>,
-    clas: hardy_async::sync::spin::Mutex<ClaMap>,
-    // Builder-configured CLAs, parked until `start` activates them after
-    // storage recovery.
-    pending: hardy_async::sync::spin::Mutex<Vec<(String, PendingCla)>>,
-    rib: Arc<routing::Rib>,
-    store: Arc<storage::store::Store>,
+    node_ids: Arc<NodeIds>,
+    clas: Mutex<ClaMap>,
+    pending: Mutex<Vec<(String, PendingCla)>>,
+    rib: Arc<Rib>,
+    store: Arc<Store>,
     peers: Arc<peers::PeerTable>,
     poll_channel_depth: usize,
-    tasks: hardy_async::TaskPool,
+    tasks: TaskPool,
 }
 
 impl ClaRegistry {
-    /// Activate the builder-configured CLAs, in configuration order.
-    /// Called by `Bpa::start` once storage recovery has completed: a CLA
-    /// going live earlier would race the consistency check.
-    pub async fn start(self: &Arc<Self>, dispatcher: &Arc<dispatcher::Dispatcher>) {
-        let pending = core::mem::take(&mut *self.pending.lock());
+    /// Activates the configured CLAs, in configuration order. A CLA going
+    /// live before storage recovery completes would race the consistency
+    /// check, so `Bpa::start` calls this after it.
+    pub async fn start(self: &Arc<Self>, dispatcher: &Arc<Dispatcher>) {
+        let pending = take(&mut *self.pending.lock());
         for (name, pending) in pending {
             // The builder pre-checked duplicate names; a failure here is a
             // bug, not a config error.
@@ -257,20 +266,26 @@ impl ClaRegistry {
         }
     }
 
-    // Err(bundle) deliberately hands ownership back to the caller; boxing
-    // the bundle to shrink the Err variant would tax every call site.
-    #[allow(clippy::result_large_err)]
+    #[expect(
+        clippy::result_large_err,
+        reason = "Err(bundle) hands ownership back to the caller; boxing the bundle would tax every call site"
+    )]
     pub async fn forward(
         &self,
         peer_id: u32,
         next_hop: Eid,
-        bundle: bundle::Bundle,
-    ) -> core::result::Result<(), bundle::Bundle> {
+        bundle: Bundle,
+    ) -> core::result::Result<(), Bundle> {
         self.peers.forward(peer_id, next_hop, bundle).await
     }
 
     pub async fn shutdown(&self) {
-        let clas = self.clas.lock().drain().map(|(_, v)| v).collect::<Vec<_>>();
+        let clas = self
+            .clas
+            .lock()
+            .drain()
+            .map(|(_, cla)| cla)
+            .collect::<Vec<_>>();
 
         if !clas.is_empty() {
             metrics::gauge!("bpa.cla.registered").decrement(clas.len() as f64);
@@ -283,18 +298,15 @@ impl ClaRegistry {
         self.tasks.shutdown().await;
     }
 
-    // Full registration in one step (for runtime dynamic registration via gRPC).
+    /// Activates the CLA at once.
     pub async fn register(
         self: &Arc<Self>,
         name: String,
         cla: Arc<dyn cla::Cla>,
-        dispatcher: &Arc<dispatcher::Dispatcher>,
+        dispatcher: &Arc<Dispatcher>,
         policy: Option<Arc<dyn policy::FlowControllerFactory>>,
         init: ClaInit,
     ) -> cla::Result<Vec<NodeId>> {
-        // The effective cap: the BPA's configured max folded with whatever
-        // limit the CLA declared at registration — the min of the caps
-        // declared, or `None` when neither side has one.
         let max_bundle_size = match (dispatcher.max_bundle_size(), init.max_bundle_size) {
             (Some(bpa_cap), Some(cla_cap)) => Some(bpa_cap.min(cla_cap)),
             (bpa_cap, cla_cap) => bpa_cap.or(cla_cap),
@@ -302,23 +314,22 @@ impl ClaRegistry {
 
         let entry = {
             let mut clas = self.clas.lock();
-            let hash_map::Entry::Vacant(e) = clas.entry(name.clone()) else {
+            let Entry::Vacant(e) = clas.entry(name.clone()) else {
                 return Err(cla::Error::AlreadyExists(name));
             };
             e.insert(Arc::new(Cla {
-                cancel: hardy_async::CancellationToken::new(),
+                cancel: CancellationToken::new(),
                 cla,
                 address_type: init.address_type,
                 lane_count: init.lane_count,
                 peers: Default::default(),
                 name: Arc::from(name.as_str()),
                 policy: policy
-                    .unwrap_or_else(|| Arc::new(policy::null_policy::FlowControllerFactory::new())),
+                    .unwrap_or_else(|| Arc::new(null_policy::FlowControllerFactory::new())),
             }))
             .clone()
         };
 
-        // Register that the CLA is a handler for the address type
         if let Some(address_type) = entry.address_type {
             self.rib.add_address_type(address_type, entry.clone());
         }
@@ -354,7 +365,7 @@ impl ClaRegistry {
     }
 
     async fn unregister_cla(&self, cla: Arc<Cla>) {
-        // First: wake every in-flight stream of this registration.
+        // Every in-flight stream of this registration is woken first.
         cla.cancel.cancel();
 
         cla.cla.on_unregister().await;
@@ -363,13 +374,10 @@ impl ClaRegistry {
             self.rib.remove_address_type(&address_type);
         }
 
-        let peers = core::mem::take(&mut *cla.peers.lock());
+        let peers = take(&mut *cla.peers.lock());
         for (_, (node_ids, peer_id)) in peers {
-            // Close the peer's egress queues first, then withdraw its RIB
-            // entries: the ForwardPending/ForwardAckPending sweeps inside
-            // remove_forward must run once no new send can re-enter the
-            // queue (mirrors remove_peer). A send that lands after the
-            // close bounces and is parked back to Waiting by its caller.
+            // The queues close before the RIB entries go, so the sweeps in
+            // remove_forward run once no send can re-enter the queue.
             self.peers.remove(peer_id).await;
             for node_id in node_ids {
                 self.rib.remove_forward(node_id, peer_id).await;
@@ -383,23 +391,22 @@ impl ClaRegistry {
     async fn add_peer(
         &self,
         cla: Arc<Cla>,
-        dispatcher: Arc<dispatcher::Dispatcher>,
+        dispatcher: Arc<Dispatcher>,
         cla_addr: ClaAddress,
         node_ids: &[NodeId],
     ) -> bool {
-        // Mint the id without publishing anything (reserved against reuse),
-        // then claim the address — the adjacency's natural key — so a
-        // duplicate exits before any peer state exists.
+        // The address is claimed before any peer state exists, so a
+        // duplicate exits early.
         let reservation = self.peers.reserve();
         let peer_id = reservation.id();
         let claimed = {
             let mut peers = cla.peers.lock();
             match peers.entry(cla_addr.clone()) {
-                hash_map::Entry::Vacant(e) => {
+                Entry::Vacant(e) => {
                     e.insert((node_ids.to_vec(), peer_id));
                     true
                 }
-                hash_map::Entry::Occupied(_) => false,
+                Entry::Occupied(_) => false,
             }
         };
         if !claimed {
@@ -410,8 +417,6 @@ impl ClaRegistry {
 
         debug!("Added new peer {peer_id}: [{node_ids:?}] at {cla_addr} via CLA {cla_name}");
 
-        // Construct the peer complete, then publish: the table only ever
-        // holds working peers.
         let peer = peers::Peer::start(
             self.poll_channel_depth,
             cla.clone(),
@@ -424,19 +429,16 @@ impl ClaRegistry {
         .await;
         reservation.publish(peer);
 
-        // Post-construction liveness re-check: a concurrent
-        // remove_peer/unregister_cla during construction has already taken
-        // the address entry — withdraw the published peer instead of
-        // installing RIB entries nothing will ever clean up.
+        // A removal during construction has taken the address entry; RIB
+        // entries installed now would never be cleaned up.
         let still_ours = matches!(cla.peers.lock().get(&cla_addr), Some((_, id)) if *id == peer_id);
         if !still_ours {
             self.peers.remove(peer_id).await;
             return false;
         }
 
-        // Add RIB entry for each known EID.
-        // Neighbours (empty node_ids) get no RIB entry; nothing yet supplies
-        // their EIDs later.
+        // A neighbour (empty node_ids) gets no RIB entry; nothing yet
+        // supplies its EID later.
         for node_id in node_ids {
             let _ = self.rib.add_forward(node_id.clone(), peer_id).await;
             metrics::gauge!("bpa.fib.entries", "cla" => cla_name.clone()).increment(1.0);
@@ -464,9 +466,11 @@ impl ClaRegistry {
 
 #[cfg(test)]
 mod tests {
+    use hardy_async::sync::spin::Once;
+    use hardy_bpv7::eid::IpnNodeId;
+
     use super::*;
     use crate::bpa::{Bpa, BpaRegistration};
-    use hardy_async::sync::spin::Once;
 
     struct TestCla {
         sink: Once<Box<dyn cla::Sink>>,
@@ -483,35 +487,35 @@ mod tests {
         async fn on_register(
             &self,
             sink: Box<dyn cla::Sink>,
-            _node_ids: &[hardy_bpv7::eid::NodeId],
+            _node_ids: &[NodeId],
             _max_bundle_size: Option<NonZeroU64>,
         ) {
             self.sink.call_once(|| sink);
         }
+
         async fn on_unregister(&self) {}
+
         async fn forward(
             &self,
             _lane: Option<u32>,
             _cla_addr: &ClaAddress,
-            _bundle_id: &hardy_bpv7::bundle::Id,
+            _bundle_id: &Id,
             _total_len: u64,
-            _stream: &mut dyn crate::stream::Receiver<Segment>,
+            _stream: &mut dyn Receiver<Segment>,
         ) -> cla::Result<cla::ForwardBundleResult> {
             Ok(cla::ForwardBundleResult::Sent)
         }
     }
 
-    // Registering a CLA with an already-in-use name should fail.
     #[tokio::test]
     async fn test_duplicate_registration() {
         let bpa = Bpa::builder().build().await.unwrap();
         bpa.start(false).await;
 
         let cla1 = Arc::new(TestCla::new());
-        let result = bpa
-            .register_cla("test-cla".to_string(), cla1, None, ClaInit::default())
-            .await;
-        assert!(result.is_ok(), "First CLA registration should succeed");
+        bpa.register_cla("test-cla".to_string(), cla1, None, ClaInit::default())
+            .await
+            .expect("the first CLA registration must succeed");
 
         let cla2 = Arc::new(TestCla::new());
         let result = bpa
@@ -525,7 +529,6 @@ mod tests {
         bpa.shutdown().await;
     }
 
-    // Adding a peer installs a RIB entry; removing it withdraws it.
     #[tokio::test]
     async fn test_peer_lifecycle() {
         let bpa = Bpa::builder().build().await.unwrap();
@@ -543,30 +546,26 @@ mod tests {
 
         let sink = cla.sink.get().expect("Sink should be set after register");
         let peer_addr = ClaAddress::Private("peer1".as_bytes().into());
-        let peer_node = hardy_bpv7::eid::NodeId::Ipn(hardy_bpv7::eid::IpnNodeId {
+        let peer_node = NodeId::Ipn(IpnNodeId {
             allocator_id: 0,
             node_number: 10,
         });
 
-        // Add peer
         let added = sink
             .add_peer(peer_addr.clone(), core::slice::from_ref(&peer_node))
             .await
             .unwrap();
         assert!(added, "First add_peer should succeed");
 
-        // Remove peer
         let removed = sink.remove_peer(&peer_addr).await.unwrap();
         assert!(removed, "remove_peer should succeed");
 
-        // Removing again should return false
         let removed = sink.remove_peer(&peer_addr).await.unwrap();
         assert!(!removed, "Double remove_peer should return false");
 
         bpa.shutdown().await;
     }
 
-    // Unregistering a CLA should remove all its peers.
     #[tokio::test]
     async fn test_cascading_cleanup() {
         let bpa = Bpa::builder().build().await.unwrap();
@@ -584,14 +583,13 @@ mod tests {
 
         let sink = cla.sink.get().expect("Sink should be set");
 
-        // Add two peers
         let addr1 = ClaAddress::Private("p1".as_bytes().into());
         let addr2 = ClaAddress::Private("p2".as_bytes().into());
-        let node1 = hardy_bpv7::eid::NodeId::Ipn(hardy_bpv7::eid::IpnNodeId {
+        let node1 = NodeId::Ipn(IpnNodeId {
             allocator_id: 0,
             node_number: 20,
         });
-        let node2 = hardy_bpv7::eid::NodeId::Ipn(hardy_bpv7::eid::IpnNodeId {
+        let node2 = NodeId::Ipn(IpnNodeId {
             allocator_id: 0,
             node_number: 21,
         });
@@ -599,18 +597,13 @@ mod tests {
         sink.add_peer(addr1, &[node1]).await.unwrap();
         sink.add_peer(addr2, &[node2]).await.unwrap();
 
-        // Unregister the CLA — should cascade-remove both peers
         sink.unregister().await;
 
-        // Re-registering with same name should now succeed (name freed)
+        // A registration under the same name proves the name was freed.
         let cla2 = Arc::new(TestCla::new());
-        let result = bpa
-            .register_cla("cascade-cla".to_string(), cla2, None, ClaInit::default())
-            .await;
-        assert!(
-            result.is_ok(),
-            "Re-registration after unregister should succeed, got: {result:?}"
-        );
+        bpa.register_cla("cascade-cla".to_string(), cla2, None, ClaInit::default())
+            .await
+            .expect("re-registration after unregister must succeed");
 
         bpa.shutdown().await;
     }

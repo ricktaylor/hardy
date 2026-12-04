@@ -1,3 +1,4 @@
+use alloc::sync::Arc;
 use core::cmp::Ordering;
 
 use hardy_bpv7::{eid::Eid, status_report::ReasonCode};
@@ -8,10 +9,12 @@ use tracing::trace;
 #[cfg(feature = "instrument")]
 use tracing::instrument;
 
-use super::action::{Action, InternalAction, RouteAction};
-use super::{Error, Result};
+use super::{
+    Error, Result,
+    action::{Action, InternalAction, RouteAction},
+};
 use crate::{
-    Arc, BTreeMap, BTreeSet, HashSet, btree_map, node_ids::NodeIds, services::registry::Service,
+    BTreeMap, BTreeSet, HashSet, btree_map, node_ids::NodeIds, services::registry::Service,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -195,7 +198,7 @@ impl RouteTable {
     ) -> Option<LookupResult<'a>> {
         trace!("Looking for route for {to}");
 
-        let mut peers: PeerVec<'a> = SmallVec::new();
+        let mut peers: Peers<'a> = SmallVec::new();
         for entries in self.routes.values() {
             for (pattern, actions) in entries {
                 if pattern.matches(to) {
@@ -221,9 +224,8 @@ impl RouteTable {
                                 let sub_result = self.find_recurse(via, reflect, trail);
                                 trail.pop();
 
-                                // Carry each peer's resolved next-hop up unchanged: it is the
-                                // adjacent neighbour EID recorded at the Forward base case, which
-                                // is what egress filters need, not this intermediate via.
+                                // The next-hop stays the adjacent neighbour recorded at the
+                                // Forward base case, which egress filters need, not this via.
                                 match sub_result {
                                     Some(LookupResult::Forward(sub_peer, sub_next)) => {
                                         sorted_insert(&mut peers, sub_peer, sub_next);
@@ -291,17 +293,13 @@ impl RouteTable {
     }
 }
 
-/// Cycle-detection trail for the recursive via walk. Via chains are short,
-/// so the inline capacity keeps the common lookup allocation-free; it is used
-/// only as a set (membership, push on descent, pop on return).
+// Via chains are short, so the inline capacity keeps a lookup allocation-free.
 pub(super) type Trail<'a> = SmallVec<[&'a Eid; 4]>;
 
-/// Candidate next-hop peers accumulated during a lookup. The non-ECMP case
-/// resolves to zero or one peer, which the inline capacity holds without
-/// allocating.
-type PeerVec<'a> = SmallVec<[(u32, &'a Eid); 2]>;
+// The non-ECMP case resolves to at most one peer, held inline.
+type Peers<'a> = SmallVec<[(u32, &'a Eid); 2]>;
 
-fn sorted_insert<'a>(peers: &mut PeerVec<'a>, peer: u32, next_hop: &'a Eid) {
+fn sorted_insert<'a>(peers: &mut Peers<'a>, peer: u32, next_hop: &'a Eid) {
     if let Err(idx) = peers.binary_search_by_key(&peer, |(p, _)| *p) {
         peers.insert(idx, (peer, next_hop));
     }
@@ -309,9 +307,10 @@ fn sorted_insert<'a>(peers: &mut PeerVec<'a>, peer: u32, next_hop: &'a Eid) {
 
 #[cfg(test)]
 mod tests {
+    use hardy_bpv7::eid::IpnNodeId;
+
     use super::*;
     use crate::node_ids::NodeIds;
-    use hardy_bpv7::eid::IpnNodeId;
 
     fn make_table() -> RouteTable {
         RouteTable::new(Arc::new(NodeIds {
@@ -331,9 +330,10 @@ mod tests {
     }
 
     #[test]
-    // Service's Hash/Eq/Ord are keyed on service_id only; the registration
-    // cancellation token's interior mutability never participates.
-    #[allow(clippy::mutable_key_type)]
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "Service's Hash, Eq and Ord are keyed on service_id only; the registration token's interior mutability never participates"
+    )]
     fn test_admin_endpoint_at_construction() {
         let table = make_table();
         let entries = table.routes.get(&0).unwrap();
@@ -389,14 +389,27 @@ mod tests {
             )
             .unwrap();
 
-        assert!(table.routes.contains_key(&10));
-        assert!(table.routes.contains_key(&20));
+        assert_eq!(
+            table.impacted_vias(&"ipn:*.*".parse().unwrap(), 10),
+            ["ipn:0.2.0".parse().unwrap()].into()
+        );
+        assert!(
+            table
+                .impacted_vias(&"ipn:0.3.*".parse().unwrap(), 10)
+                .is_empty()
+        );
+        assert!(
+            table
+                .impacted_vias(&"ipn:*.*".parse().unwrap(), 11)
+                .is_empty()
+        );
     }
 
     #[test]
-    // Service's Hash/Eq/Ord are keyed on service_id only; the registration
-    // cancellation token's interior mutability never participates.
-    #[allow(clippy::mutable_key_type)]
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "Service's Hash, Eq and Ord are keyed on service_id only; the registration token's interior mutability never participates"
+    )]
     fn test_local_action_sort() {
         let admin = Action::Internal(InternalAction::AdminEndpoint);
         let forward_1 = Action::Internal(InternalAction::Forward(1));
@@ -431,9 +444,10 @@ mod tests {
     }
 
     #[test]
-    // Service's Hash/Eq/Ord are keyed on service_id only; the registration
-    // cancellation token's interior mutability never participates.
-    #[allow(clippy::mutable_key_type)]
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "Service's Hash, Eq and Ord are keyed on service_id only; the registration token's interior mutability never participates"
+    )]
     fn test_route_entry_sort() {
         let mut set = BTreeSet::new();
 
@@ -475,9 +489,10 @@ mod tests {
     }
 
     #[test]
-    // Service's Hash/Eq/Ord are keyed on service_id only; the registration
-    // cancellation token's interior mutability never participates.
-    #[allow(clippy::mutable_key_type)]
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "Service's Hash, Eq and Ord are keyed on service_id only; the registration token's interior mutability never participates"
+    )]
     fn test_entry_dedup() {
         let mut set = BTreeSet::new();
         let e1 = entry(Action::Route(RouteAction::Reflect), "src");
@@ -490,8 +505,6 @@ mod tests {
     fn test_union_route_member_specificity() {
         let mut table = make_table();
 
-        // A union pairing a specific member with a broad one: the broad
-        // member must not drag the specific member's selection rank down.
         let union: EidPattern = "ipn:0.2.*|ipn:**".parse().unwrap();
         let union_entry = entry(Action::Internal(InternalAction::Forward(1)), "union");
         assert!(
@@ -500,8 +513,7 @@ mod tests {
                 .unwrap()
         );
 
-        // Strictly broader than the union's ipn:0.2.* member, strictly
-        // narrower than its ipn:** member.
+        // Broader than the union's ipn:0.2.* member, narrower than its ipn:**.
         table
             .insert(
                 "ipn:0.*.*".parse().unwrap(),
@@ -510,22 +522,18 @@ mod tests {
             )
             .unwrap();
 
-        // ipn:0.2.5 matches both routes; the union's matching member is the
-        // most specific pattern in the table and must win.
         let to: Eid = "ipn:0.2.5".parse().unwrap();
         match table.find_recurse(&to, false, &mut Trail::new()) {
             Some(LookupResult::Forward(peer, _)) => assert_eq!(peer, 1),
             other => panic!("unexpected lookup result: {other:?}"),
         }
 
-        // The union's broad member routes independently.
         let elsewhere: Eid = "ipn:7.7.7".parse().unwrap();
         match table.find_recurse(&elsewhere, false, &mut Trail::new()) {
             Some(LookupResult::Forward(peer, _)) => assert_eq!(peer, 1),
             other => panic!("unexpected lookup result: {other:?}"),
         }
 
-        // Removing the union removes every member.
         assert!(table.remove(&union, &union_entry, 10));
         assert!(
             table

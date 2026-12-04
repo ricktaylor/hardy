@@ -1,29 +1,45 @@
-//! BPA pipeline throughput benchmark.
-//!
-//! Uses criterion to measure bundle forwarding throughput through the
-//! full BPA pipeline with in-memory storage.
-
 use core::num::NonZeroU64;
-use criterion::*;
-use hardy_bpa::bpa::{Bpa, BpaRegistration};
-use hardy_bpa::cla;
-use hardy_bpa::{Bytes, async_trait};
-use hardy_bpv7::eid::{IpnNodeId, NodeId};
-use std::sync::Arc;
+use std::{
+    borrow::Cow,
+    env::consts::ARCH,
+    fs::read_to_string,
+    mem::forget,
+    sync::{Arc, OnceLock},
+    thread::available_parallelism,
+    time::{Instant, SystemTime},
+};
 
-// -- Inline CLA — captures arrival time inside forward() --
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+// Flume's `Receiver` is aliased beside the BPA stream trait (C20).
+use flume::{Receiver as FlumeReceiver, Sender, bounded};
+use hardy_async::sync::spin::Once;
+use hardy_bpa::{
+    Bytes, async_trait,
+    bpa::{Bpa, BpaRegistration},
+    cla,
+    node_ids::NodeIds,
+    stream::Receiver,
+};
+use hardy_bpv7::{
+    builder::Builder,
+    bundle::Id,
+    creation_timestamp::CreationTimestamp,
+    eid::{Eid, IpnNodeId, NodeId},
+};
+// Tokio's `Builder` is aliased beside bpv7's bundle builder (C20).
+use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 
 struct BenchCla {
-    sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
-    arrival_tx: flume::Sender<std::time::Instant>,
+    sink: Once<Box<dyn cla::Sink>>,
+    arrival_tx: Sender<Instant>,
 }
 
 impl BenchCla {
-    fn new() -> (Arc<Self>, flume::Receiver<std::time::Instant>) {
-        let (tx, rx) = flume::bounded(4096);
+    fn new() -> (Arc<Self>, FlumeReceiver<Instant>) {
+        let (tx, rx) = bounded(4096);
         (
             Arc::new(Self {
-                sink: hardy_async::sync::spin::Once::new(),
+                sink: Once::new(),
                 arrival_tx: tx,
             }),
             rx,
@@ -41,45 +57,44 @@ impl cla::Cla for BenchCla {
     ) {
         self.sink.call_once(|| sink);
     }
+
     async fn on_unregister(&self) {}
 
     async fn forward(
         &self,
         _lane: Option<u32>,
         _cla_addr: &cla::ClaAddress,
-        _bundle_id: &hardy_bpv7::bundle::Id,
+        _bundle_id: &Id,
         _total_len: u64,
-        _stream: &mut dyn hardy_bpa::stream::Receiver<cla::Segment>,
+        _stream: &mut dyn Receiver<cla::Segment>,
     ) -> cla::Result<cla::ForwardBundleResult> {
-        let _ = self.arrival_tx.send(std::time::Instant::now());
+        let _ = self.arrival_tx.send(Instant::now());
         Ok(cla::ForwardBundleResult::Sent)
     }
 }
 
-// -- Static state: runtime + BPA live for the entire benchmark process --
-
 struct BenchState {
     cla: Arc<BenchCla>,
-    arrival_rx: flume::Receiver<std::time::Instant>,
+    arrival_rx: FlumeReceiver<Instant>,
 }
 
-fn get_runtime() -> &'static tokio::runtime::Runtime {
-    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+fn runtime() -> &'static Runtime {
+    static RT: OnceLock<Runtime> = OnceLock::new();
     RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
+        RuntimeBuilder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap()
     })
 }
 
-fn get_state() -> &'static BenchState {
-    static STATE: std::sync::OnceLock<BenchState> = std::sync::OnceLock::new();
+fn state() -> &'static BenchState {
+    static STATE: OnceLock<BenchState> = OnceLock::new();
     STATE.get_or_init(|| {
-        let rt = get_runtime();
+        let rt = runtime();
 
         rt.block_on(async {
-            let node_ids = hardy_bpa::node_ids::NodeIds::try_from(
+            let node_ids = NodeIds::try_from(
                 [NodeId::Ipn(IpnNodeId {
                     allocator_id: 0,
                     node_number: 1,
@@ -115,8 +130,8 @@ fn get_state() -> &'static BenchState {
                 .await
                 .unwrap();
 
-            // BPA intentionally not shut down — lives for process lifetime (like fuzz harness)
-            std::mem::forget(bpa);
+            // The BPA lives for the whole process.
+            forget(bpa);
 
             BenchState { cla, arrival_rx }
         })
@@ -124,8 +139,7 @@ fn get_state() -> &'static BenchState {
 }
 
 fn print_system_info() {
-    use std::fs;
-    if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo")
+    if let Ok(cpuinfo) = read_to_string("/proc/cpuinfo")
         && let Some(model) = cpuinfo
             .lines()
             .find(|l| l.starts_with("model name"))
@@ -133,11 +147,9 @@ fn print_system_info() {
     {
         eprintln!("CPU: {}", model.trim());
     }
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(0);
+    let cores = available_parallelism().map(|n| n.get()).unwrap_or(0);
     eprintln!("Cores: {cores}");
-    if let Ok(meminfo) = fs::read_to_string("/proc/meminfo")
+    if let Ok(meminfo) = read_to_string("/proc/meminfo")
         && let Some(total) = meminfo
             .lines()
             .find(|l| l.starts_with("MemTotal"))
@@ -146,7 +158,7 @@ fn print_system_info() {
     {
         eprintln!("RAM: {} GB", total / 1_048_576);
     }
-    eprintln!("Arch: {}", std::env::consts::ARCH);
+    eprintln!("Arch: {ARCH}");
     eprintln!(
         "Profile: {}",
         if cfg!(debug_assertions) {
@@ -155,27 +167,27 @@ fn print_system_info() {
             "release"
         }
     );
-    eprintln!("Date: {:?}", std::time::SystemTime::now());
+    eprintln!("Date: {:?}", SystemTime::now());
 }
 
 fn throughput_benchmark(c: &mut Criterion) {
     print_system_info();
-    let rt = get_runtime();
+    let rt = runtime();
     eprintln!("Tokio workers: {}", rt.metrics().num_workers());
-    let state = get_state();
+    let state = state();
 
     let mut group = c.benchmark_group("bpa-pipeline");
     group.throughput(Throughput::Elements(1));
 
-    let src: hardy_bpv7::eid::Eid = "ipn:0.3.1".parse().unwrap();
-    let dst: hardy_bpv7::eid::Eid = "ipn:0.2.99".parse().unwrap();
+    let src: Eid = "ipn:0.3.1".parse().unwrap();
+    let dst: Eid = "ipn:0.2.99".parse().unwrap();
     let payload = [42u8; 1024];
 
     group.bench_function("forward-1bundle", |b| {
         b.iter(|| {
-            let (_, data) = hardy_bpv7::builder::Builder::new(src.clone(), dst.clone())
-                .with_payload(std::borrow::Cow::Borrowed(&payload))
-                .build(hardy_bpv7::creation_timestamp::CreationTimestamp::now())
+            let (_, data) = Builder::new(src.clone(), dst.clone())
+                .with_payload(Cow::Borrowed(&payload))
+                .build(CreationTimestamp::now())
                 .unwrap();
 
             rt.block_on(async {

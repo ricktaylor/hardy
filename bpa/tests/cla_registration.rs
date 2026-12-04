@@ -1,11 +1,9 @@
-//! Integration tests for the size-cap negotiation at CLA registration: the
-//! effective cap delivered to `Cla::on_register` is the minimum of the
-//! BPA's configured policy and the CLA's declared limit, clamped to the
-//! target's addressable bound.
-
 use core::num::NonZeroU64;
 use std::sync::Arc;
 
+// `Receiver` is the BPA stream trait below; flume's channel end is aliased (C20).
+use flume::{Receiver as FlumeReceiver, Sender, bounded};
+use hardy_async::sync::spin::Once;
 use hardy_bpa::{
     async_trait,
     bpa::{Bpa, BpaRegistration},
@@ -13,20 +11,19 @@ use hardy_bpa::{
     cla::{self, Cla, ClaInit},
     stream::{Receiver, Segment},
 };
-use hardy_bpv7::eid::NodeId;
+use hardy_bpv7::{bundle::Id, eid::NodeId};
 
-/// Records the effective cap `on_register` delivers.
 struct CapCla {
-    sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
-    cap_tx: flume::Sender<Option<NonZeroU64>>,
+    sink: Once<Box<dyn cla::Sink>>,
+    cap_tx: Sender<Option<NonZeroU64>>,
 }
 
 impl CapCla {
-    fn new() -> (Arc<Self>, flume::Receiver<Option<NonZeroU64>>) {
-        let (tx, rx) = flume::bounded(1);
+    fn new() -> (Arc<Self>, FlumeReceiver<Option<NonZeroU64>>) {
+        let (tx, rx) = bounded(1);
         (
             Arc::new(Self {
-                sink: hardy_async::sync::spin::Once::new(),
+                sink: Once::new(),
                 cap_tx: tx,
             }),
             rx,
@@ -52,7 +49,7 @@ impl Cla for CapCla {
         &self,
         _lane: Option<u32>,
         _cla_addr: &cla::ClaAddress,
-        _bundle_id: &hardy_bpv7::bundle::Id,
+        _bundle_id: &Id,
         _total_len: u64,
         _stream: &mut dyn Receiver<Segment>,
     ) -> cla::Result<cla::ForwardBundleResult> {
@@ -60,8 +57,8 @@ impl Cla for CapCla {
     }
 }
 
-// `on_register` completes before `register_cla` returns, so the recorded
-// cap is already in the channel — no waiting, no timing.
+// `on_register` completes before `register_cla` returns, so the cap is
+// already in the channel.
 async fn negotiate(builder: BpaBuilder, declared: Option<NonZeroU64>) -> (Bpa, Option<NonZeroU64>) {
     let bpa = builder.build().await.unwrap();
     bpa.start(false).await;
@@ -84,7 +81,6 @@ async fn negotiate(builder: BpaBuilder, declared: Option<NonZeroU64>) -> (Bpa, O
 
 const BPA_CAP: NonZeroU64 = NonZeroU64::new(64 * 1024).unwrap();
 
-/// A declaration below the BPA's cap is the effective cap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn declared_limit_below_bpa_cap_wins() {
     let declared = NonZeroU64::new(BPA_CAP.get() / 2).unwrap();
@@ -93,7 +89,6 @@ async fn declared_limit_below_bpa_cap_wins() {
     bpa.shutdown().await;
 }
 
-/// A declaration above the BPA's cap folds down to the BPA's cap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bpa_cap_wins_over_larger_declaration() {
     let declared = NonZeroU64::new(BPA_CAP.get() * 2).unwrap();
@@ -102,7 +97,6 @@ async fn bpa_cap_wins_over_larger_declaration() {
     bpa.shutdown().await;
 }
 
-/// No declaration: the effective cap is the BPA's own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_declaration_receives_bpa_cap() {
     let (bpa, effective) = negotiate(Bpa::builder().max_bundle_size(BPA_CAP), None).await;
@@ -110,9 +104,6 @@ async fn no_declaration_receives_bpa_cap() {
     bpa.shutdown().await;
 }
 
-/// A configured cap beyond the target's addressable bound is clamped to it
-/// at construction, and the clamped value is what registration advertises —
-/// the advertised and enforced caps always agree.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn over_addressable_cap_is_clamped_before_advertising() {
     let (bpa, effective) = negotiate(Bpa::builder().max_bundle_size(NonZeroU64::MAX), None).await;

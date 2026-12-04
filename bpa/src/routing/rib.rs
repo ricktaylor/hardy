@@ -1,3 +1,4 @@
+use alloc::sync::Arc;
 use core::hash::BuildHasher;
 
 use arc_swap::ArcSwap;
@@ -28,7 +29,7 @@ use super::{
     table::{Entry, LookupResult, RouteTable, Trail},
 };
 use crate::{
-    Arc, HashMap, HashSet,
+    HashMap, HashSet,
     bundle::Bundle,
     cla::{ClaAddressType, registry::Cla},
     dispatcher::Dispatcher,
@@ -38,39 +39,21 @@ use crate::{
     storage::store::Store,
 };
 
-/// The resolved inputs of a RIB lookup — the `{table, key}` pair
-/// [`Rib::decide`] reads from the bundle's own record at every lookup.
+/// The inputs of a RIB lookup: the `{table, key}` pair [`Rib::decide`] reads
+/// from the bundle's own record, which a Classifier writes through the
+/// metadata delta's `route_table` and `route_key` fields.
 ///
 /// `None` means the default in both halves: the default table, and the
-/// bundle's destination EID as the lookup key. Classifiers fill the halves
-/// through the delta's `route_table`/`route_key` fields; a bundle whose
-/// chain expressed no opinion looks up with the defaults.
-///
-/// Contract for key producers, recorded ahead of the first producer: the key
-/// replaces the destination for the *entire* walk, deciding node-level
-/// disposition — so a Classifier must never emit a key that resolves locally
-/// for a bundle that must forward (the segment-routing skip-self discipline;
-/// `docs/routing_table_redesign.md`, "Key selection").
-///
-/// The pair's influence ends at route selection: it picks the ECMP *group*
-/// (the route the walk resolves), never the *member* within it — member
-/// selection hashes the conversation `(source, destination)` only, the
-/// packet-entropy/lookup-state split every ECMP implementation observes. An
-/// explicit default in either half — the default table, or a key equal to
-/// the destination — is indistinguishable from unset.
-///
-/// Persisted in the bundle's classification group as the cache of the
-/// Classifier chain's last derivation; every lookup resolves from the
-/// record, so the persisted shape and the lookup input are one type by
-/// construction.
+/// bundle's destination as the lookup key. The key replaces the destination
+/// for the entire walk, so a Classifier must never emit a key that resolves
+/// locally for a bundle that must forward. The pair selects the route, never
+/// the ECMP member within it (`docs/routing_table_redesign.md`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct RoutingKey {
-    /// The routing table to walk. `None` selects the default table, and an
-    /// explicit [`TableId::DEFAULT`] is indistinguishable from `None`.
-    /// Naming any other table is a strict no-match while only the default
-    /// exists — the bundle Waits for its topology rather than leaking onto
-    /// another (wait-not-drop).
+    /// The routing table to walk. `None` and [`TableId::DEFAULT`] both
+    /// select the default table, and while only the default exists any
+    /// other table is a strict no-match and the bundle waits.
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Option::is_none")
@@ -85,16 +68,15 @@ pub struct RoutingKey {
 }
 
 impl RoutingKey {
-    /// Whether both halves are unset — the serde skip predicate that keeps
-    /// unkeyed records byte-identical to the prior at-rest shape.
+    /// Returns `true` if both halves are unset: the serde skip predicate
+    /// that keeps unkeyed records byte-identical to the earlier at-rest shape.
     #[cfg(feature = "serde")]
     pub fn is_unset(&self) -> bool {
         self.table.is_none() && self.key.is_none()
     }
 
-    /// The table the pair names, when it is not the default: while only the
-    /// default exists, a strict no-match that no route or registration can
-    /// satisfy.
+    /// The table the pair names when it is not the default: a strict
+    /// no-match while only the default exists.
     pub fn unknown_table(&self) -> Option<&TableId> {
         self.table
             .as_ref()
@@ -114,15 +96,13 @@ pub enum DispatchAction {
     Forward {
         /// The selected CLA peer.
         peer: u32,
-        /// The adjacency EID whose forward entry the lookup matched —
-        /// carried into the peer queue's assignment record.
+        /// The adjacency EID whose forward entry the lookup matched.
         next_hop: Eid,
     },
     Drop(Option<ReasonCode>),
 }
 
-/// An opaque identity token for a point-in-time route table, captured by
-/// [`Rib::table_snapshot`] or carried in a [`Decision`], and compared by
+/// An opaque identity token for a route table, compared by
 /// [`Rib::table_changed_since`].
 pub struct RibSnapshot(Arc<RouteTable>);
 
@@ -142,16 +122,13 @@ pub struct Rib {
     address_types: spin::Mutex<HashMap<ClaAddressType, Arc<Cla>>>,
     agents: spin::Mutex<HashMap<String, Arc<dyn RoutingAgent>>>,
     node_ids: Arc<NodeIds>,
-    // Fixed per-instance seed for deterministic ECMP peer selection.
-    // Random across BPA instances (unpredictable), but consistent within
-    // an instance so the same bundle always selects the same peer.
+    // Seeded once per instance, so the same bundle always selects the same
+    // ECMP peer.
     ecmp_hash_state: RandomState,
     pub(crate) tasks: TaskPool,
     poll_waiting_notify: Arc<Notify>,
-    // Waiting-poll requests raised so far (wrapping). The poll task records
-    // the count each poll covers, so a wakeup with nothing new — the permit
-    // `Notify` stores for a request that lands after a poll woke but before
-    // it read the count — skips the redundant scan.
+    // Requests raised so far; the poll task skips a wakeup whose count it
+    // has already covered.
     poll_requests: AtomicUsize,
     #[cfg(test)]
     polls_covered: AtomicUsize,
@@ -227,8 +204,8 @@ impl Rib {
                         break;
                     }
                     _ = rib.poll_waiting_notify.notified().fuse() => {
-                        // Read before scanning: every request counted here
-                        // made its change first, so this poll sees it.
+                        // Every request counted here made its change before
+                        // the scan.
                         let requested = rib.poll_requests.load(Ordering::Acquire);
                         if requested != covered {
                             dispatcher.poll_waiting(cancel_token.clone()).await;
@@ -249,21 +226,17 @@ impl Rib {
         self.request_poll();
     }
 
-    // Wakes the poll task to re-dispatch Waiting bundles. Callers make their
-    // routing or queue change first: the poll task reads the count before
-    // scanning, so a counted request's change is visible to that scan.
+    // Callers make their change before requesting, so the poll that counts
+    // the request sees it.
     fn request_poll(&self) {
         self.poll_requests.fetch_add(1, Ordering::Release);
         self.poll_waiting_notify.notify_one();
     }
 
-    /// Waits until the poll task has finished a poll covering every request
-    /// raised so far, so a test can order a bundle's arrival in Waiting after
-    /// the polls its own setup triggered.
+    // Waits until a poll has covered every request raised so far.
     #[cfg(test)]
     pub async fn poll_waiting_idle(&self) {
-        // The poll task's notify_one stores a permit if it lands between the
-        // check and the await, so no completion is missed.
+        // A notify_one between the check and the await stores a permit.
         while self.polls_covered.load(Ordering::Acquire)
             != self.poll_requests.load(Ordering::Acquire)
         {
@@ -275,8 +248,6 @@ impl Rib {
         self.tasks.shutdown().await;
     }
 
-    /// Route `bundle` against the current table, pairing the result with
-    /// the table it walked.
     #[cfg_attr(feature = "instrument", instrument(skip_all,fields(bundle.id = %bundle.id())))]
     pub fn decide(&self, bundle: &Bundle) -> Decision {
         let table = self.snapshot.load_full();
@@ -287,14 +258,8 @@ impl Rib {
     }
 
     fn find(&self, table: &RouteTable, bundle: &Bundle) -> Option<DispatchAction> {
-        // The lookup inputs are the record's own: the {table, key} the
-        // Classifier chain derived, destination-in-default-table when unset.
         let key = bundle.metadata.routing_key();
 
-        // Only the default table exists until the tables tranche: a lookup
-        // naming any other table is a strict no-match, and the bundle Waits
-        // for its topology rather than leaking onto this one. An explicit
-        // default is the default — the same normalisation as the key.
         if let Some(table_id) = key.unknown_table() {
             debug!("Lookup names unknown table {table_id:?}: no match");
             return None;
@@ -329,17 +294,13 @@ impl Rib {
         }
     }
 
-    /// Capture an identity token for the current route table contents.
-    ///
-    /// Every table mutation publishes a fresh `Arc` (and no-op mutations
-    /// publish nothing), so comparing tokens detects whether *any* routing
-    /// change — route, peer, or service registration — landed in between.
-    /// The token holds the table alive, so the comparison is ABA-free.
+    /// The token holds the table alive, so a later comparison is ABA-free.
     pub fn table_snapshot(&self) -> RibSnapshot {
         RibSnapshot(self.snapshot.load_full())
     }
 
-    /// Whether the route table has changed since `seen` was captured.
+    /// Returns `true` if the route table has changed since `seen` was
+    /// captured.
     pub fn table_changed_since(&self, seen: &RibSnapshot) -> bool {
         !Arc::ptr_eq(&seen.0, &self.snapshot.load_full())
     }
@@ -364,13 +325,9 @@ impl Rib {
 
         trace!(peers = ?peers, "Forward to CLA peers");
 
-        // Member selection hashes the conversation only. The RoutingKey's
-        // influence was spent selecting the group (the route the walk
-        // resolved): hashing lookup state here would split a conversation
-        // whose classification varies per bundle across members — the
-        // reordering ECMP affinity exists to prevent. Packet entropy picks
-        // the member; policy-injected entropy is the egress flow-label
-        // input's seat, not this one.
+        // Only the conversation is hashed: lookup state would split a
+        // conversation whose classification varies per bundle across
+        // members, the reordering ECMP affinity exists to prevent.
         let idx = if peers.len() > 1 {
             (self
                 .ecmp_hash_state
@@ -396,9 +353,8 @@ impl Rib {
         let pattern = self.expand_pattern(pattern);
         let action = self.expand_action(action);
 
-        // Mutate the authoritative table in place, then publish a clone
-        // to the snapshot for readers. The deep copy is acceptable here:
-        // route mutations are management-plane, not per-bundle.
+        // The clone published per mutation is affordable: route changes are
+        // management-plane, not per-bundle.
         let vias = {
             let mut table = self.table.lock();
 
@@ -420,7 +376,6 @@ impl Rib {
         };
 
         if matches!(action, Action::Route(_)) {
-            // Preempt any queues now resolving through the new route
             for v in vias {
                 if let Some(peers) = self.find_peers(&v) {
                     self.reset_peer_queues(peers).await;
@@ -428,7 +383,8 @@ impl Rib {
             }
         }
 
-        // notify if not AdminEndpoint
+        // The admin endpoint's entries exist from construction, so no Waiting
+        // bundle awaits them.
         if !matches!(action, Action::Internal(InternalAction::AdminEndpoint)) {
             self.request_poll();
         }
@@ -472,9 +428,8 @@ impl Rib {
                 }
             }
             Action::Internal(InternalAction::Forward(peer)) => {
-                // The peer adjacency itself is going: queued bundles re-route,
-                // and transfers already accepted by the CLA resolve as
-                // outcome-unknown and re-route too.
+                // Transfers the CLA already accepted resolve as
+                // outcome-unknown and re-route with the queued bundles.
                 let queued = self.store.reset_peer_queue(peer).await;
                 let in_flight = self.store.reset_peer_ack_pending(peer).await;
                 if queued || in_flight {
@@ -482,11 +437,7 @@ impl Rib {
                 }
             }
             Action::Internal(InternalAction::Local(ref service)) => {
-                // The service is going: bundles queued in its delivery
-                // channel re-park to await the next registration (the local
-                // analogue of the peer sweeps above). In-flight deliveries
-                // (DeliveryAckPending) are untouched — they resolve
-                // themselves.
+                // In-flight deliveries (DeliveryAckPending) resolve themselves.
                 self.store.reset_service_queue(service.eid()).await;
                 self.request_poll();
             }
@@ -612,12 +563,7 @@ impl Rib {
     }
 
     pub(crate) async fn shutdown_agents(&self) {
-        let agents = {
-            let mut locked = self.agents.lock();
-            let mut v = Vec::with_capacity(locked.len());
-            v.extend(locked.drain());
-            v
-        };
+        let agents = self.agents.lock().drain().collect::<Vec<_>>();
 
         if !agents.is_empty() {
             metrics::gauge!("bpa.rib.agents").decrement(agents.len() as f64);
@@ -672,16 +618,18 @@ impl Rib {
 
 #[cfg(test)]
 mod tests {
-    use core::num::NonZeroUsize;
+    use core::{num::NonZeroUsize, pin::pin};
 
+    use futures::poll;
     use hardy_bpv7::eid::{IpnNodeId, Service as EidService};
 
     use super::*;
-    use crate::bundle::tests::test_bundle;
-    use crate::filter::slots::MetadataDelta;
-    use crate::services::registry::ServiceImpl;
-    use crate::services::tests::NullService;
-    use crate::storage::{BundleMemStorage, MetadataMemStorage};
+    use crate::{
+        bundle::{BundleStatus, tests::test_bundle},
+        filter::slots::MetadataDelta,
+        services::{registry::ServiceImpl, tests::NullService},
+        storage::{BundleMemStorage, MetadataMemStorage},
+    };
 
     fn make_store() -> Arc<Store> {
         Arc::new(Store::new(
@@ -707,12 +655,11 @@ mod tests {
         make_rib_from(make_store())
     }
 
-    /// A complete `Service` for route entries: `Service::new` demands the
-    /// delivery queue and canonical EID, so the test wires a real channel.
+    // `Service::new` demands a delivery queue, so a real channel is wired.
     fn make_service(store: &Arc<Store>, eid: &str) -> Arc<Service> {
         let eid: Eid = eid.parse().unwrap();
         let (tx, _rx) = store.channel(
-            crate::bundle::BundleStatus::DeliverPending {
+            BundleStatus::DeliverPending {
                 service: eid.clone(),
             },
             1,
@@ -758,8 +705,6 @@ mod tests {
         })
     }
 
-    // Writes the routing inputs the way production does: through the
-    // classification group's delta-apply write path.
     fn set_routing(bundle: &mut Bundle, table: Option<TableId>, key: Option<&str>) {
         bundle.metadata.apply(MetadataDelta {
             route_table: table,
@@ -805,8 +750,6 @@ mod tests {
     fn test_via_chain_next_hop_is_adjacent_neighbour() {
         let rib = make_rib();
 
-        // Two levels of via indirection ending at a directly-connected neighbour:
-        //   ipn:0.50.* -> via ipn:0.40.0 -> via ipn:0.3.0 -> Forward(77)
         add_route(
             &rib,
             "ipn:0.50.*",
@@ -829,9 +772,6 @@ mod tests {
             panic!("Via chain must resolve to the adjacent neighbour's peer");
         };
 
-        // The next-hop carried into the queue assignment must be the adjacent
-        // neighbour (ipn:0.3.0), not the first intermediate gateway
-        // (ipn:0.40.0).
         assert_eq!(next_hop, "ipn:0.3.0".parse().unwrap());
     }
 
@@ -935,18 +875,14 @@ mod tests {
         add_local_forward(&rib, ipn_node(11), 11);
 
         let bundle = make_bundle("ipn:0.50.1");
-        let result1 = rib.decide(&bundle).action;
-        let peer1 = match result1 {
-            Some(DispatchAction::Forward { peer: p, .. }) => p,
-            other => panic!("Expected Forward, got {other:?}"),
+        let Some(DispatchAction::Forward { peer: peer1, .. }) = rib.decide(&bundle).action else {
+            panic!("expected Forward");
         };
 
         let mut bundle2 = make_bundle("ipn:0.50.1");
         bundle2.bpv7.primary.id = bundle.id().clone();
-        let result2 = rib.decide(&bundle2).action;
-        let peer2 = match result2 {
-            Some(DispatchAction::Forward { peer: p, .. }) => p,
-            other => panic!("Expected Forward, got {other:?}"),
+        let Some(DispatchAction::Forward { peer: peer2, .. }) = rib.decide(&bundle2).action else {
+            panic!("expected Forward");
         };
 
         assert_eq!(peer1, peer2, "ECMP selection must be deterministic");
@@ -976,34 +912,29 @@ mod tests {
         add_local_forward(&rib, ipn_node(10), 10);
         add_local_forward(&rib, ipn_node(11), 11);
 
-        // A keyed walk reaches the ECMP group even when the destination has
-        // no route of its own — the key selects the group.
         let mut bundle = make_bundle("ipn:0.60.1");
         set_routing(&mut bundle, None, Some("ipn:0.50.7"));
-        let keyed_off_destination = match rib.decide(&bundle).action {
-            Some(DispatchAction::Forward { peer, .. }) => peer,
-            other => panic!("Expected Forward, got {other:?}"),
+        let Some(DispatchAction::Forward {
+            peer: keyed_off_destination,
+            ..
+        }) = rib.decide(&bundle).action
+        else {
+            panic!("expected Forward");
         };
         assert!(
             keyed_off_destination == 10 || keyed_off_destination == 11,
             "Peer must be one of the ECMP targets, got {keyed_off_destination}"
         );
 
-        // Member selection hashes the conversation only: the same
-        // (source, destination) selects the same member whatever the
-        // RoutingKey, provided the walks resolve to the same group. This
-        // holds for every hash seed — lookup state is not hash input.
         let bundle = make_bundle("ipn:0.50.1");
-        let unkeyed = match rib.decide(&bundle).action {
-            Some(DispatchAction::Forward { peer, .. }) => peer,
-            other => panic!("Expected Forward, got {other:?}"),
+        let Some(DispatchAction::Forward { peer: unkeyed, .. }) = rib.decide(&bundle).action else {
+            panic!("expected Forward");
         };
         let mut keyed = make_bundle("ipn:0.50.1");
         keyed.bpv7.primary.id = bundle.id().clone();
         set_routing(&mut keyed, Some(TableId::DEFAULT), Some("ipn:0.50.7"));
-        let keyed = match rib.decide(&keyed).action {
-            Some(DispatchAction::Forward { peer, .. }) => peer,
-            other => panic!("Expected Forward, got {other:?}"),
+        let Some(DispatchAction::Forward { peer: keyed, .. }) = rib.decide(&keyed).action else {
+            panic!("expected Forward");
         };
         assert_eq!(
             unkeyed, keyed,
@@ -1015,33 +946,25 @@ mod tests {
     fn test_ecmp_direct_forwards() {
         let rib = make_rib();
 
-        // Two direct forward peers for the same node (redundant CLA links)
         add_local_forward(&rib, ipn_node(2), 42);
         add_local_forward(&rib, ipn_node(2), 43);
 
-        // find_peers returns both
         let peers = rib.find_peers(&"ipn:0.2.1".parse().unwrap());
         assert_eq!(peers, Some([42, 43].into()));
 
-        // find resolves deterministically to one of them
         let bundle = make_bundle("ipn:0.2.1");
-        let result = rib.decide(&bundle).action;
-        let peer = match result {
-            Some(DispatchAction::Forward { peer: p, .. }) => p,
-            other => panic!("Expected Forward, got {other:?}"),
+        let Some(DispatchAction::Forward { peer, .. }) = rib.decide(&bundle).action else {
+            panic!("expected Forward");
         };
         assert!(
             peer == 42 || peer == 43,
             "Peer must be one of the direct forwards, got {peer}"
         );
 
-        // Same bundle deterministically picks the same peer
         let mut bundle2 = make_bundle("ipn:0.2.1");
         bundle2.bpv7.primary.id = bundle.id().clone();
-        let result2 = rib.decide(&bundle2).action;
-        let peer2 = match result2 {
-            Some(DispatchAction::Forward { peer: p, .. }) => p,
-            other => panic!("Expected Forward, got {other:?}"),
+        let Some(DispatchAction::Forward { peer: peer2, .. }) = rib.decide(&bundle2).action else {
+            panic!("expected Forward");
         };
         assert_eq!(peer, peer2, "ECMP selection must be deterministic");
     }
@@ -1051,7 +974,6 @@ mod tests {
         let rib = make_rib();
         add_local_forward(&rib, ipn_node(2), 42);
 
-        // No route exists for the destination; the key routes the bundle.
         let mut bundle = make_bundle("ipn:0.50.1");
         set_routing(&mut bundle, None, Some("ipn:0.2.1"));
         let result = rib.decide(&bundle).action;
@@ -1060,8 +982,6 @@ mod tests {
             "The key must drive the walk when the destination has no route, got {result:?}"
         );
 
-        // The override is total: a key with no route waits, even though the
-        // destination itself has one.
         let mut bundle = make_bundle("ipn:0.2.1");
         set_routing(&mut bundle, None, Some("ipn:0.60.1"));
         let result = rib.decide(&bundle).action;
@@ -1084,8 +1004,6 @@ mod tests {
             "A lookup naming a table that does not exist must wait, not fall through, got {result:?}"
         );
 
-        // An explicit default table is the default table (per-field
-        // last-writer-wins overwrites the stored table).
         set_routing(&mut bundle, Some(TableId::DEFAULT), None);
         let result = rib.decide(&bundle).action;
         assert!(
@@ -1248,12 +1166,11 @@ mod tests {
     async fn test_route_add_wakes_waiting_poller() {
         let rib = make_rib();
 
-        // A connected but idle peer for ipn:0.2.0 — no queued bundles, so
-        // reset_peer_queues() flips nothing.
+        // An idle peer: no queued bundle, so reset_peer_queues() flips nothing.
         add_local_forward(&rib, ipn_node(2), 42);
 
-        let mut notified = core::pin::pin!(rib.poll_waiting_notify.notified());
-        assert!(futures::poll!(notified.as_mut()).is_pending());
+        let mut notified = pin!(rib.poll_waiting_notify.notified());
+        assert!(poll!(notified.as_mut()).is_pending());
 
         rib.add(
             "ipn:0.7.*".parse().unwrap(),
@@ -1265,7 +1182,7 @@ mod tests {
         .unwrap();
 
         assert!(
-            futures::poll!(notified.as_mut()).is_ready(),
+            poll!(notified.as_mut()).is_ready(),
             "Route add must wake the Waiting poller even when no peer queue was preempted"
         );
     }

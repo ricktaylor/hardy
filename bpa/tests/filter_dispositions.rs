@@ -1,15 +1,3 @@
-//! Filter hooks through the real pipeline: what the dispatcher does with each
-//! filter outcome — the Ingress, Originate and Deliver rows of the
-//! disposition table in the `filter` module docs (nothing at Egress drops a
-//! bundle) — the per-hop writes that follow the Egress Rewriters, and an
-//! annotation slot carried across the store. Stored bytes that do not decode
-//! are fatal, so the unit tests pin them: a panic inside a running BPA aborts
-//! the test process.
-//!
-//! A correct Rewriter meets a call-time refusal — never the fail-stop — on a
-//! bundle whose primary block forbids its edit: the flags are the sender's
-//! choice, so an abort there would hand any peer a node-kill.
-
 use core::{
     num::{NonZeroU8, NonZeroU64},
     time::Duration,
@@ -22,6 +10,12 @@ use std::{
     },
 };
 
+// `Sender` and `Receiver` are the BPA stream traits below; flume's channel
+// ends are aliased (C20).
+use flume::{Receiver as FlumeReceiver, Sender as FlumeSender, bounded, unbounded};
+use hardy_async::sync::spin::Once;
+#[cfg(feature = "rfc9173")]
+use hardy_bpa::keys::KeyProvider;
 use hardy_bpa::{
     Bytes, async_trait,
     bpa::{Bpa, BpaRegistration},
@@ -40,50 +34,59 @@ use hardy_bpa::{
     },
     stream::{Receiver, RecvError, Segment, Sender, buffer_stream},
 };
-// Aliased: the editor's error, beside the bpv7 `Error` imported here.
+// Bpv7's `Bundle` is aliased beside the BPA record, and the key `Type`
+// beside the block `Type` (C20).
+#[cfg(feature = "rfc9173")]
+use hardy_bpv7::{
+    Bundle as Bpv7Bundle,
+    bpsec::{
+        encryptor::{self, Encryptor},
+        key::{EncAlgorithm, Key, KeyAlgorithm, KeySet, KeySource, Operation, Type as KeyType},
+        signer::{self, Signer},
+    },
+};
+// The editor's error is aliased beside the bpv7 `Error` (C20), and the EID
+// service number beside the `services` module.
 use hardy_bpv7::{
     Error,
     block::{Flags as BlockFlags, Type},
     builder::Builder,
-    bundle::{Flags as BundleFlags, Id},
+    bundle::{Flags as BundleFlags, FragmentInfo, Id},
     crc::CrcType,
     creation_timestamp::CreationTimestamp,
-    eid::{Eid, IpnNodeId, NodeId, Service},
+    editor::{Chunk, Editor},
+    eid::{Eid, IpnNodeId, NodeId, Service as ServiceId},
     extension_editor::Error as EditorError,
     hop_info::HopInfo,
     parse::parse,
     reader::Availability,
     status_report::{AdministrativeRecord, BundleStatusReport, ReasonCode},
 };
-use hardy_cbor::encode::emit;
+// The CBOR `parse` is written through its module beside bpv7's (C52).
+use hardy_cbor::{decode, encode::emit};
+#[cfg(feature = "rfc9173")]
+use rand::{TryRng, rngs::SysRng};
+use time::OffsetDateTime;
+use tokio::time::timeout;
 
-// The block type the inserting Rewriter adds.
 const INSERTED: Type = Type::Unrecognised(200);
 
-// A remote source (report-to), a remote destination behind the same peer,
-// and the local service endpoint.
 const SOURCE: &str = "ipn:0.3.1";
 const REMOTE: &str = "ipn:0.2.99";
 const LOCAL: &str = "ipn:0.1.42";
 
-// What an insert that asks for a status report on failure came to.
 #[derive(Debug, PartialEq)]
 enum InsertOutcome {
     Inserted,
-    // Refused with the parser's error for the forbidden flag.
     RefusedInvalidFlags,
     Other(String),
 }
 
-// Inserts one extension block with the given flags and treats a refusal as
-// its no-match path, recording every outcome.
 struct FlaggedInserter {
     flags: BlockFlags,
     outcomes: Arc<Mutex<Vec<InsertOutcome>>>,
 }
 
-// Requests a status report on failure — as bpv7's own
-// `Builder::with_hop_count` flags its block.
 fn report_on_failure() -> BlockFlags {
     BlockFlags {
         report_on_failure: true,
@@ -107,12 +110,10 @@ impl Rewriter for FlaggedInserter {
     }
 }
 
-// Drops the bundles addressed to `destination` with `reason`, signalling each
-// drop; passes everything else — the status reports it causes included.
 struct DestinationDropper {
     destination: Eid,
     reason: Option<ReasonCode>,
-    dropped_tx: flume::Sender<()>,
+    dropped_tx: FlumeSender<()>,
 }
 
 impl Verifier for DestinationDropper {
@@ -125,9 +126,6 @@ impl Verifier for DestinationDropper {
     }
 }
 
-// Bundle storage the tests can see into: counts saves (a status report is
-// saved before it is queued, so every report the node originates is one
-// save).
 struct ObservedStorage {
     inner: BundleMemStorage,
     saves: AtomicUsize,
@@ -166,11 +164,9 @@ impl BundleStorage for ObservedStorage {
     }
 }
 
-// Metadata storage that reports every park: each successful swap into
-// `Waiting` or `WaitingForService`.
 struct ObservedMetadata {
     inner: MetadataMemStorage,
-    parked_tx: flume::Sender<BundleStatus>,
+    parked_tx: FlumeSender<BundleStatus>,
 }
 
 #[async_trait]
@@ -272,7 +268,6 @@ impl MetadataStorage for ObservedMetadata {
 
 hardy_bpa::slot!(static MARK: u32);
 
-// Writes the `MARK` annotation slot at the Ingress hook.
 struct SlotWriter(u32);
 
 impl Classifier for SlotWriter {
@@ -283,9 +278,8 @@ impl Classifier for SlotWriter {
     }
 }
 
-// Reports the `MARK` slot's value as the Egress hook sees it; edits nothing.
 struct SlotReader {
-    seen_tx: flume::Sender<Option<u32>>,
+    seen_tx: FlumeSender<Option<u32>>,
 }
 
 impl Rewriter for SlotReader {
@@ -294,10 +288,9 @@ impl Rewriter for SlotReader {
     }
 }
 
-// An application that only sends.
 struct SendingApp {
-    // Held: dropping the sink unregisters the application.
-    sink: hardy_async::sync::spin::Once<Box<dyn services::ApplicationSink>>,
+    // Dropping the sink unregisters the application.
+    sink: Once<Box<dyn services::ApplicationSink>>,
 }
 
 #[async_trait]
@@ -311,7 +304,7 @@ impl services::Application for SendingApp {
     async fn on_deliver(
         &self,
         _bundle_id: &Id,
-        _expiry: time::OffsetDateTime,
+        _expiry: OffsetDateTime,
         _ack_requested: bool,
         total_len: u64,
         stream: &mut dyn Receiver<Segment>,
@@ -326,14 +319,14 @@ impl services::Application for SendingApp {
         _from: &Eid,
         _kind: services::StatusNotify,
         _reason: ReasonCode,
-        _timestamp: Option<time::OffsetDateTime>,
+        _timestamp: Option<OffsetDateTime>,
     ) {
     }
 }
 
 struct CapturingCla {
-    sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
-    forwarded_tx: flume::Sender<Bytes>,
+    sink: Once<Box<dyn cla::Sink>>,
+    forwarded_tx: FlumeSender<Bytes>,
 }
 
 #[async_trait]
@@ -363,11 +356,10 @@ impl cla::Cla for CapturingCla {
     }
 }
 
-// A raw-bundle service: sees the rewritten extension blocks.
 struct CapturingService {
-    // Held: dropping the sink unregisters the service.
-    sink: hardy_async::sync::spin::Once<Box<dyn services::ServiceSink>>,
-    delivered_tx: flume::Sender<Bytes>,
+    // Dropping the sink unregisters the service.
+    sink: Once<Box<dyn services::ServiceSink>>,
+    delivered_tx: FlumeSender<Bytes>,
 }
 
 #[async_trait]
@@ -381,7 +373,7 @@ impl services::Service for CapturingService {
     async fn on_deliver(
         &self,
         _bundle_id: &Id,
-        _expiry: time::OffsetDateTime,
+        _expiry: OffsetDateTime,
         total_len: u64,
         stream: &mut dyn Receiver<Segment>,
     ) -> services::Result<()> {
@@ -396,7 +388,7 @@ impl services::Service for CapturingService {
         _from: &Eid,
         _kind: services::StatusNotify,
         _reason: ReasonCode,
-        _timestamp: Option<time::OffsetDateTime>,
+        _timestamp: Option<OffsetDateTime>,
     ) {
     }
 }
@@ -408,17 +400,14 @@ fn node(node_number: u32) -> NodeId {
     })
 }
 
-// Builds and starts `builder` as ipn:0.1, with a CLA whose one peer serves
-// ipn:0.2 and ipn:0.3 — the route out for forwarded bundles and for the
-// reports to the source alike.
-async fn setup(builder: BpaBuilder) -> (Bpa, Arc<CapturingCla>, flume::Receiver<Bytes>) {
+async fn setup(builder: BpaBuilder) -> (Bpa, Arc<CapturingCla>, FlumeReceiver<Bytes>) {
     let node_ids = NodeIds::try_from([node(1)].as_slice()).unwrap();
     let bpa = builder.node_ids(node_ids).build().await.unwrap();
     bpa.start(false).await;
 
-    let (forwarded_tx, forwarded_rx) = flume::bounded(16);
+    let (forwarded_tx, forwarded_rx) = bounded(16);
     let cla = Arc::new(CapturingCla {
-        sink: hardy_async::sync::spin::Once::new(),
+        sink: Once::new(),
         forwarded_tx,
     });
     bpa.register_cla(
@@ -441,21 +430,18 @@ async fn setup(builder: BpaBuilder) -> (Bpa, Arc<CapturingCla>, flume::Receiver<
     (bpa, cla, forwarded_rx)
 }
 
-// Registers a capturing raw service at `LOCAL`. The returned service must
-// be held for the test's duration: the registry does not keep it alive.
-async fn register_service(bpa: &Bpa) -> (Arc<CapturingService>, flume::Receiver<Bytes>) {
-    let (delivered_tx, delivered_rx) = flume::bounded(16);
+async fn register_service(bpa: &Bpa) -> (Arc<CapturingService>, FlumeReceiver<Bytes>) {
+    let (delivered_tx, delivered_rx) = bounded(16);
     let service = Arc::new(CapturingService {
-        sink: hardy_async::sync::spin::Once::new(),
+        sink: Once::new(),
         delivered_tx,
     });
-    bpa.register_service(Service::Ipn(42), service.clone())
+    bpa.register_service(ServiceId::Ipn(42), service.clone())
         .await
         .unwrap();
     (service, delivered_rx)
 }
 
-// Hands a bundle to the BPA as an arrival from ipn:0.2, returning its id.
 async fn arrive(cla: &CapturingCla, source: &str, flags: BundleFlags, destination: &str) -> Id {
     let (built, data) = Builder::new(source.parse().unwrap(), destination.parse().unwrap())
         .with_flags(flags)
@@ -475,17 +461,15 @@ async fn arrive(cla: &CapturingCla, source: &str, flags: BundleFlags, destinatio
     built.primary.id
 }
 
-// Waits for the next item on `rx`.
-async fn next<T>(rx: &flume::Receiver<T>) -> T {
+async fn next<T>(rx: &FlumeReceiver<T>) -> T {
     // Event-driven wait; the timeout only bounds a regression.
-    tokio::time::timeout(tokio::time::Duration::from_secs(5), rx.recv_async())
+    timeout(Duration::from_secs(5), rx.recv_async())
         .await
         .expect("Timeout waiting for the pipeline")
         .expect("Channel closed")
 }
 
-// The next bundle on `rx`, parsed: whether it carries the inserted block.
-async fn next_carries_inserted(rx: &flume::Receiver<Bytes>) -> bool {
+async fn next_carries_inserted(rx: &FlumeReceiver<Bytes>) -> bool {
     let parsed = parse(next(rx).await).expect("the bundle leaving the node must parse");
     parsed
         .bundle
@@ -494,8 +478,7 @@ async fn next_carries_inserted(rx: &flume::Receiver<Bytes>) -> bool {
         .any(|b| b.block_type == INSERTED)
 }
 
-// The next bundle on `rx`, which must be a status report.
-async fn next_report(rx: &flume::Receiver<Bytes>) -> BundleStatusReport {
+async fn next_report(rx: &FlumeReceiver<Bytes>) -> BundleStatusReport {
     let parsed = parse(next(rx).await).expect("the report must parse");
     assert!(
         parsed.bundle.primary.flags.is_admin_record,
@@ -505,7 +488,7 @@ async fn next_report(rx: &flume::Receiver<Bytes>) -> BundleStatusReport {
         .payload(&parsed.data)
         .expect("the report payload is resident");
     let AdministrativeRecord::BundleStatusReport(report) =
-        hardy_cbor::decode::parse(body).expect("the payload is an administrative record");
+        decode::parse(body).expect("the payload is an administrative record");
     report
 }
 
@@ -516,7 +499,6 @@ fn report_requested() -> BundleFlags {
     }
 }
 
-// The hooks a test Verifier registers at (there is no Egress Verifier).
 #[derive(Clone, Copy)]
 enum Hook {
     Ingress,
@@ -524,9 +506,6 @@ enum Hook {
     Deliver,
 }
 
-// A BPA with status reports on, observed storage, and a Verifier at `hook`
-// that drops the bundles addressed to `destination` with `reason`: (bpa,
-// cla, forwarded, drops, storage, metadata).
 async fn dropping_setup(
     hook: Hook,
     destination: &str,
@@ -534,12 +513,12 @@ async fn dropping_setup(
 ) -> (
     Bpa,
     Arc<CapturingCla>,
-    flume::Receiver<Bytes>,
-    flume::Receiver<()>,
+    FlumeReceiver<Bytes>,
+    FlumeReceiver<()>,
     Arc<ObservedStorage>,
     Arc<MetadataMemStorage>,
 ) {
-    let (dropped_tx, dropped_rx) = flume::unbounded();
+    let (dropped_tx, dropped_rx) = unbounded();
     let dropper = DestinationDropper {
         destination: destination.parse().unwrap(),
         reason,
@@ -565,9 +544,7 @@ async fn dropping_setup(
     (bpa, cla, forwarded_rx, dropped_rx, storage, metadata)
 }
 
-/// CRIT-1 at Egress: a transit bundle with only `is_admin_record` set — no
-/// local registration involved — forbids the Rewriter's flag. The insert is
-/// refused with the parser's error and the bundle is forwarded unedited.
+// CRIT-1 at Egress.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn egress_rewriter_meets_a_refusal_on_an_admin_record() {
     let outcomes = Arc::new(Mutex::new(Vec::new()));
@@ -581,7 +558,6 @@ async fn egress_rewriter_meets_a_refusal_on_an_admin_record() {
     );
     let (bpa, cla, forwarded_rx) = setup(Bpa::builder().add_filters(pack)).await;
 
-    // Control: an ordinary transit bundle takes the insert.
     arrive(&cla, SOURCE, BundleFlags::default(), REMOTE).await;
     assert!(next_carries_inserted(&forwarded_rx).await);
 
@@ -599,9 +575,7 @@ async fn egress_rewriter_meets_a_refusal_on_an_admin_record() {
     );
 }
 
-/// CRIT-1 at Deliver: an anonymous (null-source) bundle forbids the
-/// Rewriter's flag. The insert is refused with the parser's error and the
-/// bundle is delivered unedited.
+// CRIT-1 at Deliver.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deliver_rewriter_meets_a_refusal_on_a_null_source() {
     let outcomes = Arc::new(Mutex::new(Vec::new()));
@@ -616,11 +590,10 @@ async fn deliver_rewriter_meets_a_refusal_on_a_null_source() {
     let (bpa, cla, _forwarded_rx) = setup(Bpa::builder().add_filters(pack)).await;
     let (_service, delivered_rx) = register_service(&bpa).await;
 
-    // Control: an ordinary arrival takes the insert.
     arrive(&cla, SOURCE, BundleFlags::default(), LOCAL).await;
     assert!(next_carries_inserted(&delivered_rx).await);
 
-    // A null source must also forbid fragmentation (RFC 9171 §4.2.3-4).
+    // RFC 9171 Sections 4.2.3 and 4.2.4: a null source forbids fragmentation.
     let anonymous = BundleFlags {
         do_not_fragment: true,
         ..Default::default()
@@ -635,8 +608,6 @@ async fn deliver_rewriter_meets_a_refusal_on_a_null_source() {
     );
 }
 
-/// Deliver `Drop(Some(reason))`: one deletion report carrying the filter's
-/// reason; the bundle is not delivered and its record is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deliver_drop_with_a_reason_reports_once() {
     let (bpa, cla, forwarded_rx, _dropped_rx, storage, metadata) =
@@ -649,7 +620,7 @@ async fn deliver_drop_with_a_reason_reports_once() {
     assert!(report.deleted.is_some());
     assert_eq!(report.reason, ReasonCode::TrafficPared);
 
-    // The completed shutdown is the barrier proving the absences.
+    // The completed shutdown is the barrier for the absences below.
     bpa.shutdown().await;
     assert!(delivered_rx.is_empty(), "a dropped bundle is not delivered");
     assert!(
@@ -660,8 +631,6 @@ async fn deliver_drop_with_a_reason_reports_once() {
     assert!(metadata.get(&id).await.unwrap().is_none());
 }
 
-/// Deliver `Drop(None)`: silent even though the bundle requests deletion
-/// reports; the bundle is not delivered and its record is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deliver_drop_without_a_reason_is_silent() {
     let (bpa, cla, forwarded_rx, dropped_rx, storage, metadata) =
@@ -671,7 +640,7 @@ async fn deliver_drop_without_a_reason_is_silent() {
     let id = arrive(&cla, SOURCE, report_requested(), LOCAL).await;
     next(&dropped_rx).await;
 
-    // The completed shutdown is the barrier proving the absences.
+    // The completed shutdown is the barrier for the absences below.
     bpa.shutdown().await;
     assert!(delivered_rx.is_empty(), "a dropped bundle is not delivered");
     assert!(forwarded_rx.is_empty(), "no report leaves the node");
@@ -679,8 +648,6 @@ async fn deliver_drop_without_a_reason_is_silent() {
     assert!(metadata.get(&id).await.unwrap().is_none());
 }
 
-// Removes the Hop Count and Bundle Age blocks it is handed, recording each
-// removal the editor accepted.
 struct PerHopRemover {
     removed: Arc<Mutex<Vec<Type>>>,
 }
@@ -702,10 +669,6 @@ impl Rewriter for PerHopRemover {
     }
 }
 
-/// The per-hop writes follow the Egress Rewriters and supersede their edits
-/// to the blocks they write: a Rewriter removes a clockless bundle's Bundle
-/// Age and its Hop Count, and the transmitted bundle carries both again, as
-/// this hop writes them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn per_hop_writes_supersede_an_egress_rewriter() {
     let removed = Arc::new(Mutex::new(Vec::new()));
@@ -718,8 +681,8 @@ async fn per_hop_writes_supersede_an_egress_rewriter() {
     );
     let (bpa, cla, forwarded_rx) = setup(Bpa::builder().add_filters(pack)).await;
 
-    // No creation clock: the Bundle Age block is the bundle's only expiry
-    // signal, and every forwarder must increase it.
+    // With no creation clock, the Bundle Age block is the only expiry
+    // signal, which every forwarder must increase.
     let (_, data) = Builder::new(SOURCE.parse().unwrap(), REMOTE.parse().unwrap())
         .with_hop_count(&HopInfo {
             limit: NonZeroU8::new(64).unwrap(),
@@ -770,13 +733,9 @@ async fn per_hop_writes_supersede_an_egress_rewriter() {
     bpa.shutdown().await;
 }
 
-// Registers a sending application at `LOCAL` and sends one report-requesting
-// payload to `REMOTE`, returning the send's outcome.
 async fn originate(bpa: &Bpa) -> services::Result<Id> {
-    let app = Arc::new(SendingApp {
-        sink: hardy_async::sync::spin::Once::new(),
-    });
-    bpa.register_application(Service::Ipn(42), app.clone())
+    let app = Arc::new(SendingApp { sink: Once::new() });
+    bpa.register_application(ServiceId::Ipn(42), app.clone())
         .await
         .unwrap();
     let options = services::SendOptions {
@@ -804,9 +763,6 @@ fn reception_and_deletion_requested() -> BundleFlags {
     }
 }
 
-/// Ingress `Drop(Some(reason))`: disposed of at the pre-drain gate — the
-/// arrival is never stored — with one combined reception + deletion report
-/// carrying the filter's reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ingress_drop_with_a_reason_reports_before_storing() {
     let (bpa, cla, forwarded_rx, _dropped_rx, storage, _metadata) =
@@ -819,7 +775,7 @@ async fn ingress_drop_with_a_reason_reports_before_storing() {
     assert!(report.deleted.is_some());
     assert_eq!(report.reason, ReasonCode::TrafficPared);
 
-    // The completed shutdown is the barrier proving the absences.
+    // The completed shutdown is the barrier for the absences below.
     bpa.shutdown().await;
     assert!(forwarded_rx.is_empty(), "the bundle is not forwarded");
     assert_eq!(
@@ -829,9 +785,6 @@ async fn ingress_drop_with_a_reason_reports_before_storing() {
     );
 }
 
-/// Ingress `Drop(None)`: no deletion assertion even though the bundle asks
-/// for one, but a requested reception report is still sent; the arrival is
-/// never stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ingress_drop_without_a_reason_reports_reception_only() {
     let (bpa, cla, forwarded_rx, _dropped_rx, storage, _metadata) =
@@ -846,7 +799,7 @@ async fn ingress_drop_without_a_reason_reports_reception_only() {
         "a silent drop asserts no deletion"
     );
 
-    // The completed shutdown is the barrier proving the absences.
+    // The completed shutdown is the barrier for the absences below.
     bpa.shutdown().await;
     assert!(forwarded_rx.is_empty(), "the bundle is not forwarded");
     assert_eq!(
@@ -856,9 +809,6 @@ async fn ingress_drop_without_a_reason_reports_reception_only() {
     );
 }
 
-/// Originate `Drop(Some(reason))`: the reason returns to the sender as
-/// `services::Error::Dropped`; nothing is stored and no report is sent,
-/// though the send requested them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn originate_drop_with_a_reason_returns_it_to_the_sender() {
     let (bpa, _cla, forwarded_rx, _dropped_rx, storage, _metadata) =
@@ -869,7 +819,7 @@ async fn originate_drop_with_a_reason_returns_it_to_the_sender() {
         Err(services::Error::Dropped(Some(ReasonCode::TrafficPared)))
     ));
 
-    // The completed shutdown is the barrier proving the absences.
+    // The completed shutdown is the barrier for the absences below.
     bpa.shutdown().await;
     assert!(forwarded_rx.is_empty(), "nothing leaves the node");
     assert_eq!(
@@ -879,8 +829,6 @@ async fn originate_drop_with_a_reason_returns_it_to_the_sender() {
     );
 }
 
-/// Originate `Drop(None)`: the sender gets `services::Error::Dropped(None)`;
-/// nothing is stored and no report is sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn originate_drop_without_a_reason_returns_none_to_the_sender() {
     let (bpa, _cla, forwarded_rx, _dropped_rx, storage, _metadata) =
@@ -891,7 +839,7 @@ async fn originate_drop_without_a_reason_returns_none_to_the_sender() {
         Err(services::Error::Dropped(None))
     ));
 
-    // The completed shutdown is the barrier proving the absences.
+    // The completed shutdown is the barrier for the absences below.
     bpa.shutdown().await;
     assert!(forwarded_rx.is_empty(), "nothing leaves the node");
     assert_eq!(
@@ -901,16 +849,13 @@ async fn originate_drop_without_a_reason_returns_none_to_the_sender() {
     );
 }
 
-/// A slot an Ingress Classifier writes is persisted with the record and read
-/// by an Egress filter after the store checkpoint: the bundle parks for want
-/// of a route, so the Egress hook can only see what the store kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ingress_slot_reaches_egress_across_the_store() {
     let mut pack = FilterPack::new("test");
     pack.ingress_classifier("writer", SlotWriter(7));
-    let (seen_tx, seen_rx) = flume::unbounded();
+    let (seen_tx, seen_rx) = unbounded();
     pack.egress_rewriter("reader", SlotReader { seen_tx });
-    let (parked_tx, parked_rx) = flume::unbounded();
+    let (parked_tx, parked_rx) = unbounded();
     let metadata = Arc::new(ObservedMetadata {
         inner: MetadataMemStorage::new(None),
         parked_tx,
@@ -922,7 +867,6 @@ async fn ingress_slot_reaches_egress_across_the_store() {
     )
     .await;
 
-    // No peer serves ipn:0.4 yet.
     let id = arrive(&cla, SOURCE, BundleFlags::default(), "ipn:0.4.99").await;
     assert_eq!(next(&parked_rx).await, BundleStatus::Waiting);
     let stored = metadata
@@ -936,7 +880,6 @@ async fn ingress_slot_reaches_egress_across_the_store() {
         "the slot is persisted"
     );
 
-    // A route appears: the parked record re-enters from the store.
     cla.sink
         .get()
         .unwrap()
@@ -952,10 +895,6 @@ async fn ingress_slot_reaches_egress_across_the_store() {
     bpa.shutdown().await;
 }
 
-/// `report_on_failure`'s bit carried in the raw `unrecognised` mask is the
-/// flag it encodes: on an anonymous bundle the insert is refused like the
-/// named flag, and the bundle is delivered unedited — never the abort an
-/// unmasked encoder once produced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deliver_rewriter_meets_a_refusal_on_the_raw_report_bit() {
     let outcomes = Arc::new(Mutex::new(Vec::new()));
@@ -990,9 +929,8 @@ async fn deliver_rewriter_meets_a_refusal_on_the_raw_report_bit() {
     );
 }
 
-// What an Ingress Verifier finds of the payload: available or not.
 struct PayloadWitness {
-    available_tx: flume::Sender<bool>,
+    available_tx: FlumeSender<bool>,
 }
 
 impl Verifier for PayloadWitness {
@@ -1003,7 +941,6 @@ impl Verifier for PayloadWitness {
     }
 }
 
-// A fixed sequence of segments, ending in a `Final`.
 struct Segments(VecDeque<Segment>);
 
 #[async_trait]
@@ -1013,13 +950,9 @@ impl Receiver<Segment> for Segments {
     }
 }
 
-/// The Ingress chain reads the payload whenever its body is resident at the
-/// header pass, its CRC checked or not: a bundle that arrived whole shows it,
-/// as does one whose CRC is still to come, while one whose body is cut short
-/// reads as not resident.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ingress_reads_the_payload_whenever_resident() {
-    let (available_tx, available_rx) = flume::unbounded();
+    let (available_tx, available_rx) = unbounded();
     let mut pack = FilterPack::new("test");
     pack.ingress_verifier("witness", PayloadWitness { available_tx });
     let (bpa, cla, _forwarded_rx) = setup(Bpa::builder().add_filters(pack)).await;
@@ -1075,9 +1008,8 @@ async fn ingress_reads_the_payload_whenever_resident() {
     bpa.shutdown().await;
 }
 
-// What an Ingress Classifier finds of the payload through its peek.
 struct PeekWitness {
-    peek_tx: flume::Sender<Option<Vec<u8>>>,
+    peek_tx: FlumeSender<Option<Vec<u8>>>,
 }
 
 impl Classifier for PeekWitness {
@@ -1087,14 +1019,10 @@ impl Classifier for PeekWitness {
     }
 }
 
-// Hands `stream`, carrying `data`, to the BPA as an arrival from ipn:0.2.
-// Returns what the witness found, once the bundle is forwarded with its
-// payload as sent: the peek never stands in for a bundle that went no
-// further.
 async fn arrive_peeked(
     cla: &CapturingCla,
-    peek_rx: &flume::Receiver<Option<Vec<u8>>>,
-    forwarded_rx: &flume::Receiver<Bytes>,
+    peek_rx: &FlumeReceiver<Option<Vec<u8>>>,
+    forwarded_rx: &FlumeReceiver<Bytes>,
     data: &Bytes,
     stream: &mut dyn Receiver<Segment>,
 ) -> Option<Vec<u8>> {
@@ -1112,13 +1040,10 @@ async fn arrive_peeked(
     found
 }
 
-// Sends `stream`, carrying `data`, through the raw originate door. Returns
-// what the witness found, once the bundle is forwarded with its payload as
-// sent.
 async fn send_peeked(
     service: &CapturingService,
-    peek_rx: &flume::Receiver<Option<Vec<u8>>>,
-    forwarded_rx: &flume::Receiver<Bytes>,
+    peek_rx: &FlumeReceiver<Option<Vec<u8>>>,
+    forwarded_rx: &FlumeReceiver<Bytes>,
     data: &Bytes,
     stream: &mut dyn Receiver<Segment>,
 ) -> Option<Vec<u8>> {
@@ -1134,8 +1059,7 @@ async fn send_peeked(
     found
 }
 
-// The next forwarded bundle carries `data`'s payload unchanged.
-async fn assert_forwarded_as_sent(forwarded_rx: &flume::Receiver<Bytes>, data: &Bytes) {
+async fn assert_forwarded_as_sent(forwarded_rx: &FlumeReceiver<Bytes>, data: &Bytes) {
     let sent = parse(data.clone()).unwrap();
     let out = parse(next(forwarded_rx).await).unwrap();
     assert_eq!(
@@ -1145,14 +1069,9 @@ async fn assert_forwarded_as_sent(forwarded_rx: &flume::Receiver<Bytes>, data: &
     );
 }
 
-// The payload peek these tests declare, and `peek_segments`' segment size.
-// One segment covers the peek, so the hold rests with exactly `SEGMENT`
-// payload bytes resident.
 const PEEK: usize = 16;
 const SEGMENT: usize = 100;
 
-// `data` in a first segment ending where the payload's data starts, then
-// `SEGMENT`-byte segments, the last a `Final`.
 fn peek_segments(data: &Bytes) -> Segments {
     let start = parse(data.clone()).unwrap().bundle.blocks[&1]
         .payload_range()
@@ -1171,19 +1090,15 @@ fn peek_segments(data: &Bytes) -> Segments {
     Segments(segments)
 }
 
-// `arrive_peeked` with `data` segmented by `peek_segments`.
 async fn peek_through(
     cla: &CapturingCla,
-    peek_rx: &flume::Receiver<Option<Vec<u8>>>,
-    forwarded_rx: &flume::Receiver<Bytes>,
+    peek_rx: &FlumeReceiver<Option<Vec<u8>>>,
+    forwarded_rx: &FlumeReceiver<Bytes>,
     data: &Bytes,
 ) -> Option<Vec<u8>> {
     arrive_peeked(cla, peek_rx, forwarded_rx, data, &mut peek_segments(data)).await
 }
 
-/// An Ingress Classifier reads the payload's first bytes through its declared
-/// peek: the gate holds them though the payload is still arriving. With no
-/// peek declared, the gate holds none of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_ingress_classifier_reads_its_declared_peek() {
     let payload: Vec<u8> = (0..1000_u32).map(|i| i as u8).collect();
@@ -1194,7 +1109,7 @@ async fn an_ingress_classifier_reads_its_declared_peek() {
     let data = Bytes::from(data);
 
     for peek in [PEEK, 0] {
-        let (peek_tx, peek_rx) = flume::unbounded();
+        let (peek_tx, peek_rx) = unbounded();
         let mut pack = FilterPack::new("test");
         pack.ingress_classifier_with_peek("peek", PeekWitness { peek_tx }, peek);
         let (bpa, cla, forwarded_rx) = setup(Bpa::builder().add_filters(pack)).await;
@@ -1209,9 +1124,7 @@ async fn an_ingress_classifier_reads_its_declared_peek() {
             "the peek is the payload's first {held} bytes"
         );
         if peek != 0 {
-            // A bundle that arrives whole lends its payload exactly: the
-            // peek stops at the body's end, before the CRC trailer. A fresh
-            // bundle, as the node would settle a resend as a duplicate.
+            // A fresh bundle: the node would settle a resend as a duplicate.
             let (_, whole) = Builder::new(SOURCE.parse().unwrap(), REMOTE.parse().unwrap())
                 .with_payload(payload.as_slice().into())
                 .build(CreationTimestamp::now())
@@ -1230,16 +1143,14 @@ async fn an_ingress_classifier_reads_its_declared_peek() {
     }
 }
 
-/// Each input hook holds its own peek: an Originate registration's peek
-/// leaves the Ingress gate holding nothing past the payload block's header.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_originate_peek_holds_nothing_at_ingress() {
     let (_, data) = Builder::new(SOURCE.parse().unwrap(), REMOTE.parse().unwrap())
         .with_payload(vec![0xA5_u8; 1000].as_slice().into())
         .build(CreationTimestamp::now())
         .unwrap();
-    let (available_tx, _available_rx) = flume::unbounded();
-    let (peek_tx, peek_rx) = flume::unbounded();
+    let (available_tx, _available_rx) = unbounded();
+    let (peek_tx, peek_rx) = unbounded();
     let mut pack = FilterPack::new("test");
     pack.originate_verifier_with_peek("big", PayloadWitness { available_tx }, 1 << 20)
         .ingress_classifier("peek", PeekWitness { peek_tx });
@@ -1254,15 +1165,8 @@ async fn an_originate_peek_holds_nothing_at_ingress() {
     bpa.shutdown().await;
 }
 
-/// A fragment past the payload's start has no peek, as its bytes are not the
-/// payload's prefix; the first fragment's peek is the payload's first bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_a_first_fragment_has_a_peek() {
-    use hardy_bpv7::{
-        bundle::FragmentInfo,
-        editor::{Chunk, Editor},
-    };
-
     let payload: Vec<u8> = (0..1000_u32).map(|i| i as u8).collect();
     let (built, data) = Builder::new(SOURCE.parse().unwrap(), REMOTE.parse().unwrap())
         .with_payload(payload.as_slice().into())
@@ -1281,7 +1185,7 @@ async fn only_a_first_fragment_has_a_peek() {
             .expect("rebuild the fragment");
         let fragment = Bytes::from(Chunk::flatten(chunks, &data).into_vec());
 
-        let (peek_tx, peek_rx) = flume::unbounded();
+        let (peek_tx, peek_rx) = unbounded();
         let mut pack = FilterPack::new("test");
         pack.ingress_classifier_with_peek("peek", PeekWitness { peek_tx }, PEEK);
         let (bpa, cla, forwarded_rx) = setup(Bpa::builder().add_filters(pack)).await;
@@ -1297,33 +1201,18 @@ async fn only_a_first_fragment_has_a_peek() {
     }
 }
 
-/// A payload BIB the header pass defers is fed the held peek: the bytes the
-/// peek holds are body bytes the verifier has not yet seen, and the bundle
-/// forwards only if it verifies over them and the streamed rest.
 #[cfg(feature = "rfc9173")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_peek_reaches_the_deferred_payload_bib() {
-    use hardy_bpa::keys::KeyProvider;
-    use hardy_bpv7::{
-        Bundle,
-        bpsec::{
-            // Aliased: the block `Type` is this file's.
-            key::{Key, KeyAlgorithm, KeySet, KeySource, Operation, Type as KeyType},
-            signer::{Context, Signer},
-        },
-    };
-    use rand::{TryRng, rngs::SysRng};
-
     struct FixedKeys(Vec<Key>);
 
     impl KeyProvider for FixedKeys {
-        fn key_source(&self, _bundle: &Bundle, _data: &[u8]) -> Box<dyn KeySource> {
+        fn key_source(&self, _bundle: &Bpv7Bundle, _data: &[u8]) -> Box<dyn KeySource> {
             Box::new(KeySet::new(self.0.clone()))
         }
     }
 
-    // Generated per the no-literal-keys rule, and bound once for the
-    // signer and the node.
+    // Generated (T22) and bound once for the signer and the node (T23).
     let mut key_bytes = vec![0u8; 32];
     SysRng.try_fill_bytes(&mut key_bytes).unwrap();
     let key = Key {
@@ -1343,7 +1232,7 @@ async fn a_held_peek_reaches_the_deferred_payload_bib() {
         Signer::new(&built, &data)
             .sign_block(
                 1,
-                Context::HMAC_SHA2(Default::default()),
+                signer::Context::HMAC_SHA2(Default::default()),
                 SOURCE.parse().unwrap(),
                 &key,
             )
@@ -1353,7 +1242,7 @@ async fn a_held_peek_reaches_the_deferred_payload_bib() {
             .expect("rebuild the signed bundle"),
     );
 
-    let (peek_tx, peek_rx) = flume::unbounded();
+    let (peek_tx, peek_rx) = unbounded();
     let mut pack = FilterPack::new("test");
     pack.ingress_classifier_with_peek("peek", PeekWitness { peek_tx }, PEEK);
     let (bpa, cla, forwarded_rx) = setup(
@@ -1375,19 +1264,11 @@ async fn a_held_peek_reaches_the_deferred_payload_bib() {
     bpa.shutdown().await;
 }
 
-/// A BCB-covered payload has no peek: no filter reads an encrypted payload.
 #[cfg(feature = "rfc9173")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_encrypted_payload_has_no_peek() {
-    use hardy_bpv7::bpsec::{
-        encryptor::{Context, Encryptor},
-        // Aliased: the block `Type` is this file's.
-        key::{EncAlgorithm, Key, Operation, Type as KeyType},
-    };
-    use rand::{TryRng, rngs::SysRng};
-
-    // Immaterial key value: the node holds no key, so it only has to
-    // encrypt; generated per the no-literal-keys rule.
+    // Immaterial key bytes: the node holds no key, so it only has to
+    // encrypt; generated (T22).
     let mut key_bytes = vec![0u8; 32];
     SysRng.try_fill_bytes(&mut key_bytes).unwrap();
     let key = Key {
@@ -1406,7 +1287,7 @@ async fn an_encrypted_payload_has_no_peek() {
         Encryptor::new(&built, &data)
             .encrypt_block(
                 1,
-                Context::AES_GCM(Default::default()),
+                encryptor::Context::AES_GCM(Default::default()),
                 SOURCE.parse().unwrap(),
                 &key,
             )
@@ -1416,7 +1297,7 @@ async fn an_encrypted_payload_has_no_peek() {
             .expect("rebuild the encrypted bundle"),
     );
 
-    let (peek_tx, peek_rx) = flume::unbounded();
+    let (peek_tx, peek_rx) = unbounded();
     let mut pack = FilterPack::new("test");
     pack.ingress_classifier_with_peek("peek", PeekWitness { peek_tx }, PEEK);
     let (bpa, cla, forwarded_rx) = setup(Bpa::builder().add_filters(pack)).await;
@@ -1429,13 +1310,9 @@ async fn an_encrypted_payload_has_no_peek() {
     bpa.shutdown().await;
 }
 
-/// The Originate chain reads the payload whenever its body is resident at
-/// the header pass, as the Ingress chain does: a raw bundle sent whole shows
-/// it, as does one whose CRC is still to come, while one whose body is cut
-/// short reads as not resident.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn originate_reads_the_payload_whenever_resident() {
-    let (available_tx, available_rx) = flume::unbounded();
+    let (available_tx, available_rx) = unbounded();
     let mut pack = FilterPack::new("test");
     pack.originate_verifier("witness", PayloadWitness { available_tx });
     let (bpa, _cla, _forwarded_rx) = setup(Bpa::builder().add_filters(pack)).await;
@@ -1481,9 +1358,6 @@ async fn originate_reads_the_payload_whenever_resident() {
     bpa.shutdown().await;
 }
 
-/// An Originate Classifier reads the payload's first bytes through its
-/// declared peek at the raw door, as at the Ingress gate: the door holds them
-/// though the payload is still arriving. With no peek declared, it holds none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_originate_classifier_reads_its_declared_peek() {
     let payload: Vec<u8> = (0..1000_u32).map(|i| i as u8).collect();
@@ -1494,7 +1368,7 @@ async fn an_originate_classifier_reads_its_declared_peek() {
     let data = Bytes::from(data);
 
     for peek in [PEEK, 0] {
-        let (peek_tx, peek_rx) = flume::unbounded();
+        let (peek_tx, peek_rx) = unbounded();
         let mut pack = FilterPack::new("test");
         pack.originate_classifier_with_peek("peek", PeekWitness { peek_tx }, peek);
         let (bpa, _cla, forwarded_rx) = setup(Bpa::builder().add_filters(pack)).await;
@@ -1516,9 +1390,7 @@ async fn an_originate_classifier_reads_its_declared_peek() {
             "the peek is the payload's first {held} bytes"
         );
         if peek != 0 {
-            // A bundle sent whole lends its payload exactly: the peek stops at
-            // the body's end, before the CRC trailer. A fresh bundle, as the
-            // node would settle a resend as a duplicate.
+            // A fresh bundle: the node would settle a resend as a duplicate.
             let (_, whole) = Builder::new(LOCAL.parse().unwrap(), REMOTE.parse().unwrap())
                 .with_payload(payload.as_slice().into())
                 .build(CreationTimestamp::now())
@@ -1543,28 +1415,20 @@ async fn an_originate_classifier_reads_its_declared_peek() {
     }
 }
 
-/// An Originate Classifier reads its declared peek at the ADU doors too: the
-/// streamed door holds the app's first payload bytes before the gate, and the
-/// resident door's payload is a one-segment stream. The bytes are the app's
-/// own plaintext, which the Originate chain may read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_adu_doors_hold_the_declared_peek() {
     let payload: Vec<u8> = (0..1000_u32).map(|i| i as u8).collect();
 
     for peek in [PEEK, 0] {
-        let (peek_tx, peek_rx) = flume::unbounded();
+        let (peek_tx, peek_rx) = unbounded();
         let mut pack = FilterPack::new("test");
         pack.originate_classifier_with_peek("peek", PeekWitness { peek_tx }, peek);
         let (bpa, _cla, forwarded_rx) = setup(Bpa::builder().add_filters(pack)).await;
-        let app = Arc::new(SendingApp {
-            sink: hardy_async::sync::spin::Once::new(),
-        });
-        bpa.register_application(Service::Ipn(42), app.clone())
+        let app = Arc::new(SendingApp { sink: Once::new() });
+        bpa.register_application(ServiceId::Ipn(42), app.clone())
             .await
             .unwrap();
         let sink = app.sink.get().unwrap();
-        // Each send is forwarded with the app's payload unchanged: the peek
-        // never stands in for a bundle that went no further.
         let assert_forwarded = |forwarded: Bytes| {
             let out = parse(forwarded).unwrap();
             assert_eq!(

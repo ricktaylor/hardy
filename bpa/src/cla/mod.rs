@@ -1,8 +1,17 @@
-use core::num::{NonZeroU32, NonZeroU64};
+use core::{
+    fmt,
+    net::SocketAddr,
+    num::{NonZeroU32, NonZeroU64},
+};
 
-use super::*;
-use hardy_bpv7::bundle::Id;
+use bytes::Bytes;
+use hardy_bpv7::{bundle::Id, eid::NodeId};
 use thiserror::Error;
+
+use crate::{
+    async_trait,
+    stream::{BufferError, Receiver},
+};
 
 pub use crate::stream::Segment;
 
@@ -17,69 +26,70 @@ pub type Result<T> = core::result::Result<T, Error>;
 /// Errors that can occur during CLA operations.
 #[derive(Debug, Error)]
 pub enum Error {
-    /// An attempt was made to register a CLA with a name that is already in use.
-    #[error("Attempt to register duplicate CLA name {0}")]
+    /// The name is already registered.
+    #[error("duplicate CLA name {0}")]
     AlreadyExists(String),
 
     /// The connection to the BPA has been lost.
-    #[error("The sink is disconnected")]
+    #[error("the sink is disconnected")]
     Disconnected,
 
-    /// The bundle stream ended before its final segment: the producer went
-    /// away mid-bundle and the partial bytes are discarded.
-    #[error("The bundle stream was cancelled before completion")]
+    /// The bundle stream ended before its final segment, and the partial
+    /// bytes are discarded.
+    #[error("the bundle stream was cancelled before completion")]
     StreamCancelled,
 
-    /// The bundle exceeds a size limit. Raised at the ingress door when
-    /// a received stream grows past the BPA's `max_bundle_size`, and by
-    /// transport-backed sinks (e.g. gRPC) when a pre-flight size check
-    /// fails, instead of letting the oversized message break the
-    /// underlying stream. The fields are wire-size-domain `u64`; today
-    /// they carry in-memory byte counts.
-    #[error("Bundle too large: {size} bytes exceeds the maximum of {max} bytes")]
-    PayloadTooLarge { size: u64, max: u64 },
+    /// The bundle exceeds the BPA's `max_bundle_size`, or a transport
+    /// sink's pre-flight size check.
+    #[error("bundle too large: {size} bytes exceeds the maximum of {max} bytes")]
+    PayloadTooLarge {
+        /// The bundle's size, or the size at which the stream was cut off.
+        size: u64,
+        /// The limit it exceeds.
+        max: u64,
+    },
 
     /// A bundle stream completed with fewer bytes than its declared
-    /// `total_len`. A transport may frame the wire transfer from the
-    /// declared length before pulling the first segment, so a short
-    /// delivery is rejected rather than shorting the transfer on the wire.
-    /// The fields are wire-size-domain `u64`.
-    #[error("Bundle stream delivered {size} bytes of the {expected} declared")]
-    PayloadUnderrun { size: u64, expected: u64 },
+    /// `total_len`, which a transport may already have framed on the wire.
+    #[error("bundle stream delivered {size} bytes of the {expected} declared")]
+    PayloadUnderrun {
+        /// The bytes the stream delivered.
+        size: u64,
+        /// The `total_len` it declared.
+        expected: u64,
+    },
 
     /// A stream declared a `total_len` too large to address in memory on
-    /// this target: no buffer can hold it, so the stream is rejected
-    /// before the first segment is pulled.
+    /// this target.
     #[error("declared length of {total_len} bytes is unaddressable on this target")]
-    PayloadUnaddressable { total_len: u64 },
+    PayloadUnaddressable {
+        /// The declared `total_len`.
+        total_len: u64,
+    },
 
-    /// An internal error occurred.
+    /// An error of the CLA or the BPA that no other variant describes.
     #[error(transparent)]
     Internal(#[from] Box<dyn core::error::Error + Send + Sync>),
 }
 
-impl From<crate::stream::BufferError> for Error {
-    fn from(e: crate::stream::BufferError) -> Self {
+impl From<BufferError> for Error {
+    fn from(e: BufferError) -> Self {
         match e {
-            crate::stream::BufferError::Cancelled => Error::StreamCancelled,
-            crate::stream::BufferError::TooLarge { size, max } => Error::PayloadTooLarge {
+            BufferError::Cancelled => Error::StreamCancelled,
+            BufferError::TooLarge { size, max } => Error::PayloadTooLarge {
                 size: size as u64,
                 max: max as u64,
             },
-            crate::stream::BufferError::Underrun { size, expected } => Error::PayloadUnderrun {
+            BufferError::Underrun { size, expected } => Error::PayloadUnderrun {
                 size: size as u64,
                 expected: expected as u64,
             },
-            crate::stream::BufferError::Unaddressable { total_len } => {
-                Error::PayloadUnaddressable { total_len }
-            }
+            BufferError::Unaddressable { total_len } => Error::PayloadUnaddressable { total_len },
         }
     }
 }
 
-/// An enumeration of known CLA address types.
-///
-/// This is used to identify the protocol associated with a `ClaAddress`.
+/// The protocol of a [`ClaAddress`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ClaAddressType {
@@ -89,13 +99,12 @@ pub enum ClaAddressType {
     Private,
 }
 
-/// Represents a network address for a specific Convergence Layer Adapter.
+/// A network address of a convergence-layer adapter.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ClaAddress {
-    /// An TCP address, represented as a standard socket address.
-    Tcp(core::net::SocketAddr),
-    /// An address for an unknown or custom CLA, containing the type identifier and the raw address bytes.
+    Tcp(SocketAddr),
+    /// A private CLA's own address format.
     #[cfg_attr(feature = "serde", serde(with = "private_addr_serde"))]
     Private(Bytes),
 }
@@ -120,7 +129,6 @@ mod private_addr_serde {
 }
 
 impl ClaAddress {
-    /// Returns the `ClaAddressType` corresponding to this address.
     pub fn address_type(&self) -> ClaAddressType {
         match self {
             ClaAddress::Tcp(_) => ClaAddressType::Tcp,
@@ -157,8 +165,8 @@ impl From<ClaAddress> for (ClaAddressType, Bytes) {
     }
 }
 
-impl core::fmt::Display for ClaAddress {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Display for ClaAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ClaAddress::Tcp(socket_addr) => write!(f, "tcp:{socket_addr}"),
             ClaAddress::Private(bytes) => {
@@ -168,345 +176,166 @@ impl core::fmt::Display for ClaAddress {
     }
 }
 
-/// The result of a bundle forwarding attempt by a CLA.
-///
-/// The variants encode who owns the transfer when `forward` returns, not
-/// merely success or failure. An *unreliable* convergence layer is
-/// fire-and-forget and answers terminally: [`Sent`](Self::Sent) is all it
-/// will ever know. [`Accepted`](Self::Accepted) exists only for *reliable*
-/// convergence layers that learn their peer's acceptance later: returning
-/// early frees the egress lane while that acknowledgement is in flight, so
-/// a session can pipeline many transfers concurrently. This deferred
-/// callback is the pipelining seam — a `forward` that awaited the final
-/// outcome would serialize every lane on a wire round-trip. Local delivery
-/// has no analogue of `Accepted` because `on_deliver` completes in-process,
-/// with no round-trip to wait out.
+/// The result of a bundle forwarding attempt by a CLA: who owns the
+/// transfer when [`Cla::forward`] returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForwardBundleResult {
-    /// The bundle was successfully sent, and no further outcome will be
-    /// reported — the terminal, fire-and-forget answer of an unreliable
-    /// convergence layer.
+    /// The bundle was sent and no outcome follows: the terminal answer of
+    /// an unreliable convergence layer.
     Sent,
-    /// The CLA has taken ownership of the bundle and will report the
-    /// transfer's outcome later via [`Sink::transfer_outcome`]. The BPA
-    /// retains the bundle until the outcome arrives or the peer is removed;
-    /// a lifetime that expires mid-transfer is enforced when the outcome
-    /// arrives, not by recalling the transfer.
+    /// The CLA owns the transfer and reports its outcome later through
+    /// [`Sink::transfer_outcome`], and the BPA retains the bundle until
+    /// then, or until the peer is removed.
     Accepted,
-    /// The bundle could not be sent because the neighbor is no longer available.
+    /// The neighbour is no longer available.
     NoNeighbour,
 }
 
 /// The final outcome of a transfer previously answered
 /// [`ForwardBundleResult::Accepted`].
-///
-/// Today the outcome only resolves the retained bundle, but it is
-/// deliberately the peer-acceptance signal a future reliability /
-/// custody-transfer layer will consume — which is why reliable CLAs
-/// report it even though `Completed` and a fire-and-forget
-/// [`Sent`](ForwardBundleResult::Sent) currently resolve identically.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferOutcome {
     /// The bundle was handed to the far bundle node.
     Completed,
-    /// The convergence layer gave up on the transfer.
-    ///
-    /// Not proof of non-delivery: the far end may already hold the bundle
-    /// (acknowledgement loss), and receiving-side deduplication absorbs the
-    /// re-forward.
+    /// The convergence layer gave up on the transfer. Not proof of
+    /// non-delivery: the far end may already hold the bundle.
     Failed,
 }
 
-/// A CLA's set-once registration declarations.
-///
-/// Passed to [`BpaRegistration::register_cla`](crate::bpa::BpaRegistration::register_cla)
-/// alongside the CLA and sampled exactly once: the BPA snapshots every
-/// field at registration, so none of them can change — or be re-read —
-/// for the lifetime of the registration. A CLA with nothing to declare
-/// registers with `ClaInit::default()`.
+/// A CLA's set-once registration declarations, sampled once by
+/// [`BpaRegistration::register_cla`](crate::bpa::BpaRegistration::register_cla).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ClaInit {
-    /// The address type this CLA handles, if any. The BPA records it
-    /// against the CLA, but no lookup consults the record.
+    /// The address type this CLA handles.
     pub address_type: Option<ClaAddressType>,
 
-    /// The CLA's lane count: its honest parallelism, the number of
-    /// transfers it can usefully carry in flight at once.
-    ///
-    /// `None` declares no limit: the CLA is effectively unconstrained (a
-    /// datagram CL), and every forward arrives with lane `None`, each
-    /// transfer travelling on a new lane from the infinite pool. `Some(n)`
-    /// declares `n` explicit lanes, indexed `0..n`; a zero count is
-    /// unrepresentable by construction.
-    ///
-    /// Lanes are parallel transport channels — QUIC streams, DSCP classes,
-    /// separate TCP connections — carrying in-flight transfers with no
-    /// explicit priority among them. Scheduling and prioritisation live in
-    /// the BPA's egress policy, which decides what is forwarded onto each
-    /// lane; the CLA simply transmits what arrives on a lane, and one
-    /// lane's in-flight transfer must not head-of-line block another's.
+    /// The transfers the CLA can carry in flight at once. `None` declares
+    /// no limit, so every forward arrives with lane `None`. `Some(n)`
+    /// declares the lanes `0..n`, parallel channels with no priority among
+    /// them, which the BPA's egress policy schedules.
     pub lane_count: Option<NonZeroU32>,
 
-    /// The CLA's declared receive limit (`None` = no CLA-side limit).
-    ///
-    /// The BPA folds it with its own configured cap into the effective
-    /// value delivered to [`Cla::on_register`]; dispatch enforces the
-    /// BPA's configured cap, not the folded per-CLA value.
+    /// The CLA's declared receive limit, folded with the BPA's own cap into
+    /// the value [`Cla::on_register`] receives.
     pub max_bundle_size: Option<NonZeroU64>,
 }
 
-/// The BPA's acceptance verdict for a dispatched bundle — the return value
+/// The BPA's acceptance verdict for a dispatched bundle: the return value
 /// of [`Sink::dispatch`], and its only carrier.
 ///
-/// Refusal is a normal protocol outcome, not an error: a CLA acts on it by
-/// withholding its transfer acknowledgement, and carries on. Faults that
-/// make the sink unusable travel as [`enum@Error`] instead.
+/// Refusal is a protocol outcome, not an error: the CLA withholds its
+/// transfer acknowledgement and carries on. Faults that make the sink
+/// unusable travel as [`enum@Error`].
 #[must_use = "the verdict decides whether the transfer may be acknowledged"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Acceptance {
-    /// The BPA accepted the bundle: the CLA may acknowledge the transfer to
-    /// its peer. Acceptance includes internal disposal — a bundle that is
-    /// invalid, unwanted, or a duplicate is accepted and then dropped inside
-    /// the BPA (with status reports where requested). Refusal would invite
-    /// the previous node's custody/retransmission machinery to resend, and a
-    /// resend of invalid content is byte-identical and can never succeed —
-    /// so the first BPA to detect the problem accepts the bundle and
-    /// terminates it.
+    /// The CLA may acknowledge the transfer. A bundle that is invalid,
+    /// unwanted or a duplicate is accepted and then disposed of inside the
+    /// BPA: a resend of invalid content is byte-identical and can never
+    /// succeed.
     Accepted,
-    /// The BPA refused acceptance: the CLA must not acknowledge the
-    /// transfer, leaving its peer responsible for the bundle. Refusal is
-    /// reserved for transfers the BPA could not take at all — a truncated
-    /// stream (a resend may succeed), or a bundle over the BPA's size cap
-    /// (the peer must stop offering it here).
+    /// The CLA must not acknowledge the transfer, leaving its peer
+    /// responsible for the bundle: a truncated stream, or a bundle over the
+    /// BPA's size cap.
     Refused,
 }
 
-/// The primary trait for a Convergence Layer Adapter (CLA).
+/// A Convergence Layer Adapter: the adaptation of the Bundle Protocol to a
+/// transport such as TCP, UDP or a link-layer protocol.
 ///
-/// A CLA is responsible for adapting the Bundle Protocol to a specific underlying
-/// transport, such as TCP, UDP, or a custom link-layer protocol. It handles the
-/// transmission and reception of bundles over its specific medium.
-///
-/// CLAs are often wrapped by a [`FlowControllerFactory`](crate::policy::FlowControllerFactory)
-/// to add more complex behaviors like rate limiting or prioritization.
-///
-/// # Sink Lifecycle
-///
-/// The CLA receives a [`Sink`] in [`on_register`](Self::on_register) which it **must store**
-/// for its entire active lifetime. The Sink provides the communication channel back to the BPA.
-///
-/// **Critical**: If the Sink is dropped (either explicitly or by not storing it), the BPA
-/// interprets this as the CLA requesting disconnection and will call [`on_unregister`](Self::on_unregister).
-/// This means `on_register` must store the Sink before returning.
-///
-/// Two disconnection paths exist:
-/// - **CLA-initiated**: CLA drops its Sink or calls `sink.unregister()` → BPA calls `on_unregister()`
-/// - **BPA-initiated**: BPA shuts down → calls `on_unregister()` → Sink becomes non-functional
-///
-/// # Example
-///
-/// ```ignore
-/// struct MyCla {
-///     inner: Once<ClaInner>,
-/// }
-///
-/// struct ClaInner {
-///     sink: Arc<dyn Sink>,  // Stored for CLA lifetime
-/// }
-///
-/// impl Cla for MyCla {
-///     async fn on_register(&self, sink: Box<dyn Sink>, node_ids: &[NodeId], max_bundle_size: Option<NonZeroU64>) {
-///         self.inner.call_once(|| ClaInner { sink: sink.into() });
-///     }
-///     // ...
-/// }
-/// ```
+/// The CLA stores the [`Sink`] it receives in
+/// [`on_register`](Self::on_register) for its active lifetime. Dropping the
+/// sink, or calling [`Sink::unregister`], unregisters the CLA, and the BPA
+/// unregisters every CLA at shutdown.
 #[async_trait]
 pub trait Cla: Send + Sync {
-    /// Called when the CLA is first registered with the BPA.
-    ///
-    /// The CLA should perform any necessary initialization, such as opening sockets
-    /// or starting listener tasks.
-    ///
-    /// **Important**: The `sink` must be stored for the CLA's entire active lifetime.
-    /// Dropping the sink triggers automatic unregistration. Convert to `Arc` for sharing:
-    /// `let sink: Arc<dyn Sink> = sink.into();`
-    ///
-    /// # Arguments
-    /// * `sink` - Communication channel back to the BPA. Must be stored.
-    /// * `node_ids` - The BPA's own node identifiers.
-    /// * `max_bundle_size` - The *effective* size-cap policy: the minimum
-    ///   of the BPA's configured cap (which the BPA enforces at dispatch)
-    ///   and the limit this CLA declared at registration; `None` means no
-    ///   cap was negotiated (neither side declared one, or a remote proxy
-    ///   could not learn the far BPA's cap). The CLA should propagate a
-    ///   `Some` cap into its transfer limits (e.g. an advertised transfer
-    ///   MRU) so an over-cap transfer is never offered — rejection is
-    ///   deterministic, so a peer that keeps offering the same bundle loops
-    ///   forever.
+    /// `sink` converts to an `Arc` for sharing, and `node_ids` are the BPA's
+    /// own node identifiers. `max_bundle_size` is the effective cap, the
+    /// minimum of the BPA's configured cap and the limit this CLA declared,
+    /// or `None` when neither exists. The CLA propagates a `Some` cap into
+    /// its transfer limits so an over-cap transfer is never offered, since
+    /// its rejection is deterministic and a peer that keeps offering it
+    /// loops forever.
     async fn on_register(
         &self,
         sink: Box<dyn Sink>,
-        node_ids: &[hardy_bpv7::eid::NodeId],
+        node_ids: &[NodeId],
         max_bundle_size: Option<NonZeroU64>,
     );
 
-    /// Called when the CLA is being unregistered.
-    ///
-    /// This is called in two scenarios:
-    /// 1. The CLA dropped its Sink (CLA-initiated disconnection)
-    /// 2. The BPA is shutting down (BPA-initiated disconnection)
-    ///
-    /// The CLA should perform cleanup: close connections, stop background tasks,
-    /// and release resources. After this returns, the Sink is no longer functional.
+    /// Follows the CLA's own request or the BPA's shutdown, after which the
+    /// sink is no longer functional.
     async fn on_unregister(&self);
 
-    /// Forwards a bundle, delivered as a stream of segments, to a specific CLA
-    /// address over a given lane.
+    /// Lane `None` asks for a new lane from the infinite pool, the default
+    /// for a CLA that declared no lane limit, and `Some(i)` is explicit lane
+    /// `i`. A CLA that declared lanes but receives `None` picks one rather
+    /// than fail the transfer. The implementation pulls [`Segment::Next`]
+    /// items from `stream` until [`Segment::Final`], which may carry empty
+    /// bytes. An `Err` before `Final` means the producer aborted, and the
+    /// CLA must then neither deliver a partial bundle nor return `Ok`.
     ///
-    /// Lane `None` requests a new lane from the infinite pool — the
-    /// default for CLAs that declare no lane limit, where every transfer
-    /// travels on its own fresh lane (a datagram CL). `Some(i)` directs
-    /// the transfer onto explicit lane `i`. As a safety net, a CLA that
-    /// declares explicit lanes but still receives `None` should pick a
-    /// lane arbitrarily (e.g. at random) rather than fail the transfer.
-    /// Mirroring [`Sink::dispatch`] on the egress side, the
-    /// implementation pulls [`Segment::Next`] items from `stream` until
-    /// [`Segment::Final`] (which may carry empty bytes) completes the
-    /// transfer.
-    ///
-    /// A pull returning `Err(`[`RecvError`](crate::stream::RecvError)`)`
-    /// before `Final` means the producer aborted the transfer: the CLA must
-    /// tear down without delivering a partial bundle to the peer, and must
-    /// not return `Ok` — a truncated transfer surfaced as success would let
-    /// the peer treat delivery as complete.
-    ///
-    /// `total_len` is the exact number of bundle bytes the stream will
-    /// deliver — the sum of all segment payload lengths. It is a framing
-    /// hint for transports that must announce a length up front (e.g. a
-    /// TCPCLv4 XFER_SEGMENT length), carried as `u64` so it remains valid on
-    /// 32-bit targets. Producers must be exact: an implementation may frame
-    /// the wire transfer from it before pulling the first segment.
-    ///
-    /// `bundle_id` identifies the transfer if the CLA defers its outcome: a
-    /// CLA answering [`ForwardBundleResult::Accepted`] echoes it back in
-    /// [`Sink::transfer_outcome`]. It is the correlation key, not data to
-    /// transmit — CLAs that answer terminally may ignore it, and no CLA needs
-    /// to parse the bundle to learn it.
-    ///
-    /// An implementation that needs the whole bundle in memory buffers the
-    /// stream with [`stream::buffer_stream`],
-    /// whose errors convert into this module's [`enum@Error`] via `?`.
+    /// `total_len` is the exact number of bundle bytes the stream delivers,
+    /// for transports that frame a length up front. `bundle_id` is the
+    /// correlation key a CLA answering [`ForwardBundleResult::Accepted`]
+    /// echoes in [`Sink::transfer_outcome`], which a CLA that answers
+    /// terminally may ignore. An implementation that needs the whole bundle
+    /// in memory buffers the stream with
+    /// [`buffer_stream`](crate::stream::buffer_stream).
     async fn forward(
         &self,
         lane: Option<u32>,
         cla_addr: &ClaAddress,
         bundle_id: &Id,
         total_len: u64,
-        stream: &mut dyn crate::stream::Receiver<Segment>,
+        stream: &mut dyn Receiver<Segment>,
     ) -> Result<ForwardBundleResult>;
 }
 
-/// A communication channel from a CLA back to the main BPA components.
-///
-/// This trait provides an abstraction that allows a CLA to be decoupled from the
-/// internal implementation of the BPA. It provides a stable interface for a CLA to
-/// dispatch incoming bundles and manage peer connections without needing direct access
-/// to the BPA internals.
-///
-/// # Lifecycle
-///
-/// The Sink is provided to the CLA in [`Cla::on_register`]. The CLA **must store** this
-/// Sink for its entire active lifetime. When the Sink is dropped, the BPA interprets
-/// this as the CLA requesting disconnection.
-///
-/// Two disconnection paths exist:
-/// - **CLA drops Sink**: BPA detects the drop and calls [`Cla::on_unregister`]
-/// - **BPA shuts down**: BPA calls [`Cla::on_unregister`], then Sink operations return [`Error::Disconnected`]
-///
-/// After disconnection, all Sink operations return [`Error::Disconnected`].
+/// A CLA's channel back to the BPA. After the CLA is unregistered, every
+/// operation returns [`Error::Disconnected`].
 #[async_trait]
 pub trait Sink: Send + Sync {
-    /// Explicitly unregisters the associated CLA from the BPA.
-    ///
-    /// This is equivalent to dropping the Sink, but allows explicit cleanup timing.
-    /// After calling this, the BPA will call [`Cla::on_unregister`] and this Sink
-    /// becomes non-functional.
-    ///
-    /// Typically called when the CLA encounters a fatal error and needs to shut down.
+    /// Unregisters the CLA, as dropping the sink does.
     async fn unregister(&self);
 
-    /// Dispatches a received bundle (as a stream of segments) to the BPA's `Dispatcher` for processing.
+    /// Dispatches a received bundle, as a stream of segments, and returns
+    /// the BPA's verdict on it.
     ///
-    /// Returns the [`Acceptance`] verdict for the transfer — its only
-    /// carrier: [`Accepted`](Acceptance::Accepted) means the CLA may
-    /// acknowledge the transfer to its peer, [`Refused`](Acceptance::Refused)
-    /// means it must not. `Err(_)` is reserved for faults that make the sink
-    /// unusable (the registration or the BPA has gone away) — never for a
-    /// verdict.
-    ///
-    /// The stream itself carries no verdict. The BPA may stop pulling — and
-    /// drop its end of `stream` — at any point: it may already have decided
-    /// to accept (a duplicate identified from the headers needs no further
-    /// bytes) or not yet have decided anything. A producer that sees
-    /// [`SendError`](crate::stream::SendError) must stop pushing segments and
-    /// then take the verdict from `dispatch`'s return value, never from the
-    /// stream closing.
-    ///
-    /// A producer that drops its sender before [`Segment::Final`] has
-    /// truncated the bundle; the implementation must surface that as
-    /// [`Refused`](Acceptance::Refused) (never a silent acceptance), so the
-    /// CLA withholds its transfer acknowledgement and the peer can
-    /// retransmit.
-    ///
-    /// A caller holding a complete bundle in memory dispatches it as a
-    /// one-segment stream, since `Bytes` implements [`stream::Receiver`]:
-    /// `sink.dispatch(&mut bundle, ..).await`.
-    ///
-    /// The optional `peer_node` and `peer_addr` parameters provide ingress context:
-    /// - `peer_node`: The node identifier of the peer that sent this bundle, if known
-    ///   (e.g., learned during TCPCLv4 session establishment).
-    /// - `peer_addr`: The convergence layer address of the peer, if applicable
-    ///   (e.g., remote socket address for TCP-based CLAs).
-    ///
-    /// These may be `None` for CLAs without peer concepts (e.g., file-based) or
-    /// unidirectional links.
+    /// `Err(_)` is reserved for a sink whose registration or BPA has gone.
+    /// The BPA may stop pulling, and drop its end of `stream`, at any point;
+    /// a producer that sees a [`SendError`](crate::stream::SendError) stops
+    /// pushing and takes the verdict from the return value. A producer that
+    /// drops its sender before [`Segment::Final`] has truncated the bundle,
+    /// which is refused. A complete bundle in memory dispatches as a
+    /// one-segment stream, since `Bytes` implements [`Receiver`].
+    /// `peer_node` and `peer_addr` are the sending peer's identity and
+    /// address, where the CLA knows them.
     async fn dispatch(
         &self,
-        peer_node: Option<&hardy_bpv7::eid::NodeId>,
+        peer_node: Option<&NodeId>,
         peer_addr: Option<&ClaAddress>,
-        stream: &mut dyn crate::stream::Receiver<Segment>,
+        stream: &mut dyn Receiver<Segment>,
     ) -> Result<Acceptance>;
 
-    /// Notifies the BPA that a new peer (or neighbour) has been discovered at a given `ClaAddress`.
+    /// Records an adjacency at `cla_addr`.
     ///
-    /// The `node_ids` slice provides the BPA-layer identifiers for the peer:
-    /// - An **empty slice** means the CLA has discovered a link-layer adjacency but does not yet
-    ///   know the remote node's EID (a "Neighbour"). The BPA records the adjacency but installs no
-    ///   routing entry, and no interface yet supplies the EID later, so a neighbour stays unroutable.
-    /// - A **non-empty slice** means the CLA knows one or more EIDs for the peer (a "Peer"). A node
-    ///   known under several EIDs (an `ipn` and a `dtn` one, say) lists them all at its CL address.
-    ///
-    /// The BPA will update its routing information accordingly.
-    ///
-    /// Returns `Ok(true)` when the adjacency was added, and `Ok(false)` when it was not. An address carries one adjacency per CLA, so a second `add_peer` at an address this CLA already holds is refused, and the node IDs of the existing adjacency are left as they were: a CLA that wants to replace it removes it first. An adjacency removed while it was being added, by `remove_peer` or by the CLA unregistering, also reports `false`.
-    async fn add_peer(
-        &self,
-        cla_addr: ClaAddress,
-        node_ids: &[hardy_bpv7::eid::NodeId],
-    ) -> Result<bool>;
+    /// An empty `node_ids` is a neighbour whose EID is not yet known: the
+    /// adjacency is recorded but no route is installed. Returns `Ok(false)`
+    /// when this CLA already holds an adjacency at the address, whose node
+    /// IDs are left as they were, or when the adjacency was removed while it
+    /// was being added.
+    async fn add_peer(&self, cla_addr: ClaAddress, node_ids: &[NodeId]) -> Result<bool>;
 
-    /// Notifies the BPA that a peer is no longer reachable at a given `ClaAddress`.
-    /// The BPA will update its routing information to remove all paths through this address.
+    /// Removes the adjacency at `cla_addr` and every route through it,
+    /// returning `true` if one was held.
     async fn remove_peer(&self, cla_addr: &ClaAddress) -> Result<bool>;
 
     /// Reports the final outcome of a transfer previously answered
     /// [`ForwardBundleResult::Accepted`].
     ///
-    /// Every accepted transfer resolves exactly once: `Completed`, `Failed`,
-    /// or implicitly outcome-unknown when the CLA unregisters or the peer is
-    /// removed. An outcome is honoured only while the named bundle is still
-    /// awaiting one via a peer of the reporting CLA; anything else — already
-    /// resolved, expired, another CLA's transfer — is logged and dropped.
+    /// An outcome is honoured only while the bundle still awaits one via a
+    /// peer of the reporting CLA, and any other is logged and dropped.
     async fn transfer_outcome(&self, bundle_id: &Id, outcome: TransferOutcome) -> Result<()>;
 }
 
@@ -514,28 +343,23 @@ pub trait Sink: Send + Sync {
 mod tests {
     use super::*;
 
-    // ClaAddress round-trips through (ClaAddressType, Bytes) conversion.
     #[test]
     fn test_address_parsing() {
-        // TCP address: parse from string representation
-        let tcp_addr: core::net::SocketAddr = "192.168.1.1:4556".parse().unwrap();
+        let tcp_addr: SocketAddr = "192.168.1.1:4556".parse().unwrap();
         let cla_addr = ClaAddress::Tcp(tcp_addr);
         assert_eq!(cla_addr.address_type(), ClaAddressType::Tcp);
 
-        // Round-trip: ClaAddress -> (type, bytes) -> ClaAddress
         let (addr_type, bytes): (ClaAddressType, Bytes) = cla_addr.clone().into();
         assert_eq!(addr_type, ClaAddressType::Tcp);
         let recovered = ClaAddress::try_from((addr_type, bytes)).unwrap();
         assert_eq!(recovered, cla_addr);
 
-        // IPv6 TCP address
-        let tcp_v6: core::net::SocketAddr = "[::1]:4556".parse().unwrap();
+        let tcp_v6: SocketAddr = "[::1]:4556".parse().unwrap();
         let cla_v6 = ClaAddress::Tcp(tcp_v6);
         let (t, b): (ClaAddressType, Bytes) = cla_v6.clone().into();
         let recovered = ClaAddress::try_from((t, b)).unwrap();
         assert_eq!(recovered, cla_v6);
 
-        // Private address
         let private_data = Bytes::from_static(b"\x01\x02\x03\x04");
         let private_addr = ClaAddress::Private(private_data.clone());
         assert_eq!(private_addr.address_type(), ClaAddressType::Private);
@@ -545,9 +369,8 @@ mod tests {
         let recovered = ClaAddress::try_from((t, b)).unwrap();
         assert_eq!(recovered, private_addr);
 
-        // Invalid TCP bytes should error
         let bad_bytes = Bytes::from_static(b"not-a-socket-addr");
         let result = ClaAddress::try_from((ClaAddressType::Tcp, bad_bytes));
-        assert!(result.is_err());
+        assert!(matches!(result, Err(Error::Internal(_))));
     }
 }

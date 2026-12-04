@@ -5,34 +5,64 @@ mod service;
 #[cfg(test)]
 mod test;
 
-use arbitrary::Arbitrary;
+#[cfg(any(
+    not(feature = "localdisk-storage"),
+    not(any(feature = "sqlite-storage", feature = "postgres-storage"))
+))]
+use core::num::NonZero;
 use core::num::NonZeroUsize;
-use hardy_bpa::{bpa::BpaRegistration, cla::ClaInit};
-use std::sync::Arc;
+use std::{
+    env::temp_dir,
+    sync::{Arc, OnceLock},
+};
+
+use arbitrary::{Arbitrary, Unstructured};
+use flume::{Sender, bounded};
+#[cfg(not(feature = "localdisk-storage"))]
+use hardy_bpa::storage::BundleMemStorage;
+#[cfg(not(any(feature = "sqlite-storage", feature = "postgres-storage")))]
+use hardy_bpa::storage::MetadataMemStorage;
+use hardy_bpa::{
+    bpa::{Bpa, BpaRegistration},
+    cla::ClaInit,
+    routing::{RouteAction, StaticRoutingAgent},
+};
+use hardy_bpv7::{
+    eid::{IpnNodeId, NodeId, Service as ServiceId},
+    status_report::ReasonCode,
+};
+#[cfg(feature = "file-cla")]
+use hardy_file_cla::{Cla as FileCla, Config as FileClaConfig};
+#[cfg(feature = "localdisk-storage")]
+use hardy_localdisk_storage::LocalDiskStorage;
+use hardy_otel::OtelGuard;
+#[cfg(all(feature = "postgres-storage", not(feature = "sqlite-storage")))]
+use hardy_postgres_storage::PostgresStorage;
+#[cfg(feature = "sqlite-storage")]
+use hardy_sqlite_storage::SqliteStorage;
+use tokio::runtime::{Builder, Runtime};
+use tracing::Level;
+
+use self::{cla::NullCla, service::PipeService};
 
 #[derive(Arbitrary)]
 enum Msg {
     Cla(cla::RandomBundle),
     ClaBytes(Vec<u8>),
     Service(service::Msg),
-    // TODO: Implement Msg::TickTimer to advance mock clock and test expiry logic.
-    // TODO: Implement Msg::UpdateRoute to test dynamic routing changes during processing.
+    // TODO(TODO.md "The fuzz harness has no clock or route messages").
 }
 
-fn get_runtime() -> &'static tokio::runtime::Runtime {
-    static RT: std::sync::OnceLock<(tokio::runtime::Runtime, hardy_otel::OtelGuard)> =
-        std::sync::OnceLock::new();
+fn runtime() -> &'static Runtime {
+    static RT: OnceLock<(Runtime, OtelGuard)> = OnceLock::new();
     &RT.get_or_init(|| {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = Builder::new_multi_thread().enable_all().build().unwrap();
 
         let guard = rt.block_on(async {
             hardy_otel::init(
                 env!("CARGO_PKG_NAME"),
                 env!("CARGO_PKG_VERSION"),
-                tracing::Level::INFO,
+                Level::INFO,
             )
         });
         (rt, guard)
@@ -40,15 +70,25 @@ fn get_runtime() -> &'static tokio::runtime::Runtime {
     .0
 }
 
-#[allow(unused)]
-async fn new_bpa(testname: &str) -> hardy_bpa::bpa::Bpa {
-    let path = std::env::temp_dir().join("hardy-fuzz").join(testname);
+async fn new_bpa(test_name: &str) -> Bpa {
+    #[cfg_attr(
+        not(any(
+            feature = "localdisk-storage",
+            feature = "sqlite-storage",
+            feature = "file-cla"
+        )),
+        expect(
+            unused_variables,
+            reason = "only the on-disk backends and the file CLA take a path"
+        )
+    )]
+    let path = temp_dir().join("hardy-fuzz").join(test_name);
 
-    let mut builder = hardy_bpa::bpa::Bpa::builder()
+    let mut builder = Bpa::builder()
         .status_reports(true)
         .lru_capacity(NonZeroUsize::new(16).unwrap())
         .node_ids(
-            [hardy_bpv7::eid::NodeId::Ipn(hardy_bpv7::eid::IpnNodeId {
+            [NodeId::Ipn(IpnNodeId {
                 allocator_id: 0,
                 node_number: 1,
             })]
@@ -57,32 +97,26 @@ async fn new_bpa(testname: &str) -> hardy_bpa::bpa::Bpa {
             .unwrap(),
         );
 
-    // Bundle storage
     cfg_select! {
         feature = "localdisk-storage" => {
-            builder = builder.bundle_storage(std::sync::Arc::new(
-                hardy_localdisk_storage::LocalDiskStorage::new(
-                    Some(path.join("localdisk")),
-                    Some(false),
-                    true,
-                ),
-            ));
+            builder = builder.bundle_storage(Arc::new(LocalDiskStorage::new(
+                Some(path.join("localdisk")),
+                Some(false),
+                true,
+            )));
         }
         _ => {
-            builder = builder.bundle_storage(std::sync::Arc::new(
-                hardy_bpa::storage::BundleMemStorage::new(
-                    core::num::NonZero::new(1_048_576), // 1 MB
-                    core::num::NonZero::new(4),
-                ),
-            ));
+            builder = builder.bundle_storage(Arc::new(BundleMemStorage::new(
+                NonZero::new(1_048_576),
+                NonZero::new(4),
+            )));
         }
     }
 
-    // Metadata storage
     cfg_select! {
         feature = "sqlite-storage" => {
-            builder = builder.metadata_storage(std::sync::Arc::new(
-                hardy_sqlite_storage::SqliteStorage::new(
+            builder = builder.metadata_storage(Arc::new(
+                SqliteStorage::new(
                     Some(path.clone()),
                     Some("sqlite-storage.db".to_string()),
                     true,
@@ -90,8 +124,8 @@ async fn new_bpa(testname: &str) -> hardy_bpa::bpa::Bpa {
             ));
         }
         feature = "postgres-storage" => {
-            builder = builder.metadata_storage(std::sync::Arc::new(
-                hardy_postgres_storage::PostgresStorage::builder()
+            builder = builder.metadata_storage(Arc::new(
+                PostgresStorage::builder()
                     .database_url("postgres://hardy:hardy@localhost:5432/hardy")
                     .build(true)
                     .await
@@ -99,9 +133,9 @@ async fn new_bpa(testname: &str) -> hardy_bpa::bpa::Bpa {
             ));
         }
         _ => {
-            builder = builder.metadata_storage(std::sync::Arc::new(
-                hardy_bpa::storage::MetadataMemStorage::new(core::num::NonZero::new(256)),
-            ));
+            builder = builder.metadata_storage(Arc::new(MetadataMemStorage::new(
+                NonZero::new(256),
+            )));
         }
     }
 
@@ -115,8 +149,8 @@ async fn new_bpa(testname: &str) -> hardy_bpa::bpa::Bpa {
 
     #[cfg(feature = "file-cla")]
     {
-        let cla = std::sync::Arc::new(
-            hardy_file_cla::Cla::new(&hardy_file_cla::Config {
+        let cla = Arc::new(
+            FileCla::new(&FileClaConfig {
                 outbox: None,
                 peers: [("ipn:0.3.0".parse().unwrap(), path.join("inbox"))].into(),
             })
@@ -132,55 +166,47 @@ async fn new_bpa(testname: &str) -> hardy_bpa::bpa::Bpa {
 
 impl Msg {
     fn send(self) {
-        static PIPE: std::sync::OnceLock<flume::Sender<Msg>> = std::sync::OnceLock::new();
+        static PIPE: OnceLock<Sender<Msg>> = OnceLock::new();
         PIPE.get_or_init(|| {
-            let (tx, rx) = flume::bounded::<Msg>(0);
+            let (tx, rx) = bounded::<Msg>(0);
 
-            get_runtime().spawn(async move {
+            runtime().spawn(async move {
                 let bpa = new_bpa("fuzz").await;
 
-                let cla = std::sync::Arc::new(cla::NullCla::new());
+                let cla = Arc::new(NullCla::new());
                 bpa.register_cla("fuzz".to_string(), cla.clone(), None, ClaInit::default())
                     .await
                     .expect("Failed to register CLA");
 
-                // Load static routes
                 bpa.register_routing_agent(
                     "fuzz".to_string(),
-                    Arc::new(hardy_bpa::routing::StaticRoutingAgent::new(&[
+                    Arc::new(StaticRoutingAgent::new(&[
                         (
                             "ipn:*.*".parse().unwrap(),
-                            hardy_bpa::routing::RouteAction::Via("ipn:0.2.0".parse().unwrap()),
+                            RouteAction::Via("ipn:0.2.0".parse().unwrap()),
                             30,
                         ),
                         (
                             "dtn://drop/**".parse().unwrap(),
-                            hardy_bpa::routing::RouteAction::Drop(Some(
-                                hardy_bpv7::status_report::ReasonCode::NoKnownRouteToDestinationFromHere,
-                            )),
+                            RouteAction::Drop(Some(ReasonCode::NoKnownRouteToDestinationFromHere)),
                             50,
                         ),
                         (
                             "dtn://drop2/**".parse().unwrap(),
-                            hardy_bpa::routing::RouteAction::Drop(None),
+                            RouteAction::Drop(None),
                             50,
                         ),
-                        (
-                            "dtn://**/**".parse().unwrap(),
-                            hardy_bpa::routing::RouteAction::Reflect,
-                            100,
-                        ),
+                        ("dtn://**/**".parse().unwrap(), RouteAction::Reflect, 100),
                     ])),
                 )
                 .await
                 .expect("Failed to register routing agent");
 
-                let service = Arc::new(service::PipeService::new());
-                bpa.register_application(hardy_bpv7::eid::Service::Ipn(1), service.clone())
+                let service = Arc::new(PipeService::new());
+                bpa.register_application(ServiceId::Ipn(1), service.clone())
                     .await
                     .expect("Failed to register service");
 
-                // Now pull from the channel
                 while let Ok(msg) = rx.recv_async().await {
                     match msg {
                         Msg::Cla(bundle) => {
@@ -215,7 +241,7 @@ impl Msg {
 }
 
 pub fn send_random(data: &[u8]) -> bool {
-    if let Ok(msg) = Msg::arbitrary(&mut arbitrary::Unstructured::new(data)) {
+    if let Ok(msg) = Msg::arbitrary(&mut Unstructured::new(data)) {
         msg.send();
         true
     } else {

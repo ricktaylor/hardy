@@ -1,11 +1,12 @@
-//! Crate-internal slot machinery: the staged write and the bundle's at-rest
-//! classification state.
+//! The staged slot write and the bundle's at-rest classification state.
 
+use alloc::sync::Arc;
 use core::fmt::{self, Debug, Formatter};
 
-use crate::{Arc, BTreeMap};
+use crate::BTreeMap;
 
 /// One staged slot write: the slot's declared name and its encoded value.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SlotWrite {
     pub name: &'static str,
     pub value: Box<[u8]>,
@@ -21,17 +22,12 @@ impl Debug for SlotWrite {
     }
 }
 
-/// At-rest slot storage: declared name → canonically-encoded value.
-///
-/// Name-keyed at rest so a value whose declaration moved or disappeared
-/// across a restart is simply unreadable — no `Slot` names it — until
-/// cleared for re-derivation.
-#[derive(Clone, Default, PartialEq, Eq)]
+/// At-rest slot storage: declared name to canonically-encoded value.
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SlotMap(BTreeMap<Arc<str>, Box<[u8]>>);
 
-// Slot values are embedder data and never print: each name maps to its
-// value's length.
+// Slot values are embedder data and never print: lengths only.
 impl Debug for SlotMap {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_map()
@@ -41,9 +37,15 @@ impl Debug for SlotMap {
 }
 
 impl SlotMap {
-    // Doubles as the serde skip predicate: an empty map serializes to
-    // nothing, keeping records byte-identical to the pre-slots shape.
-    #[allow(dead_code)] // referenced from the serde(skip_serializing_if) attribute
+    /// The serde skip predicate: an empty map serializes to nothing, which
+    /// keeps records byte-identical to the pre-slots shape.
+    #[cfg_attr(
+        not(feature = "serde"),
+        expect(
+            dead_code,
+            reason = "the serde(skip_serializing_if) attribute is the only caller"
+        )
+    )]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -62,17 +64,21 @@ impl SlotMap {
 }
 
 /// Monotonic stamp of the policy configuration a bundle was last classified
-/// under, driving lazy re-classification at restart re-admission.
-///
-/// Engine bookkeeping: no accessor, invisible outside the crate.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+/// under.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PolicyEpoch(pub u64);
 
 impl PolicyEpoch {
-    // Serde skip predicate: the initial epoch serializes to nothing, keeping
-    // records byte-identical to the pre-slots shape.
-    #[allow(dead_code)] // referenced from the serde(skip_serializing_if) attribute
+    /// The serde skip predicate: the initial epoch serializes to nothing,
+    /// which keeps records byte-identical to the pre-slots shape.
+    #[cfg_attr(
+        not(feature = "serde"),
+        expect(
+            dead_code,
+            reason = "the serde(skip_serializing_if) attribute is the only caller"
+        )
+    )]
     pub fn is_initial(&self) -> bool {
         self.0 == 0
     }

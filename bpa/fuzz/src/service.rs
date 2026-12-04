@@ -1,7 +1,16 @@
-use super::*;
+use core::time::Duration;
+
+use arbitrary::Arbitrary;
 use hardy_async::sync::spin::Once;
-use hardy_bpa::async_trait;
-use hardy_bpv7::eid::Eid;
+use hardy_bpa::{
+    Bytes, async_trait,
+    services::{self, Application, ApplicationSink, StatusNotify},
+    stream::{Receiver, Segment},
+};
+use hardy_bpv7::{bundle::Id, eid::Eid, status_report::ReasonCode};
+use time::OffsetDateTime;
+
+use crate::eid::ArbitraryEid;
 
 #[derive(Arbitrary)]
 pub struct SendOptions {
@@ -14,9 +23,9 @@ pub struct SendOptions {
     notify_deletion: bool,
 }
 
-impl From<SendOptions> for hardy_bpa::services::SendOptions {
+impl From<SendOptions> for services::SendOptions {
     fn from(val: SendOptions) -> Self {
-        hardy_bpa::services::SendOptions {
+        services::SendOptions {
             do_not_fragment: val.do_not_fragment,
             request_ack: val.request_ack,
             report_status_time: val.report_status_time,
@@ -30,14 +39,14 @@ impl From<SendOptions> for hardy_bpa::services::SendOptions {
 
 #[derive(Arbitrary)]
 pub struct Msg {
-    pub destination: eid::ArbitraryEid,
-    pub lifetime: std::time::Duration,
+    pub destination: ArbitraryEid,
+    pub lifetime: Duration,
     pub flags: Option<SendOptions>,
     pub payload: Vec<u8>,
 }
 
 pub struct PipeService {
-    sink: Once<Box<dyn hardy_bpa::services::ApplicationSink>>,
+    sink: Once<Box<dyn ApplicationSink>>,
 }
 
 impl PipeService {
@@ -48,10 +57,10 @@ impl PipeService {
     pub async fn send(
         &self,
         destination: Eid,
-        data: hardy_bpa::Bytes,
-        lifetime: core::time::Duration,
-        options: Option<hardy_bpa::services::SendOptions>,
-    ) -> hardy_bpa::services::Result<hardy_bpv7::bundle::Id> {
+        data: Bytes,
+        lifetime: Duration,
+        options: Option<services::SendOptions>,
+    ) -> services::Result<Id> {
         self.sink
             .get()
             .expect("send called before registration")
@@ -61,41 +70,35 @@ impl PipeService {
 }
 
 #[async_trait]
-impl hardy_bpa::services::Application for PipeService {
-    async fn on_register(
-        &self,
-        _source: &Eid,
-        sink: Box<dyn hardy_bpa::services::ApplicationSink>,
-    ) {
+impl Application for PipeService {
+    async fn on_register(&self, _source: &Eid, sink: Box<dyn ApplicationSink>) {
         self.sink.call_once(|| sink);
     }
 
     async fn on_unregister(&self) {
         if self.sink.get().is_none() {
-            panic!("Extra unregister!");
+            panic!("unregister before registration");
         }
     }
 
     async fn on_deliver(
         &self,
-        _bundle_id: &hardy_bpv7::bundle::Id,
-        _expiry: time::OffsetDateTime,
+        _bundle_id: &Id,
+        _expiry: OffsetDateTime,
         _ack_requested: bool,
         _total_len: u64,
-        _stream: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment>,
-    ) -> hardy_bpa::services::Result<()> {
-        // Do nothing
+        _stream: &mut dyn Receiver<Segment>,
+    ) -> services::Result<()> {
         Ok(())
     }
 
     async fn on_status_notify(
         &self,
-        _bundle_id: &hardy_bpv7::bundle::Id,
+        _bundle_id: &Id,
         _from: &Eid,
-        _kind: hardy_bpa::services::StatusNotify,
-        _reason: hardy_bpv7::status_report::ReasonCode,
-        _timestamp: Option<time::OffsetDateTime>,
+        _kind: StatusNotify,
+        _reason: ReasonCode,
+        _timestamp: Option<OffsetDateTime>,
     ) {
-        // Do nothing
     }
 }

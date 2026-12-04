@@ -1,33 +1,37 @@
-//! LRU cache decorator for BundleStorage.
+//! An LRU cache in front of a [`BundleStorage`] backend.
 
-use core::num::NonZeroUsize;
+use alloc::sync::Arc;
+use core::{fmt, num::NonZeroUsize};
 
 use hardy_async::{async_trait, sync::spin::Mutex};
 use lru::LruCache;
 
 use super::{BundleStorage, RecoveryResponse, Result};
-use crate::{Arc, Bytes, stream::Sender};
+use crate::{Bytes, stream::Sender};
 
-// Default LRU cache capacity (number of entries).
 const DEFAULT_LRU_CAPACITY: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 
-// Default maximum bundle size (in bytes) eligible for caching.
 const DEFAULT_MAX_CACHED_BUNDLE_SIZE: NonZeroUsize = NonZeroUsize::new(16 * 1024).unwrap();
 
-/// Wraps a `BundleStorage` backend with an in-memory LRU cache.
-///
-/// Bundles smaller than `max_bundle_size` are cached on save/load.
-/// The cache is transparent: callers use the standard `BundleStorage` trait.
+/// A [`BundleStorage`] backend behind an in-memory LRU cache of the bundles
+/// smaller than `max_bundle_size`.
 pub struct CachedBundleStorage {
     inner: Arc<dyn BundleStorage>,
     lru: Mutex<LruCache<Arc<str>, Bytes>>,
     max_bundle_size: usize,
 }
 
+impl fmt::Debug for CachedBundleStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedBundleStorage")
+            .field("lru_capacity", &self.lru.lock().cap())
+            .field("max_bundle_size", &self.max_bundle_size)
+            .finish_non_exhaustive()
+    }
+}
+
 impl CachedBundleStorage {
-    /// Wraps `inner` with an LRU cache holding at most `lru_capacity`
-    /// entries, caching bundles up to `max_bundle_size` bytes. `None` for
-    /// either knob applies the cache's own default.
+    /// `None` for either knob applies the cache's own default.
     pub fn new(
         inner: Arc<dyn BundleStorage>,
         lru_capacity: Option<NonZeroUsize>,
@@ -53,12 +57,10 @@ impl BundleStorage for CachedBundleStorage {
         self.inner.recover(stream).await
     }
 
-    // A cache hit pops the entry: the returned Bytes is then usually
-    // uniquely owned, letting editors mutate it in place via try_into_mut().
-    // The durable copy in the inner backend keeps load() non-destructive
-    // per the BundleStorage contract — a repeated load is simply a cache
-    // miss served by the inner backend, which is also why a miss does not
-    // re-populate the cache.
+    /// A hit pops the entry, so the returned [`Bytes`] is usually uniquely
+    /// owned and an editor can mutate it in place. The inner backend's copy
+    /// keeps the load non-destructive, which is why a miss does not
+    /// re-populate the cache.
     async fn load(&self, storage_name: &str) -> Result<Option<Bytes>> {
         if let Some(data) = self.lru.lock().pop(storage_name) {
             metrics::counter!("bpa.store.cache.hits").increment(1);

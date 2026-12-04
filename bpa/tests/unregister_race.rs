@@ -1,12 +1,7 @@
-//! CLA unregistration must close a peer's egress queues before sweeping
-//! them: the `ForwardPending`/`ForwardAckPending` resets inside the RIB
-//! withdrawal run once no new send can re-enter the queue, so a concurrent
-//! forward holding a pre-withdrawal RIB snapshot either lands before the
-//! sweep (and is swept) or bounces off the closed queue (and is parked
-//! back to `Waiting` by its caller) — never stranded in `ForwardPending`
-//! on a dead peer.
-
-use core::num::{NonZeroU64, NonZeroUsize};
+use core::{
+    num::{NonZeroU64, NonZeroUsize},
+    time::Duration,
+};
 use std::{
     borrow::Cow,
     sync::{
@@ -15,6 +10,10 @@ use std::{
     },
 };
 
+// `Sender` and `Receiver` are the BPA stream traits below; flume's channel
+// ends are aliased (C20).
+use flume::{Receiver as FlumeReceiver, Sender as FlumeSender, unbounded};
+use hardy_async::sync::spin::Once;
 use hardy_bpa::{
     Bytes, async_trait,
     bpa::{Bpa, BpaRegistration},
@@ -30,57 +29,44 @@ use hardy_bpv7::{
     creation_timestamp::CreationTimestamp,
     eid::{Eid, IpnNodeId, NodeId},
 };
+use tokio::time::timeout;
 
-// ---------------------------------------------------------------------------
-// A metadata store that gates the unregister sweeps and one queue entry
-// ---------------------------------------------------------------------------
-
-/// Delegates to [`MetadataMemStorage`], exposing three rendezvous points:
-/// every commit into `ForwardPending` is notified; once armed, the next
-/// `ForwardPending` swap parks at a gate until released; and the two peer
-/// sweeps (`reset_peer_queue`, `reset_peer_ack_pending`) park at gates of
-/// their own, so the test can interleave a forward with a precise point
-/// inside `unregister`.
 struct SweepGate {
     inner: MetadataMemStorage,
-    /// Fires (bundle id) after any commit into `ForwardPending`.
-    fp_notify_tx: flume::Sender<Id>,
-    /// One-shot: the next `ForwardPending` swap after arming parks here.
+    fp_notify_tx: FlumeSender<Id>,
     fp_armed: AtomicBool,
-    fp_entered_tx: flume::Sender<()>,
-    fp_release_rx: flume::Receiver<()>,
-    /// One-shot gate inside `reset_peer_queue`.
+    fp_entered_tx: FlumeSender<()>,
+    fp_release_rx: FlumeReceiver<()>,
     qs_gated: AtomicBool,
-    qs_entered_tx: flume::Sender<()>,
-    qs_release_rx: flume::Receiver<()>,
-    qs_done_tx: flume::Sender<()>,
-    /// One-shot gate inside `reset_peer_ack_pending`.
+    qs_entered_tx: FlumeSender<()>,
+    qs_release_rx: FlumeReceiver<()>,
+    qs_done_tx: FlumeSender<()>,
     ack_gated: AtomicBool,
-    ack_entered_tx: flume::Sender<()>,
-    ack_release_rx: flume::Receiver<()>,
+    ack_entered_tx: FlumeSender<()>,
+    ack_release_rx: FlumeReceiver<()>,
 }
 
 struct SweepGateHandles {
-    fp_notify_rx: flume::Receiver<Id>,
-    fp_entered_rx: flume::Receiver<()>,
-    fp_release_tx: flume::Sender<()>,
-    qs_entered_rx: flume::Receiver<()>,
-    qs_release_tx: flume::Sender<()>,
-    qs_done_rx: flume::Receiver<()>,
-    ack_entered_rx: flume::Receiver<()>,
-    ack_release_tx: flume::Sender<()>,
+    fp_notify_rx: FlumeReceiver<Id>,
+    fp_entered_rx: FlumeReceiver<()>,
+    fp_release_tx: FlumeSender<()>,
+    qs_entered_rx: FlumeReceiver<()>,
+    qs_release_tx: FlumeSender<()>,
+    qs_done_rx: FlumeReceiver<()>,
+    ack_entered_rx: FlumeReceiver<()>,
+    ack_release_tx: FlumeSender<()>,
 }
 
 impl SweepGate {
     fn new() -> (Arc<Self>, SweepGateHandles) {
-        let (fp_notify_tx, fp_notify_rx) = flume::unbounded();
-        let (fp_entered_tx, fp_entered_rx) = flume::unbounded();
-        let (fp_release_tx, fp_release_rx) = flume::unbounded();
-        let (qs_entered_tx, qs_entered_rx) = flume::unbounded();
-        let (qs_release_tx, qs_release_rx) = flume::unbounded();
-        let (qs_done_tx, qs_done_rx) = flume::unbounded();
-        let (ack_entered_tx, ack_entered_rx) = flume::unbounded();
-        let (ack_release_tx, ack_release_rx) = flume::unbounded();
+        let (fp_notify_tx, fp_notify_rx) = unbounded();
+        let (fp_entered_tx, fp_entered_rx) = unbounded();
+        let (fp_release_tx, fp_release_rx) = unbounded();
+        let (qs_entered_tx, qs_entered_rx) = unbounded();
+        let (qs_release_tx, qs_release_rx) = unbounded();
+        let (qs_done_tx, qs_done_rx) = unbounded();
+        let (ack_entered_tx, ack_entered_rx) = unbounded();
+        let (ack_release_tx, ack_release_rx) = unbounded();
         (
             Arc::new(Self {
                 inner: MetadataMemStorage::new(None),
@@ -219,25 +205,19 @@ impl MetadataStorage for SweepGate {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Mock CLAs
-// ---------------------------------------------------------------------------
-
-/// The peer-owning CLA: its first `forward` parks on a rendezvous, keeping
-/// the egress queue consumer busy so later sends queue behind it.
 struct StallCla {
-    sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
-    forward_entered_tx: flume::Sender<Id>,
-    forward_release_rx: flume::Receiver<()>,
+    sink: Once<Box<dyn cla::Sink>>,
+    forward_entered_tx: FlumeSender<Id>,
+    forward_release_rx: FlumeReceiver<()>,
 }
 
 impl StallCla {
-    fn new() -> (Arc<Self>, flume::Receiver<Id>, flume::Sender<()>) {
-        let (forward_entered_tx, forward_entered_rx) = flume::unbounded();
-        let (forward_release_tx, forward_release_rx) = flume::unbounded();
+    fn new() -> (Arc<Self>, FlumeReceiver<Id>, FlumeSender<()>) {
+        let (forward_entered_tx, forward_entered_rx) = unbounded();
+        let (forward_release_tx, forward_release_rx) = unbounded();
         (
             Arc::new(Self {
-                sink: hardy_async::sync::spin::Once::new(),
+                sink: Once::new(),
                 forward_entered_tx,
                 forward_release_rx,
             }),
@@ -274,16 +254,13 @@ impl cla::Cla for StallCla {
     }
 }
 
-/// Minimal CLA to inject inbound bundles.
 struct IngressCla {
-    sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
+    sink: Once<Box<dyn cla::Sink>>,
 }
 
 impl IngressCla {
     fn new() -> Arc<Self> {
-        Arc::new(Self {
-            sink: hardy_async::sync::spin::Once::new(),
-        })
+        Arc::new(Self { sink: Once::new() })
     }
 }
 
@@ -312,11 +289,9 @@ impl cla::Cla for IngressCla {
     }
 }
 
-// ---------------------------------------------------------------------------
-
-/// Event-driven wait; the timeout only bounds a regression.
-async fn recv<T>(rx: &flume::Receiver<T>, what: &str) -> T {
-    tokio::time::timeout(tokio::time::Duration::from_secs(10), rx.recv_async())
+// Event-driven wait; the timeout only bounds a regression.
+async fn recv<T>(rx: &FlumeReceiver<T>, what: &str) -> T {
+    timeout(Duration::from_secs(10), rx.recv_async())
         .await
         .unwrap_or_else(|_| panic!("Timed out waiting for {what}"))
         .unwrap_or_else(|_| panic!("Channel gone waiting for {what}"))
@@ -330,10 +305,6 @@ fn build_bundle(source: &str, destination: &str) -> (Id, Bytes) {
     (bundle.primary.id, Bytes::from(data))
 }
 
-/// A forward that raced `unregister_cla` — its RIB snapshot taken before
-/// the withdrawal, its queue entry committed after the peer sweep ran —
-/// must not strand the bundle in `ForwardPending` on the dead peer: it
-/// ends in `Waiting`, recoverable by the next route event.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn racing_forward_is_not_stranded_by_unregister() {
     let node_ids = NodeIds::try_from(
@@ -386,12 +357,9 @@ async fn racing_forward_is_not_stranded_by_unregister() {
     .await
     .unwrap();
 
-    // Bundle A occupies the egress consumer: it is claimed out of the queue
-    // and parked inside the CLA's forward.
     let (a_id, mut a_data) = build_bundle("ipn:0.2.1", "ipn:0.3.1");
-    // Routing happens at the ingress gate and the forward executes on the
-    // dispatching task, so a dispatch whose transfer stalls must not be
-    // awaited inline: spawn it, as a real CLA session task would.
+    // The forward runs on the dispatching task, so a dispatch whose
+    // transfer stalls is spawned, as a real CLA session task would be.
     let a_dispatch = {
         let ingress = ingress.clone();
         tokio::spawn(async move {
@@ -410,8 +378,8 @@ async fn racing_forward_is_not_stranded_by_unregister() {
     assert_eq!(recv(&gates.fp_notify_rx, "A queued").await, a_id);
     assert_eq!(recv(&forward_entered_rx, "A offered").await, a_id);
 
-    // Bundle C fills the depth-1 channel buffer behind the busy consumer,
-    // so the racing bundle's send below takes the storage-spill path.
+    // Bundle C fills the depth-1 channel buffer, so the racing bundle's
+    // send takes the storage-spill path.
     let (c_id, mut c_data) = build_bundle("ipn:0.2.1", "ipn:0.3.2");
     let c_dispatch = {
         let ingress = ingress.clone();
@@ -430,8 +398,6 @@ async fn racing_forward_is_not_stranded_by_unregister() {
     };
     assert_eq!(recv(&gates.fp_notify_rx, "C queued").await, c_id);
 
-    // Bundle B is the racing forward: its RIB lookup resolves the live
-    // peer, then its queue-entry swap parks at the gate.
     metadata_store.fp_armed.store(true, Ordering::Release);
     let (b_id, mut b_data) = build_bundle("ipn:0.2.1", "ipn:0.3.3");
     let b_dispatch = {
@@ -451,15 +417,12 @@ async fn racing_forward_is_not_stranded_by_unregister() {
     };
     recv(&gates.fp_entered_rx, "B's queue entry to park at the gate").await;
 
-    // Unregister the CLA concurrently; it parks inside its peer sweeps.
     let unregister = {
         let cla = cla.clone();
         tokio::spawn(async move { cla.sink.get().unwrap().unregister().await })
     };
     recv(&gates.qs_entered_rx, "the ForwardPending sweep").await;
 
-    // Run the sweep to completion, then land B's queue entry strictly
-    // after it, while the second sweep gate still holds unregister open.
     gates.qs_release_tx.send(()).unwrap();
     recv(&gates.qs_done_rx, "the ForwardPending sweep to finish").await;
     recv(&gates.ack_entered_rx, "the ForwardAckPending sweep").await;
@@ -470,13 +433,10 @@ async fn racing_forward_is_not_stranded_by_unregister() {
         "the racing forward must have entered ForwardPending after the sweep"
     );
 
-    // Let unregister finish: close (already done, or about to happen —
-    // order under test), RIB withdrawal, second sweep.
     gates.ack_release_tx.send(()).unwrap();
     unregister.await.unwrap();
 
-    // Release the stalled transfer and drain everything: shutdown joins
-    // the pools, so every park below has committed by the time it returns.
+    // shutdown() joins the pools: the barrier for the statuses below.
     forward_release_tx.send(()).unwrap();
     a_dispatch.await.unwrap();
     b_dispatch.await.unwrap();

@@ -1,4 +1,6 @@
+use alloc::sync::Arc;
 use futures::{FutureExt, join, select_biased};
+use hardy_async::channel::bounded;
 use hardy_bpv7::status_report::ReasonCode;
 use trace_err::*;
 use tracing::info;
@@ -6,19 +8,16 @@ use tracing::info;
 use tracing::instrument;
 
 use super::{RecoveryResponse, store::Store};
-use crate::{Arc, bundle::Bundle, dispatcher::Dispatcher};
+use crate::{bundle::Bundle, dispatcher::Dispatcher};
 
 impl Store {
-    /// Run the store consistency check to completion.
+    /// Runs the store consistency check to completion.
     ///
-    /// Recovery assumes a quiescent store: its checkpoint resets (e.g.
-    /// `ForwardPending` → `Waiting`, because peer IDs are stale after a
-    /// restart) cannot distinguish a pre-restart checkpoint from a bundle a
-    /// live registration has just queued. The caller must therefore await
-    /// this before accepting CLA or service registrations — this can take a
-    /// while, as the whole store is walked.
+    /// The caller awaits this before accepting CLA or service registrations:
+    /// recovery's checkpoint resets cannot tell a pre-restart checkpoint from
+    /// a bundle a live registration has just queued.
     pub async fn recover(self: &Arc<Self>, dispatcher: &Arc<Dispatcher>) {
-        info!("Starting store consistency check...");
+        info!("Starting the store consistency check");
 
         self.start_metadata_storage_recovery().await;
 
@@ -35,8 +34,7 @@ impl Store {
 
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
     async fn start_metadata_storage_recovery(&self) {
-        // Recovery that can't mark the records it is to check would end
-        // with every orphan still in place and nothing to say so.
+        // Recovery without the marks would leave every orphan in place.
         self.metadata_storage
             .start_recovery()
             .await
@@ -46,13 +44,12 @@ impl Store {
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
     async fn bundle_storage_recovery(self: &Arc<Self>, dispatcher: Arc<Dispatcher>) {
         let cancel_token = self.tasks.cancel_token().clone();
-        let (stream, rx) = hardy_async::channel::bounded::<RecoveryResponse>(16);
+        let (stream, rx) = bounded::<RecoveryResponse>(16);
 
         join!(
-            // Producer: recover bundles from storage
             async {
-                // Race against cancel so the producer can't block on a full
-                // channel after the consumer breaks (join! keeps rx alive).
+                // Without the race, the producer blocks on a full channel
+                // after the consumer breaks: join! keeps rx alive.
                 select_biased! {
                     r = self.bundle_storage.recover(&stream).fuse() => {
                         r.trace_expect("Bundle storage recover failed");
@@ -61,7 +58,6 @@ impl Store {
                 }
                 drop(stream);
             },
-            // Consumer: process recovered bundles
             async {
                 loop {
                     select_biased! {
@@ -69,8 +65,8 @@ impl Store {
                             Err(_) => {
                                 break;
                             }
-                            Ok(r) => {
-                                dispatcher.restart_bundle(r.0, r.1).await;
+                            Ok((storage_name, creation_time)) => {
+                                dispatcher.restart_bundle(storage_name, creation_time).await;
                             }
                         },
                         _ = cancel_token.cancelled().fuse() => {
@@ -85,13 +81,12 @@ impl Store {
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
     async fn metadata_storage_recovery(self: &Arc<Self>, dispatcher: Arc<Dispatcher>) {
         let cancel_token = self.tasks.cancel_token().clone();
-        let (stream, rx) = hardy_async::channel::bounded::<Bundle>(16);
+        let (stream, rx) = bounded::<Bundle>(16);
 
         join!(
-            // Producer: find unconfirmed bundles
             async {
-                // Race against cancel so the producer can't block on a full
-                // channel after the consumer breaks (join! keeps rx alive).
+                // Without the race, the producer blocks on a full channel
+                // after the consumer breaks: join! keeps rx alive.
                 select_biased! {
                     r = self.metadata_storage.remove_unconfirmed(&stream).fuse() => {
                         r.trace_expect("Remove unconfirmed bundles failed");
@@ -100,7 +95,6 @@ impl Store {
                 }
                 drop(stream);
             },
-            // Consumer: report orphaned bundles
             async {
                 loop {
                     select_biased! {
@@ -109,8 +103,8 @@ impl Store {
                             Ok(bundle) => {
                                 metrics::counter!("bpa.restart.orphan").increment(1);
 
-                                // The data associated with `bundle` has gone!
                                 dispatcher.report_bundle_deletion(
+
                                     &bundle,
                                     ReasonCode::DepletedStorage,
                                 )
