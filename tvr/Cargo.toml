@@ -13,7 +13,7 @@ name = "hardy-tvr"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["otel"]
 otel = ["hardy-otel/otlp"]
 instrument = ["hardy-async/instrument"]
 
