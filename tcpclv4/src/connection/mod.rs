@@ -138,7 +138,7 @@ impl ConnectionPool {
     /// registry's membership lock.
     #[cfg_attr(feature = "instrument", instrument(skip(self), fields(addr = %self.remote_addr)))]
     async fn advertise(&self, node: &NodeId) -> bool {
-        let added = match self
+        let held = match self
             .sink
             .add_peer(self.remote_addr.clone(), from_ref(node))
             .await
@@ -162,8 +162,8 @@ impl ConnectionPool {
         self.inner
             .lock()
             .trace_expect("Failed to lock mutex")
-            .advertised = added;
-        added
+            .advertised = held;
+        held
     }
 
     /// The pool counts as advertised until the BPA has answered.
@@ -203,9 +203,9 @@ impl ConnectionPool {
         inner.active.remove(local_addr);
         let before = inner.idle.len();
         inner.idle.retain(|c| &c.local_addr != local_addr);
-        let removed = before - inner.idle.len();
-        if removed > 0 {
-            metrics::gauge!("tcpclv4.pool.idle").decrement(removed as f64);
+        let count = before - inner.idle.len();
+        if count > 0 {
+            metrics::gauge!("tcpclv4.pool.idle").decrement(count as f64);
         }
         inner.active.is_empty() && inner.idle.is_empty()
     }
@@ -364,13 +364,13 @@ impl ConnectionRegistry {
         loop {
             // Enabled before the check, so a pool closing in between still
             // wakes this waiter.
-            let closed = self.pool_closed.notified();
-            let mut closed = pin!(closed);
-            closed.as_mut().enable();
+            let notified = self.pool_closed.notified();
+            let mut notified = pin!(notified);
+            notified.as_mut().enable();
             if !self.has_sessions(remote_addr) {
                 return;
             }
-            closed.await;
+            notified.await;
         }
     }
 
@@ -538,19 +538,19 @@ impl ConnectionRegistry {
             .partition(|(_, dialable, _)| *dialable);
 
         // New adjacencies go in before old ones come out, so the node stays
-        // routable. A failed advertise leaves `preferred` false, so the accepted
+        // routable. A failed advertise leaves `dialable_held` false, so the accepted
         // pools stay advertised.
-        let mut preferred = false;
+        let mut dialable_held = false;
         for (pool, _, advertised) in &dialable {
-            preferred |= *advertised || pool.advertise(node).await;
+            dialable_held |= *advertised || pool.advertise(node).await;
         }
 
         if dialable.is_empty() && accepted.is_empty() {
             return NodeAdjacency::NoPool;
         }
-        let mut held = preferred;
+        let mut held = dialable_held;
         for (pool, _, advertised) in &accepted {
-            match (preferred, *advertised) {
+            match (dialable_held, *advertised) {
                 (false, false) => {
                     if pool.advertise(node).await {
                         debug!(
@@ -762,14 +762,14 @@ mod tests {
             {
                 return Err(cla::Error::Internal("armed to fail".into()));
             }
-            let removed = self.claims.lock().unwrap().remove(cla_addr).is_some();
-            if removed {
+            let claim = self.claims.lock().unwrap().remove(cla_addr);
+            if claim.is_some() {
                 self.calls
                     .lock()
                     .unwrap()
                     .push(Call::Remove(cla_addr.clone()));
             }
-            Ok(removed)
+            Ok(claim.is_some())
         }
 
         async fn transfer_outcome(
@@ -1260,14 +1260,14 @@ mod tests {
         let _b = register(&registry, &sink, 2, 4556, Origin::Dialled, node(2)).await;
 
         let remote = addr(4556);
-        let mut closed = pin!(registry.sessions_closed(&remote));
-        assert!(poll!(closed.as_mut()).is_pending());
+        let mut sessions_closed = pin!(registry.sessions_closed(&remote));
+        assert!(poll!(sessions_closed.as_mut()).is_pending());
 
         registry.unregister_session(&addr(1), &remote).await;
-        assert!(poll!(closed.as_mut()).is_pending());
+        assert!(poll!(sessions_closed.as_mut()).is_pending());
 
         registry.unregister_session(&addr(2), &remote).await;
-        assert!(poll!(closed.as_mut()).is_ready());
+        assert!(poll!(sessions_closed.as_mut()).is_ready());
 
         assert!(poll!(pin!(registry.sessions_closed(&remote))).is_ready());
     }
@@ -1376,24 +1376,24 @@ mod tests {
         assert_eq!(logs.take(), vec![withheld_for_dialled(50000, &n)]);
 
         let _b = register(&registry, &sink, 3, 50001, Origin::Accepted, n.clone()).await;
-        let by_another = format!(
+        let other_holder = format!(
             "Withholding {} for {n}: another pool holds the adjacency",
             tcp(50001)
         );
-        assert_eq!(logs.take(), vec![info(by_another)]);
+        assert_eq!(logs.take(), vec![info(other_holder)]);
 
         registry.unregister_session(&addr(2), &addr(4556)).await;
-        let ended = format!(
+        let handover = format!(
             "The last session at {} ended; another pool holds the adjacency for {n}",
             tcp(4556)
         );
-        assert_eq!(logs.take(), vec![info(ended)]);
+        assert_eq!(logs.take(), vec![info(handover)]);
 
         let _e = register(&registry, &sink, 4, 4557, Origin::Dialled, n.clone()).await;
-        let mut withheld = logs.take();
-        withheld.sort();
+        let mut lines = logs.take();
+        lines.sort();
         assert_eq!(
-            withheld,
+            lines,
             vec![
                 withheld_for_dialled(50000, &n),
                 withheld_for_dialled(50001, &n)
@@ -1406,17 +1406,17 @@ mod tests {
         sink.fail_next_add(tcp(50000));
         registry.unregister_session(&addr(4), &addr(4557)).await;
         let error = cla::Error::Internal("armed to fail".into());
-        let failed = format!(
+        let add_failure = format!(
             "Failed to add the adjacency for {n} at {}: {error}",
             tcp(50000)
         );
-        let unreachable = format!(
+        let outage = format!(
             "No pool took over the adjacency for {n} from {}: the node is unreachable until its next session",
             tcp(4557)
         );
         assert_eq!(
             logs.take(),
-            vec![(Level::WARN, failed), (Level::WARN, unreachable)]
+            vec![(Level::WARN, add_failure), (Level::WARN, outage)]
         );
     }
 

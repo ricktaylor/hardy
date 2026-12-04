@@ -132,26 +132,26 @@ impl SessionInitMessage {
 
         // The clone parses past the header byte, which still counts as
         // consumed.
-        let mut src_cloned = src.clone();
-        src_cloned.advance(1);
+        let mut cursor = src.clone();
+        cursor.advance(1);
 
-        let keepalive_interval = src_cloned.get_u16();
-        let segment_mru = src_cloned.get_u64();
-        let transfer_mru = src_cloned.get_u64();
-        let node_id_length = src_cloned.get_u16();
+        let keepalive_interval = cursor.get_u16();
+        let segment_mru = cursor.get_u64();
+        let transfer_mru = cursor.get_u64();
+        let node_id_length = cursor.get_u16();
         let node_id = if node_id_length > 0 {
-            if src_cloned.len() < node_id_length as usize {
+            if cursor.len() < node_id_length as usize {
                 return Ok(None);
             }
-            Some(String::from_utf8(src_cloned.split_to(node_id_length as usize).into())?.parse()?)
+            Some(String::from_utf8(cursor.split_to(node_id_length as usize).into())?.parse()?)
         } else {
             None
         };
 
-        if src_cloned.len() < 4 {
+        if cursor.len() < 4 {
             return Ok(None);
         }
-        let session_extensions_byte_length = src_cloned.get_u32();
+        let session_extensions_byte_length = cursor.get_u32();
         // Local policy, not RFC 9174: the list is buffered whole before the
         // message can complete, so it is bounded like the segment data a
         // START segment's list precedes.
@@ -162,7 +162,7 @@ impl SessionInitMessage {
             });
         }
         let session_extensions_byte_length = session_extensions_byte_length as usize;
-        let mut consumed = 1 + 2 + 8 + 8 + 2 + node_id_length as usize + 4;
+        let mut msg_len = 1 + 2 + 8 + 8 + 2 + node_id_length as usize + 4;
         let mut session_extensions = Vec::new();
         // RFC 9174 Section 4.6: the list is parsed by remaining octets, not by
         // count.
@@ -173,13 +173,13 @@ impl SessionInitMessage {
             if ext_remaining < 5 {
                 return Err(Error::InvalidExtensionLength);
             }
-            if src_cloned.len() < 5 {
+            if cursor.len() < 5 {
                 return Ok(None);
             }
-            let flags = src_cloned.get_u8().into();
-            let item_type = src_cloned.get_u16();
-            let item_length = src_cloned.get_u16(); // RFC 9174 Section 4.8: U16
-            if src_cloned.len() < item_length as usize {
+            let flags = cursor.get_u8().into();
+            let item_type = cursor.get_u16();
+            let item_length = cursor.get_u16(); // RFC 9174 Section 4.8: U16
+            if cursor.len() < item_length as usize {
                 return Ok(None);
             }
             let ext_size = 5 + item_length as usize;
@@ -187,14 +187,14 @@ impl SessionInitMessage {
                 flags,
                 item_type,
                 item_length,
-                item_value: src_cloned.split_to(item_length as usize).into(),
+                item_value: cursor.split_to(item_length as usize).into(),
             });
-            consumed += ext_size;
+            msg_len += ext_size;
             ext_remaining = ext_remaining
                 .checked_sub(ext_size)
                 .ok_or(Error::InvalidExtensionLength)?;
         }
-        src.advance(consumed);
+        src.advance(msg_len);
         Ok(Some(Message::SessionInit(SessionInitMessage {
             keepalive_interval,
             segment_mru,
@@ -615,18 +615,18 @@ impl TransferSegmentMessage {
         if src.len() < 10 {
             return Ok(None);
         }
-        let mut src_cloned = src.clone();
-        src_cloned.advance(1);
-        let message_flags: TransferSegmentMessageFlags = src_cloned.get_u8().into();
-        let transfer_id = src_cloned.get_u64();
+        let mut cursor = src.clone();
+        cursor.advance(1);
+        let message_flags: TransferSegmentMessageFlags = cursor.get_u8().into();
+        let transfer_id = cursor.get_u64();
 
-        let mut consumed: usize = 10;
+        let mut header_len: usize = 10;
         let mut transfer_extensions = Vec::new();
         if message_flags.start {
-            if src_cloned.len() < 4 {
+            if cursor.len() < 4 {
                 return Ok(None);
             }
-            let transfer_extensions_byte_length = src_cloned.get_u32();
+            let transfer_extensions_byte_length = cursor.get_u32();
             // Local policy, not RFC 9174: the list is buffered whole before the
             // data length can be read, so it is bounded like the data.
             if u64::from(transfer_extensions_byte_length) > segment_mru {
@@ -636,7 +636,7 @@ impl TransferSegmentMessage {
                 });
             }
             let transfer_extensions_byte_length = transfer_extensions_byte_length as usize;
-            consumed += 4;
+            header_len += 4;
             // RFC 9174 Section 5.2.2: the list is parsed by remaining octets,
             // not by count.
             let mut ext_remaining = transfer_extensions_byte_length;
@@ -646,32 +646,32 @@ impl TransferSegmentMessage {
                 if ext_remaining < 5 {
                     return Err(Error::InvalidExtensionLength);
                 }
-                if src_cloned.len() < 5 {
+                if cursor.len() < 5 {
                     return Ok(None);
                 }
-                let flags = src_cloned.get_u8().into();
-                let item_type = src_cloned.get_u16();
-                let item_length = src_cloned.get_u16(); // RFC 9174 Section 5.2.5: U16
+                let flags = cursor.get_u8().into();
+                let item_type = cursor.get_u16();
+                let item_length = cursor.get_u16(); // RFC 9174 Section 5.2.5: U16
                 let ext_size = 5 + item_length as usize;
-                if src_cloned.len() < item_length as usize {
+                if cursor.len() < item_length as usize {
                     return Ok(None);
                 }
                 transfer_extensions.push(TransferSegmentExtension {
                     flags,
                     item_type,
                     item_length,
-                    item_value: src_cloned.split_to(item_length as usize).into(),
+                    item_value: cursor.split_to(item_length as usize).into(),
                 });
-                consumed += ext_size;
+                header_len += ext_size;
                 ext_remaining = ext_remaining
                     .checked_sub(ext_size)
                     .ok_or(Error::InvalidExtensionLength)?;
             }
         }
-        if src_cloned.len() < 8 {
+        if cursor.len() < 8 {
             return Ok(None);
         }
-        let data_length = src_cloned.get_u64();
+        let data_length = cursor.get_u64();
         // A peer never sends a segment beyond the advertised segment MRU (RFC
         // 9174 Section 4.6), so a longer declared length fails before its data
         // is awaited.
@@ -685,10 +685,10 @@ impl TransferSegmentMessage {
             data_length,
             segment_mru,
         })?;
-        if src_cloned.len() < data_length {
+        if cursor.len() < data_length {
             return Ok(None);
         }
-        let _ = src.split_to(consumed + 8);
+        let _ = src.split_to(header_len + 8);
         Ok(Some(Message::TransferSegment(TransferSegmentMessage {
             message_flags,
             transfer_id,
@@ -922,11 +922,11 @@ mod tests {
         assert_eq!(buf[0], MessageType::SESS_TERM as u8);
         assert_eq!(buf.len(), 3); // header + flags + reason
 
-        let Message::SessionTerm(decoded) = decode_msg(&buf).unwrap() else {
+        let Message::SessionTerm(msg) = decode_msg(&buf).unwrap() else {
             panic!("expected SessionTerm")
         };
-        assert!(decoded.message_flags.reply);
-        assert_eq!(decoded.reason_code, SessionTermReasonCode::IdleTimeout);
+        assert!(msg.message_flags.reply);
+        assert_eq!(msg.reason_code, SessionTermReasonCode::IdleTimeout);
     }
 
     // UT-TCP-01
@@ -943,14 +943,14 @@ mod tests {
         let buf = encode_msg(Message::SessionInit(original));
         assert_eq!(buf[0], MessageType::SESS_INIT as u8);
 
-        let Message::SessionInit(decoded) = decode_msg(&buf).unwrap() else {
+        let Message::SessionInit(msg) = decode_msg(&buf).unwrap() else {
             panic!("expected SessionInit")
         };
-        assert_eq!(decoded.keepalive_interval, 60);
-        assert_eq!(decoded.segment_mru, 16384);
-        assert_eq!(decoded.transfer_mru, 0x4000_0000);
-        assert_eq!(decoded.node_id.unwrap().to_string(), "ipn:1.0");
-        assert!(decoded.session_extensions.is_empty());
+        assert_eq!(msg.keepalive_interval, 60);
+        assert_eq!(msg.segment_mru, 16384);
+        assert_eq!(msg.transfer_mru, 0x4000_0000);
+        assert_eq!(msg.node_id.unwrap().to_string(), "ipn:1.0");
+        assert!(msg.session_extensions.is_empty());
     }
 
     // UT-TCP-01
@@ -965,11 +965,11 @@ mod tests {
         };
 
         let buf = encode_msg(Message::SessionInit(original));
-        let Message::SessionInit(decoded) = decode_msg(&buf).unwrap() else {
+        let Message::SessionInit(msg) = decode_msg(&buf).unwrap() else {
             panic!("expected SessionInit")
         };
-        assert!(decoded.node_id.is_none());
-        assert_eq!(decoded.keepalive_interval, 0);
+        assert!(msg.node_id.is_none());
+        assert_eq!(msg.keepalive_interval, 0);
     }
 
     // UT-TCP-01
@@ -993,11 +993,11 @@ mod tests {
         };
 
         let buf = encode_msg(Message::SessionInit(original));
-        let Message::SessionInit(decoded) = decode_msg(&buf).unwrap() else {
+        let Message::SessionInit(msg) = decode_msg(&buf).unwrap() else {
             panic!("expected SessionInit")
         };
-        assert_eq!(decoded.session_extensions.len(), 1);
-        let ext = &decoded.session_extensions[0];
+        assert_eq!(msg.session_extensions.len(), 1);
+        let ext = &msg.session_extensions[0];
         assert!(ext.flags.critical);
         assert_eq!(ext.item_type, 0x00FF);
         assert_eq!(ext.item_length, 4);
@@ -1022,13 +1022,13 @@ mod tests {
         let buf = encode_msg(Message::TransferSegment(original));
         assert_eq!(buf[0], MessageType::XFER_SEGMENT as u8);
 
-        let Message::TransferSegment(decoded) = decode_msg(&buf).unwrap() else {
+        let Message::TransferSegment(msg) = decode_msg(&buf).unwrap() else {
             panic!("expected TransferSegment")
         };
-        assert!(decoded.message_flags.start);
-        assert!(decoded.message_flags.end);
-        assert_eq!(decoded.transfer_id, 42);
-        assert_eq!(&decoded.data[..], b"hello bundle");
+        assert!(msg.message_flags.start);
+        assert!(msg.message_flags.end);
+        assert_eq!(msg.transfer_id, 42);
+        assert_eq!(&msg.data[..], b"hello bundle");
     }
 
     // UT-TCP-01
@@ -1045,12 +1045,12 @@ mod tests {
         }));
         assert_eq!(buf.len(), 18); // header(1) + flags(1) + id(8) + length(8)
 
-        let Message::TransferAck(decoded) = decode_msg(&buf).unwrap() else {
+        let Message::TransferAck(msg) = decode_msg(&buf).unwrap() else {
             panic!("expected TransferAck")
         };
-        assert_eq!(decoded.transfer_id, 99);
-        assert_eq!(decoded.acknowledged_length, 1000);
-        assert!(decoded.message_flags.end);
+        assert_eq!(msg.transfer_id, 99);
+        assert_eq!(msg.acknowledged_length, 1000);
+        assert!(msg.message_flags.end);
     }
 
     // UT-TCP-01
@@ -1062,11 +1062,11 @@ mod tests {
         }));
         assert_eq!(buf.len(), 10); // header(1) + reason(1) + id(8)
 
-        let Message::TransferRefuse(decoded) = decode_msg(&buf).unwrap() else {
+        let Message::TransferRefuse(msg) = decode_msg(&buf).unwrap() else {
             panic!("expected TransferRefuse")
         };
-        assert_eq!(decoded.transfer_id, 7);
-        assert_eq!(decoded.reason_code, TransferRefuseReasonCode::NoResources);
+        assert_eq!(msg.transfer_id, 7);
+        assert_eq!(msg.reason_code, TransferRefuseReasonCode::NoResources);
     }
 
     // UT-TCP-01
@@ -1195,11 +1195,11 @@ mod tests {
             let buf = encode_msg(msg);
             for prefix_len in 0..buf.len() {
                 let mut src = BytesMut::from(&buf[..prefix_len]);
-                let decoded = test_codec().decode(&mut src).unwrap_or_else(|e| {
+                let msg = test_codec().decode(&mut src).unwrap_or_else(|e| {
                     panic!("{name}: prefix of {prefix_len} bytes errored: {e}")
                 });
                 assert!(
-                    decoded.is_none(),
+                    msg.is_none(),
                     "{name}: prefix of {prefix_len} bytes decoded to a message"
                 );
                 assert_eq!(
@@ -1287,13 +1287,13 @@ mod tests {
             }],
         }));
 
-        let Message::SessionInit(decoded) = decode_msg(&buf).unwrap() else {
+        let Message::SessionInit(msg) = decode_msg(&buf).unwrap() else {
             panic!("expected SessionInit")
         };
-        assert_eq!(decoded.session_extensions.len(), 1);
-        assert_eq!(decoded.session_extensions[0].item_type, 0x00AB);
-        assert_eq!(decoded.session_extensions[0].item_length, 0);
-        assert!(decoded.session_extensions[0].item_value.is_empty());
+        assert_eq!(msg.session_extensions.len(), 1);
+        assert_eq!(msg.session_extensions[0].item_type, 0x00AB);
+        assert_eq!(msg.session_extensions[0].item_length, 0);
+        assert!(msg.session_extensions[0].item_value.is_empty());
     }
 
     #[test]
@@ -1340,13 +1340,13 @@ mod tests {
         }
 
         let buf = encode_msg(Message::TransferSegment(segment()));
-        let Message::TransferSegment(decoded) = decode_msg(&buf).unwrap() else {
+        let Message::TransferSegment(msg) = decode_msg(&buf).unwrap() else {
             panic!("expected TransferSegment")
         };
-        assert_eq!(decoded.transfer_id, 42);
-        assert_eq!(&decoded.data[..], b"hello bundle");
-        assert_eq!(decoded.transfer_extensions.len(), 1);
-        let ext = &decoded.transfer_extensions[0];
+        assert_eq!(msg.transfer_id, 42);
+        assert_eq!(&msg.data[..], b"hello bundle");
+        assert_eq!(msg.transfer_extensions.len(), 1);
+        let ext = &msg.transfer_extensions[0];
         assert!(!ext.flags.critical);
         assert_eq!(ext.item_type, 0x0001);
         assert_eq!(ext.item_length, 8);
@@ -1398,10 +1398,10 @@ mod tests {
 
         let mut buf = xfer_segment_header(TEST_SEGMENT_MRU);
         buf.put_bytes(0x42, usize::try_from(TEST_SEGMENT_MRU).unwrap());
-        let Some(Message::TransferSegment(decoded)) = test_codec().decode(&mut buf).unwrap() else {
+        let Some(Message::TransferSegment(msg)) = test_codec().decode(&mut buf).unwrap() else {
             panic!("expected TransferSegment")
         };
-        assert_eq!(decoded.data.len() as u64, TEST_SEGMENT_MRU);
+        assert_eq!(msg.data.len() as u64, TEST_SEGMENT_MRU);
         assert!(buf.is_empty());
     }
 
@@ -1418,16 +1418,16 @@ mod tests {
         ];
 
         for (byte, expected) in cases {
-            let decoded: MessageRejectionReasonCode = byte.into();
-            assert_eq!(decoded, expected, "wrong variant for byte {byte}");
+            let code: MessageRejectionReasonCode = byte.into();
+            assert_eq!(code, expected, "wrong variant for byte {byte}");
             assert_eq!(
-                u8::from(decoded.clone()),
+                u8::from(code.clone()),
                 byte,
                 "round-trip failed for {expected:?}"
             );
 
             let buf = encode_msg(Message::Reject(MessageRejectMessage {
-                reason_code: decoded,
+                reason_code: code,
                 rejected_message: MessageType::KEEPALIVE as u8,
             }));
             assert_eq!(buf.len(), 3); // header + reason + rejected message
@@ -1496,10 +1496,10 @@ mod tests {
         ];
 
         for (byte, expected) in &cases {
-            let decoded: SessionTermReasonCode = (*byte).into();
-            assert_eq!(decoded, *expected, "wrong variant for byte {byte}");
-            let re_encoded: u8 = decoded.into();
-            assert_eq!(re_encoded, *byte, "round-trip failed for {expected:?}");
+            let code: SessionTermReasonCode = (*byte).into();
+            assert_eq!(code, *expected, "wrong variant for byte {byte}");
+            let octet: u8 = code.into();
+            assert_eq!(octet, *byte, "round-trip failed for {expected:?}");
         }
     }
 
@@ -1517,10 +1517,10 @@ mod tests {
         ];
 
         for (byte, expected) in &cases {
-            let decoded: TransferRefuseReasonCode = (*byte).into();
-            assert_eq!(decoded, *expected, "wrong variant for byte {byte}");
-            let re_encoded: u8 = decoded.into();
-            assert_eq!(re_encoded, *byte, "round-trip failed for {expected:?}");
+            let code: TransferRefuseReasonCode = (*byte).into();
+            assert_eq!(code, *expected, "wrong variant for byte {byte}");
+            let octet: u8 = code.into();
+            assert_eq!(octet, *byte, "round-trip failed for {expected:?}");
         }
     }
 
@@ -1528,14 +1528,14 @@ mod tests {
     #[test]
     fn reason_code_unassigned_and_private() {
         // 7..=0xEF is unassigned.
-        let decoded: SessionTermReasonCode = 42u8.into();
-        assert!(matches!(decoded, SessionTermReasonCode::Unassigned(42)));
-        assert_eq!(u8::from(decoded), 42);
+        let code: SessionTermReasonCode = 42u8.into();
+        assert!(matches!(code, SessionTermReasonCode::Unassigned(42)));
+        assert_eq!(u8::from(code), 42);
 
         // 0xF0..=0xFF is private.
-        let decoded: SessionTermReasonCode = 0xF5u8.into();
-        assert!(matches!(decoded, SessionTermReasonCode::Private(0xF5)));
-        assert_eq!(u8::from(decoded), 0xF5);
+        let code: SessionTermReasonCode = 0xF5u8.into();
+        assert!(matches!(code, SessionTermReasonCode::Private(0xF5)));
+        assert_eq!(u8::from(code), 0xF5);
     }
 
     // A list one byte past the bound fails as its length is read: without the

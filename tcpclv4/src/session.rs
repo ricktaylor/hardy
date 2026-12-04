@@ -1377,14 +1377,14 @@ pub mod tests {
         let (mut session, _ingest_rx) = test_session(reader, writer_tx, mtu, 1 << 20);
 
         // The timeout only bounds a regression.
-        let refused = timeout(
+        let refusal = timeout(
             Duration::from_secs(5),
             session.send_once(Bytes::from(vec![0u8; bundle_len])),
         )
         .await
         .expect("send_once timed out")
         .expect("send_once failed");
-        assert!(refused.is_none(), "transfer must not be refused");
+        assert!(refusal.is_none(), "transfer must not be refused");
         assert!(
             session.acks.is_empty(),
             "every acknowledgment expectation must be drained"

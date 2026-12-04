@@ -164,7 +164,7 @@ where
                     }
                     Err(TryRecvError::Empty) => {
                         let cancel_token = self.cancel_token.clone();
-                        let flushed = tokio::select! {
+                        let res = tokio::select! {
                             biased;
                             _ = cancel_token.cancelled() => {
                                 debug!("Writer cancelled");
@@ -172,7 +172,7 @@ where
                             }
                             r = self.writer.flush() => r,
                         };
-                        if flushed.is_err() {
+                        if res.is_err() {
                             debug!("Failed to flush, closing writer");
                             break;
                         }
@@ -187,7 +187,7 @@ where
                 let elapsed = last_sent.elapsed();
                 if elapsed >= interval {
                     let cancel_token = self.cancel_token.clone();
-                    let sent = tokio::select! {
+                    let res = tokio::select! {
                         biased;
                         _ = cancel_token.cancelled() => {
                             debug!("Writer cancelled");
@@ -195,7 +195,7 @@ where
                         }
                         r = self.writer.send(Message::Keepalive) => r,
                     };
-                    if sent.is_err() {
+                    if res.is_err() {
                         debug!("Failed to send keepalive, closing writer");
                         break;
                     }
@@ -233,7 +233,7 @@ where
                     }
                 } => {
                     let cancel_token = self.cancel_token.clone();
-                    let sent = tokio::select! {
+                    let res = tokio::select! {
                         biased;
                         _ = cancel_token.cancelled() => {
                             debug!("Writer cancelled");
@@ -241,7 +241,7 @@ where
                         }
                         r = self.writer.send(Message::Keepalive) => r,
                     };
-                    if sent.is_err() {
+                    if res.is_err() {
                         debug!("Failed to send keepalive, closing writer");
                         break;
                     }
@@ -279,20 +279,20 @@ where
                 };
                 // After a failed write the sink is almost certainly dead, so
                 // close rather than feed a broken sink.
-                let failed = r.is_err();
-                if failed {
-                    debug!("Failed to send {msg_type:?}, closing writer");
-                } else {
-                    *last_sent = Instant::now();
-                    // SinkExt::send flushes.
-                    *needs_flush = false;
-                }
+                let flow = match &r {
+                    Err(_) => {
+                        debug!("Failed to send {msg_type:?}, closing writer");
+                        ControlFlow::Break(())
+                    }
+                    Ok(()) => {
+                        *last_sent = Instant::now();
+                        // SinkExt::send flushes.
+                        *needs_flush = false;
+                        ControlFlow::Continue(())
+                    }
+                };
                 _ = result.send(r);
-                if failed {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                }
+                flow
             }
             WriteCommand::Feed { msg } => {
                 let msg_type = msg.message_type();
