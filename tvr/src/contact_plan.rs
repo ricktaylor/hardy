@@ -119,7 +119,8 @@ pub async fn reload_on_change(
 /// Brings the scheduler in line with the contact plan file.
 ///
 /// A file that is missing, or cannot be read or parsed, leaves the current
-/// contacts in place and returns the error. An empty file withdraws them.
+/// contacts in place and returns the error. A file that contains no contacts
+/// withdraws them.
 async fn reload(
     path: &Path,
     source: &str,
@@ -127,11 +128,20 @@ async fn reload(
     scheduler: &SchedulerHandle,
 ) -> Result<ReplaceResult, ReloadError> {
     let mut contacts = load(path).await?;
+    let no_contacts = contacts.is_empty();
     resolve_priorities(&mut contacts, priority);
-    scheduler
+    let result = scheduler
         .replace_contacts(source, contacts, priority)
         .await
-        .ok_or(ReloadError::SchedulerStopped)
+        .ok_or(ReloadError::SchedulerStopped)?;
+    if no_contacts && result.removed > 0 {
+        warn!(
+            "'{}' contains no contacts: withdrew {} contacts",
+            path.display(),
+            result.removed
+        );
+    }
+    Ok(result)
 }
 
 /// Gives each contact that names no priority the default.

@@ -108,7 +108,8 @@ impl Display for Changes {
 /// Brings the installed routes in line with the file.
 ///
 /// A file that is missing, or cannot be read or parsed, leaves the installed
-/// routes as they are and returns the error. An empty file withdraws them.
+/// routes as they are and returns the error. A file that contains no routes
+/// withdraws them.
 async fn reload_routes(
     routes_file: &Path,
     priority: u32,
@@ -116,6 +117,7 @@ async fn reload_routes(
     routes: &Mutex<Vec<StaticRoute>>,
 ) -> Result<Changes, LoadError> {
     let new_routes = load_routes(routes_file, priority).await?;
+    let no_routes = new_routes.is_empty();
 
     let (to_remove, to_add, unchanged_count) = {
         let routes = routes.lock().unwrap();
@@ -124,12 +126,6 @@ async fn reload_routes(
             .filter(|r| !new_routes.iter().any(|r2| *r == r2))
             .cloned()
             .collect();
-        if new_routes.is_empty() && !to_remove.is_empty() {
-            info!(
-                "The routes file is empty: withdrawing all {} static routes",
-                to_remove.len()
-            );
-        }
         let to_add: Vec<_> = new_routes
             .into_iter()
             .filter(|r| !routes.iter().any(|r2| r == r2))
@@ -139,6 +135,13 @@ async fn reload_routes(
     };
 
     let removals = remove_routes(sink, to_remove).await;
+    if no_routes && !removals.is_empty() {
+        warn!(
+            "'{}' contains no routes: withdrew {} static routes",
+            routes_file.display(),
+            removals.len()
+        );
+    }
     let additions = add_routes(sink, to_add).await;
     let changes = Changes {
         added: additions.len(),
