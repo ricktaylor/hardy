@@ -154,9 +154,12 @@ impl CreationTimestamp {
     /// `None` if the `creation_time` is not set.
     ///
     /// The sequence number is an unrestricted `u64` on the wire and need not
-    /// be nanoseconds — [`CreationTimestamp::now`] issues a per-millisecond
-    /// counter, and other implementations vary. The nudge is therefore
-    /// clamped below the millisecond resolution of
+    /// be nanoseconds: implementations vary.
+    #[cfg_attr(
+        feature = "std",
+        doc = "[`CreationTimestamp::now`] issues a per-millisecond counter."
+    )]
+    /// The nudge is therefore clamped below the millisecond resolution of
     /// [`DtnTime`](dtn_time::DtnTime), so a sender-chosen sequence number
     /// cannot shift the result outside the creation millisecond.
     pub fn as_datetime(&self) -> Option<time::OffsetDateTime> {
