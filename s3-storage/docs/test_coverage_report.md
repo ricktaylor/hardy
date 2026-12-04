@@ -14,9 +14,9 @@ The `BundleStorage` trait contract is verified by the shared storage harness (5 
 | Part 4 Ref | Requirement | Result | Verified By |
 | :--- | :--- | :--- | :--- |
 | 9.1 | Bundle storage | **Pass** | BLOB-01..05 ([`PLAN-STORE-01`](../../tests/storage/docs/test_plan.md) §5) |
-| 9.1.1 | Configurable location/credentials | **Pass** | Harness setup ([`PLAN-S3-01`](test_plan.md) §5) — every run supplies the endpoint and credentials via configuration; CI runs against RustFS |
-| 9.1.2 | Withdrawn in requirements 1.3 (capacity moves to the BPA, LLR 7.3.7) | — | — |
-| 9.1.4 | Common S3 APIs | **Pass** | By design (`aws-sdk-s3`) |
+| **9.1.1** | Configurable location/credentials | **Pass** | Harness setup ([`PLAN-S3-01`](test_plan.md) §5) — every run supplies the endpoint and credentials via configuration; CI runs against RustFS |
+| **9.1.2** | Withdrawn in requirements 1.3 (capacity moves to the BPA, LLR 7.3.7) | — | — |
+| **9.1.4** | Common S3 APIs | **Pass** | By design (`aws-sdk-s3`) |
 | 9.2 | Recovery after restart | **Pass** | BLOB-04 (recovery scan) |
 
 ## 2. Test Inventory
@@ -27,9 +27,11 @@ The `BundleStorage` trait contract is verified by the shared storage harness (5 
 
 Each test uses a unique key prefix (`test-{uuid}`) for isolation within the shared bucket. All 4 pass. No failures or skips.
 
-### Backend-specific tests
+### Configuration tests (`tests/config.rs`)
 
-No unit tests planned — backend-specific scenarios would test `aws-sdk-s3` behaviour rather than Hardy code. See [`PLAN-S3-01` §4](test_plan.md) for rationale.
+4 tests of the builder's bounds, through the public API: `multipart_threshold_holds_the_s3_bound`, `part_size_holds_the_s3_bounds`, `empty_bucket_is_refused`, `threshold_below_part_size_is_refused`.
+
+No further unit tests are planned — backend-specific scenarios would test `aws-sdk-s3` behaviour rather than Hardy code. See [`PLAN-S3-01` §4](test_plan.md) for rationale.
 
 ## 3. Coverage vs Plan
 

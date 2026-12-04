@@ -9,13 +9,30 @@
 
 ## 1. Functional Coverage Summary
 
-This crate implements a simple echo service (~117 lines) that swaps source and destination EIDs and returns the bundle. It has no assigned LLRs. Correctness is verified end-to-end by interop tests across all 7 DTN implementations.
+This crate implements a simple echo service that reflects a request's payload in a fresh bundle addressed to the request's source. It has no assigned LLRs. Correctness is verified in isolation by 7 tests through the `Service` trait and the private flag derivation, and end-to-end by interop tests across all 7 DTN implementations.
 
 ## 2. Test Inventory
 
-### Unit Tests
+### Integration Tests (`tests/echo.rs`)
 
-No unit tests are implemented — see [`PLAN-ECHO-01`](test_plan.md) §4 for rationale.
+4 tests through `Service::on_deliver`, with a recording `ServiceSink`.
+
+| Test Function | Scope |
+| :--- | :--- |
+| `no_response_to_the_null_source` | A request from the null endpoint gets no response |
+| `no_response_to_an_administrative_record` | An administrative record gets no response |
+| `the_response_swaps_the_endpoints_and_reflects_the_payload` | Source and destination swapped; payload, lifetime, and default flags |
+| `the_response_mirrors_the_report_flags_and_report_to` | Report flags and report-to mirrored when the request asked for reports |
+
+### Unit Tests (`src/lib.rs`)
+
+3 tests of the private flag derivation.
+
+| Test Function | Scope |
+| :--- | :--- |
+| `requested_status_reports_is_true_for_any_report_flag` | Any of the four report flags requests reports |
+| `response_flags_without_a_report_request_mirror_only_do_not_fragment` | Only `do_not_fragment` mirrors without a report request |
+| `response_flags_with_a_report_request_mirror_the_report_flags` | The report flags and status time mirror with one |
 
 ### End-to-End Verification
 
@@ -25,24 +42,30 @@ No unit tests are implemented — see [`PLAN-ECHO-01`](test_plan.md) §4 for rat
 
 ## 3. Coverage vs Plan
 
-Coverage is measured against [`PLAN-ECHO-01`](test_plan.md). The echo service is a single-function crate verified entirely through integration testing.
+Coverage is measured against [`PLAN-ECHO-01`](test_plan.md).
 
 | Scope | Tests | Status |
 | :--- | :--- | :--- |
-| EID swap logic | 7 (interop) | Verified end-to-end via `bpa-server` + interop tests |
-| Unit tests | 0 | No dedicated tests |
+| Echo contract through the `Service` trait | 4 | Complete |
+| Flag derivation | 3 | Complete |
+| End-to-end reflection | 7 (interop) | Verified via `bpa-server` + interop tests |
+| **Total** | **14** | **100%** |
 
 ## 4. Line Coverage
 
-Line coverage is not available. The crate has no unit tests. End-to-end verification runs through the BPA pipeline and interop test infrastructure.
+Line coverage has not been measured for this crate. To measure it:
+
+```
+cargo llvm-cov test --package hardy-echo-service --lcov --output-path lcov.info --html
+lcov --summary lcov.info
+```
 
 ## 5. Key Gaps
 
 | Area | Gap | Severity | Notes |
 | :--- | :--- | :--- | :--- |
-| Unit tests | No isolated tests for EID swap logic | Low | Single-function crate; swap correctness verified by every interop test |
-| Edge cases | Null EID, anonymous source, multicast destination not tested in isolation | Low | Defence-in-depth; BPA validates bundles before service dispatch |
+| Edge cases | A request with no payload block, and a failed send, are not tested in isolation | Low | Both paths return without a response; the BPA validates bundles before service dispatch |
 
 ## 6. Conclusion
 
-The echo service is verified end-to-end by interop tests with all 7 DTN implementations (registered by `bpa-server`). The BPA pipeline test `echo_round_trip` uses an inline echo implementation for self-containment, not this crate. No dedicated unit tests exist; the crate is ~117 lines with a single function (EID swap + return). Edge-case coverage (null EIDs, anonymous sources) is a low-severity gap suitable for Full Activity.
+The echo service is verified in isolation by 4 tests through the `Service` trait, which pin the two requests that get no response and what the response reflects, and by 3 tests of the flag derivation; and end-to-end by interop tests with all 7 DTN implementations (registered by `bpa-server`). The BPA pipeline test `echo_round_trip` uses an inline echo implementation for self-containment, not this crate.

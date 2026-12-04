@@ -202,11 +202,9 @@ struct InnerGauge {
 }
 
 impl InnerGauge {
-    // TODO: The CAS update and gauge.record() are not atomic together — under concurrent
-    // updates a stale value can be recorded after a newer one. The internal `current` is
-    // always correct, but OTEL may briefly export a previous value. This self-corrects on
-    // the next operation. Consider switching to an OTEL observable gauge (pull model) where
-    // a callback reads `current` at export time, eliminating the race entirely.
+    // TODO(docs/TODO.md): the CAS update and `gauge.record()` are not atomic
+    // together, so under concurrent updates a stale value can be recorded
+    // after a newer one. `current` is always correct.
     fn update_and_record(&self, f: impl Fn(f64) -> f64) {
         let new_val = loop {
             let bits = self.current.load(Ordering::Relaxed);
@@ -257,12 +255,51 @@ impl metrics::HistogramFn for InnerHistogram {
 
 #[cfg(test)]
 mod tests {
+    use std::{sync::Barrier, thread};
+
+    use metrics::{CounterFn, GaugeFn, HistogramFn, Label, Level};
+    use opentelemetry_sdk::metrics::{
+        InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
+        data::{AggregatedMetrics, Metric, MetricData, ResourceMetrics},
+    };
+
     use super::*;
-    use metrics::{CounterFn, GaugeFn, HistogramFn};
-    use opentelemetry_sdk::metrics::SdkMeterProvider;
 
     fn test_meter() -> Meter {
         SdkMeterProvider::builder().build().meter("test")
+    }
+
+    fn exporting_meter() -> (SdkMeterProvider, InMemoryMetricExporter, Meter) {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        let meter = provider.meter("test");
+        (provider, exporter, meter)
+    }
+
+    fn export(
+        provider: &SdkMeterProvider,
+        exporter: &InMemoryMetricExporter,
+    ) -> Vec<ResourceMetrics> {
+        provider.force_flush().expect("force_flush failed");
+        exporter
+            .get_finished_metrics()
+            .expect("get_finished_metrics failed")
+    }
+
+    fn with_exported_metric<T>(
+        resource_metrics: &[ResourceMetrics],
+        name: &str,
+        f: impl FnOnce(&Metric) -> T,
+    ) -> T {
+        f(resource_metrics
+            .last()
+            .expect("no metrics exported")
+            .scope_metrics()
+            .flat_map(|sm| sm.metrics())
+            .find(|m| m.name() == name)
+            .unwrap_or_else(|| panic!("metric {name} not exported")))
     }
 
     fn make_gauge(meter: &Meter) -> InnerGauge {
@@ -276,8 +313,6 @@ mod tests {
     fn gauge_value(g: &InnerGauge) -> f64 {
         f64::from_bits(g.current.load(Ordering::Relaxed))
     }
-
-    // -- InnerGauge tests --
 
     #[test]
     fn gauge_set() {
@@ -339,18 +374,78 @@ mod tests {
         assert_eq!(gauge_value(&g), 1.0);
     }
 
-    // -- InnerCounter tests --
+    // The CAS retry loop in update_and_record exists to prevent lost updates
+    // under concurrent read-modify-write. A plain load/modify/store would pass
+    // every single-threaded test and drop updates here.
+    #[test]
+    fn gauge_concurrent_updates_do_not_lose_any() {
+        const THREADS: usize = 8;
+        const OPS: usize = 1_000;
+
+        let (provider, exporter, meter) = exporting_meter();
+        let recorder = OpenTelemetryRecorder::new(meter);
+        let metadata = Metadata::new(module_path!(), Level::INFO, None);
+        let key = Key::from_name("concurrent_gauge");
+        let gauge = recorder.register_gauge(&key, &metadata);
+
+        let barrier = Barrier::new(THREADS);
+        thread::scope(|s| {
+            for i in 0..THREADS {
+                let gauge = &gauge;
+                let barrier = &barrier;
+                s.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..OPS {
+                        if i % 2 == 0 {
+                            gauge.increment(2.0);
+                        } else {
+                            gauge.decrement(1.0);
+                        }
+                    }
+                });
+            }
+        });
+
+        // Half the threads add 2.0 per op, half subtract 1.0 per op:
+        // net = (4 * 1000 * 2.0) - (4 * 1000 * 1.0). All intermediate values
+        // are small integers, so f64 arithmetic is exact.
+        let expected = (THREADS / 2 * OPS) as f64 * (2.0 - 1.0);
+        assert_eq!(recorder_gauge_value(&recorder, &key), expected);
+
+        // The CAS and the record are not atomic (see `docs/TODO.md`), so the
+        // last record under contention may be stale; one quiescent update
+        // records the settled value, which the last-value gauge exports.
+        gauge.increment(0.0);
+        let resource_metrics = export(&provider, &exporter);
+        with_exported_metric(&resource_metrics, "concurrent_gauge", |metric| {
+            let AggregatedMetrics::F64(MetricData::Gauge(g)) = metric.data() else {
+                panic!("expected an f64 gauge, got {:?}", metric.data());
+            };
+            let points: Vec<_> = g.data_points().collect();
+            assert_eq!(points.len(), 1);
+            assert_eq!(points[0].value(), expected);
+        });
+    }
 
     #[test]
     fn counter_increment() {
-        let meter = test_meter();
+        let (provider, exporter, meter) = exporting_meter();
         let c = InnerCounter {
             counter: meter.u64_counter("test_counter").build(),
             labels: vec![],
         };
-        // Counter is fire-and-forget (no readable state), but verify it doesn't panic
         c.increment(1);
         c.increment(100);
+
+        let resource_metrics = export(&provider, &exporter);
+        with_exported_metric(&resource_metrics, "test_counter", |metric| {
+            let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+                panic!("expected a u64 sum, got {:?}", metric.data());
+            };
+            let points: Vec<_> = sum.data_points().collect();
+            assert_eq!(points.len(), 1);
+            assert_eq!(points[0].value(), 101);
+        });
     }
 
     #[test]
@@ -364,48 +459,84 @@ mod tests {
         c.absolute(42);
     }
 
-    // -- InnerHistogram tests --
-
     #[test]
     fn histogram_record() {
-        let meter = test_meter();
+        let (provider, exporter, meter) = exporting_meter();
         let h = InnerHistogram {
             histogram: meter.f64_histogram("test_histogram").build(),
             labels: vec![],
         };
-        // Fire-and-forget, verify no panic
         h.record(1.5);
         h.record(100.0);
-    }
 
-    // -- OpenTelemetryRecorder tests --
+        let resource_metrics = export(&provider, &exporter);
+        with_exported_metric(&resource_metrics, "test_histogram", |metric| {
+            let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data() else {
+                panic!("expected an f64 histogram, got {:?}", metric.data());
+            };
+            let points: Vec<_> = histogram.data_points().collect();
+            assert_eq!(points.len(), 1);
+            assert_eq!(points[0].count(), 2);
+            assert_eq!(points[0].sum(), 101.5);
+        });
+    }
 
     #[test]
     fn recorder_register_gauge_and_use() {
         let recorder = OpenTelemetryRecorder::new(test_meter());
         let key = Key::from_name("rec_test_gauge");
-        let metadata = metrics::Metadata::new(module_path!(), metrics::Level::INFO, None);
+        let metadata = Metadata::new(module_path!(), Level::INFO, None);
         let gauge = recorder.register_gauge(&key, &metadata);
 
-        // Should not panic — increment is now implemented
         gauge.increment(5.0);
         gauge.increment(3.0);
         gauge.decrement(2.0);
 
-        // Verify cached: second register returns same instrument
         let gauge2 = recorder.register_gauge(&key, &metadata);
         gauge2.increment(1.0);
 
-        // Both point to the same InnerGauge, so value should be 5+3-2+1 = 7
-        let inner = recorder.gauges.get(&key.get_hash()).unwrap();
-        assert_eq!(f64::from_bits(inner.current.load(Ordering::Relaxed)), 7.0);
+        assert_eq!(recorder_gauge_value(&recorder, &key), 7.0);
+    }
+
+    #[test]
+    fn recorder_caches_counters_and_histograms() {
+        let recorder = OpenTelemetryRecorder::new(test_meter());
+        let metadata = Metadata::new(module_path!(), Level::INFO, None);
+
+        let counter_key = Key::from_name("cached_counter");
+        let _ = recorder.register_counter(&counter_key, &metadata);
+        let first_counter = recorder
+            .counters
+            .get(&counter_key.get_hash())
+            .expect("counter not cached")
+            .clone();
+        let _ = recorder.register_counter(&counter_key, &metadata);
+        assert_eq!(recorder.counters.len(), 1);
+        assert!(Arc::ptr_eq(
+            &first_counter,
+            &recorder.counters.get(&counter_key.get_hash()).unwrap()
+        ));
+
+        let histogram_key = Key::from_name("cached_histogram");
+        let _ = recorder.register_histogram(&histogram_key, &metadata);
+        let first_histogram = recorder
+            .histograms
+            .get(&histogram_key.get_hash())
+            .expect("histogram not cached")
+            .clone();
+        let _ = recorder.register_histogram(&histogram_key, &metadata);
+        assert_eq!(recorder.histograms.len(), 1);
+        assert!(Arc::ptr_eq(
+            &first_histogram,
+            &recorder.histograms.get(&histogram_key.get_hash()).unwrap()
+        ));
     }
 
     #[test]
     fn recorder_describe_then_register() {
-        let recorder = OpenTelemetryRecorder::new(test_meter());
+        let (provider, exporter, meter) = exporting_meter();
+        let recorder = OpenTelemetryRecorder::new(meter);
 
-        // Describe before register (the normal pattern)
         recorder.describe_gauge(
             "described_gauge".into(),
             Some(Unit::Count),
@@ -422,26 +553,65 @@ mod tests {
             "A test histogram".into(),
         );
 
-        let metadata = metrics::Metadata::new(module_path!(), metrics::Level::INFO, None);
+        let metadata = Metadata::new(module_path!(), Level::INFO, None);
 
-        // Register should pick up descriptions without panicking
-        let gauge = recorder.register_gauge(&Key::from_name("described_gauge"), &metadata);
-        gauge.set(1.0);
+        recorder
+            .register_gauge(&Key::from_name("described_gauge"), &metadata)
+            .set(1.0);
+        recorder
+            .register_counter(&Key::from_name("described_counter"), &metadata)
+            .increment(1);
+        recorder
+            .register_histogram(&Key::from_name("described_histogram"), &metadata)
+            .record(0.5);
 
-        let counter = recorder.register_counter(&Key::from_name("described_counter"), &metadata);
-        counter.increment(1);
+        // The exported units are UCUM.
+        let resource_metrics = export(&provider, &exporter);
+        with_exported_metric(&resource_metrics, "described_gauge", |metric| {
+            assert_eq!(metric.unit(), "1");
+            assert_eq!(metric.description(), "A test gauge");
+        });
+        with_exported_metric(&resource_metrics, "described_counter", |metric| {
+            assert_eq!(metric.unit(), "1");
+            assert_eq!(metric.description(), "A test counter");
+        });
+        with_exported_metric(&resource_metrics, "described_histogram", |metric| {
+            assert_eq!(metric.unit(), "s");
+            assert_eq!(metric.description(), "A test histogram");
+        });
+    }
 
-        let histogram =
-            recorder.register_histogram(&Key::from_name("described_histogram"), &metadata);
-        histogram.record(0.5);
+    // An instrument is built on its first register and cached, so a later
+    // describe is ignored for it: the `metrics` crate frames describe as an
+    // up-front declaration, and honouring it late would rebuild on record.
+    #[test]
+    fn describe_after_register_does_not_retroactively_apply() {
+        let (provider, exporter, meter) = exporting_meter();
+        let recorder = OpenTelemetryRecorder::new(meter);
+        let metadata = Metadata::new(module_path!(), Level::INFO, None);
+        let key = Key::from_name("late_described_counter");
+
+        recorder.register_counter(&key, &metadata).increment(1);
+        recorder.describe_counter(
+            "late_described_counter".into(),
+            Some(Unit::Bytes),
+            "late".into(),
+        );
+        recorder.register_counter(&key, &metadata).increment(1);
+
+        let resource_metrics = export(&provider, &exporter);
+        with_exported_metric(&resource_metrics, "late_described_counter", |metric| {
+            assert_eq!(metric.unit(), "");
+            assert_eq!(metric.description(), "");
+        });
     }
 
     #[test]
     fn recorder_labeled_gauge() {
         let recorder = OpenTelemetryRecorder::new(test_meter());
-        let metadata = metrics::Metadata::new(module_path!(), metrics::Level::INFO, None);
+        let metadata = Metadata::new(module_path!(), Level::INFO, None);
 
-        let key = Key::from_parts("labeled_gauge", vec![metrics::Label::new("env", "prod")]);
+        let key = Key::from_parts("labeled_gauge", vec![Label::new("env", "prod")]);
         let gauge = recorder.register_gauge(&key, &metadata);
         gauge.increment(1.0);
 
@@ -449,48 +619,62 @@ mod tests {
         assert_eq!(inner.labels.len(), 1);
         assert_eq!(inner.labels[0].key.as_str(), "env");
         assert_eq!(inner.labels[0].value.as_str(), "prod");
-        assert_eq!(f64::from_bits(inner.current.load(Ordering::Relaxed)), 1.0);
+        assert_eq!(gauge_value(&inner), 1.0);
     }
 
-    // -- Macro-driven tests (using with_local_recorder) --
-    //
-    // These test the full path that BPA code uses:
-    //   metrics::counter!() / gauge!() / histogram!()
-    //     → global/local recorder lookup
-    //       → OpenTelemetryRecorder::register_*()
-    //         → InnerCounter/InnerGauge/InnerHistogram
-
-    // Helper: look up the gauge's tracked value from the recorder's cache.
-    // The metrics macros use Key hashing internally, so we reconstruct the
-    // key the same way the macro would to find the cached instrument.
-    fn recorder_gauge_value(recorder: &OpenTelemetryRecorder, name: &str) -> f64 {
-        let key = Key::from_name(name.to_string());
-        let inner = recorder
-            .gauges
-            .get(&key.get_hash())
-            .expect("gauge not found in recorder cache");
-        f64::from_bits(inner.current.load(Ordering::Relaxed))
+    // Looked up under the hash the macro computes for `key`.
+    fn recorder_gauge_value(recorder: &OpenTelemetryRecorder, key: &Key) -> f64 {
+        gauge_value(
+            &recorder
+                .gauges
+                .get(&key.get_hash())
+                .expect("gauge not found in recorder cache"),
+        )
     }
 
     #[test]
     fn macro_gauge_increment_decrement() {
-        let recorder = OpenTelemetryRecorder::new(test_meter());
+        let (provider, exporter, meter) = exporting_meter();
+        let recorder = OpenTelemetryRecorder::new(meter);
         metrics::with_local_recorder(&recorder, || {
             metrics::gauge!("macro_gauge").increment(1.0);
             metrics::gauge!("macro_gauge").increment(1.0);
             metrics::gauge!("macro_gauge").increment(1.0);
             metrics::gauge!("macro_gauge").decrement(1.0);
         });
-        assert_eq!(recorder_gauge_value(&recorder, "macro_gauge"), 2.0);
+        assert_eq!(
+            recorder_gauge_value(&recorder, &Key::from_name("macro_gauge")),
+            2.0
+        );
+
+        let resource_metrics = export(&provider, &exporter);
+        with_exported_metric(&resource_metrics, "macro_gauge", |metric| {
+            let AggregatedMetrics::F64(MetricData::Gauge(gauge)) = metric.data() else {
+                panic!("expected an f64 gauge, got {:?}", metric.data());
+            };
+            let points: Vec<_> = gauge.data_points().collect();
+            assert_eq!(points.len(), 1);
+            assert_eq!(points[0].value(), 2.0);
+        });
     }
 
     #[test]
     fn macro_gauge_set() {
-        let recorder = OpenTelemetryRecorder::new(test_meter());
+        let (provider, exporter, meter) = exporting_meter();
+        let recorder = OpenTelemetryRecorder::new(meter);
         metrics::with_local_recorder(&recorder, || {
             metrics::gauge!("macro_set_gauge").set(42.0);
         });
-        assert_eq!(recorder_gauge_value(&recorder, "macro_set_gauge"), 42.0);
+
+        let resource_metrics = export(&provider, &exporter);
+        with_exported_metric(&resource_metrics, "macro_set_gauge", |metric| {
+            let AggregatedMetrics::F64(MetricData::Gauge(gauge)) = metric.data() else {
+                panic!("expected an f64 gauge, got {:?}", metric.data());
+            };
+            let points: Vec<_> = gauge.data_points().collect();
+            assert_eq!(points.len(), 1);
+            assert_eq!(points[0].value(), 42.0);
+        });
     }
 
     #[test]
@@ -500,95 +684,143 @@ mod tests {
             metrics::gauge!("macro_override").increment(10.0);
             metrics::gauge!("macro_override").set(0.0);
         });
-        assert_eq!(recorder_gauge_value(&recorder, "macro_override"), 0.0);
+        assert_eq!(
+            recorder_gauge_value(&recorder, &Key::from_name("macro_override")),
+            0.0
+        );
     }
 
     #[test]
     fn macro_gauge_with_labels() {
-        let recorder = OpenTelemetryRecorder::new(test_meter());
+        let (provider, exporter, meter) = exporting_meter();
+        let recorder = OpenTelemetryRecorder::new(meter);
         metrics::with_local_recorder(&recorder, || {
             metrics::gauge!("macro_labeled", "reason" => "test").increment(5.0);
             metrics::gauge!("macro_labeled", "reason" => "test").decrement(2.0);
+            metrics::gauge!("macro_labeled", "reason" => "test").set(10.0);
         });
-        // Labeled gauges get a different hash than unlabeled, so look up via Key::from_parts
-        let key = Key::from_parts("macro_labeled", vec![metrics::Label::new("reason", "test")]);
-        let inner = recorder.gauges.get(&key.get_hash()).unwrap();
-        assert_eq!(f64::from_bits(inner.current.load(Ordering::Relaxed)), 3.0);
+        // A labelled key hashes differently from the bare name.
+        let key = Key::from_parts("macro_labeled", vec![Label::new("reason", "test")]);
+        assert_eq!(recorder_gauge_value(&recorder, &key), 10.0);
+
+        let resource_metrics = export(&provider, &exporter);
+        with_exported_metric(&resource_metrics, "macro_labeled", |metric| {
+            let AggregatedMetrics::F64(MetricData::Gauge(gauge)) = metric.data() else {
+                panic!("expected an f64 gauge, got {:?}", metric.data());
+            };
+            let points: Vec<_> = gauge.data_points().collect();
+            assert_eq!(points.len(), 1);
+            assert_eq!(points[0].value(), 10.0);
+            let attributes: Vec<_> = points[0].attributes().collect();
+            assert_eq!(attributes.len(), 1);
+            assert_eq!(attributes[0].key.as_str(), "reason");
+            assert_eq!(attributes[0].value.as_str(), "test");
+        });
     }
 
     #[test]
     fn macro_counter() {
-        let recorder = OpenTelemetryRecorder::new(test_meter());
+        let (provider, exporter, meter) = exporting_meter();
+        let recorder = OpenTelemetryRecorder::new(meter);
         metrics::with_local_recorder(&recorder, || {
             metrics::counter!("macro_counter").increment(1);
             metrics::counter!("macro_counter").increment(99);
         });
-        // Counter exists in cache (doesn't panic, was registered)
-        let key = Key::from_name("macro_counter");
-        assert!(recorder.counters.contains_key(&key.get_hash()));
+
+        let resource_metrics = export(&provider, &exporter);
+        with_exported_metric(&resource_metrics, "macro_counter", |metric| {
+            let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+                panic!("expected a u64 sum, got {:?}", metric.data());
+            };
+            let points: Vec<_> = sum.data_points().collect();
+            assert_eq!(points.len(), 1);
+            assert_eq!(points[0].value(), 100);
+        });
     }
 
     #[test]
     fn macro_counter_with_labels() {
-        let recorder = OpenTelemetryRecorder::new(test_meter());
+        let (provider, exporter, meter) = exporting_meter();
+        let recorder = OpenTelemetryRecorder::new(meter);
         metrics::with_local_recorder(&recorder, || {
             metrics::counter!("macro_labeled_ctr", "reason" => "expired").increment(1);
             metrics::counter!("macro_labeled_ctr", "reason" => "expired").increment(1);
         });
-        let key = Key::from_parts(
-            "macro_labeled_ctr",
-            vec![metrics::Label::new("reason", "expired")],
-        );
-        assert!(recorder.counters.contains_key(&key.get_hash()));
+
+        let resource_metrics = export(&provider, &exporter);
+        with_exported_metric(&resource_metrics, "macro_labeled_ctr", |metric| {
+            let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+                panic!("expected a u64 sum, got {:?}", metric.data());
+            };
+            let points: Vec<_> = sum.data_points().collect();
+            assert_eq!(points.len(), 1);
+            assert_eq!(points[0].value(), 2);
+            let attributes: Vec<_> = points[0].attributes().collect();
+            assert_eq!(attributes.len(), 1);
+            assert_eq!(attributes[0].key.as_str(), "reason");
+            assert_eq!(attributes[0].value.as_str(), "expired");
+        });
     }
 
     #[test]
     fn macro_histogram() {
-        let recorder = OpenTelemetryRecorder::new(test_meter());
+        let (provider, exporter, meter) = exporting_meter();
+        let recorder = OpenTelemetryRecorder::new(meter);
         metrics::with_local_recorder(&recorder, || {
             metrics::histogram!("macro_histogram").record(1.5);
             metrics::histogram!("macro_histogram").record(100.0);
         });
-        let key = Key::from_name("macro_histogram");
-        assert!(recorder.histograms.contains_key(&key.get_hash()));
+
+        let resource_metrics = export(&provider, &exporter);
+        with_exported_metric(&resource_metrics, "macro_histogram", |metric| {
+            let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data() else {
+                panic!("expected an f64 histogram, got {:?}", metric.data());
+            };
+            let points: Vec<_> = histogram.data_points().collect();
+            assert_eq!(points.len(), 1);
+            assert_eq!(points[0].count(), 2);
+            assert_eq!(points[0].sum(), 101.5);
+        });
     }
 
     #[test]
     fn macro_histogram_with_labels() {
-        let recorder = OpenTelemetryRecorder::new(test_meter());
+        let (provider, exporter, meter) = exporting_meter();
+        let recorder = OpenTelemetryRecorder::new(meter);
         metrics::with_local_recorder(&recorder, || {
             metrics::histogram!("macro_labeled_hist", "endpoint" => "/api").record(0.5);
             metrics::histogram!("macro_labeled_hist", "endpoint" => "/api").record(1.2);
         });
-        let key = Key::from_parts(
-            "macro_labeled_hist",
-            vec![metrics::Label::new("endpoint", "/api")],
-        );
-        let inner = recorder.histograms.get(&key.get_hash()).unwrap();
-        assert_eq!(inner.labels.len(), 1);
-        assert_eq!(inner.labels[0].key.as_str(), "endpoint");
-        assert_eq!(inner.labels[0].value.as_str(), "/api");
+
+        let resource_metrics = export(&provider, &exporter);
+        with_exported_metric(&resource_metrics, "macro_labeled_hist", |metric| {
+            let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data() else {
+                panic!("expected an f64 histogram, got {:?}", metric.data());
+            };
+            let points: Vec<_> = histogram.data_points().collect();
+            assert_eq!(points.len(), 1);
+            assert_eq!(points[0].count(), 2);
+            assert_eq!(points[0].sum(), 1.7);
+            let attributes: Vec<_> = points[0].attributes().collect();
+            assert_eq!(attributes.len(), 1);
+            assert_eq!(attributes[0].key.as_str(), "endpoint");
+            assert_eq!(attributes[0].value.as_str(), "/api");
+        });
     }
 
     #[test]
     fn macro_describe_then_use() {
         let recorder = OpenTelemetryRecorder::new(test_meter());
         metrics::with_local_recorder(&recorder, || {
-            // This is the pattern BPA code uses: describe once, then use
-            metrics::describe_counter!("bpa.test.received", metrics::Unit::Count, "Test counter");
-            metrics::describe_gauge!("bpa.test.bundles", metrics::Unit::Count, "Test gauge");
-            metrics::describe_histogram!(
-                "bpa.test.latency",
-                metrics::Unit::Seconds,
-                "Test histogram"
-            );
+            metrics::describe_counter!("bpa.test.received", Unit::Count, "Test counter");
+            metrics::describe_gauge!("bpa.test.bundles", Unit::Count, "Test gauge");
+            metrics::describe_histogram!("bpa.test.latency", Unit::Seconds, "Test histogram");
 
             metrics::counter!("bpa.test.received").increment(1);
             metrics::gauge!("bpa.test.bundles").increment(1.0);
             metrics::histogram!("bpa.test.latency").record(0.042);
         });
 
-        // Verify descriptions were stored
         assert!(
             recorder
                 .counter_descs
@@ -605,25 +837,25 @@ mod tests {
                 .contains_key(&KeyName::from("bpa.test.latency"))
         );
 
-        // Verify gauge value tracked correctly
-        assert_eq!(recorder_gauge_value(&recorder, "bpa.test.bundles"), 1.0);
+        assert_eq!(
+            recorder_gauge_value(&recorder, &Key::from_name("bpa.test.bundles")),
+            1.0
+        );
     }
 
     #[test]
     fn macro_use_without_describe() {
-        // Exercises the "no description registered" path in register_*(),
-        // covering the branches where counter_descs/gauge_descs/histogram_descs
-        // lookups return None.
         let recorder = OpenTelemetryRecorder::new(test_meter());
         metrics::with_local_recorder(&recorder, || {
             metrics::counter!("undescribed_counter").increment(1);
             metrics::gauge!("undescribed_gauge").increment(1.0);
             metrics::histogram!("undescribed_histogram").record(0.5);
         });
-        assert_eq!(recorder_gauge_value(&recorder, "undescribed_gauge"), 1.0);
+        assert_eq!(
+            recorder_gauge_value(&recorder, &Key::from_name("undescribed_gauge")),
+            1.0
+        );
     }
-
-    // -- Unit mapping tests --
 
     #[test]
     fn otel_unit_mapping() {
@@ -650,20 +882,14 @@ mod tests {
     fn macro_multiple_label_values_are_distinct() {
         let recorder = OpenTelemetryRecorder::new(test_meter());
         metrics::with_local_recorder(&recorder, || {
-            // Same metric name, different label values → different instruments
             metrics::gauge!("multi_label", "reason" => "a").increment(1.0);
             metrics::gauge!("multi_label", "reason" => "b").increment(10.0);
         });
 
-        let key_a = Key::from_parts("multi_label", vec![metrics::Label::new("reason", "a")]);
-        let key_b = Key::from_parts("multi_label", vec![metrics::Label::new("reason", "b")]);
+        let key_a = Key::from_parts("multi_label", vec![Label::new("reason", "a")]);
+        let key_b = Key::from_parts("multi_label", vec![Label::new("reason", "b")]);
 
-        let inner_a = recorder.gauges.get(&key_a.get_hash()).unwrap();
-        let inner_b = recorder.gauges.get(&key_b.get_hash()).unwrap();
-        assert_eq!(f64::from_bits(inner_a.current.load(Ordering::Relaxed)), 1.0);
-        assert_eq!(
-            f64::from_bits(inner_b.current.load(Ordering::Relaxed)),
-            10.0
-        );
+        assert_eq!(recorder_gauge_value(&recorder, &key_a), 1.0);
+        assert_eq!(recorder_gauge_value(&recorder, &key_b), 10.0);
     }
 }

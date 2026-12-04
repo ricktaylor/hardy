@@ -112,10 +112,7 @@ pub fn bundle_with_status(
     }
 }
 
-/// Create a bundle with a controlled expiry.
-///
-/// Expiry = creation_time + lifetime.  We set the BPv7 creation timestamp
-/// to `creation_time` and use the given `lifetime`.
+/// Creates a bundle whose expiry is `creation_time` plus `lifetime`.
 pub fn bundle_with_expiry(
     status: BundleStatus,
     creation_time: time::OffsetDateTime,
@@ -169,8 +166,7 @@ pub fn bundle_with_fragment(
     }
 }
 
-/// Generate deterministic payload data of a given size.
-pub fn random_payload(size: usize) -> Bytes {
-    let data: Vec<u8> = (0..size).map(|i| (i % 256) as u8).collect();
-    Bytes::from(data)
+/// Returns `size` bytes in a fixed pattern.
+pub fn patterned_payload(size: usize) -> Bytes {
+    Bytes::from_iter((0..size).map(|i| (i % 256) as u8))
 }

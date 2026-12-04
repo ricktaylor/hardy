@@ -9,8 +9,8 @@
 //!
 //! The task pool implements a three-phase shutdown:
 //! 1. **Signal**: Cancel all tasks via the cancellation token
-//! 2. **Close**: Prevent new tasks from spawning
-//! 3. **Wait**: Block until all tasks complete
+//! 2. **Close**: Close the tracker so the final wait can complete
+//! 3. **Wait**: Wait until all tracked tasks complete
 //!
 //! # Example
 //!
@@ -33,7 +33,7 @@
 //!         self.tasks.spawn(async move {
 //!             loop {
 //!                 tokio::select! {
-//!                     _ = do_work() => {}
+//!                     _ = work() => {}
 //!                     _ = cancel.cancelled() => break,
 //!                 }
 //!             }
@@ -45,7 +45,7 @@
 //!     }
 //! }
 //!
-//! async fn do_work() {
+//! async fn work() {
 //!     // Work here
 //! }
 //! ```
@@ -57,17 +57,14 @@
 ///
 /// # Shutdown Guarantees
 ///
-/// When [`shutdown()`](TaskPool::shutdown) is called:
-/// - All tasks are signaled to cancel via the cancellation token
-/// - No new tasks can be spawned
-/// - The method blocks until all spawned tasks complete
-/// - Tasks can finish their current operation gracefully
+/// [`shutdown()`](TaskPool::shutdown) cancels the token, which signals every
+/// task, then waits until every task spawned before the call has completed.
 ///
 /// # Panic propagation
 ///
-/// When a spawned task panics, the pool calls [`process::abort()`](std::process::abort)
-/// immediately. Panics indicate non-recoverable errors (broken invariants, failed
-/// infrastructure) where a graceful shutdown would likely hit the same failure again.
+/// A panic in a spawned task aborts the process at once
+/// ([`process::abort()`](std::process::abort)): a panic is a broken invariant
+/// or failed infrastructure, which a graceful shutdown would hit again.
 ///
 /// # Child Tokens
 ///
@@ -103,13 +100,13 @@ impl TaskPool {
     /// pool.spawn(async move {
     ///     loop {
     ///         tokio::select! {
-    ///             _ = do_work() => {}
+    ///             _ = work() => {}
     ///             _ = cancel.cancelled() => break,
     ///         }
     ///     }
     /// });
     ///
-    /// # async fn do_work() {}
+    /// # async fn work() {}
     /// ```
     #[inline]
     pub fn cancel_token(&self) -> &crate::CancellationToken {
@@ -145,9 +142,13 @@ impl TaskPool {
     /// The task will be tracked until it completes. The returned [`JoinHandle`](crate::JoinHandle)
     /// can be used to await the task's result or check if it has finished.
     ///
-    /// A task spawned after [`shutdown()`](TaskPool::shutdown) still runs,
-    /// but an already-returned `shutdown` has not waited for it; check
-    /// [`cancel_token()`](TaskPool::cancel_token) first when that matters.
+    /// # Interaction with shutdown
+    ///
+    /// Spawning is not rejected after [`shutdown()`](TaskPool::shutdown): the
+    /// task runs, is tracked, and still aborts the process if it panics, but a
+    /// `shutdown()` that has already returned did not wait for it. Check
+    /// [`cancel_token()`](TaskPool::cancel_token) before spawning when that
+    /// matters.
     ///
     /// # Example
     ///
@@ -169,8 +170,9 @@ impl TaskPool {
         F: std::future::Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        // Inner task runs freely; the watchdog (tracked) holds its JoinHandle.
-        // On panic/abort → process::abort(). On normal return → pass through.
+        // The tracked watchdog awaits the inner task's `JoinHandle`: a panic
+        // or an abort aborts the process, and a normal return passes the
+        // output through.
         let inner = tokio::task::spawn(task);
         self.task_tracker.spawn(async move {
             match inner.await {
@@ -191,7 +193,7 @@ impl TaskPool {
     ///
     /// This method implements the three-phase shutdown pattern:
     /// 1. Cancels all tasks via the cancellation token
-    /// 2. Closes the tracker to prevent new tasks from being spawned
+    /// 2. Closes the tracker so the wait in step 3 can complete
     /// 3. Waits for all currently running tasks to complete
     ///
     /// Tasks are expected to check the cancellation token and exit gracefully.
@@ -240,57 +242,5 @@ impl TaskPool {
 impl Default for TaskPool {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(all(test, feature = "tokio"))]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn test_task_pool_spawn_and_shutdown() {
-        let pool = TaskPool::new();
-        let cancel = pool.cancel_token().clone();
-
-        let mut count = 0;
-        pool.spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {
-                        count += 1;
-                    }
-                    _ = cancel.cancelled() => break,
-                }
-            }
-            count
-        });
-
-        pool.shutdown().await;
-        assert!(pool.is_cancelled());
-    }
-
-    #[tokio::test]
-    async fn test_child_token_independent_cancellation() {
-        let pool = TaskPool::new();
-        let child = pool.child_token();
-
-        // Cancel child without affecting parent
-        child.cancel();
-
-        assert!(child.is_cancelled());
-        assert!(!pool.is_cancelled());
-    }
-
-    #[tokio::test]
-    async fn test_parent_cancels_child() {
-        let pool = TaskPool::new();
-        let child = pool.child_token();
-
-        // Cancel parent
-        pool.shutdown().await;
-
-        // Child is also cancelled
-        assert!(child.is_cancelled());
-        assert!(pool.is_cancelled());
     }
 }

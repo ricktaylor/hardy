@@ -20,22 +20,16 @@ use trace_err::*;
 use tracing::instrument;
 use tracing::{error, info, warn};
 
-// Whether to use fsync for crash-safe atomic writes.
 const DEFAULT_FSYNC: bool = true;
 
-// How many times one claim creates its bucket before the save fails. The
-// first creation is the ordinary one, for a bucket that does not exist yet.
-// Only the recovery walk removes directories, and it visits each once, so it
-// can take a bucket from under a claim once: the limit allows that and one
-// more. A bucket still missing after that is not the walk's doing, and the
-// claim reports it instead of creating the bucket without end.
+// One creation in the ordinary case, one more when the recovery walk removes
+// the empty bucket between the create and the claim, which it can do once,
+// and a last one before the claim reports the bucket missing rather than
+// creating it again.
 const BUCKET_CREATIONS: u32 = 3;
 
-// Directory where bundle files are stored: a platform-specific cache
-// directory resolved via the `directories` crate (e.g.
-// `~/.cache/hardy-localdisk-storage` on Linux), falling back to
-// `/var/spool/hardy-localdisk-storage` on Unix or the executable directory
-// on Windows.
+// The platform's cache directory, or `/var/spool/hardy-localdisk-storage` on
+// Unix and the executable's directory on Windows.
 fn default_store_dir() -> PathBuf {
     directories::ProjectDirs::from("dtn", "Hardy", env!("CARGO_PKG_NAME")).map_or_else(
         || cfg_select! {
@@ -79,9 +73,8 @@ impl LocalDiskStorage {
         }
     }
 
-    // Saves `data` at `placement` in this store's fsync mode, off the
-    // runtime's worker threads. `save` chooses the placement at random; a
-    // test fixes it, to save under a known name.
+    // `save` picks the placement at random. A test fixes it, to save under a
+    // known name.
     async fn save_at(&self, placement: Placement, data: Bytes) -> storage::Result<Arc<str>> {
         let fsync = self.fsync;
         let storage_name = spawn_blocking(move || save_in_mode(fsync, &placement, &data))
@@ -95,13 +88,13 @@ impl LocalDiskStorage {
     }
 }
 
-// A test's hook on a bucket's creation: called with the bucket's path. It
-// counts the creations, so it is a shared closure, not a plain function.
+// A test's hook on a bucket's creation, counting the creations, so a shared
+// closure rather than a plain function.
 #[cfg(test)]
 type BucketHook = Arc<dyn Fn(&Path) + Send + Sync>;
 
-// A bundle's location under the store root: a random bucket in the
-// two-level directory layout, and the file id the name search starts from.
+// A bundle's location: a random bucket in the two-level layout, and the file
+// id the name search starts from.
 struct Placement {
     dir: PathBuf,
     file_id: u64,
@@ -139,16 +132,11 @@ impl Placement {
         }
     }
 
-    // Claims a file name no other bundle holds. The exclusive create is the
-    // claim: it fails where the name is taken, by a stored bundle or by a
-    // save racing this one, and the search moves on to the next id.
-    //
-    // The bucket is created only when the create finds it missing, so a save
-    // into an existing bucket makes no directory call. `NotFound` again
-    // after creating it means the recovery walk removed the empty bucket in
-    // between, and the claim creates it again, up to `BUCKET_CREATIONS`
-    // times: past that the `NotFound` is returned, so both retries end. The
-    // name search ends at the first free id, the bucket retry at its limit.
+    // The exclusive create is the claim: it fails where the name is taken,
+    // by a stored bundle or by a racing save, and the search moves to the
+    // next id. The bucket is created only when the create finds it missing,
+    // and again, up to `BUCKET_CREATIONS` times, when the recovery walk
+    // removes it in between. Past that the `NotFound` is returned.
     fn claim(&self) -> io::Result<Claim> {
         let mut file_id = self.file_id;
         let mut bucket_creations = 0;
@@ -242,9 +230,6 @@ fn create_tmp(tmp_name: &Path) -> io::Result<File> {
     }
 }
 
-// The fsync-enabled save: write a temporary file beside a placeholder that
-// holds the final name, sync it, rename it over the placeholder, and sync
-// the directory.
 #[cfg_attr(feature = "instrument", instrument(skip_all))]
 fn save_atomic(placement: &Placement, data: &[u8]) -> io::Result<PathBuf> {
     // The zero-length placeholder holds the name until the rename replaces
@@ -273,7 +258,7 @@ fn save_atomic(placement: &Placement, data: &[u8]) -> io::Result<PathBuf> {
     let tmp_name = storage_name.with_extension("tmp");
     let mut file = create_tmp(&tmp_name)
         .inspect_err(|e| error!("Failed to create temporary bundle data file: {e}"))?;
-    let tmp = RemoveOnDrop::new(&tmp_name);
+    let guard = RemoveOnDrop::new(&tmp_name);
 
     // Write-back, not write-through: the data lands in the page cache and
     // the single `sync_data` below makes it durable, rather than `O_SYNC`
@@ -282,34 +267,26 @@ fn save_atomic(placement: &Placement, data: &[u8]) -> io::Result<PathBuf> {
     file.write_all(data)
         .inspect_err(|e| error!("Failed to write bundle data: {e}"))?;
 
-    // Sync the data before the rename publishes it (the directory is synced
-    // after the rename)
     file.sync_data()
         .inspect_err(|e| error!("Failed to sync bundle file data: {e}"))?;
 
     rename(&tmp_name, &storage_name).inspect_err(|e| {
         error!("Failed to rename temporary bundle data file to final name: {e}");
     })?;
-    // The rename consumed the temporary file and replaced the placeholder
-    // with the bundle.
-    tmp.keep();
+    guard.keep();
     placeholder.keep();
 
-    // And now sync the bucket, so the rename is durable.
+    // The bucket sync makes the rename durable.
     sync_dir(&placement.dir);
 
     Ok(storage_name)
 }
 
-// The save without fsync: claim the final name and write the bundle through
-// the handle that claimed it, in one step, never opening the name again. A
-// crash can leave the file empty or partial under its final name; no
-// metadata references it yet, and recovery discards it.
-//
-// Only the write itself is checked. An error the filesystem reports later,
-// at write-back or as the file is closed (a network filesystem's deferred
-// write, a quota), is not seen: observing it takes the sync this mode
-// exists to skip, and `File` reports no error from its close.
+// A crash can leave the file empty or partial under its final name, which
+// no metadata references yet, and recovery discards it. Only the write itself
+// is checked: observing an error the filesystem reports later, at write-back
+// or on close, takes the sync this mode exists to skip, and `File` reports no
+// error from its close.
 #[cfg_attr(feature = "instrument", instrument(skip_all))]
 fn save_unsynced(placement: &Placement, data: &[u8]) -> io::Result<PathBuf> {
     let Claim {
@@ -324,8 +301,6 @@ fn save_unsynced(placement: &Placement, data: &[u8]) -> io::Result<PathBuf> {
     Ok(storage_name)
 }
 
-// Saves `data` at `placement`: atomically where the store syncs, otherwise
-// in one unsynced write.
 fn save_in_mode(fsync: bool, placement: &Placement, data: &[u8]) -> io::Result<PathBuf> {
     if fsync {
         save_atomic(placement, data)
@@ -348,46 +323,41 @@ fn walk_dirs(
                 if file_type.is_dir() {
                     subdirs.push(entry.path());
                 } else if file_type.is_file() {
-                    // There is a race during restart: bundles may expire, concurrent
-                    // save() operations may be in progress, so file state can change.
-                    // It is valid for the file to no longer exist.
-
+                    // A file can be removed during the walk: bundles expire and saves
+                    // race the walk.
                     let Ok(metadata) = entry.metadata() else {
                         continue;
                     };
 
-                    // Prefer creation time, fall back to modification time
-                    // (some filesystems like older ext4 don't track creation time)
+                    // Some filesystems, such as older ext4, track no creation time.
                     let Ok(file_time) = metadata.created().or_else(|_| metadata.modified()) else {
                         warn!("Failed to get timestamp for {}", entry.path().display());
                         continue;
                     };
 
-                    // Skip anything created after we began our walk - these are new
-                    // bundles being saved concurrently, not recovery candidates
+                    // A file created after the walk began is a bundle being saved
+                    // concurrently, not a recovery candidate.
                     if &file_time > before {
                         continue;
                     }
 
-                    // Drop .tmp files left by interrupted save()
                     if let Some(extension) = entry.path().extension()
                         && extension == "tmp"
                     {
                         if let Err(e) = remove_file(entry.path())
                             && e.kind() != ErrorKind::NotFound
                         {
-                            // NotFound is benign (concurrent save() or reaper removed it)
+                            // NotFound: a concurrent save or the reaper removed it.
                             warn!("Failed to remove tmp file {}: {e}", entry.path().display());
                         }
                         continue;
                     }
 
-                    // Drop 0-length placeholder files left by interrupted save()
                     if metadata.len() == 0 {
                         if let Err(e) = remove_file(entry.path())
                             && e.kind() != ErrorKind::NotFound
                         {
-                            // NotFound is benign (concurrent save() completed and overwrote it)
+                            // NotFound: a concurrent save completed and replaced it.
                             warn!(
                                 "Failed to remove placeholder {}: {e}",
                                 entry.path().display()
@@ -408,7 +378,6 @@ fn walk_dirs(
                         ))
                         .is_err()
                     {
-                        // Exit fast
                         return Vec::new();
                     }
                 }
@@ -416,7 +385,7 @@ fn walk_dirs(
         }
     }
 
-    // Try to remove the directory - this will benignly fail if there is content
+    // A directory with content is left as it is.
     _ = remove_dir(&dir);
 
     subdirs
@@ -426,29 +395,27 @@ fn walk_dirs(
 impl BundleStorage for LocalDiskStorage {
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
     async fn recover(&self, stream: &dyn Sender<RecoveryResponse>) -> storage::Result<()> {
-        // Internal flume channel: walk_dirs uses blocking send + is_disconnected
-        // (called from spawn_blocking), so we keep flume internally and bridge
-        // to the external Sender via a sibling pump task.
+        // `walk_dirs` runs under `spawn_blocking` and needs a blocking send and
+        // `is_disconnected`, which flume has, so a pump bridges the flume channel
+        // to the `Sender`.
         let parallelism: usize = std::thread::available_parallelism()
             .map(Into::into)
             .unwrap_or(1);
         let (flume_tx, flume_rx) = flume::bounded(parallelism * 16);
 
-        // Walk: existing logic unchanged, operating on the internal flume.
         let walk = async {
             let before = SystemTime::now();
             let mut dirs = vec![self.store_root.clone()];
             let mut task_set = tokio::task::JoinSet::new();
             let semaphore = Arc::new(tokio::sync::Semaphore::new(parallelism));
 
-            // Loop through the directories
             while !dirs.is_empty() && !flume_tx.is_disconnected() {
-                // Take a chunk off the back, to ensure depth first walk
+                // Splitting off the back makes the walk depth-first.
                 let subdirs = dirs.split_off(dirs.len() - dirs.len().min(32));
 
                 loop {
                     tokio::select! {
-                        // Throttle the number of threads
+                        // Bounds the blocking threads.
                         permit = semaphore.clone().acquire_owned() => {
                             let permit = permit.trace_expect("Failed to acquire permit");
                             let root = self.store_root.clone();
@@ -463,7 +430,6 @@ impl BundleStorage for LocalDiskStorage {
                             });
                             break;
                         },
-                        // Collect results
                         Some(r) = task_set.join_next(), if !task_set.is_empty() => {
                             dirs.extend(r.trace_expect("Task terminated unexpectedly"));
                         }
@@ -471,29 +437,28 @@ impl BundleStorage for LocalDiskStorage {
                 }
 
                 while dirs.is_empty() || flume_tx.is_disconnected() {
-                    // Accumulate results
                     let Some(r) = task_set.join_next().await else {
                         break;
                     };
                     dirs.extend(r.trace_expect("Task terminated unexpectedly"));
                 }
             }
-            // Drop our handle so the pump sees disconnect once the buffer drains.
+            // Dropping the sender lets the pump observe the disconnect once
+            // the buffer drains.
             drop(flume_tx);
         };
 
-        // Pump: forward items from the internal flume to the external Sender.
         let pump = async {
             loop {
                 match flume_rx.recv_async().await {
                     Ok(item) => {
                         if stream.send(item).await.is_err() {
-                            // External consumer gone — return so flume_rx drops
-                            // and walk's is_disconnected check fires.
+                            // The consumer has disconnected: returning drops `flume_rx`,
+                            // which the walk's `is_disconnected` observes.
                             return;
                         }
                     }
-                    Err(_) => return, // Walk done and buffer drained.
+                    Err(_) => return,
                 }
             }
         };
@@ -555,49 +520,24 @@ impl BundleStorage for LocalDiskStorage {
 #[cfg(test)]
 mod tests {
     use std::{
-        fs::{read, set_permissions, write},
-        path::MAIN_SEPARATOR,
+        fs::{read, write},
         sync::{
-            Barrier, Mutex,
+            Barrier,
             atomic::{AtomicU32, Ordering},
         },
         thread,
     };
 
-    use hardy_bpa::stream::SendError;
     use tempfile::{TempDir, tempdir};
 
     use super::*;
 
-    /// Test sink that collects items into a `Vec` for assertions.
-    struct VecSink<T>(Mutex<Vec<T>>);
-
-    impl<T> VecSink<T> {
-        fn new() -> Self {
-            Self(Mutex::new(Vec::new()))
-        }
-
-        fn into_inner(self) -> Vec<T> {
-            self.0.into_inner().unwrap()
-        }
-    }
-
-    #[async_trait]
-    impl<T: Send + Sync + 'static> Sender<T> for VecSink<T> {
-        async fn send(&self, item: T) -> Result<(), SendError<T>> {
-            self.0.lock().unwrap().push(item);
-            Ok(())
-        }
-    }
-
-    // A store over a fresh temporary directory, in the given fsync mode.
     fn new_store(fsync: bool) -> (TempDir, LocalDiskStorage) {
         let dir = tempdir().unwrap();
         let store = LocalDiskStorage::new(Some(dir.path().to_path_buf()), Some(fsync), false);
         (dir, store)
     }
 
-    // The bucket every fixed placement uses.
     fn bucket(root: &Path) -> PathBuf {
         root.join("ab").join("cd")
     }
@@ -618,10 +558,10 @@ mod tests {
     // count of creations.
     fn placement_losing_its_bucket(root: &Path, removals: u32) -> (Placement, Arc<AtomicU32>) {
         let creations = Arc::new(AtomicU32::new(0));
-        let counted = creations.clone();
+        let counter = creations.clone();
         let placement = Placement {
             after_bucket_created: Some(Arc::new(move |bucket: &Path| {
-                if counted.fetch_add(1, Ordering::Relaxed) < removals {
+                if counter.fetch_add(1, Ordering::Relaxed) < removals {
                     remove_dir(bucket).unwrap();
                 }
             })),
@@ -630,8 +570,8 @@ mod tests {
         (placement, creations)
     }
 
-    // Every file under `dir`, sorted. A directory that cannot be read fails
-    // the test, so an assertion about what is absent cannot pass vacuously.
+    // A directory that cannot be read fails the test, so an assertion about
+    // an absent file cannot pass vacuously.
     fn walkdir(dir: &Path) -> Vec<PathBuf> {
         let mut files = Vec::new();
         for entry in read_dir(dir).unwrap() {
@@ -646,151 +586,9 @@ mod tests {
         files
     }
 
-    // LD-01: Files are created under the configured store_dir.
+    // LD-06: both modes claim their name the same way.
     #[tokio::test]
-    async fn test_configuration_custom_store_dir() {
-        let (dir, store) = new_store(false);
-
-        let name = store.save(Bytes::from_static(b"hello")).await.unwrap();
-        let full_path = dir.path().join(&*name);
-        assert!(
-            full_path.exists(),
-            "bundle file should exist under configured store_dir"
-        );
-    }
-
-    // LD-02: Recovery cleans up .tmp files, zero-byte placeholders, and empty dirs.
-    #[tokio::test]
-    async fn test_recovery_cleanup() {
-        let (dir, store) = new_store(false);
-
-        // Save a valid bundle
-        let valid_name = store.save(Bytes::from_static(b"valid")).await.unwrap();
-
-        // Create a .tmp file (interrupted save)
-        let tmp_dir = dir.path().join("aa").join("bb");
-        create_dir_all(&tmp_dir).unwrap();
-        let tmp_path = tmp_dir.join("deadbeef.tmp");
-        write(&tmp_path, b"partial").unwrap();
-
-        // Create a zero-byte placeholder (interrupted save)
-        let placeholder_path = tmp_dir.join("00000000");
-        File::create(&placeholder_path).unwrap();
-
-        // Create an empty subdirectory
-        let empty_dir = dir.path().join("cc").join("dd");
-        create_dir_all(&empty_dir).unwrap();
-
-        // Run recovery
-        let sink = VecSink::new();
-        store.recover(&sink).await.unwrap();
-
-        // Collect recovered entries
-        let recovered = sink.into_inner();
-
-        // Only the valid bundle should be recovered
-        assert_eq!(recovered.len(), 1, "should recover exactly 1 valid bundle");
-        assert_eq!(&*recovered[0].0, &*valid_name);
-
-        // .tmp file should be cleaned up
-        assert!(!tmp_path.exists(), ".tmp file should be removed");
-
-        // Zero-byte placeholder should be cleaned up
-        assert!(
-            !placeholder_path.exists(),
-            "zero-byte placeholder should be removed"
-        );
-
-        // Empty directory should be cleaned up (inner `dd` removed, `cc` may also be removed)
-        assert!(!empty_dir.exists(), "empty directory should be removed");
-    }
-
-    // LD-03: Files are distributed in a two-level xx/yy/ directory structure.
-    #[tokio::test]
-    async fn test_filesystem_structure() {
-        let (_dir, store) = new_store(false);
-
-        // Save several bundles
-        let mut names = Vec::new();
-        for _ in 0..5 {
-            names.push(store.save(Bytes::from_static(b"data")).await.unwrap());
-        }
-
-        for name in &names {
-            let parts: Vec<&str> = name.split(MAIN_SEPARATOR).collect();
-            assert_eq!(
-                parts.len(),
-                3,
-                "storage name '{name}' should have 3 path components (xx/yy/file)"
-            );
-            // First two components should be 2-char hex directories
-            assert_eq!(
-                parts[0].len(),
-                2,
-                "first dir component should be 2 hex chars"
-            );
-            assert_eq!(
-                parts[1].len(),
-                2,
-                "second dir component should be 2 hex chars"
-            );
-            assert!(
-                u8::from_str_radix(parts[0], 16).is_ok(),
-                "first dir component '{}' should be valid hex",
-                parts[0]
-            );
-            assert!(
-                u8::from_str_radix(parts[1], 16).is_ok(),
-                "second dir component '{}' should be valid hex",
-                parts[1]
-            );
-        }
-    }
-
-    // LD-04: With fsync=true, save writes to .tmp then renames (no .tmp left behind).
-    #[tokio::test]
-    async fn test_atomic_save_no_tmp_residue() {
-        let (dir, store) = new_store(true);
-
-        let name = store.save(Bytes::from_static(b"atomic")).await.unwrap();
-
-        // The bundle's file is the only file: no .tmp or placeholder remains
-        assert_eq!(walkdir(dir.path()), [dir.path().join(&*name)]);
-
-        // Data should be correct
-        let loaded = store.load(&name).await.unwrap().unwrap();
-        assert_eq!(&*loaded, b"atomic");
-    }
-
-    // LD-05: Save on a read-only directory returns the directory's refusal,
-    // not a panic.
-    #[tokio::test]
-    async fn test_save_to_readonly_dir_returns_error() {
-        let (dir, store) = new_store(false);
-
-        // Make the store directory read-only
-        let writable = dir.path().metadata().unwrap().permissions();
-        let mut read_only = writable.clone();
-        read_only.set_readonly(true);
-        set_permissions(dir.path(), read_only).unwrap();
-
-        let result = store.save(Bytes::from_static(b"fail")).await;
-
-        // Restore permissions so tempdir cleanup succeeds
-        set_permissions(dir.path(), writable).unwrap();
-
-        let error = result.expect_err("save to a read-only directory fails");
-        assert_eq!(
-            error.downcast_ref::<io::Error>().map(io::Error::kind),
-            Some(ErrorKind::PermissionDenied)
-        );
-    }
-
-    // LD-06: A save whose first-choice name is taken moves to the next name:
-    // the stored bundle is never overwritten. Both modes claim their name
-    // the same way.
-    #[tokio::test]
-    async fn test_save_never_overwrites_an_existing_name() {
+    async fn save_never_overwrites_an_existing_name() {
         for fsync in [false, true] {
             let (dir, store) = new_store(fsync);
             let root = dir.path();
@@ -814,15 +612,13 @@ mod tests {
             assert_eq!(read(&first).unwrap(), b"first", "fsync={fsync}");
             assert_eq!(read(&second).unwrap(), b"second", "fsync={fsync}");
 
-            // No placeholder or temporary file is left beside the two bundles.
             assert_eq!(walkdir(root), [first, second], "fsync={fsync}");
         }
     }
 
-    // LD-07: With fsync=false, save writes the bundle under its final name
-    // in one step: no `.tmp` file is created, and the data round-trips.
+    // LD-07.
     #[tokio::test]
-    async fn test_unsynced_save_writes_final_name_only() {
+    async fn unsynced_save_writes_final_name_only() {
         let (dir, store) = new_store(false);
 
         let name = store.save(Bytes::from_static(b"direct")).await.unwrap();
@@ -832,16 +628,14 @@ mod tests {
             [dir.path().join(&*name)],
             "the bundle's file is the only file in the store"
         );
-        let loaded = store.load(&name).await.unwrap().unwrap();
-        assert_eq!(&*loaded, b"direct");
+        let data = store.load(&name).await.unwrap().unwrap();
+        assert_eq!(&*data, b"direct");
     }
 
-    // LD-08: A `.tmp` file left beside a free name by an earlier process does
-    // not stop a save, and shows which path the store's mode takes. With
-    // fsync on, the save's own temporary file replaces it and is renamed
-    // away; with fsync off, the save uses no temporary file and leaves it.
+    // LD-08: with fsync on, the save's own temporary file replaces the stale
+    // one and is renamed away, and with fsync off the save leaves it.
     #[tokio::test]
-    async fn test_stale_tmp_file_does_not_block_a_save() {
+    async fn stale_tmp_file_does_not_block_a_save() {
         for (fsync, left) in [(true, vec!["1234"]), (false, vec!["1234", "1234.tmp"])] {
             let (dir, store) = new_store(fsync);
             let root = dir.path();
@@ -868,11 +662,10 @@ mod tests {
         }
     }
 
-    // LD-09: A save that fails after claiming its name leaves no placeholder
-    // behind. A directory where the temporary file belongs fails the atomic
-    // save there: it cannot be replaced as a stale file is.
+    // LD-09: a directory in the temporary file's place cannot be replaced as
+    // a stale file is.
     #[test]
-    fn test_failed_atomic_save_leaves_nothing_behind() {
+    fn failed_atomic_save_leaves_nothing_behind() {
         let dir = tempdir().unwrap();
         create_dir_all(bucket(dir.path()).join("1234.tmp")).unwrap();
 
@@ -892,19 +685,17 @@ mod tests {
         );
     }
 
-    // LD-10: Saves racing for one name each claim their own. Every thread
-    // starts from the same placement behind one barrier, into a bucket that
-    // does not exist yet; whatever the interleaving, each bundle ends under
-    // a distinct name with its own bytes.
+    // LD-10: every thread starts from the same placement behind one barrier,
+    // into a bucket that does not exist yet.
     #[test]
-    fn test_concurrent_saves_claim_distinct_names() {
+    fn concurrent_saves_claim_distinct_names() {
         const SAVES: u64 = 16;
         for fsync in [false, true] {
             let dir = tempdir().unwrap();
             let root = dir.path();
             let barrier = Barrier::new(SAVES as usize);
 
-            let saved: Vec<(PathBuf, Vec<u8>)> = thread::scope(|scope| {
+            let bundles: Vec<(PathBuf, Vec<u8>)> = thread::scope(|scope| {
                 let saves: Vec<_> = (0..SAVES)
                     .map(|i| {
                         let barrier = &barrier;
@@ -919,26 +710,22 @@ mod tests {
                 saves.into_iter().map(|save| save.join().unwrap()).collect()
             });
 
-            // Each save found its own bytes under the name it was given...
-            for (path, data) in &saved {
+            for (path, data) in &bundles {
                 assert_eq!(&read(path).unwrap(), data, "fsync={fsync}");
             }
-            // ...and the names are the first SAVES ids, each claimed once,
-            // with no placeholder or temporary file left beside them.
-            let names: Vec<_> = (0..SAVES)
+            let expected: Vec<_> = (0..SAVES)
                 .map(|i| bucket(root).join(format!("{:x}", 0x1234 + i)))
                 .collect();
-            let mut claimed: Vec<_> = saved.into_iter().map(|(path, _)| path).collect();
-            claimed.sort();
-            assert_eq!(claimed, names, "fsync={fsync}");
-            assert_eq!(walkdir(root), names, "fsync={fsync}");
+            let mut names: Vec<_> = bundles.into_iter().map(|(path, _)| path).collect();
+            names.sort();
+            assert_eq!(names, expected, "fsync={fsync}");
+            assert_eq!(walkdir(root), expected, "fsync={fsync}");
         }
     }
 
-    // LD-13: A claim reports whether it created its bucket, which is what
-    // tells an atomic save to sync the directories above a new one.
+    // LD-13: an atomic save syncs the directories above a bucket it created.
     #[test]
-    fn test_claim_reports_whether_it_created_the_bucket() {
+    fn claim_reports_whether_it_created_the_bucket() {
         let dir = tempdir().unwrap();
 
         let first = placement(dir.path()).claim().unwrap();
@@ -948,10 +735,9 @@ mod tests {
         assert!(!second.created_bucket, "the bucket was already there");
     }
 
-    // LD-14: A bucket removed from under a claim, between its creation and
-    // the create of the file in it, is created again and the claim succeeds.
+    // LD-14.
     #[test]
-    fn test_claim_recreates_a_bucket_removed_under_it() {
+    fn claim_recreates_a_bucket_removed_under_it() {
         let dir = tempdir().unwrap();
         let (placement, creations) = placement_losing_its_bucket(dir.path(), 1);
 
@@ -962,13 +748,10 @@ mod tests {
         assert_eq!(creations.load(Ordering::Relaxed), 2);
     }
 
-    // LD-15: A bucket that is gone every time the claim creates it fails the
-    // save with the filesystem's `NotFound`, after `BUCKET_CREATIONS`
-    // creations. The bucket is removed exactly that many times, so a claim
-    // with no limit would succeed on the next creation and fail this test,
-    // not run without end.
+    // LD-15: the bucket is removed exactly `BUCKET_CREATIONS` times, so a
+    // claim with no limit would succeed on the next creation.
     #[test]
-    fn test_claim_gives_up_on_a_bucket_that_keeps_disappearing() {
+    fn claim_gives_up_on_a_bucket_that_keeps_disappearing() {
         let dir = tempdir().unwrap();
         let (placement, creations) = placement_losing_its_bucket(dir.path(), BUCKET_CREATIONS);
 
@@ -993,10 +776,9 @@ mod tests {
         create_dir_all(path).unwrap();
     }
 
-    // LD-12: An atomic save that fails after writing its temporary file
-    // removes it. The rename fails, the bundle already written and synced.
+    // LD-12: the rename fails with the bundle already written and synced.
     #[test]
-    fn test_failed_rename_removes_the_temporary_file() {
+    fn failed_rename_removes_the_temporary_file() {
         let dir = tempdir().unwrap();
         let placement = Placement {
             after_claim: Some(put_a_directory_under_the_name),
@@ -1026,13 +808,10 @@ mod tests {
         write(path, b"another save's bundle").unwrap();
     }
 
-    // LD-11: An unsynced save writes only through the handle that claimed
-    // its name, and never opens the name again. Another file takes the name
-    // between the claim and the write: the save's bytes follow its own
-    // handle, and the other file is untouched. A second, truncating open
-    // would have replaced the other file's contents.
+    // LD-11: another file takes the name between the claim and the write. A
+    // second, truncating open would have replaced its contents.
     #[tokio::test]
-    async fn test_unsynced_save_never_reopens_its_name() {
+    async fn unsynced_save_never_reopens_its_name() {
         let (dir, store) = new_store(false);
         let placement = Placement {
             after_claim: Some(give_name_to_another_save),

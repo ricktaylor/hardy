@@ -385,7 +385,7 @@ Implementing crates: `bpa`, storage backends, [storage harness](../tests/storage
 | **7.3.5** | Waiting limited by storage, not memory | Done | `bpa/src/storage/channel.rs::test_hysteresis_recovery`; storage harness META-06 |
 | **7.3.6** | In-memory backend capacity and eviction | Done | `bpa/src/storage/bundle_mem.rs::test_eviction_policy_lru`, `test_min_bundles_protection`; `metadata_mem.rs::expired_tombstone_evicted_before_live` |
 | **7.3.7** | BPA-level capacity and eviction order for any backend | Not implemented | — |
-| **7.3.8** | No partial bundle treated as complete after a crash | Not implemented | `localdisk-storage`: `test_atomic_save_no_tmp_residue`, `test_failed_atomic_save_leaves_nothing_behind`; not yet for every backend |
+| **7.3.8** | No partial bundle treated as complete after a crash | Not implemented | `localdisk-storage`: `an_fsynced_save_leaves_only_the_bundle_file`, `failed_atomic_save_leaves_nothing_behind`; not yet for every backend |
 | **7.3.9** | Automatic recovery after an unclean shutdown | Not implemented | — |
 | **7.3.10** | Recovery reporting and check-only mode | Not implemented | — |
 

@@ -29,3 +29,4 @@ dashmap = "6"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
+opentelemetry_sdk = { version = "0.33", features = ["trace", "metrics", "logs", "testing"] }

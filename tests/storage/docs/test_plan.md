@@ -71,7 +71,7 @@ Each backend setup function creates an isolated environment so tests can run in 
 | SQLite | `tempfile::TempDir` — unique directory per test | `TempDir::drop()` deletes directory |
 | Local disk | `tempfile::TempDir` — unique directory per test | `TempDir::drop()` deletes directory |
 | PostgreSQL | Random database name (`hardy_test_{uuid}`) per test | `PostgresTestGuard::drop()` runs `DROP DATABASE ... (FORCE)` |
-| S3/MinIO | Unique key prefix (`test-{uuid}`) within shared bucket | Prefix-scoped — no cross-test interference |
+| S3/MinIO | Unique key prefix (`test-{uuid}`) within shared bucket | `S3TestGuard` removes the prefix's objects when the test completes; a failure is reported, not fatal |
 
 ### 3.4 Feature Gating
 
@@ -131,7 +131,7 @@ Backends requiring external infrastructure are gated behind Cargo features to ke
 | **META-05** | **Confirm Exists (Recovery)** | _Persistent backends only._<br>1. Insert bundle A.<br>2. Call `start_recovery()` (marks A unconfirmed).<br>3. Call `confirm_exists(A)`.<br>4. Call `confirm_exists(B)` (never inserted).<br>5. Call `remove_unconfirmed(tx)`. | 1. Step 3 returns `Some(metadata)`.<br>2. Step 4 returns `None`.<br>3. Step 5 removes nothing (A was confirmed).<br>4. `get(A)` still returns `Some`. |
 | **META-11** | **Reset Peer Queue** | 1. Insert Bundle A (Status=`ForwardPending { peer: 100, queue: 0 }`).<br>2. Insert Bundle B (Status=`ForwardPending { peer: 200, queue: 0 }`).<br>3. Call `reset_peer_queue(100)`. | 1. `reset_peer_queue` returns `true`.<br>2. Bundle A status becomes `Waiting`.<br>3. Bundle B status remains `ForwardPending`. |
 | **META-12** | **Recovery** | 1. Insert a bundle with a `ForwardPending` status.<br>2. Call `start_recovery()` twice.<br>3. Call `get()`.<br>4. Call `remove_unconfirmed()`. | 1. `get` returns the bundle with its metadata and status unchanged.<br>2. `remove_unconfirmed` reports it exactly once. Persistent backends only. |
-| **META-13** | **Remove Unconfirmed** | _Persistent backends only._<br>1. Insert bundles A and B.<br>2. Call `start_recovery()` (marks both unconfirmed).<br>3. Call `confirm_exists(B)`.<br>4. Call `remove_unconfirmed(tx)`.<br>5. Repeat steps 2–4. | 1. Step 4 sends A, and only A, to `tx`.<br>2. `get(A)` returns `None`; `get(B)` still returns `Some`.<br>3. The repeat sends nothing (A is gone for good). |
+| **META-13** | **Remove Unconfirmed** | _Persistent backends only._<br>1. Insert bundles A and B.<br>2. Call `start_recovery()` (marks both unconfirmed).<br>3. Call `confirm_exists(B)`.<br>4. Call `remove_unconfirmed(tx)`.<br>5. Repeat steps 2–4. | 1. Step 4 sends A, and only A, to `tx`.<br>2. `get(A)` returns `None`; `get(B)` still returns `Some`.<br>3. The repeat sends nothing (A stays absent). |
 | **META-16** | **Reset Service Queue** | 1. Insert Bundle A (Status=`DeliverPending { service: S1 }`).<br>2. Insert Bundle B (Status=`DeliveryAckPending { service: S1 }`).<br>3. Insert Bundle C (Status=`DeliverPending { service: S2 }`).<br>4. Call `reset_service_queue(S1)`. | 1. Returns 1 (only the queued bundle).<br>2. Bundle A becomes `WaitingForService { service: S1 }` and polls via `poll_service_waiting(S1)`.<br>3. Bundles B and C untouched.<br>4. A second sweep returns 0. |
 
 ## 5. Bundle Storage Suites

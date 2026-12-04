@@ -13,17 +13,19 @@ The `hardy-otel` crate has no formal LLRs — it is internal infrastructure. The
 
 | LLR | Feature | Result | Test | Part 4 Ref |
 | :--- | :--- | :--- | :--- | :--- |
-| **—** | Gauge increment | Pass | `gauge_increment`, `gauge_increment_decrement_sequence`, `macro_gauge_increment_decrement`, `macro_gauge_with_labels` | 19.1 |
-| **—** | Gauge decrement | Pass | `gauge_decrement`, `gauge_increment_decrement_sequence`, `gauge_decrement_below_zero`, `macro_gauge_increment_decrement` | 19.1 |
-| **—** | Gauge set | Pass | `gauge_set`, `gauge_set_overrides_accumulated`, `macro_gauge_set`, `macro_gauge_set_overrides_increments` | 19.1 |
-| **—** | Gauge with labels | Pass | `gauge_with_labels`, `macro_gauge_with_labels`, `recorder_labeled_gauge`, `macro_multiple_label_values_are_distinct` | 19.1 |
-| **—** | Counter increment | Pass | `counter_increment`, `macro_counter`, `macro_counter_with_labels` | 19.1 |
-| **—** | Counter absolute (rejected) | Pass | `counter_absolute_panics` | 19.1 |
-| **—** | Histogram record | Pass | `histogram_record`, `macro_histogram` | 19.1 |
-| **—** | Recorder registration | Pass | `recorder_register_gauge_and_use`, `recorder_describe_then_register`, `recorder_labeled_gauge` | 19.1 |
-| **—** | Instrument caching | Pass | `recorder_register_gauge_and_use` (two registrations share state) | 19.1 |
-| **—** | Description propagation | Pass | `recorder_describe_then_register`, `macro_describe_then_use` | 19.1 |
-| **—** | Label value isolation | Pass | `macro_multiple_label_values_are_distinct` (same name, different labels → separate instruments) | 19.1 |
+| **—** | Gauge increment | Pass | `metrics_otel.rs::gauge_increment`, `metrics_otel.rs::gauge_increment_decrement_sequence`, `metrics_otel.rs::macro_gauge_increment_decrement`, `metrics_otel.rs::macro_gauge_with_labels` | 19.1 |
+| **—** | Gauge decrement | Pass | `metrics_otel.rs::gauge_decrement`, `metrics_otel.rs::gauge_increment_decrement_sequence`, `metrics_otel.rs::gauge_decrement_below_zero`, `metrics_otel.rs::macro_gauge_increment_decrement` | 19.1 |
+| **—** | Gauge set | Pass | `metrics_otel.rs::gauge_set`, `metrics_otel.rs::gauge_set_overrides_accumulated`, `metrics_otel.rs::macro_gauge_set`, `metrics_otel.rs::macro_gauge_set_overrides_increments` | 19.1 |
+| **—** | Gauge with labels | Pass | `metrics_otel.rs::gauge_with_labels`, `metrics_otel.rs::macro_gauge_with_labels`, `metrics_otel.rs::recorder_labeled_gauge`, `metrics_otel.rs::macro_multiple_label_values_are_distinct` | 19.1 |
+| **—** | Counter increment | Pass | `metrics_otel.rs::counter_increment`, `metrics_otel.rs::macro_counter`, `metrics_otel.rs::macro_counter_with_labels` | 19.1 |
+| **—** | Counter absolute (rejected) | Pass | `metrics_otel.rs::counter_absolute_panics` | 19.1 |
+| **—** | Histogram record | Pass | `metrics_otel.rs::histogram_record`, `metrics_otel.rs::macro_histogram` | 19.1 |
+| **—** | Recorder registration | Pass | `metrics_otel.rs::recorder_register_gauge_and_use`, `metrics_otel.rs::recorder_describe_then_register`, `metrics_otel.rs::recorder_labeled_gauge` | 19.1 |
+| **—** | Export pipeline | Pass | `metrics_otel.rs::counter_increment`, `metrics_otel.rs::histogram_record`, `metrics_otel.rs::macro_gauge_increment_decrement`, `metrics_otel.rs::macro_gauge_set`, `metrics_otel.rs::macro_gauge_with_labels`, `metrics_otel.rs::macro_counter`, `metrics_otel.rs::macro_counter_with_labels`, `metrics_otel.rs::macro_histogram`, `metrics_otel.rs::macro_histogram_with_labels` (in-memory exporter) | 19.1 |
+| **—** | Concurrent gauge updates | Pass | `metrics_otel.rs::gauge_concurrent_updates_do_not_lose_any` | 19.1 |
+| **—** | Instrument caching | Pass | `metrics_otel.rs::recorder_register_gauge_and_use` (two registrations share state), `metrics_otel.rs::recorder_caches_counters_and_histograms` | 19.1 |
+| **—** | Description propagation | Pass | `metrics_otel.rs::recorder_describe_then_register`, `metrics_otel.rs::macro_describe_then_use`, `metrics_otel.rs::describe_after_register_does_not_retroactively_apply` | 19.1 |
+| **—** | Label value isolation | Pass | `metrics_otel.rs::macro_multiple_label_values_are_distinct` (same name, different labels → separate instruments) | 19.1 |
 
 ## 2. Test Inventory
 
@@ -36,11 +38,14 @@ The `hardy-otel` crate has no formal LLRs — it is internal infrastructure. The
 | `gauge_set_overrides_accumulated` | `metrics_otel.rs` | 1 | `set()` replaces accumulated value |
 | `gauge_decrement_below_zero` | `metrics_otel.rs` | 1 | Negative gauge value |
 | `gauge_with_labels` | `metrics_otel.rs` | 1 | Labeled `InnerGauge` state tracking |
-| `counter_increment` | `metrics_otel.rs` | 0 | `CounterFn::increment()` no-panic |
+| `gauge_concurrent_updates_do_not_lose_any` | `metrics_otel.rs` | 3 | 8 threads of increments and decrements; accumulated and exported value |
+| `counter_increment` | `metrics_otel.rs` | 2 | `CounterFn::increment()` reaches the exported sum |
 | `counter_absolute_panics` | `metrics_otel.rs` | 0 | `CounterFn::absolute()` rejected |
-| `histogram_record` | `metrics_otel.rs` | 0 | `HistogramFn::record()` no-panic |
+| `histogram_record` | `metrics_otel.rs` | 3 | `HistogramFn::record()` reaches the exported count and sum |
 | `recorder_register_gauge_and_use` | `metrics_otel.rs` | 1 | Registration, caching, state via `Recorder` API |
-| `recorder_describe_then_register` | `metrics_otel.rs` | 0 | Description storage, all 3 types no-panic |
+| `recorder_describe_then_register` | `metrics_otel.rs` | 6 | Units and descriptions on the exported instruments, all 3 types |
+| `recorder_caches_counters_and_histograms` | `metrics_otel.rs` | 4 | Second registration returns the cached counter and histogram |
+| `describe_after_register_does_not_retroactively_apply` | `metrics_otel.rs` | 2 | A late describe leaves the exported unit and description empty |
 | `recorder_labeled_gauge` | `metrics_otel.rs` | 4 | Label propagation through `Recorder` API |
 | `macro_gauge_increment_decrement` | `metrics_otel.rs` | 1 | `metrics::gauge!()` macro inc/dec |
 | `macro_gauge_set` | `metrics_otel.rs` | 1 | `metrics::gauge!()` macro set |
@@ -55,7 +60,7 @@ The `hardy-otel` crate has no formal LLRs — it is internal infrastructure. The
 | `otel_unit_mapping` | `metrics_otel.rs` | 17 | All `metrics::Unit` variants → UCUM codes |
 | `macro_multiple_label_values_are_distinct` | `metrics_otel.rs` | 2 | Distinct label values → separate instruments |
 
-**Total: 26 unit tests, ~46 assertions.**
+**Total: 28 unit tests, ~80 assertions.**
 
 ### Integration Tests (`tests/test_otel_export.sh`)
 
@@ -71,9 +76,9 @@ Uses a minimal OpenTelemetry Collector (contrib image) with file exporters. Test
 
 | Section | Scenario | Planned | Implemented | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| UTP-OTEL-01 | Metrics bridge unit tests | 26 | 26 | Complete |
+| UTP-OTEL-01 | Metrics bridge unit tests | 28 | 28 | Complete |
 | OTEL-01..03 | OTLP export integration (traces, metrics, logs) | 3 | 3 | Complete (`test_otel_export.sh`) |
-| | **Total** | **29** | **29** | **100%** |
+| | **Total** | **31** | **31** | **100%** |
 
 ## 4. Line Coverage
 
@@ -117,4 +122,4 @@ Note: `lib.rs` is not unit-tested but is fully covered by the OTEL export integr
 
 ## 6. Conclusion
 
-26 unit tests verify the `metrics_otel.rs` recorder bridge across all three instrument types at three levels: direct trait calls, `Recorder` API, and `metrics::*!()` macros. The gauge state tracking (AtomicU64 CAS loop) has 7 dedicated unit tests plus 5 macro-level tests. The `lib.rs` initialisation and OTLP export path is verified by the OTEL export integration test (`tests/test_otel_export.sh`), which confirms traces (spans), metrics (counters, gauges, histograms), and structured logs reach an OTLP collector. This integration test covers all server binaries — bpa-server, tcpclv4-server, and tvr all use the same `hardy_otel::init()` call.
+28 unit tests verify the `metrics_otel.rs` recorder bridge across all three instrument types at three levels: direct trait calls, `Recorder` API, and `metrics::*!()` macros, with the values, attributes, units and descriptions read back through an in-memory exporter. The gauge state tracking (AtomicU64 CAS loop) has 7 dedicated unit tests plus 5 macro-level tests. The `lib.rs` initialisation and OTLP export path is verified by the OTEL export integration test (`tests/test_otel_export.sh`), which confirms traces (spans), metrics (counters, gauges, histograms), and structured logs reach an OTLP collector. This integration test covers all server binaries — bpa-server, tcpclv4-server, and tvr all use the same `hardy_otel::init()` call.

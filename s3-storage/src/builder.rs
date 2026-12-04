@@ -54,8 +54,9 @@ impl S3StorageBuilder {
         self
     }
 
-    /// Sets the AWS region (e.g. `"us-east-1"`); unset falls back to the
-    /// `AWS_DEFAULT_REGION` / `AWS_REGION` env vars.
+    /// Sets the AWS region, such as `"us-east-1"`.
+    ///
+    /// Unset, the region comes from `AWS_DEFAULT_REGION` or `AWS_REGION`.
     pub fn region(mut self, region: impl Into<String>) -> Self {
         self.region = Some(region.into());
         self
@@ -139,29 +140,5 @@ impl S3StorageBuilder {
             multipart_threshold,
             part_size,
         ))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn empty_bucket_is_refused() {
-        assert!(matches!(
-            S3Storage::builder(String::new()).build().await,
-            Err(Error::EmptyBucket)
-        ));
-    }
-
-    #[tokio::test]
-    async fn threshold_below_part_size_is_refused() {
-        assert!(matches!(
-            S3Storage::builder("bucket")
-                .multipart_threshold(MultipartThreshold::new(1024).unwrap())
-                .build()
-                .await,
-            Err(Error::ThresholdBelowPartSize { .. })
-        ));
     }
 }

@@ -36,7 +36,7 @@ Requires `--features s3` and a running S3-compatible endpoint (default: RustFS a
 
 ## 4. Backend-Specific Test Rationale
 
-No unit tests are planned for this crate. The `BundleStorage` trait contract is fully verified by the generic harness against a real S3-compatible endpoint (5 tests, feature-gated behind `--features s3`). The backend-specific scenarios listed below all require a live S3/MinIO service and are effectively testing `aws-sdk-s3` behaviour rather than Hardy code. Adding crate-level unit tests would duplicate the harness coverage or test third-party SDK semantics.
+The builder's configuration bounds (an empty bucket, the part size and multipart threshold limits, a threshold below the part size) have four tests in `tests/config.rs`. No further unit tests are planned for this crate. The `BundleStorage` trait contract is fully verified by the generic harness against a real S3-compatible endpoint (5 tests, feature-gated behind `--features s3`). The backend-specific scenarios listed below all require a live S3/MinIO service and are effectively testing `aws-sdk-s3` behaviour rather than Hardy code. Adding crate-level unit tests would duplicate the harness coverage or test third-party SDK semantics.
 
 If backend-specific integration tests are needed in future (e.g. for multipart upload verification), they should be added to the storage harness as new feature-gated tests, reusing the existing per-test prefix isolation infrastructure.
 

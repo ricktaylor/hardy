@@ -12,11 +12,11 @@
 
 ## 1. Introduction
 
-This document details the testing strategy for the `echo-service` crate (~117 lines). This service implements draft-taylor-dtn-echo-service: it receives bundles at a well-known endpoint, swaps source and destination EIDs via the bpv7 `Editor`, and sends the response bundle back through the BPA pipeline.
+This document details the testing strategy for the `echo-service` crate. This service implements draft-taylor-dtn-echo-service: it receives bundles at a well-known endpoint, builds a fresh response bundle with the bpv7 `Builder` that reflects the payload to the request's source, and sends it back through the BPA pipeline.
 
 ## 2. Requirements Mapping
 
-This crate implements draft-taylor-dtn-echo-service. There are no formal LLRs assigned to this crate. Correct behaviour is verified through end-to-end interop testing.
+This crate implements draft-taylor-dtn-echo-service. There are no formal LLRs assigned to this crate. Correct behaviour is verified in isolation through the `Service` trait and end-to-end through interop testing.
 
 ## 3. Test Coverage
 
@@ -26,10 +26,29 @@ The echo service is registered by `bpa-server` and exercised by the interop test
 
 See [`PLAN-INTEROP-01`](../../tests/interop/docs/test_plan.md) for test scenarios and [`tests/interop/README.md`](../../tests/interop/README.md) for run instructions.
 
-### Unit Tests
+### Integration Tests (`tests/echo.rs`)
 
-No unit tests are planned. The crate is a thin adapter between the `Service` trait and the bpv7 `Editor` API, both of which have their own test coverage. The interop suite provides sufficient end-to-end verification of the echo behaviour.
+The service is registered with a `ServiceSink` that records every bundle it sends, and a request bundle is delivered through `Service::on_deliver`.
+
+| Test Scenario | Test Function | Input | Expected Output |
+| ----- | ----- | ----- | ----- |
+| **Null source** | `no_response_to_the_null_source` | A request from `dtn:none` | No response is sent. |
+| **Administrative record** | `no_response_to_an_administrative_record` | A request with `is_admin_record` set | No response is sent. |
+| **Endpoint swap and payload** | `the_response_swaps_the_endpoints_and_reflects_the_payload` | A request from `ipn:1.1` to the service's endpoint with a 7200 s lifetime | One response from the endpoint to `ipn:1.1`, with the request's payload, lifetime, and default flags. |
+| **Report flags and report-to** | `the_response_mirrors_the_report_flags_and_report_to` | A request asking for delivery reports with status time, report-to `ipn:9.9` | The response asks for the same reports and reports to `ipn:9.9`. |
+
+### Unit Tests (`src/lib.rs`)
+
+The flag derivation is private, so its tests are inline.
+
+| Test Scenario | Test Function | Expected Output |
+| ----- | ----- | ----- |
+| **Any report flag requests reports** | `requested_status_reports_is_true_for_any_report_flag` | False for default flags; true when any one of the four report flags is set. |
+| **No report request** | `response_flags_without_a_report_request_mirror_only_do_not_fragment` | Only `do_not_fragment` mirrors; status time, admin record, and app ack take the default. |
+| **Report request** | `response_flags_with_a_report_request_mirror_the_report_flags` | The report flags and `report_status_time` mirror the request individually. |
 
 ## 4. Execution Strategy
+
+* **Crate Tests:** `cargo test -p hardy-echo-service`
 
 * **Interop Tests:** `tests/interop/<implementation>/test_*_ping.sh` (see [`PLAN-INTEROP-01`](../../tests/interop/docs/test_plan.md))
