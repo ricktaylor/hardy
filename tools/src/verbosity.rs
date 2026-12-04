@@ -37,12 +37,15 @@ impl From<Verbosity> for Level {
 }
 
 impl Verbosity {
+    // Diagnostics go to standard error, leaving standard output to the
+    // lines a caller reads.
     pub fn set_global_default(self) -> Result<(), SetGlobalDefaultError> {
         let level = Level::from(self);
         tracing::subscriber::set_global_default(
             tracing_subscriber::fmt()
                 .with_max_level(level)
                 .with_target(level > Level::INFO)
+                .with_writer(std::io::stderr)
                 .finish(),
         )
     }
