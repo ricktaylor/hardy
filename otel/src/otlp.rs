@@ -13,7 +13,7 @@ use opentelemetry_sdk::{
 use opentelemetry_semantic_conventions::{SCHEMA_URL, resource::SERVICE_VERSION};
 use tracing_opentelemetry::OpenTelemetryLayer;
 use tracing_subscriber::{
-    EnvFilter, Layer as _, fmt, layer::SubscriberExt as _, registry, util::SubscriberInitExt as _,
+    Layer as _, fmt, layer::SubscriberExt as _, registry, util::SubscriberInitExt as _,
 };
 
 use crate::{LogLevel, metrics_otel::OpenTelemetryRecorder};
@@ -101,8 +101,8 @@ pub fn init(pkg_name: &'static str, pkg_ver: &'static str, level: LogLevel) -> O
 
     let otel_layer = OpenTelemetryTracingBridge::new(&logger_provider);
 
-    // The exporter's dependencies log without OpenTelemetry context, so their
-    // logs would loop back through it; these crates are off in every layer
+    // These crates' logs reach the bridge without OpenTelemetry context and
+    // would loop through the exporter
     // (https://github.com/open-telemetry/opentelemetry-rust/issues/2877).
     const SUPPRESSED_CRATES: &[&str] = &[
         "reqwest",
@@ -114,20 +114,21 @@ pub fn init(pkg_name: &'static str, pkg_ver: &'static str, level: LogLevel) -> O
         "opentelemetry_sdk",
     ];
 
-    let add_common_filters = |filter: EnvFilter| -> EnvFilter {
-        SUPPRESSED_CRATES.iter().fold(filter, |f, crate_name| {
-            f.add_directive(
+    let filter_otel = SUPPRESSED_CRATES
+        .iter()
+        .fold(level.env_filter(), |filter, crate_name| {
+            filter.add_directive(
                 format!("{crate_name}=off")
                     .parse()
                     .expect("a crate name with `=off` is a valid directive"),
             )
-        })
-    };
-
-    let filter_otel = add_common_filters(level.env_filter());
+        });
     let otel_layer = otel_layer.with_filter(filter_otel);
 
-    let filter_console = add_common_filters(level.env_filter()).add_directive(
+    // The console cannot loop, so it keeps the user's `RUST_LOG` directives
+    // for the crates above, which an `=off` directive would replace; the
+    // `opentelemetry` prefix keeps export failures off the console.
+    let filter_console = level.env_filter().add_directive(
         "opentelemetry=off"
             .parse()
             .expect("`opentelemetry=off` is a valid directive"),
