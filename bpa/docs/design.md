@@ -108,7 +108,7 @@ See the storage backend packages for production implementations:
 
 ### Streamed Bundle Ingestion (interim accumulation)
 
-Both bundle input doors accept a bundle as a pull-driven stream of `stream::Segment`s: `cla::Sink::dispatch` (CLA ingress) and `services::ServiceSink::send` (service origination); the application door streams its payload the same way (`services::ApplicationSink::send_streamed`, with a declared `total_len`), and the BPA builds the bundle around it as it flows. A caller holding a whole buffer passes it directly — `Bytes` implements `stream::Receiver`, draining as a single `Segment::Final` through the same path — so each door has one pipeline.
+Both bundle input doors accept a bundle as a pull-driven stream of `stream::Segment`s: `cla::Sink::dispatch` (CLA ingress) and `service::ServiceSink::send` (service origination); the application door streams its payload the same way (`service::ApplicationSink::send_streamed`, with a declared `total_len`), and the BPA builds the bundle around it as it flows. A caller holding a whole buffer passes it directly — `Bytes` implements `stream::Receiver`, draining as a single `Segment::Final` through the same path — so each door has one pipeline.
 
 Completion is explicit: `Final` marks a clean end, and a producer that drops its sender earlier has truncated the bundle — the CLA door answers `Acceptance::Refused` (the service door fails with `StreamCancelled`) rather than success, so a CLA withholds its transfer acknowledgement and the peer retransmits. Reassembly currently accumulates in memory (`stream::concat_stream`) bounded by `BpaBuilder::max_bundle_size` (default 64 MiB, `max-bundle-size` in bpa-server configuration) — a custody-admission bound sized for the in-memory interim. Registration liveness is enforced per segment: a CLA or service that unregisters mid-stream fails the next pull and never lands its bundle.
 
@@ -141,8 +141,8 @@ Each component type has a dedicated Registry that manages registration, lifecycl
 | Registry | Component Trait | Sink Trait | Purpose |
 |----------|-----------------|------------|---------|
 | `cla::registry::ClaRegistry` | `Cla` | `cla::Sink` | Convergence layer adapters |
-| `services::registry::ServiceRegistry` | `Service` | `ServiceSink` | Low-level bundle services |
-| `services::registry::ServiceRegistry` | `Application` | `ApplicationSink` | High-level payload services |
+| `service::registry::ServiceRegistry` | `Service` | `ServiceSink` | Low-level bundle services |
+| `service::registry::ServiceRegistry` | `Application` | `ApplicationSink` | High-level payload services |
 | `routing::Rib` (via `routing::agent`) | `RoutingAgent` | `RoutingSink` | Dynamic routing protocols |
 
 BPSec key management is not a registry: the embedding application injects a single `KeyProvider` through `BpaBuilder::key_provider`.

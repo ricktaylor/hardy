@@ -5,7 +5,10 @@
 #![allow(dead_code)]
 
 use hardy_async::async_trait;
-use hardy_bpa::{cla, routing, services};
+use hardy_bpa::{
+    cla, routing,
+    service::{self, ApplicationSink, SendOptions, ServiceSink},
+};
 use hardy_bpv7::eid::NodeId;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -108,7 +111,7 @@ impl cla::Sink for MockClaSink {
     }
 }
 
-// ── ServiceSink ───────────────────────────────────────────────────────
+// ── ServiceSink ─────────────────────────────────────────────────────────
 
 pub struct MockServiceSink {
     unregistered: AtomicBool,
@@ -123,7 +126,7 @@ impl MockServiceSink {
 }
 
 #[async_trait]
-impl services::ServiceSink for MockServiceSink {
+impl ServiceSink for MockServiceSink {
     async fn unregister(&self) {
         self.unregistered.store(true, Ordering::Relaxed);
     }
@@ -131,14 +134,14 @@ impl services::ServiceSink for MockServiceSink {
     async fn send(
         &self,
         _stream: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment>,
-    ) -> services::Result<hardy_bpv7::bundle::Id> {
-        Err(services::Error::Internal(
+    ) -> service::Result<hardy_bpv7::bundle::Id> {
+        Err(service::Error::Internal(
             "mock sink: send not implemented".into(),
         ))
     }
 }
 
-// ── ApplicationSink ───────────────────────────────────────────────────
+// ── service::ApplicationSink ─────────────────────────────────────────────────────
 
 pub struct MockApplicationSink {
     unregistered: AtomicBool,
@@ -153,7 +156,7 @@ impl MockApplicationSink {
 }
 
 #[async_trait]
-impl services::ApplicationSink for MockApplicationSink {
+impl ApplicationSink for MockApplicationSink {
     async fn unregister(&self) {
         self.unregistered.store(true, Ordering::Relaxed);
     }
@@ -163,9 +166,9 @@ impl services::ApplicationSink for MockApplicationSink {
         _destination: hardy_bpv7::eid::Eid,
         _data: hardy_bpa::Bytes,
         _lifetime: core::time::Duration,
-        _options: Option<services::SendOptions>,
-    ) -> services::Result<hardy_bpv7::bundle::Id> {
-        Err(services::Error::Internal(
+        _options: Option<SendOptions>,
+    ) -> service::Result<hardy_bpv7::bundle::Id> {
+        Err(service::Error::Internal(
             "mock sink: send not implemented".into(),
         ))
     }

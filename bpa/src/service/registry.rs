@@ -1,3 +1,5 @@
+use core::time::Duration;
+
 use hardy_async::{CancellationToken, TaskPool, async_trait, sync::spin::Mutex};
 // `eid::Service` is the service number of an EID, not the service trait
 // this module registers, so it is imported as `ServiceId`.
@@ -7,34 +9,38 @@ use hardy_bpv7::{
     status_report::ReasonCode,
 };
 use portable_atomic::{AtomicU32, Ordering};
+use time::OffsetDateTime;
 use tracing::{error, info};
 
-use super::{
-    Application, ApplicationSink, Error, Result, SendOptions, Service, ServiceSink, StatusNotify,
-};
+// This module's own `Sink` implements both service sink traits, so it takes
+// the bare name here; the traits stay module-qualified at their few use
+// sites.
+use super::{Application, Error, Result, SendOptions, Service, ServiceSink, StatusNotify};
 use crate::{
     Arc, Bytes, HashMap, Weak,
     bundle::Bundle,
     dispatcher::Dispatcher,
     node_ids::{NodeIds, service_is_admin_endpoint},
     routing::Rib,
+    service,
     storage::channel::{SendError, Sender},
+    stream::{CancellableReceiver, Receiver, Segment},
 };
 
 // The service map is behind a spin lock. Its critical section is a
 // `contains_key` and an insert, both O(1), with id allocation done outside
 // it, so spinning is cheaper than parking the thread.
 
-/// Distinguishes between low-level Service and high-level Application registrations
-pub enum ServiceImpl {
-    /// Low-level service with full bundle access
-    LowLevel(Arc<dyn Service>),
-    /// High-level application receiving only payload
-    Application(Arc<dyn Application>),
+/// The service contract a registration was made against.
+pub enum Kind {
+    /// A service that receives whole bundles.
+    Bundle(Arc<dyn Service>),
+    /// A service that receives payloads only.
+    Payload(Arc<dyn Application>),
 }
 
-pub struct Record {
-    pub service: ServiceImpl,
+pub struct Registration {
+    pub kind: Kind,
     pub service_id: ServiceId,
     // Cancelled at unregistration; every in-flight stream of this
     // registration races it and fails immediately.
@@ -47,13 +53,13 @@ pub struct Record {
     tx: Sender,
 }
 
-impl Record {
-    /// The sole constructor: a reachable `Record` always carries its live
+impl Registration {
+    /// The sole constructor: a reachable `Registration` always carries its live
     /// delivery queue and its canonical registration EID, so no consumer
     /// can observe a half-built registration.
-    pub fn new(service: ServiceImpl, service_id: ServiceId, eid: Eid, tx: Sender) -> Arc<Self> {
+    pub fn new(kind: Kind, service_id: ServiceId, eid: Eid, tx: Sender) -> Arc<Self> {
         Arc::new(Self {
-            service,
+            kind,
             service_id,
             cancel: CancellationToken::new(),
             eid,
@@ -61,7 +67,7 @@ impl Record {
         })
     }
 
-    /// Queue a bundle into this service's delivery channel.
+    /// Queues a bundle into this service's delivery channel.
     ///
     /// `Err(bundle)` hands ownership back for parking (the mirror of
     /// `Peer::forward`): the queue has closed (unregistration).
@@ -87,63 +93,65 @@ impl Record {
         from: &Eid,
         kind: StatusNotify,
         reason: ReasonCode,
-        timestamp: Option<time::OffsetDateTime>,
+        timestamp: Option<OffsetDateTime>,
     ) {
-        match &self.service {
-            ServiceImpl::LowLevel(svc) => {
-                svc.on_status_notify(bundle_id, from, kind, reason, timestamp)
+        match &self.kind {
+            Kind::Bundle(service) => {
+                service
+                    .on_status_notify(bundle_id, from, kind, reason, timestamp)
                     .await
             }
-            ServiceImpl::Application(app) => {
-                app.on_status_notify(bundle_id, from, kind, reason, timestamp)
+            Kind::Payload(service) => {
+                service
+                    .on_status_notify(bundle_id, from, kind, reason, timestamp)
                     .await
             }
         }
     }
 }
 
-impl PartialEq for Record {
+impl PartialEq for Registration {
     fn eq(&self, other: &Self) -> bool {
         self.service_id == other.service_id
     }
 }
 
-impl Eq for Record {}
+impl Eq for Registration {}
 
-impl PartialOrd for Record {
+impl PartialOrd for Registration {
     fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for Record {
+impl Ord for Registration {
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         self.service_id.cmp(&other.service_id)
     }
 }
 
-impl core::hash::Hash for Record {
+impl core::hash::Hash for Registration {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         self.service_id.hash(state);
     }
 }
 
-impl core::fmt::Debug for Record {
+impl core::fmt::Debug for Registration {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Record")
+        f.debug_struct("Registration")
             .field("eid", &self.service_id)
             .finish_non_exhaustive()
     }
 }
 
-/// Sink implementation for both the Service and Application traits
+/// The BPA's implementation of both service sink traits.
 // The references back into the BPA are `Weak`. `Bpa` owns the registry, the
 // RIB and the dispatcher for the life of the BPA, so an `Arc` here would
 // only form a reference cycle through the service that holds this sink, and
 // a cycle of `Arc`s is never dropped. A failed upgrade is
 // `Error::Disconnected`, the condition the trait already defines.
 struct Sink {
-    service: Weak<Record>,
+    record: Weak<Registration>,
     /// Full EID for this service (pre-resolved at activation time)
     eid: Eid,
     registry: Weak<ServiceRegistry>,
@@ -153,11 +161,11 @@ struct Sink {
 
 impl Sink {
     async fn unregister_inner(&self) {
-        if let (Some(service), Some(registry), Some(rib)) = (
-            self.service.upgrade(),
+        if let (Some(record), Some(registry), Some(rib)) = (
+            self.record.upgrade(),
             self.registry.upgrade(),
             self.rib.upgrade(),
-        ) && let Err(e) = registry.unregister(service, &rib).await
+        ) && let Err(e) = registry.unregister(record, &rib).await
         {
             error!("Failed to unregister service: {e}");
         }
@@ -170,11 +178,8 @@ impl ServiceSink for Sink {
         self.unregister_inner().await
     }
 
-    async fn send(
-        &self,
-        stream: &mut dyn crate::stream::Receiver<crate::stream::Segment>,
-    ) -> Result<Id> {
-        let service = self.service.upgrade().ok_or(Error::Disconnected)?;
+    async fn send(&self, stream: &mut dyn Receiver<Segment>) -> Result<Id> {
+        let record = self.record.upgrade().ok_or(Error::Disconnected)?;
         let dispatcher = self.dispatcher.upgrade().ok_or(Error::Disconnected)?;
 
         // A service that unregisters mid-send must not originate its bundle:
@@ -182,16 +187,16 @@ impl ServiceSink for Sink {
         // stream immediately — even parked behind a stalled producer — and
         // the send surfaces as cancelled. Sink-side, so the dispatcher's
         // stream consumers stay registration-agnostic.
-        let mut stream = crate::stream::CancellableReceiver {
+        let mut stream = CancellableReceiver {
             inner: stream,
-            token: service.cancel.clone(),
+            token: record.cancel.clone(),
         };
         dispatcher.originate_raw(&self.eid, &mut stream).await
     }
 }
 
 #[async_trait]
-impl ApplicationSink for Sink {
+impl service::ApplicationSink for Sink {
     async fn unregister(&self) {
         self.unregister_inner().await
     }
@@ -200,10 +205,10 @@ impl ApplicationSink for Sink {
         &self,
         destination: Eid,
         data: Bytes,
-        lifetime: core::time::Duration,
+        lifetime: Duration,
         options: Option<SendOptions>,
     ) -> Result<Id> {
-        self.service.upgrade().ok_or(Error::Disconnected)?;
+        self.record.upgrade().ok_or(Error::Disconnected)?;
         let dispatcher = self.dispatcher.upgrade().ok_or(Error::Disconnected)?;
 
         dispatcher
@@ -215,18 +220,18 @@ impl ApplicationSink for Sink {
         &self,
         destination: Eid,
         total_len: u64,
-        stream: &mut dyn crate::stream::Receiver<crate::stream::Segment>,
-        lifetime: core::time::Duration,
+        stream: &mut dyn Receiver<Segment>,
+        lifetime: Duration,
         options: Option<SendOptions>,
     ) -> Result<Id> {
-        let service = self.service.upgrade().ok_or(Error::Disconnected)?;
+        let record = self.record.upgrade().ok_or(Error::Disconnected)?;
         let dispatcher = self.dispatcher.upgrade().ok_or(Error::Disconnected)?;
 
         // Registration teardown wakes an in-flight send exactly as on the
         // raw door: the token races every pull, sink-side.
-        let mut stream = crate::stream::CancellableReceiver {
+        let mut stream = CancellableReceiver {
             inner: stream,
-            token: service.cancel.clone(),
+            token: record.cancel.clone(),
         };
         dispatcher
             .originate_streamed(
@@ -243,14 +248,14 @@ impl ApplicationSink for Sink {
 
 impl Drop for Sink {
     fn drop(&mut self) {
-        if let (Some(service), Some(registry), Some(rib)) = (
-            self.service.upgrade(),
+        if let (Some(record), Some(registry), Some(rib)) = (
+            self.record.upgrade(),
             self.registry.upgrade(),
             self.rib.upgrade(),
         ) {
             let tasks = registry.tasks.clone();
             hardy_async::spawn!(tasks, "sink_drop_cleanup", async move {
-                if let Err(e) = registry.unregister(service, &rib).await {
+                if let Err(e) = registry.unregister(record, &rib).await {
                     error!("Failed to unregister service: {e}");
                 }
             });
@@ -258,10 +263,10 @@ impl Drop for Sink {
     }
 }
 
-type ServiceMap = HashMap<ServiceId, Arc<Record>>;
+type ServiceMap = HashMap<ServiceId, Arc<Registration>>;
 
 pub struct ServiceRegistryBuilder {
-    services: Vec<(ServiceId, ServiceImpl)>,
+    services: Vec<(ServiceId, Kind)>,
 }
 
 impl ServiceRegistryBuilder {
@@ -271,7 +276,7 @@ impl ServiceRegistryBuilder {
         }
     }
 
-    pub fn insert(&mut self, service_id: ServiceId, service: ServiceImpl) -> Result<()> {
+    pub fn insert(&mut self, service_id: ServiceId, kind: Kind) -> Result<()> {
         if service_is_admin_endpoint(&service_id) {
             return Err(Error::AdministrativeEndpoint(service_id.to_string()));
         }
@@ -279,7 +284,7 @@ impl ServiceRegistryBuilder {
             return Err(Error::ServiceIdInUse(service_id.to_string()));
         }
         info!("Inserted service: {service_id}");
-        self.services.push((service_id, service));
+        self.services.push((service_id, kind));
         Ok(())
     }
 
@@ -308,7 +313,7 @@ pub struct ServiceRegistry {
     services: Mutex<ServiceMap>,
     // Builder-configured registrations, parked until `start` activates them
     // after storage recovery.
-    pending: Mutex<Vec<(ServiceId, ServiceImpl)>>,
+    pending: Mutex<Vec<(ServiceId, Kind)>>,
     next_dynamic: AtomicU32,
     tasks: TaskPool,
 }
@@ -324,10 +329,10 @@ impl ServiceRegistry {
         dispatcher: &Arc<Dispatcher>,
     ) {
         let pending = core::mem::take(&mut *self.pending.lock());
-        for (service_id, service) in pending {
+        for (service_id, kind) in pending {
             // Validated at build; a failure here is a bug, not a config error.
             if let Err(e) = self
-                .register(&service_id, service, node_ids, rib, dispatcher)
+                .register(&service_id, kind, node_ids, rib, dispatcher)
                 .await
             {
                 error!("Failed to activate configured service {service_id}: {e}");
@@ -346,8 +351,8 @@ impl ServiceRegistry {
             metrics::gauge!("bpa.service.registered").decrement(services.len() as f64);
         }
 
-        for service in services {
-            if let Err(e) = self.unregister_service(service, rib).await {
+        for record in services {
+            if let Err(e) = self.unregister_service(record, rib).await {
                 error!("Failed to unregister service: {e}");
             }
         }
@@ -355,6 +360,7 @@ impl ServiceRegistry {
         self.tasks.shutdown().await;
     }
 
+    /// Registers a whole-bundle service under `service_id`.
     pub async fn register_service(
         self: &Arc<Self>,
         service_id: ServiceId,
@@ -365,7 +371,7 @@ impl ServiceRegistry {
     ) -> Result<Eid> {
         self.register(
             &service_id,
-            ServiceImpl::LowLevel(service),
+            Kind::Bundle(service),
             node_ids,
             rib,
             dispatcher,
@@ -373,17 +379,18 @@ impl ServiceRegistry {
         .await
     }
 
+    /// Registers a payload-only service under `service_id`.
     pub async fn register_application(
         self: &Arc<Self>,
         service_id: ServiceId,
-        application: Arc<dyn Application>,
+        service: Arc<dyn Application>,
         node_ids: &NodeIds,
         rib: &Arc<Rib>,
         dispatcher: &Arc<Dispatcher>,
     ) -> Result<Eid> {
         self.register(
             &service_id,
-            ServiceImpl::Application(application),
+            Kind::Payload(service),
             node_ids,
             rib,
             dispatcher,
@@ -391,7 +398,8 @@ impl ServiceRegistry {
         .await
     }
 
-    /// Register a service with a dynamically assigned IPN service number.
+    /// Registers a whole-bundle service with a dynamically assigned IPN
+    /// service number.
     pub async fn register_dynamic_service(
         self: &Arc<Self>,
         service: Arc<dyn Service>,
@@ -404,16 +412,17 @@ impl ServiceRegistry {
             .await
     }
 
-    /// Register an application with a dynamically assigned IPN service number.
+    /// Registers a payload-only service with a dynamically assigned IPN
+    /// service number.
     pub async fn register_dynamic_application(
         self: &Arc<Self>,
-        application: Arc<dyn Application>,
+        service: Arc<dyn Application>,
         node_ids: &NodeIds,
         rib: &Arc<Rib>,
         dispatcher: &Arc<Dispatcher>,
     ) -> Result<Eid> {
         let service_id = self.allocate_dynamic_id();
-        self.register_application(service_id, application, node_ids, rib, dispatcher)
+        self.register_application(service_id, service, node_ids, rib, dispatcher)
             .await
     }
 
@@ -425,7 +434,7 @@ impl ServiceRegistry {
     async fn register(
         self: &Arc<Self>,
         service_id: &ServiceId,
-        service: ServiceImpl,
+        kind: Kind,
         node_ids: &NodeIds,
         rib: &Arc<Rib>,
         dispatcher: &Arc<Dispatcher>,
@@ -442,7 +451,7 @@ impl ServiceRegistry {
         // channel's creation-time poll recovers any DeliverPending bundles
         // left over from a previous registration under the same EID.
         let (tx, rx) = dispatcher.new_delivery_channel(&eid);
-        let service = Record::new(service, service_id.clone(), eid.clone(), tx);
+        let record = Registration::new(kind, service_id.clone(), eid.clone(), tx);
         {
             let mut services = self.services.lock();
             if services.contains_key(service_id) {
@@ -450,25 +459,25 @@ impl ServiceRegistry {
                 // spawns its storage poller at creation, and dropping the
                 // sender does not close it — an unclosed loser parks that
                 // poller until store shutdown.
-                service.close_queue();
+                record.close_queue();
                 return Err(Error::ServiceIdInUse(service_id.to_string()));
             }
-            services.insert(service_id.clone(), service.clone());
+            services.insert(service_id.clone(), record.clone());
         }
-        dispatcher.start_delivery_queue(service.clone(), rx);
+        dispatcher.start_delivery_queue(record.clone(), rx);
 
-        let _ = rib.add_service(eid.clone(), service.clone()).await;
+        let _ = rib.add_service(eid.clone(), record.clone()).await;
 
         let sink = Sink {
-            service: Arc::downgrade(&service),
+            record: Arc::downgrade(&record),
             eid: eid.clone(),
             registry: Arc::downgrade(self),
             rib: Arc::downgrade(rib),
             dispatcher: Arc::downgrade(dispatcher),
         };
-        match &service.service {
-            ServiceImpl::LowLevel(s) => s.on_register(&eid, Box::new(sink)).await,
-            ServiceImpl::Application(a) => a.on_register(&eid, Box::new(sink)).await,
+        match &record.kind {
+            Kind::Bundle(service) => service.on_register(&eid, Box::new(sink)).await,
+            Kind::Payload(service) => service.on_register(&eid, Box::new(sink)).await,
         }
         // The post-registration poll is spawned, never awaited inline: a
         // sink whose event buffer drains only after registration returns —
@@ -486,31 +495,32 @@ impl ServiceRegistry {
         Ok(eid)
     }
 
-    async fn unregister(&self, service: Arc<Record>, rib: &Arc<Rib>) -> Result<()> {
-        let service = self.services.lock().remove(&service.service_id);
+    async fn unregister(&self, record: Arc<Registration>, rib: &Arc<Rib>) -> Result<()> {
+        let record = self.services.lock().remove(&record.service_id);
 
-        if let Some(service) = service {
+        if let Some(record) = record {
             metrics::gauge!("bpa.service.registered").decrement(1.0);
-            self.unregister_service(service, rib).await?;
+            self.unregister_service(record, rib).await?;
         }
         Ok(())
     }
 
-    async fn unregister_service(&self, service: Arc<Record>, rib: &Arc<Rib>) -> Result<()> {
-        // First: wake every in-flight stream of this registration.
-        service.cancel.cancel();
+    async fn unregister_service(&self, record: Arc<Registration>, rib: &Arc<Rib>) -> Result<()> {
+        // Every in-flight stream of this registration is woken before its record
+        // is removed, so no stream outlives it.
+        record.cancel.cancel();
 
         // Close the delivery queue: the consumer finishes its in-flight
         // delivery and exits; queued bundles are swept to WaitingForService
         // by the RIB removal below.
-        service.close_queue();
+        record.close_queue();
 
-        let eid = service.eid().clone();
-        rib.remove_service(&eid, service.clone()).await;
+        let eid = record.eid().clone();
+        rib.remove_service(&eid, record.clone()).await;
 
-        match &service.service {
-            ServiceImpl::LowLevel(svc) => svc.on_unregister().await,
-            ServiceImpl::Application(app) => app.on_unregister().await,
+        match &record.kind {
+            Kind::Bundle(service) => service.on_unregister().await,
+            Kind::Payload(service) => service.on_unregister().await,
         }
 
         info!("Unregistered service: {eid}");
@@ -525,29 +535,31 @@ mod tests {
     use super::*;
     use crate::bpa::{Bpa, BpaRegistration};
 
-    struct TestApp {
-        sink: Once<Box<dyn ApplicationSink>>,
+    // A minimal payload-only service: registration-shape tests never
+    // exercise delivery.
+    struct PayloadService {
+        sink: Once<Box<dyn service::ApplicationSink>>,
     }
 
-    impl TestApp {
+    impl PayloadService {
         fn new() -> Self {
             Self { sink: Once::new() }
         }
     }
 
     #[async_trait]
-    impl Application for TestApp {
-        async fn on_register(&self, _source: &Eid, sink: Box<dyn ApplicationSink>) {
+    impl Application for PayloadService {
+        async fn on_register(&self, _source: &Eid, sink: Box<dyn service::ApplicationSink>) {
             self.sink.call_once(|| sink);
         }
         async fn on_unregister(&self) {}
         async fn on_deliver(
             &self,
             _bundle_id: &Id,
-            _expiry: time::OffsetDateTime,
+            _expiry: OffsetDateTime,
             _ack_requested: bool,
             _total_len: u64,
-            _stream: &mut dyn crate::stream::Receiver<crate::stream::Segment>,
+            _stream: &mut dyn Receiver<Segment>,
         ) -> Result<()> {
             Ok(())
         }
@@ -557,12 +569,12 @@ mod tests {
             _from: &Eid,
             _kind: StatusNotify,
             _reason: ReasonCode,
-            _timestamp: Option<time::OffsetDateTime>,
+            _timestamp: Option<OffsetDateTime>,
         ) {
         }
     }
 
-    // Registering two applications with the same explicit IPN service number should fail.
+    // Registering two services with the same explicit IPN service number should fail.
     #[tokio::test]
     async fn test_duplicate_reg() {
         let bpa = Bpa::builder().build().await.unwrap();
@@ -570,12 +582,12 @@ mod tests {
 
         let svc_id = ServiceId::Ipn(42);
 
-        let app1 = Arc::new(TestApp::new());
-        let result = bpa.register_application(svc_id.clone(), app1).await;
+        let first = Arc::new(PayloadService::new());
+        let result = bpa.register_application(svc_id.clone(), first).await;
         assert!(result.is_ok(), "First registration should succeed");
 
-        let app2 = Arc::new(TestApp::new());
-        let result = bpa.register_application(svc_id, app2).await;
+        let second = Arc::new(PayloadService::new());
+        let result = bpa.register_application(svc_id, second).await;
         assert!(
             matches!(result, Err(Error::ServiceIdInUse(ref id)) if id == "42"),
             "Duplicate registration should return ServiceIdInUse, got: {result:?}"
@@ -584,7 +596,7 @@ mod tests {
         bpa.shutdown().await;
     }
 
-    // After an application drops its sink (unregisters), the service ID should be freed
+    // After a service drops its sink (unregisters), the service ID should be freed
     // for re-registration.
     #[tokio::test]
     async fn test_cleanup() {
@@ -593,18 +605,21 @@ mod tests {
 
         let svc_id = ServiceId::Ipn(99);
 
-        let app1 = Arc::new(TestApp::new());
-        let result = bpa.register_application(svc_id.clone(), app1.clone()).await;
+        let first = Arc::new(PayloadService::new());
+        let result = bpa
+            .register_application(svc_id.clone(), first.clone())
+            .await;
         assert!(result.is_ok());
 
-        app1.sink
+        first
+            .sink
             .get()
             .expect("Sink should be set")
             .unregister()
             .await;
 
-        let app2 = Arc::new(TestApp::new());
-        let result = bpa.register_application(svc_id, app2).await;
+        let second = Arc::new(PayloadService::new());
+        let result = bpa.register_application(svc_id, second).await;
         assert!(
             result.is_ok(),
             "Re-registration after cleanup should succeed, got: {result:?}"
@@ -613,12 +628,11 @@ mod tests {
         bpa.shutdown().await;
     }
 
-    // A minimal low-level service: registration-shape tests never exercise
-    // delivery.
-    struct TestService;
+    // A minimal whole-bundle service, as above.
+    struct BundleService;
 
     #[async_trait]
-    impl Service for TestService {
+    impl Service for BundleService {
         async fn on_register(&self, _endpoint: &Eid, _sink: Box<dyn ServiceSink>) {}
 
         async fn on_unregister(&self) {}
@@ -626,9 +640,9 @@ mod tests {
         async fn on_deliver(
             &self,
             _bundle_id: &Id,
-            _expiry: time::OffsetDateTime,
+            _expiry: OffsetDateTime,
             _total_len: u64,
-            _stream: &mut dyn crate::stream::Receiver<crate::stream::Segment>,
+            _stream: &mut dyn Receiver<Segment>,
         ) -> Result<()> {
             Ok(())
         }
@@ -639,7 +653,7 @@ mod tests {
             _from: &Eid,
             _kind: StatusNotify,
             _reason: ReasonCode,
-            _timestamp: Option<time::OffsetDateTime>,
+            _timestamp: Option<OffsetDateTime>,
         ) {
         }
     }
@@ -652,16 +666,13 @@ mod tests {
     fn admin_endpoint_service_ids_are_rejected() {
         let mut builder = ServiceRegistryBuilder::new();
         assert!(matches!(
-            builder.insert(
-                ServiceId::Ipn(0),
-                ServiceImpl::LowLevel(Arc::new(TestService)),
-            ),
+            builder.insert(ServiceId::Ipn(0), Kind::Bundle(Arc::new(BundleService)),),
             Err(Error::AdministrativeEndpoint(_))
         ));
         assert!(matches!(
             builder.insert(
                 ServiceId::Dtn("".into()),
-                ServiceImpl::LowLevel(Arc::new(TestService)),
+                Kind::Bundle(Arc::new(BundleService)),
             ),
             Err(Error::AdministrativeEndpoint(_))
         ));
@@ -669,10 +680,7 @@ mod tests {
         // The neighbouring non-zero / non-empty ids remain registrable.
         assert!(
             builder
-                .insert(
-                    ServiceId::Ipn(1),
-                    ServiceImpl::LowLevel(Arc::new(TestService)),
-                )
+                .insert(ServiceId::Ipn(1), Kind::Bundle(Arc::new(BundleService)),)
                 .is_ok()
         );
     }

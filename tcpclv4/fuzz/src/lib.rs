@@ -72,33 +72,33 @@ impl hardy_bpa::bpa::BpaRegistration for MockBpa {
         unimplemented!("not needed for CLA fuzzing")
     }
 
-    async fn register_service(
-        &self,
-        _service_id: hardy_bpv7::eid::Service,
-        _service: Arc<dyn hardy_bpa::services::Service>,
-    ) -> hardy_bpa::services::Result<hardy_bpv7::eid::Eid> {
-        unimplemented!("not needed for CLA fuzzing")
-    }
-
     async fn register_application(
         &self,
         _service_id: hardy_bpv7::eid::Service,
-        _application: Arc<dyn hardy_bpa::services::Application>,
-    ) -> hardy_bpa::services::Result<hardy_bpv7::eid::Eid> {
+        _service: Arc<dyn hardy_bpa::service::Application>,
+    ) -> hardy_bpa::service::Result<hardy_bpv7::eid::Eid> {
         unimplemented!("not needed for CLA fuzzing")
     }
 
-    async fn register_dynamic_service(
+    async fn register_service(
         &self,
-        _service: Arc<dyn hardy_bpa::services::Service>,
-    ) -> hardy_bpa::services::Result<hardy_bpv7::eid::Eid> {
+        _service_id: hardy_bpv7::eid::Service,
+        _service: Arc<dyn hardy_bpa::service::Service>,
+    ) -> hardy_bpa::service::Result<hardy_bpv7::eid::Eid> {
         unimplemented!("not needed for CLA fuzzing")
     }
 
     async fn register_dynamic_application(
         &self,
-        _application: Arc<dyn hardy_bpa::services::Application>,
-    ) -> hardy_bpa::services::Result<hardy_bpv7::eid::Eid> {
+        _service: Arc<dyn hardy_bpa::service::Application>,
+    ) -> hardy_bpa::service::Result<hardy_bpv7::eid::Eid> {
+        unimplemented!("not needed for CLA fuzzing")
+    }
+
+    async fn register_dynamic_service(
+        &self,
+        _service: Arc<dyn hardy_bpa::service::Service>,
+    ) -> hardy_bpa::service::Result<hardy_bpv7::eid::Eid> {
         unimplemented!("not needed for CLA fuzzing")
     }
 }

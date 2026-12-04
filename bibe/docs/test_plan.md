@@ -4,7 +4,7 @@
 | :--- | :--- |
 | **Functional Area** | Bundle-in-Bundle Encapsulation (BIBE) |
 | **Module** | `hardy-bibe` |
-| **Implements** | `hardy_bpa::cla::Cla` (encapsulation) and `hardy_bpa::services::Service` (decapsulation) |
+| **Implements** | `hardy_bpa::cla::Cla` (encapsulation) and `hardy_bpa::service::Service` (decapsulation) |
 | **Standard** | RFC 9171 Section 3.2; [draft-ietf-dtn-bibect](https://datatracker.ietf.org/doc/draft-ietf-dtn-bibect/) |
 | **Requirements Ref** | [REQ-4](../../docs/requirements.md#req-4-alignment-with-on-going-dtn-standardisation), [LLR 4.5.x](../../docs/requirements.md#bundle-in-bundle-encapsulation-45) |
 | **Test Suite ID** | PLAN-BIBE-01 |
