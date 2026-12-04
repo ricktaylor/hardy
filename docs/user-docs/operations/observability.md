@@ -168,7 +168,8 @@ When TCPCLv4 is enabled, embedded in `hardy-bpa-server` or as a standalone `hard
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `tcpclv4.transfers.sent` | counter | | Complete bundles forwarded to peers |
-| `tcpclv4.transfers.received` | counter | | Complete bundles received from peers |
+| `tcpclv4.transfers.received` | counter | | Complete bundles received from peers and accepted by the BPA |
+| `tcpclv4.transfers.dispatch_refused` | counter | | Complete bundles received from peers that the BPA refused; each is answered with an XFER_REFUSE of reason Not Acceptable, so the peer keeps the bundle |
 | `tcpclv4.transfers.refused` | counter | `reason` | Transfers refused by peer (by refuse reason code) |
 | `tcpclv4.segments.sent` | counter | | XFER_SEGMENT messages sent |
 | `tcpclv4.segments.received` | counter | | XFER_SEGMENT messages received |
