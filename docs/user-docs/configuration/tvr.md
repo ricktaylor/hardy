@@ -125,8 +125,7 @@ Each load logs `Contact plan loaded: N added, M removed, K unchanged`. In a buil
 
 ## Metrics
 
-When running with the `otel` feature and an OTLP exporter, the
-following metrics are available:
+When an OTLP collector is configured (the `otel` feature is on by default), the following metrics are available:
 
 | Metric | Type | Description |
 |--------|------|-------------|

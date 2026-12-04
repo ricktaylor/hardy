@@ -7,9 +7,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Changed
+- The `otel` feature is on by default, as it is for `hardy-bpa-server`: the agent exports traces, metrics, and logs over OTLP/gRPC to `OTEL_EXPORTER_OTLP_ENDPOINT`, or to `localhost:4317` when that is unset, and the `metrics` macros record through OTLP instead of being discarded. With no collector listening, export failures are not logged unless an `OTEL_EXPORTER_OTLP_*ENDPOINT` variable is set, and exit waits for the final export to time out. A malformed `OTEL_EXPORTER_OTLP_*` variable is a startup error naming the setting. Build with `--no-default-features` for console logging only.
 - Contact-plan `duration` and `delay` values are parsed with `jiff`, replacing the unmaintained `humantime`. Days and weeks count as 24-hour multiples; months and years, which have no fixed length, are refused.
 - A watched contact plan that is deleted keeps the current contacts. A deletion used to withdraw every contact, and so did a file absent for longer than the watcher's debounce. To withdraw them, leave the plan with no contacts: empty, blank, or with every line commented out. A plan missing at startup is logged as a warning, not an error.
 - A reload that withdraws every contact because the plan contains none logs a warning naming the file.
+- Logging is set up by `hardy-otel` in every build: `log-level` is parsed by its `LogLevel`, and the console-only subscriber used without the `otel` feature is its `init`. Configuration files are unchanged. A refused `log-level` is reported as `invalid log level '<value>'` followed by the accepted values, and a serialized `log-level` is the lowercase name (`info` where it was `INFO`).
 
 ### Fixed
 - A watched contact plan that fails to read or parse on reload keeps the current contacts. Previously the error became an empty plan, so one bad edit withdrew every contact.

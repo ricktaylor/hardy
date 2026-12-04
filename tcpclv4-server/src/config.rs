@@ -1,30 +1,8 @@
 use std::{env, path::PathBuf};
 
+use hardy_otel::LogLevel;
 use hardy_tcpclv4::config::Config as ClaConfig;
 use serde::{Deserialize, Serialize};
-use tracing::Level;
-
-mod log_level_serde {
-    use std::str::FromStr;
-
-    use serde::{Deserialize, Deserializer, Serializer};
-    use tracing::Level;
-
-    pub fn serialize<S>(level: &Level, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(level.as_str())
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Level, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        Level::from_str(&s).map_err(serde::de::Error::custom)
-    }
-}
 
 fn default_config_dir() -> PathBuf {
     #[cfg(unix)]
@@ -45,10 +23,6 @@ fn default_config_path() -> PathBuf {
     default_config_dir().join("tcpclv4")
 }
 
-fn default_log_level() -> Level {
-    Level::INFO
-}
-
 fn default_bpa_address() -> String {
     "http://[::1]:50051".to_string()
 }
@@ -64,9 +38,9 @@ fn default_cla_name() -> String {
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
-    /// Defaults to `INFO`.
-    #[serde(default = "default_log_level", with = "log_level_serde")]
-    pub log_level: Level,
+    /// Defaults to `info`.
+    #[serde(default)]
+    pub log_level: LogLevel,
 
     /// Defaults to `http://[::1]:50051`.
     #[serde(default = "default_bpa_address")]
@@ -141,6 +115,7 @@ mod tests {
         tls::{ClientAuth, Error as TlsError},
     };
     use serial_test::serial;
+    use tracing::Level;
 
     use super::*;
     use crate::server::Tcpclv4Server;
@@ -182,7 +157,7 @@ mod tests {
         let config = write_and_load("empty.toml", "");
         assert_eq!(config.bpa_address, "http://[::1]:50051");
         assert_eq!(config.cla_name, env!("CARGO_PKG_NAME"));
-        assert_eq!(config.log_level, Level::INFO);
+        assert_eq!(config.log_level.get(), Level::INFO);
         assert!(
             config.cla.listeners.is_none(),
             "absent maps to the registered default listener"
@@ -213,7 +188,7 @@ keepalive-interval = 30
         );
         assert_eq!(config.bpa_address, "http://10.0.0.1:50051");
         assert_eq!(config.cla_name, "test-cla");
-        assert_eq!(config.log_level, Level::DEBUG);
+        assert_eq!(config.log_level.get(), Level::DEBUG);
         assert_eq!(
             config.cla.listeners.unwrap(),
             vec![SocketAddr::from(([0, 0, 0, 0], 9999))]
@@ -240,7 +215,7 @@ cla:
         );
         assert_eq!(config.bpa_address, "http://10.0.0.2:50051");
         assert_eq!(config.cla_name, "yaml-cla");
-        assert_eq!(config.log_level, Level::WARN);
+        assert_eq!(config.log_level.get(), Level::WARN);
         assert_eq!(config.cla.segment_mru, Some(NonZeroU64::new(4096).unwrap()));
     }
 
@@ -257,7 +232,7 @@ cla:
         );
         assert_eq!(config.bpa_address, "http://10.0.0.3:50051");
         assert_eq!(config.cla_name, "json-cla");
-        assert_eq!(config.log_level, Level::ERROR);
+        assert_eq!(config.log_level.get(), Level::ERROR);
     }
 
     #[test]
@@ -291,7 +266,7 @@ log-level = "warn"
             "non-overridden value should come from file"
         );
         assert_eq!(
-            config.log_level,
+            config.log_level.get(),
             Level::ERROR,
             "env var should override log level"
         );
@@ -324,7 +299,7 @@ log-level = "warn"
         let result = Config::load(None);
 
         let config = result.expect("the loader's own env var must not be a schema error");
-        assert_eq!(config.log_level, Level::WARN);
+        assert_eq!(config.log_level.get(), Level::WARN);
     }
 
     #[test]
