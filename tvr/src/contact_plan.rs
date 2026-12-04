@@ -190,7 +190,9 @@ mod tests {
 
     #[async_trait]
     impl RoutingSink for RecordingSink {
-        async fn unregister(&self) {}
+        async fn unregister(&self) {
+            unimplemented!()
+        }
 
         async fn add_route(
             &self,
@@ -245,10 +247,9 @@ mod tests {
     }
 
     impl Fixture {
-        fn with_plan(contents: &str) -> Self {
+        fn without_plan() -> Self {
             let dir = tempdir().unwrap();
             let path = dir.path().join("contact_plan");
-            fs::write(&path, contents).unwrap();
 
             let sink = Arc::new(RecordingSink::default());
             let tasks = TaskPool::new();
@@ -262,6 +263,12 @@ mod tests {
                 scheduler,
                 tasks,
             }
+        }
+
+        fn with_plan(contents: &str) -> Self {
+            let fixture = Self::without_plan();
+            fs::write(&fixture.path, contents).unwrap();
+            fixture
         }
 
         async fn installed() -> Self {
@@ -355,8 +362,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_plan_at_startup_installs_nothing() {
-        let fixture = Fixture::with_plan("");
-        fs::remove_file(&fixture.path).unwrap();
+        let fixture = Fixture::without_plan();
 
         assert!(matches!(
             fixture.reload().await,

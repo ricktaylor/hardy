@@ -263,7 +263,9 @@ mod tests {
 
     #[hardy_async::async_trait]
     impl RoutingSink for RecordingSink {
-        async fn unregister(&self) {}
+        async fn unregister(&self) {
+            unimplemented!()
+        }
 
         async fn add_route(
             &self,
@@ -327,16 +329,21 @@ mod tests {
     }
 
     impl Fixture {
-        fn with_file(contents: &str) -> Self {
+        fn without_file() -> Self {
             let dir = tempdir().unwrap();
             let path = dir.path().join("static_routes");
-            fs::write(&path, contents).unwrap();
             Self {
                 _dir: dir,
                 path,
                 sink: RecordingSink::default(),
                 routes: Mutex::new(Vec::new()),
             }
+        }
+
+        fn with_file(contents: &str) -> Self {
+            let fixture = Self::without_file();
+            fs::write(&fixture.path, contents).unwrap();
+            fixture
         }
 
         async fn installed() -> Self {
@@ -349,16 +356,16 @@ mod tests {
             reload_routes(&self.path, PRIORITY, &self.sink, &self.routes).await
         }
 
-        fn calls(&self) -> Vec<Call> {
+        fn take_calls(&self) -> Vec<Call> {
             self.sink.calls.lock().unwrap().drain(..).collect()
         }
 
         // Restores the original file and reloads it: a route still tracked as
         // installed is not added again.
-        async fn restore(self) -> Vec<Call> {
+        async fn restore(&self) -> Vec<Call> {
             fs::write(&self.path, ROUTES).unwrap();
             self.reload().await.unwrap();
-            self.calls()
+            self.take_calls()
         }
     }
 
@@ -418,15 +425,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_routes_file_at_startup_installs_nothing() {
-        let fixture = Fixture::with_file("");
-        fs::remove_file(&fixture.path).unwrap();
+        let fixture = Fixture::without_file();
 
         assert!(matches!(
             fixture.reload().await,
             Err(LoadError::NotFound { .. })
         ));
 
-        assert_eq!(fixture.calls(), vec![]);
+        assert_eq!(fixture.take_calls(), vec![]);
         assert!(fixture.routes.into_inner().unwrap().is_empty());
     }
 
@@ -439,7 +445,7 @@ mod tests {
             Err(LoadError::Parse { .. })
         ));
 
-        assert_eq!(fixture.calls(), vec![]);
+        assert_eq!(fixture.take_calls(), vec![]);
         assert!(fixture.routes.into_inner().unwrap().is_empty());
     }
 
@@ -470,7 +476,7 @@ mod tests {
 
         fixture.reload().await.unwrap();
 
-        assert_eq!(fixture.calls(), vec![add_at(3)]);
+        assert_eq!(fixture.take_calls(), vec![add_at(3)]);
     }
 
     #[tokio::test]
@@ -482,7 +488,7 @@ mod tests {
 
         fixture.reload().await.unwrap();
 
-        assert_eq!(fixture.calls(), vec![add(), add()]);
+        assert_eq!(fixture.take_calls(), vec![add(), add()]);
     }
 
     #[tokio::test]
@@ -495,6 +501,6 @@ mod tests {
 
         fixture.reload().await.unwrap();
 
-        assert_eq!(fixture.calls(), vec![add(), remove(), remove()]);
+        assert_eq!(fixture.take_calls(), vec![add(), remove(), remove()]);
     }
 }

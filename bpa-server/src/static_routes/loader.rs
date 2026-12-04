@@ -350,19 +350,19 @@ mod test {
 
     #[test]
     fn comments() {
-        parse_ok("#");
-        parse_ok("#\n");
-        parse_ok("#      ");
-        parse_ok("#      \n");
+        assert_eq!(parse_ok("#"), vec![]);
+        assert_eq!(parse_ok("#\n"), vec![]);
+        assert_eq!(parse_ok("#      "), vec![]);
+        assert_eq!(parse_ok("#      \n"), vec![]);
     }
 
     #[test]
     fn blank_lines() {
-        parse_ok("");
-        parse_ok("\n");
-        parse_ok("      ");
-        parse_ok("      \n");
-        parse_ok("   \n   \n   ");
+        assert_eq!(parse_ok(""), vec![]);
+        assert_eq!(parse_ok("\n"), vec![]);
+        assert_eq!(parse_ok("      "), vec![]);
+        assert_eq!(parse_ok("      \n"), vec![]);
+        assert_eq!(parse_ok("   \n   \n   "), vec![]);
     }
 
     #[test]
