@@ -39,7 +39,7 @@ All providers use OTLP export over gRPC (via tonic) to a collector at `localhost
 
 Rather than requiring applications to configure each provider separately, `init()` sets up all three signal types with sensible defaults. It returns an `OtelGuard` that the caller must keep alive; dropping the guard triggers provider shutdown with proper flushing.
 
-This trades flexibility for simplicity - most Hardy applications need identical telemetry configuration. The `level` parameter sets the default log level, which can be overridden at runtime via the `RUST_LOG` environment variable (e.g. `RUST_LOG=debug` or `RUST_LOG=hardy_bpa=trace`).
+This trades flexibility for simplicity - most Hardy applications need identical telemetry configuration. The `level` parameter sets the default log level. A `RUST_LOG` environment variable that holds at least one valid directive replaces it rather than adding to it, because `EnvFilter` applies its default directive only when it parses none: `RUST_LOG=debug` raises the level to `debug`, `RUST_LOG=hardy_bpa=trace` logs only `hardy_bpa`, and `RUST_LOG=info,hardy_bpa=trace` keeps the other targets at `info`.
 
 ### tracing as the Instrumentation Framework
 
