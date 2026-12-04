@@ -20,7 +20,7 @@ const DEFAULT_PRIORITY: u32 = 100;
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(super) struct StaticRoute {
     pub(super) pattern: EidPattern,
-    pub(super) priority: Option<u32>,
+    pub(super) priority: u32,
     pub(super) action: RouteAction,
 }
 
@@ -97,10 +97,9 @@ async fn reload_routes(
     routes: &Mutex<Vec<StaticRoute>>,
     load: Load,
 ) {
-    let Some(new_routes) = load_routes(routes_file, load).await else {
+    let Some(new_routes) = load_routes(routes_file, priority, load).await else {
         return;
     };
-    let new_routes = with_resolved_priority(new_routes, priority);
 
     let (to_remove, to_add, len) = {
         let routes = routes.lock().unwrap();
@@ -136,8 +135,8 @@ async fn reload_routes(
     routes.extend(additions);
 }
 
-async fn load_routes(routes_file: &Path, load: Load) -> Option<Vec<StaticRoute>> {
-    match (loader::load_routes(routes_file).await, load) {
+async fn load_routes(routes_file: &Path, priority: u32, load: Load) -> Option<Vec<StaticRoute>> {
+    match (loader::load_routes(routes_file, priority).await, load) {
         (Ok(routes), _) => Some(routes),
         (Err(e @ LoadError::NotFound(_)), Load::Startup) => {
             warn!("No static routes installed: {e}");
@@ -160,19 +159,6 @@ async fn load_routes(routes_file: &Path, load: Load) -> Option<Vec<StaticRoute>>
     }
 }
 
-/// Resolves each route's priority against the agent's default as the file is
-/// loaded, so a route that names the default and one that leaves it out
-/// compare equal, and an edit from one to the other changes nothing.
-fn with_resolved_priority(routes: Vec<StaticRoute>, priority: u32) -> Vec<StaticRoute> {
-    routes
-        .into_iter()
-        .map(|r| StaticRoute {
-            priority: Some(r.priority.unwrap_or(priority)),
-            ..r
-        })
-        .collect()
-}
-
 /// Returns the routes the RIB withdrew.
 ///
 /// A route whose withdrawal fails stays tracked, so the next reload tries it
@@ -180,8 +166,7 @@ fn with_resolved_priority(routes: Vec<StaticRoute>, priority: u32) -> Vec<Static
 async fn withdraw_routes(sink: &dyn RoutingSink, routes: &[StaticRoute]) -> Vec<StaticRoute> {
     let mut removals = Vec::new();
     for r in routes {
-        let priority = r.priority.expect("priorities are resolved at load");
-        match sink.remove_route(&r.pattern, &r.action, priority).await {
+        match sink.remove_route(&r.pattern, &r.action, r.priority).await {
             Ok(_) => removals.push(r.clone()),
             Err(e) => warn!(
                 "Failed to withdraw static route {} => {}: {e}",
@@ -199,9 +184,8 @@ async fn withdraw_routes(sink: &dyn RoutingSink, routes: &[StaticRoute]) -> Vec<
 async fn install_routes(sink: &dyn RoutingSink, routes: Vec<StaticRoute>) -> Vec<StaticRoute> {
     let mut additions = Vec::new();
     for r in routes {
-        let priority = r.priority.expect("priorities are resolved at load");
         match sink
-            .add_route(r.pattern.clone(), r.action.clone(), priority)
+            .add_route(r.pattern.clone(), r.action.clone(), r.priority)
             .await
         {
             Ok(_) => additions.push(r),

@@ -104,7 +104,7 @@ fn priority<'a>() -> impl Parser<'a, &'a str, u32, Extra<'a>> {
         .labelled("priority")
 }
 
-fn route<'a>() -> impl Parser<'a, &'a str, StaticRoute, Extra<'a>> {
+fn route<'a>(default_priority: u32) -> impl Parser<'a, &'a str, StaticRoute, Extra<'a>> {
     pattern()
         .then(
             text::inline_whitespace()
@@ -118,29 +118,29 @@ fn route<'a>() -> impl Parser<'a, &'a str, StaticRoute, Extra<'a>> {
                 .ignore_then(priority())
                 .or_not(),
         )
-        .map(|((pattern, action), priority)| StaticRoute {
+        .map(move |((pattern, action), priority)| StaticRoute {
             pattern,
             action,
-            priority,
+            priority: priority.unwrap_or(default_priority),
         })
         .labelled("route")
 }
 
-fn line<'a>() -> impl Parser<'a, &'a str, Option<StaticRoute>, Extra<'a>> {
+fn line<'a>(default_priority: u32) -> impl Parser<'a, &'a str, Option<StaticRoute>, Extra<'a>> {
     text::inline_whitespace()
         .ignore_then(choice((
             just('#')
                 .then(any().and_is(text::newline().not()).repeated())
                 .ignored()
                 .to(None),
-            route().map(Some),
+            route(default_priority).map(Some),
             empty().to(None),
         )))
         .then_ignore(text::inline_whitespace())
 }
 
-fn routes<'a>() -> impl Parser<'a, &'a str, Vec<StaticRoute>, Extra<'a>> {
-    line()
+fn routes<'a>(default_priority: u32) -> impl Parser<'a, &'a str, Vec<StaticRoute>, Extra<'a>> {
+    line(default_priority)
         .separated_by(text::newline())
         .allow_trailing()
         .collect::<Vec<_>>()
@@ -204,10 +204,14 @@ pub enum LoadError {
     Parse { path: PathBuf, errors: String },
 }
 
-/// Reads and parses the routes file.
+/// Reads and parses the routes file, giving a route that names no priority
+/// `default_priority`.
 ///
 /// What a missing or bad file means is the caller's to decide.
-pub async fn load_routes(routes_file: &Path) -> Result<Vec<StaticRoute>, LoadError> {
+pub async fn load_routes(
+    routes_file: &Path,
+    default_priority: u32,
+) -> Result<Vec<StaticRoute>, LoadError> {
     let input = read_to_string(routes_file)
         .await
         .map_err(|error| match error.kind() {
@@ -217,7 +221,7 @@ pub async fn load_routes(routes_file: &Path) -> Result<Vec<StaticRoute>, LoadErr
                 error,
             },
         })?;
-    routes()
+    routes(default_priority)
         .parse(&input)
         .into_result()
         .map_err(|errors| LoadError::Parse {
@@ -234,8 +238,12 @@ pub async fn load_routes(routes_file: &Path) -> Result<Vec<StaticRoute>, LoadErr
 mod test {
     use super::*;
 
+    // Not the agent's built-in default, so a test can tell that a route which
+    // names no priority took this one.
+    const DEFAULT_PRIORITY: u32 = 7;
+
     fn parse_ok(input: &str) -> Vec<StaticRoute> {
-        routes()
+        routes(DEFAULT_PRIORITY)
             .parse(input)
             .into_result()
             .unwrap_or_else(|errors| {
@@ -248,7 +256,7 @@ mod test {
 
     fn parse_err(input: &str) {
         assert!(
-            routes().parse(input).into_result().is_err(),
+            routes(DEFAULT_PRIORITY).parse(input).into_result().is_err(),
             "Parsing '{input}' should have failed"
         );
     }
@@ -258,7 +266,7 @@ mod test {
         let routes = parse_ok("ipn:*.*.* via ipn:0.1.0");
         assert_eq!(routes.len(), 1);
         assert!(matches!(routes[0].action, RouteAction::Via(_)));
-        assert_eq!(routes[0].priority, None);
+        assert_eq!(routes[0].priority, DEFAULT_PRIORITY);
     }
 
     #[test]
@@ -266,7 +274,7 @@ mod test {
         let routes = parse_ok("dtn://**/** reflect priority 1200");
         assert_eq!(routes.len(), 1);
         assert!(matches!(routes[0].action, RouteAction::Reflect));
-        assert_eq!(routes[0].priority, Some(1200));
+        assert_eq!(routes[0].priority, 1200);
     }
 
     #[test]
@@ -288,7 +296,7 @@ mod test {
         let routes = parse_ok("ipn:99.*.* drop priority 5");
         assert_eq!(routes.len(), 1);
         assert!(matches!(routes[0].action, RouteAction::Drop(None)));
-        assert_eq!(routes[0].priority, Some(5));
+        assert_eq!(routes[0].priority, 5);
     }
 
     #[test]
@@ -296,7 +304,7 @@ mod test {
         let routes = parse_ok("ipn:99.*.* drop 3 priority 5");
         assert_eq!(routes.len(), 1);
         assert!(matches!(routes[0].action, RouteAction::Drop(Some(_))));
-        assert_eq!(routes[0].priority, Some(5));
+        assert_eq!(routes[0].priority, 5);
     }
 
     #[test]
@@ -304,7 +312,7 @@ mod test {
         let routes = parse_ok("ipn:*.*.* via ipn:0.1.0 priority 42");
         assert_eq!(routes.len(), 1);
         assert!(matches!(routes[0].action, RouteAction::Via(_)));
-        assert_eq!(routes[0].priority, Some(42));
+        assert_eq!(routes[0].priority, 42);
     }
 
     #[test]
@@ -320,7 +328,7 @@ mod test {
         assert!(matches!(routes[0].action, RouteAction::Reflect));
 
         let routes = parse_ok("ipn:*.*.* via ipn:0.1.0 PRIORITY 42");
-        assert_eq!(routes[0].priority, Some(42));
+        assert_eq!(routes[0].priority, 42);
 
         // Mixed case
         let routes = parse_ok("ipn:*.*.* Via ipn:0.1.0");
@@ -328,7 +336,7 @@ mod test {
 
         let routes = parse_ok("ipn:99.*.* Drop 3 Priority 5");
         assert!(matches!(routes[0].action, RouteAction::Drop(Some(_))));
-        assert_eq!(routes[0].priority, Some(5));
+        assert_eq!(routes[0].priority, 5);
     }
 
     #[test]
@@ -373,7 +381,7 @@ mod test {
     #[test]
     fn error_messages_are_useful() {
         let input = "ipn:*.*.* Broken";
-        let result = routes().parse(input).into_result();
+        let result = routes(DEFAULT_PRIORITY).parse(input).into_result();
         let errors = result.unwrap_err();
         let formatted = format_error(input, &errors[0]);
 
@@ -395,7 +403,7 @@ mod test {
     #[test]
     fn multiline_error_shows_correct_line() {
         let input = "ipn:*.*.* via ipn:0.1.0\nBroken line here\nipn:2.*.* drop";
-        let result = routes().parse(input).into_result();
+        let result = routes(DEFAULT_PRIORITY).parse(input).into_result();
         let errors = result.unwrap_err();
         let formatted = format_error(input, &errors[0]);
 
