@@ -26,35 +26,22 @@ pub enum Operation {
 
 /// Arguments passed to a BIB verification operation.
 pub struct OperationArgs<'a> {
-    /// The EID of the security source that created this BIB.
     pub bpsec_source: &'a eid::Eid,
     /// The block number of the block being verified.
     pub target: u64,
     /// The block number of the BIB itself.
     pub source: u64,
-    /// A view of the bundle's blocks for accessing related data during verification.
+    /// The bundle's blocks, for the AAD lookups.
     pub blocks: &'a dyn Reader<'a>,
 }
 
-/// Incremental verifier for one BIB operation. Context-dispatching wrapper
-/// over the per-context verifiers; the single verification engine — the
-/// all-in-one [`Operation::verify`] is a thin resident-target wrapper over
-/// it, and the streaming ingress drain feeds it a non-resident payload
-/// target segment by segment.
+/// An incremental verifier for one BIB operation.
 ///
-/// Owns everything it needs, so it is `Send` and may cross `await` points
-/// and task boundaries. That includes keyed state: the HMAC-SHA2 verifier
-/// holds the MAC state derived from the key (see the per-context verifier
-/// docs for what is copied and what is zeroized).
+/// [`Operation::verify`] is the resident-target wrapper over it, and the
+/// streaming ingress drain feeds it the payload segment by segment.
 ///
-/// Contract for future security contexts: a verifier carries the *minimum
-/// derived state* across the drain — a running digest, never a raw key
-/// larger than the digest state. Resolve key material from the
-/// [`KeySource`](super::key::KeySource) inside `begin_verify`'s sync scope;
-/// a context that instead needs the key at settle (a hash-then-verify
-/// signature scheme, say) should extend [`finish`](Self::finish) to take a
-/// `KeySource` — the settle site is sync and can re-resolve — rather than
-/// store the key in the verifier.
+/// It owns its state, so it is `Send`. A context carries only the derived
+/// state, never a raw key, and resolves key material inside `begin_verify`.
 #[allow(clippy::upper_case_acronyms)]
 #[allow(non_camel_case_types)]
 #[must_use = "an unfinished verifier is an unchecked integrity statement — call finish()"]
@@ -65,23 +52,19 @@ pub enum Verifier {
 }
 
 impl Verifier {
-    /// Absorb the next run of the target's block-type-specific data.
+    /// Absorbs the next run of the target's block-type-specific data.
     #[cfg_attr(not(feature = "rfc9173"), allow(unused_variables))]
     pub fn update(&mut self, bytes: &[u8]) {
-        // Match on the place (`*self`), not the reference: with no security
-        // context compiled in the enum is empty, and an empty enum's place
-        // needs no arms, where a reference to it still needs one.
+        // Matched by place: with no context compiled in, the empty enum's
+        // place needs no arms, where a reference still would.
         match *self {
             #[cfg(feature = "rfc9173")]
             Self::HMAC_SHA2(ref mut v) => v.update(bytes),
         }
     }
 
-    /// Settle the operation once every byte has been absorbed. Fails with
-    /// [`Error::IntegrityCheckFailed`] on tag mismatch.
+    /// Fails with [`Error::IntegrityCheckFailed`] on a tag mismatch.
     pub fn finish(self) -> Result<(), Error> {
-        // By-value match: with no security context compiled in the enum is
-        // empty, so the match is exhaustive with no arms.
         match self {
             #[cfg(feature = "rfc9173")]
             Self::HMAC_SHA2(v) => v.finish(),
@@ -90,15 +73,11 @@ impl Verifier {
 }
 
 impl Operation {
-    /// Returns `true` if this operation uses an unrecognised security context.
     pub fn is_unsupported(&self) -> bool {
         self.unsupported_error().is_some()
     }
 
-    /// The error describing why this operation is unsupported:
-    /// [`Error::UnrecognisedContext`] for an unrecognised security context
-    /// id, [`Error::UnsupportedOperation`] for a recognised context with
-    /// unrecognised parameters. `None` when the operation is supported.
+    /// The reason this operation is unsupported, or `None` when it is.
     pub fn unsupported_error(&self) -> Option<Error> {
         match self {
             #[cfg(feature = "rfc9173")]
@@ -109,14 +88,10 @@ impl Operation {
         }
     }
 
-    /// Returns `true` if this operation's input includes the primary block
-    /// through its scope, so any change to the primary block's bytes
-    /// invalidates it, as under RFC 9173's default scope. An unrecognised
-    /// context's parameters cannot be read, so it is taken to include the
-    /// primary.
+    /// Returns `true` if a change to the primary block's bytes invalidates this
+    /// operation, as under RFC 9173's default scope.
     ///
-    /// The answer is about the primary as part of another target's input:
-    /// an operation whose target is the primary block covers it regardless.
+    /// An unrecognised context counts as including it.
     pub fn scope_includes_primary(&self) -> bool {
         match self {
             #[cfg(feature = "rfc9173")]
@@ -125,17 +100,10 @@ impl Operation {
         }
     }
 
-    /// Begin incremental verification of this operation: the returned
-    /// [`Verifier`] absorbs the target's data streamed through
-    /// [`Verifier::update`] (the ingress drain); a resident target takes the
-    /// all-in-one [`verify`](Self::verify) instead. Applies the RFC 9172
-    /// Section 3.8 CRC-presence rule; [`Error::NoKey`] is the caller's
-    /// policy skip.
+    /// For a target streamed through [`Verifier::update`].
     ///
-    /// Crate-internal: its one caller,
-    /// [`begin_payload_verification`](crate::checks::begin_payload_verification),
-    /// targets the payload. The streamed IPPT frames the target's raw data,
-    /// which is wrong for a primary-block target's canonical form.
+    /// Crate-internal, as the streamed IPPT frames raw data, which is wrong for
+    /// the primary block.
     #[cfg_attr(not(feature = "rfc9173"), allow(unused_variables))]
     pub(crate) fn begin_verify<K>(
         &self,
@@ -145,8 +113,7 @@ impl Operation {
     where
         K: key::KeySource + ?Sized,
     {
-        // RFC 9172 Section 3.8: CRC must be removed for targets "other than
-        // the bundle's primary block". The primary block (block 0) is exempt.
+        // RFC 9172 §3.8 removes the CRC from every target but the primary.
         if args.target != 0
             && let Some(target_block) = args.blocks.block_header(args.target)
             && !matches!(target_block.crc_type, crc::CrcType::None)
@@ -161,18 +128,15 @@ impl Operation {
         }
     }
 
-    /// Verifies the integrity of a fully-resident target block. The
-    /// all-in-one counterpart to the crate's streaming `begin_verify`;
-    /// both share the per-context IPPT/MAC primitives. Applies the RFC 9172
-    /// Section 3.8 CRC-presence rule; [`Error::NoKey`] is the caller's
-    /// policy skip.
+    /// Requires a resident target.
+    ///
+    /// [`Error::NoKey`] is the caller's policy skip.
     #[cfg_attr(not(feature = "rfc9173"), allow(unused_variables))]
     pub fn verify<K>(&self, key_source: &K, args: OperationArgs) -> Result<(), Error>
     where
         K: key::KeySource + ?Sized,
     {
-        // RFC 9172 Section 3.8: CRC must be removed for targets "other than
-        // the bundle's primary block". The primary block (block 0) is exempt.
+        // RFC 9172 §3.8 removes the CRC from every target but the primary.
         if args.target != 0
             && let Some(target_block) = args.blocks.block_header(args.target)
             && !matches!(target_block.crc_type, crc::CrcType::None)
@@ -204,22 +168,17 @@ impl Operation {
     }
 }
 
-/// A set of BIB operations sharing a common security source.
+/// The BIB operations sharing a security source.
 ///
-/// Fields are crate-private: an `OperationSet` is only ever produced by the
-/// parser or by `Signer`, both of which guarantee it is non-empty (`to_cbor`
-/// relies on that invariant). External code builds BIBs via `Signer` and reads
-/// via the [`source`](Self::source)/[`operations`](Self::operations) accessors.
+/// Never empty, which `to_cbor` relies on, so only the parser and `Signer`
+/// build one.
 #[derive(Debug)]
 pub struct OperationSet {
-    // The EID of the security source.
     pub(crate) source: eid::Eid,
-    // Operations keyed by target block number.
     pub(crate) operations: HashMap<u64, Operation>,
 }
 
 impl OperationSet {
-    /// The EID of the security source.
     #[inline]
     pub fn source(&self) -> &eid::Eid {
         &self.source
@@ -231,46 +190,31 @@ impl OperationSet {
         &self.operations
     }
 
-    /// Returns `true` if any operation in this set uses an unrecognised context.
     pub fn is_unsupported(&self) -> bool {
         self.operations.values().any(|op| op.is_unsupported())
     }
 
-    /// The error describing why this set is unsupported (the first
-    /// unsupported operation's [`Operation::unsupported_error`]), or `None`
-    /// when every operation is supported.
+    /// The first unsupported operation's [`Operation::unsupported_error`], or
+    /// `None`.
     pub fn unsupported_error(&self) -> Option<Error> {
         self.operations
             .values()
             .find_map(|op| op.unsupported_error())
     }
 
-    /// Per-OperationSet structural validation of this BIB against the
-    /// bundle's blocks: every target must exist (RFC 9172 §3.6) and not be
-    /// a security block (§3.9, mirrored to also reject targeting a BIB),
-    /// no target may already be covered by a different BIB (§2.6), and a
-    /// target that is BCB-encrypted requires this BIB to be BCB-encrypted
-    /// too (§3.9). Pure inspection — stamps no coverage; the caller stamps
-    /// after a successful return.
+    /// Checks this BIB against the bundle's blocks: every target exists (RFC
+    /// 9172 §3.6) and is not a security block (§3.9), none is under another BIB
+    /// (§2.6), and a BCB-encrypted target needs this BIB encrypted too (§3.9).
     ///
-    /// §3.8 (a BCB targeting a BIB must share a target with it) is not
-    /// checked here — it fires only for BCB-encrypted BIBs whose
-    /// OperationSet can't be decoded without keys. Shared by the
-    /// structural parser ([`crate::parse`]) and the keyed
-    /// [`crate::checks::verify`] pass as the single source of truth for
-    /// the per-OperationSet BIB rules.
+    /// Inspection only: the caller stamps coverage on success.
     ///
     /// # Panics
     ///
-    /// Panics if `bib_block_number` is not in `blocks`. The caller looked
-    /// the BIB up in `blocks` to obtain this OperationSet; passing a
-    /// different block set is a caller error, not a recoverable state.
+    /// Panics if `bib_block_number` is not in `blocks`.
     pub fn check<'a, B>(&self, bib_block_number: u64, blocks: &'a B) -> Result<(), Error>
     where
         B: Reader<'a> + ?Sized,
     {
-        // Whether this BIB is itself protected by a BCB — used by the §3.9
-        // check on each target.
         let bib_bcb = blocks
             .block_header(bib_block_number)
             .expect("OperationSet::check called with a bib_block_number not in the block set")
@@ -301,21 +245,17 @@ impl ToCbor for OperationSet {
     type Result = ();
 
     fn to_cbor(&self, encoder: &mut Encoder) -> Self::Result {
-        // Ensure we process operations in the same order
+        // Unzipped in one pass, so the targets and the results keep one order.
         let (targets, operations): (SmallVec<[&u64; 4]>, SmallVec<[&Operation; 4]>) =
             self.operations.iter().unzip();
 
-        // Targets
         encoder.emit(targets.as_slice());
 
-        // Context
         operations
             .first()
-            // SAFETY: An OperationSet is non-empty by construction
             .expect("OperationSet must contain at least one operation")
             .emit_context(encoder, &self.source);
 
-        // Results
         encoder.emit_array(Some(operations.len()), |a| {
             for op in operations {
                 op.emit_result(a);
@@ -328,12 +268,10 @@ impl FromCbor for OperationSet {
     type Error = Error;
 
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
-        // ASB parsing is strict-canonical (errors on non-shortest, indefinite,
-        // or tagged content) and likewise the rfc9173 context parsers below,
-        // so any value returned here is canonical by construction.
+        // The ASB and context parsers are strict-canonical, so the value is
+        // canonical by construction.
         let (asb, len) = parse::<(parse::AbstractSyntaxBlock, usize)>(data)?;
 
-        // Unpack into strong types
         #[allow(unreachable_patterns)]
         match asb.context {
             #[cfg(feature = "rfc9173")]

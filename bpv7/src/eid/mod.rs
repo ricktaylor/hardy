@@ -12,7 +12,7 @@ use hardy_cbor::{
     encode::{Encoder, Raw, ToCbor},
 };
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_encode};
-// Encode set matching RFC 3986 unreserved characters (keeps alphanumerics, -, _, ., ~)
+/// RFC 3986's unreserved characters are kept.
 const URI_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
@@ -22,15 +22,14 @@ const URI_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
 mod error;
 mod parse;
 
-pub use error::Error;
+pub use self::error::Error;
 
-/// A fully qualified node number in the `ipn` EID scheme (RFC 9171 Section 4.2.5.1.2).
+/// A fully qualified node number in the `ipn` scheme (RFC 9171 §4.2.5.1.2).
 ///
-/// Encoded as `ipn:<allocator_id>.<node_number>.<service_number>`, where
-/// a zero `allocator_id` is omitted from the display form.
+/// A zero `allocator_id` is omitted from the display form.
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct IpnNodeId {
-    /// The allocator identifier. Zero indicates the default allocator.
+    /// The allocator identifier, zero being the default allocator.
     pub allocator_id: u32,
     /// The node number within the allocator's namespace.
     pub node_number: u32,
@@ -61,9 +60,8 @@ impl fmt::Display for IpnNodeId {
     }
 }
 
-/// A node identifier in the `dtn` EID scheme (RFC 9171 Section 4.2.5.1.3).
-///
-/// Displayed as `dtn://<node_name>/`.
+/// A node identifier in the `dtn` scheme (RFC 9171 §4.2.5.1.3), displayed as
+/// `dtn://<node_name>/`.
 #[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DtnNodeId {
     /// The authority component of the `dtn` URI.
@@ -85,7 +83,7 @@ impl fmt::Display for DtnNodeId {
     }
 }
 
-/// The node identity component of an [`Eid`], without any service demultiplexer.
+/// The node identity of an [`Eid`], without the service demultiplexer.
 #[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(
     feature = "serde",
@@ -136,9 +134,9 @@ impl fmt::Display for NodeId {
     }
 }
 
-/// The service demultiplexer for the `ipn` EID scheme (RFC 9171 Section 4.2.5.1.2).
+/// The service demultiplexer of the `ipn` scheme (RFC 9171 §4.2.5.1.2).
 pub type IpnServiceNumber = u32;
-/// The service demultiplexer for the `dtn` EID scheme (RFC 9171 Section 4.2.5.1.3).
+/// The service demultiplexer of the `dtn` scheme (RFC 9171 §4.2.5.1.3).
 pub type DtnServiceName = Box<str>;
 
 /// The service demultiplexer component of an [`Eid`].
@@ -164,10 +162,8 @@ impl fmt::Display for Service {
     }
 }
 
-/// The scheme-specific part of an unrecognised-scheme EID: guaranteed to
-/// be exactly one well-formed CBOR data item, so it can be re-emitted
-/// verbatim. Its text form is those bytes in CBOR diagnostic notation, as
-/// lowercase hex: `h'43010203'`.
+/// The SSP of an unrecognised-scheme EID: exactly one well-formed CBOR data
+/// item, shown as lowercase hex in diagnostic notation, `h'43010203'`.
 #[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UnknownSsp(Box<[u8]>);
 
@@ -177,7 +173,6 @@ impl UnknownSsp {
     pub fn new(data: Box<[u8]>) -> Result<Self, Error> {
         let (_, len) = skip_value(&data, 16).map_err(Error::InvalidCBOR)?;
         if len != data.len() {
-            // Trailing bytes after the first data item.
             return Err(Error::InvalidSsp);
         }
         Ok(Self(data))
@@ -189,7 +184,7 @@ impl UnknownSsp {
     }
 }
 
-/// A Bundle Protocol Endpoint Identifier (EID) as defined in RFC 9171 Section 4.2.5.1.
+/// An Endpoint Identifier (RFC 9171 §4.2.5.1).
 #[derive(Default, Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(
     feature = "serde",
@@ -197,39 +192,30 @@ impl UnknownSsp {
     serde(into = "String", try_from = "Cow<str>")
 )]
 pub enum Eid {
-    /// The null endpoint `dtn:none`, indicating no endpoint (RFC 9171 Section 4.2.5.1.1).
+    /// The null endpoint `dtn:none` (RFC 9171 §4.2.5.1.1).
     #[default]
     Null,
     /// A service on the local node, used as a self-referential sentinel.
     LocalNode(IpnServiceNumber),
-    /// An `ipn`-scheme EID decoded from the legacy two-element CBOR array encoding.
+    /// An `ipn` EID decoded from the legacy two-element array encoding.
     LegacyIpn {
-        /// The fully qualified node number.
         fqnn: IpnNodeId,
-        /// The service number demultiplexer.
         service_number: IpnServiceNumber,
     },
     /// An `ipn`-scheme EID (RFC 9171 Section 4.2.5.1.2).
     Ipn {
-        /// The fully qualified node number.
         fqnn: IpnNodeId,
-        /// The service number demultiplexer.
         service_number: IpnServiceNumber,
     },
     /// A `dtn`-scheme EID (RFC 9171 Section 4.2.5.1.3).
     Dtn {
-        /// The node authority component.
         node_name: DtnNodeId,
-        /// The service path demultiplexer.
         service_name: DtnServiceName,
     },
-    /// An EID with an unrecognised scheme code, preserved as raw CBOR bytes.
+    /// An EID with an unrecognised scheme code, kept as raw CBOR.
     ///
-    /// Its text form is `unknown(<scheme>):h'<hex>'`, the SSP's CBOR bytes in
-    /// lowercase hex, for example `unknown(3):h'43010203'`. The form is
-    /// lossless, so the text parses back to the same EID.
+    /// Its text form `unknown(<scheme>):h'<hex>'` is lossless.
     Unknown {
-        /// The numeric scheme code.
         scheme: u64,
         /// The scheme-specific content: one well-formed CBOR data item.
         ssp: UnknownSsp,
@@ -237,13 +223,12 @@ pub enum Eid {
 }
 
 impl Eid {
-    /// Returns `true` the Eid is the 'null endpoint' as defined in RFC 9171.
     #[inline]
     pub fn is_null(&self) -> bool {
         matches!(self, Eid::Null)
     }
 
-    /// Returns the service component of this EID, or `None` if it is the admin endpoint or null.
+    /// The service component, or `None` for the null and admin endpoints.
     pub fn service(&self) -> Option<Service> {
         match self {
             Eid::LocalNode(service_number)
@@ -258,7 +243,6 @@ impl Eid {
         }
     }
 
-    /// Returns `true` if this EID refers to the administrative endpoint of a node.
     #[inline]
     pub fn is_admin_endpoint(&self) -> bool {
         match self {
@@ -270,7 +254,6 @@ impl Eid {
         }
     }
 
-    /// Converts this EID into a [`NodeId`], discarding the service component.
     pub fn try_to_node_id(self) -> Result<NodeId, Error> {
         match self {
             Eid::LocalNode(_) => Ok(NodeId::LocalNode),
@@ -280,7 +263,6 @@ impl Eid {
         }
     }
 
-    /// Returns the [`NodeId`] for this EID without consuming it.
     pub fn to_node_id(&self) -> Result<NodeId, Error> {
         match self {
             Eid::LocalNode(_) => Ok(NodeId::LocalNode),

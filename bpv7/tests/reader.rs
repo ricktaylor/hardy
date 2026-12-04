@@ -1,7 +1,3 @@
-//! Public-API tests for `bpsec::DecryptingReader`: the four `Availability`
-//! states, the lend (trait) / give (inherent) split and its consuming give,
-//! and the memoisation of decrypt outcomes.
-
 use core::cell::Cell;
 use std::collections::HashMap;
 
@@ -23,8 +19,7 @@ use self::common::rand_k;
 
 const PAYLOAD: &[u8] = b"reader memoisation plaintext";
 
-// A key source that counts lookups, for asserting decrypt attempts
-// deterministically: a memoised outcome must not consult the keys again.
+// A memoised outcome must not consult the keys again.
 struct CountingKeys<'a> {
     inner: &'a key::KeySet,
     hits: Cell<usize>,
@@ -62,8 +57,6 @@ fn enc_key() -> key::Key {
     .unwrap()
 }
 
-// A parsed bundle whose payload block (1) is BCB-encrypted with `key`:
-// the bundle bytes, the blocks, and the decoded BCB OperationSets.
 #[allow(clippy::type_complexity)]
 fn encrypted_bundle(
     key: &key::Key,
@@ -80,8 +73,7 @@ fn encrypted_bundle(
     let raw = parse(Bytes::copy_from_slice(&bundle_bytes))
         .expect("parse")
         .bundle;
-    // Exclude the security header from AAD to avoid mismatches due to BCB
-    // header mutation.
+    // The security header stays out of the AAD: the BCB header mutates.
     let flags = ScopeFlags {
         include_security_header: false,
         ..ScopeFlags::default()
@@ -139,7 +131,6 @@ fn covered_block_decrypts_once_and_lends() {
         "repeat reads must not consult the keys again"
     );
 
-    // The inherent door gives the same plaintext, owned, from the cache.
     let payload = reader
         .block_data(1)
         .expect("cached plaintext")
@@ -155,8 +146,7 @@ fn covered_block_decrypts_once_and_lends() {
         "the inherent path reuses the cached plaintext"
     );
 
-    // The consuming door moves the cached plaintext out, still without a
-    // key lookup: the buffer it returns is the cache's own allocation.
+    // The buffer it returns is the cache's own allocation.
     let cached_at = {
         let (_, availability) = reader.block(1).expect("payload block exists");
         let Availability::Available(payload) = availability else {
@@ -270,8 +260,8 @@ fn uncovered_block_borrows_the_wire() {
         panic!("uncovered plaintext is a wire slice on both doors");
     };
     assert_eq!(body, PAYLOAD);
-    // The give doors' promise that `Bytes::slice_ref` consumers rely on: a
-    // borrowed payload lies inside the source buffer.
+    // `Bytes::slice_ref` consumers rely on a borrowed payload lying inside the
+    // source buffer.
     let (wire, body) = (data.as_ptr_range(), body.as_ptr_range());
     assert!(
         wire.start <= body.start && body.end <= wire.end,
@@ -318,7 +308,6 @@ fn no_key_is_a_replayed_state() {
         "a no-key outcome is attempted once and replayed"
     );
 
-    // Inherent parity: the same state as a typed error, also from the cache.
     assert!(matches!(
         reader.block_data(1),
         Err(Error::InvalidBPSec(bpsec::Error::NoKey))
@@ -346,9 +335,8 @@ fn non_resident_extent_is_not_resident() {
     let keys = key::KeySet::new(vec![key.clone()]);
     let (data, blocks, bcbs) = encrypted_bundle(&key);
 
-    // Cut one byte into the payload block's extent: the blocks were parsed
-    // from the full buffer, the reader sees a truncated one (the
-    // headers-only or streaming case).
+    // The blocks were parsed from the full buffer; the reader sees a
+    // truncated one.
     let payload_end = usize::try_from(blocks.get(&1).unwrap().payload_range().end).unwrap();
     let truncated = &data[..payload_end - 1];
 
@@ -373,8 +361,7 @@ fn corrupted_ciphertext_is_not_decryptable() {
     let keys = key::KeySet::new(vec![key.clone()]);
     let (data, blocks, bcbs) = encrypted_bundle(&key);
 
-    // Flip one ciphertext byte inside the covered payload's extent; the
-    // blocks map still indexes the same offsets.
+    // The blocks map still indexes the same offsets.
     let mut corrupt = data.to_vec();
     let start = usize::try_from(blocks.get(&1).unwrap().payload_range().start).unwrap();
     corrupt[start] ^= 0x01;
@@ -399,7 +386,6 @@ fn corrupted_ciphertext_is_not_decryptable() {
         "a failed decrypt is attempted once and replayed"
     );
 
-    // Inherent parity: re-runs the decrypt to surface the exact cause.
     assert!(matches!(
         reader.block_data(1),
         Err(Error::InvalidBPSec(bpsec::Error::DecryptionFailed))
@@ -420,8 +406,6 @@ fn corrupted_ciphertext_is_not_decryptable() {
     );
 }
 
-// The coverage index says block 1 is BCB-covered, but the OperationSet map
-// has no entry — mismatched parse products, a logic error.
 #[test]
 #[should_panic(expected = "no operation for it")]
 fn mismatched_parse_products_panic_on_the_trait_door() {
@@ -448,7 +432,6 @@ fn mismatched_parse_products_error_on_the_inherent_door() {
 
 #[test]
 fn extract_decodes_an_available_payload() {
-    // A payload that is itself canonical CBOR: extract() decodes it.
     let (_, bundle_bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
         .with_payload(emit(&42u64).0.into())
         .build(CreationTimestamp::now())
@@ -460,13 +443,11 @@ fn extract_decodes_an_available_payload() {
     let keys = key::KeySet::EMPTY;
     let reader = DecryptingReader::new(&bundle.blocks, &data, &bcbs, &keys);
 
-    // Through the concrete reader, and through the dyn object the hooks
-    // hand out — the blanket impl must cover both.
+    // The blanket impl must cover the dyn object too.
     assert_eq!(reader.extract::<u64>(1).expect("decodes"), Some(42));
     let dyn_reader: &dyn Reader = &reader;
     assert_eq!(dyn_reader.extract::<u64>(1).expect("decodes"), Some(42));
 
-    // Absent block: None, not an error.
     assert_eq!(reader.extract::<u64>(99).expect("absent is None"), None);
 }
 
@@ -475,12 +456,10 @@ fn extract_flattens_unavailable_and_reports_decode_failures() {
     let key = enc_key();
     let (data, blocks, bcbs) = encrypted_bundle(&key);
 
-    // Covered with no key: unavailable flattens to None.
     let empty = key::KeySet::EMPTY;
     let reader = DecryptingReader::new(&blocks, &data, &bcbs, &empty);
     assert_eq!(reader.extract::<u64>(1).expect("unavailable is None"), None);
 
-    // Decryptable, but the plaintext is not a CBOR u64: a decode error.
     let keys = key::KeySet::new(vec![key.clone()]);
     let reader = DecryptingReader::new(&blocks, &data, &bcbs, &keys);
     assert!(
@@ -489,7 +468,6 @@ fn extract_flattens_unavailable_and_reports_decode_failures() {
             .is_err_and(|e| matches!(e, Error::InvalidCBOR(_)))
     );
 
-    // Not resident: flattens to None.
     let payload = blocks.get(&1).unwrap().payload_range();
     let payload_end = usize::try_from(payload.end).unwrap();
     let reader = DecryptingReader::new(&blocks, &data[..payload_end - 1], &bcbs, &keys);
@@ -499,7 +477,6 @@ fn extract_flattens_unavailable_and_reports_decode_failures() {
     ));
     assert_eq!(reader.extract::<u64>(1).expect("unavailable is None"), None);
 
-    // Not decryptable (one ciphertext byte flipped): flattens to None.
     let mut corrupt = data.to_vec();
     corrupt[usize::try_from(payload.start).unwrap()] ^= 0x01;
     let reader = DecryptingReader::new(&blocks, &corrupt, &bcbs, &keys);

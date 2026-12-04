@@ -7,8 +7,6 @@ use hardy_cbor::{
 use hex_literal::hex;
 use serde_json::{from_str, to_string};
 
-// Parse a string EID, re-encode it as CBOR, decode it again, and check
-// the displayed form of the result.
 fn roundtrip(eid_str: &str, expected: &str) {
     let eid = eid_str.parse::<Eid>().expect("Invalid EID");
     let cbor = emit(&eid).0;
@@ -30,7 +28,6 @@ fn str_cbor_display_roundtrip() {
     }
 }
 
-// Forms that are valid on input but display as their canonical equivalent.
 #[test]
 fn normalising_roundtrip() {
     for (s, expected) in [
@@ -43,11 +40,7 @@ fn normalising_roundtrip() {
     }
 }
 
-// An EID with an unrecognised scheme stashes the raw SSP bytes so a
-// forwarding node can relay it untouched. Re-emitting must reproduce
-// the wire form byte for byte.
-//
-// Byte layout: 82 = array(2), 03 = scheme 3, 43 010203 = 3-byte string SSP.
+// 82 = array(2), 03 = scheme 3, 43 010203 = a 3-byte string SSP.
 #[test]
 fn unknown_scheme_cbor_roundtrip() {
     let input = hex!("82 03 43 010203");
@@ -76,9 +69,8 @@ fn unknown(scheme: u64, ssp: &[u8]) -> Eid {
     }
 }
 
-// SSPs of every shape survive the text form: an integer, an array, a byte
-// string, a text string that is not valid UTF-8, and one long enough to
-// need a two-byte length.
+// An integer, an array, a byte string, invalid UTF-8 text, and one long
+// enough for a two-byte length.
 fn unknown_ssps() -> [Vec<u8>; 5] {
     let mut long = hex!("59 012c").to_vec();
     long.extend((0..300u16).map(|n| n as u8));
@@ -109,15 +101,12 @@ fn unknown_scheme_serde_roundtrip() {
     }
 }
 
-// The text form needs no decodable SSP: a text string that is not valid
-// UTF-8 is still one well-formed CBOR item.
+// A text string that is not valid UTF-8 is still one well-formed CBOR item.
 #[test]
 fn unknown_scheme_display_of_undecodable_ssp() {
     assert_eq!(unknown(5, &hex!("61 FF")).to_string(), "unknown(5):h'61ff'");
 }
 
-// A wire EID with an unknown scheme comes back to the same bytes after a
-// trip through its text form.
 #[test]
 fn unknown_scheme_wire_text_wire() {
     let input = hex!("82 07 82 01 63 616263");
@@ -245,8 +234,6 @@ fn str_dtn() {
     }
 }
 
-// Percent-encoding is decoded in the node name but preserved verbatim in
-// the service name.
 #[test]
 fn str_dtn_percent_encoding() {
     for (s, node_name, service_name) in [
@@ -261,7 +248,6 @@ fn str_dtn_percent_encoding() {
             "somewhere/over",
             "the%2Frainbow",
         ),
-        // From Stephan Havermans testing
         (
             "dtn://%21F0Lcomz8sXNHfnRoH2NjB62Utnq0inKdcqHpeFjHp46YOS5Qs9sbI//////{\"source\":\"ipn:1.0\",\"ti{\"source\":\"ipn:1.0\",\"timestamp\":{\"creation_time\":80790",
             "!F0Lcomz8sXNHfnRoH2NjB62Utnq0inKdcqHpeFjHp46YOS5Qs9sbI",
@@ -294,8 +280,7 @@ fn str_malformed_rejected() {
     }
 }
 
-// From Stephan Havermans testing: a zero node number with a non-zero
-// service number is not a valid ipn EID.
+// A zero node number with a non-zero service number is not a valid ipn EID.
 #[test]
 fn str_ipn_zero_node_rejected() {
     expect_str_error("ipn:0.1");
@@ -343,7 +328,7 @@ fn cbor_null() {
     for data in [
         hex!("82 02 82 00 00").as_slice(),
         hex!("82 02 83 00 00 00").as_slice(),
-        // From Stephan Havermans testing: zero node number decodes to null
+        // A zero node number decodes to null.
         hex!("82 02 82 00 01").as_slice(),
         hex!("82 02 83 00 00 01").as_slice(),
         // Legacy dtn Text("none") form
@@ -420,11 +405,9 @@ fn cbor_ipn_bad_arity_rejected() {
     ));
 }
 
-// RFC 9171 §4.1: the scheme uint MUST be encoded as a single byte (0x01
-// for dtn). A non-shortest encoding such as `0x18 0x01` is rejected.
+// RFC 9171 §4.1: `0x18 0x01` is a non-shortest 1.
 #[test]
 fn non_shortest_scheme_uint_rejected() {
-    // [scheme=18 01 (non-shortest 1), "//node/"]
     let bytes = hex!("82 18 01 67 2f2f6e6f64652f");
     assert!(matches!(
         expect_cbor_error(&bytes),
@@ -435,12 +418,9 @@ fn non_shortest_scheme_uint_rejected() {
     ));
 }
 
-// RFC 9171 §4.1 carveout: indefinite-length outer EID array is permitted
-// but the returned `shortest` flag must be `false` so callers can opt
-// to re-emit in canonical form.
+// RFC 9171 §4.1 carve-out: accepted, flagged not shortest.
 #[test]
 fn indefinite_outer_array_accepted_but_flagged() {
-    // 9f ... ff = indefinite-length array of [1, "//node/"]
     let bytes = hex!("9f 01 67 2f2f6e6f64652f ff");
     let (eid, shortest) = parse::<(Eid, bool)>(&bytes).expect("should parse");
     assert!(matches!(eid, Eid::Dtn { .. }));
@@ -450,30 +430,24 @@ fn indefinite_outer_array_accepted_but_flagged() {
     );
 }
 
-// RFC 9171 §4.2.5.1.1: dtn null MUST be encoded as `uint 0`. The legacy
-// `Text("none")` form is accepted but must flag `shortest = false` to
-// queue a rewrite. The canonical `uint 0` form must flag `shortest = true`.
+// RFC 9171 §4.2.5.1.1: `uint 0`; the legacy `Text("none")` is flagged for a
+// rewrite.
 #[test]
 fn dtn_null_canonicality() {
-    // [1, "none"]: non-canonical form
     let bytes = hex!("82 01 64 6e6f6e65");
     let (eid, shortest) = parse::<(Eid, bool)>(&bytes).expect("should parse");
     assert_eq!(eid, Eid::Null);
     assert!(!shortest, "Text(\"none\") should flag shortest=false");
 
-    // [1, 0]: canonical form per §4.2.5.1.1
     let bytes = hex!("82 01 00");
     let (eid, shortest) = parse::<(Eid, bool)>(&bytes).expect("should parse");
     assert_eq!(eid, Eid::Null);
     assert!(shortest, "uint 0 form should flag shortest=true");
 }
 
-// RFC 9171 §4.1: unexpected tags on a CBOR item are a canonicality
-// violation. A tagged dtn SSP (e.g. tag 0 wrapping the text) must be
-// rejected as `NotCanonical` rather than as a structural type error.
+// RFC 9171 §4.1: a tag is a canonicality violation, not a type error.
 #[test]
 fn tagged_dtn_ssp_rejected_as_not_canonical() {
-    // [1, tag-0("none")]: tag on SSP
     let bytes = hex!("82 01 c0 64 6e6f6e65");
     let Error::InvalidField {
         field: "'dtn' scheme-specific part",

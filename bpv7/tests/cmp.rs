@@ -1,10 +1,6 @@
-//! Tests for [`hardy_bpv7::Bundle::semantic_eq`] — parse two bundles the
-//! way a consumer would, then compare them for RFC-tolerant equivalence.
-
 use bytes::Bytes;
 use hardy_bpv7::parse;
 use hex_literal::hex;
-/// Parse both inputs and compare their bundles for semantic equivalence.
 fn eq(a: &[u8], b: &[u8]) -> bool {
     let a = parse::parse(Bytes::copy_from_slice(a)).expect("parse a");
     let b = parse::parse(Bytes::copy_from_slice(b)).expect("parse b");
@@ -15,19 +11,15 @@ const ORIGINAL: &[u8] = &hex!(
     "9F88070000820282010282028202018202820201820018281A000F42408507020000410085010100005823526561647920746F2067656E657261746520612033322D62797465207061796C6F6164FF"
 );
 
-// BIB signing payload (block 1) and bundle-age (block 2), source ipn:3.1,
-// HMAC-SHA2 with default scope.  From PICS test 2.1/2.2.
+// PICS test 2.1/2.2.
 const BIB_BUNDLE: &[u8] = &hex!(
     "9F88070000820282010282028202018202820201820018281A000F4240850B030000587582010201008202820301828182015830F75FE4C37F76F046165855BD5FF72FBFD4E3A64B4695C40E2B787DA005AE819F0A2E30A2E8B325527DE8AEFB52E73D7181820158306EE5CA30AB3A1BF1E7F645EB21418FFC129BACFB69677FDAE0D08CB63159358FA86BE682538299B4B7E53C04FE03FDE88507020000410085010100005823526561647920746F2067656E657261746520612033322D62797465207061796C6F6164FF"
 );
 
-// BCB encrypting payload (block 1), source ipn:2.1, AES-GCM with default
-// scope.  From PICS test 27.1.
+// PICS test 27.1.
 const BCB_BUNDLE: &[u8] = &hex!(
     "9F88070000820282010282028202018202820201820018281A000F4240850C030100581B8101020182028203018182014C5477656C76653132313231328180850702000041008501010000583390EAB6457593379298A8724E16E61F837488E127212B59AC91F8A86287B7D07630A122C42BBA8CA26EECBCAB0F8124C2A42BDFFF"
 );
-
-// --- basic identity and payload ---
 
 #[test]
 fn identical() {
@@ -42,34 +34,26 @@ fn different_payload() {
     assert!(!eq(ORIGINAL, &other));
 }
 
-// --- primary block differences ---
-
 #[test]
 fn different_primary_destination_detected() {
-    // ORIGINAL has destination dtn:none (82 01 00); change to ipn:2.1 (82 02 82 02 01).
+    // Destination dtn:none (82 01 00) becomes ipn:2.1 (82 02 82 02 01).
     let other = hex!(
         "9F88070000820282020282028202018202820201820018281A000F424085070200004100850101000058204120646966666572656E742033322D62797465207061796C6F61642121212121FF"
     );
     assert!(!eq(ORIGINAL, &other));
 }
 
-// --- block presence ---
-
 #[test]
 fn missing_block_detected() {
-    // ORIGINAL minus the BundleAge block — different type set.
     let no_age = hex!(
         "9F88070000820282010282028202018202820201820018281A000F424085010100005823526561647920746F2067656E657261746520612033322D62797465207061796C6F6164FF"
     );
     assert!(!eq(ORIGINAL, &no_age));
 }
 
-// --- block flags ---
-
 #[test]
 fn different_block_flags_detected() {
-    // BundleAge block: status-report-on-failure flag set (0x02) vs clear (0x00).
-    // The flags field is the 3rd element of the block array: [type, block_num, flags, crc, data].
+    // The BundleAge block's flags, the third array element: 0x02 vs 0x00.
     let flags_set = hex!(
         "9F88070000820282010282028202018202820201820018281A000F4240"
         "8507020200 4100"   // BundleAge block 2, flags=2
@@ -84,8 +68,6 @@ fn different_block_flags_detected() {
     );
     assert!(!eq(&flags_set, &flags_clear));
 }
-
-// --- block ordering and numbering ---
 
 #[test]
 fn different_block_numbers_is_equivalent() {
@@ -145,11 +127,10 @@ fn encrypted_bundle_order_bcb_before_and_after_target() {
     assert!(eq(&order_a, &order_b));
 }
 
-// --- known extension block content ---
-
 #[test]
 fn non_canonical_extension_block_is_equivalent() {
-    // HopCount (type A) limit=30 count=0: definite array (canonical) vs indefinite (RFC §4.1 carveout).
+    // HopCount limit 30: definite vs indefinite array (RFC 9171 §4.1
+    // carve-out).
     let canonical = hex!(
         "9F88070000820282010282028202018202820201820018281A000F4240"
         "85070200004100"
@@ -170,7 +151,6 @@ fn non_canonical_extension_block_is_equivalent() {
 
 #[test]
 fn different_hop_count_content_detected() {
-    // HopCount limit 30 vs limit 99 — same encoding style, different value.
     let limit_30 = hex!(
         "9F88070000820282010282028202018202820201820018281A000F4240"
         "85070200004100"
@@ -190,7 +170,7 @@ fn different_hop_count_content_detected() {
 
 #[test]
 fn previous_node_identical() {
-    // PreviousNode (type 6) block, EID = ipn:1.1 = [2,[1,1]] = 82 02 82 01 01 (5 bytes).
+    // PreviousNode ipn:1.1 = 82 02 82 01 01.
     let bundle = hex!(
         "9F88070000820282010282028202018202820201820018281A000F4240"
         "8506020000458202820101"   // PreviousNode block 2, body = ipn:1.1
@@ -202,7 +182,6 @@ fn previous_node_identical() {
 
 #[test]
 fn different_previous_node_detected() {
-    // PreviousNode ipn:1.1 = [2,[1,1]] vs ipn:2.1 = [2,[2,1]].
     let pn_1_1 = hex!(
         "9F88070000820282010282028202018202820201820018281A000F4240"
         "8506020000458202820101"   // PreviousNode block 2, body = ipn:1.1
@@ -218,8 +197,6 @@ fn different_previous_node_detected() {
     assert!(!eq(&pn_1_1, &pn_2_1));
 }
 
-// --- BIB security block ---
-
 #[test]
 fn bib_identical() {
     assert!(eq(BIB_BUNDLE, BIB_BUNDLE));
@@ -227,7 +204,7 @@ fn bib_identical() {
 
 #[test]
 fn bib_different_hmac() {
-    // Same as BIB_BUNDLE but with the last byte of the first HMAC changed (0x71 → 0x70).
+    // The last byte of the first HMAC: 0x71 → 0x70.
     let tampered = hex!(
         "9F88070000820282010282028202018202820201820018281A000F4240850B030000587582010201008202820301828182015830F75FE4C37F76F046165855BD5FF72FBFD4E3A64B4695C40E2B787DA005AE819F0A2E30A2E8B325527DE8AEFB52E73D7081820158306EE5CA30AB3A1BF1E7F645EB21418FFC129BACFB69677FDAE0D08CB63159358FA86BE682538299B4B7E53C04FE03FDE88507020000410085010100005823526561647920746F2067656E657261746520612033322D62797465207061796C6F6164FF"
     );
@@ -236,8 +213,7 @@ fn bib_different_hmac() {
 
 #[test]
 fn bib_different_target_order_is_equivalent() {
-    // BIB covering targets [payload(1), BundleAge(2)] in order 1→2 vs 2→1.
-    // Operations are matched by resolved (type, position), not raw block number.
+    // Targets 1→2 vs 2→1.
     let targets_12 = hex!(
         "9F88070000820282010282028202018202820201820018281A000F4240"
         "850B030000587582010201008202820301828182015830F75FE4C37F76F046165855BD5FF72FBFD4E3A64B4695C40E2B787DA005AE819F0A2E30A2E8B325527DE8AEFB52E73D7181820158306EE5CA30AB3A1BF1E7F645EB21418FFC129BACFB69677FDAE0D08CB63159358FA86BE682538299B4B7E53C04FE03FDE8"
@@ -261,11 +237,8 @@ fn bib_different_target_order_is_equivalent() {
 
 #[test]
 fn bib_different_target_set_detected() {
-    // BIB_BUNDLE: BIB covers payload(1) and BundleAge(2) — two targets.
-    // bib_one_target: same source (ipn:3.1), same payload HMAC, but BIB
-    // covers only payload(1). Resolved target sets differ → not equivalent.
-    // ASB: targets=[1], ctx_id=1, ctx_flags=0, source=ipn:3.1, results=[[result-1]]
-    // (63 bytes total, bstr prefix 0x3F).
+    // The same source and payload HMAC, but the BIB covers only the payload:
+    // the ASB is 63 bytes (bstr prefix 0x3F).
     let bib_one_target = hex!(
         "9F88070000820282010282028202018202820201820018281A000F4240"
         "850B030000583F"  // BIB block 3, bstr(63)
@@ -281,17 +254,13 @@ fn bib_different_target_set_detected() {
 
 #[test]
 fn bib_different_source_detected() {
-    // BIB_BUNDLE has source ipn:3.1; change the source EID to ipn:4.1.
-    // Source is at the head of the ASB: 82 01 02 → 82 01 02 (count), then
-    // 00 (context), then 82 02 83 01 (ipn:3.1) → swap last byte 01 → 04
-    // to get ipn:4.1 (82 02 83 04).
+    // The source EID ipn:3.1 becomes ipn:4.1: the last byte of `82 02 83 01`
+    // is 04.
     let other_source = hex!(
         "9F88070000820282010282028202018202820201820018281A000F4240850B030000587582010201008202820401828182015830F75FE4C37F76F046165855BD5FF72FBFD4E3A64B4695C40E2B787DA005AE819F0A2E30A2E8B325527DE8AEFB52E73D7181820158306EE5CA30AB3A1BF1E7F645EB21418FFC129BACFB69677FDAE0D08CB63159358FA86BE682538299B4B7E53C04FE03FDE88507020000410085010100005823526561647920746F2067656E657261746520612033322D62797465207061796C6F6164FF"
     );
     assert!(!eq(BIB_BUNDLE, &other_source));
 }
-
-// --- BCB security block ---
 
 #[test]
 fn bcb_identical() {
@@ -300,7 +269,7 @@ fn bcb_identical() {
 
 #[test]
 fn bcb_different_target_order_is_equivalent() {
-    // BCB with targets [BundleAge(2), payload(1)] vs [payload(1), BundleAge(2)].
+    // Targets [2, 1] vs [1, 2].
     let targets_12 = hex!(
         "9F88070000820282010282028202018202820201820018281A000F4240"
         "850C030100581D820102020182028203018182014C5477656C76653132313231328280"
@@ -317,11 +286,8 @@ fn bcb_different_target_order_is_equivalent() {
     assert!(eq(&targets_12, &targets_21));
 }
 
-// --- combined BIB + BCB ---
-
 #[test]
 fn combined_bib_and_bcb_different_order() {
-    // BCB then BIB in order_a, BIB then BCB in order_b — all blocks reordered.
     let order_a = hex!(
         "9F88070000820282010282028202018202820201820018281A000F4240"
         "850C040100581F83010302020182028203018182014C5477656C76653132313231328380808085"

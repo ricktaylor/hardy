@@ -287,7 +287,7 @@ mod tests {
                     service_eid: Some("not an eid".into()),
                     ..StatusFields::with_kind(BundleStatusKind::WaitingForService)
                 },
-                "its service_eid is not an EID: Parse error: not an eid\n^\n",
+                "its service_eid is not an EID: parse error: not an eid\n^\n",
             ),
         ];
         for (fields, cause) in cases {

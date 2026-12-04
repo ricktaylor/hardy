@@ -1,6 +1,3 @@
-//! Integration tests for primary-block parsing/validation via the public
-//! `hardy_bpv7` API (Builder → bytes → parse).
-
 use bytes::Bytes;
 use hardy_bpv7::{
     Error, builder, bundle, crc, creation_timestamp, dtn_time, eid, parse,
@@ -22,15 +19,12 @@ fn build_bundle_with_crc(crc_type: crc::CrcType) -> Box<[u8]> {
         .1
 }
 
-// LLR 1.1.21: Parser must parse and validate all CRC values
-// (CRC validation lives at the parse layer; no keys needed.)
+// Requirement: LLR 1.1.21
 #[test]
 fn valid_crc() {
-    // CRC-32 (default) — valid bundle should parse
     let data = build_bundle_with_crc(crc::CrcType::CRC32_CASTAGNOLI);
     assert!(parse::parse(Bytes::copy_from_slice(&data)).is_ok());
 
-    // CRC-16 — valid bundle should parse
     let data = build_bundle_with_crc(crc::CrcType::CRC16_X25);
     assert!(parse::parse(Bytes::copy_from_slice(&data)).is_ok());
 }
@@ -40,10 +34,8 @@ fn invalid_crc() {
     for crc_type in [crc::CrcType::CRC16_X25, crc::CrcType::CRC32_CASTAGNOLI] {
         let data = build_bundle_with_crc(crc_type);
 
-        // Locate the primary block so the corruption targets the stored CRC
-        // value itself, not CBOR structure: the CRC value is the final field
-        // of the primary block, so the last byte of the block extent is
-        // inside it.
+        // The CRC value is the primary's final field, so the extent's last
+        // byte is inside it.
         let parsed = parse::parse(Bytes::copy_from_slice(&data)).expect("valid bundle must parse");
         let primary_extent = parsed
             .bundle
@@ -78,35 +70,23 @@ fn invalid_crc() {
     }
 }
 
-// LLR 1.1.22 (Parser must support all CRC types — CRC-16 and CRC-32)
-// is covered by `valid_crc` above, which exercises both types via the
-// structural parser.
-
-// LLR 1.1.15: Parser must indicate that the Primary Block is valid
-// (Primary-block validation lives at the parse layer; no keys needed.)
+// Requirement: LLR 1.1.15
 #[test]
 fn primary_block_validation() {
-    // Valid bundle parses successfully
     let data = build_bundle_with_crc(crc::CrcType::CRC32_CASTAGNOLI);
     let parse::Parsed { data, bundle, .. } = parse::parse(Bytes::copy_from_slice(&data)).unwrap();
     assert_eq!(bundle.primary.id.source, "ipn:1.0".parse().unwrap());
 
-    // Bundle with version != 7 should fail
-    // The primary block starts at byte 1 (after 0x9F outer array).
-    // The primary block is a CBOR array, first element is version (7).
-    // Find and corrupt the version field.
     let mut bad_version = data.to_vec();
-    // The version 7 is encoded as CBOR unsigned int 7 = 0x07
-    // It appears after the primary block array header
-    // Primary block: 0x89 (array of 9) then 0x07 (version 7)
+    // The primary opens 0x89 (array of 9) then 0x07, the version.
     let pos = bad_version
         .windows(2)
         .position(|w| w == [0x89, 0x07])
         .expect("version byte pattern [0x89, 0x07] not found — test fixture needs updating");
     bad_version[pos + 1] = 0x06; // change version to 6
     let result = parse::parse(Bytes::copy_from_slice(&bad_version));
-    // Downcast the source: rejection must be for the version itself, not some
-    // other primary-block failure the byte edit could provoke (e.g. the CRC).
+    // The rejection must be for the version itself, not a CRC failure the
+    // edit could provoke.
     let Err(Error::InvalidField {
         field: "primary block",
         source,
@@ -120,11 +100,8 @@ fn primary_block_validation() {
     );
 }
 
-// Hand-encode a primary block without CRC: an array of 8 fields, plus
-// fragment offset and total ADU length when `fragment_fields` supplies
-// them. Field order per RFC 9171 §4.3.1: version, flags, crc_type,
-// destination, source, report_to, creation timestamp, lifetime[, offset,
-// total].
+// RFC 9171 §4.3.1 field order: version, flags, crc_type, destination,
+// source, report_to, timestamp, lifetime[, offset, total].
 fn emit_primary(flags: u64, fragment_fields: Option<bundle::FragmentInfo>) -> Vec<u8> {
     emit_array(Some(if fragment_fields.is_some() { 10 } else { 8 }), |a| {
         a.emit(&7u64); // version
@@ -149,12 +126,10 @@ fn emit_primary(flags: u64, fragment_fields: Option<bundle::FragmentInfo>) -> Ve
     })
 }
 
-// RFC 9171 §4.3.1: fragment offset and total ADU length are present exactly
-// when the is_fragment flag (bit 0) is set, and a fragment cannot start
-// beyond the end of the original ADU.
+// RFC 9171 §4.3.1: the fragment fields are present exactly when is_fragment
+// is set, and a fragment cannot start past the ADU's end.
 #[test]
 fn fragment_primary_block_parsing() {
-    // Interior fragment: offset zero.
     let data = emit_primary(
         0x01,
         Some(bundle::FragmentInfo {
@@ -172,7 +147,7 @@ fn fragment_primary_block_parsing() {
         })
     );
 
-    // Boundary: offset == total ADU length is legal (empty final fragment).
+    // offset == total is an empty final fragment.
     let data = emit_primary(
         0x01,
         Some(bundle::FragmentInfo {
@@ -189,7 +164,6 @@ fn fragment_primary_block_parsing() {
         })
     );
 
-    // offset > total ADU length is rejected during the primary-block parse.
     let data = emit_primary(
         0x01,
         Some(bundle::FragmentInfo {
@@ -207,9 +181,7 @@ fn fragment_primary_block_parsing() {
     );
 }
 
-// A non-fragment primary block carrying the two extra fragment fields is
-// structurally invalid: with is_fragment clear the ninth element can only
-// be the CRC value, and an unsigned integer there fails that field's parse.
+// With is_fragment clear the ninth element can only be the CRC value.
 #[test]
 fn non_fragment_with_fragment_fields_rejected() {
     let data = emit_primary(
@@ -235,8 +207,6 @@ fn non_fragment_with_fragment_fields_rejected() {
     );
 }
 
-// Through the full bundle parse an invalid fragment offset surfaces as an
-// InvalidField error, under the primary block, wrapping InvalidFragmentInfo.
 #[test]
 fn fragment_bundle_parsing() {
     fn make_bundle(offset: u64, total: u64) -> Vec<u8> {
@@ -248,7 +218,6 @@ fn fragment_bundle_parsing() {
                 total_adu_length: total,
             }),
         ));
-        // Payload block [1, 1, flags=0, crc_type=0, data]
         data.extend_from_slice(&emit_array(Some(5), |a| {
             a.emit(&1u64);
             a.emit(&1u64);
@@ -260,7 +229,6 @@ fn fragment_bundle_parsing() {
         data
     }
 
-    // A valid fragment parses and carries its fragment info in the id.
     let parsed = parse::parse(Bytes::copy_from_slice(&make_bundle(40, 5000))).unwrap();
     assert!(parsed.bundle.primary.flags.is_fragment);
     assert_eq!(
@@ -271,7 +239,6 @@ fn fragment_bundle_parsing() {
         })
     );
 
-    // An invalid offset is rejected as a primary-block field error.
     let result = parse::parse(Bytes::copy_from_slice(&make_bundle(5001, 5000)));
     let Err(Error::InvalidField {
         field: "primary block",

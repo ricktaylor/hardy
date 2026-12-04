@@ -1,67 +1,57 @@
-/*!
-This module defines the core bundle data model: the [`Bundle`] structure
-(primary block + blocks map) together with its identifying types
-([`Id`], [`Flags`], [`FragmentInfo`]). The wire parser lives in
-[`crate::parse`]; the BPSec validation/transform primitives in
-[`crate::checks`] and [`crate::rewrite`].
-*/
+//! The bundle data model: [`Bundle`] with its [`Id`], [`Flags`] and
+//! [`FragmentInfo`].
 
-use alloc::collections::{BTreeMap, BTreeSet};
-use core::hash::{Hash, Hasher};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, BTreeSet},
+    string::String,
+    vec::Vec,
+};
+use core::{
+    fmt::{self, Display, Formatter},
+    hash::{Hash, Hasher},
+};
 
 use base64::prelude::*;
-use hardy_cbor::decode::{self, FromCbor};
+use hardy_cbor::{
+    decode::{self, FromCbor, parse, parse_array},
+    encode::{Encoder, ToCbor, emit},
+};
 
-use super::*;
 #[cfg(feature = "serde")]
 use crate::block::is_zero;
 use crate::{
+    Error, HashMap,
+    block::{Block, Type},
     bpsec::{bcb, bib},
+    bundle_age::BundleAge,
+    creation_timestamp::CreationTimestamp,
+    eid::Eid,
+    error::parse_canonical,
+    hop_info::HopInfo,
     primary_block::PrimaryBlock,
 };
 
-/// A parsed BPv7 bundle: the primary block plus the extension and payload
-/// blocks keyed by block number. This is the crate's structural bundle
-/// representation, produced by [`parse`](crate::parse::parse) and emitted
-/// by [`Builder`](crate::builder::Builder) / [`Editor`](crate::editor::Editor).
+/// The derived `==` is offset-sensitive, as block extents are buffer-relative.
 ///
-/// The derived `==` is offset-sensitive — block extents are
-/// buffer-relative, so re-encodings of the same bundle compare unequal —
-/// and compares flags and block types by what they encode, so an alias
-/// equals its canonical form. For data-aware, offset-insensitive
-/// equivalence use [`semantic_eq`](Self::semantic_eq).
+/// [`semantic_eq`](Self::semantic_eq) compares re-encodings of the same bundle
+/// equal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Bundle {
-    /// The bundle's primary block, decoded into typed fields.
     pub primary: PrimaryBlock,
-    /// All blocks keyed by wire block number (primary = 0, payload = 1,
-    /// extensions = 2+). `blocks[0]` is the primary block in raw form, kept for
-    /// byte-exact access (e.g. BPSec primary-block AAD); [`primary`](Self::primary)
-    /// above is the same block decoded.
-    pub blocks: HashMap<u64, block::Block>,
+    /// `blocks[0]` is the primary block in raw form, for byte-exact access.
+    pub blocks: HashMap<u64, Block>,
 }
 
 impl Bundle {
-    /// The exact byte length of the bundle's encoded form, derived from
-    /// the block index alone.
-    ///
-    /// Two RFC 9171 §4.1 mandates make this a pure function of the payload
-    /// block's extent: the payload block MUST be the last block of the
-    /// bundle, and a bundle SHALL be an indefinite-length CBOR array,
-    /// closed by exactly one "break" byte after the last block. The
-    /// encoded length is therefore the payload block's bundle-absolute
-    /// [`extent`](block::Block::extent) end plus one.
-    ///
-    /// Canonical CBOR gives the payload a definite-length head, so the
-    /// value is known once the block headers have been parsed — no payload
-    /// bytes, loaded buffer, or stored measurement is needed.
+    /// The byte length of the encoded bundle, from the block index alone:
+    /// RFC 9171 §4.1 makes the payload block the last and closes the bundle
+    /// with one break, so it is the payload block's extent end plus one.
     ///
     /// # Panics
     ///
-    /// Panics if the bundle has no payload block (block number 1); every
-    /// bundle produced by [`parse`](crate::parse::parse) or
-    /// [`Builder`](crate::builder::Builder) has exactly one.
+    /// Panics if the bundle has no payload block.
     pub fn encoded_len(&self) -> u64 {
         self.blocks
             .get(&1)
@@ -71,31 +61,18 @@ impl Bundle {
             + 1
     }
 
-    /// Compare this bundle against `other` for semantic equivalence,
-    /// tolerating the encoding freedoms in RFC 9171, RFC 9172, and
-    /// RFC 9173: block order, block numbering, non-canonical re-encodings
-    /// of known extension blocks, and BPSec target ordering all compare
-    /// equal. CRC type and presence are a transport choice and are
-    /// ignored.
+    /// Compares two parsed bundles tolerating the encoding freedoms of RFC
+    /// 9171, 9172 and 9173: block order and numbering, non-canonical
+    /// re-encodings of known extension blocks, BPSec target order, and the CRC
+    /// choice.
     ///
-    /// Both bundles must already be parsed; `self_data` / `other_data` are
-    /// the backing wire buffers their block offsets index into (the
-    /// [`data`](crate::parse::Parsed::data) returned alongside each by
-    /// [`parse`](crate::parse::parse)). This answers the yes/no question
-    /// round-trip and conformance tests need; the `bundle compare` CLI in
-    /// `hardy-bpv7-tools` layers a human-readable diff on top of the same
-    /// rules.
+    /// `self_data` and `other_data` are the buffers the block offsets index
+    /// into.
     ///
-    /// Security-block comparison is exact only for contexts this build
-    /// recognises: operations with an unrecognised context id — including
-    /// every BIB/BCB operation when the `rfc9173` feature is disabled —
-    /// compare as *not* equal, so byte-identical bundles carrying such
-    /// blocks report as semantically different. This is deliberate:
-    /// without the context's semantics, parameter/result equivalence
-    /// cannot be judged, and a false "equal" is the worse failure mode
-    /// for the round-trip tests this serves.
+    /// An operation with an unrecognised security context, every one when the
+    /// `rfc9173` feature is off, compares as not equal: without the context a
+    /// false "equal" is the worse failure for the round-trip tests this serves.
     pub fn semantic_eq(&self, self_data: &[u8], other: &Bundle, other_data: &[u8]) -> bool {
-        // Primary block — semantic fields only; CRC is a transport choice.
         let (pa, pb) = (&self.primary, &other.primary);
         if pa.id != pb.id
             || pa.destination != pb.destination
@@ -106,8 +83,7 @@ impl Bundle {
             return false;
         }
 
-        // Block identity is by type + position, not block number, so group
-        // each side by type code and pair the groups up.
+        // Block identity is type plus position, not block number.
         let by_type_a = self.blocks_by_type();
         let by_type_b = other.blocks_by_type();
         if !by_type_a.keys().eq(by_type_b.keys()) {
@@ -129,18 +105,17 @@ impl Bundle {
                     return false;
                 }
                 let eq = match bt {
-                    block::Type::BlockIntegrity if blk_a.bcb.is_none() && blk_b.bcb.is_none() => {
+                    Type::BlockIntegrity if blk_a.bcb.is_none() && blk_b.bcb.is_none() => {
                         bpsec_block_eq::<bib::OperationSet>(
                             blk_a, self_data, blk_b, other_data, &index_a, &index_b,
                         )
                     }
-                    block::Type::BlockSecurity => bpsec_block_eq::<bcb::OperationSet>(
+                    Type::BlockSecurity => bpsec_block_eq::<bcb::OperationSet>(
                         blk_a, self_data, blk_b, other_data, &index_a, &index_b,
                     ),
-                    // Known extension blocks compare by decoded content, so a
-                    // non-canonical re-encoding of the same value is equal.
-                    // Encrypted bodies are opaque — fall through to raw bytes.
-                    block::Type::PreviousNode | block::Type::BundleAge | block::Type::HopCount
+                    // A known extension block compares by decoded value; an
+                    // encrypted body falls through to raw bytes.
+                    Type::PreviousNode | Type::BundleAge | Type::HopCount
                         if blk_a.bcb.is_none() && blk_b.bcb.is_none() =>
                     {
                         known_extension_eq(*bt, blk_a, self_data, blk_b, other_data)
@@ -155,10 +130,10 @@ impl Bundle {
         true
     }
 
-    /// Group block numbers by type code, each list sorted ascending. The
-    /// primary block (number 0) is handled separately and excluded.
-    pub fn blocks_by_type(&self) -> BTreeMap<u64, (block::Type, Vec<u64>)> {
-        let mut map: BTreeMap<u64, (block::Type, Vec<u64>)> = BTreeMap::new();
+    /// The block numbers by type code, each list ascending, without the
+    /// primary.
+    pub fn blocks_by_type(&self) -> BTreeMap<u64, (Type, Vec<u64>)> {
+        let mut map: BTreeMap<u64, (Type, Vec<u64>)> = BTreeMap::new();
         for (&bn, blk) in &self.blocks {
             if bn == 0 {
                 continue;
@@ -176,13 +151,10 @@ impl Bundle {
     }
 }
 
-/// Map each block number to its (type, position-within-type) so that
-/// BPSec targets resolve across renumbering and reordering.
-fn build_index(
-    by_type: &BTreeMap<u64, (block::Type, Vec<u64>)>,
-) -> BTreeMap<u64, (block::Type, usize)> {
+/// Positions within type, so BPSec targets resolve across renumbering.
+fn build_index(by_type: &BTreeMap<u64, (Type, Vec<u64>)>) -> BTreeMap<u64, (Type, usize)> {
     let mut index = BTreeMap::new();
-    index.insert(0, (block::Type::Primary, 0));
+    index.insert(0, (Type::Primary, 0));
     for (bt, bns) in by_type.values() {
         for (idx, bn) in bns.iter().enumerate() {
             index.insert(*bn, (*bt, idx));
@@ -191,39 +163,32 @@ fn build_index(
     index
 }
 
-/// Compare a block's raw payload bytes.
-fn block_data_eq(blk_a: &block::Block, data_a: &[u8], blk_b: &block::Block, data_b: &[u8]) -> bool {
+fn block_data_eq(blk_a: &Block, data_a: &[u8], blk_b: &Block, data_b: &[u8]) -> bool {
     match (blk_a.payload(data_a), blk_b.payload(data_b)) {
         (Some(a), Some(b)) => a == b,
         _ => false,
     }
 }
 
-/// Compare a known extension block (PreviousNode / BundleAge / HopCount)
-/// by its decoded value rather than its wire bytes.
 fn known_extension_eq(
-    bt: block::Type,
-    blk_a: &block::Block,
+    bt: Type,
+    blk_a: &Block,
     data_a: &[u8],
-    blk_b: &block::Block,
+    blk_b: &Block,
     data_b: &[u8],
 ) -> bool {
     let (Some(a_body), Some(b_body)) = (blk_a.payload(data_a), blk_b.payload(data_b)) else {
         return false;
     };
     match bt {
-        block::Type::PreviousNode => decoded_eq::<eid::Eid>(a_body, b_body),
-        block::Type::BundleAge => decoded_eq::<bundle_age::BundleAge>(a_body, b_body),
-        block::Type::HopCount => decoded_eq::<hop_info::HopInfo>(a_body, b_body),
+        Type::PreviousNode => decoded_eq::<Eid>(a_body, b_body),
+        Type::BundleAge => decoded_eq::<BundleAge>(a_body, b_body),
+        Type::HopCount => decoded_eq::<HopInfo>(a_body, b_body),
         _ => block_data_eq(blk_a, data_a, blk_b, data_b),
     }
 }
 
-/// Decode `T` from both bodies and compare the values. A non-canonical
-/// encoding still compares by content — that tolerance lives in
-/// `T::from_cbor`, which accepts it — but trailing bytes after the item are
-/// rejected via [`decode::parse_exact`]. A decode failure on either side is
-/// treated as not equal.
+/// A decode failure on either side compares as not equal.
 fn decoded_eq<T>(a_body: &[u8], b_body: &[u8]) -> bool
 where
     T: FromCbor<Error: From<decode::Error>> + PartialEq,
@@ -237,18 +202,16 @@ where
     }
 }
 
-/// Abstracts BIB and BCB operation sets for the generic
-/// [`bpsec_block_eq`].
 trait OperationSet: FromCbor<Error: From<decode::Error>> {
     type Operation;
-    fn source(&self) -> &eid::Eid;
+    fn source(&self) -> &Eid;
     fn operations(&self) -> &HashMap<u64, Self::Operation>;
     fn operation_eq(a: &Self::Operation, b: &Self::Operation) -> bool;
 }
 
 impl OperationSet for bib::OperationSet {
     type Operation = bib::Operation;
-    fn source(&self) -> &eid::Eid {
+    fn source(&self) -> &Eid {
         &self.source
     }
     fn operations(&self) -> &HashMap<u64, Self::Operation> {
@@ -267,7 +230,7 @@ impl OperationSet for bib::OperationSet {
 
 impl OperationSet for bcb::OperationSet {
     type Operation = bcb::Operation;
-    fn source(&self) -> &eid::Eid {
+    fn source(&self) -> &Eid {
         &self.source
     }
     fn operations(&self) -> &HashMap<u64, Self::Operation> {
@@ -284,21 +247,18 @@ impl OperationSet for bcb::OperationSet {
     }
 }
 
-/// Compare two security blocks (BIB or BCB) semantically: same source
-/// EID, same target set (resolved to type + position), and equal
-/// per-target operations.
 fn bpsec_block_eq<S: OperationSet>(
-    blk_a: &block::Block,
+    blk_a: &Block,
     data_a: &[u8],
-    blk_b: &block::Block,
+    blk_b: &Block,
     data_b: &[u8],
-    index_a: &BTreeMap<u64, (block::Type, usize)>,
-    index_b: &BTreeMap<u64, (block::Type, usize)>,
+    index_a: &BTreeMap<u64, (Type, usize)>,
+    index_b: &BTreeMap<u64, (Type, usize)>,
 ) -> bool {
     let (Some(a_data), Some(b_data)) = (blk_a.payload(data_a), blk_b.payload(data_b)) else {
         return false;
     };
-    let (Ok(set_a), Ok(set_b)) = (decode::parse::<S>(a_data), decode::parse::<S>(b_data)) else {
+    let (Ok(set_a), Ok(set_b)) = (parse::<S>(a_data), parse::<S>(b_data)) else {
         return false;
     };
 
@@ -331,49 +291,52 @@ fn bpsec_block_eq<S: OperationSet>(
     })
 }
 
-/// Resolve target block numbers to (type, position) tuples, dropping any
-/// that don't resolve (a dangling target is caught elsewhere).
+/// A dangling target is dropped, being caught elsewhere.
 fn resolve_targets(
     targets: &BTreeSet<&u64>,
-    index: &BTreeMap<u64, (block::Type, usize)>,
-) -> BTreeSet<(block::Type, usize)> {
+    index: &BTreeMap<u64, (Type, usize)>,
+) -> BTreeSet<(Type, usize)> {
     targets
         .iter()
         .filter_map(|&&bn| index.get(&bn).copied())
         .collect()
 }
 
-/// Holds fragmentation information for a bundle.
-///
-/// As defined in RFC 9171 Section 4.2.1, this information is present in the
-/// primary block if the bundle is a fragment of a larger original bundle.
+/// The fragment fields of a primary block (RFC 9171 §4.2.1).
 #[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FragmentInfo {
-    /// The offset of this fragment's payload within the original bundle's payload.
+    /// The offset of this fragment's payload within the original payload.
     pub offset: u64,
     /// The total length of the original bundle's payload.
     pub total_adu_length: u64,
 }
 
-/// Contains the [`Id`] struct for uniquely identifying a bundle and related helpers.
+/// The bundle [`Id`] and its key form.
 pub mod id {
-    use super::*;
+    use alloc::boxed::Box;
+
+    use base64::DecodeError;
+    // This module's own `Error` keeps the bare name, so the CBOR one is
+    // aliased.
+    use hardy_cbor::decode::Error as CborError;
     use thiserror::Error;
 
-    /// Errors that can occur when parsing a bundle [`Id`] from a key.
+    use crate::eid;
+
+    /// Errors from parsing a bundle [`Id`](super::Id) out of a key.
     #[derive(Error, Debug)]
     pub enum Error {
-        /// The key string is malformed and cannot be parsed.
-        #[error("Bad bundle id key")]
+        /// The key string is malformed.
+        #[error("bad bundle id key")]
         BadKey,
 
         /// The key is not valid Base64.
-        #[error("Bad base64 encoding: {0}")]
-        BadBase64(base64::DecodeError),
+        #[error("bad base64 encoding: {0}")]
+        BadBase64(DecodeError),
 
         /// A field within the decoded CBOR data is invalid.
-        #[error("Failed to decode {field}: {source}")]
+        #[error("failed to decode {field}: {source}")]
         InvalidField {
             field: &'static str,
             source: Box<Error>,
@@ -387,9 +350,9 @@ pub mod id {
         #[error(transparent)]
         InvalidBundle(Box<crate::Error>),
 
-        /// An error occurred during CBOR decoding.
+        /// The CBOR does not decode.
         #[error(transparent)]
-        InvalidCBOR(#[from] hardy_cbor::decode::Error),
+        InvalidCBOR(#[from] CborError),
     }
 
     impl From<crate::Error> for Error {
@@ -412,18 +375,12 @@ impl<T, E: Into<id::Error>> CaptureFieldIdErr<T> for Result<T, E> {
     }
 }
 
-/// Represents the unique identifier of a BPv7 bundle.
-///
-/// A bundle ID is a tuple of `(source EID, creation timestamp, fragment info)`.
-/// This combination is guaranteed to be unique across the DTN.
+/// The unique identifier of a bundle (RFC 9171 §4.2.1).
 #[derive(Default, Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Id {
-    /// The EID of the node that created the bundle.
-    pub source: eid::Eid,
-    /// The creation timestamp, including a sequence number for uniqueness.
-    pub timestamp: creation_timestamp::CreationTimestamp,
-    /// Fragmentation information, if this bundle is a fragment.
+    pub source: Eid,
+    pub timestamp: CreationTimestamp,
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Option::is_none")
@@ -432,11 +389,9 @@ pub struct Id {
 }
 
 impl Id {
-    /// Deserializes a bundle ID from a compact, base64-encoded string representation.
-    ///
-    /// This is useful for using the bundle ID as a key in databases or other systems.
+    /// Parses the compact base64 key form [`to_key`](Self::to_key) produces.
     pub fn from_key(k: &str) -> Result<Self, id::Error> {
-        hardy_cbor::decode::parse_array(
+        parse_array(
             &BASE64_URL_SAFE_NO_PAD
                 .decode(k)
                 .map_err(id::Error::BadBase64)?,
@@ -465,28 +420,26 @@ impl Id {
         .map(|v| v.0)
     }
 
-    /// Serializes the bundle ID into a compact, base64-encoded string representation.
-    ///
-    /// This is useful for using the bundle ID as a key in databases or other systems.
+    /// Encodes the ID as a compact base64 key, for use as a database key.
     pub fn to_key(&self) -> String {
         BASE64_URL_SAFE_NO_PAD.encode(
             if let Some(fragment_info) = &self.fragment_info {
-                hardy_cbor::encode::emit(&(
+                emit(&(
                     &self.source,
                     &self.timestamp,
                     fragment_info.offset,
                     fragment_info.total_adu_length,
                 ))
             } else {
-                hardy_cbor::encode::emit(&(&self.source, &self.timestamp))
+                emit(&(&self.source, &self.timestamp))
             }
             .0,
         )
     }
 }
 
-impl core::fmt::Display for Id {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl Display for Id {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         if let Some(fi) = &self.fragment_info {
             write!(
                 f,
@@ -499,22 +452,13 @@ impl core::fmt::Display for Id {
     }
 }
 
-/// Represents the processing control flags for a BPv7 bundle.
+/// The bundle processing control flags (RFC 9171 §4.2.3).
 ///
-/// These flags, defined in RFC 9171 Section 4.2.3, control how a node should
-/// handle the bundle, such as whether it can be fragmented or if status reports
-/// are requested.
-///
-/// A bit carried in [`unrecognised`](Self::unrecognised) that names a flag
-/// is an alias of that flag: it encodes as the flag's bit, so the next
-/// parser reads the flag set. Equality and hashing compare what the value
-/// encodes, so an alias equals its named flag; code that reads the named
-/// fields must [`canonicalize`](Self::canonicalize) first. Parsed
-/// values are canonical, serde canonicalizes in both directions, and the
-/// methods that take bundle flags canonicalize them:
-/// [`Builder::with_flags`](crate::builder::Builder::with_flags) and
-/// [`Editor::with_bundle_flags`](crate::editor::Editor::with_bundle_flags).
-/// Direct field writes are not canonicalized.
+/// A bit in [`unrecognised`](Self::unrecognised) that names a flag is an
+/// alias of it: it encodes as the flag's bit, and equality compares what the
+/// value encodes. Code that reads the named fields must
+/// [`canonicalize`](Self::canonicalize) first; parsed values, serde and the
+/// flag setters already are. Direct field writes are not canonicalized.
 #[derive(Default, Debug, Clone)]
 #[cfg_attr(
     feature = "serde",
@@ -522,38 +466,30 @@ impl core::fmt::Display for Id {
     serde(from = "FlagsRepr", into = "FlagsRepr")
 )]
 pub struct Flags {
-    /// If set, this bundle is a fragment of a larger bundle.
     pub is_fragment: bool,
 
-    /// If set, the payload is an administrative record.
+    /// The payload is an administrative record.
     pub is_admin_record: bool,
 
-    /// If set, the bundle must not be fragmented.
     pub do_not_fragment: bool,
 
-    /// If set, the destination application is requested to send an acknowledgement.
+    /// The destination application is asked to acknowledge the bundle.
     pub app_ack_requested: bool,
 
-    /// If set, status reports should include the time of the reported event.
+    /// Status reports carry the time of the reported event.
     pub report_status_time: bool,
 
-    /// If set, a status report should be generated upon bundle reception.
     pub receipt_report_requested: bool,
 
-    /// If set, a status report should be generated upon bundle forwarding.
     pub forward_report_requested: bool,
 
-    /// If set, a status report should be generated upon bundle delivery.
     pub delivery_report_requested: bool,
 
-    /// If set, a status report should be generated upon bundle deletion.
     pub delete_report_requested: bool,
 
-    /// A bitmask of the flag bits this implementation does not name; zero
-    /// when there are none.
+    /// The flag bits this implementation does not name.
     ///
-    /// Encoding carries every bit set here; a parsed `Flags` never holds a
-    /// named bit in it.
+    /// A parsed value never holds a named bit here.
     pub unrecognised: u64,
 }
 
@@ -571,8 +507,7 @@ impl Hash for Flags {
     }
 }
 
-// The serde form: the same fields as `Flags`, so the stored shape is the
-// plain field list; `Flags` converts through it, canonicalizing both ways.
+/// The serde form: the plain field list, canonicalized both ways.
 #[cfg(feature = "serde")]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct FlagsRepr {
@@ -637,21 +572,18 @@ impl From<Flags> for FlagsRepr {
 }
 
 impl Flags {
-    /// Folds every bit of [`unrecognised`](Self::unrecognised) that names a
-    /// flag into its named field; genuinely unrecognised bits are kept.
+    /// Folds every alias bit of [`unrecognised`](Self::unrecognised) into its
+    /// named field.
     ///
-    /// A hand-built `unrecognised` encodes bit for bit, so `1 << 1`
-    /// *is* `is_admin_record` to the next parser. Policy that reads the
-    /// named fields must canonicalize first, or it misreads the flags the
+    /// Policy that reads the named fields without it misreads the flags the
     /// bytes carry.
     #[must_use]
     pub fn canonicalize(self) -> Self {
         Self::from(u64::from(&self))
     }
 
-    /// Whether no bit of [`unrecognised`](Self::unrecognised) names a flag —
-    /// the form [`canonicalize`](Self::canonicalize) returns. Equality
-    /// cannot tell an alias from its canonical form; this can.
+    /// Returns `true` if no bit of [`unrecognised`](Self::unrecognised) names
+    /// a flag, which `==` cannot tell.
     #[must_use]
     pub fn is_canonical(&self) -> bool {
         Self::from(self.unrecognised).unrecognised == self.unrecognised
@@ -739,19 +671,19 @@ impl From<&Flags> for u64 {
     }
 }
 
-impl hardy_cbor::encode::ToCbor for Flags {
+impl ToCbor for Flags {
     type Result = ();
 
-    fn to_cbor(&self, encoder: &mut hardy_cbor::encode::Encoder) -> Self::Result {
+    fn to_cbor(&self, encoder: &mut Encoder) -> Self::Result {
         encoder.emit(&u64::from(self))
     }
 }
 
-impl hardy_cbor::decode::FromCbor for Flags {
+impl FromCbor for Flags {
     type Error = Error;
 
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
-        let (value, len) = crate::error::parse_canonical::<u64, Error>(data, Error::NotCanonical)?;
+        let (value, len) = parse_canonical::<u64, Error>(data, Error::NotCanonical)?;
         Ok((value.into(), true, len))
     }
 }
