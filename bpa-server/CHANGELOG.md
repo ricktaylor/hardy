@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- With the `otel` feature, the OTLP exporters reach an `https` collector over TLS. They trust the certificates in the PEM file named by `OTEL_EXPORTER_OTLP_CERTIFICATE` (or, for one signal, `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_CERTIFICATE`), and otherwise the platform's root certificates. A certificate file that cannot be loaded is a startup error naming the variable.
+
 ### Changed
 - `--upgrade-store` (`-u`) runs recovery too, as `--recover-store` does: an upgrade can remove records for recovery to rebuild from the bundle data, so an upgrade on its own would strand that data until the next recovery. Its help says the upgrade runs in place and cannot be undone, and `--recover-store`'s says it reconciles the metadata store with the bundle store, where it claimed to recover damaged records.
 - Logging is set up by `hardy-otel` in every build: `log-level` is parsed by its `LogLevel`, and the console-only subscriber used without the `otel` feature is its `init`. Configuration files are unchanged. A refused `log-level` is reported as `invalid log level '<value>'` followed by the accepted values, and a serialized `log-level` is the lowercase name (`info` where it was `INFO`).

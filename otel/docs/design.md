@@ -33,15 +33,28 @@ Each signal type has its own SDK provider:
 - **SdkMeterProvider** - Metrics aggregation and export
 - **SdkLoggerProvider** - Log record export
 
-All providers use OTLP export over gRPC (via tonic) to a collector at `localhost:4317` by default, configurable via `OTEL_EXPORTER_OTLP_ENDPOINT`.
+All providers use OTLP export over gRPC (via tonic) to a collector at `localhost:4317` by default, configurable via `OTEL_EXPORTER_OTLP_ENDPOINT`. An `https` endpoint is reached over TLS (see [TLS to an `https` Collector](#tls-to-an-https-collector)).
 
 ## Key Design Decisions
 
 ### Single init() Entry Point
 
-Rather than requiring applications to configure each provider separately, `init()` sets up all three signal types with sensible defaults. It returns an `OtelGuard` that the caller must keep alive; dropping the guard triggers provider shutdown with proper flushing. An exporter that refuses its `OTEL_EXPORTER_OTLP_*` configuration (an endpoint that is not a URI, say) is an `InitError` for the binary to report at startup; `init()` builds all three exporters before it installs anything global, so the error leaves no state behind. Installing a second subscriber or `metrics` recorder is a caller's bug, and panics.
+Rather than requiring applications to configure each provider separately, `init()` sets up all three signal types with sensible defaults. It returns an `OtelGuard` that the caller must keep alive; dropping the guard triggers provider shutdown with proper flushing. An exporter that refuses its `OTEL_EXPORTER_OTLP_*` configuration (an endpoint that is not a URI, say), or a trusted certificate file it cannot load, is an `InitError` for the binary to report at startup; `init()` builds all three exporters before it installs anything global, so the error leaves no state behind. Installing a second subscriber or `metrics` recorder is a caller's bug, and panics.
 
 This trades flexibility for simplicity - most Hardy applications need identical telemetry configuration. The `level` parameter (a `LogLevel`) sets the default log level, which can be overridden at runtime via the `RUST_LOG` environment variable (e.g. `RUST_LOG=debug` or `RUST_LOG=hardy_bpa=trace`).
+
+### TLS to an `https` Collector
+
+With the `otlp` feature, opentelemetry-otlp is built with tonic's TLS support, and each exporter whose endpoint is `https` connects over TLS. opentelemetry-otlp 0.33 gives such an endpoint a tonic `ClientTlsConfig` with no trust anchors, and every handshake with it fails, so `init()` builds the configuration itself and hands it to each exporter builder.
+
+The trust anchors follow the OTLP exporter specification's certificate setting, which opentelemetry-otlp does not read. When `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_CERTIFICATE` or, for every signal, `OTEL_EXPORTER_OTLP_CERTIFICATE` names a PEM file, its certificates are the only trust anchors; a file that cannot be read, or holds no PEM certificate, is `InitError::Certificate`. With neither set, the trust anchors are the platform's root certificates, loaded by `rustls-native-certs` (which reads `SSL_CERT_FILE` and `SSL_CERT_DIR` in place of the platform's store when they are set); an empty store is the exporter's own `InitError::Exporter`. These are the roots tonic uses for an `https` URI given to `Endpoint::new`, so every tonic client in a binary built with `otlp` trusts the same roots. The alternatives were rejected:
+
+- **The `webpki-roots` bundle.** It is compiled in and never empty, but it cannot hold a private CA, and a collector inside a deployment commonly has a certificate from one.
+- **A mandatory certificate file, as TCPCLv4's `ca-certs` is.** TCPCLv4 peers authenticate one another in a deployment's own PKI, where public roots mean nothing. A hosted collector presents a certificate from a public CA, which the platform's roots already trust.
+
+opentelemetry-otlp applies an explicit TLS configuration to any endpoint, and tonic refuses one for a `unix:` endpoint, so `init()` gives one only to an endpoint that resolves to `https`. It resolves each signal's endpoint as opentelemetry-otlp does: the signal's `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_ENDPOINT`, then `OTEL_EXPORTER_OTLP_ENDPOINT`, then `http://localhost:4317`, with an endpoint that has no scheme taken as `https` unless `OTEL_EXPORTER_OTLP_INSECURE` (or the signal's own variable) is `true`. Giving every endpoint the configuration was rejected: a `unix:` endpoint would become an `InitError`, and an `http` endpoint would load the platform's store for nothing.
+
+The crypto provider is aws-lc-rs, through opentelemetry-otlp's `tls-aws-lc` feature. rustls chooses a process-wide provider from its crate features only when exactly one provider is enabled, and hardy-tcpclv4 builds its rustls configurations with that default; `tls-ring` would enable ring beside the aws-lc-rs that hardy-tcpclv4's rustls already enables, and a server with both would panic when it builds a TCPCLv4 TLS configuration.
 
 ### tracing as the Instrumentation Framework
 
@@ -109,12 +122,13 @@ This package does not implement a specific RFC or IETF standard. It integrates t
 |-------|---------|
 | opentelemetry | Core OpenTelemetry API |
 | opentelemetry-sdk | Provider implementations |
-| opentelemetry-otlp | OTLP/gRPC exporters |
+| opentelemetry-otlp | OTLP/gRPC exporters, with TLS through tonic and rustls (aws-lc-rs, platform roots) |
 | tracing-opentelemetry | Span export bridge |
 | opentelemetry-appender-tracing | Log export bridge |
 | tracing-subscriber | Subscriber configuration and filtering |
 | metrics | Metrics facade |
 | dashmap | Thread-safe instrument caching |
+| rustls-pki-types | Parsing a trusted certificate file's PEM |
 
 ## Testing
 
