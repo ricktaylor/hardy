@@ -201,7 +201,7 @@ Peers may refuse transfers (XFER_REFUSE) for reasons including: already received
 | Builder input | Default | Description |
 |--------|---------|-------------|
 | `listen(SocketAddr)` / `listen_default()` | no listeners | Adds a passive listening element, zero or more per RFC 9174 Section 2.1, bound eagerly by `build()`; `listen_default()` is the IANA-registered `[::]:4556` (Section 8.1) |
-| `segment_mru(NonZeroU64)` | 16384 | Maximum segment payload size to receive, advertised in SESS_INIT; a received XFER_SEGMENT is not yet checked against it |
+| `segment_mru(NonZeroU64)` | 16384 | Maximum segment payload size to receive, advertised in SESS_INIT; an inbound XFER_SEGMENT declaring more is rejected as it is decoded and ends the session |
 | `transfer_mru(NonZeroU64)` | 1 GiB | Maximum total bundle size to receive (assembled in memory) |
 | `max_idle_connections(usize)` | 6 | Soft cap on a pool's sessions, active plus idle, per remote socket address: a busy dialable pool under it dials another session; 0 closes every session after one transfer and dials without limit |
 | `connection_rate_limit(NonZeroU32)` | 64 | Maximum incoming connections per second |

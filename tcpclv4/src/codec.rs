@@ -32,6 +32,11 @@ pub enum Error {
     /// A session extension item claims more bytes than its message holds.
     #[error("extension item exceeds remaining length")]
     InvalidExtensionLength,
+
+    /// An XFER_SEGMENT declares a data length beyond the local segment MRU
+    /// (RFC 9174 Section 4.6), or beyond what this target can address.
+    #[error("data length {data_length} of an XFER_SEGMENT exceeds the segment MRU {segment_mru}")]
+    SegmentTooLarge { data_length: u64, segment_mru: u64 },
 }
 
 #[repr(u8)]
@@ -649,7 +654,7 @@ impl TransferSegmentMessage {
         Ok(())
     }
 
-    fn decode(src: &mut BytesMut) -> Result<Option<Message>, Error> {
+    fn decode(src: &mut BytesMut, segment_mru: u64) -> Result<Option<Message>, Error> {
         // header (1) + flags (1) + transfer_id (8) = 10 minimum
         if src.len() < 10 {
             return Ok(None);
@@ -698,7 +703,22 @@ impl TransferSegmentMessage {
             return Ok(None);
         }
         let data_length = src_cloned.get_u64();
-        if src_cloned.len() < data_length as usize {
+        // The bound is checked before the decoder waits for the data: a peer
+        // never sends a segment beyond the advertised segment MRU (RFC 9174
+        // Section 4.6), and waiting for an unbounded declared length would
+        // grow the frame buffer without limit. The comparison stays in u64
+        // so a 32-bit target cannot truncate the length (C31).
+        if data_length > segment_mru {
+            return Err(Error::SegmentTooLarge {
+                data_length,
+                segment_mru,
+            });
+        }
+        let data_length = usize::try_from(data_length).map_err(|_| Error::SegmentTooLarge {
+            data_length,
+            segment_mru,
+        })?;
+        if src_cloned.len() < data_length {
             return Ok(None);
         }
         // Skip the header bytes (message type, flags, transfer_id, extensions, data_length)
@@ -707,7 +727,7 @@ impl TransferSegmentMessage {
             message_flags,
             transfer_id,
             transfer_extensions,
-            data: src.split_to(data_length as usize).into(),
+            data: src.split_to(data_length).into(),
         })))
     }
 }
@@ -804,11 +824,19 @@ impl From<TransferSegmentExtensionFlags> for u8 {
     }
 }
 
-pub struct MessageCodec {}
+pub struct MessageCodec {
+    // The local segment MRU bounds the data length an inbound XFER_SEGMENT
+    // may declare (RFC 9174 Section 4.6), so a hostile length is rejected
+    // before the framed buffer commits to it.
+    segment_mru: u64,
+}
 
 impl MessageCodec {
-    pub fn new_framed<T: AsyncRead + AsyncWrite + Sized>(io: T) -> Framed<T, Self> {
-        Self {}.framed(io)
+    pub fn new_framed<T: AsyncRead + AsyncWrite + Sized>(
+        io: T,
+        segment_mru: u64,
+    ) -> Framed<T, Self> {
+        Self { segment_mru }.framed(io)
     }
 }
 
@@ -826,7 +854,7 @@ impl Decoder for MessageCodec {
         // Peek at message type without consuming it - sub-decoders will handle
         // consuming the header byte only when the full message is available
         let result = match src[0].try_into()? {
-            MessageType::XFER_SEGMENT => TransferSegmentMessage::decode(src),
+            MessageType::XFER_SEGMENT => TransferSegmentMessage::decode(src, self.segment_mru),
             MessageType::XFER_ACK => TransferAckMessage::decode(src),
             MessageType::XFER_REFUSE => TransferRefuseMessage::decode(src),
             MessageType::KEEPALIVE => {
@@ -876,15 +904,25 @@ impl Encoder<Message> for MessageCodec {
 mod tests {
     use super::*;
 
+    // Large enough that no round-trip payload trips the inbound segment
+    // bound, small enough that a test can exceed it without allocating.
+    const TEST_SEGMENT_MRU: u64 = 1 << 20;
+
+    fn test_codec() -> MessageCodec {
+        MessageCodec {
+            segment_mru: TEST_SEGMENT_MRU,
+        }
+    }
+
     fn encode_msg(msg: Message) -> BytesMut {
-        let mut codec = MessageCodec {};
+        let mut codec = test_codec();
         let mut buf = BytesMut::new();
         codec.encode(msg, &mut buf).unwrap();
         buf
     }
 
     fn decode_msg(buf: &[u8]) -> Option<Message> {
-        let mut codec = MessageCodec {};
+        let mut codec = test_codec();
         let mut src = BytesMut::from(buf);
         codec.decode(&mut src).unwrap()
     }
@@ -1090,7 +1128,7 @@ mod tests {
     // UT-TCP-01: Invalid message type byte returns error.
     #[test]
     fn serdes_invalid_message_type() {
-        let mut codec = MessageCodec {};
+        let mut codec = test_codec();
         let mut src = BytesMut::from(&[0xFF_u8][..]);
         let result = codec.decode(&mut src);
         assert!(result.is_err());
@@ -1102,6 +1140,44 @@ mod tests {
         // SESS_TERM needs 3 bytes, give it 2
         let msg = decode_msg(&[MessageType::SESS_TERM as u8, 0x00]);
         assert!(msg.is_none());
+    }
+
+    // The 18-byte XFER_SEGMENT header declaring `data_length`, no data.
+    fn xfer_segment_header(data_length: u64) -> BytesMut {
+        let mut buf = BytesMut::new();
+        buf.put_u8(MessageType::XFER_SEGMENT as u8);
+        buf.put_u8(0x01); // END, so no extension list follows the header
+        buf.put_u64(1); // transfer id
+        buf.put_u64(data_length);
+        buf
+    }
+
+    // UT-TCP-01: a declared data length beyond the local segment MRU is
+    // rejected at decode, before the framed buffer commits to it; the bound
+    // is inclusive, so a maximum-size segment still decodes.
+    #[test]
+    fn xfer_segment_huge_data_length_is_rejected() {
+        for data_length in [u64::MAX, TEST_SEGMENT_MRU + 1] {
+            let mut buf = xfer_segment_header(data_length);
+            assert!(
+                matches!(
+                    test_codec().decode(&mut buf),
+                    Err(Error::SegmentTooLarge {
+                        data_length: got,
+                        segment_mru: TEST_SEGMENT_MRU,
+                    }) if got == data_length
+                ),
+                "data length {data_length} must be rejected"
+            );
+        }
+
+        let mut buf = xfer_segment_header(TEST_SEGMENT_MRU);
+        buf.put_bytes(0x42, usize::try_from(TEST_SEGMENT_MRU).unwrap());
+        let Some(Message::TransferSegment(decoded)) = test_codec().decode(&mut buf).unwrap() else {
+            panic!("expected TransferSegment")
+        };
+        assert_eq!(decoded.data.len() as u64, TEST_SEGMENT_MRU);
+        assert!(buf.is_empty());
     }
 
     // UT-TCP-05: Reason Codes.

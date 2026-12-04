@@ -148,7 +148,7 @@ impl ConnectionContext {
             debug!(%local_addr, %remote_addr, "Unsupported protocol version {}", buffer[4]);
 
             return terminate(
-                MessageCodec::new_framed(stream),
+                MessageCodec::new_framed(stream, self.segment_mru.get()),
                 SessionTermReasonCode::VersionMismatch,
                 self.contact_timeout_duration(),
                 &self.task_cancel_token,
@@ -176,7 +176,7 @@ impl ConnectionContext {
         } else if self.tls.as_ref().is_some_and(|tls| tls.is_required()) {
             warn!(%local_addr, %remote_addr, "Peer does not support TLS, but TLS is required by configuration");
             return terminate(
-                MessageCodec::new_framed(stream),
+                MessageCodec::new_framed(stream, self.segment_mru.get()),
                 SessionTermReasonCode::ContactFailure,
                 self.contact_timeout_duration(),
                 &self.task_cancel_token,
@@ -185,11 +185,12 @@ impl ConnectionContext {
         }
 
         debug!(%local_addr, %remote_addr, "New TCP (NO-TLS) connection accepted");
+        let segment_mru = self.segment_mru.get();
         self.new_passive(
             local_addr,
             remote_addr,
             None,
-            MessageCodec::new_framed(stream),
+            MessageCodec::new_framed(stream, segment_mru),
         )
         .await
     }
@@ -370,11 +371,12 @@ impl ConnectionContext {
                 // the certificate), so a verified peer is the node it
                 // claims to be, not merely a member of the PKI.
                 debug!(%local_addr, %remote_addr, "TLS session key negotiation completed");
+                let segment_mru = self.segment_mru.get();
                 self.new_passive(
                     local_addr,
                     remote_addr,
                     None,
-                    MessageCodec::new_framed(tls_stream),
+                    MessageCodec::new_framed(tls_stream, segment_mru),
                 )
                 .await;
             }

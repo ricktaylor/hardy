@@ -115,7 +115,7 @@ impl Connector {
                 stream.shutdown().await?;
             } else {
                 terminate(
-                    MessageCodec::new_framed(stream),
+                    MessageCodec::new_framed(stream, self.context.segment_mru.get()),
                     SessionTermReasonCode::VersionMismatch,
                     self.context.contact_timeout_duration(),
                     &self.context.task_cancel_token,
@@ -148,7 +148,7 @@ impl Connector {
         {
             debug!(%local_addr, %remote_addr, "Peer does not support TLS, but TLS is required by configuration");
             terminate(
-                MessageCodec::new_framed(stream),
+                MessageCodec::new_framed(stream, self.context.segment_mru.get()),
                 SessionTermReasonCode::ContactFailure,
                 self.context.contact_timeout_duration(),
                 &self.context.task_cancel_token,
@@ -159,11 +159,12 @@ impl Connector {
         }
 
         debug!(%local_addr, %remote_addr, "New TCP (NO-TLS) connection connected");
+        let segment_mru = self.context.segment_mru.get();
         self.new_active(
             local_addr,
             remote_addr,
             None,
-            MessageCodec::new_framed(stream),
+            MessageCodec::new_framed(stream, segment_mru),
         )
         .await
     }
@@ -202,11 +203,12 @@ impl Connector {
         // authentication; a rejected certificate fails the handshake above
         debug!(%local_addr, %remote_addr, "TLS session key negotiation completed");
 
+        let segment_mru = self.context.segment_mru.get();
         self.new_active(
             local_addr,
             remote_addr,
             None,
-            MessageCodec::new_framed(tls_stream),
+            MessageCodec::new_framed(tls_stream, segment_mru),
         )
         .await
     }
