@@ -49,6 +49,45 @@ jobs:
       - name: Check linting
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
+  # Cargo unifies features across the workspace, so a workspace doc build
+  # resolves a link to an item behind a feature that the linking crate's
+  # default features do not enable; only a build of that crate alone
+  # reports the broken link. One job loops over the crates, rather than a
+  # matrix job per crate, so the crates share one toolchain setup and one
+  # dependency cache.
+  rustdoc:
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+
+      - name: Use cached dependencies and artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rustdoc
+
+      - name: Setup protoc
+        uses: ./.github/actions/setup-protoc
+        with:
+          version: ${{ env.PROTOC_VERSION }}
+
+      - name: Document the workspace (all features)
+        run: cargo doc --locked --no-deps --workspace --all-features
+
+      # An explicit `shell: bash` runs with -o pipefail, so a failing
+      # cargo metadata fails the step instead of looping over nothing.
+      - name: Document each crate (default features)
+        shell: bash
+        run: |
+          crates=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[].name')
+          for crate in $crates; do
+            cargo doc --locked --no-deps -p "$crate"
+          done
+
   tests:
     runs-on: ubuntu-latest
     steps:
