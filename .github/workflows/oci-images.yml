@@ -170,13 +170,15 @@ jobs:
         env:
           META_JSON: ${{ needs.meta.outputs.json }}
         run: |
-          mapfile -t tags < <(jq -r --arg image "$IMAGE" '.tags[] | select(startswith($image + ":"))' <<< "$META_JSON")
+          mapfile -t names < <(jq -r '[.tags[] | sub("^.*:"; "")] | unique[]' <<< "$META_JSON")
           mapfile -t annotations < <(jq -r '.annotations[]' <<< "$META_JSON")
           digests=(*)
           docker buildx imagetools create \
-            "${tags[@]/#/--tag=}" \
+            "${names[@]/#/--tag=$IMAGE:}" \
             "${annotations[@]/#/--annotation=}" \
             "${digests[@]/#/$IMAGE@sha256:}"
 
       - name: Inspect the manifest list
-        run: docker buildx imagetools inspect "$IMAGE:${{ needs.meta.outputs.version }}"
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: docker buildx imagetools inspect "$IMAGE:$VERSION"
