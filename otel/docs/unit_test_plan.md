@@ -7,7 +7,7 @@
 | **Requirements Ref** | [REQ-19](../../docs/requirements.md#req-19-a-well-featured-suite-of-management-and-monitoring-tools) |
 | **Standard Ref** | OpenTelemetry Metrics SDK 0.31, `metrics` crate 0.24 |
 | **Test Suite ID** | UTP-OTEL-01 |
-| **Version** | 1.0 |
+| **Version** | 1.1 |
 
 ## 1. Introduction
 
@@ -25,6 +25,8 @@ This document details the unit testing strategy for the `hardy-otel` module. Thi
 
 * **Macro integration:** Verifying the full path from `metrics::*!()` macros through `with_local_recorder` to the OpenTelemetry bridge.
 
+* **OTLP TLS:** Verifying that an exporter with an `https` endpoint completes a TLS handshake with the trust anchors it is configured with, and that one with any other endpoint gets no TLS configuration.
+
 ## 2. Requirements Mapping
 
 The following requirements from **[requirements.md](../../docs/requirements.md)** are verified by this plan:
@@ -35,7 +37,7 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 
 ## 3. Unit Test Cases
 
-The metrics bridge tests (§3.1 onwards) are located in `otel/src/metrics_otel.rs`, and the layer filter and endpoint tests in `otel/src/otlp.rs`; both need the `otlp` feature. The `LogLevel` tests are in `otel/tests/log_level.rs`. The console `init` tests need a build without `otlp`; `init` installs a global subscriber, so each is the only test in its binary, `otel/tests/console_init_level.rs` and `otel/tests/console_init_rust_log.rs`. The `init` error tests need `otlp` and set the environment, so each is likewise alone in its binary, `otel/tests/init_error.rs` and `otel/tests/init_error_metrics.rs`; the `Signal` test, which needs `otlp` too, is in `otel/tests/signal.rs`.
+The metrics bridge tests (§3.1 onwards) are located in `otel/src/metrics_otel.rs`, and the layer filter and endpoint tests in `otel/src/otlp.rs`; both need the `otlp` feature. The `LogLevel` tests are in `otel/tests/log_level.rs`. The console `init` tests need a build without `otlp`; `init` installs a global subscriber, so each is the only test in its binary, `otel/tests/console_init_level.rs` and `otel/tests/console_init_rust_log.rs`. The `init` error tests need `otlp` and set the environment: those in `otel/tests/init_error.rs` run one at a time and restore it, and `otel/tests/init_error_metrics.rs`, which installs a `metrics` recorder, is alone in its binary. The `Signal` test, which needs `otlp` too, is in `otel/tests/signal.rs`. The TLS unit tests are in `otel/src/tls.rs`, and the TLS handshake tests, each alone in its binary, in `otel/tests/tls_certificate.rs` and `otel/tests/tls_platform_roots.rs`; all of these need `otlp`.
 
 ### 3.0 Log Level (LogLevel)
 
@@ -73,6 +75,9 @@ Each filter is built from `RUST_LOG=info,tonic=debug` and checked as a directive
 | **Malformed endpoint** | `a_malformed_endpoint_is_an_exporter_error` | `init`, outside a runtime, with `OTEL_EXPORTER_OTLP_ENDPOINT=not a uri` | `InitError::Exporter` for `Signal::Traces`, and its message |
 | **Signal names** | `displays_the_lowercase_signal_name` | `to_string()` on each `Signal` | `traces`, `metrics`, `logs` |
 | **Malformed metrics endpoint** | `a_malformed_metrics_endpoint_installs_nothing` | `init` with only `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=not a uri` | `InitError::Exporter` for `Signal::Metrics`; no subscriber, `metrics` recorder or tracer provider installed |
+| **Missing certificate file** | `a_missing_certificate_file_is_a_certificate_error` | `init` with an `https` endpoint and `OTEL_EXPORTER_OTLP_CERTIFICATE` naming a missing file | `InitError::Certificate` for `Signal::Traces`, naming the variable and the file, with an `ErrorKind::NotFound` source, and its message |
+| **Signal certificate variable first** | `a_signal_certificate_variable_overrides_the_general_one` | `init` with an `https` endpoint, and both `OTEL_EXPORTER_OTLP_CERTIFICATE` and `OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE` naming missing files | `InitError::Certificate` naming `OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE` and its file |
+| **`unix:` endpoint takes no TLS** | `a_unix_endpoint_reads_no_certificate_file` | `init`, in a runtime, with a `unix:` traces endpoint, an `https` general endpoint, and `OTEL_EXPORTER_OTLP_CERTIFICATE` naming a missing file | `InitError::Certificate` for `Signal::Metrics`: the traces exporter read no certificate file |
 
 ### 3.0.4 Logged Endpoints
 
@@ -83,6 +88,20 @@ The endpoint `init` logs for each signal, resolved through a lookup the test sup
 | **Signal variable first** | `each_signal_reads_its_own_endpoint_first` | Every variable set | Each signal's own `OTEL_EXPORTER_OTLP_<SIGNAL>_ENDPOINT` |
 | **Shared fallback** | `the_shared_endpoint_stands_in_for_a_signal_endpoint` | Only `OTEL_EXPORTER_OTLP_ENDPOINT` set | Its value |
 | **Default** | `without_a_variable_the_endpoint_is_the_grpc_default` | No variable set | `http://localhost:4317` |
+
+### 3.0.5 OTLP TLS
+
+*Objective: Verify which endpoints get a TLS configuration, which trust anchors it holds, and that a handshake with them completes.*
+
+| Test Scenario | Test Function | Operation | Expected Value |
+| ----- | ----- | ----- | ----- |
+| **`https` scheme** | `an_https_scheme_is_tls_in_any_case_and_whatever_insecure_says` | `is_https` on `https://` and `HTTPS://`, insecure or not | `true` |
+| **`http` and `unix` schemes** | `http_and_unix_schemes_are_not_tls` | `is_https` on `http://` and `unix:///` | `false` |
+| **No scheme** | `an_endpoint_without_a_scheme_is_tls_unless_insecure` | `is_https` on `collector:4317`, and on `collector:4317/p://q` | `true`, or `false` when insecure |
+| **File without a certificate** | `a_file_without_a_pem_certificate_is_invalid_data` | `load_certificate` on a text file | `ErrorKind::InvalidData` |
+| **Certificate file** | `a_pem_certificate_file_loads_as_written` | `load_certificate` on a generated certificate's PEM | The PEM bytes |
+| **Named certificate file** | `an_https_exporter_trusts_the_certificate_file_named_for_it` | `init` with an `https` endpoint on a loopback TLS listener and `OTEL_EXPORTER_OTLP_CERTIFICATE` naming its CA, then a log export | The listener's handshake agrees ALPN `h2` |
+| **Platform roots** | `an_https_exporter_trusts_the_platform_roots` | As above, with `SSL_CERT_FILE` naming the CA and no certificate variable | The listener's handshake agrees ALPN `h2` |
 
 ### 3.1 Gauge State Tracking (InnerGauge)
 
@@ -159,6 +178,6 @@ The endpoint `init` logs for each signal, resolved through a lookup the test sup
 
 * **Command:** `cargo test -p hardy-otel --all-features`, and `cargo test -p hardy-otel` for the `LogLevel` tests without `serde` and the console `init` tests.
 
-* **Pass Criteria:** All 44 tests listed above other than the console `init` tests must return `ok` under `--all-features`, and those 2 without it.
+* **Pass Criteria:** All 54 tests listed above other than the console `init` tests must return `ok` under `--all-features`, and those 2 without it.
 
 * **Coverage Target:** 100% line coverage for `src/metrics_otel.rs` (all `GaugeFn`, `CounterFn`, `HistogramFn` trait methods and `Recorder` registration methods exercised).

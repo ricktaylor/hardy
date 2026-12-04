@@ -34,7 +34,8 @@ environment variable:
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP collector address. | `http://localhost:4317` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP collector address. An `https://` address is reached over TLS. | `http://localhost:4317` |
+| `OTEL_EXPORTER_OTLP_CERTIFICATE` | PEM file of the certificates to trust for an `https://` collector, in place of the platform's root certificates. `OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE`, `OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE`, and `OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE` set it for one signal. | The platform's root certificates |
 | `OTEL_SERVICE_NAME` | Service name reported in telemetry. | Binary name |
 
 ### Log Levels
@@ -215,6 +216,13 @@ endpoint:
 
 ```bash
 OTEL_EXPORTER_OTLP_ENDPOINT=http://collector.internal:4317
+```
+
+A collector with TLS takes an `https://` endpoint. Hardy trusts the platform's root certificates for it (`SSL_CERT_FILE` or `SSL_CERT_DIR` replace them), or only the certificates in the PEM file `OTEL_EXPORTER_OTLP_CERTIFICATE` names, as for a collector whose certificate a private CA signs. A certificate file that cannot be loaded stops the server at startup.
+
+```bash
+OTEL_EXPORTER_OTLP_ENDPOINT=https://collector.internal:4317
+OTEL_EXPORTER_OTLP_CERTIFICATE=/etc/hardy/collector-ca.pem
 ```
 
 ## Disabling Telemetry

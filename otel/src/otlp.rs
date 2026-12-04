@@ -9,6 +9,7 @@ use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_otlp::{
     LogExporter, MetricExporter, OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_LOGS_ENDPOINT,
     OTEL_EXPORTER_OTLP_METRICS_ENDPOINT, OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, SpanExporter,
+    WithTonicConfig as _,
 };
 use opentelemetry_sdk::{
     Resource, error::OTelSdkResult, logs::SdkLoggerProvider, metrics::SdkMeterProvider,
@@ -21,7 +22,7 @@ use tracing_subscriber::{
     EnvFilter, Layer as _, fmt, layer::SubscriberExt as _, registry, util::SubscriberInitExt as _,
 };
 
-use crate::{InitError, LogLevel, Signal, metrics_otel::OpenTelemetryRecorder};
+use crate::{InitError, LogLevel, Signal, metrics_otel::OpenTelemetryRecorder, tls::tls_config};
 
 fn endpoint_configured() -> bool {
     var_os("OTEL_EXPORTER_OTLP_ENDPOINT").is_some()
@@ -55,13 +56,14 @@ fn env_value(name: &str) -> Option<String> {
 }
 
 fn build_tracer_provider(resource: &Resource) -> Result<SdkTracerProvider, InitError> {
-    let exporter = SpanExporter::builder()
-        .with_tonic()
-        .build()
-        .map_err(|source| InitError::Exporter {
-            signal: Signal::Traces,
-            source,
-        })?;
+    let mut builder = SpanExporter::builder().with_tonic();
+    if let Some(config) = tls_config(Signal::Traces, &endpoint(Signal::Traces, env_value))? {
+        builder = builder.with_tls_config(config);
+    }
+    let exporter = builder.build().map_err(|source| InitError::Exporter {
+        signal: Signal::Traces,
+        source,
+    })?;
     Ok(SdkTracerProvider::builder()
         .with_resource(resource.clone())
         .with_batch_exporter(exporter)
@@ -69,13 +71,14 @@ fn build_tracer_provider(resource: &Resource) -> Result<SdkTracerProvider, InitE
 }
 
 fn build_meter_provider(resource: &Resource) -> Result<SdkMeterProvider, InitError> {
-    let exporter = MetricExporter::builder()
-        .with_tonic()
-        .build()
-        .map_err(|source| InitError::Exporter {
-            signal: Signal::Metrics,
-            source,
-        })?;
+    let mut builder = MetricExporter::builder().with_tonic();
+    if let Some(config) = tls_config(Signal::Metrics, &endpoint(Signal::Metrics, env_value))? {
+        builder = builder.with_tls_config(config);
+    }
+    let exporter = builder.build().map_err(|source| InitError::Exporter {
+        signal: Signal::Metrics,
+        source,
+    })?;
     Ok(SdkMeterProvider::builder()
         .with_periodic_exporter(exporter)
         .with_resource(resource.clone())
@@ -83,13 +86,14 @@ fn build_meter_provider(resource: &Resource) -> Result<SdkMeterProvider, InitErr
 }
 
 fn build_logger_provider(resource: &Resource) -> Result<SdkLoggerProvider, InitError> {
-    let exporter = LogExporter::builder()
-        .with_tonic()
-        .build()
-        .map_err(|source| InitError::Exporter {
-            signal: Signal::Logs,
-            source,
-        })?;
+    let mut builder = LogExporter::builder().with_tonic();
+    if let Some(config) = tls_config(Signal::Logs, &endpoint(Signal::Logs, env_value))? {
+        builder = builder.with_tls_config(config);
+    }
+    let exporter = builder.build().map_err(|source| InitError::Exporter {
+        signal: Signal::Logs,
+        source,
+    })?;
     Ok(SdkLoggerProvider::builder()
         .with_resource(resource.clone())
         .with_batch_exporter(exporter)
@@ -149,11 +153,20 @@ fn console_filter(base: EnvFilter) -> EnvFilter {
 /// The log level defaults to `level` but can be overridden via the
 /// `RUST_LOG` environment variable.
 ///
+/// An exporter whose endpoint is `https` connects over TLS. It trusts the
+/// certificates in the PEM file named by its signal's
+/// `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_CERTIFICATE` variable or,
+/// when that is unset, by `OTEL_EXPORTER_OTLP_CERTIFICATE`. With neither
+/// set, it trusts the platform's root certificates, which `SSL_CERT_FILE`
+/// and `SSL_CERT_DIR` override.
+///
 /// # Errors
 ///
 /// Returns [`InitError::Exporter`] if an OTLP exporter refuses its
 /// configuration, read from the `OTEL_EXPORTER_OTLP_*` environment
-/// variables. Nothing global is installed then.
+/// variables, or [`InitError::Certificate`] if an exporter with an `https`
+/// endpoint cannot load the trusted certificate file named for it. Nothing
+/// global is installed then.
 ///
 /// # Panics
 ///
