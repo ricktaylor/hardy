@@ -7,7 +7,7 @@
 | **Requirements Ref** | [REQ-19](../../docs/requirements.md#req-19-a-well-featured-suite-of-management-and-monitoring-tools) |
 | **Standard Ref** | OpenTelemetry Metrics SDK 0.31, `metrics` crate 0.24 |
 | **Test Suite ID** | UTP-OTEL-01 |
-| **Version** | 1.0 |
+| **Version** | 1.1 |
 
 ## 1. Introduction
 
@@ -25,6 +25,8 @@ This document details the unit testing strategy for the `hardy-otel` module. Thi
 
 * **Macro integration:** Verifying the full path from `metrics::*!()` macros through `with_local_recorder` to the OpenTelemetry bridge.
 
+* **OTLP TLS:** Verifying that an exporter with an `https` endpoint completes a TLS handshake with the trust anchors it is configured with, and that one with any other endpoint gets no TLS configuration.
+
 ## 2. Requirements Mapping
 
 The following requirements from **[requirements.md](../../docs/requirements.md)** are verified by this plan:
@@ -35,7 +37,7 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 
 ## 3. Unit Test Cases
 
-The metrics bridge tests (§3.1 onwards) are located in `otel/src/metrics_otel.rs` and need the `otlp` feature. The `LogLevel` tests are in `otel/tests/log_level.rs`, and the `init` error test, which needs `otlp`, is in `otel/tests/init_error.rs`.
+The metrics bridge tests (§3.1 onwards) are located in `otel/src/metrics_otel.rs` and need the `otlp` feature. The `LogLevel` tests are in `otel/tests/log_level.rs`. The `init` error tests are in `otel/tests/init_error.rs`, the TLS unit tests in `otel/src/tls.rs`, and the TLS handshake tests in `otel/tests/tls_certificate.rs` and `otel/tests/tls_platform_roots.rs`; all of these need `otlp`.
 
 ### 3.0 Log Level (LogLevel)
 
@@ -54,6 +56,24 @@ The metrics bridge tests (§3.1 onwards) are located in `otel/src/metrics_otel.r
 | Test Scenario | Test Function | Operation | Expected Value |
 | ----- | ----- | ----- | ----- |
 | **Malformed endpoint** | `a_malformed_endpoint_is_an_exporter_error` | `init` with `OTEL_EXPORTER_OTLP_ENDPOINT=not a uri` | `InitError::Exporter` for `traces` |
+| **Missing certificate file** | `a_missing_certificate_file_is_a_certificate_error` | `init` with an `https` endpoint and `OTEL_EXPORTER_OTLP_CERTIFICATE` naming a missing file | `InitError::Certificate` for `traces`, naming the variable and the file, with an `ErrorKind::NotFound` source |
+| **Signal certificate variable first** | `a_signal_certificate_variable_overrides_the_general_one` | `init` with an `https` endpoint, and both `OTEL_EXPORTER_OTLP_CERTIFICATE` and `OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE` naming missing files | `InitError::Certificate` naming `OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE` and its file |
+| **`unix:` endpoint takes no TLS** | `a_unix_endpoint_reads_no_certificate_file` | `init` with a `unix:` traces endpoint, an `https` general endpoint, and `OTEL_EXPORTER_OTLP_CERTIFICATE` naming a missing file | `InitError::Certificate` for `metrics`: the traces exporter read no certificate file |
+
+### 3.0.2 OTLP TLS
+
+*Objective: Verify which endpoints get a TLS configuration, which trust anchors it holds, and that a handshake with them completes.*
+
+| Test Scenario | Test Function | Operation | Expected Value |
+| ----- | ----- | ----- | ----- |
+| **`https` scheme** | `an_https_scheme_is_tls_in_any_case_and_whatever_insecure_says` | `is_https` on `https://` and `HTTPS://`, insecure or not | `true` |
+| **`http` and `unix` schemes** | `http_and_unix_schemes_are_not_tls` | `is_https` on `http://` and `unix:///` | `false` |
+| **No scheme** | `an_endpoint_without_a_scheme_is_tls_unless_insecure` | `is_https` on `collector:4317`, and on `collector:4317/p://q` | `true`, or `false` when insecure |
+| **Default endpoint** | `the_default_endpoint_is_not_tls` | `is_https` with no endpoint set | `false` |
+| **File without a certificate** | `a_file_without_a_pem_certificate_is_invalid_data` | `load_certificate` on a text file | `ErrorKind::InvalidData` |
+| **Certificate file** | `a_pem_certificate_file_loads_as_written` | `load_certificate` on a generated certificate's PEM | The PEM bytes |
+| **Named certificate file** | `an_https_exporter_trusts_the_certificate_file_named_for_it` | `init` with an `https` endpoint on a loopback TLS listener and `OTEL_EXPORTER_OTLP_CERTIFICATE` naming its CA, then a log export | The listener's handshake agrees ALPN `h2` |
+| **Platform roots** | `an_https_exporter_trusts_the_platform_roots` | As above, with `SSL_CERT_FILE` naming the CA and no certificate variable | The listener's handshake agrees ALPN `h2` |
 
 ### 3.1 Gauge State Tracking (InnerGauge)
 

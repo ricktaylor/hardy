@@ -42,8 +42,7 @@ With `otlp`:
   OTEL specification
 - **Lazy instrument creation** -- OTEL instruments are created on first use
   and cached in concurrent `DashMap`s
-- **OTLP export** -- traces, metrics, and logs are exported over gRPC
-  (tonic) to any OTLP-compatible collector
+- **OTLP export** -- traces, metrics, and logs are exported over gRPC (tonic) to any OTLP-compatible collector, over TLS to an `https` endpoint, trusting the PEM file `OTEL_EXPORTER_OTLP_CERTIFICATE` names or else the platform's root certificates
 - **Telemetry loop suppression** -- internal OTEL and transport crate logs
   are filtered to prevent feedback loops
 
@@ -53,8 +52,8 @@ With `otlp`:
 // In your binary's main():
 // `config.log_level` is a `hardy_otel::LogLevel`, read from the
 // binary's configuration (`LogLevel::default()` is `info`).
-// With `otlp`, an `OTEL_EXPORTER_OTLP_*` setting an exporter refuses is
-// an `InitError`.
+// With `otlp`, an `OTEL_EXPORTER_OTLP_*` setting an exporter refuses, or
+// a trusted certificate file it cannot load, is an `InitError`.
 let _guard = hardy_otel::init(
     env!("CARGO_PKG_NAME"),
     env!("CARGO_PKG_VERSION"),

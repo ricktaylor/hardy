@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- With the `otel` feature, the OTLP exporters reach an `https` collector over TLS. They trust the certificates in the PEM file named by `OTEL_EXPORTER_OTLP_CERTIFICATE` (or, for one signal, `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_CERTIFICATE`), and otherwise the platform's root certificates. A certificate file that cannot be loaded is a startup error naming the variable.
+
 ### Changed
 - The `otel` feature is on by default, as it is for `hardy-bpa-server`: the server exports traces, metrics, and logs over OTLP/gRPC to `OTEL_EXPORTER_OTLP_ENDPOINT`, or to `localhost:4317` when that is unset, and the `metrics` macros record through OTLP instead of being discarded. With no collector listening, export failures are not logged unless an `OTEL_EXPORTER_OTLP_*ENDPOINT` variable is set, and exit waits for the final export to time out. A malformed `OTEL_EXPORTER_OTLP_*` variable is a startup error naming the setting. Build with `--no-default-features` for console logging only.
 - Static `peers` are kept connected: the server dials each again whenever no session to it remains, at most once every 5 seconds, until it is cancelled (a name lookup or dial in progress included) or unregisters from the BPA. It used to dial a peer only until the first session was up.
