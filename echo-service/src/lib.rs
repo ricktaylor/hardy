@@ -154,6 +154,12 @@ impl hardy_bpa::services::Service for EchoService {
     ) {
     }
 
+    /// Receives the delivered bundle to completion and reflects it.
+    /// A failed response send is transient and propagates, so the
+    /// request bundle is parked as `WaitingForService` and re-delivered
+    /// to the endpoint's next registration rather than the reply being
+    /// lost. A permanent failure (an unparseable request, or one the
+    /// spec says not to answer) completes the delivery instead.
     // Interim: the request is buffered whole before it is parsed (see
     // bpa/docs/streaming_pipeline_design.md).
     async fn on_deliver(
