@@ -8,9 +8,11 @@
 # Tests:
 #   1. Startup with static routes file → BPA starts successfully
 #   2. Hot-reload: modify routes file → BPA reloads without error
-#   3. File removal: delete routes file → BPA handles gracefully
-#   4. File restore: recreate routes file → BPA reloads without error
-#   5. Ping echo service → BPA is functional after reload cycle
+#   3. File removal: delete routes file → routes kept, error logged
+#   4. Bad edit: write a file that fails to parse → routes kept, error logged
+#   5. Empty file → both routes withdrawn
+#   6. File restore: recreate routes file → route re-installed
+#   7. Ping echo service → BPA is functional after reload cycle
 #
 # Usage:
 #   ./bpa-server/tests/test_static_routes.sh [--skip-build]
@@ -188,42 +190,68 @@ else
     FAILURES=$((FAILURES + 1))
 fi
 
-# TEST 3: File removal withdraws both routes
-log_step "TEST 3: File removal"
+# TEST 3: Deleting the file keeps both routes installed
+log_step "TEST 3: File removal keeps the routes"
 rm -f "$ROUTES_FILE"
-if wait_for_log "$BPA_LOG" "Removed route .*source 'static_routes'" 2 15 "$BPA_PID" \
+if wait_for_log "$BPA_LOG" "Keeping the installed static routes" 1 15 "$BPA_PID" \
+    && [ "$(grep -c "Removed route .*source 'static_routes'" "$BPA_LOG")" -eq 0 ] \
     && kill -0 "$BPA_PID" 2>/dev/null; then
     log_info "TEST 3: PASSED"
 else
-    log_error "TEST 3: FAILED (routes not withdrawn after file removal)"
+    log_error "TEST 3: FAILED (routes withdrawn, or no error logged, after file removal)"
     FAILURES=$((FAILURES + 1))
 fi
 
-# TEST 4: File restore re-installs the route (second add of ipn:*.*.*)
-log_step "TEST 4: File restore"
+# TEST 4: A file that fails to parse keeps both routes installed
+log_step "TEST 4: A bad edit keeps the routes"
+cat > "$ROUTES_FILE" <<EOF
+ipn:*.*.* via Broken
+EOF
+if wait_for_log "$BPA_LOG" "Keeping the installed static routes" 2 15 "$BPA_PID" \
+    && [ "$(grep -c "Removed route .*source 'static_routes'" "$BPA_LOG")" -eq 0 ] \
+    && kill -0 "$BPA_PID" 2>/dev/null; then
+    log_info "TEST 4: PASSED"
+else
+    log_error "TEST 4: FAILED (routes withdrawn, or no error logged, after a bad edit)"
+    FAILURES=$((FAILURES + 1))
+fi
+
+# TEST 5: An empty file withdraws both routes
+log_step "TEST 5: An empty file withdraws the routes"
+: > "$ROUTES_FILE"
+if wait_for_log "$BPA_LOG" "Removed route .*source 'static_routes'" 2 15 "$BPA_PID" \
+    && kill -0 "$BPA_PID" 2>/dev/null; then
+    log_info "TEST 5: PASSED"
+else
+    log_error "TEST 5: FAILED (routes not withdrawn by an empty file)"
+    FAILURES=$((FAILURES + 1))
+fi
+
+# TEST 6: Restoring the file re-installs the route (second add of ipn:*.*.*)
+log_step "TEST 6: File restore"
 cat > "$ROUTES_FILE" <<EOF
 ipn:*.*.* drop
 EOF
 if wait_for_log "$BPA_LOG" "Adding route .*source 'static_routes'" 3 15 "$BPA_PID" \
     && kill -0 "$BPA_PID" 2>/dev/null; then
-    log_info "TEST 4: PASSED"
+    log_info "TEST 6: PASSED"
 else
-    log_error "TEST 4: FAILED (route not re-installed after restore)"
+    log_error "TEST 6: FAILED (route not re-installed after restore)"
     FAILURES=$((FAILURES + 1))
 fi
 
-# TEST 5: Ping echo — BPA still functional
-log_step "TEST 5: Ping echo service"
+# TEST 7: Ping echo — BPA still functional
+log_step "TEST 7: Ping echo service"
 if "$BP_BIN" ping "ipn:1.7" "127.0.0.1:$NODE_PORT" --count "$PING_COUNT" 2>&1; then
-    log_info "TEST 5: PASSED"
+    log_info "TEST 7: PASSED"
 else
-    log_error "TEST 5: FAILED"
+    log_error "TEST 7: FAILED"
     FAILURES=$((FAILURES + 1))
 fi
 
 echo ""
 if [ $FAILURES -eq 0 ]; then
-    log_info "All 5 tests passed"
+    log_info "All 7 tests passed"
 else
     log_error "$FAILURES test(s) failed"
     exit 1

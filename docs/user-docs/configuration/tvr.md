@@ -16,7 +16,7 @@ variables (`HARDY_TVR_` prefix, `__` for nesting).
 | `agent-name` | String | `hardy-tvr` | Routing agent name registered with BPA. |
 | `priority` | Integer | `100` | Default route priority for contacts without explicit priority. |
 | `contact-plan` | File path | *(none)* | Path to contact plan file. If omitted, gRPC-only mode. |
-| `watch` | Boolean | `true` | Monitor contact plan file for changes. |
+| `watch` | `native`, `poll`, `none` | `native` | Monitor the contact plan file for changes and reload it: `native` uses OS file events, `poll` checks periodically (works in Docker), `none` disables reloading. |
 | `grpc-listen` | Address | `[::1]:50052` | TVR gRPC service listen address. |
 | `log-level` | `trace`, `debug`, `info`, `warn`, `error` | `info` | Logging verbosity. |
 
@@ -115,15 +115,13 @@ EOF
 
 ## Hot-Reload
 
-When `watch = true` (the default), hardy-tvr monitors the contact plan
-file for changes using filesystem notifications with a 1-second
-debounce window.
+Unless `watch` is `none`, hardy-tvr monitors the contact plan file for changes, with a 1-second debounce window. A contact plan missing at startup installs no contacts.
 
-- **File modified**: re-parse and compute diff — new contacts are
-  scheduled, removed contacts are withdrawn, unchanged contacts are
-  unaffected.
-- **File deleted**: all contacts from the file source are withdrawn.
-- **Parse errors on reload**: logged, existing contacts kept.
+- **File modified**: re-parse and compute the difference. New contacts are scheduled, removed contacts are withdrawn, and unchanged contacts are left alone. A contact that names the default priority is the same contact as one that leaves it out.
+- **File deleted, unreadable or unparseable**: logged as an error beginning `Keeping the current contacts`, and the existing contacts are kept.
+- **File left with no contacts** (empty, blank, or with every line commented out): all contacts from the file source are withdrawn, and a warning `'<file>' contains no contacts: withdrew N contacts` is logged.
+
+Each load logs `Contact plan loaded: N added, M removed, K unchanged`. In a build with the `otel` feature, a reload also increments `tvr_file_reloads` with `outcome` set to `success` or `error`. To replace the plan, write the new one to a temporary file in the same directory and rename it over the plan. A plan rewritten in place can be read while it is empty or holds only its first lines, and either is a valid plan that withdraws the contacts it does not yet name.
 
 ## Metrics
 
@@ -138,4 +136,4 @@ following metrics are available:
 | `tvr_route_installs` | counter | Route install operations |
 | `tvr_route_withdrawals` | counter | Route withdrawal operations |
 | `tvr_sessions` | gauge | Active gRPC sessions |
-| `tvr_file_reloads` | counter | File reload attempts (label: `outcome`) |
+| `tvr_file_reloads` | counter | File reload attempts (label `outcome`: `success` or `error`) |

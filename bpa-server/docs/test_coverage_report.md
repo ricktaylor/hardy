@@ -9,7 +9,7 @@
 
 ## 1. LLR Coverage Summary (Requirements Verification Matrix)
 
-9 of 12 server-specific scenarios pass (3 config + 3 lifecycle implicit + 3 static routes). No formal LLRs are assigned to this crate — configuration requirements (3.1.5, 7.1.x, 7.2.x) are passthrough concerns verified by the respective backend crates. Protocol correctness is verified by `hardy-bpa`, `hardy-proto`, and `hardy-tcpclv4` test suites.
+All 13 server-specific scenarios pass: 8 configuration, 2 static routes, and 3 lifecycle scenarios verified implicitly. No formal LLRs are assigned to this crate — configuration requirements (3.1.5, 7.1.x, 7.2.x) are passthrough concerns verified by the respective backend crates. Protocol correctness is verified by `hardy-bpa`, `hardy-proto`, and `hardy-tcpclv4` test suites.
 
 | Part 4 Ref | Requirement | Result | Verified By |
 | :--- | :--- | :--- | :--- |
@@ -21,15 +21,19 @@
 | — | CLA config | **Pass** | `cla_list_parsing`, `empty_cla_list` |
 | — | BPSec key store & bindings configuration | **Pass** | `bpsec.rs` `load_tests` (8 tests), `bpsec_config_parses`, `no_bpsec_config` |
 | — | BPSec pattern-based key resolution | **Pass** | `bpsec.rs` `tests` (16 tests) |
+| — | Static routes file parsing | **Pass** | `static_routes/loader.rs` (15 tests) |
+| — | Static routes reload | **Pass** | `static_routes/agent.rs` (10 tests), `test_static_routes.sh` (7 tests) |
 | 3.2 | Process startup | **Pass** | Interop + CI (implicit) |
 | 3.2 | BPA gRPC registration | **Pass** | Interop + CI (implicit) |
 | 3.2 | Graceful shutdown | **Pass** | Interop + CI (implicit) |
 
 ## 2. Test Inventory
 
-### Unit Tests (62 tests)
+### Unit Tests (83 tests)
 
-#### Configuration (`config/mod.rs` — 23 tests)
+The configuration tests are listed by name below; the other groups are described by what they cover.
+
+#### Configuration (`config/mod.rs`, `config/storage.rs` — 34 tests)
 
 | Test Function | Plan Ref | Scope |
 | :--- | :--- | :--- |
@@ -39,6 +43,7 @@
 | `json_config` | CFG-02 | JSON file works identically |
 | `env_overrides_file` | CFG-03 | Env var overrides file value |
 | `env_overrides_nested_fields` | CFG-03 | `__` separator for nested fields |
+| `config_file_env_var_is_not_a_schema_key` | CFG-03 | `HARDY_BPA_SERVER_CONFIG_FILE` names the file and is not a schema key |
 | `missing_config_file_errors` | CFG-04 | Non-existent file → error |
 | `invalid_log_level_errors` | CFG-04 | Bad log level → error |
 | `zero_pool_size_errors` | CFG-04 | Zero processing pool → error |
@@ -47,15 +52,27 @@
 | `malformed_yaml_errors` | CFG-04 | Invalid YAML → error |
 | `malformed_toml_errors` | CFG-04 | Invalid TOML → error |
 | `malformed_json_errors` | CFG-04 | Invalid JSON → error |
+| `unknown_fields_are_refused` | CFG-04 | Unknown key → error, at the top level and inside a section |
 | `storage_memory_config` | CFG-05 | Memory storage type selection |
+| `pool_timings_parse_and_round_trip` | CFG-05 | PostgreSQL pool timings parse as durations and serialize back |
+| `absent_and_null_timings_are_none` | CFG-05 | Absent or null pool timing → backend default |
+| `non_positive_calendar_and_malformed_timings_are_refused` | CFG-05 | Zero, negative, calendar-unit or malformed pool timing → error |
 | `cla_list_parsing` | CFG-06 | TCPCLv4 CLA entry |
 | `empty_cla_list` | CFG-06 | Empty CLA list valid |
+| `cla_tls_block_parsing` | CFG-06 | TCPCLv4 `tls` block: trust anchor, identity, client auth |
+| `tcpclv4_address_is_refused` | CFG-06 | Removed `address` key → error naming `listeners` |
+| `tcpclv4_empty_listeners_is_dial_only` | CFG-06 | `listeners: []` → dial-only |
+| `tcpclv4_keepalive_null_is_refused` | CFG-06 | `keepalive-interval: null` → error |
 | `echo_service_parsing` | — | Integer + string service IDs |
-| `unknown_fields_ignored` | — | Extra fields accepted |
-| `single_node_id` | — | Single string node ID |
-| `multiple_node_ids` | — | List with IPN + DTN |
+| `single_admin_endpoint_via_alias` | — | Single admin endpoint, through the `node-ids` alias |
+| `admin_endpoint_per_scheme` | — | Admin endpoint list with IPN + DTN |
+| `ipn_legacy_nodes_and_rfc9171_validity_parse` | — | `ipn-legacy-nodes` and `rfc9171-validity` sections |
 | `bpsec_config_parses` | — | BPSec section parsed into typed config |
 | `no_bpsec_config` | — | Absent BPSec section is valid |
+| `example_config_parses` | — | Shipped `config.yaml` parses |
+| `examples_config_parses` | — | Shipped `examples/config.yaml` parses |
+
+The three pool timing tests build only with the `postgres-storage` feature, and `example_config_parses` only with `grpc`, `postgres-storage`, `s3-storage` and `tcpclv4` together, so a default build runs 30 of the 34.
 
 #### BPSec Key Configuration (`bpsec.rs` `load_tests` — 8 tests)
 
@@ -69,15 +86,21 @@ The `PatternKeySource` resolution logic: EID pattern matching (wildcard, specifi
 
 Parser tests for the static routes file format: via/drop/reflect actions, priority, comments, blank lines, CRLF, multi-line, error messages.
 
-#### Static Routes Integration (`tests/test_static_routes.sh` — 5 tests)
+#### Static Routes Reload (`static_routes/agent.rs` — 10 tests)
+
+`reload_routes` through a recording `RoutingSink`: a routes file that is deleted, or fails to parse or to read, keeps the installed routes (no `remove_route`) and returns the matching `LoadError`; a file with no routes withdraws them; a file missing or failing to parse at startup installs nothing. A route that names the default priority is the same route as one that leaves it out, and a route with its own priority is installed at it. A route the RIB rejects stays untracked and is tried again at the next reload, and a route whose withdrawal fails stays tracked.
+
+#### Static Routes Integration (`tests/test_static_routes.sh` — 7 tests)
 
 | Test | Scope |
 | :--- | :--- |
 | TEST 1: Startup with routes | BPA starts with routes file |
-| TEST 2: Hot-reload | Modify routes file, BPA reloads without error |
-| TEST 3: File removal | Delete routes file, BPA handles gracefully |
-| TEST 4: File restore | Recreate routes file, BPA reloads without error |
-| TEST 5: Ping echo | BPA functional after reload cycle |
+| TEST 2: Hot-reload | Modify routes file, the new route is installed |
+| TEST 3: File removal | Delete routes file, routes kept and an error logged |
+| TEST 4: Bad edit | A file that fails to parse, routes kept and an error logged |
+| TEST 5: Empty file | An empty routes file withdraws both routes |
+| TEST 6: File restore | Recreate routes file, the route is installed again |
+| TEST 7: Ping echo | BPA functional after reload cycle |
 
 ### Cross-Coverage from Other Test Suites
 
@@ -90,12 +113,13 @@ Lifecycle scenarios (startup, registration, shutdown) are exercised by:
 
 | Source | Scope | Planned | Implemented | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| Configuration (CFG-01..06) | Defaults, parsing, env, validation, storage, CLA | 6 | 6 | Complete (23 tests) |
+| Configuration (CFG-01..06) | Defaults, parsing, env, validation, storage, CLA | 6 | 6 | Complete (34 tests) |
 | BPSec key configuration & resolution | Config validation + `PatternKeySource` | — | 24 | Complete |
 | Static routes parser | Parser unit tests | — | 15 | Complete |
+| Static routes reload | A missing or bad file keeps routes; an empty file withdraws | — | 10 | Complete |
 | Lifecycle (SYS-01..03) | Startup, registration, shutdown | 3 | 3 | Exercised by interop + CI (implicit) |
 | Lifecycle (SYS-04) | Crash recovery | — | — | Delegated to bpa + storage harness |
-| Lifecycle (SYS-05) | Config reload (static routes) | 1 | 1 | Complete (`test_static_routes.sh`, 5 tests) |
+| Lifecycle (SYS-05) | Config reload (static routes) | 1 | 1 | Complete (`test_static_routes.sh`, 7 tests) |
 | Observability (OTEL-01..03) | Trace, metric, log export | — | — | Delegated to [`COMP-OTEL-01`](../../otel/docs/component_test_plan.md) |
 | Performance, stress, packaging | System-level non-functional | 27 | 0 | Full Activity scope |
 | **Total** | | **37** | **27** | **73%** |
@@ -114,7 +138,7 @@ lcov --summary lcov.info
   functions..: 72.0% (134 of 186 functions)
 ```
 
-Unit tests (62) exercise configuration loading and validation, BPSec key configuration and resolution, and static routes parsing.
+Unit tests (83) exercise configuration loading and validation, BPSec key configuration and resolution, and static routes parsing and reload.
 
 ## 5. Key Gaps
 
@@ -124,4 +148,4 @@ Unit tests (62) exercise configuration loading and validation, BPSec key configu
 
 ## 6. Conclusion
 
-62 unit tests cover configuration loading (23 tests across YAML, TOML, JSON, env overrides, validation, and error handling), BPSec key configuration and pattern-based key resolution (24 tests), and static routes parsing (15 tests). All 6 configuration test scenarios (CFG-01..06) from the test plan are covered. Lifecycle scenarios (startup, registration, shutdown) are verified implicitly by interop and CI tests. 27 of 37 planned scenarios implemented (73%). Crash recovery (SYS-04) is delegated to the bpa and storage harness. OTEL export (OTEL-01..03) is delegated to the hardy-otel crate — all binaries use the same `hardy_otel::init()`. Remaining gap is performance — Full Activity scope.
+83 unit tests cover configuration loading (34 tests across YAML, TOML, JSON, env overrides, validation, and error handling), BPSec key configuration and pattern-based key resolution (24 tests), static routes parsing (15 tests), and static routes reload (10 tests). All 6 configuration test scenarios (CFG-01..06) from the test plan are covered. Lifecycle scenarios (startup, registration, shutdown) are verified implicitly by interop and CI tests. 27 of 37 planned scenarios implemented (73%). Crash recovery (SYS-04) is delegated to the bpa and storage harness. OTEL export (OTEL-01..03) is delegated to the hardy-otel crate — all binaries use the same `hardy_otel::init()`. Remaining gap is performance — Full Activity scope.

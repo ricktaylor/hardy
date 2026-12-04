@@ -30,13 +30,13 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 | ----- | ----- | ----- |
 | **6.1** | Specify start of contact period | `start` field or cron expression |
 | **6.2** | Specify duration of contact period | `end` field or `duration` with cron |
-| **6.2a** | Specify expected periodicity | Cron expression |
 | **6.3** | Specify expected bandwidth | `bandwidth` field parsed (not enforced; PeerLinkInfo pending) |
-| **6.4** | Updatable without restart | File hot-reload + TVR gRPC service |
+| **6.4** | Specify expected periodicity | Cron expression |
+| **6.6** | Updatable without restart | File hot-reload + TVR gRPC service |
 
 ## 3. Unit Test Cases
 
-### 3.1 Cron Parsing — 5-Field (REQ-6.2a)
+### 3.1 Cron Parsing — 5-Field (REQ-6.4)
 
 *Objective: Verify parsing of standard 5-field cron expressions into correct bitsets.*
 
@@ -58,7 +58,7 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 | **Seconds Field** | Specific second, minute, hour. | `src/cron.rs` | `30 0 8 * * *` | second = bit 30, minute = bit 0, hour = bit 8. |
 | **Every 10 Seconds** | Step in seconds field. | `src/cron.rs` | `*/10 * * * * *` | second bits 0, 10, 20, 30, 40, 50. |
 
-### 3.3 Cron Parsing — Named Values (REQ-6.2a)
+### 3.3 Cron Parsing — Named Values (REQ-6.4)
 
 *Objective: Verify named weekday and month aliases.*
 
@@ -72,7 +72,7 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 | **Named Month List** | Comma-separated months. | `src/cron.rs` | `0 8 * JAN,JUN,DEC *` | month bits 1, 6, 12. |
 | **Sunday Alias (7)** | Numeric 7 folds to bit 0. | `src/cron.rs` | `0 0 * * 7` | Same as `0 0 * * 0`. |
 
-### 3.4 Cron Parsing — Shortcuts (REQ-6.2a)
+### 3.4 Cron Parsing — Shortcuts (REQ-6.4)
 
 *Objective: Verify `@` shortcut expansion.*
 
@@ -161,7 +161,7 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 | **Scheduled Drop** | Drop action with time window. | `src/parser.rs` | `... drop start <t1> end <t2>` | `Action::Drop` + `Schedule::OneShot`. |
 | **Drop with Reason and Schedule** | Full drop specification. | `src/parser.rs` | `... drop 6 start <t1> end <t2>` | Both reason and schedule. |
 
-### 3.11 Contact Plan Parser — Recurring Schedule (REQ-6.1, 6.2, 6.2a)
+### 3.11 Contact Plan Parser — Recurring Schedule (REQ-6.1, 6.2, 6.4)
 
 *Objective: Verify parsing of cron-based recurring contacts.*
 
@@ -249,7 +249,7 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 | **Events Fire in Order** | Multiple contacts, ordered. | `src/scheduler.rs` | Two one-shot contacts | Events fire by timestamp. |
 | **Deactivate Before Activate** | Same-time tie-breaking. | `src/scheduler.rs` | End of A = Start of B | Deactivate A fires before Activate B. |
 
-### 3.18 Scheduler — Recurring Contacts (REQ-6.1, 6.2, 6.2a)
+### 3.18 Scheduler — Recurring Contacts (REQ-6.1, 6.2, 6.4)
 
 *Objective: Verify lazy recurrence expansion and re-scheduling.*
 
@@ -260,7 +260,7 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 | **Reschedules After Deactivate** | Next pair after window ends. | `src/scheduler.rs` | Process deactivate event | New Activate + Deactivate scheduled. |
 | **Respects Until** | No rescheduling past until. | `src/scheduler.rs` | until < next occurrence | No further events after until. |
 
-### 3.19 Scheduler — Replace and Diff (REQ-6.4)
+### 3.19 Scheduler — Replace and Diff (REQ-6.6)
 
 *Objective: Verify content-based diffing for hot-reload.*
 
@@ -342,6 +342,20 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 | **Env Override (CFG-03)** | Verify environment variables take precedence over config file values. | `src/config.rs` | File + env `HARDY_TVR_LOG_LEVEL`. | Env var wins. |
 
 Additional validation tests cover: missing config file → error, invalid log level, malformed YAML/TOML, unknown fields ignored, contact plan path, watch disabled, and priority zero.
+
+### 3.26 Contact Plan Reload (REQ-6.6)
+
+*Objective: Verify that a watched reload never withdraws contacts on a missing or bad file, that an empty file withdraws them, and that a load at startup with a missing or bad file installs nothing.*
+
+| Test Scenario | Description | Source File | Input | Expected Output |
+| ----- | ----- | ----- | ----- | ----- |
+| **Parse Error Keeps Contacts** | Reload a plan that fails to parse. | `src/contact_plan.rs` | Installed contact, then `via Broken` | No route withdrawn. |
+| **Read Error Keeps Contacts** | Reload a plan that cannot be read. | `src/contact_plan.rs` | Installed contact, then non-UTF-8 bytes | No route withdrawn. |
+| **Deleted Plan Keeps Contacts** | Reload after the file is deleted. | `src/contact_plan.rs` | Installed contact, then file removed | No route withdrawn. |
+| **Empty Plan Withdraws** | Reload an empty file. | `src/contact_plan.rs` | Installed contact, then an empty file | Route withdrawn; restoring the file re-installs it. |
+| **Default Priority Named** | Reload a plan that names the default priority the contact used. | `src/contact_plan.rs` | Installed contact, then the same contact with `priority` set to the default | No route withdrawn or re-added. |
+| **Missing Plan At Startup** | Load at startup with no file. | `src/contact_plan.rs` | No file | No route installed. |
+| **Parse Error At Startup** | Load at startup a plan that fails to parse. | `src/contact_plan.rs` | `via Broken` | No route installed. |
 
 ## 4. Execution & Pass Criteria
 

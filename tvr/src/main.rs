@@ -1,11 +1,14 @@
+use std::{path::PathBuf, sync::Arc};
+
 use clap::Parser;
 use hardy_async::TaskPool;
 use hardy_bpa::bpa::BpaRegistration;
-use std::path::PathBuf;
-use std::sync::Arc;
 use tracing::{error, info};
 
+use self::contact_plan::{load_at_startup, reload_on_change};
+
 mod config;
+mod contact_plan;
 mod contacts;
 mod cron;
 mod duration;
@@ -51,7 +54,6 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn inner_main(config: config::Config) -> anyhow::Result<()> {
-    // Describe metrics
     metrics::describe_gauge!(
         "tvr_contacts",
         metrics::Unit::Count,
@@ -84,16 +86,14 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
         "Contact plan file reload attempts"
     );
 
-    // Create scheduler channel (handle available immediately, task starts after registration)
+    // The handle works at once; the task starts after registration.
     let (scheduler_handle, scheduler_rx) = scheduler::channel();
 
-    // Create the routing agent
     let agent = Arc::new(contacts::TvrAgent::new(
         config.priority,
         scheduler_handle.clone(),
     ));
 
-    // Connect to BPA and register as a RoutingAgent
     info!("Connecting to BPA at {}", config.bpa_address);
 
     let remote_bpa = hardy_proto::client::RemoteBpa::new(config.bpa_address);
@@ -112,88 +112,36 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
     let tasks = TaskPool::new();
     hardy_async::signal::listen_for_cancel(&tasks);
 
-    // Start scheduler task (sink is now available after registration)
+    // The sink exists only once registration has completed.
     {
         let sink = agent.sink().expect("sink should be set after registration");
         scheduler::start(scheduler_rx, sink, &tasks);
     }
 
-    // Start TVR gRPC session server
     server::start(config.grpc_listen, &agent, &tasks).await;
 
-    // Load contact plan file if configured
-    if let Some(contact_plan) = &config.contact_plan {
-        info!("Loading contact plan from '{}'", contact_plan.display());
-        match parser::load_contacts(
-            contact_plan,
-            false,
-            !matches!(config.watch, config::WatchConfig::None),
-        )
-        .await
-        {
-            Ok(contacts) => {
-                let source = format!("file:{}", contact_plan.display());
-                if let Some(result) = scheduler_handle
-                    .replace_contacts(&source, contacts, config.priority)
-                    .await
-                {
-                    info!(
-                        "Loaded contact plan: {} added, {} active",
-                        result.added,
-                        result.added - result.removed, // all new on first load
-                    );
-                }
-            }
-            Err(e) => {
-                error!("Failed to load contact plan: {e}");
-            }
-        }
+    if let Some(plan) = &config.contact_plan {
+        let source = format!("file:{}", plan.display());
+        load_at_startup(plan, &source, config.priority, &scheduler_handle).await;
         if let Some(watch_mode) = config.watch.into() {
-            let contact_plan = contact_plan.clone();
-            let source = format!("file:{}", contact_plan.display());
+            let plan = plan.clone();
             let priority = config.priority;
             let scheduler = scheduler_handle.clone();
             let cancel = tasks.cancel_token().clone();
 
             info!(
                 "Watching contact plan file '{}' for changes",
-                contact_plan.display()
+                plan.display()
             );
 
             hardy_async::spawn!(tasks, "contact_plan_watcher", async move {
-                let watch_path = contact_plan.clone();
+                let watch_path = plan.clone();
                 hardy_async::watcher::watch(&watch_path, watch_mode, cancel, move || {
-                    let contact_plan = contact_plan.clone();
+                    let plan = plan.clone();
                     let source = source.clone();
                     let scheduler = scheduler.clone();
                     async move {
-                        if !contact_plan.exists() {
-                            info!("Contact plan file removed, withdrawing all contacts");
-                            scheduler.withdraw_all(&source).await;
-                            return;
-                        }
-
-                        info!("Reloading contact plan from '{}'", contact_plan.display());
-                        match parser::load_contacts(&contact_plan, true, true).await {
-                            Ok(contacts) => {
-                                if let Some(result) = scheduler
-                                    .replace_contacts(&source, contacts, priority)
-                                    .await
-                                {
-                                    info!(
-                                        "Contact plan reloaded: {} added, {} removed, {} unchanged",
-                                        result.added, result.removed, result.unchanged
-                                    );
-                                }
-                                metrics::counter!("tvr_file_reloads", "outcome" => "success")
-                                    .increment(1);
-                            }
-                            Err(e) => {
-                                error!("Failed to reload contact plan: {e}");
-                                metrics::counter!("tvr_file_reloads", "outcome" => "error")
-                                    .increment(1);
-                            }
-                        }
+                        reload_on_change(&plan, &source, priority, &scheduler).await;
                     }
                 })
                 .await;
@@ -205,7 +153,6 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
 
     tasks.cancel_token().cancelled().await;
 
-    // Gracefully unregister from the BPA
     agent.unregister().await;
 
     tasks.shutdown().await;

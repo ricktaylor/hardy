@@ -70,8 +70,8 @@ graph LR
 ```
 
 The **TVR gRPC service** accepts contact sessions from external clients.
-The **file parser** reads the contact plan file and hot-reloads on
-changes. Both feed into the **scheduler**, which maintains a timeline of
+The **contact plan loader** reads and parses the contact plan file,
+and reloads it when the file changes. Both feed into the **scheduler**, which maintains a timeline of
 events and projects the currently-active time-slice into the BPA's
 forwarding table via `add_route`/`remove_route` calls.
 
@@ -233,7 +233,7 @@ hardy-tvr integrates with Hardy through two interfaces:
   `tvr.proto`. Contact fields map to DPP `RouteAdvertisement` attributes
   and the IETF TVR Schedule YANG model.
 
-The file parser and hot-reload watcher are internal sources that feed
+The contact plan loader and its file watcher are internal sources that feed
 the scheduler through the same interface as gRPC sessions, using
 `"file:<path>"` as the source label.
 
@@ -245,9 +245,9 @@ the scheduler through the same interface as gRPC sessions, using
 |----|-------------|-----------|-----------|
 | 6.1 | Specify start of contact period | Yes | `start` field or cron expression |
 | 6.2 | Specify duration of contact period | Yes | `end` field or `duration` with cron |
-| 6.2a | Specify expected periodicity | Yes | Cron expression |
 | 6.3 | Specify expected bandwidth | Partial | `bandwidth` field parsed; not enforced (PeerLinkInfo pending) |
-| 6.4 | Updatable without restart | Yes | File hot-reload + TVR gRPC service |
+| 6.4 | Specify expected periodicity | Yes | Cron expression |
+| 6.6 | Updatable without restart | Yes | File hot-reload + TVR gRPC service |
 
 ### TVR Schedule YANG alignment
 
