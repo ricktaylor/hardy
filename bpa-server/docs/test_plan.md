@@ -34,7 +34,7 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 | **3.1.5** | Allow configuration of default session parameters (Keepalive, Segment Size). |
 | **7.1.1** | Configurable location for Local Disk bundle storage. |
 | **7.2.2** | Configurable filesystem location for SQLite database. |
-| **6.1.5** | Routing information via a configuration file. Verified by the 15 parser tests in `src/static_routes/loader.rs` and `tests/test_static_routes.sh`. |
+| **6.1.5** | Routing information via a configuration file. Verified by the 18 parser tests in `src/static_routes/loader.rs` and `tests/test_static_routes.sh`. |
 | **6.1.19** | Static routes reloaded on file change, without a restart. Verified by `tests/test_static_routes.sh` (hot-reload, file restore). |
 | **6.1.20** | A routes file that fails to parse on reload leaves the existing routes in force. Verified by `a_reload_that_fails_to_parse_keeps_the_routes` in `src/static_routes/agent.rs` and TEST 4 of `tests/test_static_routes.sh`. |
 
