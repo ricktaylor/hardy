@@ -88,14 +88,14 @@ A minimal deployment might use only in-memory storage. A full deployment might i
 
 ## gRPC Server
 
-When the `grpc` feature is enabled, the `grpc` module assembles a `GrpcServer` that hosts the v1 surface bridges from hardy-proto:
+When the `grpc` feature is enabled, the `grpc` module assembles a `GrpcServer` that hosts the v1 APIs of hardy-proto, one `*ServiceImpl` server each:
 
 - **Application** service for user applications
 - **Service** service for system services
 - **Cla** service for convergence layer adaptors
 - **Routing** service for remote routing agents
 
-The enabled surfaces are chosen by the `grpc.services` config list. `GrpcServer::new` composes them onto a tonic router (with message-size caps and HTTP/2 keepalive), adds a gRPC health service, and binds the listener eagerly so a port conflict is a startup error; `serve` runs it until cancelled, then drains open connections up to a configurable timeout. Remote CLAs and services connect to these endpoints, and hardy-proto's bridges translate between protobuf messages and BPA trait calls.
+The enabled APIs are chosen by the `grpc.services` config list. `GrpcServer::new` composes them onto a tonic router (with message-size caps, HTTP/2 keepalive, the chunk-sized frame cap, a cap on concurrent streams per connection, and an adaptive flow-control window), adds a gRPC health service, and binds the listener eagerly so that a port conflict is a startup error; `serve` runs it until cancelled, then drains open connections up to the configured `grpc.drain-timeout`. Remote components connect to these endpoints, and hardy-proto's servers translate between protobuf messages and BPA trait calls.
 
 ## Service Priority
 

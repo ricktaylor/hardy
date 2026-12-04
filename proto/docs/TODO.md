@@ -34,7 +34,7 @@ The server renders `PayloadTooLarge` as `RESOURCE_EXHAUSTED` and `InvalidBundle`
 
 ## Deferred tests
 
-Three tests are `#[ignore]`d because the behaviour they assert belongs to the BPA and is not there yet. Each asserts something the v1 wire genuinely promises, so none should be deleted or weakened: un-ignore them with the BPA change named.
+Three tests are `#[ignore]`d because the behaviour they assert belongs to the BPA and is not there yet. Each asserts something the v1 wire promises, so none should be deleted or weakened: remove the `#[ignore]` with the BPA change named.
 
 | Test | Waiting on |
 |------|------------|
@@ -60,11 +60,11 @@ Nothing bounds how many peers one CLA session may add, nor how many `node_ids` o
 
 A per-session window of recent keys is the shape. The window has a fixed size, and evicting a key a live call still holds is worse than not remembering it at all: the retry it admits originates the second bundle the key exists to prevent, and the late completion of the evicted call can answer that retry with the wrong bundle id. `MAX_INBOUND_TRANSFERS` now bounds how many `Send` calls one session runs at once, so the window has a number to be sized against; what it still needs is a refusal to evict a live claim, and that belongs in the same change as the key.
 
-### The transport knobs are not all configured
+### The transport settings are not all configured
 
 `bpa-server/src/grpc.rs` arms `http2_keepalive_interval` and `http2_keepalive_timeout`, which are what notice a half-open connection, since a session with nothing to send never arms an idle bound; it enables the adaptive flow-control window, sets the chunk-sized frame cap, and caps `max_concurrent_streams`. What it does not yet set: `tcp_keepalive`, `concurrency_limit_per_connection` (the session ceiling counts per API, not per connection, so one connection can still open every slot), the initial stream and connection window sizes that bound what a non-reading client can leave buffered when the adaptive window is off, and `http2_max_pending_accept_reset_streams` for Rapid Reset, CVE-2023-44487.
 
-The unary rpcs are bounded by that tier alone. `ReportTransferOutcome`, `AddRoute` and `RemoveRoute` hold no session state, so a drip-fed request body costs a stream and nothing more, and giving them an application-layer bound would duplicate the transport's job rather than extend it.
+The unary rpcs are bounded by that tier alone. `ReportTransferOutcome`, `AddRoute` and `RemoveRoute` hold no session state, so a slowly sent request body costs a stream and nothing more, and giving them an application-layer bound would duplicate the transport's job rather than extend it.
 
 ### The defences have no counters
 
@@ -78,8 +78,8 @@ JetStream's `AckProgress`, SQS's `ChangeMessageVisibility` and Temporal's activi
 
 ### A cancellation-safe BPA registration would collapse the Subscribe task
 
-Each API's `run_session` (in `src/server/services/{endpoint/application,endpoint/service,cla,routing}.rs`) runs on a pool task, and the `subscribe` rpc handler is a proxy that spawns it and waits for its answer on a one-shot. That shape exists for one reason: `register_*` has a commit window it cannot unwind. In `bpa/src/services/registry.rs` the service is published at line 437 and its delivery queue started at 439, but the sink only reaches the caller at 451. Two awaits sit in between, and tonic drops a handler future the moment its rpc dies, so registering inline can leave the BPA holding a published component whose sink was never delivered, which nothing can unregister and whose identity stays in use. A task cannot be cancelled by the client, so the registration always completes and the task then decides whether anyone is still there to receive the stream.
+Each API's `run_session` (in `src/server/services/{endpoint/application,endpoint/service,cla,routing}.rs`) runs on a pool task, and the `subscribe` rpc handler is a proxy that spawns it and waits for its answer on a `oneshot` channel. That shape exists for one reason: `register_*` has a commit window it cannot unwind. In `bpa/src/services/registry.rs` the service is published and its delivery queue started before the sink reaches the caller, with two awaits in between, and tonic drops a handler future the moment its rpc ends, so registering inline can leave the BPA holding a published component whose sink was never delivered, which nothing can unregister and whose identity stays in use. A task cannot be cancelled by the client, so the registration always completes and the task then decides whether anyone is still there to receive the stream.
 
 Nothing in that window actually needs the map entry: `rib.add_service` takes the service value and the `Sink` holds a `Weak<Service>`, so only the duplicate check reads the map. The window could become reserve, await, commit: take the lock, reserve the service id, release it, run the awaits, then commit the real entry, with the reservation held by a guard whose `Drop` signals a janitor to run the ordinary unregister path. That makes registration cancellation-safe for every caller rather than for the gRPC servers one at a time.
 
-With that in place each API loses a layer: the spawn and the one-shot go, `run_session` becomes the body of `subscribe`, and the abandoned-rpc branch goes with them. It is a `bpa` change to the commit path every CLA, service and routing registration goes through, so it is its own piece of work, not a follow-up to the wire. `tests/application.rs::an_rpc_abandoned_during_registration_ends_unregistered` is what pins the behaviour either way, and must keep passing across the change.
+With that in place each API loses a layer: the spawn and the `oneshot` channel go, `run_session` becomes the body of `subscribe`, and the abandoned-rpc branch goes with them. It is a `bpa` change to the commit path every CLA, service and routing registration goes through, so it is its own piece of work, not a follow-up to the wire. `tests/application.rs::an_rpc_abandoned_during_registration_ends_unregistered` is what pins the behaviour either way, and must keep passing across the change.

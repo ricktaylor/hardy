@@ -45,11 +45,9 @@ bpa.register_cla("tcp0".to_string(), cla.clone(), None, cla.cla_init())
     .await?;
 cla.connect(&remote_addr).await?;
 
-// Withdraw from the BPA without stopping the process: `unregister` asks
-// the BPA to release the registration in-band. It is not needed for
-// shutdown; tearing the registration down (the host's task teardown, or
-// a remote session ending any way at all) unregisters just the same,
-// and `on_unregister` fires exactly once either way.
+// Withdraw from the BPA without stopping the process. Shutdown needs no
+// `unregister`: a registration the host tears down, or a remote session
+// that ends, is unregistered too, and `on_unregister` runs once either way.
 cla.unregister().await;
 ```
 

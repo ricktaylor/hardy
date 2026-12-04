@@ -82,15 +82,12 @@ admin-endpoints:
 
 ## `grpc` — Management Interface
 
-The gRPC server enables external components (CLAs, services,
-applications, routing agents) to connect to the BPA. An absent `grpc`
-section runs no gRPC server; a present section must enable at least one
-service, or parsing fails.
+The gRPC server enables external components (CLAs, services, applications, routing agents) to connect to the BPA. An absent `grpc` section runs no gRPC server; a present section must enable at least one service, or parsing fails.
 
 | Key | Valid Values | Default | Description |
 |-----|-------------|---------|-------------|
 | `address` | IP:port string | `[::1]:50051` | Listen address for gRPC connections; the port is claimed at startup, so a conflict is a startup error. |
-| `services` | A list drawn from `cla`, `service`, `application`, `routing`. `service` components exchange whole BPv7 bundles; `application` components exchange payloads (ADUs) | - | Required; list at least one, with no repeats, or parsing fails. A typo'd name is a parse error listing the known ones. |
+| `services` | A list drawn from `cla`, `service`, `application`, `routing`. `service` components exchange whole BPv7 bundles; `application` components exchange payloads (ADUs) | - | Required; list at least one, with no repeats, or parsing fails. A misspelled name is a parse error listing the known ones. |
 | `drain-timeout` | duration string, e.g. `5s`, `1m 30s`, `PT30S`; `0s` cuts open connections immediately | `5s` | How long a graceful shutdown waits for open gRPC connections to drain before abandoning them (a client holding an unread response stream can otherwise stall shutdown indefinitely). |
 
 Example (standalone deployment):
@@ -111,7 +108,7 @@ grpc:
 
 ### `grpc.limits` — Stall Defences
 
-Every gRPC service registration is a long-lived session, and the BPA offers a component its deliveries or forwardings one at a time. A component that stops answering therefore blocks a queue rather than a single bundle, and it costs nothing to do so, so each session is bounded. A session that exceeds a bound is closed, its calls in flight end with `DEADLINE_EXCEEDED`, and any bundle it was holding is kept by the BPA and offered again later. These bounds sit above the transport deliberately: a client that answers HTTP/2 keep-alive pings while refusing to read or write is invisible to keep-alive.
+Every gRPC service registration is a long-lived session, and the BPA offers a component its deliveries or forwardings one at a time. A component that stops answering therefore blocks a queue rather than a single bundle, and it costs nothing to do so, so each session is bounded. A session that exceeds a bound is closed, its calls in flight end with `DEADLINE_EXCEEDED`, and any bundle it was holding is kept by the BPA and offered again later. These bounds sit above the transport deliberately: a client that answers HTTP/2 keepalive pings while refusing to read or write is invisible to keepalive.
 
 The whole `limits` section is optional, and so is every key in it. Raise the durations on long-RTT links.
 
@@ -122,7 +119,7 @@ The whole `limits` section is optional, and so is every key in it. Raise the dur
 | `claim` | duration string; must not be zero | `30s` | How long an announced delivery or forwarding waits for the call that collects it. |
 | `grace` | duration string; must not be zero | `30s` | How long a transfer runs before `min-rate` starts to apply. Unused when `min-rate` is `0`. |
 | `min-rate` | bytes per second; `0` disables the rate floor | `1024` | The rate a transfer must sustain once its grace is spent. Time is earned only by moving bytes, so a client sending one byte at a time cannot hold a transfer open by resetting `idle`. The rule can only tighten a deadline, never extend one past `idle`. |
-| `max-sessions` | positive integer | `64` | Live sessions per service. A registration that finds no free slot is refused with `RESOURCE_EXHAUSTED` before it registers anything, and a slot is held for the life of its session. A stalled application or service session holds at most 73 MiB of buffers (four inbound transfers of one 16 MiB message and one 1 MiB chunk each, plus one collection of five 1 MiB chunks), so this cap times that footprint is the memory such a service can have committed to clients that stopped answering. A CLA session is forwarded to once per peer queue concurrently, so its footprint grows with its peers. |
+| `max-sessions` | positive integer | `64` | Live sessions per service. A registration that finds no free slot is refused with `RESOURCE_EXHAUSTED` before it registers anything, and a slot is held for the life of its session. A stalled application or service session holds at most 17 MiB of chunk buffers (four inbound transfers of one 2 MiB message and one 1 MiB chunk each, plus one collection of five 1 MiB chunks), so this cap times that footprint is the memory such a service can have committed to clients that stopped answering. A CLA session holds at most 32 MiB, because the BPA forwards to it on up to four peer queues at once. |
 
 A zero duration is refused at parse time, because it disables the protection rather than relaxing it: a zero `handshake` refuses every registration, a zero `idle` or `claim` closes every session at its first quiet moment, and a zero `grace` puts the rate deadline in the past before a single byte has moved.
 

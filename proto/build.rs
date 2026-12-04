@@ -1,5 +1,7 @@
 use std::{
+    collections::BTreeMap,
     env,
+    error::Error,
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
@@ -7,7 +9,7 @@ use std::{
 
 use prost::Message;
 use prost_types::{
-    DescriptorProto, FieldDescriptorProto, FileDescriptorSet,
+    DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet,
     field_descriptor_proto::{Label, Type},
 };
 
@@ -23,9 +25,8 @@ const SECRET_NAMES: &[&str] = &[
 
 /// The field name endings a message is redacted for.
 ///
-/// A secret the schema names anything else is a secret this build script will
-/// not notice, so a new one is named to match: `session_token`, `api_key`,
-/// `shared_secret`.
+/// A field named outside these lists is not redacted, so a new secret field
+/// takes one of these endings: `session_token`, `api_key`, `shared_secret`.
 const SECRET_SUFFIXES: &[&str] = &[
     "_token",
     "_secret",
@@ -43,14 +44,13 @@ const SCHEMAS: &[&str] = &[
     "proto/routing.proto",
 ];
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
     let out = PathBuf::from(env::var("OUT_DIR")?);
 
-    // The schemas are compiled once for their descriptors, which say which
-    // messages carry a secret, and again for the code, which needs that answer
-    // to skip the derived `Debug` of each.
+    // The descriptors say which messages carry a secret, which the code
+    // generation below needs in order to skip the derived `Debug` of each.
     let descriptors = describe(&out)?;
-    let redacted = descriptors
+    let secret_messages = descriptors
         .file
         .iter()
         .flat_map(|file| {
@@ -63,31 +63,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect::<Vec<_>>();
 
-    // The shared package is generated on its own, because the pass below maps
-    // `hardy.common.v1` to the module that includes it and so emits nothing for
-    // it.
+    // The shared package is generated on its own: the pass below maps
+    // `hardy.common.v1` to the module that includes it and so emits nothing
+    // for it.
     tonic_prost_build::configure()
         .bytes(".")
         .compile_protos(&["proto/common.proto"], &["proto"])?;
 
-    // Each API is included in its own module, one level below the crate root, so
-    // a generated relative path to another package would escape the crate.
+    // Each API is included in its own module, one level below the crate root,
+    // so a generated relative path to another package would escape the crate.
     tonic_prost_build::configure()
         .bytes(".")
         .extern_path(".hardy.common.v1", "crate::common")
         .skip_debug(
-            redacted
+            secret_messages
                 .iter()
                 .map(|(package, message)| format!(".{package}.{}", message.name())),
         )
         .compile_protos(SCHEMAS, &["proto"])?;
 
-    write_debug_impls(&out, &redacted)
+    write_debug_impls(&out, &secret_messages)
 }
 
 /// Compiles the schemas for their descriptors alone, into a directory whose
 /// generated code nothing includes.
-fn describe(out: &Path) -> Result<FileDescriptorSet, Box<dyn std::error::Error>> {
+fn describe(out: &Path) -> Result<FileDescriptorSet, Box<dyn Error>> {
     let scratch = out.join("descriptors");
     fs::create_dir_all(&scratch)?;
     let path = scratch.join("api.bin");
@@ -98,7 +98,7 @@ fn describe(out: &Path) -> Result<FileDescriptorSet, Box<dyn std::error::Error>>
     Ok(FileDescriptorSet::decode(&*fs::read(&path)?)?)
 }
 
-/// Whether a field of this name holds a secret, and so must never be printed.
+/// Returns `true` if a field named `name` holds a secret.
 fn is_secret(name: &str) -> bool {
     SECRET_NAMES.contains(&name) || SECRET_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
 }
@@ -107,11 +107,10 @@ fn carries_secret(message: &DescriptorProto) -> bool {
     message.field.iter().any(|field| is_secret(field.name()))
 }
 
-/// Panics if a secret is shaped so that this pass cannot redact it.
+/// Panics if `field` is a secret this script cannot redact by length.
 ///
 /// A secret is printed as its length, so it must be a singular `bytes` or
-/// `string`, and it must sit directly in a top-level message, since a nested
-/// one has no name this pass can write an impl for.
+/// `string` field.
 fn check_shape(message: &DescriptorProto, field: &FieldDescriptorProto) {
     let name = field.name();
     assert!(
@@ -126,8 +125,10 @@ fn check_shape(message: &DescriptorProto, field: &FieldDescriptorProto) {
     );
 }
 
-/// Panics if a nested message carries a secret, which this pass cannot name.
-fn check_nested(file: &prost_types::FileDescriptorProto) {
+/// Panics if a nested message of `file` carries a secret.
+///
+/// A nested message has no name this script can write an impl for.
+fn check_nested(file: &FileDescriptorProto) {
     for message in &file.message_type {
         for nested in &message.nested_type {
             assert!(
@@ -140,16 +141,17 @@ fn check_nested(file: &prost_types::FileDescriptorProto) {
     }
 }
 
-/// Writes one `<package>.debug.rs` per package, holding the `Debug` the
-/// generated code was told to skip: every field as it is, and every secret as
-/// its length alone, so a secret cannot reach a log through a message's
-/// `Debug`.
+/// Writes one `<package>.debug.rs` per package, holding the `Debug` impls
+/// the generated code skipped.
+///
+/// Each impl prints every field as it is and every secret as its length
+/// alone, so a secret cannot reach a log through a message's `Debug`.
 fn write_debug_impls(
     out: &Path,
-    redacted: &[(String, DescriptorProto)],
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut packages: std::collections::BTreeMap<&str, String> = Default::default();
-    for (package, message) in redacted {
+    secret_messages: &[(String, DescriptorProto)],
+) -> Result<(), Box<dyn Error>> {
+    let mut packages: BTreeMap<&str, String> = BTreeMap::new();
+    for (package, message) in secret_messages {
         let name = message.name();
         let body = packages.entry(package).or_default();
         writeln!(body, "impl core::fmt::Debug for {name} {{")?;
@@ -190,19 +192,21 @@ enum Field {
     Plain(String),
 }
 
-/// The fields of `message` as the generated struct has them: the members of a
-/// `oneof` are the one field it becomes, in the position of its first member,
-/// and a `proto3` `optional`, which is a synthetic `oneof`, stays itself.
+/// Returns the fields of `message` as the generated struct has them.
+///
+/// The members of a `oneof` are the one field it becomes, in the position of
+/// its first member, and a `proto3` `optional`, which is a synthetic `oneof`,
+/// stays itself.
 fn fields_of(message: &DescriptorProto) -> Vec<Field> {
     let mut fields = Vec::new();
-    let mut seen = Vec::new();
+    let mut oneofs = Vec::new();
     for field in &message.field {
         match field.oneof_index {
             Some(index) if !field.proto3_optional() => {
-                if seen.contains(&index) {
+                if oneofs.contains(&index) {
                     continue;
                 }
-                seen.push(index);
+                oneofs.push(index);
                 let oneof = &message.oneof_decl[index as usize];
                 fields.push(Field::Plain(oneof.name().to_string()));
             }
@@ -216,12 +220,11 @@ fn fields_of(message: &DescriptorProto) -> Vec<Field> {
     fields
 }
 
-/// The Rust identifier `prost` gives a field of this name.
+/// Returns the Rust identifier `prost` gives a field of this name.
 fn sanitize(name: &str) -> String {
-    // Every name in these schemas is already `snake_case`.
     assert!(
         !name.contains(|c: char| c.is_ascii_uppercase()),
-        "{name} is not snake_case, which the generated name would differ from"
+        "{name} is not snake_case, so the generated name would differ from it"
     );
     if KEYWORDS.contains(&name) {
         format!("r#{name}")

@@ -26,10 +26,10 @@ grpc:
   # per second a transfer must sustain once `grace` is spent; `0`
   # disables the rate floor, which also leaves `grace` unused.
   # `max-sessions` caps the live sessions per service. A stalled
-  # application or service session holds at most 73 MiB of buffers, so
-  # the cap times that is the memory such a service can have committed
-  # to clients that stopped answering; a CLA session holds more, one
-  # collection per peer.
+  # application or service session holds at most 17 MiB of chunk
+  # buffers, so the cap times that is the memory such a service can
+  # have committed to clients that stopped answering; a CLA session
+  # holds at most 32 MiB.
   # limits:
   #   handshake: "10s"
   #   idle: "30s"
