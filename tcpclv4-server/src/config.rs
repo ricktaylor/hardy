@@ -151,7 +151,11 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use core::num::NonZeroU64;
-    use std::io::Write;
+    use std::{
+        env::{remove_var, set_var},
+        ffi::OsStr,
+        io::Write,
+    };
 
     use hardy_async::TaskPool;
     use hardy_tcpclv4::{
@@ -169,6 +173,31 @@ mod tests {
         let path = dir.path().join(name);
         std::fs::write(&path, content).unwrap();
         Config::load(Some(path)).unwrap()
+    }
+
+    // Sets env vars for its lifetime and removes them on drop, so a failed
+    // assertion cannot leak them into the other `#[serial]` tests (T9).
+    struct EnvGuard(Vec<&'static str>);
+
+    impl EnvGuard {
+        fn set<V: AsRef<OsStr>>(vars: &[(&'static str, V)]) -> Self {
+            for (name, value) in vars {
+                // SAFETY: every test in this binary that reads or writes the
+                // environment is #[serial], so no other thread touches it.
+                unsafe { set_var(name, value) };
+            }
+            Self(vars.iter().map(|(name, _)| *name).collect())
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for name in &self.0 {
+                // SAFETY: every test in this binary that reads or writes the
+                // environment is #[serial], so no other thread touches it.
+                unsafe { remove_var(name) };
+            }
+        }
     }
 
     // Empty config file produces sensible defaults.
@@ -278,11 +307,11 @@ log-level = "warn"
         )
         .unwrap();
 
-        unsafe { std::env::set_var("HARDY_TCPCLV4_BPA_ADDRESS", "http://env-value:50051") };
-        unsafe { std::env::set_var("HARDY_TCPCLV4_LOG_LEVEL", "error") };
+        let _env = EnvGuard::set(&[
+            ("HARDY_TCPCLV4_BPA_ADDRESS", "http://env-value:50051"),
+            ("HARDY_TCPCLV4_LOG_LEVEL", "error"),
+        ]);
         let config = Config::load(Some(path)).unwrap();
-        unsafe { std::env::remove_var("HARDY_TCPCLV4_BPA_ADDRESS") };
-        unsafe { std::env::remove_var("HARDY_TCPCLV4_LOG_LEVEL") };
 
         assert_eq!(
             config.bpa_address, "http://env-value:50051",
@@ -308,9 +337,8 @@ log-level = "warn"
         let path = dir.path().join("test.toml");
         std::fs::write(&path, "").unwrap();
 
-        unsafe { std::env::set_var("HARDY_TCPCLV4_CLA__SEGMENT_MRU", "32768") };
+        let _env = EnvGuard::set(&[("HARDY_TCPCLV4_CLA__SEGMENT_MRU", "32768")]);
         let config = Config::load(Some(path)).unwrap();
-        unsafe { std::env::remove_var("HARDY_TCPCLV4_CLA__SEGMENT_MRU") };
 
         assert_eq!(
             config.cla.segment_mru,
@@ -328,9 +356,8 @@ log-level = "warn"
         let path = dir.path().join("via-env.toml");
         std::fs::write(&path, "log-level = \"warn\"\n").unwrap();
 
-        unsafe { std::env::set_var("HARDY_TCPCLV4_CONFIG_FILE", &path) };
+        let _env = EnvGuard::set(&[("HARDY_TCPCLV4_CONFIG_FILE", &path)]);
         let result = Config::load(None);
-        unsafe { std::env::remove_var("HARDY_TCPCLV4_CONFIG_FILE") };
 
         let config = result.expect("the loader's own env var must not be a schema error");
         assert_eq!(config.log_level, Level::WARN);
@@ -575,9 +602,10 @@ cla:
 
         let path = dir.path().join("flat-env.toml");
         std::fs::write(&path, "").unwrap();
-        unsafe { std::env::set_var("HARDY_TCPCLV4_SEGMENT_MRU", "8192") };
-        let result = Config::load(Some(path));
-        unsafe { std::env::remove_var("HARDY_TCPCLV4_SEGMENT_MRU") };
+        let result = {
+            let _env = EnvGuard::set(&[("HARDY_TCPCLV4_SEGMENT_MRU", "8192")]);
+            Config::load(Some(path))
+        };
         let Err(err) = result else {
             panic!("a flat TCPCLv4 env var must be refused");
         };
@@ -601,9 +629,9 @@ cla:
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("coerce-env.toml");
         std::fs::write(&path, "[cla.tls]\ninsecure-skip-verify = true\n").unwrap();
-        unsafe { std::env::set_var("HARDY_TCPCLV4_CLA__TLS__REQUIRED", "1") };
+        let _env = EnvGuard::set(&[("HARDY_TCPCLV4_CLA__TLS__REQUIRED", "1")]);
         let result = Config::load(Some(path));
-        unsafe { std::env::remove_var("HARDY_TCPCLV4_CLA__TLS__REQUIRED") };
+
         assert!(result.unwrap().cla.tls.unwrap().required);
     }
 
