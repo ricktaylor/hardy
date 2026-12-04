@@ -8,11 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - `LogLevel`, the `log-level` setting every Hardy server binary reads: wraps `tracing::Level`, converting to and from it and comparing equal to it, defaults to `info`, parses `error`/`warn`/`info`/`debug`/`trace` in any case or `1`-`5` (`ParseLogLevelError` otherwise), and displays as the lowercase name. The new `serde` feature adds `Serialize`/`Deserialize`, so a config struct needs only `#[serde(default)]`.
-- `init` and `OtelGuard` exist without the OpenTelemetry stack: built without `otlp`, `init` installs a console `tracing` subscriber at the given level (`RUST_LOG` overriding it), and the guard holds nothing. A binary calls `init` the same way in both builds.
+- `init` and `OtelGuard` exist without the OpenTelemetry stack: built without `otlp`, `init` installs a console `tracing` subscriber at the given level (`RUST_LOG` overriding it), with `reqwest`, `tonic`, `tower`, `h2` and `hyper_util` off unless `RUST_LOG` names them, and the guard holds nothing. A binary calls `init` the same way in both builds.
 
 ### Changed
 - **BREAKING:** the OpenTelemetry exporters and the `metrics` recorder are behind the new `otlp` feature, off by default; enable it for the behaviour of 0.2's `init`.
 - **BREAKING:** `init` takes its level as a `LogLevel` instead of a `tracing::Level` (`Level::INFO.into()` converts).
+
+### Fixed
+- With `otlp`, a `RUST_LOG` directive for `reqwest`, `tonic`, `tower`, `h2`, or `hyper_util` reaches the console. The console's `=off` directive for each of these crates used to replace it, so `RUST_LOG=tonic=debug` logged nothing; `RUST_LOG`'s directives are now added after them. These crates stay off in the OpenTelemetry bridge, where their logs would loop through the exporter.
 
 ## [0.2.0]
 

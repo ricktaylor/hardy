@@ -18,4 +18,5 @@ fn logs_at_the_configured_level() {
 
     assert!(enabled!(Level::WARN));
     assert!(!enabled!(Level::INFO));
+    assert!(!enabled!(target: "tonic", Level::WARN));
 }

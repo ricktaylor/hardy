@@ -35,7 +35,7 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 
 ## 3. Unit Test Cases
 
-The metrics bridge tests (§3.1 onwards) are located in `otel/src/metrics_otel.rs` and need the `otlp` feature. The `LogLevel` tests are in `otel/tests/log_level.rs`. The console `init` tests need a build without `otlp`; `init` installs a global subscriber, so each is the only test in its binary, `otel/tests/console_init_level.rs` and `otel/tests/console_init_rust_log.rs`.
+The metrics bridge tests (§3.1 onwards) are located in `otel/src/metrics_otel.rs`, and the bridge filter test in `otel/src/otlp.rs`; both need the `otlp` feature. The console filter tests are in `otel/src/lib.rs` and run in every build. The `LogLevel` tests are in `otel/tests/log_level.rs`. The console `init` tests need a build without `otlp`; `init` installs a global subscriber, so each is the only test in its binary, `otel/tests/console_init_level.rs` and `otel/tests/console_init_rust_log.rs`.
 
 ### 3.0 Log Level (LogLevel)
 
@@ -54,8 +54,18 @@ The metrics bridge tests (§3.1 onwards) are located in `otel/src/metrics_otel.r
 
 | Test Scenario | Test Function | Operation | Expected Value |
 | ----- | ----- | ----- | ----- |
-| **Configured level** | `logs_at_the_configured_level` | `init` at `warn`, `RUST_LOG` unset | `WARN` enabled, `INFO` not |
+| **Configured level** | `logs_at_the_configured_level` | `init` at `warn`, `RUST_LOG` unset | `WARN` enabled, `INFO` not, `tonic` off |
 | **`RUST_LOG` override** | `rust_log_overrides_the_configured_level` | `init` at `trace`, `RUST_LOG=error` | `ERROR` enabled, `WARN` not |
+
+### 3.0.2 Layer Filters
+
+Each filter is checked as a directive string and through `tracing::enabled!` under a scoped subscriber.
+
+| Test Scenario | Test Function | Operation | Expected Value |
+| ----- | ----- | ----- | ----- |
+| **Bridge** | `the_bridge_turns_the_exporters_crates_off` | `bridge_filter`, `RUST_LOG=info,tonic=debug` | Each suppressed crate `=off`, replacing `tonic=debug`; `info` kept |
+| **Console** | `the_console_turns_the_exporters_crates_off` | `console_filter` at `debug`, `RUST_LOG` unset | Each suppressed crate and every `opentelemetry*` target off; `debug` kept |
+| **Console, `RUST_LOG`** | `a_crate_that_rust_log_names_keeps_its_level_on_the_console` | `console_filter`, `RUST_LOG=info,tonic=debug` | `tonic=debug` kept; the other suppressed crates and every `opentelemetry*` target off |
 
 ### 3.1 Gauge State Tracking (InnerGauge)
 
@@ -132,6 +142,6 @@ The metrics bridge tests (§3.1 onwards) are located in `otel/src/metrics_otel.r
 
 * **Command:** `cargo test -p hardy-otel --all-features`, and `cargo test -p hardy-otel` for the `LogLevel` tests without `serde` and the console `init` tests.
 
-* **Pass Criteria:** All 36 tests listed above other than the console `init` tests must return `ok` under `--all-features`, and those 2 without it.
+* **Pass Criteria:** All 39 tests listed above other than the console `init` tests must return `ok` under `--all-features`, and those 2 without it.
 
 * **Coverage Target:** 100% line coverage for `src/metrics_otel.rs` (all `GaugeFn`, `CounterFn`, `HistogramFn` trait methods and `Recorder` registration methods exercised).

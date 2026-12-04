@@ -21,7 +21,7 @@ use tracing_subscriber::{
     EnvFilter, Layer as _, fmt, layer::SubscriberExt as _, registry, util::SubscriberInitExt as _,
 };
 
-use crate::{LogLevel, metrics_otel::OpenTelemetryRecorder};
+use crate::{LogLevel, SUPPRESSED_CRATES, metrics_otel::OpenTelemetryRecorder};
 
 fn endpoint_configured() -> bool {
     var_os("OTEL_EXPORTER_OTLP_ENDPOINT").is_some()
@@ -78,6 +78,18 @@ fn init_logs(resource: &Resource) -> SdkLoggerProvider {
         .build()
 }
 
+/// Returns `base` with the [`SUPPRESSED_CRATES`] off, for the OpenTelemetry
+/// bridge.
+fn bridge_filter(base: EnvFilter) -> EnvFilter {
+    SUPPRESSED_CRATES.iter().fold(base, |filter, crate_name| {
+        filter.add_directive(
+            format!("{crate_name}=off")
+                .parse()
+                .expect("a crate name with `=off` is a valid directive"),
+        )
+    })
+}
+
 /// Installs the `tracing` subscriber at `level`, with OpenTelemetry
 /// tracing, metrics, and logging providers.
 ///
@@ -104,47 +116,15 @@ pub fn init(pkg_name: &'static str, pkg_ver: &'static str, level: LogLevel) -> O
     let meter_provider = init_metrics(&resource, pkg_name);
     let logger_provider = init_logs(&resource);
 
-    let otel_layer = OpenTelemetryTracingBridge::new(&logger_provider);
-
-    // The exporter's dependencies log without OpenTelemetry context, so their
-    // logs would loop back through it; these crates are off in every layer
-    // (https://github.com/open-telemetry/opentelemetry-rust/issues/2877).
-    const SUPPRESSED_CRATES: &[&str] = &[
-        "reqwest",
-        "tonic",
-        "tower",
-        "h2",
-        "hyper_util",
-        "opentelemetry_otlp",
-        "opentelemetry_sdk",
-    ];
-
-    let add_common_filters = |filter: EnvFilter| -> EnvFilter {
-        SUPPRESSED_CRATES.iter().fold(filter, |f, crate_name| {
-            f.add_directive(
-                format!("{crate_name}=off")
-                    .parse()
-                    .expect("a crate name with `=off` is a valid directive"),
-            )
-        })
-    };
-
-    let filter_otel = add_common_filters(level.env_filter());
-    let otel_layer = otel_layer.with_filter(filter_otel);
-
-    let filter_console = add_common_filters(level.env_filter()).add_directive(
-        "opentelemetry=off"
-            .parse()
-            .expect("`opentelemetry=off` is a valid directive"),
-    );
-    let console_layer = fmt::layer().with_filter(filter_console);
-
-    let tracer = tracer_provider.tracer("tracing-otel-subscriber");
+    let log_layer = OpenTelemetryTracingBridge::new(&logger_provider)
+        .with_filter(bridge_filter(level.env_filter()));
+    let console_layer = fmt::layer().with_filter(level.console_filter());
+    let trace_layer = OpenTelemetryLayer::new(tracer_provider.tracer("tracing-otel-subscriber"));
 
     registry()
-        .with(otel_layer)
+        .with(log_layer)
         .with(console_layer)
-        .with(OpenTelemetryLayer::new(tracer))
+        .with(trace_layer)
         .init();
 
     OtelGuard {
@@ -224,5 +204,30 @@ impl Drop for OtelGuard {
         if let Some(e) = self.failure(self.logger_provider.shutdown()) {
             eprintln!("Warning: OTLP logs provider shutdown failed: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing::{Level, enabled, subscriber::with_default};
+
+    use super::*;
+
+    // What `LogLevel::env_filter` returns for `RUST_LOG=info,tonic=debug`.
+    const RUST_LOG: &str = "info,tonic=debug";
+
+    #[test]
+    fn the_bridge_turns_the_exporters_crates_off() {
+        let filter = bridge_filter(EnvFilter::new(RUST_LOG));
+
+        assert_eq!(
+            filter.to_string(),
+            "opentelemetry_otlp=off,opentelemetry_sdk=off,hyper_util=off,reqwest=off,tower=off,tonic=off,h2=off,info"
+        );
+        with_default(registry().with(filter), || {
+            assert!(enabled!(target: "hardy_bpa", Level::INFO));
+            assert!(!enabled!(target: "hardy_bpa", Level::DEBUG));
+            assert!(!enabled!(target: "tonic", Level::ERROR));
+        });
     }
 }

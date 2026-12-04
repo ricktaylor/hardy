@@ -10,6 +10,9 @@ use crate::LogLevel;
 /// Installs a console `tracing` subscriber that logs at `level`, unless
 /// `RUST_LOG` holds a valid directive, in which case `RUST_LOG` decides.
 ///
+/// `reqwest`, `tonic`, `tower`, `h2` and `hyper_util` stay off unless
+/// `RUST_LOG` names them, as they do with the `otlp` feature.
+///
 /// Built without the `otlp` feature, nothing is exported; `pkg_name` and
 /// `pkg_ver` name the service only to the exporters. The returned
 /// [`OtelGuard`] holds nothing, but keeping it alive matches the `otlp`
@@ -21,7 +24,7 @@ use crate::LogLevel;
 pub fn init(pkg_name: &'static str, pkg_ver: &'static str, level: LogLevel) -> OtelGuard {
     let _ = (pkg_name, pkg_ver);
     registry()
-        .with(fmt::layer().with_filter(level.env_filter()))
+        .with(fmt::layer().with_filter(level.console_filter()))
         .init();
     OtelGuard(())
 }

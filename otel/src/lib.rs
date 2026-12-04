@@ -34,6 +34,7 @@ use core::{
     fmt::{self, Display, Formatter},
     str::FromStr,
 };
+use std::env::var;
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
@@ -45,6 +46,19 @@ use tracing_subscriber::EnvFilter;
 pub use self::console::{OtelGuard, init};
 #[cfg(feature = "otlp")]
 pub use self::otlp::{OtelGuard, init};
+
+// These crates' logs reach the bridge without OpenTelemetry context and
+// would loop through the exporter
+// (https://github.com/open-telemetry/opentelemetry-rust/issues/2877).
+const SUPPRESSED_CRATES: &[&str] = &[
+    "reqwest",
+    "tonic",
+    "tower",
+    "h2",
+    "hyper_util",
+    "opentelemetry_otlp",
+    "opentelemetry_sdk",
+];
 
 /// The `log-level` setting of a Hardy server binary: [`Level::INFO`]
 /// unless configured.
@@ -69,6 +83,40 @@ impl LogLevel {
             .with_default_directive(self.0.into())
             .from_env_lossy()
     }
+
+    /// Returns the console layer's filter: [`env_filter`](Self::env_filter)
+    /// with the [`SUPPRESSED_CRATES`] and `opentelemetry` off, unless
+    /// `RUST_LOG` names them.
+    pub(crate) fn console_filter(self) -> EnvFilter {
+        console_filter(
+            self.env_filter(),
+            &var(EnvFilter::DEFAULT_ENV).unwrap_or_default(),
+        )
+    }
+}
+
+/// Returns `base` with the [`SUPPRESSED_CRATES`] and `opentelemetry` off,
+/// then with the directives in `rust_log` added again.
+///
+/// `opentelemetry` matches every `opentelemetry*` target, so the exporters'
+/// own failures stay off the console. An `EnvFilter` keeps the directive
+/// added last for a target, so a target that `rust_log` names keeps the
+/// level given there.
+fn console_filter(base: EnvFilter, rust_log: &str) -> EnvFilter {
+    let filter = SUPPRESSED_CRATES
+        .iter()
+        .chain(&["opentelemetry"])
+        .fold(base, |filter, target| {
+            filter.add_directive(
+                format!("{target}=off")
+                    .parse()
+                    .expect("a target with `=off` is a valid directive"),
+            )
+        });
+    rust_log
+        .split(',')
+        .filter_map(|directive| directive.parse().ok())
+        .fold(filter, EnvFilter::add_directive)
 }
 
 impl Default for LogLevel {
@@ -139,5 +187,46 @@ impl<'de> Deserialize<'de> for LogLevel {
         String::deserialize(deserializer)?
             .parse()
             .map_err(D::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing::{enabled, subscriber::with_default};
+    use tracing_subscriber::{layer::SubscriberExt as _, registry};
+
+    use super::*;
+
+    #[test]
+    fn the_console_turns_the_exporters_crates_off() {
+        // What `LogLevel::env_filter` returns at `debug` with `RUST_LOG`
+        // unset.
+        let filter = console_filter(EnvFilter::new("debug"), "");
+
+        assert_eq!(
+            filter.to_string(),
+            "opentelemetry_otlp=off,opentelemetry_sdk=off,opentelemetry=off,hyper_util=off,reqwest=off,tower=off,tonic=off,h2=off,debug"
+        );
+        with_default(registry().with(filter), || {
+            assert!(enabled!(target: "hardy_bpa", Level::DEBUG));
+            assert!(!enabled!(target: "tonic", Level::ERROR));
+            assert!(!enabled!(target: "opentelemetry", Level::ERROR));
+        });
+    }
+
+    #[test]
+    fn a_crate_that_rust_log_names_keeps_its_level_on_the_console() {
+        let rust_log = "info,tonic=debug";
+        let filter = console_filter(EnvFilter::new(rust_log), rust_log);
+
+        assert_eq!(
+            filter.to_string(),
+            "opentelemetry_otlp=off,opentelemetry_sdk=off,opentelemetry=off,hyper_util=off,reqwest=off,tower=off,tonic=debug,h2=off,info"
+        );
+        with_default(registry().with(filter), || {
+            assert!(enabled!(target: "tonic", Level::DEBUG));
+            assert!(!enabled!(target: "h2", Level::ERROR));
+            assert!(!enabled!(target: "opentelemetry", Level::ERROR));
+        });
     }
 }
