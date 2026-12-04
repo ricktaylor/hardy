@@ -201,8 +201,11 @@ impl Dispatcher {
 
     pub async fn shutdown(&self) {
         self.dispatch_tx.close();
-        self.processing_pool.shutdown().await;
+        // The dispatch-queue consumer drains the closed queue into the
+        // processing pool, so it is joined first: a bundle it receives after
+        // the pool's join would still be processing when shutdown returns.
         self.tasks.shutdown().await;
+        self.processing_pool.shutdown().await;
     }
 
     /// Load bundle data, dropping the bundle with `DepletedStorage` if the
