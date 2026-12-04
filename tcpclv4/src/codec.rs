@@ -37,6 +37,12 @@ pub enum Error {
     /// (RFC 9174 Section 4.6), or beyond what this target can address.
     #[error("data length {data_length} of an XFER_SEGMENT exceeds the segment MRU {segment_mru}")]
     SegmentTooLarge { data_length: u64, segment_mru: u64 },
+
+    /// A SESS_INIT or a START XFER_SEGMENT declares an extension list longer
+    /// than the local segment MRU, the bound this entity puts on a list (RFC
+    /// 9174 sets none).
+    #[error("extension list length {list_length} exceeds the segment MRU {segment_mru}")]
+    ExtensionListTooLong { list_length: u64, segment_mru: u64 },
 }
 
 #[repr(u8)]
@@ -130,7 +136,7 @@ impl SessionInitMessage {
         Ok(())
     }
 
-    fn decode(src: &mut BytesMut) -> Result<Option<Message>, Error> {
+    fn decode(src: &mut BytesMut, local_segment_mru: u64) -> Result<Option<Message>, Error> {
         // The fixed prefix is header (1) + keepalive (2) + segment_mru (8) +
         // transfer_mru (8) + node_id_length (2).
         if src.len() < 21 {
@@ -157,7 +163,17 @@ impl SessionInitMessage {
         if src_cloned.len() < 4 {
             return Ok(None);
         }
-        let session_extensions_byte_length = src_cloned.get_u32() as usize;
+        let session_extensions_byte_length = src_cloned.get_u32();
+        // Local policy, not RFC 9174: the list is buffered whole before the
+        // message can complete, so it is bounded like the segment data a
+        // START segment's list precedes.
+        if u64::from(session_extensions_byte_length) > local_segment_mru {
+            return Err(Error::ExtensionListTooLong {
+                list_length: session_extensions_byte_length.into(),
+                segment_mru: local_segment_mru,
+            });
+        }
+        let session_extensions_byte_length = session_extensions_byte_length as usize;
         // consumed = header (1) + keepalive (2) + segment_mru (8) + transfer_mru (8) +
         //            node_id_length (2) + node_id + ext_items_length (4)
         let mut consumed = 1 + 2 + 8 + 8 + 2 + node_id_length as usize + 4;
@@ -671,7 +687,16 @@ impl TransferSegmentMessage {
             if src_cloned.len() < 4 {
                 return Ok(None);
             }
-            let transfer_extensions_byte_length = src_cloned.get_u32() as usize;
+            let transfer_extensions_byte_length = src_cloned.get_u32();
+            // Local policy, not RFC 9174: the list is buffered whole before the
+            // data length can be read, so it is bounded like the data.
+            if u64::from(transfer_extensions_byte_length) > segment_mru {
+                return Err(Error::ExtensionListTooLong {
+                    list_length: transfer_extensions_byte_length.into(),
+                    segment_mru,
+                });
+            }
+            let transfer_extensions_byte_length = transfer_extensions_byte_length as usize;
             consumed += 4;
             // RFC 9174 Section 5.2.2: parse by remaining byte length, not by count
             let mut ext_remaining = transfer_extensions_byte_length;
@@ -864,7 +889,7 @@ impl Decoder for MessageCodec {
             }
             MessageType::SESS_TERM => SessionTermMessage::decode(src),
             MessageType::MSG_REJECT => MessageRejectMessage::decode(src),
-            MessageType::SESS_INIT => SessionInitMessage::decode(src),
+            MessageType::SESS_INIT => SessionInitMessage::decode(src, self.segment_mru),
         };
 
         if let Ok(Some(_)) = &result {
@@ -1233,5 +1258,41 @@ mod tests {
         let decoded: SessionTermReasonCode = 0xF5u8.into();
         assert!(matches!(decoded, SessionTermReasonCode::Private(0xF5)));
         assert_eq!(u8::from(decoded), 0xF5);
+    }
+
+    // A list one byte past the bound fails as its length is read: without the
+    // check the decoder returns `Ok(None)` and buffers the peer's stream until
+    // the list arrives.
+    #[test]
+    fn extension_list_past_the_segment_mru_is_rejected() {
+        let list_length = TEST_SEGMENT_MRU + 1;
+
+        let mut buf = BytesMut::new();
+        buf.put_u8(MessageType::SESS_INIT as u8);
+        buf.put_u16(0); // keepalive interval
+        buf.put_u64(1024); // segment MRU
+        buf.put_u64(1024); // transfer MRU
+        buf.put_u16(0); // node ID length
+        buf.put_u32(u32::try_from(list_length).unwrap());
+        assert!(matches!(
+            test_codec().decode(&mut buf),
+            Err(Error::ExtensionListTooLong {
+                list_length: got,
+                segment_mru: TEST_SEGMENT_MRU,
+            }) if got == list_length
+        ));
+
+        let mut buf = BytesMut::new();
+        buf.put_u8(MessageType::XFER_SEGMENT as u8);
+        buf.put_u8(0x02); // START, so an extension list follows
+        buf.put_u64(1); // transfer id
+        buf.put_u32(u32::try_from(list_length).unwrap());
+        assert!(matches!(
+            test_codec().decode(&mut buf),
+            Err(Error::ExtensionListTooLong {
+                list_length: got,
+                segment_mru: TEST_SEGMENT_MRU,
+            }) if got == list_length
+        ));
     }
 }
