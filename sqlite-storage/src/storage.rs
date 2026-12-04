@@ -10,7 +10,7 @@ use hardy_bpa::{
     async_trait,
     bundle::{Bundle, BundleStatus, StoredBundle, StoredBundleRef},
     storage::{self, ConfirmResponse, MetadataStorage},
-    stream::{Sender, send_all},
+    stream::Sender,
 };
 use hardy_bpv7::{
     bundle::Id,
@@ -645,11 +645,13 @@ impl MetadataStorage for SqliteStorage {
             })
             .await?
         {
-            if send_all(stream, bundles).await.is_err() {
-                warn!(
-                    "Recovery consumer closed mid-page; remaining orphaned bundles will not receive deletion reports"
-                );
-                return Ok(());
+            for bundle in bundles {
+                if stream.send(bundle).await.is_err() {
+                    warn!(
+                        "Recovery consumer closed mid-page; remaining orphaned bundles will not receive deletion reports"
+                    );
+                    return Ok(());
+                }
             }
         }
         Ok(())

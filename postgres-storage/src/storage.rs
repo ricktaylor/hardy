@@ -4,7 +4,7 @@ use hardy_bpa::{
     async_trait,
     bundle::{Bundle, BundleStatus, StoredBundle, StoredBundleRef},
     storage::{self, ConfirmResponse},
-    stream::{Sender, send_all},
+    stream::Sender,
 };
 use hardy_bpv7::{bundle::Id, eid::Eid};
 use serde_json::{from_slice, to_vec};
@@ -449,13 +449,15 @@ impl storage::MetadataStorage for PostgresStorage {
                 .collect::<Result<Vec<_>, _>>()?;
             txn.commit().await?;
 
-            if send_all(stream, bundles).await.is_err() {
-                // The CTE has already deleted these rows, so the reports the
-                // undelivered orphans would have produced are lost.
-                warn!(
-                    "Recovery consumer closed mid-page; remaining orphaned bundles will not receive deletion reports"
-                );
-                return Ok(());
+            for bundle in bundles {
+                if stream.send(bundle).await.is_err() {
+                    // The CTE has already deleted these rows, so the reports
+                    // the undelivered orphans would have produced are lost.
+                    warn!(
+                        "Recovery consumer closed mid-page; remaining orphaned bundles will not receive deletion reports"
+                    );
+                    return Ok(());
+                }
             }
         }
     }

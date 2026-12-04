@@ -64,19 +64,6 @@ impl<T: Send + 'static> Sender<T> for hardy_async::channel::Sender<T> {
     }
 }
 
-/// Sends every item in order, stopping at the first one the consumer does
-/// not take. That item is returned in the error, as [`Sender::send`] returns
-/// it, and the items after it are dropped.
-pub async fn send_all<T, S: Sender<T> + ?Sized>(
-    stream: &S,
-    items: impl IntoIterator<Item = T>,
-) -> core::result::Result<(), SendError<T>> {
-    for item in items {
-        stream.send(item).await?;
-    }
-    Ok(())
-}
-
 /// Returned by [`Receiver::recv`] when the producer has gone away and no
 /// further items will arrive. Consumers should treat this as a definitive
 /// "stop pulling" signal, not a transient error.
@@ -350,23 +337,6 @@ mod tests {
                 .unwrap();
         }
         rx
-    }
-
-    #[tokio::test]
-    async fn send_all_returns_the_first_item_the_consumer_does_not_take() {
-        let (tx, rx) = bounded::<u32>(3);
-        send_all(&tx, [1, 2, 3]).await.unwrap();
-        let mut received = Vec::new();
-        for _ in 0..3 {
-            received.push(rx.recv().await.unwrap());
-        }
-        assert_eq!(received, [1, 2, 3]);
-
-        drop(rx);
-        let Err(SendError(unsent)) = send_all(&tx, [4, 5]).await else {
-            panic!("sending to a consumer that has gone away must fail");
-        };
-        assert_eq!(unsent, 4);
     }
 
     #[tokio::test]
