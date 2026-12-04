@@ -21,9 +21,9 @@ COPY --from=planner /build/recipe.json recipe.json
 # (a local stub to resolve a links="sqlite3" conflict). It must be present before
 # cargo chef cook so the resolver can find it.
 COPY patches/ patches/
-RUN cargo chef cook --release --recipe-path recipe.json $CARGO_ARGS
+RUN cargo chef cook --release --recipe-path recipe.json -p hardy-bpa-server $CARGO_ARGS
 COPY . .
-RUN cargo build --release --bin hardy-bpa-server $CARGO_ARGS
+RUN cargo build --release -p hardy-bpa-server --bin hardy-bpa-server $CARGO_ARGS
 
 # ── Stage 4: minimal runtime image ───────────────────────────────────────────
 # The base floats on its tag; test harnesses pin it by digest at build time via

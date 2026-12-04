@@ -20,7 +20,7 @@ COPY --from=planner /build/recipe.json recipe.json
 COPY patches/ patches/
 RUN cargo chef cook --release --recipe-path recipe.json -p hardy-tvr $CARGO_ARGS
 COPY . .
-RUN cargo build --release --bin hardy-tvr $CARGO_ARGS
+RUN cargo build --release -p hardy-tvr --bin hardy-tvr $CARGO_ARGS
 
 # ── Stage 4: minimal runtime image ───────────────────────────────────────────
 # The base floats on its tag; test harnesses pin it by digest at build time via
