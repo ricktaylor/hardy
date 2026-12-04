@@ -24,15 +24,17 @@ This is a living document: the sections below mix shipped behaviour with design 
 - Parse-mode collapse (§9.3) — the three `parse_{preserve,canonicalize,full}_with_provider` pipelines are gone; call sites compose the primitives (`bpa::bundle::arrival`).
 - Decoded per-hop blocks — the parse's `PerHopFields`, recorded at ingress in `BundleMetadata` (§2.3's open choice is resolved; the filter redesign partitions them as the **wire cache** group). The rich `bpa::Bpv7Bundle` view is replaced by structural `hardy_bpv7::Bundle` + metadata.
 - `RewrittenBundle` and the `Checked` / `Rewritten` / `Parsed` taxonomy removed from `bpv7`.
+- Streamed egress without cryptographic stages (§6.3) — `forward_bundle` opens the stored bundle with `Store::load_stream`, the streaming read seam, and holds it only until the bytes held reach the payload's data (`dispatcher::output::pull_headers`): every header the output stages edit or read is then resident. One editor over those bytes serves the attempt — the Egress Rewriters and the per-hop writes — and rebuilds once, and the rebuild reaches `Cla::forward` as segments (`rebuilt_headers::RebuiltHeaders` over the `dispatcher::output::LoadedBundle` stream): the rebuilt header region, then the stored payload block as it stands, the resident part and the rest of the load stream. The rebuild is `Editor::rebuild`'s chunk plan, with no block index built, and `total_len` is the rebuilt header region's length plus the stored bundle's length from its payload block on. Nothing on the egress path parses or flattens the whole bundle.
 
 **Interim (works, not yet the target shape)**
 
 - The spool's destination is still RAM: `Store::save_stream` accumulates its segment stream (bounded by `max_bundle_size`) and commits via `BundleStorage::save(Bytes)` on the final segment. The seam now lives *inside the store wrapper*, behind the target signature — one `Receiver<Segment>` in, storage name out — so the storage-spool tranche swaps `save_stream`'s body (and the backend trait) for the streamed write (§3) without touching pipeline code: every stage upstream already sees a plain `Receiver<Segment>`, and a bundle whose validation fails already fails the drain before its `Final`, so it is never committed (the abort half of the contract).
 - The drain follows the gate decisions: the door drains its decorated stream through one `Store::save_stream` call only once the chain and the route lookup have settled, and a rejected arrival spools nothing (§5.7's ordering, landed); a Classifier-set storage QoS that the spool must honour is a policy-tranche target. What remains interim is only the spool's RAM destination above.
+- The load's source is RAM too: `Store::load_stream` loads the whole buffer through `BundleStorage::load` and yields it as one `Final`, so the resident bytes are the whole stored bundle and an Egress Rewriter reads the payload. The output door already pulls only through the header region, so the storage-spool tranche swaps `load_stream`'s body without touching pipeline code.
 
 **Pending**
 
-- Streaming storage (§3 — `BundleStorage` still exposes `save(Bytes)` / `load -> Result<Option<Bytes>>`; swapping `Store::save_stream`'s RAM accumulator for the backend's streamed `store()` is the remaining prerequisite for the payload-never-in-RAM property §2.5), the egress executor (with its cryptographic stages) feeding the streamed `Cla::forward` (§6), the §10 phases.
+- Streaming storage (§3 — `BundleStorage` still exposes `save(Bytes)` / `load -> Result<Option<Bytes>>`; swapping `Store::save_stream`'s RAM accumulator for the backend's streamed `store()`, and `Store::load_stream`'s whole-buffer body for the backend's streamed load, are the remaining prerequisites for the payload-never-in-RAM property §2.5), the egress cryptographic stages (§6.1.1), delivery's streamed output, the §10 phases.
 
 Where a section below still describes the pre-implementation shape, the API names in this block are authoritative.
 
@@ -99,9 +101,9 @@ The 1GB memory ceiling (§1.2) is the most concrete demonstration of the archite
 | 2 | Parse | whole-buffer parse needs complete `&[u8]` | 1GB resident | resolved — streamed parser (§5.2) |
 | 3 | Storage write | `BundleStorage::save(Bytes)` — bundle in RAM through the write | 1GB I/O | remains — §3 / Phase A |
 | 4 | Reject timing | cannot reject until fully received and stored | wasted | resolved — pre-drain gate (§5.4) |
-| 5 | Storage read | `BundleStorage::load()` reads the whole bundle back | 1GB alloc | remains — §3 / Phase B |
-| 6 | Editor flatten | `flatten`/`flatten_inplace()` may need a second buffer | 1-2GB | remains — streamed egress edits only the resident header region (§6.1) / Phase B |
-| 7 | CLA forward | `Cla::forward` receives the loaded bundle as one whole-buffer segment, and buffering CLAs hold it while transmitting | 1GB resident | remains — streamed egress (§6.2) / Phase B |
+| 5 | Storage read | `BundleStorage::load()` reads the whole bundle back | 1GB alloc | remains in the backends — §3 / Phase B; the egress door already pulls only its header region through `Store::load_stream` |
+| 6 | Editor flatten | `flatten`/`flatten_inplace()` may need a second buffer | 1-2GB | resolved at egress — only the rebuilt header region is flattened, and the payload streams through (§6.3); delivery still flattens once |
+| 7 | CLA forward | `Cla::forward` receives the loaded bundle as one whole-buffer segment, and buffering CLAs hold it while transmitting | 1GB resident | partly resolved — the bundle arrives as segments with a plan-derived `total_len` (§6.2); buffering CLAs still hold it (`INTERIM BUFFERING`, Phase B) |
 
 #### 2.5.2. With This Design
 
@@ -129,34 +131,34 @@ trait BundleStorage {
     /// yields `Ok(Segment::Next(bytes))` for non-final payload
     /// segments and `Ok(Segment::Final(bytes))` for the final segment
     /// (which may be zero-length); on `Final`, commit the spool and
-    /// return the assigned storage name. `Err(Disconnected)` (the
-    /// producer dropped without sending `Final`) is treated as abort
-    /// and the staged data is discarded. See §3.2 for the full
-    /// Segment contract.
+    /// return the assigned storage name. A stream that ends without
+    /// `Final` (the producer dropped, or a decorator stopped it) is an
+    /// abort: the staged data is discarded and `None` returned. See
+    /// §3.2 for the full Segment contract.
     async fn store(
         &self,
         stream: &dyn Receiver<Segment>,
-    ) -> Result<Arc<str>>;
+    ) -> Option<Arc<str>>;
 
-    /// Push the stored bundle bytes for `storage_name` into `stream`
-    /// in order, returning when all bytes have been pushed or the
-    /// consumer has gone away (`SendError`). The egress direction is
-    /// a pure stream — end-of-data is unambiguous, so no `Segment` is
-    /// needed.
+    /// Open the stored bundle bytes for `storage_name` as a segment
+    /// stream, in order and ending in `Segment::Final`, or `None` if
+    /// absent. A consumer that has what it needs drops the stream, and
+    /// the backend stops reading.
     async fn load(
         &self,
         storage_name: &str,
-        stream: &dyn Sender<Bytes>,
-    ) -> Result<()>;
+    ) -> Option<Box<dyn Receiver<Segment>>>;
 
     /// Delete stored bundle data.
-    async fn delete(&self, storage_name: &str) -> Result<()>;
+    async fn delete(&self, storage_name: &str);
 }
 ```
 
+A storage call succeeds or the node stops ([storage_subsystem_design.md](storage_subsystem_design.md#storage-traits)): a backend recovers from a transient failure inside the call and panics on one it cannot recover from, so no call returns a `Result`. A load's stream is held to the same contract: it yields exactly the stored bytes, ending in its `Final`, and a read the backend cannot recover panics inside `recv` rather than end the stream early. The load stream a door pulls therefore never fails. A door may still abort its own output stream to a CLA for a reason of its own; that abort is the BPA's, not the store's.
+
 Both `store` and `load` are fully sequential: every backend (local disk, SSD, NOR flash, S3, tape) handles these primitives naturally. The stream traits (§4) decouple the byte channel from the trait surface — each backend wraps whatever transport is most convenient.
 
-A **bounded head read needs no extra primitive**: the consumer calls `load` and drops its receiver once it has the bytes it wants (headers plus any declared payload peek); the backend sees `SendError` and stops streaming. Restart re-admission uses exactly this shape to re-supply filter invocation data (`filter_subsystem_design.md`), so the sequential-only model holds there too.
+A **bounded head read needs no extra primitive**: the consumer calls `load` and drops its receiver once it has the bytes it needs (headers plus any declared payload peek), and the backend stops reading. Restart re-admission uses exactly this shape to re-supply filter invocation data (`filter_subsystem_design.md`), so the sequential-only model holds there too.
 
 The `store` / `load` names match Hardy's existing storage convention and are unambiguous because the BPA is always the caller. The CLA byte-streaming surfaces keep their established verbs rather than the §4 `write` / `read` convention: egress is the streamed `Cla::forward` (§6.2), ingress the streamed `Sink::dispatch` (§5.1.3).
 
@@ -171,7 +173,7 @@ pub enum Segment {
 }
 ```
 
-A trait method that takes `&dyn Receiver<Segment>` is declaring that its producer marks the final item with `Final(bytes)` (which may carry payload data or be empty), and that a bare disconnect (the producer dropped without ever sending `Final`) is to be treated as abort. Plain `Receiver<Bytes>` is reserved for streams where end-of-data is unambiguous (e.g. `BundleStorage::load`, where the BPA is itself the producer and a consumer disconnect just means "stop streaming").
+A trait method that takes `&dyn Receiver<Segment>` is declaring that its producer marks the final item with `Final(bytes)` (which may carry payload data or be empty), and that a bare disconnect (the producer dropped without ever sending `Final`) is to be treated as abort. Every byte stream on the trait surfaces carries `Segment`, `BundleStorage::load`'s included, so a stream that ends without `Final` is never mistaken for the end of the data.
 
 The consumer pattern is uniform — *append until `Final`, then commit*:
 
@@ -235,14 +237,15 @@ The two traits are deliberately asymmetric in their receivers: `send` takes `&se
 
 Channel adapters live separately from the traits. The storage subsystem provides `ChannelSender<T>` wrapping `hardy_async::channel::Sender<T>`; the mirror `ChannelReceiver<T>` wraps `hardy_async::channel::Receiver<T>`. Tests use `Mutex<Vec<T>>`-backed collectors. None of these adapters appear in the trait surface.
 
-Byte streams use `Sender<Bytes>` and `Receiver<Bytes>` directly — no specialised aliases.
+Byte streams use `Receiver<Segment>` directly — no specialised aliases.
 
 **`Closeable` as the implementation primitive.** The `Sender<T>` / `Receiver<T>` pair is the natural abstraction over `Closeable` in `hardy-async`, which combines a channel with a cancellation token behind a single interface. Implementations that want cancellable cleanup — the registry's reconciler task (§5.1.2), per-call streaming receivers passed into `Sink::dispatch_streamed`, anywhere a `select_biased!(cancel | recv)` pattern would otherwise be hand-rolled — compose naturally on top of `Closeable` without re-exposing the cancellation primitive in their trait surface.
 
 **Direction conventions for trait method parameters:**
 
-- A method that takes `&dyn Sender<T>` *pushes items into it*; the caller holds the receiving end. Example: `BundleStorage::load(_, stream: &dyn Sender<Bytes>)` — storage pushes bytes; the caller wraps a channel receiver and reads from it.
+- A method that takes `&dyn Sender<T>` *pushes items into it*; the caller holds the receiving end. Example: `BundleStorage::recover(stream: &dyn Sender<RecoveryResponse>)` — storage pushes entries; the caller wraps a channel receiver and reads from it.
 - A method that takes `&dyn Receiver<T>` *pulls items from it*; the caller holds the producing end. Example: `BundleStorage::store(stream: &dyn Receiver<Segment>)` — storage pulls bytes; the caller wraps a channel sender and writes into it.
+- A method that returns a `Receiver<T>` hands the caller a stream to pull. Example: `BundleStorage::load(_) -> Option<Box<dyn Receiver<Segment>>>` — the caller pulls the stored bytes at its own pace and drops the stream to stop.
 
 **Method naming on symmetric trait surfaces.** When a trait surface is implemented on either side of a connection (CLA traits, filter traits), `stream_in()` / `stream_out()` are ambiguous — "in" relative to whom? These traits use `write()` for the push direction and `read()` for the pull direction, naming what the *caller of the method* is doing. A CLA that calls `sink.write(stream)` is writing bytes; the BPA that calls `cla.write(stream)` is also writing bytes. The trait surface is identical; only the direction of data flow differs by use site.
 
@@ -591,7 +594,7 @@ Each step is a `mac.update()` or AAD accumulation call. The stage provides these
 
 ### 6.2. CLA Egress: Cla::forward and Cla::write
 
-> **Landed state (2026-08).** There is no buffered/streamed pair: `Cla::forward` is the one, streamed-only method (keeping `forward`'s `bundle_id` correlation parameter, which the sketch predates), and the buffering adapter the sketch describes is the public helper `stream::buffer_stream` — it buffers the stream via `concat_stream`, enforces `total_len` exactly (with a `usize` pre-flight for 32-bit targets), and maps truncation to `StreamCancelled`, overrun to `PayloadTooLarge`, and short delivery to `PayloadUnderrun`. CLAs that need a contiguous bundle call it explicitly (marked `INTERIM BUFFERING` at each site). The dispatcher always forwards through the streamed door, passing the loaded bundle as `&mut Bytes` (a whole buffer is itself a one-segment `Receiver`) with `total_len = data.len()`. The egress executor, streamed storage `load`, and the plan-derived `total_len` below remain pending.
+> **Landed state.** There is no buffered/streamed pair: `Cla::forward` is the one, streamed-only method (keeping `forward`'s `bundle_id` correlation parameter, which the sketch predates), and the buffering adapter the sketch describes is the public helper `stream::buffer_stream` — it buffers the stream via `concat_stream`, enforces `total_len` exactly (with a `usize` pre-flight for 32-bit targets), and maps truncation to `StreamCancelled`, overrun to `PayloadTooLarge`, and short delivery to `PayloadUnderrun`. CLAs that need a contiguous bundle call it explicitly (marked `INTERIM BUFFERING` at each site). The dispatcher forwards the egress rebuild through the streamed door as segments (`rebuilt_headers::RebuiltHeaders` over `dispatcher::output::LoadedBundle`: the rebuilt header region, then the stored payload block streaming on from `Store::load_stream`), with the plan-derived `total_len` below: the rebuilt header region's length plus the stored bundle's from its payload block on. The egress cryptographic stages and the streamed storage `load` remain pending.
 
 Original sketch — a buffered `Cla::forward(Bytes)` for CLAs that expect a complete bundle in memory, beside a streaming variant that takes a `Receiver<Segment>` from which the CLA pulls chunks, mirroring the §5.1.3 sketch:
 
@@ -626,10 +629,10 @@ Internally, the BPA always uses `write()`. The egress executor reads sequentiall
 
 ### 6.3. The Common Forward Path
 
-For the hot forward path (no BPSec added at this node, no egress filter edits), no cryptographic stage runs. The Editor updates the per-hop blocks in the resident header region — it finds them by `block_type` in the `Bundle` index (§9.3 — the Bundle does not carry decoded extension-block fields) and decodes each body from the resident bytes — and the executor emits:
+For the hot forward path (no BPSec added at this node, no egress filter edits), no cryptographic stage runs. The output door pulls the stored bundle until its header region is resident, and the attempt's one editor writes the per-hop blocks over the record's block index, from the extension values cached at ingress (§9.3 — the Bundle does not carry decoded extension-block fields). The rebuild reaches the CLA as segments:
 
-1. The edited header region: the primary block, the updated previous_node (~30B), hop_count (~15B) and bundle_age (~15B) blocks, and the remaining extension blocks unchanged
-2. The stored payload, passed through unchanged
+1. The rebuilt header region, as one segment: the primary block, the updated previous_node (~30B), hop_count (~15B) and bundle_age (~15B) blocks as new bytes, and the remaining extension blocks unchanged
+2. The stored payload block, passed through unchanged: the resident part as a slice, then the rest of the load stream
 
 No crypto. No random access. Sequential read from storage to the CLA. Peak memory: the resident header region plus the read buffer.
 
@@ -830,10 +833,9 @@ Result: the payload-never-in-RAM property (§2.5) on ingress.
 
 ### Phase B: Streaming Egress
 
-1. Replace `BundleStorage::load -> Bytes` with the streaming `load(&str, &dyn Sender<Bytes>)` across backends
+1. Replace `BundleStorage::load -> Bytes` with the streaming `load(&str) -> Option<Box<dyn Receiver<Segment>>>` across backends, behind `Store::load_stream`: the output door already pulls only its header region and streams the rest
 2. Retire the `INTERIM BUFFERING` sites: CLAs consume `Cla::forward`'s stream segment-at-a-time rather than calling `stream::buffer_stream` (§6.2)
-3. Egress executor: spawn `load()`, emit the edited header region, stream the payload through any cryptographic stages into `Cla::write()`'s channel (§6.2)
-4. BPSec egress stages (integrity; confidentiality for header targets) as the hard-coded cryptographic stages, keyed through the `KeyProvider` (§6.1.1), reusing `Signer` / `Encryptor` for resident header targets
+3. BPSec egress stages (integrity; confidentiality for header targets) as the hard-coded cryptographic stages, keyed through the `KeyProvider` (§6.1.1), reusing `Signer` / `Encryptor` for resident header targets
 
 ### Phase C: Tee'd Ingress — dropped
 

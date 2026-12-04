@@ -42,7 +42,7 @@ use hardy_bpv7::{
     },
     hop_info::HopInfo,
     parse::{Parsed, parse},
-    reader::Availability,
+    reader::{Availability, Reader},
     status_report::{AdministrativeRecord, BundleStatusReport, ReasonCode, StatusAssertion},
 };
 // Aliased: the key type, beside the block `Type` imported above.
@@ -2667,7 +2667,7 @@ struct ScheduledBlockObserver {
 }
 
 impl Rewriter for ScheduledBlockObserver {
-    fn rewrite(&self, ctx: &mut RewriteContext<'_>) {
+    fn rewrite(&self, ctx: &mut RewriteContext<'_, '_>) {
         if ctx
             .bundle()
             .blocks
@@ -3207,6 +3207,62 @@ async fn originate_raw(svc: &EchoService, data: Bytes) -> services::Result<Id> {
     tx.send(Segment::Final(data)).await.unwrap();
     drop(tx);
     svc.sink.get().unwrap().send(&mut rx).await
+}
+
+// Sends `data` through the raw service door and returns the bundle the
+// CLA forwards: origination admitted it.
+async fn originate_raw_and_forward(
+    svc: &EchoService,
+    forwarded_rx: &flume::Receiver<Bytes>,
+    data: Bytes,
+) -> Parsed {
+    let (tx, mut rx) = hardy_async::channel::bounded(1);
+    tx.send(Segment::Final(data)).await.unwrap();
+    drop(tx);
+    svc.sink
+        .get()
+        .unwrap()
+        .send(&mut rx)
+        .await
+        .expect("origination admits the bundle");
+    // Event-driven wait; the timeout only bounds a regression.
+    let forwarded = tokio::time::timeout(
+        tokio::time::Duration::from_secs(5),
+        forwarded_rx.recv_async(),
+    )
+    .await
+    .expect("timeout waiting for the forwarded bundle")
+    .expect("channel closed");
+    parse(forwarded).expect("the forwarded bundle parses")
+}
+
+/// Origination is not a hop: a bundle this node originates leaves with the
+/// Hop Count it was built with, and the next node makes the first increment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn originated_bundle_leaves_with_its_built_hop_count() {
+    let (bpa, svc, forwarded_rx, source_eid) = streamed_originate_setup().await;
+    let (_, data) = Builder::new(source_eid, "ipn:0.2.1".parse().unwrap())
+        .with_hop_count(&HopInfo {
+            limit: NonZeroU8::new(64).unwrap(),
+            count: 0,
+        })
+        .with_payload(b"originated".as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+
+    let out = originate_raw_and_forward(&svc, &forwarded_rx, Bytes::from(data)).await;
+    let hop_info = out
+        .bundle
+        .blocks
+        .values()
+        .find(|b| b.block_type == Type::HopCount)
+        .expect("the Hop Count block travels")
+        .extract::<HopInfo>(&out.data)
+        .expect("the hop count decodes")
+        .expect("the hop count is resident");
+    assert_eq!(hop_info.count, 0, "the originating node does not increment");
+
+    bpa.shutdown().await;
 }
 
 /// Origination refuses a Hop Count block a BCB covers: this node's egress
@@ -5727,7 +5783,7 @@ struct ExtentCheckRewriter {
 }
 
 impl Rewriter for ExtentCheckRewriter {
-    fn rewrite(&self, ctx: &mut RewriteContext<'_>) {
+    fn rewrite(&self, ctx: &mut RewriteContext<'_, '_>) {
         let reader = ctx.reader();
         let mut guard = self.mismatch.lock().unwrap();
 
@@ -6495,21 +6551,24 @@ async fn deferred_outcome_ignores_wrong_cla() {
 // INT-BPA-11, expiry during a CLA-owned transfer, is covered by
 // `tests/forward_expiry.rs`.
 
-// ---------------------------------------------------------------------------
-// Blocking CLA — holds the first forward open until released, then fails it
-// synchronously; every subsequent offer is answered Sent. All offers are
-// recorded.
-// ---------------------------------------------------------------------------
-
+// A CLA that holds its first forward open until released, then fails it
+// synchronously with its `failure`; every later offer is answered Sent, and
+// every offer is recorded.
 struct BlockingCla {
     sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
     offered_tx: flume::Sender<Id>,
     release_rx: flume::Receiver<()>,
     first: AtomicBool,
+    failure: fn() -> cla::Error,
+}
+
+// A synchronous failure that parks the bundle: any error but a cancellation.
+fn transfer_failed() -> cla::Error {
+    cla::Error::Internal("the transfer failed".into())
 }
 
 impl BlockingCla {
-    fn new() -> (Arc<Self>, flume::Receiver<Id>, flume::Sender<()>) {
+    fn new(failure: fn() -> cla::Error) -> (Arc<Self>, flume::Receiver<Id>, flume::Sender<()>) {
         let (offered_tx, offered_rx) = flume::bounded(16);
         let (release_tx, release_rx) = flume::bounded(1);
         (
@@ -6518,6 +6577,7 @@ impl BlockingCla {
                 offered_tx,
                 release_rx,
                 first: AtomicBool::new(true),
+                failure,
             }),
             offered_rx,
             release_tx,
@@ -6549,7 +6609,7 @@ impl cla::Cla for BlockingCla {
         let _ = self.offered_tx.send_async(bundle_id.clone()).await;
         if self.first.swap(false, Ordering::SeqCst) {
             let _ = self.release_rx.recv_async().await;
-            return Err(cla::Error::StreamCancelled);
+            return Err((self.failure)());
         }
         Ok(cla::ForwardBundleResult::Sent)
     }
@@ -6565,7 +6625,7 @@ async fn forward_failure_park_recheck_redispatches() {
     let bpa = Bpa::builder().build().await.unwrap();
     bpa.start(false).await;
 
-    let (cla, offered_rx, release_tx) = BlockingCla::new();
+    let (cla, offered_rx, release_tx) = BlockingCla::new(transfer_failed);
     bpa.register_cla(
         "blocking".to_string(),
         cla.clone(),
@@ -6644,6 +6704,28 @@ async fn forward_failure_park_recheck_redispatches() {
 /// conditional and loses against the terminal claim.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forward_failure_never_resurrects_resolved_bundle() {
+    assert_failure_never_resurrects(transfer_failed).await;
+}
+
+/// A cancelled transfer does not resurrect a bundle that was resolved while
+/// it was in flight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_transfer_never_resurrects_resolved_bundle() {
+    assert_failure_never_resurrects(|| cla::Error::StreamCancelled).await;
+}
+
+// A started BPA whose blocking CLA holds its first transfer in flight: the
+// bundle `id` has been offered, and `release_tx` lets the transfer fail with
+// the CLA's failure.
+struct InFlight {
+    bpa: Bpa,
+    metadata_store: Arc<MetadataMemStorage>,
+    offered_rx: flume::Receiver<Id>,
+    release_tx: flume::Sender<()>,
+    id: Id,
+}
+
+async fn transfer_in_flight(failure: fn() -> cla::Error) -> InFlight {
     let metadata_store = Arc::new(MetadataMemStorage::new(None));
     let bpa = Bpa::builder()
         .metadata_storage(metadata_store.clone())
@@ -6652,7 +6734,7 @@ async fn forward_failure_never_resurrects_resolved_bundle() {
         .unwrap();
     bpa.start(false).await;
 
-    let (cla, offered_rx, release_tx) = BlockingCla::new();
+    let (cla, offered_rx, release_tx) = BlockingCla::new(failure);
     bpa.register_cla(
         "blocking".to_string(),
         cla.clone(),
@@ -6692,28 +6774,46 @@ async fn forward_failure_never_resurrects_resolved_bundle() {
         .await
         .unwrap();
 
-    // The transfer is in flight (the timeout only bounds a regression)...
+    // the timeout only bounds a regression
     let offered =
         tokio::time::timeout(tokio::time::Duration::from_secs(5), offered_rx.recv_async())
             .await
             .expect("Timeout waiting for the offer")
             .unwrap();
     assert_eq!(offered, id);
+    InFlight {
+        bpa,
+        metadata_store,
+        offered_rx,
+        release_tx,
+        id,
+    }
+}
 
-    // ...when the bundle is resolved, exactly as the reaper's terminal
-    // claim would leave it (delete wins every race).
+async fn assert_failure_never_resurrects(failure: fn() -> cla::Error) {
+    let InFlight {
+        bpa,
+        metadata_store,
+        offered_rx,
+        release_tx,
+        id,
+    } = transfer_in_flight(failure).await;
+
+    // The transfer is in flight when the bundle is resolved, exactly as the
+    // reaper's terminal claim would leave it (delete wins every race).
     metadata_store.tombstone(&id).await.unwrap();
 
-    // Release: the failure's park must lose against the tombstone.
-    // shutdown() is the barrier — it joins the egress pollers, so the park
-    // has fully run by the time it returns; no quiet window is involved.
+    // The failure's claim (the park, or the cancellation's re-claim) must lose
+    // against the tombstone. `shutdown` joins the egress pollers and the
+    // dispatch pool, so the resolution has fully run when it returns.
     release_tx.send(()).expect("CLA gone");
     bpa.shutdown().await;
 
     assert!(
         metadata_store.get(&id).await.unwrap().is_none(),
-        "a resolved bundle was resurrected by a failed transfer's park"
+        "a resolved bundle was resurrected by a failed transfer"
     );
+    assert!(offered_rx.is_empty(), "a resolved bundle was offered again");
     let (live_tx, live_rx) = hardy_async::channel::bounded(4);
     metadata_store.poll_waiting(&live_tx).await.unwrap();
     drop(live_tx);
@@ -6721,6 +6821,42 @@ async fn forward_failure_never_resurrects_resolved_bundle() {
         live_rx.recv().await.is_err(),
         "a resolved bundle re-entered Waiting"
     );
+}
+
+/// A cancellation's re-dispatch yields to a live status another resolver
+/// set while the transfer was in flight: with the peer's in-flight transfers
+/// reset to Waiting, the re-claim from the status in hand loses, and the
+/// bundle stays Waiting rather than being offered again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_transfer_yields_to_a_live_status_change() {
+    let InFlight {
+        bpa,
+        metadata_store,
+        offered_rx,
+        release_tx,
+        id,
+    } = transfer_in_flight(|| cla::Error::StreamCancelled).await;
+
+    let BundleStatus::ForwardAckPending { peer } =
+        metadata_store.get(&id).await.unwrap().unwrap().status
+    else {
+        panic!("the offered bundle is awaiting its transfer");
+    };
+    assert_eq!(
+        metadata_store.reset_peer_ack_pending(peer).await.unwrap(),
+        1
+    );
+
+    // `shutdown` is the barrier: it joins the egress pollers and the
+    // dispatch pool, so the cancellation's resolution has fully run.
+    release_tx.send(()).expect("CLA gone");
+    bpa.shutdown().await;
+
+    assert_eq!(
+        metadata_store.get(&id).await.unwrap().unwrap().status,
+        BundleStatus::Waiting
+    );
+    assert!(offered_rx.is_empty(), "the bundle was offered again");
 }
 
 // The config-gated RFC 9171 validity checks at the pre-drain gate.
@@ -6850,6 +6986,111 @@ async fn a_clockless_bundle_without_age_is_refused() {
         app_rx.is_empty(),
         "a clockless bundle without a Bundle Age block must be refused"
     );
+}
+
+// A policy that assigns a bundle to a queue it does not have is a policy
+// bug: the peer clamps the assignment to queue 0, which always exists, and
+// the bundle reaches the CLA through it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_out_of_range_queue_is_clamped_to_queue_0() {
+    use hardy_bpa::policy;
+
+    // One queue, every bundle assigned to queue 1; reports the queue each
+    // bundle is forwarded from.
+    struct OutOfRangePolicy {
+        queue_tx: flume::Sender<u32>,
+    }
+
+    struct OutOfRangeController {
+        queue: Arc<dyn policy::EgressQueue>,
+        queue_tx: flume::Sender<u32>,
+    }
+
+    #[async_trait]
+    impl policy::FlowController for OutOfRangeController {
+        fn queue_for(&self) -> u32 {
+            1
+        }
+
+        async fn forward(&self, queue: u32, bundle: hardy_bpa::bundle::Bundle) {
+            let _ = self.queue_tx.send(queue);
+            self.queue.forward(bundle).await
+        }
+    }
+
+    #[async_trait]
+    impl policy::FlowControllerFactory for OutOfRangePolicy {
+        fn queue_count(&self) -> NonZeroU32 {
+            NonZeroU32::MIN
+        }
+
+        async fn new_controller(
+            &self,
+            queues: policy::EgressQueueSet,
+        ) -> Arc<dyn policy::FlowController> {
+            Arc::new(OutOfRangeController {
+                queue: queues.next_free,
+                queue_tx: self.queue_tx.clone(),
+            })
+        }
+    }
+
+    let bpa = Bpa::builder().build().await.unwrap();
+    bpa.start(false).await;
+
+    let (queue_tx, queue_rx) = flume::unbounded();
+    let (cla, forwarded_rx) = PipelineCla::new();
+    bpa.register_cla(
+        "test".to_string(),
+        cla.clone(),
+        Some(Arc::new(OutOfRangePolicy { queue_tx })),
+        cla::ClaInit::default(),
+    )
+    .await
+    .unwrap();
+    let remote_node = NodeId::Ipn(IpnNodeId {
+        allocator_id: 0,
+        node_number: 2,
+    });
+    cla.sink
+        .get()
+        .unwrap()
+        .add_peer(
+            cla::ClaAddress::Private("peer".as_bytes().into()),
+            from_ref(&remote_node),
+        )
+        .await
+        .unwrap();
+
+    let (app, _app_rx) = TestApp::new();
+    bpa.register_application(Service::Ipn(91), app.clone())
+        .await
+        .unwrap();
+    let id = app
+        .sink
+        .get()
+        .unwrap()
+        .send(
+            "ipn:0.2.7".parse().unwrap(),
+            Bytes::from_static(b"clamped"),
+            Duration::from_secs(3600),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // the timeout only bounds a regression
+    let forwarded = tokio::time::timeout(
+        tokio::time::Duration::from_secs(5),
+        forwarded_rx.recv_async(),
+    )
+    .await
+    .expect("Timeout waiting for the forward")
+    .unwrap();
+    assert_eq!(parse(forwarded).unwrap().bundle.primary.id, id);
+    assert_eq!(queue_rx.try_recv(), Ok(0), "forwarded from queue 0");
+
+    bpa.shutdown().await;
 }
 
 // `add_peer` re-checks its claim on the address before installing RIB
