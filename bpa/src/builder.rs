@@ -1,15 +1,17 @@
-use core::num::{NonZeroU64, NonZeroUsize};
-use trace_err::*;
+use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
+use hardy_async::available_parallelism;
 use hardy_eid_patterns::EidPattern;
+use trace_err::*;
 
 use crate::{
     Arc,
     bpa::Bpa,
-    cla::{Cla, ClaInit, registry::ClaRegistryBuilder},
+    cla::{Cla, ClaInit, peers::EgressConfig, registry::ClaRegistryBuilder},
     dispatcher::{Config as DispatcherConfig, Dispatcher},
     filter::pack::{FilterPack, chains::FilterChains},
     keys::KeyProvider,
+    lanes::Lanes,
     node_ids::NodeIds,
     policy::FlowControllerFactory,
     routing::{RibBuilder, RoutingAgent},
@@ -20,6 +22,16 @@ use crate::{
     },
 };
 
+/// The default egress seat cap: above one, so a CLA declaring several lanes
+/// (TCPCLv4) or no limit (a datagram CL) gets concurrent forwards by default,
+/// while eight in-flight offers per peer bound the loaded bundles held.
+const DEFAULT_EGRESS_LANE_CAP: NonZeroU32 = NonZeroU32::new(8).unwrap();
+
+/// The default delivery seat cap. Services deliver serially unless they
+/// declare more lanes, so this bounds only those that opt in, at the same
+/// in-memory cost per lane as the egress cap.
+const DEFAULT_DELIVERY_LANE_CAP: NonZeroU32 = NonZeroU32::new(8).unwrap();
+
 /// Builder for constructing a [`Bpa`] with custom configuration, obtained
 /// from [`Bpa::builder()`](crate::bpa::Bpa::builder).
 ///
@@ -28,13 +40,16 @@ use crate::{
 /// Call [`build()`](BpaBuilder::build) to produce the final [`Bpa`].
 ///
 /// Defaults: in-memory storage (never cached), status reports disabled,
-/// processing pool = 4x available parallelism. A configured bundle storage
-/// is cached unless [`no_cache()`](BpaBuilder::no_cache) is called.
+/// processing pool = 4x available parallelism, egress and delivery lane
+/// caps = 8. A configured bundle storage is cached unless
+/// [`no_cache()`](BpaBuilder::no_cache) is called.
 #[must_use = "a builder does nothing until build() is called"]
 pub struct BpaBuilder {
     status_reports: bool,
     poll_channel_depth: NonZeroUsize,
     processing_pool_size: NonZeroUsize,
+    egress_lane_cap: NonZeroU32,
+    delivery_lane_cap: NonZeroU32,
     lru_capacity: Option<NonZeroUsize>,
     max_cached_bundle_size: Option<NonZeroUsize>,
     max_bundle_size: Option<NonZeroU64>,
@@ -57,13 +72,14 @@ impl BpaBuilder {
     // The one constructor: reachable only through Bpa::builder().
     pub(crate) fn new() -> Self {
         let poll_channel_depth = DEFAULT_POLL_CHANNEL_DEPTH;
-        let processing_pool_size =
-            NonZeroUsize::new(hardy_async::available_parallelism().get() * 4)
-                .trace_expect("the available parallelism is non-zero");
+        let processing_pool_size = NonZeroUsize::new(available_parallelism().get() * 4)
+            .trace_expect("the available parallelism is non-zero");
 
         Self {
             poll_channel_depth,
             processing_pool_size,
+            egress_lane_cap: DEFAULT_EGRESS_LANE_CAP,
+            delivery_lane_cap: DEFAULT_DELIVERY_LANE_CAP,
             key_provider: Arc::new(crate::keys::NullKeyProvider),
             status_reports: false,
             lru_capacity: None,
@@ -104,6 +120,37 @@ impl BpaBuilder {
 
     pub fn processing_pool_size(mut self, v: NonZeroUsize) -> Self {
         self.processing_pool_size = v;
+        self
+    }
+
+    /// Sets the egress seat cap: the most forwards one peer keeps in flight
+    /// at once. Default: 8.
+    ///
+    /// A peer's queues drain into its effective lanes, from the lanes its
+    /// CLA declared ([`ClaInit::lanes`](crate::cla::ClaInit)): one for
+    /// [`Lanes::Serial`](crate::lanes::Lanes), the default; the declared
+    /// count bounded by this cap for `Limited`; and the whole cap for
+    /// `Unlimited`. Each in-flight forward holds its loaded bundle until the
+    /// CLA answers, so the cap bounds that memory per peer: up to the cap
+    /// times the largest bundle. A cap of 1 forwards to every peer
+    /// serially, one bundle at a time in queue order.
+    pub fn egress_lane_cap(mut self, v: NonZeroU32) -> Self {
+        self.egress_lane_cap = v;
+        self
+    }
+
+    /// Sets the delivery seat cap: the most deliveries one service keeps in
+    /// flight at once. Default: 8.
+    ///
+    /// A service's delivery queue drains into its effective lanes, from the
+    /// [`Lanes`] it declared at registration: one for `Serial`, the
+    /// default; the declared count bounded by this cap for `Limited`; and
+    /// the whole cap for `Unlimited`. Each in-flight delivery holds its
+    /// loaded bundle until the service returns, so the cap bounds that
+    /// memory per service: up to the cap times the largest bundle. A cap of
+    /// 1 delivers serially to every service, whatever it declared.
+    pub fn delivery_lane_cap(mut self, v: NonZeroU32) -> Self {
+        self.delivery_lane_cap = v;
         self
     }
 
@@ -172,22 +219,26 @@ impl BpaBuilder {
     ) -> Self {
         self.cla_registry_builder
             .insert(name.into(), cla, policy, init)
-            .trace_expect("Failed to insert CLA");
+            .trace_expect("a configured CLA's name is unique");
         self
     }
 
     /// Register a service to be initialized when the BPA is built.
+    ///
+    /// `lanes` are the service's delivery lanes, fixed at registration.
     pub fn service(
         mut self,
         service: Arc<dyn Service>,
         service_id: hardy_bpv7::eid::Service,
+        lanes: Lanes,
     ) -> Self {
         self.service_registry_builder
             .insert(
                 service_id,
                 services::registry::ServiceImpl::LowLevel(service),
+                lanes,
             )
-            .trace_expect("Failed to register service");
+            .trace_expect("a configured service id is unique and not administrative");
         self
     }
 
@@ -278,6 +329,7 @@ impl BpaBuilder {
                 status_reports: self.status_reports,
                 poll_channel_depth: self.poll_channel_depth,
                 processing_pool_size: self.processing_pool_size,
+                delivery_lane_cap: self.delivery_lane_cap,
                 max_bundle_size: self.max_bundle_size,
                 primary_block_integrity: self.primary_block_integrity,
                 ipn_legacy_peers: self.ipn_legacy_peers,
@@ -294,7 +346,10 @@ impl BpaBuilder {
         let service_registry = self.service_registry_builder.build(&node_ids)?;
         let cla_registry = self.cla_registry_builder.build(
             &node_ids,
-            self.poll_channel_depth.into(),
+            EgressConfig {
+                poll_channel_depth: self.poll_channel_depth.into(),
+                lane_cap: self.egress_lane_cap,
+            },
             &rib,
             &store,
         );
