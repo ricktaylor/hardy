@@ -1,5 +1,4 @@
-// Each test binary uses a different subset of these fixtures, so unused helpers are expected.
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test binary uses a subset of the fixtures")]
 
 use core::{future::Future, num::NonZeroU64};
 use std::{borrow::Cow, net::SocketAddr, sync::Arc, time::Duration};
@@ -7,20 +6,19 @@ use std::{borrow::Cow, net::SocketAddr, sync::Arc, time::Duration};
 use hardy_bpa::{
     Bytes, async_trait,
     bpa::{Bpa, BpaRegistration},
-    cla::{self, Cla, ClaInit, ForwardBundleResult},
+    cla::{self, Cla, ClaAddress, ClaInit, ForwardBundleResult, Sink},
     node_ids::NodeIds,
     policy::FlowControllerFactory,
     routing::{self, RoutingAgent, RoutingSink},
-    services::{
-        self, Application, ApplicationSink, Service as BpaService, ServiceSink, StatusNotify,
-    },
+    services::{self, Application, ApplicationSink, Service, ServiceSink, StatusNotify},
     stream::{Receiver, Segment},
 };
 use hardy_bpv7::{
     builder::Builder,
-    bundle::Id as BundleId,
+    bundle::Id,
     creation_timestamp::CreationTimestamp,
-    eid::{Eid, IpnNodeId, NodeId, Service},
+    // Aliased: `Service` is the `hardy_bpa::services` trait above.
+    eid::{Eid, IpnNodeId, NodeId, Service as ServiceId},
     status_report::ReasonCode,
 };
 use time::OffsetDateTime;
@@ -58,9 +56,8 @@ pub async fn build_bpa(node_ids: NodeIds, status_reports: bool) -> Arc<Bpa> {
         Bpa::builder()
             .node_ids(node_ids)
             .status_reports(status_reports)
-            // The RFC 9171 validity checks are policy, not the contract under
-            // test: relaxed so no check sits between the wire and the
-            // assertions.
+            // Primary block integrity and bundle age are policy checks, not
+            // the contract under test.
             .primary_block_integrity(false)
             .bundle_age_required(false)
             .build()
@@ -79,25 +76,25 @@ pub async fn serve(router: Router) -> SocketAddr {
     address
 }
 
-pub async fn wait_unregistered(unregistered: &mut broadcast::Receiver<()>) {
-    timeout(unregistered.recv()).await.unwrap();
+pub async fn wait_unregistered(unregistrations: &mut broadcast::Receiver<()>) {
+    timeout(unregistrations.recv()).await.unwrap();
 }
 
 pub struct UnregisterWatch {
     bpa: Arc<dyn BpaRegistration>,
-    unregistered: broadcast::Sender<()>,
+    unregistrations: broadcast::Sender<()>,
 }
 
 impl UnregisterWatch {
     pub fn new(bpa: Arc<dyn BpaRegistration>) -> Arc<Self> {
         Arc::new(Self {
             bpa,
-            unregistered: broadcast::channel(16).0,
+            unregistrations: broadcast::channel(16).0,
         })
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<()> {
-        self.unregistered.subscribe()
+        self.unregistrations.subscribe()
     }
 }
 
@@ -115,7 +112,7 @@ impl BpaRegistration for UnregisterWatch {
                 name,
                 Arc::new(WatchedCla {
                     inner: cla,
-                    unregistered: self.unregistered.clone(),
+                    unregistrations: self.unregistrations.clone(),
                 }),
                 policy,
                 init,
@@ -125,15 +122,15 @@ impl BpaRegistration for UnregisterWatch {
 
     async fn register_service(
         &self,
-        service_id: Service,
-        service: Arc<dyn BpaService>,
+        service_id: ServiceId,
+        service: Arc<dyn Service>,
     ) -> services::Result<Eid> {
         self.bpa
             .register_service(
                 service_id,
                 Arc::new(WatchedService {
                     inner: service,
-                    unregistered: self.unregistered.clone(),
+                    unregistrations: self.unregistrations.clone(),
                 }),
             )
             .await
@@ -141,7 +138,7 @@ impl BpaRegistration for UnregisterWatch {
 
     async fn register_application(
         &self,
-        service_id: Service,
+        service_id: ServiceId,
         application: Arc<dyn Application>,
     ) -> services::Result<Eid> {
         self.bpa
@@ -149,20 +146,17 @@ impl BpaRegistration for UnregisterWatch {
                 service_id,
                 Arc::new(WatchedApplication {
                     inner: application,
-                    unregistered: self.unregistered.clone(),
+                    unregistrations: self.unregistrations.clone(),
                 }),
             )
             .await
     }
 
-    async fn register_dynamic_service(
-        &self,
-        service: Arc<dyn BpaService>,
-    ) -> services::Result<Eid> {
+    async fn register_dynamic_service(&self, service: Arc<dyn Service>) -> services::Result<Eid> {
         self.bpa
             .register_dynamic_service(Arc::new(WatchedService {
                 inner: service,
-                unregistered: self.unregistered.clone(),
+                unregistrations: self.unregistrations.clone(),
             }))
             .await
     }
@@ -174,7 +168,7 @@ impl BpaRegistration for UnregisterWatch {
         self.bpa
             .register_dynamic_application(Arc::new(WatchedApplication {
                 inner: application,
-                unregistered: self.unregistered.clone(),
+                unregistrations: self.unregistrations.clone(),
             }))
             .await
     }
@@ -189,7 +183,7 @@ impl BpaRegistration for UnregisterWatch {
                 name,
                 Arc::new(WatchedAgent {
                     inner: agent,
-                    unregistered: self.unregistered.clone(),
+                    unregistrations: self.unregistrations.clone(),
                 }),
             )
             .await
@@ -198,7 +192,7 @@ impl BpaRegistration for UnregisterWatch {
 
 struct WatchedApplication {
     inner: Arc<dyn Application>,
-    unregistered: broadcast::Sender<()>,
+    unregistrations: broadcast::Sender<()>,
 }
 
 #[async_trait]
@@ -209,12 +203,12 @@ impl Application for WatchedApplication {
 
     async fn on_unregister(&self) {
         self.inner.on_unregister().await;
-        let _ = self.unregistered.send(());
+        let _ = self.unregistrations.send(());
     }
 
     async fn on_deliver(
         &self,
-        bundle_id: &BundleId,
+        bundle_id: &Id,
         expiry: OffsetDateTime,
         ack_requested: bool,
         adu_size: u64,
@@ -227,7 +221,7 @@ impl Application for WatchedApplication {
 
     async fn on_status_notify(
         &self,
-        bundle_id: &BundleId,
+        bundle_id: &Id,
         from: &Eid,
         kind: StatusNotify,
         reason: ReasonCode,
@@ -240,24 +234,24 @@ impl Application for WatchedApplication {
 }
 
 struct WatchedService {
-    inner: Arc<dyn BpaService>,
-    unregistered: broadcast::Sender<()>,
+    inner: Arc<dyn Service>,
+    unregistrations: broadcast::Sender<()>,
 }
 
 #[async_trait]
-impl BpaService for WatchedService {
+impl Service for WatchedService {
     async fn on_register(&self, endpoint: &Eid, sink: Box<dyn ServiceSink>) {
         self.inner.on_register(endpoint, sink).await
     }
 
     async fn on_unregister(&self) {
         self.inner.on_unregister().await;
-        let _ = self.unregistered.send(());
+        let _ = self.unregistrations.send(());
     }
 
     async fn on_deliver(
         &self,
-        bundle_id: &BundleId,
+        bundle_id: &Id,
         expiry: OffsetDateTime,
         bundle_size: u64,
         stream: &mut dyn Receiver<Segment>,
@@ -269,7 +263,7 @@ impl BpaService for WatchedService {
 
     async fn on_status_notify(
         &self,
-        bundle_id: &BundleId,
+        bundle_id: &Id,
         from: &Eid,
         kind: StatusNotify,
         reason: ReasonCode,
@@ -283,14 +277,14 @@ impl BpaService for WatchedService {
 
 struct WatchedCla {
     inner: Arc<dyn Cla>,
-    unregistered: broadcast::Sender<()>,
+    unregistrations: broadcast::Sender<()>,
 }
 
 #[async_trait]
 impl Cla for WatchedCla {
     async fn on_register(
         &self,
-        sink: Box<dyn cla::Sink>,
+        sink: Box<dyn Sink>,
         node_ids: &[NodeId],
         max_bundle_size: Option<NonZeroU64>,
     ) {
@@ -301,14 +295,14 @@ impl Cla for WatchedCla {
 
     async fn on_unregister(&self) {
         self.inner.on_unregister().await;
-        let _ = self.unregistered.send(());
+        let _ = self.unregistrations.send(());
     }
 
     async fn forward(
         &self,
         lane: Option<u32>,
-        cla_addr: &cla::ClaAddress,
-        bundle_id: &BundleId,
+        cla_addr: &ClaAddress,
+        bundle_id: &Id,
         total_len: u64,
         stream: &mut dyn Receiver<Segment>,
     ) -> cla::Result<ForwardBundleResult> {
@@ -320,7 +314,7 @@ impl Cla for WatchedCla {
 
 struct WatchedAgent {
     inner: Arc<dyn RoutingAgent>,
-    unregistered: broadcast::Sender<()>,
+    unregistrations: broadcast::Sender<()>,
 }
 
 #[async_trait]
@@ -331,6 +325,6 @@ impl RoutingAgent for WatchedAgent {
 
     async fn on_unregister(&self) {
         self.inner.on_unregister().await;
-        let _ = self.unregistered.send(());
+        let _ = self.unregistrations.send(());
     }
 }

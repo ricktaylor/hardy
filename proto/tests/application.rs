@@ -22,16 +22,18 @@ use hardy_bpa::{
     node_ids::NodeIds,
     policy::FlowControllerFactory,
     routing::{self, RoutingAgent},
-    services::{self, ApplicationSink, SendOptions, Service as BpaService},
+    services::{self, Application, ApplicationSink, Error, SendOptions, Service, StatusNotify},
     stream::{Receiver, Segment},
 };
+// `Service` is the trait above; the EID service number is aliased (C20).
 use hardy_bpv7::{
-    bundle::Id as BundleId,
+    bundle::Id,
     creation_timestamp::CreationTimestamp,
-    eid::{DtnNodeId, Eid, IpnNodeId, NodeId, Service},
+    eid::{DtnNodeId, Eid, IpnNodeId, NodeId, Service as ServiceId},
     status_report::ReasonCode,
 };
 #[cfg(feature = "client")]
+use hardy_proto::client::BpaClient;
 use hardy_proto::{
     MAX_TRANSFER_SIZE,
     application::{
@@ -42,13 +44,17 @@ use hardy_proto::{
         register, send_request, subscribe_request, subscribe_response,
     },
     chunking::DEFAULT_CHUNK_SIZE,
-    client::BpaClient,
     server::{ApplicationServiceImpl, Limits, MAX_SERVER_MESSAGE_SIZE},
 };
+// `Duration` is std's; the protobuf well-known type is aliased (C20).
+use prost_types::Duration as ProstDuration;
 use time::OffsetDateTime;
 use tokio::{
     spawn,
-    sync::{Notify, mpsc},
+    sync::{
+        Notify,
+        mpsc::{Sender, channel},
+    },
 };
 use tokio_stream::{iter, wrappers::ReceiverStream};
 use tonic::{
@@ -56,7 +62,7 @@ use tonic::{
     transport::{Channel, Server},
 };
 
-use common::{UnregisterWatch, build_bpa, ipn1, serve, timeout, wait_unregistered};
+use self::common::{UnregisterWatch, build_bpa, ipn1, serve, timeout, wait_unregistered};
 
 struct Harness {
     bpa: Arc<Bpa>,
@@ -99,8 +105,8 @@ async fn harness_with_limits(node_ids: NodeIds, limits: Limits) -> Harness {
     }
 }
 
-struct App {
-    requests_tx: mpsc::Sender<SubscribeRequest>,
+struct Session {
+    requests_tx: Sender<SubscribeRequest>,
     events: Streaming<SubscribeResponse>,
     endpoint_id: String,
     token: Bytes,
@@ -109,7 +115,7 @@ struct App {
 async fn register(
     client: &mut ApplicationServiceClient<Channel>,
     service_id: Option<register::ServiceId>,
-) -> App {
+) -> Session {
     register_with_chunk_size(client, service_id, None).await
 }
 
@@ -117,8 +123,8 @@ async fn register_with_chunk_size(
     client: &mut ApplicationServiceClient<Channel>,
     service_id: Option<register::ServiceId>,
     max_chunk_size: Option<u64>,
-) -> App {
-    let (requests_tx, requests_rx) = mpsc::channel(4);
+) -> Session {
+    let (requests_tx, requests_rx) = channel(4);
     requests_tx
         .send(SubscribeRequest {
             request: Some(subscribe_request::Request::Register(Register {
@@ -140,7 +146,7 @@ async fn register_with_chunk_size(
     };
     assert!(!registration.session_token.is_empty());
 
-    App {
+    Session {
         requests_tx,
         events,
         endpoint_id: registration.endpoint_id,
@@ -154,20 +160,13 @@ async fn send(
     destination: &str,
     adu: &[u8],
 ) -> Result<SendResponse, Status> {
-    let metadata = SendRequest {
-        request: Some(send_request::Request::Metadata(SendMetadata {
-            session_token: token,
-            destination: destination.to_string(),
-            lifetime: Some(prost_types::Duration {
-                seconds: 3600,
-                nanos: 0,
-            }),
-            options: None,
-            adu_size: None,
-        })),
-    };
-    let mut messages = vec![metadata];
-    messages.extend(chunked(adu));
+    let mut messages = vec![SendRequest {
+        request: Some(send_request::Request::Metadata(metadata(
+            token,
+            destination,
+        ))),
+    }];
+    messages.extend(chunk_requests(adu));
     client
         .send(iter(messages))
         .await
@@ -180,7 +179,7 @@ async fn collect(
     bundle_id: &str,
     abandon: bool,
 ) -> Result<Vec<u8>, Status> {
-    let (requests_tx, requests_rx) = mpsc::channel(4);
+    let (requests_tx, requests_rx) = channel(4);
     requests_tx
         .send(ReceiveRequest {
             request: Some(receive_request::Request::Metadata(ReceiveMetadata {
@@ -195,12 +194,12 @@ async fn collect(
         .receive(ReceiverStream::new(requests_rx))
         .await?
         .into_inner();
-    let mut collected = Vec::new();
+    let mut adu = Vec::new();
     let mut cancelled = false;
     loop {
         match timeout(stream.message()).await?.and_then(|r| r.response) {
             Some(receive_response::Response::Chunk(chunk)) => {
-                collected.extend_from_slice(&chunk);
+                adu.extend_from_slice(&chunk);
                 if abandon && !cancelled {
                     cancelled = true;
                     let _ = requests_tx
@@ -211,10 +210,9 @@ async fn collect(
                 }
             }
             Some(receive_response::Response::LastChunk(chunk)) => {
-                collected.extend_from_slice(&chunk);
+                adu.extend_from_slice(&chunk);
                 if abandon {
-                    // A one-chunk transfer arrives as its last chunk alone,
-                    // so the cancel is sent here if it has not been yet.
+                    // A one-chunk transfer has no earlier chunk to cancel on.
                     if !cancelled {
                         cancelled = true;
                         let _ = requests_tx
@@ -231,20 +229,20 @@ async fn collect(
                     })
                     .await;
                 while timeout(stream.message()).await?.is_some() {}
-                return Ok(collected);
+                return Ok(adu);
             }
-            None if abandon => return Ok(collected),
+            None if abandon => return Ok(adu),
             None => panic!("expected a chunk"),
         }
     }
 }
 
-async fn drain_undelivered(events: &mut Streaming<SubscribeResponse>, why: &str) {
+async fn drain_undelivered(events: &mut Streaming<SubscribeResponse>, msg: &str) {
     loop {
         match timeout(events.message()).await {
             Ok(Some(event)) => assert!(
                 !matches!(event.event, Some(subscribe_response::Event::Delivery(_))),
-                "{why}"
+                "{msg}"
             ),
             Ok(None) => panic!("an unsolicited ending must state a status"),
             Err(status) => {
@@ -255,9 +253,9 @@ async fn drain_undelivered(events: &mut Streaming<SubscribeResponse>, why: &str)
     }
 }
 
-async fn delivery(app: &mut App, adu_size: u64) -> Delivery {
+async fn next_delivery(session: &mut Session, adu_size: u64) -> Delivery {
     loop {
-        let event = timeout(app.events.message()).await.unwrap().unwrap();
+        let event = timeout(session.events.message()).await.unwrap().unwrap();
         match event.event {
             Some(subscribe_response::Event::Delivery(delivery)) => {
                 assert_eq!(delivery.adu_size, adu_size);
@@ -269,45 +267,12 @@ async fn delivery(app: &mut App, adu_size: u64) -> Delivery {
     }
 }
 
-async fn send_chunked(
-    client: &mut ApplicationServiceClient<Channel>,
-    token: Bytes,
-    destination: String,
-    adu: &[u8],
-) {
-    let mut messages = vec![SendRequest {
-        request: Some(send_request::Request::Metadata(SendMetadata {
-            session_token: token,
-            destination,
-            lifetime: Some(prost_types::Duration {
-                seconds: 3600,
-                nanos: 0,
-            }),
-            options: None,
-            adu_size: None,
-        })),
-    }];
-    for chunk in adu.chunks(DEFAULT_CHUNK_SIZE) {
-        messages.push(SendRequest {
-            request: Some(send_request::Request::Chunk(Bytes::copy_from_slice(chunk))),
-        });
-    }
-    messages.push(SendRequest {
-        request: Some(send_request::Request::LastChunk(Bytes::new())),
-    });
-    client.send(iter(messages)).await.unwrap();
-}
-
 async fn take_all(
     client: &mut ApplicationServiceClient<Channel>,
     token: Bytes,
     bundle_id: &str,
-) -> (
-    mpsc::Sender<ReceiveRequest>,
-    Streaming<ReceiveResponse>,
-    Vec<u8>,
-) {
-    let (requests_tx, requests_rx) = mpsc::channel(2);
+) -> (Sender<ReceiveRequest>, Streaming<ReceiveResponse>, Vec<u8>) {
+    let (requests_tx, requests_rx) = channel(2);
     requests_tx
         .send(ReceiveRequest {
             request: Some(receive_request::Request::Metadata(ReceiveMetadata {
@@ -322,7 +287,7 @@ async fn take_all(
         .await
         .unwrap()
         .into_inner();
-    let mut collected = Vec::new();
+    let mut adu = Vec::new();
     loop {
         match timeout(stream.message())
             .await
@@ -331,14 +296,14 @@ async fn take_all(
             .response
             .unwrap()
         {
-            receive_response::Response::Chunk(chunk) => collected.extend_from_slice(&chunk),
+            receive_response::Response::Chunk(chunk) => adu.extend_from_slice(&chunk),
             receive_response::Response::LastChunk(chunk) => {
-                collected.extend_from_slice(&chunk);
+                adu.extend_from_slice(&chunk);
                 break;
             }
         }
     }
-    (requests_tx, stream, collected)
+    (requests_tx, stream, adu)
 }
 
 async fn terminal_status(stream: &mut Streaming<ReceiveResponse>) -> Status {
@@ -361,12 +326,12 @@ async fn clean_end(stream: &mut Streaming<ReceiveResponse>) {
     }
 }
 
-async fn recollected_after_reregistration(harness: &mut Harness, app: App, adu: &[u8]) {
-    let App {
+async fn recollect_after_reregistration(harness: &mut Harness, session: Session, adu: &[u8]) {
+    let Session {
         requests_tx,
         mut events,
         ..
-    } = app;
+    } = session;
     requests_tx
         .send(SubscribeRequest {
             request: Some(subscribe_request::Request::Unregister(Unregister {})),
@@ -375,34 +340,34 @@ async fn recollected_after_reregistration(harness: &mut Harness, app: App, adu: 
         .unwrap();
     assert!(timeout(events.message()).await.unwrap().is_none());
 
-    let mut app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
-    let announced = delivery(&mut app, adu.len() as u64).await;
-    let collected = collect(
+    let mut session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let delivery = next_delivery(&mut session, adu.len() as u64).await;
+    let payload = collect(
         &mut harness.client,
-        app.token.clone(),
-        &announced.bundle_id,
+        session.token.clone(),
+        &delivery.bundle_id,
         false,
     )
     .await
     .unwrap();
-    assert_eq!(collected, adu);
+    assert_eq!(payload, adu);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explicit_and_dynamic_registrations_mint_distinct_sessions() {
+async fn explicit_and_dynamic_registrations_open_distinct_sessions() {
     let mut harness = harness().await;
 
-    let explicit = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
-    assert_eq!(explicit.endpoint_id, "ipn:1.7");
+    let explicit_session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    assert_eq!(explicit_session.endpoint_id, "ipn:1.7");
 
-    let dynamic = register(&mut harness.client, None).await;
+    let dynamic_session = register(&mut harness.client, None).await;
     assert!(
-        dynamic.endpoint_id.starts_with("ipn:1."),
+        dynamic_session.endpoint_id.starts_with("ipn:1."),
         "a dynamic registration is a service on this node, got {}",
-        dynamic.endpoint_id
+        dynamic_session.endpoint_id
     );
-    assert_ne!(dynamic.endpoint_id, explicit.endpoint_id);
-    assert_ne!(dynamic.token, explicit.token);
+    assert_ne!(dynamic_session.endpoint_id, explicit_session.endpoint_id);
+    assert_ne!(dynamic_session.token, explicit_session.token);
 
     harness.bpa.shutdown().await;
 }
@@ -410,38 +375,43 @@ async fn explicit_and_dynamic_registrations_mint_distinct_sessions() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn send_to_self_roundtrip() {
     let mut harness = harness().await;
-    let mut app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let mut session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
 
     let adu = b"hello over the v1 wire";
-    let destination = app.endpoint_id.clone();
-    let sent = send(&mut harness.client, app.token.clone(), &destination, adu)
-        .await
-        .unwrap();
-    assert!(!sent.bundle_id.is_empty());
-
-    let delivery = delivery(&mut app, adu.len() as u64).await;
-    assert_eq!(delivery.source, app.endpoint_id);
-
-    let collected = collect(
+    let destination = session.endpoint_id.clone();
+    let response = send(
         &mut harness.client,
-        app.token.clone(),
+        session.token.clone(),
+        &destination,
+        adu,
+    )
+    .await
+    .unwrap();
+    assert!(!response.bundle_id.is_empty());
+
+    let delivery = next_delivery(&mut session, adu.len() as u64).await;
+    assert_eq!(delivery.source, session.endpoint_id);
+
+    let payload = collect(
+        &mut harness.client,
+        session.token.clone(),
         &delivery.bundle_id,
         false,
     )
     .await
     .unwrap();
-    assert_eq!(collected, adu);
+    assert_eq!(payload, adu);
 
-    assert_eq!(delivery.bundle_id, sent.bundle_id);
-    let gone = collect(
+    assert_eq!(delivery.bundle_id, response.bundle_id);
+    let status = collect(
         &mut harness.client,
-        app.token.clone(),
+        session.token.clone(),
         &delivery.bundle_id,
         false,
     )
     .await
     .unwrap_err();
-    assert_eq!(gone.code(), Code::NotFound);
+    assert_eq!(status.code(), Code::NotFound);
 
     harness.bpa.shutdown().await;
 }
@@ -449,21 +419,14 @@ async fn send_to_self_roundtrip() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_truncated_send_never_commits() {
     let mut harness = harness().await;
-    let mut app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let mut session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
 
-    let destination = app.endpoint_id.clone();
     let messages = [
         SendRequest {
-            request: Some(send_request::Request::Metadata(SendMetadata {
-                session_token: app.token.clone(),
-                destination,
-                lifetime: Some(prost_types::Duration {
-                    seconds: 3600,
-                    nanos: 0,
-                }),
-                options: None,
-                adu_size: None,
-            })),
+            request: Some(send_request::Request::Metadata(metadata(
+                session.token.clone(),
+                &session.endpoint_id,
+            ))),
         },
         SendRequest {
             request: Some(send_request::Request::Chunk(Bytes::from_static(b"partial"))),
@@ -473,27 +436,20 @@ async fn a_truncated_send_never_commits() {
     assert_eq!(status.code(), Code::Aborted);
 
     harness.bpa.shutdown().await;
-    drain_undelivered(&mut app.events, "a truncated send must not deliver").await;
+    drain_undelivered(&mut session.events, "a truncated send must not deliver").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancelled_send_is_discarded() {
     let mut harness = harness().await;
-    let mut app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let mut session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
 
-    let destination = app.endpoint_id.clone();
     let messages = [
         SendRequest {
-            request: Some(send_request::Request::Metadata(SendMetadata {
-                session_token: app.token.clone(),
-                destination,
-                lifetime: Some(prost_types::Duration {
-                    seconds: 3600,
-                    nanos: 0,
-                }),
-                options: None,
-                adu_size: None,
-            })),
+            request: Some(send_request::Request::Metadata(metadata(
+                session.token.clone(),
+                &session.endpoint_id,
+            ))),
         },
         SendRequest {
             request: Some(send_request::Request::Chunk(Bytes::from_static(b"undo"))),
@@ -506,17 +462,22 @@ async fn a_cancelled_send_is_discarded() {
     assert_eq!(status.code(), Code::Cancelled);
 
     harness.bpa.shutdown().await;
-    drain_undelivered(&mut app.events, "a cancelled send must not deliver").await;
+    drain_undelivered(&mut session.events, "a cancelled send must not deliver").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn receive_of_a_malformed_id_is_invalid_argument() {
     let mut harness = harness().await;
-    let app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
 
-    let status = collect(&mut harness.client, app.token.clone(), "not a key", false)
-        .await
-        .unwrap_err();
+    let status = collect(
+        &mut harness.client,
+        session.token.clone(),
+        "not a key",
+        false,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(status.code(), Code::InvalidArgument);
 
     harness.bpa.shutdown().await;
@@ -525,35 +486,40 @@ async fn receive_of_a_malformed_id_is_invalid_argument() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_abandoned_collection_defers_to_the_next_registration() {
     let mut harness = harness().await;
-    let mut app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let mut session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
 
     let adu = vec![0x5a; DEFAULT_CHUNK_SIZE + 3];
-    let destination = app.endpoint_id.clone();
-    send(&mut harness.client, app.token.clone(), &destination, &adu)
-        .await
-        .unwrap();
-    let first = delivery(&mut app, adu.len() as u64).await;
+    let destination = session.endpoint_id.clone();
+    send(
+        &mut harness.client,
+        session.token.clone(),
+        &destination,
+        &adu,
+    )
+    .await
+    .unwrap();
+    let delivery = next_delivery(&mut session, adu.len() as u64).await;
 
     collect(
         &mut harness.client,
-        app.token.clone(),
-        &first.bundle_id,
+        session.token.clone(),
+        &delivery.bundle_id,
         true,
     )
     .await
     .expect("a cancelled collection ends cleanly");
 
-    let spent = collect(
+    let status = collect(
         &mut harness.client,
-        app.token.clone(),
-        &first.bundle_id,
+        session.token.clone(),
+        &delivery.bundle_id,
         false,
     )
     .await
     .unwrap_err();
-    assert_eq!(spent.code(), Code::NotFound);
+    assert_eq!(status.code(), Code::NotFound);
 
-    recollected_after_reregistration(&mut harness, app, &adu).await;
+    recollect_after_reregistration(&mut harness, session, &adu).await;
 
     harness.bpa.shutdown().await;
 }
@@ -579,16 +545,21 @@ async fn a_forged_token_is_rejected() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dropped_stream_tears_the_session_down() {
     let mut harness = harness().await;
-    let app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
 
-    let mut unregistered = harness.watch.subscribe();
-    drop(app.events);
-    drop(app.requests_tx);
-    wait_unregistered(&mut unregistered).await;
+    let mut unregistered_rx = harness.watch.subscribe();
+    drop(session.events);
+    drop(session.requests_tx);
+    wait_unregistered(&mut unregistered_rx).await;
 
-    let status = send(&mut harness.client, app.token.clone(), "ipn:1.7", b"stale")
-        .await
-        .unwrap_err();
+    let status = send(
+        &mut harness.client,
+        session.token.clone(),
+        "ipn:1.7",
+        b"stale",
+    )
+    .await
+    .unwrap_err();
     assert_eq!(status.code(), Code::Unauthenticated);
 
     harness.bpa.shutdown().await;
@@ -597,17 +568,17 @@ async fn a_dropped_stream_tears_the_session_down() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pool_shutdown_tears_sessions_and_drains() {
     let mut harness = harness().await;
-    let mut app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let mut session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
 
-    let shutdown = spawn({
+    let handle = spawn({
         let tasks = harness.tasks.clone();
         async move { tasks.shutdown().await }
     });
-    let status = timeout(app.events.message())
+    let status = timeout(session.events.message())
         .await
         .expect_err("pool shutdown must end the session stream");
     assert_eq!(status.code(), Code::Unavailable);
-    timeout(shutdown).await.unwrap();
+    timeout(handle).await.unwrap();
 
     harness.bpa.shutdown().await;
 }
@@ -615,33 +586,38 @@ async fn pool_shutdown_tears_sessions_and_drains() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_empty_adu_delivers_end_to_end() {
     let mut harness = harness().await;
-    let mut app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let mut session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
 
-    let destination = app.endpoint_id.clone();
-    send(&mut harness.client, app.token.clone(), &destination, b"")
-        .await
-        .unwrap();
-
-    let announced = delivery(&mut app, 0).await;
-    let collected = collect(
+    let destination = session.endpoint_id.clone();
+    send(
         &mut harness.client,
-        app.token.clone(),
-        &announced.bundle_id,
+        session.token.clone(),
+        &destination,
+        b"",
+    )
+    .await
+    .unwrap();
+
+    let delivery = next_delivery(&mut session, 0).await;
+    let payload = collect(
+        &mut harness.client,
+        session.token.clone(),
+        &delivery.bundle_id,
         false,
     )
     .await
     .unwrap();
-    assert!(collected.is_empty());
+    assert!(payload.is_empty());
 
-    let gone = collect(
+    let status = collect(
         &mut harness.client,
-        app.token.clone(),
-        &announced.bundle_id,
+        session.token.clone(),
+        &delivery.bundle_id,
         false,
     )
     .await
     .unwrap_err();
-    assert_eq!(gone.code(), Code::NotFound);
+    assert_eq!(status.code(), Code::NotFound);
 
     harness.bpa.shutdown().await;
 }
@@ -649,17 +625,17 @@ async fn an_empty_adu_delivers_end_to_end() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_receive_before_the_announcement_is_not_found() {
     let mut harness = harness().await;
-    let mut app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let mut session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
 
-    let unannounced = BundleId {
-        source: app.endpoint_id.parse().unwrap(),
+    let bundle_id = Id {
+        source: session.endpoint_id.parse().unwrap(),
         timestamp: CreationTimestamp::now(),
         fragment_info: None,
     };
     let status = collect(
         &mut harness.client,
-        app.token.clone(),
-        &unannounced.to_key(),
+        session.token.clone(),
+        &bundle_id.to_key(),
         false,
     )
     .await
@@ -667,23 +643,28 @@ async fn a_receive_before_the_announcement_is_not_found() {
     assert_eq!(status.code(), Code::NotFound);
 
     let adu = b"raced";
-    let destination = app.endpoint_id.clone();
-    let sent = send(&mut harness.client, app.token.clone(), &destination, adu)
-        .await
-        .unwrap();
-
-    let announced = delivery(&mut app, adu.len() as u64).await;
-    assert_eq!(announced.bundle_id, sent.bundle_id);
-
-    let collected = collect(
+    let destination = session.endpoint_id.clone();
+    let response = send(
         &mut harness.client,
-        app.token.clone(),
-        &sent.bundle_id,
+        session.token.clone(),
+        &destination,
+        adu,
+    )
+    .await
+    .unwrap();
+
+    let delivery = next_delivery(&mut session, adu.len() as u64).await;
+    assert_eq!(delivery.bundle_id, response.bundle_id);
+
+    let payload = collect(
+        &mut harness.client,
+        session.token.clone(),
+        &response.bundle_id,
         false,
     )
     .await
     .unwrap();
-    assert_eq!(collected, adu);
+    assert_eq!(payload, adu);
 
     harness.bpa.shutdown().await;
 }
@@ -691,40 +672,48 @@ async fn a_receive_before_the_announcement_is_not_found() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_death_mid_receive_defers_the_delivery() {
     let mut harness = harness().await;
-    let mut app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let mut session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
 
     let adu = vec![0x5a; 16 * DEFAULT_CHUNK_SIZE];
-    let destination = app.endpoint_id.clone();
-    send_chunked(&mut harness.client, app.token.clone(), destination, &adu).await;
-    let announced = delivery(&mut app, adu.len() as u64).await;
+    let destination = session.endpoint_id.clone();
+    send(
+        &mut harness.client,
+        session.token.clone(),
+        &destination,
+        &adu,
+    )
+    .await
+    .unwrap();
+    let delivery = next_delivery(&mut session, adu.len() as u64).await;
 
-    let (requests_tx, requests_rx) = mpsc::channel(2);
+    let (requests_tx, requests_rx) = channel(2);
     requests_tx
         .send(ReceiveRequest {
             request: Some(receive_request::Request::Metadata(ReceiveMetadata {
-                session_token: app.token.clone(),
-                bundle_id: announced.bundle_id.clone(),
+                session_token: session.token.clone(),
+                bundle_id: delivery.bundle_id.clone(),
             })),
         })
         .await
         .unwrap();
-    let mut claimed = harness
+    let mut stream = harness
         .client
         .receive(ReceiverStream::new(requests_rx))
         .await
         .unwrap()
         .into_inner();
 
-    app.requests_tx
+    session
+        .requests_tx
         .send(SubscribeRequest {
             request: Some(subscribe_request::Request::Unregister(Unregister {})),
         })
         .await
         .unwrap();
-    assert!(timeout(app.events.message()).await.unwrap().is_none());
+    assert!(timeout(session.events.message()).await.unwrap().is_none());
 
     let status = loop {
-        match timeout(claimed.message()).await {
+        match timeout(stream.message()).await {
             Ok(Some(ReceiveResponse {
                 response: Some(receive_response::Response::Chunk(_)),
             })) => continue,
@@ -739,17 +728,17 @@ async fn session_death_mid_receive_defers_the_delivery() {
     assert_eq!(status.code(), Code::Unavailable);
     assert_eq!(status.message(), "registration closed");
 
-    let mut app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
-    let announced = delivery(&mut app, adu.len() as u64).await;
-    let collected = collect(
+    let mut session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let delivery = next_delivery(&mut session, adu.len() as u64).await;
+    let payload = collect(
         &mut harness.client,
-        app.token.clone(),
-        &announced.bundle_id,
+        session.token.clone(),
+        &delivery.bundle_id,
         false,
     )
     .await
     .unwrap();
-    assert_eq!(collected, adu);
+    assert_eq!(payload, adu);
 
     harness.bpa.shutdown().await;
 }
@@ -757,18 +746,27 @@ async fn session_death_mid_receive_defers_the_delivery() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancel_after_the_last_chunk_parks_the_delivery() {
     let mut harness = harness().await;
-    let mut app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let mut session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
 
     let adu = b"taken but not committed";
-    let destination = app.endpoint_id.clone();
-    send(&mut harness.client, app.token.clone(), &destination, adu)
-        .await
-        .unwrap();
-    let announced = delivery(&mut app, adu.len() as u64).await;
+    let destination = session.endpoint_id.clone();
+    send(
+        &mut harness.client,
+        session.token.clone(),
+        &destination,
+        adu,
+    )
+    .await
+    .unwrap();
+    let delivery = next_delivery(&mut session, adu.len() as u64).await;
 
-    let (requests_tx, mut stream, collected) =
-        take_all(&mut harness.client, app.token.clone(), &announced.bundle_id).await;
-    assert_eq!(collected, adu);
+    let (requests_tx, mut stream, payload) = take_all(
+        &mut harness.client,
+        session.token.clone(),
+        &delivery.bundle_id,
+    )
+    .await;
+    assert_eq!(payload, adu);
 
     requests_tx
         .send(ReceiveRequest {
@@ -778,7 +776,7 @@ async fn a_cancel_after_the_last_chunk_parks_the_delivery() {
         .unwrap();
     clean_end(&mut stream).await;
 
-    recollected_after_reregistration(&mut harness, app, adu).await;
+    recollect_after_reregistration(&mut harness, session, adu).await;
 
     harness.bpa.shutdown().await;
 }
@@ -786,23 +784,32 @@ async fn a_cancel_after_the_last_chunk_parks_the_delivery() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_full_receipt_without_an_ack_parks_the_delivery() {
     let mut harness = harness().await;
-    let mut app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let mut session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
 
     let adu = b"taken then declined";
-    let destination = app.endpoint_id.clone();
-    send(&mut harness.client, app.token.clone(), &destination, adu)
-        .await
-        .unwrap();
-    let announced = delivery(&mut app, adu.len() as u64).await;
+    let destination = session.endpoint_id.clone();
+    send(
+        &mut harness.client,
+        session.token.clone(),
+        &destination,
+        adu,
+    )
+    .await
+    .unwrap();
+    let delivery = next_delivery(&mut session, adu.len() as u64).await;
 
-    let (requests_tx, mut stream, collected) =
-        take_all(&mut harness.client, app.token.clone(), &announced.bundle_id).await;
-    assert_eq!(collected, adu);
+    let (requests_tx, mut stream, payload) = take_all(
+        &mut harness.client,
+        session.token.clone(),
+        &delivery.bundle_id,
+    )
+    .await;
+    assert_eq!(payload, adu);
 
     drop(requests_tx);
     assert_eq!(terminal_status(&mut stream).await.code(), Code::Cancelled);
 
-    recollected_after_reregistration(&mut harness, app, adu).await;
+    recollect_after_reregistration(&mut harness, session, adu).await;
 
     harness.bpa.shutdown().await;
 }
@@ -810,24 +817,31 @@ async fn a_full_receipt_without_an_ack_parks_the_delivery() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pool_shutdown_survives_a_claimed_unread_receive() {
     let mut harness = harness().await;
-    let mut app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let mut session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
 
     let adu = vec![0x5a; 16 * DEFAULT_CHUNK_SIZE];
-    let destination = app.endpoint_id.clone();
-    send_chunked(&mut harness.client, app.token.clone(), destination, &adu).await;
-    let announced = delivery(&mut app, adu.len() as u64).await;
+    let destination = session.endpoint_id.clone();
+    send(
+        &mut harness.client,
+        session.token.clone(),
+        &destination,
+        &adu,
+    )
+    .await
+    .unwrap();
+    let delivery = next_delivery(&mut session, adu.len() as u64).await;
 
-    let (requests_tx, requests_rx) = mpsc::channel(2);
+    let (requests_tx, requests_rx) = channel(2);
     requests_tx
         .send(ReceiveRequest {
             request: Some(receive_request::Request::Metadata(ReceiveMetadata {
-                session_token: app.token.clone(),
-                bundle_id: announced.bundle_id.clone(),
+                session_token: session.token.clone(),
+                bundle_id: delivery.bundle_id.clone(),
             })),
         })
         .await
         .unwrap();
-    let mut claimed = harness
+    let mut stream = harness
         .client
         .receive(ReceiverStream::new(requests_rx))
         .await
@@ -836,16 +850,16 @@ async fn pool_shutdown_survives_a_claimed_unread_receive() {
 
     timeout(harness.tasks.shutdown()).await;
 
-    // The call the shutdown cut short is ended with a status, through the
-    // slot the collection holds for it, whatever the client left unread.
-    let ending = loop {
-        match timeout(claimed.message()).await {
+    // Shutdown ends the collection with a status even when chunks are left
+    // unread.
+    let status = loop {
+        match timeout(stream.message()).await {
             Ok(Some(_)) => {}
             Ok(None) => panic!("a collection cut short by shutdown must end with a status"),
             Err(status) => break status,
         }
     };
-    assert_eq!(ending.code(), Code::Unavailable);
+    assert_eq!(status.code(), Code::Unavailable);
 
     harness.bpa.shutdown().await;
 }
@@ -860,22 +874,16 @@ async fn a_client_that_stops_feeding_stalls_at_the_feed_stage() {
         },
     )
     .await;
-    let app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
-    let mut unregistered = harness.watch.subscribe();
+    let session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let mut unregistered_rx = harness.watch.subscribe();
 
-    let (requests_tx, requests_rx) = mpsc::channel(1);
+    let (requests_tx, requests_rx) = channel(1);
     requests_tx
         .send(SendRequest {
-            request: Some(send_request::Request::Metadata(SendMetadata {
-                session_token: app.token.clone(),
-                destination: app.endpoint_id.clone(),
-                lifetime: Some(prost_types::Duration {
-                    seconds: 3600,
-                    nanos: 0,
-                }),
-                options: None,
-                adu_size: None,
-            })),
+            request: Some(send_request::Request::Metadata(metadata(
+                session.token.clone(),
+                &session.endpoint_id,
+            ))),
         })
         .await
         .unwrap();
@@ -884,7 +892,7 @@ async fn a_client_that_stops_feeding_stalls_at_the_feed_stage() {
         .await
         .expect_err("a client that stops feeding must lose the transfer");
     assert_eq!(status.code(), Code::DeadlineExceeded);
-    wait_unregistered(&mut unregistered).await;
+    wait_unregistered(&mut unregistered_rx).await;
 
     drop(requests_tx);
     harness.bpa.shutdown().await;
@@ -894,7 +902,7 @@ async fn a_client_that_stops_feeding_stalls_at_the_feed_stage() {
 async fn a_dtn_registration_needs_a_dtn_node_id() {
     let mut harness = harness().await;
 
-    let (requests_tx, requests_rx) = mpsc::channel(4);
+    let (requests_tx, requests_rx) = channel(4);
     requests_tx
         .send(SubscribeRequest {
             request: Some(subscribe_request::Request::Register(Register {
@@ -929,12 +937,12 @@ async fn a_dtn_registration_binds_the_dtn_endpoint() {
     .unwrap();
     let mut harness = harness_with(node_ids).await;
 
-    let app = register(
+    let session = register(
         &mut harness.client,
         Some(register::ServiceId::Dtn("mail".to_string())),
     )
     .await;
-    assert_eq!(app.endpoint_id, "dtn://node1/mail");
+    assert_eq!(session.endpoint_id, "dtn://node1/mail");
 
     harness.bpa.shutdown().await;
 }
@@ -942,13 +950,13 @@ async fn a_dtn_registration_binds_the_dtn_endpoint() {
 #[cfg(feature = "client")]
 struct SdkApp {
     sink: Once<Box<dyn ApplicationSink>>,
-    delivered: mpsc::Sender<(Eid, Bytes)>,
-    statuses: mpsc::Sender<(BundleId, services::StatusNotify)>,
+    delivered: Sender<(Eid, Bytes)>,
+    statuses: Sender<(Id, StatusNotify)>,
 }
 
 #[cfg(feature = "client")]
 #[async_trait]
-impl services::Application for SdkApp {
+impl Application for SdkApp {
     async fn on_register(&self, _source: &Eid, sink: Box<dyn ApplicationSink>) {
         self.sink.call_once(|| sink);
     }
@@ -957,7 +965,7 @@ impl services::Application for SdkApp {
 
     async fn on_deliver(
         &self,
-        bundle_id: &BundleId,
+        bundle_id: &Id,
         _expiry: OffsetDateTime,
         _ack_requested: bool,
         _adu_size: u64,
@@ -965,7 +973,7 @@ impl services::Application for SdkApp {
     ) -> services::Result<()> {
         let payload = concat_stream(stream, usize::MAX)
             .await
-            .map_err(|e| services::Error::Internal(e.into()))?;
+            .map_err(|e| Error::Internal(e.into()))?;
         let _ = self
             .delivered
             .send((bundle_id.source.clone(), payload))
@@ -975,9 +983,9 @@ impl services::Application for SdkApp {
 
     async fn on_status_notify(
         &self,
-        bundle_id: &BundleId,
+        bundle_id: &Id,
         _from: &Eid,
-        kind: services::StatusNotify,
+        kind: StatusNotify,
         _reason: ReasonCode,
         _timestamp: Option<OffsetDateTime>,
     ) {
@@ -991,21 +999,21 @@ async fn the_sdk_reports_a_missing_node_id_as_such() {
     let harness = harness().await;
     let client = BpaClient::new(format!("http://{}", harness.address), TaskPool::new()).unwrap();
 
-    let (delivered_tx, _delivered_rx) = mpsc::channel(1);
-    let (statuses_tx, _statuses_rx) = mpsc::channel(1);
+    let (delivered_tx, _delivered_rx) = channel(1);
+    let (statuses_tx, _statuses_rx) = channel(1);
     let app = Arc::new(SdkApp {
         sink: Once::new(),
         delivered: delivered_tx,
         statuses: statuses_tx,
     });
     let Err(error) = client
-        .register_application(Service::Dtn("mail".into()), app)
+        .register_application(ServiceId::Dtn("mail".into()), app)
         .await
     else {
         panic!("an ipn-only node cannot register a dtn service");
     };
     assert!(
-        matches!(error, services::Error::NoDtnNodeId),
+        matches!(error, Error::NoDtnNodeId),
         "the SDK must name the missing node id, got {error}"
     );
 
@@ -1018,15 +1026,15 @@ async fn client_sdk_roundtrip() {
     let harness = harness().await;
     let client = BpaClient::new(format!("http://{}", harness.address), TaskPool::new()).unwrap();
 
-    let (delivered_tx, mut delivered_rx) = mpsc::channel(4);
-    let (statuses_tx, _statuses_rx) = mpsc::channel(4);
+    let (delivered_tx, mut delivered_rx) = channel(4);
+    let (statuses_tx, _statuses_rx) = channel(4);
     let app = Arc::new(SdkApp {
         sink: Once::new(),
         delivered: delivered_tx,
         statuses: statuses_tx,
     });
     let handle = client
-        .register_application(Service::Ipn(9), app.clone())
+        .register_application(ServiceId::Ipn(9), app.clone())
         .await
         .unwrap();
     let eid = handle.id().clone();
@@ -1049,13 +1057,13 @@ async fn client_sdk_roundtrip() {
 #[cfg(feature = "client")]
 struct DecliningApp {
     sink: Once<Box<dyn ApplicationSink>>,
-    declined: mpsc::Sender<Bytes>,
-    unregistered: mpsc::Sender<()>,
+    declined: Sender<Bytes>,
+    unregistered: Sender<()>,
 }
 
 #[cfg(feature = "client")]
 #[async_trait]
-impl services::Application for DecliningApp {
+impl Application for DecliningApp {
     async fn on_register(&self, _source: &Eid, sink: Box<dyn ApplicationSink>) {
         self.sink.call_once(|| sink);
     }
@@ -1066,7 +1074,7 @@ impl services::Application for DecliningApp {
 
     async fn on_deliver(
         &self,
-        _bundle_id: &BundleId,
+        _bundle_id: &Id,
         _expiry: OffsetDateTime,
         _ack_requested: bool,
         _adu_size: u64,
@@ -1074,16 +1082,16 @@ impl services::Application for DecliningApp {
     ) -> services::Result<()> {
         let payload = concat_stream(stream, usize::MAX)
             .await
-            .map_err(|e| services::Error::Internal(e.into()))?;
+            .map_err(|e| Error::Internal(e.into()))?;
         let _ = self.declined.send(payload).await;
-        Err(services::Error::Internal("declined".into()))
+        Err(Error::Internal("declined".into()))
     }
 
     async fn on_status_notify(
         &self,
-        _bundle_id: &BundleId,
+        _bundle_id: &Id,
         _from: &Eid,
-        _kind: services::StatusNotify,
+        _kind: StatusNotify,
         _reason: ReasonCode,
         _timestamp: Option<OffsetDateTime>,
     ) {
@@ -1096,15 +1104,15 @@ async fn an_sdk_decline_after_full_receipt_is_redelivered() {
     let harness = harness().await;
     let client = BpaClient::new(format!("http://{}", harness.address), TaskPool::new()).unwrap();
 
-    let (declined_tx, mut declined_rx) = mpsc::channel(4);
-    let (unregistered_tx, mut unregistered_rx) = mpsc::channel(1);
+    let (declined_tx, mut declined_rx) = channel(4);
+    let (unregistered_tx, mut unregistered_rx) = channel(1);
     let decliner = Arc::new(DecliningApp {
         sink: Once::new(),
         declined: declined_tx,
         unregistered: unregistered_tx,
     });
     let handle = client
-        .register_application(Service::Ipn(9), decliner.clone())
+        .register_application(ServiceId::Ipn(9), decliner.clone())
         .await
         .unwrap();
     let eid = handle.id().clone();
@@ -1121,15 +1129,15 @@ async fn an_sdk_decline_after_full_receipt_is_redelivered() {
     sink.unregister().await;
     timeout(unregistered_rx.recv()).await.unwrap();
 
-    let (delivered_tx, mut delivered_rx) = mpsc::channel(4);
-    let (statuses_tx, _statuses_rx) = mpsc::channel(4);
+    let (delivered_tx, mut delivered_rx) = channel(4);
+    let (statuses_tx, _statuses_rx) = channel(4);
     let app = Arc::new(SdkApp {
         sink: Once::new(),
         delivered: delivered_tx,
         statuses: statuses_tx,
     });
-    let _accepting = client
-        .register_application(Service::Ipn(9), app.clone())
+    let _handle = client
+        .register_application(ServiceId::Ipn(9), app.clone())
         .await
         .unwrap();
     let (_, payload) = timeout(delivered_rx.recv()).await.unwrap();
@@ -1145,21 +1153,21 @@ async fn a_delivery_report_reaches_the_sending_application() {
     let harness = harness().await;
     let client = BpaClient::new(format!("http://{}", harness.address), TaskPool::new()).unwrap();
 
-    let (delivered_tx, mut delivered_rx) = mpsc::channel(4);
-    let (statuses_tx, mut statuses_rx) = mpsc::channel(4);
+    let (delivered_tx, mut delivered_rx) = channel(4);
+    let (statuses_tx, mut statuses_rx) = channel(4);
     let app = Arc::new(SdkApp {
         sink: Once::new(),
         delivered: delivered_tx,
         statuses: statuses_tx,
     });
     let handle = client
-        .register_application(Service::Ipn(9), app.clone())
+        .register_application(ServiceId::Ipn(9), app.clone())
         .await
         .unwrap();
     let eid = handle.id().clone();
 
     let sink = app.sink.get().unwrap();
-    let sent = sink
+    let bundle_id = sink
         .send(
             eid.clone(),
             Bytes::from_static(b"report me"),
@@ -1174,9 +1182,9 @@ async fn a_delivery_report_reaches_the_sending_application() {
 
     let _ = timeout(delivered_rx.recv()).await.unwrap();
 
-    let (reported, kind) = timeout(statuses_rx.recv()).await.unwrap();
-    assert_eq!(reported, sent);
-    assert_eq!(kind, services::StatusNotify::Delivered);
+    let (id, kind) = timeout(statuses_rx.recv()).await.unwrap();
+    assert_eq!(id, bundle_id);
+    assert_eq!(kind, StatusNotify::Delivered);
 
     sink.unregister().await;
     harness.bpa.shutdown().await;
@@ -1186,51 +1194,52 @@ async fn a_delivery_report_reaches_the_sending_application() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn re_registration_re_announces_many_parked_deliveries() {
     let mut harness = harness().await;
-    let mut app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let mut session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
 
     const PARKED: usize = 48;
-    let destination = app.endpoint_id.clone();
+    let destination = session.endpoint_id.clone();
     for i in 0..PARKED {
         send(
             &mut harness.client,
-            app.token.clone(),
+            session.token.clone(),
             &destination,
             format!("parked {i}").as_bytes(),
         )
         .await
         .unwrap();
-        let event = timeout(app.events.message()).await.unwrap().unwrap();
+        let event = timeout(session.events.message()).await.unwrap().unwrap();
         assert!(
             matches!(event.event, Some(subscribe_response::Event::Delivery(_))),
             "expected a Delivery, got {event:?}"
         );
     }
 
-    app.requests_tx
+    session
+        .requests_tx
         .send(SubscribeRequest {
             request: Some(subscribe_request::Request::Unregister(Unregister {})),
         })
         .await
         .unwrap();
-    assert!(timeout(app.events.message()).await.unwrap().is_none());
+    assert!(timeout(session.events.message()).await.unwrap().is_none());
 
-    let mut app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
-    let mut announced = HashSet::new();
+    let mut session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let mut bundle_ids = HashSet::new();
     let mut last = String::new();
-    while announced.len() < PARKED {
-        let event = timeout(app.events.message()).await.unwrap().unwrap();
+    while bundle_ids.len() < PARKED {
+        let event = timeout(session.events.message()).await.unwrap().unwrap();
         let Some(subscribe_response::Event::Delivery(delivery)) = event.event else {
             panic!("expected a Delivery, got {event:?}");
         };
         last = delivery.bundle_id.clone();
-        announced.insert(delivery.bundle_id);
+        bundle_ids.insert(delivery.bundle_id);
     }
-    assert_eq!(announced.len(), PARKED);
+    assert_eq!(bundle_ids.len(), PARKED);
 
-    let collected = collect(&mut harness.client, app.token.clone(), &last, false)
+    let payload = collect(&mut harness.client, session.token.clone(), &last, false)
         .await
         .unwrap();
-    assert!(collected.starts_with(b"parked "));
+    assert!(payload.starts_with(b"parked "));
 
     harness.bpa.shutdown().await;
 }
@@ -1238,35 +1247,41 @@ async fn re_registration_re_announces_many_parked_deliveries() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unregister_ends_the_session_and_invalidates_the_token() {
     let mut harness = harness().await;
-    let mut app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let mut session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
 
-    app.requests_tx
+    session
+        .requests_tx
         .send(SubscribeRequest {
             request: Some(subscribe_request::Request::Unregister(Unregister {})),
         })
         .await
         .unwrap();
     assert!(
-        timeout(app.events.message()).await.unwrap().is_none(),
+        timeout(session.events.message()).await.unwrap().is_none(),
         "unregister must end the session stream"
     );
 
-    let status = send(&mut harness.client, app.token.clone(), "ipn:1.7", b"stale")
-        .await
-        .unwrap_err();
+    let status = send(
+        &mut harness.client,
+        session.token.clone(),
+        "ipn:1.7",
+        b"stale",
+    )
+    .await
+    .unwrap_err();
     assert_eq!(status.code(), Code::Unauthenticated);
 
     harness.bpa.shutdown().await;
 }
 
 struct ParkedBpa {
-    registered: mpsc::Sender<()>,
+    registered: Sender<()>,
     release: Arc<Notify>,
-    unregistered: mpsc::Sender<()>,
+    unregistered: Sender<()>,
 }
 
 struct ParkedSink {
-    unregistered: mpsc::Sender<()>,
+    unregistered: Sender<()>,
 }
 
 #[async_trait]
@@ -1281,7 +1296,7 @@ impl ApplicationSink for ParkedSink {
         _data: Bytes,
         _lifetime: Duration,
         _options: Option<SendOptions>,
-    ) -> services::Result<BundleId> {
+    ) -> services::Result<Id> {
         unreachable!("the abandoned subscription never reaches a send")
     }
 }
@@ -1290,8 +1305,8 @@ impl ApplicationSink for ParkedSink {
 impl BpaRegistration for ParkedBpa {
     async fn register_application(
         &self,
-        _service_id: Service,
-        application: Arc<dyn services::Application>,
+        _service_id: ServiceId,
+        application: Arc<dyn Application>,
     ) -> services::Result<Eid> {
         application
             .on_register(
@@ -1318,22 +1333,19 @@ impl BpaRegistration for ParkedBpa {
 
     async fn register_service(
         &self,
-        _service_id: Service,
-        _service: Arc<dyn BpaService>,
+        _service_id: ServiceId,
+        _service: Arc<dyn Service>,
     ) -> services::Result<Eid> {
         unreachable!("the application API registers applications only")
     }
 
-    async fn register_dynamic_service(
-        &self,
-        _service: Arc<dyn BpaService>,
-    ) -> services::Result<Eid> {
+    async fn register_dynamic_service(&self, _service: Arc<dyn Service>) -> services::Result<Eid> {
         unreachable!("the application API registers applications only")
     }
 
     async fn register_dynamic_application(
         &self,
-        _application: Arc<dyn services::Application>,
+        _application: Arc<dyn Application>,
     ) -> services::Result<Eid> {
         unreachable!("this test registers an explicit service id")
     }
@@ -1349,8 +1361,8 @@ impl BpaRegistration for ParkedBpa {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_rpc_abandoned_during_registration_ends_unregistered() {
-    let (registered_tx, mut registered_rx) = mpsc::channel(1);
-    let (unregistered_tx, mut unregistered_rx) = mpsc::channel(1);
+    let (registered_tx, mut registered_rx) = channel(1);
+    let (unregistered_tx, mut unregistered_rx) = channel(1);
     let release = Arc::new(Notify::new());
 
     let tasks = TaskPool::new();
@@ -1367,7 +1379,7 @@ async fn an_rpc_abandoned_during_registration_ends_unregistered() {
         .await
         .unwrap();
 
-    let (requests_tx, requests_rx) = mpsc::channel(4);
+    let (requests_tx, requests_rx) = channel(4);
     requests_tx
         .send(SubscribeRequest {
             request: Some(subscribe_request::Request::Register(Register {
@@ -1377,14 +1389,14 @@ async fn an_rpc_abandoned_during_registration_ends_unregistered() {
         })
         .await
         .unwrap();
-    let subscribe = spawn({
+    let handle = spawn({
         let mut client = client.clone();
         async move { client.subscribe(ReceiverStream::new(requests_rx)).await }
     });
 
     timeout(registered_rx.recv()).await.unwrap();
 
-    subscribe.abort();
+    handle.abort();
     drop(requests_tx);
 
     release.notify_one();
@@ -1404,33 +1416,32 @@ async fn an_uncollected_delivery_expires_its_claim_and_ends_the_session() {
         },
     )
     .await;
-    let mut unregistered = harness.watch.subscribe();
+    let mut unregistered_rx = harness.watch.subscribe();
     let mut client = harness.client.clone();
-    let app = register(&mut client, Some(register::ServiceId::Ipn(9))).await;
+    let session = register(&mut client, Some(register::ServiceId::Ipn(9))).await;
 
     send(
         &mut client,
-        app.token.clone(),
-        &app.endpoint_id,
+        session.token.clone(),
+        &session.endpoint_id,
         b"never collected",
     )
     .await
     .unwrap();
 
-    wait_unregistered(&mut unregistered).await;
+    wait_unregistered(&mut unregistered_rx).await;
 
     harness.bpa.shutdown().await;
     drop(harness.tasks);
 }
 
-// An in-process application that only keeps the sink it is handed, so a
-// test can originate bundles without going through the API under test.
+// An application that only originates bundles, outside the API under test.
 struct SinkOnly {
     sink: OnceLock<Box<dyn ApplicationSink>>,
 }
 
 #[async_trait]
-impl services::Application for SinkOnly {
+impl Application for SinkOnly {
     async fn on_register(&self, _source: &Eid, sink: Box<dyn ApplicationSink>) {
         let _ = self.sink.set(sink);
     }
@@ -1439,20 +1450,20 @@ impl services::Application for SinkOnly {
 
     async fn on_deliver(
         &self,
-        _bundle_id: &BundleId,
+        _bundle_id: &Id,
         _expiry: OffsetDateTime,
         _ack_requested: bool,
         _adu_size: u64,
         _stream: &mut dyn Receiver<Segment>,
     ) -> services::Result<()> {
-        Err(services::Error::StreamCancelled)
+        Err(Error::StreamCancelled)
     }
 
     async fn on_status_notify(
         &self,
-        _bundle_id: &BundleId,
+        _bundle_id: &Id,
         _from: &Eid,
-        _kind: services::StatusNotify,
+        _kind: StatusNotify,
         _reason: ReasonCode,
         _timestamp: Option<OffsetDateTime>,
     ) {
@@ -1469,18 +1480,18 @@ async fn a_delivery_whose_last_chunk_is_never_taken_stalls_and_ends_the_session(
         },
     )
     .await;
-    let mut unregistered = harness.watch.subscribe();
+    let mut unregistered_rx = harness.watch.subscribe();
     let mut client = harness.client.clone();
-    let mut app = register(&mut client, Some(register::ServiceId::Ipn(9))).await;
+    let mut session = register(&mut client, Some(register::ServiceId::Ipn(9))).await;
 
-    // The ADU is originated in-process, because the zero idle bound would
-    // also apply to a Send over the API under test.
+    // The ADU is originated in-process: the zero idle bound would also apply
+    // to a Send over the API under test.
     let sender = Arc::new(SinkOnly {
         sink: OnceLock::new(),
     });
     harness
         .bpa
-        .register_application(Service::Ipn(8), sender.clone())
+        .register_application(ServiceId::Ipn(8), sender.clone())
         .await
         .unwrap();
     let adu = b"collected but never acked";
@@ -1489,21 +1500,21 @@ async fn a_delivery_whose_last_chunk_is_never_taken_stalls_and_ends_the_session(
         .get()
         .unwrap()
         .send(
-            app.endpoint_id.parse().unwrap(),
+            session.endpoint_id.parse().unwrap(),
             Bytes::from_static(adu),
             Duration::from_secs(3600),
             None,
         )
         .await
         .unwrap();
-    let delivery = delivery(&mut app, adu.len() as u64).await;
+    let delivery = next_delivery(&mut session, adu.len() as u64).await;
 
-    let (collected, status) =
-        collect_unacked(&mut client, app.token.clone(), &delivery.bundle_id).await;
-    assert_eq!(collected, adu);
+    let (payload, status) =
+        collect_unacked(&mut client, session.token.clone(), &delivery.bundle_id).await;
+    assert_eq!(payload, adu);
     assert_eq!(status.code(), Code::DeadlineExceeded);
 
-    wait_unregistered(&mut unregistered).await;
+    wait_unregistered(&mut unregistered_rx).await;
 
     harness.bpa.shutdown().await;
     drop(harness.tasks);
@@ -1514,7 +1525,7 @@ async fn collect_unacked(
     token: Bytes,
     bundle_id: &str,
 ) -> (Vec<u8>, Status) {
-    let (requests_tx, requests_rx) = mpsc::channel(4);
+    let (requests_tx, requests_rx) = channel(4);
     requests_tx
         .send(ReceiveRequest {
             request: Some(receive_request::Request::Metadata(ReceiveMetadata {
@@ -1530,18 +1541,18 @@ async fn collect_unacked(
         .await
         .unwrap()
         .into_inner();
-    let mut collected = Vec::new();
+    let mut adu = Vec::new();
     loop {
         match timeout(stream.message()).await {
             Ok(Some(response)) => match response.response {
                 Some(receive_response::Response::Chunk(chunk))
                 | Some(receive_response::Response::LastChunk(chunk)) => {
-                    collected.extend_from_slice(&chunk);
+                    adu.extend_from_slice(&chunk);
                 }
                 None => panic!("expected a chunk"),
             },
             Ok(None) => panic!("the collection ended without a status"),
-            Err(status) => return (collected, status),
+            Err(status) => return (adu, status),
         }
     }
 }
@@ -1549,18 +1560,12 @@ async fn collect_unacked(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_declared_adu_size_above_the_bound_is_rejected_preflight() {
     let mut harness = harness().await;
-    let app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
 
     let messages = [SendRequest {
         request: Some(send_request::Request::Metadata(SendMetadata {
-            session_token: app.token.clone(),
-            destination: app.endpoint_id.clone(),
-            lifetime: Some(prost_types::Duration {
-                seconds: 3600,
-                nanos: 0,
-            }),
-            options: None,
             adu_size: Some(MAX_TRANSFER_SIZE + 1),
+            ..metadata(session.token.clone(), &session.endpoint_id)
         })),
     }];
     let status = harness.client.send(iter(messages)).await.unwrap_err();
@@ -1572,10 +1577,10 @@ async fn a_declared_adu_size_above_the_bound_is_rejected_preflight() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transfer_that_misses_its_declared_size_is_refused() {
     let mut harness = harness().await;
-    let app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
     let adu = Bytes::from_static(b"twenty-one bytes long");
 
-    for (declared, expected) in [
+    for (adu_size, expected) in [
         (
             adu.len() as u64 - 1,
             "the transfer declared 20 bytes, more arrived",
@@ -1588,14 +1593,8 @@ async fn a_transfer_that_misses_its_declared_size_is_refused() {
         let messages = [
             SendRequest {
                 request: Some(send_request::Request::Metadata(SendMetadata {
-                    session_token: app.token.clone(),
-                    destination: app.endpoint_id.clone(),
-                    lifetime: Some(prost_types::Duration {
-                        seconds: 3600,
-                        nanos: 0,
-                    }),
-                    options: None,
-                    adu_size: Some(declared),
+                    adu_size: Some(adu_size),
+                    ..metadata(session.token.clone(), &session.endpoint_id)
                 })),
             },
             SendRequest {
@@ -1615,20 +1614,14 @@ async fn a_transfer_that_misses_its_declared_size_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transfer_that_matches_its_declared_size_is_accepted() {
     let mut harness = harness().await;
-    let app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
     let adu = Bytes::from_static(b"twenty-one bytes long");
 
     let messages = [
         SendRequest {
             request: Some(send_request::Request::Metadata(SendMetadata {
-                session_token: app.token.clone(),
-                destination: app.endpoint_id.clone(),
-                lifetime: Some(prost_types::Duration {
-                    seconds: 3600,
-                    nanos: 0,
-                }),
-                options: None,
                 adu_size: Some(adu.len() as u64),
+                ..metadata(session.token.clone(), &session.endpoint_id)
             })),
         },
         SendRequest {
@@ -1636,14 +1629,14 @@ async fn a_transfer_that_matches_its_declared_size_is_accepted() {
         },
     ];
 
-    let sent = harness
+    let response = harness
         .client
         .send(iter(messages))
         .await
         .unwrap()
         .into_inner();
 
-    assert!(!sent.bundle_id.is_empty());
+    assert!(!response.bundle_id.is_empty());
 
     harness.bpa.shutdown().await;
 }
@@ -1651,19 +1644,26 @@ async fn a_transfer_that_matches_its_declared_size_is_accepted() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_ack_before_the_final_chunk_never_commits() {
     let mut harness = harness().await;
-    let mut app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let mut session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
 
     let adu = vec![0x5a; 16 * DEFAULT_CHUNK_SIZE];
-    let destination = app.endpoint_id.clone();
-    send_chunked(&mut harness.client, app.token.clone(), destination, &adu).await;
-    let announced = delivery(&mut app, adu.len() as u64).await;
+    let destination = session.endpoint_id.clone();
+    send(
+        &mut harness.client,
+        session.token.clone(),
+        &destination,
+        &adu,
+    )
+    .await
+    .unwrap();
+    let delivery = next_delivery(&mut session, adu.len() as u64).await;
 
-    let (requests_tx, requests_rx) = mpsc::channel(2);
+    let (requests_tx, requests_rx) = channel(2);
     requests_tx
         .send(ReceiveRequest {
             request: Some(receive_request::Request::Metadata(ReceiveMetadata {
-                session_token: app.token.clone(),
-                bundle_id: announced.bundle_id.clone(),
+                session_token: session.token.clone(),
+                bundle_id: delivery.bundle_id.clone(),
             })),
         })
         .await
@@ -1697,7 +1697,7 @@ async fn an_ack_before_the_final_chunk_never_commits() {
     assert_eq!(status.code(), Code::InvalidArgument);
     assert_eq!(status.message(), "ack before the last chunk");
 
-    recollected_after_reregistration(&mut harness, app, &adu).await;
+    recollect_after_reregistration(&mut harness, session, &adu).await;
 
     harness.bpa.shutdown().await;
 }
@@ -1712,9 +1712,9 @@ async fn an_api_at_its_ceiling_refuses_a_further_session() {
         },
     )
     .await;
-    let _held = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let _session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
 
-    let (requests_tx, requests_rx) = mpsc::channel(1);
+    let (requests_tx, requests_rx) = channel(1);
     requests_tx
         .send(SubscribeRequest {
             request: Some(subscribe_request::Request::Register(Register {
@@ -1735,44 +1735,46 @@ async fn an_api_at_its_ceiling_refuses_a_further_session() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_uncollected_delivery_on_one_session_does_not_block_another() {
+async fn an_uncollected_delivery_on_one_session_does_not_stall_another() {
     let mut harness = harness().await;
-    let mut stalled = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
-    let mut healthy = register(&mut harness.client, Some(register::ServiceId::Ipn(8))).await;
+    let mut stalled_session =
+        register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let mut healthy_session =
+        register(&mut harness.client, Some(register::ServiceId::Ipn(8))).await;
 
-    let parked = b"never collected";
+    let adu = b"never collected";
     send(
         &mut harness.client,
-        healthy.token.clone(),
-        &stalled.endpoint_id.clone(),
-        parked,
+        healthy_session.token.clone(),
+        &stalled_session.endpoint_id,
+        adu,
     )
     .await
     .unwrap();
-    delivery(&mut stalled, parked.len() as u64).await;
+    next_delivery(&mut stalled_session, adu.len() as u64).await;
 
     let adu = b"alive";
-    let destination = healthy.endpoint_id.clone();
+    let destination = healthy_session.endpoint_id.clone();
     send(
         &mut harness.client,
-        healthy.token.clone(),
+        healthy_session.token.clone(),
         &destination,
         adu,
     )
     .await
     .unwrap();
-    let announced = delivery(&mut healthy, adu.len() as u64).await;
-    let collected = collect(
+    let delivery = next_delivery(&mut healthy_session, adu.len() as u64).await;
+    let payload = collect(
         &mut harness.client,
-        healthy.token.clone(),
-        &announced.bundle_id,
+        healthy_session.token.clone(),
+        &delivery.bundle_id,
         false,
     )
     .await
     .unwrap();
-    assert_eq!(collected, adu);
+    assert_eq!(payload, adu);
 
-    drop(stalled);
+    drop(stalled_session);
     harness.bpa.shutdown().await;
 }
 
@@ -1784,7 +1786,7 @@ struct EchoApp {
 
 #[cfg(feature = "client")]
 #[async_trait]
-impl services::Application for EchoApp {
+impl Application for EchoApp {
     async fn on_register(&self, _source: &Eid, sink: Box<dyn ApplicationSink>) {
         self.sink.call_once(|| sink);
     }
@@ -1793,7 +1795,7 @@ impl services::Application for EchoApp {
 
     async fn on_deliver(
         &self,
-        _bundle_id: &BundleId,
+        _bundle_id: &Id,
         _expiry: OffsetDateTime,
         _ack_requested: bool,
         _adu_size: u64,
@@ -1801,7 +1803,7 @@ impl services::Application for EchoApp {
     ) -> services::Result<()> {
         let payload = concat_stream(stream, usize::MAX)
             .await
-            .map_err(|e| services::Error::Internal(e.into()))?;
+            .map_err(|e| Error::Internal(e.into()))?;
         self.sink
             .get()
             .unwrap()
@@ -1812,9 +1814,9 @@ impl services::Application for EchoApp {
 
     async fn on_status_notify(
         &self,
-        _bundle_id: &BundleId,
+        _bundle_id: &Id,
         _from: &Eid,
-        _kind: services::StatusNotify,
+        _kind: StatusNotify,
         _reason: ReasonCode,
         _timestamp: Option<OffsetDateTime>,
     ) {
@@ -1827,15 +1829,15 @@ async fn an_sdk_reply_from_within_a_delivery_does_not_deadlock() {
     let harness = harness().await;
     let client = BpaClient::new(format!("http://{}", harness.address), TaskPool::new()).unwrap();
 
-    let (echoed_tx, mut echoed_rx) = mpsc::channel(64);
-    let (statuses_tx, _statuses_rx) = mpsc::channel(4);
+    let (echoed_tx, mut echoed_rx) = channel(64);
+    let (statuses_tx, _statuses_rx) = channel(4);
     let collector = Arc::new(SdkApp {
         sink: Once::new(),
         delivered: echoed_tx,
         statuses: statuses_tx,
     });
     let collector_handle = client
-        .register_application(Service::Ipn(8), collector.clone())
+        .register_application(ServiceId::Ipn(8), collector.clone())
         .await
         .unwrap();
     let collector_eid = collector_handle.id().clone();
@@ -1845,41 +1847,40 @@ async fn an_sdk_reply_from_within_a_delivery_does_not_deadlock() {
         peer: collector_eid.clone(),
     });
     let echo_handle = client
-        .register_application(Service::Ipn(9), echo.clone())
+        .register_application(ServiceId::Ipn(9), echo.clone())
         .await
         .unwrap();
     let echo_eid = echo_handle.id().clone();
 
-    let count = 32;
-    let seed = collector.sink.get().unwrap();
-    for i in 0..count {
-        seed.send(
-            echo_eid.clone(),
-            Bytes::from(format!("echo {i}")),
-            Duration::from_secs(3600),
-            None,
-        )
-        .await
-        .unwrap();
+    let echoes = 32;
+    let collector_sink = collector.sink.get().unwrap();
+    for i in 0..echoes {
+        collector_sink
+            .send(
+                echo_eid.clone(),
+                Bytes::from(format!("echo {i}")),
+                Duration::from_secs(3600),
+                None,
+            )
+            .await
+            .unwrap();
     }
 
-    let mut received = 0;
-    while received < count {
+    for _ in 0..echoes {
         let (source, _payload) = timeout(echoed_rx.recv()).await.unwrap();
         assert_eq!(source, echo_eid);
-        received += 1;
     }
 
-    seed.unregister().await;
+    collector_sink.unregister().await;
     echo.sink.get().unwrap().unregister().await;
     harness.bpa.shutdown().await;
 }
 
-fn chunked(adu: &[u8]) -> Vec<SendRequest> {
-    chunked_at(adu, DEFAULT_CHUNK_SIZE)
+fn chunk_requests(adu: &[u8]) -> Vec<SendRequest> {
+    chunk_requests_at(adu, DEFAULT_CHUNK_SIZE)
 }
 
-fn chunked_at(adu: &[u8], chunk_size: usize) -> Vec<SendRequest> {
+fn chunk_requests_at(adu: &[u8], chunk_size: usize) -> Vec<SendRequest> {
     let mut messages: Vec<_> = adu
         .chunks(chunk_size)
         .map(|chunk| SendRequest {
@@ -1896,7 +1897,7 @@ fn chunked_at(adu: &[u8], chunk_size: usize) -> Vec<SendRequest> {
 async fn a_registration_announces_the_sizes_the_session_runs_at() {
     let mut harness = harness().await;
 
-    let registration = register_with(&mut harness, None).await;
+    let registration = registration(&mut harness, None).await;
 
     let sizes = registration.sizes.expect("a Registration announces sizes");
     assert_eq!(sizes.max_message_size, MAX_SERVER_MESSAGE_SIZE as u64);
@@ -1910,7 +1911,7 @@ async fn a_registration_announces_the_sizes_the_session_runs_at() {
 async fn a_chunk_size_the_client_asks_for_is_the_one_announced() {
     let mut harness = harness().await;
 
-    let registration = register_with(&mut harness, Some(4096)).await;
+    let registration = registration(&mut harness, Some(4096)).await;
 
     let sizes = registration.sizes.expect("a Registration announces sizes");
     assert_eq!(sizes.max_chunk_size, 4096);
@@ -1921,7 +1922,7 @@ async fn a_chunk_size_the_client_asks_for_is_the_one_announced() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_chunk_size_below_the_minimum_is_refused() {
     let mut harness = harness().await;
-    let (requests_tx, requests_rx) = mpsc::channel(4);
+    let (requests_tx, requests_rx) = channel(4);
     requests_tx
         .send(SubscribeRequest {
             request: Some(subscribe_request::Request::Register(Register {
@@ -1943,10 +1944,8 @@ async fn a_chunk_size_below_the_minimum_is_refused() {
     harness.bpa.shutdown().await;
 }
 
-// Registers service 7, asking for `max_chunk_size`, and returns the
-// `Registration` that opens the session stream.
-async fn register_with(harness: &mut Harness, max_chunk_size: Option<u64>) -> Registration {
-    let (requests_tx, requests_rx) = mpsc::channel(4);
+async fn registration(harness: &mut Harness, max_chunk_size: Option<u64>) -> Registration {
+    let (requests_tx, requests_rx) = channel(4);
     requests_tx
         .send(SubscribeRequest {
             request: Some(subscribe_request::Request::Register(Register {
@@ -1963,9 +1962,9 @@ async fn register_with(harness: &mut Harness, max_chunk_size: Option<u64>) -> Re
         .await
         .unwrap()
         .into_inner();
-    let first = timeout(events.message()).await.unwrap().unwrap();
+    let event = timeout(events.message()).await.unwrap().unwrap();
 
-    let Some(subscribe_response::Event::Registration(registration)) = first.event else {
+    let Some(subscribe_response::Event::Registration(registration)) = event.event else {
         panic!("expected the Registration event first");
     };
     registration
@@ -1975,7 +1974,7 @@ fn metadata(token: Bytes, destination: &str) -> SendMetadata {
     SendMetadata {
         session_token: token,
         destination: destination.to_string(),
-        lifetime: Some(prost_types::Duration {
+        lifetime: Some(ProstDuration {
             seconds: 3600,
             nanos: 0,
         }),
@@ -1989,7 +1988,7 @@ async fn collect_chunks(
     token: Bytes,
     bundle_id: &str,
 ) -> Vec<Bytes> {
-    let (requests_tx, requests_rx) = mpsc::channel(4);
+    let (requests_tx, requests_rx) = channel(4);
     requests_tx
         .send(ReceiveRequest {
             request: Some(receive_request::Request::Metadata(ReceiveMetadata {
@@ -2034,7 +2033,7 @@ async fn collect_chunks(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_chunk_above_the_negotiated_size_is_refused() {
     let mut harness = harness().await;
-    let app = register_with_chunk_size(
+    let session = register_with_chunk_size(
         &mut harness.client,
         Some(register::ServiceId::Ipn(7)),
         Some(4096),
@@ -2044,8 +2043,8 @@ async fn a_chunk_above_the_negotiated_size_is_refused() {
     let messages = [
         SendRequest {
             request: Some(send_request::Request::Metadata(metadata(
-                app.token.clone(),
-                &app.endpoint_id,
+                session.token.clone(),
+                &session.endpoint_id,
             ))),
         },
         SendRequest {
@@ -2068,7 +2067,7 @@ async fn a_chunk_above_the_negotiated_size_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_receive_is_chunked_at_the_negotiated_size() {
     let mut harness = harness().await;
-    let mut app = register_with_chunk_size(
+    let mut session = register_with_chunk_size(
         &mut harness.client,
         Some(register::ServiceId::Ipn(7)),
         Some(4096),
@@ -2078,23 +2077,23 @@ async fn a_receive_is_chunked_at_the_negotiated_size() {
     let adu = vec![0x5a; 3 * 4096 + 5];
     let mut messages = vec![SendRequest {
         request: Some(send_request::Request::Metadata(metadata(
-            app.token.clone(),
-            &app.endpoint_id,
+            session.token.clone(),
+            &session.endpoint_id,
         ))),
     }];
-    messages.extend(chunked_at(&adu, 4096));
+    messages.extend(chunk_requests_at(&adu, 4096));
     harness.client.send(iter(messages)).await.unwrap();
-    let announced = delivery(&mut app, adu.len() as u64).await;
+    let delivery = next_delivery(&mut session, adu.len() as u64).await;
 
-    let chunks = collect_chunks(&mut harness.client, app.token.clone(), &announced.bundle_id).await;
-    assert!(
-        chunks.len() > 1,
-        "an ADU above the chunk size must arrive in more than one chunk"
-    );
-    assert!(
-        chunks.iter().all(|chunk| chunk.len() <= 4096),
-        "every chunk must be at most the negotiated size, got {:?}",
-        chunks.iter().map(Bytes::len).collect::<Vec<_>>()
+    let chunks = collect_chunks(
+        &mut harness.client,
+        session.token.clone(),
+        &delivery.bundle_id,
+    )
+    .await;
+    assert_eq!(
+        chunks.iter().map(Bytes::len).collect::<Vec<_>>(),
+        [4096, 4096, 4096, 5]
     );
     assert_eq!(chunks.concat(), adu);
 
@@ -2112,7 +2111,7 @@ async fn a_subscribe_that_never_registers_times_out_the_handshake() {
     )
     .await;
 
-    let (requests_tx, requests_rx) = mpsc::channel::<SubscribeRequest>(1);
+    let (requests_tx, requests_rx) = channel::<SubscribeRequest>(1);
     let status = timeout(harness.client.subscribe(ReceiverStream::new(requests_rx)))
         .await
         .expect_err("a subscribe that sends nothing must time out");
@@ -2134,7 +2133,7 @@ async fn a_send_that_never_sends_metadata_times_out_the_handshake() {
     )
     .await;
 
-    let (requests_tx, requests_rx) = mpsc::channel::<SendRequest>(1);
+    let (requests_tx, requests_rx) = channel::<SendRequest>(1);
     let status = timeout(harness.client.send(ReceiverStream::new(requests_rx)))
         .await
         .expect_err("a send that sends nothing must time out");
@@ -2148,7 +2147,7 @@ async fn a_send_that_never_sends_metadata_times_out_the_handshake() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_send_opened_with_a_chunk_is_invalid_argument() {
     let mut harness = harness().await;
-    let _app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let _session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
 
     let messages = [SendRequest {
         request: Some(send_request::Request::Chunk(Bytes::from_static(
@@ -2179,12 +2178,12 @@ async fn a_subscribe_opened_with_unregister_is_invalid_argument() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_send_without_a_lifetime_is_invalid_argument() {
     let mut harness = harness().await;
-    let app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
 
     let messages = [SendRequest {
         request: Some(send_request::Request::Metadata(SendMetadata {
             lifetime: None,
-            ..metadata(app.token.clone(), &app.endpoint_id)
+            ..metadata(session.token.clone(), &session.endpoint_id)
         })),
     }];
     let status = harness.client.send(iter(messages)).await.unwrap_err();
@@ -2197,11 +2196,11 @@ async fn a_send_without_a_lifetime_is_invalid_argument() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_send_to_a_destination_that_is_not_an_eid_is_invalid_argument() {
     let mut harness = harness().await;
-    let app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
 
     let messages = [SendRequest {
         request: Some(send_request::Request::Metadata(metadata(
-            app.token.clone(),
+            session.token.clone(),
             "not an eid",
         ))),
     }];
@@ -2218,9 +2217,10 @@ async fn a_send_to_a_destination_that_is_not_an_eid_is_invalid_argument() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stray_message_on_the_session_stream_is_ignored() {
     let mut harness = harness().await;
-    let mut app = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
+    let mut session = register(&mut harness.client, Some(register::ServiceId::Ipn(7))).await;
 
-    app.requests_tx
+    session
+        .requests_tx
         .send(SubscribeRequest {
             request: Some(subscribe_request::Request::Register(Register {
                 service_id: Some(register::ServiceId::Ipn(7)),
@@ -2231,23 +2231,29 @@ async fn a_stray_message_on_the_session_stream_is_ignored() {
         .unwrap();
 
     let adu = b"still up";
-    let destination = app.endpoint_id.clone();
-    let sent = send(&mut harness.client, app.token.clone(), &destination, adu)
-        .await
-        .unwrap();
-    let announced = delivery(&mut app, adu.len() as u64).await;
-    assert_eq!(announced.bundle_id, sent.bundle_id);
+    let destination = session.endpoint_id.clone();
+    let response = send(
+        &mut harness.client,
+        session.token.clone(),
+        &destination,
+        adu,
+    )
+    .await
+    .unwrap();
+    let delivery = next_delivery(&mut session, adu.len() as u64).await;
+    assert_eq!(delivery.bundle_id, response.bundle_id);
 
-    // The request stream is ordered, so a clean end on Unregister proves the
+    // The request stream is ordered. A clean end on Unregister shows the
     // stray Register before it was not treated as a fault.
-    app.requests_tx
+    session
+        .requests_tx
         .send(SubscribeRequest {
             request: Some(subscribe_request::Request::Unregister(Unregister {})),
         })
         .await
         .unwrap();
     loop {
-        match timeout(app.events.message()).await {
+        match timeout(session.events.message()).await {
             Ok(Some(_)) => {}
             Ok(None) => break,
             Err(status) => panic!("a stray message must not end the session, got {status:?}"),

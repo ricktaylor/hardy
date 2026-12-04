@@ -10,39 +10,47 @@ use hardy_async::TaskPool;
 #[cfg(feature = "client")]
 use hardy_async::sync::spin::Once;
 use hardy_bpa::{Bytes, bpa::Bpa};
+// The `hardy.cla.v1` messages are the subject under test; the BPA's types of
+// the same names take the workspace's `Bpa` alias (C20).
 #[cfg(feature = "client")]
 use hardy_bpa::{
     async_trait,
-    cla::{self, Cla, ForwardBundleResult},
+    cla::{
+        self, Acceptance as BpaAcceptance, Cla, ClaAddress as BpaClaAddress,
+        ClaAddressType as BpaClaAddressType, ClaInit, Error, ForwardBundleResult, Sink,
+        TransferOutcome,
+    },
     stream::{Receiver, Segment, concat_stream},
 };
 #[cfg(feature = "client")]
 use hardy_bpv7::eid::NodeId;
-use hardy_bpv7::{bundle::Id as BundleId, creation_timestamp::CreationTimestamp};
-#[cfg(feature = "client")]
+use hardy_bpv7::{bundle::Id, creation_timestamp::CreationTimestamp};
 use hardy_proto::{
     MAX_LANE_COUNT,
     chunking::DEFAULT_CHUNK_SIZE,
     cla::{
         Acceptance, AddPeerRequest, AddPeerResponse, ClaAddress, ClaAddressType, DispatchMetadata,
         DispatchRequest, DispatchResponse, ForwardMetadata, ForwardRequest, ForwardResponse,
-        ForwardResult, Forwarding, LaneCountError, Register, RemovePeerRequest,
+        ForwardResult, Forwarding, Register, RemovePeerRequest, RemovePeerResponse,
         ReportTransferOutcomeRequest, SubscribeRequest, SubscribeResponse, Unregister,
         cla_service_client::ClaServiceClient, cla_service_server::ClaServiceServer,
         dispatch_request, forward_request, forward_response, forward_result,
         report_transfer_outcome_request, subscribe_request, subscribe_response,
     },
-    client::BpaClient,
     server::{ClaServiceImpl, Limits},
 };
-use tokio::sync::mpsc;
+#[cfg(feature = "client")]
+use hardy_proto::{cla::LaneCountError, client::BpaClient};
+use tokio::sync::mpsc::{Sender, channel};
 use tokio_stream::{iter, wrappers::ReceiverStream};
 use tonic::{
     Code, Status, Streaming,
     transport::{Channel, Server},
 };
 
-use common::{UnregisterWatch, build_bpa, build_bundle, ipn1, serve, timeout, wait_unregistered};
+use self::common::{
+    UnregisterWatch, build_bpa, build_bundle, ipn1, serve, timeout, wait_unregistered,
+};
 
 struct Harness {
     bpa: Arc<Bpa>,
@@ -79,8 +87,8 @@ async fn harness_with_limits(limits: Limits) -> Harness {
     }
 }
 
-struct Registered {
-    requests_tx: mpsc::Sender<SubscribeRequest>,
+struct Session {
+    requests_tx: Sender<SubscribeRequest>,
     events: Streaming<SubscribeResponse>,
     node_ids: Vec<String>,
     token: Bytes,
@@ -101,10 +109,10 @@ async fn subscribe(
     client: &mut ClaServiceClient<Channel>,
     register: Register,
 ) -> (
-    mpsc::Sender<SubscribeRequest>,
+    Sender<SubscribeRequest>,
     Result<Streaming<SubscribeResponse>, Status>,
 ) {
-    let (requests_tx, requests_rx) = mpsc::channel(4);
+    let (requests_tx, requests_rx) = channel(4);
     requests_tx
         .send(SubscribeRequest {
             request: Some(subscribe_request::Request::Register(register)),
@@ -118,11 +126,11 @@ async fn subscribe(
     (requests_tx, events)
 }
 
-async fn register(client: &mut ClaServiceClient<Channel>, name: &str) -> Registered {
+async fn register(client: &mut ClaServiceClient<Channel>, name: &str) -> Session {
     register_with(client, tcp_register(name)).await
 }
 
-async fn register_with(client: &mut ClaServiceClient<Channel>, register: Register) -> Registered {
+async fn register_with(client: &mut ClaServiceClient<Channel>, register: Register) -> Session {
     let (requests_tx, events) = subscribe(client, register).await;
     let mut events = events.unwrap();
     let event = timeout(events.message()).await.unwrap().unwrap();
@@ -131,7 +139,7 @@ async fn register_with(client: &mut ClaServiceClient<Channel>, register: Registe
     };
     assert!(!registration.session_token.is_empty());
 
-    Registered {
+    Session {
         requests_tx,
         events,
         node_ids: registration.node_ids,
@@ -192,44 +200,36 @@ async fn dispatch(
         .map(|response| response.into_inner())
 }
 
-async fn dispatch_chunked(client: &mut ClaServiceClient<Channel>, token: Bytes, bundle: &[u8]) {
-    let mut messages = vec![DispatchRequest {
-        request: Some(dispatch_request::Request::Metadata(DispatchMetadata {
+async fn remove_peer(
+    client: &mut ClaServiceClient<Channel>,
+    token: Bytes,
+    address: &str,
+) -> Result<RemovePeerResponse, Status> {
+    client
+        .remove_peer(RemovePeerRequest {
             session_token: token,
-            peer_node_id: None,
-            peer_address: None,
-            bundle_size: None,
-        })),
-    }];
-    for chunk in bundle.chunks(DEFAULT_CHUNK_SIZE) {
-        messages.push(DispatchRequest {
-            request: Some(dispatch_request::Request::Chunk(Bytes::copy_from_slice(
-                chunk,
-            ))),
-        });
-    }
-    messages.push(DispatchRequest {
-        request: Some(dispatch_request::Request::LastChunk(Bytes::new())),
-    });
-    client.dispatch(iter(messages)).await.unwrap();
+            address: Some(tcp_address(address)),
+        })
+        .await
+        .map(|response| response.into_inner())
 }
 
-async fn forwarding(registered: &mut Registered) -> Forwarding {
-    let event = timeout(registered.events.message()).await.unwrap().unwrap();
+async fn next_forwarding(session: &mut Session) -> Forwarding {
+    let event = timeout(session.events.message()).await.unwrap().unwrap();
     let Some(subscribe_response::Event::Forwarding(forwarding)) = event.event else {
         panic!("expected a Forwarding, got {event:?}");
     };
     forwarding
 }
 
-async fn execute_forward(
+async fn forward(
     client: &mut ClaServiceClient<Channel>,
     token: Bytes,
     bundle_id: &str,
     result: forward_result::Result,
     abandon: bool,
 ) -> Result<Vec<u8>, Status> {
-    let (requests_tx, requests_rx) = mpsc::channel(4);
+    let (requests_tx, requests_rx) = channel(4);
     requests_tx
         .send(ForwardRequest {
             request: Some(forward_request::Request::Metadata(ForwardMetadata {
@@ -244,12 +244,12 @@ async fn execute_forward(
         .forward(ReceiverStream::new(requests_rx))
         .await?
         .into_inner();
-    let mut collected = Vec::new();
+    let mut bundle = Vec::new();
     let mut cancelled = false;
     loop {
         match timeout(stream.message()).await?.and_then(|r| r.response) {
             Some(forward_response::Response::Chunk(chunk)) => {
-                collected.extend_from_slice(&chunk);
+                bundle.extend_from_slice(&chunk);
                 if abandon && !cancelled {
                     cancelled = true;
                     let _ = requests_tx
@@ -260,10 +260,9 @@ async fn execute_forward(
                 }
             }
             Some(forward_response::Response::LastChunk(chunk)) => {
-                collected.extend_from_slice(&chunk);
+                bundle.extend_from_slice(&chunk);
                 if abandon {
-                    // A one-chunk transfer arrives as its last chunk alone,
-                    // so the cancel is sent here if it has not been yet.
+                    // A one-chunk transfer has no earlier chunk to cancel on.
                     if !cancelled {
                         cancelled = true;
                         let _ = requests_tx
@@ -283,24 +282,20 @@ async fn execute_forward(
                     .await
                     .unwrap();
                 assert!(timeout(stream.message()).await?.is_none());
-                return Ok(collected);
+                return Ok(bundle);
             }
-            None if abandon => return Ok(collected),
+            None if abandon => return Ok(bundle),
             None => panic!("expected a chunk"),
         }
     }
 }
 
-async fn reforwarded_after_reregistration(
-    harness: &mut Harness,
-    registered: Registered,
-    bundle_size: u64,
-) {
-    let Registered {
+async fn reforward_after_reregistration(harness: &mut Harness, session: Session, bundle_size: u64) {
+    let Session {
         requests_tx,
         mut events,
         ..
-    } = registered;
+    } = session;
     requests_tx
         .send(SubscribeRequest {
             request: Some(subscribe_request::Request::Unregister(Unregister {})),
@@ -309,38 +304,38 @@ async fn reforwarded_after_reregistration(
         .unwrap();
     assert!(timeout(events.message()).await.unwrap().is_none());
 
-    let mut registered = register(&mut harness.client, "test-cla").await;
+    let mut session = register(&mut harness.client, "test-cla").await;
     add_peer(
         &mut harness.client,
-        registered.token.clone(),
+        session.token.clone(),
         &["ipn:2.0"],
         "127.0.0.1:4556",
     )
     .await
     .unwrap();
 
-    let requeued = forwarding(&mut registered).await;
-    assert_eq!(requeued.bundle_size, bundle_size);
-    let executed = execute_forward(
+    let forwarding = next_forwarding(&mut session).await;
+    assert_eq!(forwarding.bundle_size, bundle_size);
+    let bundle = forward(
         &mut harness.client,
-        registered.token.clone(),
-        &requeued.bundle_id,
+        session.token.clone(),
+        &forwarding.bundle_id,
         forward_result::Result::Sent(()),
         false,
     )
     .await
     .unwrap();
-    assert_eq!(executed.len() as u64, bundle_size);
+    assert_eq!(bundle.len() as u64, bundle_size);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registration_returns_node_ids_and_a_token() {
     let mut harness = harness().await;
 
-    let registered = register(&mut harness.client, "test-cla").await;
-    assert_eq!(registered.node_ids, ["ipn:1.0"]);
+    let session = register(&mut harness.client, "test-cla").await;
+    assert_eq!(session.node_ids, ["ipn:1.0"]);
 
-    let (requests_tx, requests_rx) = mpsc::channel(4);
+    let (requests_tx, requests_rx) = channel(4);
     requests_tx
         .send(SubscribeRequest {
             request: Some(subscribe_request::Request::Register(Register {
@@ -364,44 +359,44 @@ async fn registration_returns_node_ids_and_a_token() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dispatch_and_forward_roundtrip() {
     let mut harness = harness().await;
-    let mut registered = register(&mut harness.client, "test-cla").await;
+    let mut session = register(&mut harness.client, "test-cla").await;
 
     let peer = "127.0.0.1:4556";
-    let added = add_peer(
+    let response = add_peer(
         &mut harness.client,
-        registered.token.clone(),
+        session.token.clone(),
         &["ipn:2.0"],
         peer,
     )
     .await
     .unwrap();
-    assert!(added.added);
+    assert!(response.added);
 
     let payload = b"across the wire and back out";
     let bundle = build_bundle("ipn:3.1", "ipn:2.1", payload);
-    let dispatched = dispatch(&mut harness.client, registered.token.clone(), bundle)
+    let response = dispatch(&mut harness.client, session.token.clone(), bundle)
         .await
         .unwrap();
     assert_eq!(
-        dispatched.acceptance(),
+        response.acceptance(),
         Acceptance::Accepted,
         "a bundle the BPA took must be answered accepted, so the CLA acknowledges it"
     );
 
-    let forwarding = forwarding(&mut registered).await;
+    let forwarding = next_forwarding(&mut session).await;
     assert_eq!(forwarding.address, Some(tcp_address(peer)));
 
-    let executed = execute_forward(
+    let bundle = forward(
         &mut harness.client,
-        registered.token.clone(),
+        session.token.clone(),
         &forwarding.bundle_id,
         forward_result::Result::Sent(()),
         false,
     )
     .await
     .unwrap();
-    assert_eq!(executed.len() as u64, forwarding.bundle_size);
-    assert!(executed.windows(payload.len()).any(|w| w == payload));
+    assert_eq!(bundle.len() as u64, forwarding.bundle_size);
+    assert!(bundle.windows(payload.len()).any(|w| w == payload));
 
     harness.bpa.shutdown().await;
 }
@@ -410,11 +405,11 @@ async fn dispatch_and_forward_roundtrip() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_abandoned_forwarding_stays_queued() {
     let mut harness = harness().await;
-    let mut registered = register(&mut harness.client, "test-cla").await;
+    let mut session = register(&mut harness.client, "test-cla").await;
 
     add_peer(
         &mut harness.client,
-        registered.token.clone(),
+        session.token.clone(),
         &["ipn:2.0"],
         "127.0.0.1:4556",
     )
@@ -423,55 +418,55 @@ async fn an_abandoned_forwarding_stays_queued() {
 
     let payload = vec![0x5a; DEFAULT_CHUNK_SIZE + 3];
     let bundle = build_bundle("ipn:3.1", "ipn:2.1", &payload);
-    dispatch(&mut harness.client, registered.token.clone(), bundle)
+    dispatch(&mut harness.client, session.token.clone(), bundle)
         .await
         .unwrap();
-    let announced = forwarding(&mut registered).await;
+    let forwarding = next_forwarding(&mut session).await;
 
-    execute_forward(
+    forward(
         &mut harness.client,
-        registered.token.clone(),
-        &announced.bundle_id,
+        session.token.clone(),
+        &forwarding.bundle_id,
         forward_result::Result::Sent(()),
         true,
     )
     .await
     .expect("a cancelled forwarding ends cleanly");
 
-    let requeued = forwarding(&mut registered).await;
-    let executed = execute_forward(
+    let forwarding = next_forwarding(&mut session).await;
+    let bundle = forward(
         &mut harness.client,
-        registered.token.clone(),
-        &requeued.bundle_id,
+        session.token.clone(),
+        &forwarding.bundle_id,
         forward_result::Result::Sent(()),
         false,
     )
     .await
     .unwrap();
-    assert_eq!(executed.len() as u64, requeued.bundle_size);
-    assert!(executed.windows(payload.len()).any(|w| w == payload));
+    assert_eq!(bundle.len() as u64, forwarding.bundle_size);
+    assert!(bundle.windows(payload.len()).any(|w| w == payload));
 
     harness.bpa.shutdown().await;
 }
 
-async fn accepted_forwarding(harness: &mut Harness, registered: &mut Registered) -> Forwarding {
+async fn accept_forwarding(harness: &mut Harness, session: &mut Session) -> Forwarding {
     add_peer(
         &mut harness.client,
-        registered.token.clone(),
+        session.token.clone(),
         &["ipn:2.0"],
         "127.0.0.1:4556",
     )
     .await
     .unwrap();
     let bundle = build_bundle("ipn:3.1", "ipn:2.1", b"deferred outcome");
-    dispatch(&mut harness.client, registered.token.clone(), bundle)
+    dispatch(&mut harness.client, session.token.clone(), bundle)
         .await
         .unwrap();
-    let forwarding = forwarding(registered).await;
+    let forwarding = next_forwarding(session).await;
 
-    execute_forward(
+    forward(
         &mut harness.client,
-        registered.token.clone(),
+        session.token.clone(),
         &forwarding.bundle_id,
         forward_result::Result::Accepted(()),
         false,
@@ -501,13 +496,13 @@ async fn report_outcome(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_completed_outcome_finishes_an_accepted_forwarding() {
     let mut harness = harness().await;
-    let mut registered = register(&mut harness.client, "test-cla").await;
-    let accepted = accepted_forwarding(&mut harness, &mut registered).await;
+    let mut session = register(&mut harness.client, "test-cla").await;
+    let forwarding = accept_forwarding(&mut harness, &mut session).await;
 
     report_outcome(
         &mut harness,
-        registered.token.clone(),
-        &accepted.bundle_id,
+        session.token.clone(),
+        &forwarding.bundle_id,
         report_transfer_outcome_request::Outcome::Completed(()),
     )
     .await;
@@ -515,34 +510,34 @@ async fn a_completed_outcome_finishes_an_accepted_forwarding() {
     // A Failed for a finished transfer has nothing left to re-queue.
     report_outcome(
         &mut harness,
-        registered.token.clone(),
-        &accepted.bundle_id,
+        session.token.clone(),
+        &forwarding.bundle_id,
         report_transfer_outcome_request::Outcome::Failed(()),
     )
     .await;
 
-    // The peer queue offers one bundle at a time in order, so had the Failed
-    // re-queued the finished bundle it would be announced before this one.
+    // The peer queue offers one bundle at a time in order. A re-queued
+    // finished bundle would be announced before this one.
     let payload = b"behind the finished transfer";
     let bundle = build_bundle("ipn:3.1", "ipn:2.1", payload);
-    dispatch(&mut harness.client, registered.token.clone(), bundle)
+    dispatch(&mut harness.client, session.token.clone(), bundle)
         .await
         .unwrap();
-    let next = forwarding(&mut registered).await;
+    let next = next_forwarding(&mut session).await;
     assert_ne!(
-        next.bundle_id, accepted.bundle_id,
+        next.bundle_id, forwarding.bundle_id,
         "a completed transfer must not be re-offered"
     );
-    let executed = execute_forward(
+    let bundle = forward(
         &mut harness.client,
-        registered.token.clone(),
+        session.token.clone(),
         &next.bundle_id,
         forward_result::Result::Sent(()),
         false,
     )
     .await
     .unwrap();
-    assert!(executed.windows(payload.len()).any(|w| w == payload));
+    assert!(bundle.windows(payload.len()).any(|w| w == payload));
 
     harness.bpa.shutdown().await;
 }
@@ -550,29 +545,29 @@ async fn a_completed_outcome_finishes_an_accepted_forwarding() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_outcome_re_offers_an_accepted_forwarding() {
     let mut harness = harness().await;
-    let mut registered = register(&mut harness.client, "test-cla").await;
-    let accepted = accepted_forwarding(&mut harness, &mut registered).await;
+    let mut session = register(&mut harness.client, "test-cla").await;
+    let forwarding = accept_forwarding(&mut harness, &mut session).await;
 
     report_outcome(
         &mut harness,
-        registered.token.clone(),
-        &accepted.bundle_id,
+        session.token.clone(),
+        &forwarding.bundle_id,
         report_transfer_outcome_request::Outcome::Failed(()),
     )
     .await;
 
-    let re_offered = forwarding(&mut registered).await;
-    assert_eq!(re_offered.bundle_id, accepted.bundle_id);
-    let executed = execute_forward(
+    let next = next_forwarding(&mut session).await;
+    assert_eq!(next.bundle_id, forwarding.bundle_id);
+    let bundle = forward(
         &mut harness.client,
-        registered.token.clone(),
-        &re_offered.bundle_id,
+        session.token.clone(),
+        &next.bundle_id,
         forward_result::Result::Sent(()),
         false,
     )
     .await
     .unwrap();
-    assert_eq!(executed.len() as u64, accepted.bundle_size);
+    assert_eq!(bundle.len() as u64, forwarding.bundle_size);
 
     harness.bpa.shutdown().await;
 }
@@ -580,8 +575,8 @@ async fn a_failed_outcome_re_offers_an_accepted_forwarding() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_outcome_without_a_verdict_is_invalid_argument() {
     let mut harness = harness().await;
-    let registered = register(&mut harness.client, "test-cla").await;
-    let bundle_id = BundleId {
+    let session = register(&mut harness.client, "test-cla").await;
+    let bundle_id = Id {
         source: "ipn:3.1".parse().unwrap(),
         timestamp: CreationTimestamp::now(),
         fragment_info: None,
@@ -590,7 +585,7 @@ async fn an_outcome_without_a_verdict_is_invalid_argument() {
     let status = harness
         .client
         .report_transfer_outcome(ReportTransferOutcomeRequest {
-            session_token: registered.token.clone(),
+            session_token: session.token.clone(),
             bundle_id: bundle_id.to_key(),
             outcome: None,
         })
@@ -608,12 +603,12 @@ async fn an_outcome_without_a_verdict_is_invalid_argument() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_add_peer_without_an_address_is_invalid_argument() {
     let mut harness = harness().await;
-    let registered = register(&mut harness.client, "test-cla").await;
+    let session = register(&mut harness.client, "test-cla").await;
 
     let status = harness
         .client
         .add_peer(AddPeerRequest {
-            session_token: registered.token.clone(),
+            session_token: session.token.clone(),
             node_ids: vec!["ipn:2.0".to_string()],
             address: None,
         })
@@ -628,13 +623,13 @@ async fn an_add_peer_without_an_address_is_invalid_argument() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dispatch_naming_an_invalid_peer_node_id_is_invalid_argument() {
     let mut harness = harness().await;
-    let registered = register(&mut harness.client, "test-cla").await;
+    let session = register(&mut harness.client, "test-cla").await;
 
     let bundle = build_bundle("ipn:3.1", "ipn:2.1", b"from nowhere");
     let messages = [
         DispatchRequest {
             request: Some(dispatch_request::Request::Metadata(DispatchMetadata {
-                session_token: registered.token.clone(),
+                session_token: session.token.clone(),
                 peer_node_id: Some("not a node id".to_string()),
                 peer_address: None,
                 bundle_size: None,
@@ -657,11 +652,11 @@ async fn a_dispatch_naming_an_invalid_peer_node_id_is_invalid_argument() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_empty_result_ends_the_forwarding() {
     let mut harness = harness().await;
-    let mut registered = register(&mut harness.client, "test-cla").await;
+    let mut session = register(&mut harness.client, "test-cla").await;
 
     add_peer(
         &mut harness.client,
-        registered.token.clone(),
+        session.token.clone(),
         &["ipn:2.0"],
         "127.0.0.1:4556",
     )
@@ -669,17 +664,17 @@ async fn an_empty_result_ends_the_forwarding() {
     .unwrap();
 
     let bundle = build_bundle("ipn:3.1", "ipn:2.1", b"an unanswerable forwarding");
-    dispatch(&mut harness.client, registered.token.clone(), bundle)
+    dispatch(&mut harness.client, session.token.clone(), bundle)
         .await
         .unwrap();
-    let announced = forwarding(&mut registered).await;
+    let forwarding = next_forwarding(&mut session).await;
 
-    let (requests_tx, requests_rx) = mpsc::channel(2);
+    let (requests_tx, requests_rx) = channel(2);
     requests_tx
         .send(ForwardRequest {
             request: Some(forward_request::Request::Metadata(ForwardMetadata {
-                session_token: registered.token.clone(),
-                bundle_id: announced.bundle_id.clone(),
+                session_token: session.token.clone(),
+                bundle_id: forwarding.bundle_id.clone(),
             })),
         })
         .await
@@ -713,7 +708,7 @@ async fn an_empty_result_ends_the_forwarding() {
     assert_eq!(status.code(), Code::InvalidArgument);
     assert_eq!(status.message(), "ForwardResult.result is required");
 
-    reforwarded_after_reregistration(&mut harness, registered, announced.bundle_size).await;
+    reforward_after_reregistration(&mut harness, session, forwarding.bundle_size).await;
 
     harness.bpa.shutdown().await;
 }
@@ -722,7 +717,7 @@ async fn an_empty_result_ends_the_forwarding() {
 async fn an_unknown_address_type_is_refused() {
     let mut harness = harness().await;
 
-    let (requests_tx, requests_rx) = mpsc::channel(4);
+    let (requests_tx, requests_rx) = channel(4);
     requests_tx
         .send(SubscribeRequest {
             request: Some(subscribe_request::Request::Register(Register {
@@ -755,12 +750,12 @@ async fn an_uncollected_forwarding_expires_its_claim_and_ends_the_session() {
         ..Limits::default()
     })
     .await;
-    let mut unregistered = harness.watch.subscribe();
-    let mut registered = register(&mut harness.client, "test-cla").await;
+    let mut unregistered_rx = harness.watch.subscribe();
+    let mut session = register(&mut harness.client, "test-cla").await;
 
     add_peer(
         &mut harness.client,
-        registered.token.clone(),
+        session.token.clone(),
         &["ipn:2.0"],
         "127.0.0.1:4556",
     )
@@ -768,25 +763,25 @@ async fn an_uncollected_forwarding_expires_its_claim_and_ends_the_session() {
     .unwrap();
     dispatch(
         &mut harness.client,
-        registered.token.clone(),
+        session.token.clone(),
         build_bundle("ipn:3.1", "ipn:2.1", b"never collected"),
     )
     .await
     .unwrap();
 
-    forwarding(&mut registered).await;
+    next_forwarding(&mut session).await;
 
-    wait_unregistered(&mut unregistered).await;
+    wait_unregistered(&mut unregistered_rx).await;
 
     harness.bpa.shutdown().await;
 }
 
-async fn assert_never_forwards(registered: &mut Registered, why: &str) {
+async fn assert_never_forwards(session: &mut Session, msg: &str) {
     loop {
-        match timeout(registered.events.message()).await {
+        match timeout(session.events.message()).await {
             Ok(Some(event)) => assert!(
                 !matches!(event.event, Some(subscribe_response::Event::Forwarding(_))),
-                "{why}"
+                "{msg}"
             ),
             Ok(None) => return,
             Err(status) => {
@@ -800,11 +795,11 @@ async fn assert_never_forwards(registered: &mut Registered, why: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_truncated_dispatch_never_commits() {
     let mut harness = harness().await;
-    let mut registered = register(&mut harness.client, "test-cla").await;
+    let mut session = register(&mut harness.client, "test-cla").await;
 
     add_peer(
         &mut harness.client,
-        registered.token.clone(),
+        session.token.clone(),
         &["ipn:2.0"],
         "127.0.0.1:4556",
     )
@@ -816,7 +811,7 @@ async fn a_truncated_dispatch_never_commits() {
     let messages = [
         DispatchRequest {
             request: Some(dispatch_request::Request::Metadata(DispatchMetadata {
-                session_token: registered.token.clone(),
+                session_token: session.token.clone(),
                 peer_node_id: None,
                 peer_address: None,
                 bundle_size: None,
@@ -830,17 +825,17 @@ async fn a_truncated_dispatch_never_commits() {
     assert_eq!(status.code(), Code::Aborted);
 
     harness.bpa.shutdown().await;
-    assert_never_forwards(&mut registered, "a truncated dispatch must not forward").await;
+    assert_never_forwards(&mut session, "a truncated dispatch must not forward").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancelled_dispatch_is_discarded() {
     let mut harness = harness().await;
-    let mut registered = register(&mut harness.client, "test-cla").await;
+    let mut session = register(&mut harness.client, "test-cla").await;
 
     add_peer(
         &mut harness.client,
-        registered.token.clone(),
+        session.token.clone(),
         &["ipn:2.0"],
         "127.0.0.1:4556",
     )
@@ -852,7 +847,7 @@ async fn a_cancelled_dispatch_is_discarded() {
     let messages = [
         DispatchRequest {
             request: Some(dispatch_request::Request::Metadata(DispatchMetadata {
-                session_token: registered.token.clone(),
+                session_token: session.token.clone(),
                 peer_node_id: None,
                 peer_address: None,
                 bundle_size: None,
@@ -869,19 +864,19 @@ async fn a_cancelled_dispatch_is_discarded() {
     assert_eq!(status.code(), Code::Cancelled);
 
     harness.bpa.shutdown().await;
-    assert_never_forwards(&mut registered, "a cancelled dispatch must not forward").await;
+    assert_never_forwards(&mut session, "a cancelled dispatch must not forward").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn peers_are_added_and_removed_once() {
     let mut harness = harness().await;
-    let registered = register(&mut harness.client, "test-cla").await;
+    let session = register(&mut harness.client, "test-cla").await;
 
     let peer = "127.0.0.1:4556";
     assert!(
         add_peer(
             &mut harness.client,
-            registered.token.clone(),
+            session.token.clone(),
             &["ipn:2.0"],
             peer
         )
@@ -892,7 +887,7 @@ async fn peers_are_added_and_removed_once() {
     assert!(
         !add_peer(
             &mut harness.client,
-            registered.token.clone(),
+            session.token.clone(),
             &["ipn:2.0"],
             peer
         )
@@ -901,26 +896,16 @@ async fn peers_are_added_and_removed_once() {
         .added
     );
 
-    let remove = |client: &mut ClaServiceClient<Channel>, token: Bytes| {
-        let request = RemovePeerRequest {
-            session_token: token,
-            address: Some(tcp_address(peer)),
-        };
-        let mut client = client.clone();
-        async move { client.remove_peer(request).await }
-    };
     assert!(
-        remove(&mut harness.client, registered.token.clone())
+        remove_peer(&mut harness.client, session.token.clone(), peer)
             .await
             .unwrap()
-            .into_inner()
             .removed
     );
     assert!(
-        !remove(&mut harness.client, registered.token.clone())
+        !remove_peer(&mut harness.client, session.token.clone(), peer)
             .await
             .unwrap()
-            .into_inner()
             .removed
     );
 
@@ -948,16 +933,16 @@ async fn a_forged_token_is_rejected() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dropped_stream_tears_the_session_down() {
     let mut harness = harness().await;
-    let registered = register(&mut harness.client, "test-cla").await;
+    let session = register(&mut harness.client, "test-cla").await;
 
-    let mut unregistered = harness.watch.subscribe();
-    drop(registered.events);
-    drop(registered.requests_tx);
-    wait_unregistered(&mut unregistered).await;
+    let mut unregistered_rx = harness.watch.subscribe();
+    drop(session.events);
+    drop(session.requests_tx);
+    wait_unregistered(&mut unregistered_rx).await;
 
     let status = add_peer(
         &mut harness.client,
-        registered.token.clone(),
+        session.token.clone(),
         &["ipn:2.0"],
         "127.0.0.1:4556",
     )
@@ -965,7 +950,7 @@ async fn a_dropped_stream_tears_the_session_down() {
     .unwrap_err();
     assert_eq!(status.code(), Code::Unauthenticated);
 
-    let (requests_tx, requests_rx) = mpsc::channel(4);
+    let (requests_tx, requests_rx) = channel(4);
     requests_tx
         .send(SubscribeRequest {
             request: Some(subscribe_request::Request::Register(Register {
@@ -990,8 +975,8 @@ async fn a_dropped_stream_tears_the_session_down() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unregister_ends_the_session_and_invalidates_the_token() {
     let mut harness = harness().await;
-    let mut registered = register(&mut harness.client, "test-cla").await;
-    registered
+    let mut session = register(&mut harness.client, "test-cla").await;
+    session
         .requests_tx
         .send(SubscribeRequest {
             request: Some(subscribe_request::Request::Unregister(Unregister {})),
@@ -999,16 +984,13 @@ async fn unregister_ends_the_session_and_invalidates_the_token() {
         .await
         .unwrap();
     assert!(
-        timeout(registered.events.message())
-            .await
-            .unwrap()
-            .is_none(),
+        timeout(session.events.message()).await.unwrap().is_none(),
         "unregister must end the session stream"
     );
 
     let status = add_peer(
         &mut harness.client,
-        registered.token.clone(),
+        session.token.clone(),
         &["ipn:2.0"],
         "127.0.0.1:4556",
     )
@@ -1022,13 +1004,13 @@ async fn unregister_ends_the_session_and_invalidates_the_token() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_forward_for_a_malformed_bundle_id_is_invalid_argument() {
     let mut harness = harness().await;
-    let registered = register(&mut harness.client, "test-cla").await;
+    let session = register(&mut harness.client, "test-cla").await;
 
-    let (requests_tx, requests_rx) = mpsc::channel(4);
+    let (requests_tx, requests_rx) = channel(4);
     requests_tx
         .send(ForwardRequest {
             request: Some(forward_request::Request::Metadata(ForwardMetadata {
-                session_token: registered.token.clone(),
+                session_token: session.token.clone(),
                 bundle_id: "no-such-bundle".to_string(),
             })),
         })
@@ -1047,9 +1029,9 @@ async fn a_forward_for_a_malformed_bundle_id_is_invalid_argument() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forward_requires_the_metadata_first() {
     let mut harness = harness().await;
-    let registered = register(&mut harness.client, "test-cla").await;
+    let session = register(&mut harness.client, "test-cla").await;
 
-    let (requests_tx, requests_rx) = mpsc::channel(4);
+    let (requests_tx, requests_rx) = channel(4);
     requests_tx
         .send(ForwardRequest {
             request: Some(forward_request::Request::Result(ForwardResult {
@@ -1065,17 +1047,17 @@ async fn forward_requires_the_metadata_first() {
         .unwrap_err();
     assert_eq!(status.code(), Code::InvalidArgument);
 
-    drop(registered);
+    drop(session);
     harness.bpa.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_duplicate_forward_for_a_live_call_is_not_found() {
     let mut harness = harness().await;
-    let mut registered = register(&mut harness.client, "test-cla").await;
+    let mut session = register(&mut harness.client, "test-cla").await;
     add_peer(
         &mut harness.client,
-        registered.token.clone(),
+        session.token.clone(),
         &["ipn:2.0"],
         "127.0.0.1:4556",
     )
@@ -1084,66 +1066,66 @@ async fn a_duplicate_forward_for_a_live_call_is_not_found() {
 
     let payload = vec![0x5a; DEFAULT_CHUNK_SIZE + 3];
     let bundle = build_bundle("ipn:3.1", "ipn:2.1", &payload);
-    dispatch(&mut harness.client, registered.token.clone(), bundle)
+    dispatch(&mut harness.client, session.token.clone(), bundle)
         .await
         .unwrap();
-    let announced = forwarding(&mut registered).await;
+    let forwarding = next_forwarding(&mut session).await;
 
-    let (requests_tx, requests_rx) = mpsc::channel(4);
+    let (requests_tx, requests_rx) = channel(4);
     requests_tx
         .send(ForwardRequest {
             request: Some(forward_request::Request::Metadata(ForwardMetadata {
-                session_token: registered.token.clone(),
-                bundle_id: announced.bundle_id.clone(),
+                session_token: session.token.clone(),
+                bundle_id: forwarding.bundle_id.clone(),
             })),
         })
         .await
         .unwrap();
-    let mut live = harness
+    let mut stream = harness
         .client
         .forward(ReceiverStream::new(requests_rx))
         .await
         .unwrap()
         .into_inner();
-    let first = timeout(live.message()).await.unwrap().unwrap();
-    let Some(forward_response::Response::Chunk(first)) = first.response else {
-        panic!("expected the first chunk, got {first:?}");
+    let response = timeout(stream.message()).await.unwrap().unwrap();
+    let Some(forward_response::Response::Chunk(chunk)) = response.response else {
+        panic!("expected the first chunk, got {response:?}");
     };
-    let mut collected = first.to_vec();
+    let mut bundle = chunk.to_vec();
 
-    let (dup_requests, dup_rx) = mpsc::channel(4);
-    dup_requests
+    let (duplicate_tx, duplicate_rx) = channel(4);
+    duplicate_tx
         .send(ForwardRequest {
             request: Some(forward_request::Request::Metadata(ForwardMetadata {
-                session_token: registered.token.clone(),
-                bundle_id: announced.bundle_id.clone(),
+                session_token: session.token.clone(),
+                bundle_id: forwarding.bundle_id.clone(),
             })),
         })
         .await
         .unwrap();
     let status = harness
         .client
-        .forward(ReceiverStream::new(dup_rx))
+        .forward(ReceiverStream::new(duplicate_rx))
         .await
         .unwrap_err();
     assert_eq!(status.code(), Code::NotFound);
 
     loop {
-        match timeout(live.message())
+        match timeout(stream.message())
             .await
             .unwrap()
             .unwrap()
             .response
             .unwrap()
         {
-            forward_response::Response::Chunk(chunk) => collected.extend_from_slice(&chunk),
+            forward_response::Response::Chunk(chunk) => bundle.extend_from_slice(&chunk),
             forward_response::Response::LastChunk(chunk) => {
-                collected.extend_from_slice(&chunk);
+                bundle.extend_from_slice(&chunk);
                 break;
             }
         }
     }
-    assert_eq!(collected.len() as u64, announced.bundle_size);
+    assert_eq!(bundle.len() as u64, forwarding.bundle_size);
     requests_tx
         .send(ForwardRequest {
             request: Some(forward_request::Request::Result(ForwardResult {
@@ -1152,15 +1134,15 @@ async fn a_duplicate_forward_for_a_live_call_is_not_found() {
         })
         .await
         .unwrap();
-    assert!(timeout(live.message()).await.unwrap().is_none());
+    assert!(timeout(stream.message()).await.unwrap().is_none());
 
     harness.bpa.shutdown().await;
 }
 
 #[cfg(feature = "client")]
 struct AcceptingCla {
-    sink: Once<Box<dyn cla::Sink>>,
-    forwarded: mpsc::Sender<BundleId>,
+    sink: Once<Box<dyn Sink>>,
+    forwarded: Sender<Id>,
 }
 
 #[cfg(feature = "client")]
@@ -1168,7 +1150,7 @@ struct AcceptingCla {
 impl Cla for AcceptingCla {
     async fn on_register(
         &self,
-        sink: Box<dyn cla::Sink>,
+        sink: Box<dyn Sink>,
         _node_ids: &[NodeId],
         _max_bundle_size: Option<NonZeroU64>,
     ) {
@@ -1180,14 +1162,14 @@ impl Cla for AcceptingCla {
     async fn forward(
         &self,
         _lane: Option<u32>,
-        _cla_addr: &cla::ClaAddress,
-        bundle_id: &BundleId,
+        _cla_addr: &BpaClaAddress,
+        bundle_id: &Id,
         _total_len: u64,
         stream: &mut dyn Receiver<Segment>,
     ) -> cla::Result<ForwardBundleResult> {
         concat_stream(stream, usize::MAX)
             .await
-            .map_err(|e| cla::Error::Internal(e.into()))?;
+            .map_err(|e| Error::Internal(e.into()))?;
         let _ = self.forwarded.send(bundle_id.clone()).await;
         Ok(ForwardBundleResult::Accepted)
     }
@@ -1199,23 +1181,19 @@ async fn an_sdk_deferred_outcome_completes_the_transfer() {
     let harness = harness().await;
     let client = BpaClient::new(format!("http://{}", harness.address), TaskPool::new()).unwrap();
 
-    let (forwarded_tx, mut forwarded_rx) = mpsc::channel(4);
+    let (forwarded_tx, mut forwarded_rx) = channel(4);
     let cla = Arc::new(AcceptingCla {
         sink: Once::new(),
         forwarded: forwarded_tx,
     });
     let _handle = client
-        .register_cla(
-            "sdk-accepting".to_string(),
-            cla.clone(),
-            cla::ClaInit::default(),
-        )
+        .register_cla("sdk-accepting".to_string(), cla.clone(), ClaInit::default())
         .await
         .unwrap();
 
     let sink = cla.sink.get().unwrap();
     sink.add_peer(
-        cla::ClaAddress::Tcp("127.0.0.1:4556".parse().unwrap()),
+        BpaClaAddress::Tcp("127.0.0.1:4556".parse().unwrap()),
         &["ipn:2.0".parse().unwrap()],
     )
     .await
@@ -1226,11 +1204,11 @@ async fn an_sdk_deferred_outcome_completes_the_transfer() {
         sink.dispatch(None, None, &mut bundle.clone())
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        BpaAcceptance::Accepted
     );
-    let accepted = timeout(forwarded_rx.recv()).await.unwrap();
+    let bundle_id = timeout(forwarded_rx.recv()).await.unwrap();
 
-    sink.transfer_outcome(&accepted, cla::TransferOutcome::Completed)
+    sink.transfer_outcome(&bundle_id, TransferOutcome::Completed)
         .await
         .unwrap();
 
@@ -1247,8 +1225,8 @@ async fn an_sdk_deferred_outcome_completes_the_transfer() {
 
 #[cfg(feature = "client")]
 struct SdkCla {
-    sink: Once<Box<dyn cla::Sink>>,
-    forwarded: mpsc::Sender<Bytes>,
+    sink: Once<Box<dyn Sink>>,
+    forwarded: Sender<Bytes>,
 }
 
 #[cfg(feature = "client")]
@@ -1256,7 +1234,7 @@ struct SdkCla {
 impl Cla for SdkCla {
     async fn on_register(
         &self,
-        sink: Box<dyn cla::Sink>,
+        sink: Box<dyn Sink>,
         _node_ids: &[NodeId],
         _max_bundle_size: Option<NonZeroU64>,
     ) {
@@ -1268,14 +1246,14 @@ impl Cla for SdkCla {
     async fn forward(
         &self,
         _lane: Option<u32>,
-        _cla_addr: &cla::ClaAddress,
-        _bundle_id: &BundleId,
+        _cla_addr: &BpaClaAddress,
+        _bundle_id: &Id,
         _total_len: u64,
         stream: &mut dyn Receiver<Segment>,
     ) -> cla::Result<ForwardBundleResult> {
         let bundle = concat_stream(stream, usize::MAX)
             .await
-            .map_err(|e| cla::Error::Internal(e.into()))?;
+            .map_err(|e| Error::Internal(e.into()))?;
         let _ = self.forwarded.send(bundle).await;
         Ok(ForwardBundleResult::Sent)
     }
@@ -1287,7 +1265,7 @@ async fn client_sdk_roundtrip() {
     let harness = harness().await;
     let client = BpaClient::new(format!("http://{}", harness.address), TaskPool::new()).unwrap();
 
-    let (forwarded_tx, mut forwarded_rx) = mpsc::channel(4);
+    let (forwarded_tx, mut forwarded_rx) = channel(4);
     let cla = Arc::new(SdkCla {
         sink: Once::new(),
         forwarded: forwarded_tx,
@@ -1296,8 +1274,8 @@ async fn client_sdk_roundtrip() {
         .register_cla(
             "sdk-cla".to_string(),
             cla.clone(),
-            cla::ClaInit {
-                address_type: Some(cla::ClaAddressType::Tcp),
+            ClaInit {
+                address_type: Some(BpaClaAddressType::Tcp),
                 ..Default::default()
             },
         )
@@ -1313,8 +1291,8 @@ async fn client_sdk_roundtrip() {
     );
 
     let sink = cla.sink.get().unwrap();
-    let peer = cla::ClaAddress::try_from((
-        cla::ClaAddressType::Tcp,
+    let peer = BpaClaAddress::try_from((
+        BpaClaAddressType::Tcp,
         Bytes::from_static(b"127.0.0.1:4556"),
     ))
     .unwrap();
@@ -1328,11 +1306,11 @@ async fn client_sdk_roundtrip() {
         sink.dispatch(None, None, &mut bundle.clone())
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        BpaAcceptance::Accepted
     );
 
-    let forwarded = timeout(forwarded_rx.recv()).await.unwrap();
-    assert!(forwarded.windows(payload.len()).any(|w| w == payload));
+    let bundle = timeout(forwarded_rx.recv()).await.unwrap();
+    assert!(bundle.windows(payload.len()).any(|w| w == payload));
 
     sink.unregister().await;
     harness.bpa.shutdown().await;
@@ -1341,11 +1319,11 @@ async fn client_sdk_roundtrip() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_early_sent_never_completes_the_forwarding() {
     let mut harness = harness().await;
-    let mut registered = register(&mut harness.client, "test-cla").await;
+    let mut session = register(&mut harness.client, "test-cla").await;
 
     add_peer(
         &mut harness.client,
-        registered.token.clone(),
+        session.token.clone(),
         &["ipn:2.0"],
         "127.0.0.1:4556",
     )
@@ -1354,15 +1332,17 @@ async fn an_early_sent_never_completes_the_forwarding() {
 
     let payload = vec![0x5a; 16 * DEFAULT_CHUNK_SIZE];
     let bundle = build_bundle("ipn:3.1", "ipn:2.1", &payload);
-    dispatch_chunked(&mut harness.client, registered.token.clone(), &bundle).await;
-    let announced = forwarding(&mut registered).await;
+    dispatch(&mut harness.client, session.token.clone(), bundle)
+        .await
+        .unwrap();
+    let forwarding = next_forwarding(&mut session).await;
 
-    let (requests_tx, requests_rx) = mpsc::channel(2);
+    let (requests_tx, requests_rx) = channel(2);
     requests_tx
         .send(ForwardRequest {
             request: Some(forward_request::Request::Metadata(ForwardMetadata {
-                session_token: registered.token.clone(),
-                bundle_id: announced.bundle_id.clone(),
+                session_token: session.token.clone(),
+                bundle_id: forwarding.bundle_id.clone(),
             })),
         })
         .await
@@ -1398,7 +1378,7 @@ async fn an_early_sent_never_completes_the_forwarding() {
     assert_eq!(status.code(), Code::InvalidArgument);
     assert_eq!(status.message(), "result before the last chunk");
 
-    reforwarded_after_reregistration(&mut harness, registered, announced.bundle_size).await;
+    reforward_after_reregistration(&mut harness, session, forwarding.bundle_size).await;
 
     harness.bpa.shutdown().await;
 }
@@ -1408,7 +1388,7 @@ async fn lane_count_is_validated_at_registration() {
     let mut harness = harness().await;
 
     for lane_count in [Some(0), Some(MAX_LANE_COUNT + 1)] {
-        let (requests_tx, requests_rx) = mpsc::channel(4);
+        let (requests_tx, requests_rx) = channel(4);
         requests_tx
             .send(SubscribeRequest {
                 request: Some(subscribe_request::Request::Register(Register {
@@ -1429,7 +1409,7 @@ async fn lane_count_is_validated_at_registration() {
         assert_eq!(status.code(), Code::InvalidArgument);
     }
 
-    let (requests_tx, requests_rx) = mpsc::channel(4);
+    let (requests_tx, requests_rx) = channel(4);
     requests_tx
         .send(SubscribeRequest {
             request: Some(subscribe_request::Request::Register(Register {
@@ -1465,7 +1445,7 @@ struct OverLanedCla;
 impl Cla for OverLanedCla {
     async fn on_register(
         &self,
-        _sink: Box<dyn cla::Sink>,
+        _sink: Box<dyn Sink>,
         _node_ids: &[NodeId],
         _max_bundle_size: Option<NonZeroU64>,
     ) {
@@ -1476,8 +1456,8 @@ impl Cla for OverLanedCla {
     async fn forward(
         &self,
         _lane: Option<u32>,
-        _cla_addr: &cla::ClaAddress,
-        _bundle_id: &BundleId,
+        _cla_addr: &BpaClaAddress,
+        _bundle_id: &Id,
         _total_len: u64,
         _stream: &mut dyn Receiver<Segment>,
     ) -> cla::Result<ForwardBundleResult> {
@@ -1495,18 +1475,18 @@ async fn the_sdk_rejects_an_over_declared_lane_count() {
         .register_cla(
             "over-laned".to_string(),
             Arc::new(OverLanedCla),
-            cla::ClaInit {
+            ClaInit {
                 lane_count: NonZeroU32::new(MAX_LANE_COUNT + 1),
                 ..Default::default()
             },
         )
         .await
         .unwrap_err();
-    let cla::Error::Internal(refused) = error else {
+    let Error::Internal(inner) = error else {
         panic!("expected the SDK to reject the declaration, got {error:?}");
     };
     assert_eq!(
-        refused.downcast_ref::<LaneCountError>(),
+        inner.downcast_ref::<LaneCountError>(),
         Some(&LaneCountError {
             lane_count: MAX_LANE_COUNT + 1,
             max: MAX_LANE_COUNT,
@@ -1544,7 +1524,7 @@ async fn an_unspecified_address_type_is_invalid_argument() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dispatch_declared_above_the_registration_limit_is_refused_before_any_byte() {
     let mut harness = harness().await;
-    let registered = register_with(
+    let session = register_with(
         &mut harness.client,
         Register {
             max_bundle_size: Some(1024),
@@ -1552,15 +1532,15 @@ async fn a_dispatch_declared_above_the_registration_limit_is_refused_before_any_
         },
     )
     .await;
-    assert_eq!(registered.max_bundle_size, Some(1024));
+    assert_eq!(session.max_bundle_size, Some(1024));
 
-    // The declaration alone is sent: a server that read on would wait for
+    // Only the declaration is sent. A server that read on would wait for
     // chunks that never come, and the test would time out rather than pass.
-    let (requests_tx, requests_rx) = mpsc::channel(1);
+    let (requests_tx, requests_rx) = channel(1);
     requests_tx
         .send(DispatchRequest {
             request: Some(dispatch_request::Request::Metadata(DispatchMetadata {
-                session_token: registered.token.clone(),
+                session_token: session.token.clone(),
                 peer_node_id: None,
                 peer_address: None,
                 bundle_size: Some(1025),
@@ -1577,6 +1557,6 @@ async fn a_dispatch_declared_above_the_registration_limit_is_refused_before_any_
         "a declared bundle of 1025 bytes exceeds the registration's limit of 1024 bytes"
     );
 
-    drop(registered);
+    drop(session);
     harness.bpa.shutdown().await;
 }

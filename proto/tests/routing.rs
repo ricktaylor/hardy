@@ -6,38 +6,41 @@ use core::num::NonZeroU64;
 use std::{net::SocketAddr, sync::Arc};
 
 use hardy_async::{TaskPool, sync::spin::Once};
+// Aliased: `RouteAction` is the `hardy_proto::routing` message below.
 #[cfg(feature = "client")]
-use hardy_bpa::routing::{self, RoutingAgent, RoutingSink};
+use hardy_bpa::routing::{self, RouteAction as BpaRouteAction, RoutingAgent, RoutingSink};
 use hardy_bpa::{
     Bytes, async_trait,
     bpa::{Bpa, BpaRegistration},
-    cla::{self, Cla, ClaAddress, ClaInit, ForwardBundleResult},
+    cla::{self, Acceptance, Cla, ClaAddress, ClaInit, ForwardBundleResult, Sink},
     stream::{Receiver, Segment, concat_stream},
 };
 #[cfg(feature = "client")]
 use hardy_bpv7::status_report::ReasonCode;
-use hardy_bpv7::{bundle::Id as BundleId, eid::NodeId};
+use hardy_bpv7::{bundle::Id, eid::NodeId};
 #[cfg(feature = "client")]
 use hardy_eid_patterns::EidPattern;
 #[cfg(feature = "client")]
+use hardy_proto::{client::BpaClient, routing::RouteActionError};
 use hardy_proto::{
-    client::BpaClient,
     routing::{
         AddRouteRequest, AddRouteResponse, Discard, Register, RemoveRouteRequest,
-        RemoveRouteResponse, RouteAction, RouteActionError, SubscribeRequest, SubscribeResponse,
-        Unregister, route_action::Action, routing_service_client::RoutingServiceClient,
+        RemoveRouteResponse, RouteAction, SubscribeRequest, SubscribeResponse, Unregister,
+        route_action::Action, routing_service_client::RoutingServiceClient,
         routing_service_server::RoutingServiceServer, subscribe_request, subscribe_response,
     },
     server::RoutingServiceImpl,
 };
-use tokio::sync::mpsc::{self, Sender};
+use tokio::sync::mpsc::{Sender, channel};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{
     Code, Status, Streaming,
     transport::{Channel, Server},
 };
 
-use common::{UnregisterWatch, build_bpa, build_bundle, ipn1, serve, timeout, wait_unregistered};
+use self::common::{
+    UnregisterWatch, build_bpa, build_bundle, ipn1, serve, timeout, wait_unregistered,
+};
 
 struct Harness {
     bpa: Arc<Bpa>,
@@ -70,15 +73,18 @@ async fn harness() -> Harness {
     }
 }
 
-struct Registered {
+struct Session {
     requests_tx: Sender<SubscribeRequest>,
     events: Streaming<SubscribeResponse>,
     node_ids: Vec<String>,
     token: Bytes,
 }
 
-async fn register(client: &mut RoutingServiceClient<Channel>, name: &str) -> Registered {
-    let (requests_tx, requests_rx) = mpsc::channel(4);
+async fn subscribe(
+    client: &mut RoutingServiceClient<Channel>,
+    name: &str,
+) -> Result<(Sender<SubscribeRequest>, Streaming<SubscribeResponse>), Status> {
+    let (requests_tx, requests_rx) = channel(4);
     requests_tx
         .send(SubscribeRequest {
             request: Some(subscribe_request::Request::Register(Register {
@@ -87,19 +93,21 @@ async fn register(client: &mut RoutingServiceClient<Channel>, name: &str) -> Reg
         })
         .await
         .unwrap();
-
-    let mut events = client
-        .subscribe(ReceiverStream::new(requests_rx))
-        .await
-        .unwrap()
+    let events = timeout(client.subscribe(ReceiverStream::new(requests_rx)))
+        .await?
         .into_inner();
+    Ok((requests_tx, events))
+}
+
+async fn register(client: &mut RoutingServiceClient<Channel>, name: &str) -> Session {
+    let (requests_tx, mut events) = subscribe(client, name).await.unwrap();
     let event = timeout(events.message()).await.unwrap().unwrap();
     let Some(subscribe_response::Event::Registration(registration)) = event.event else {
         panic!("expected the Registration event first");
     };
     assert!(!registration.session_token.is_empty());
 
-    Registered {
+    Session {
         requests_tx,
         events,
         node_ids: registration.node_ids,
@@ -136,7 +144,7 @@ async fn add_route(
             priority,
         })
         .await
-        .map(|r| r.into_inner())
+        .map(|response| response.into_inner())
 }
 
 async fn remove_route(
@@ -154,26 +162,25 @@ async fn remove_route(
             priority,
         })
         .await
-        .map(|r| r.into_inner())
+        .map(|response| response.into_inner())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registration_returns_node_ids_and_a_token() {
     let mut harness = harness().await;
 
-    let registered = register(&mut harness.client, "test-agent").await;
-    assert_eq!(registered.node_ids, ["ipn:1.0"]);
+    let session = register(&mut harness.client, "test-agent").await;
+    assert_eq!(session.node_ids, ["ipn:1.0"]);
 
-    let (requests_tx, requests_rx) = mpsc::channel(4);
-    requests_tx
-        .send(SubscribeRequest {
-            request: Some(subscribe_request::Request::Register(Register {
-                name: "test-agent".to_string(),
-            })),
-        })
-        .await
-        .unwrap();
-    let status = timeout(harness.client.subscribe(ReceiverStream::new(requests_rx)))
+    harness.bpa.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_duplicate_agent_name_is_refused() {
+    let mut harness = harness().await;
+    let _session = register(&mut harness.client, "test-agent").await;
+
+    let status = subscribe(&mut harness.client, "test-agent")
         .await
         .unwrap_err();
     assert_eq!(status.code(), Code::AlreadyExists);
@@ -184,12 +191,12 @@ async fn registration_returns_node_ids_and_a_token() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn routes_are_added_and_removed_once() {
     let mut harness = harness().await;
-    let registered = register(&mut harness.client, "test-agent").await;
+    let session = register(&mut harness.client, "test-agent").await;
 
     assert!(
         add_route(
             &mut harness.client,
-            registered.token.clone(),
+            session.token.clone(),
             "ipn:2.*",
             via("ipn:2.0"),
             100
@@ -201,7 +208,7 @@ async fn routes_are_added_and_removed_once() {
     assert!(
         !add_route(
             &mut harness.client,
-            registered.token.clone(),
+            session.token.clone(),
             "ipn:2.*",
             via("ipn:2.0"),
             100
@@ -214,7 +221,7 @@ async fn routes_are_added_and_removed_once() {
     assert!(
         remove_route(
             &mut harness.client,
-            registered.token.clone(),
+            session.token.clone(),
             "ipn:2.*",
             via("ipn:2.0"),
             100
@@ -226,7 +233,7 @@ async fn routes_are_added_and_removed_once() {
     assert!(
         !remove_route(
             &mut harness.client,
-            registered.token.clone(),
+            session.token.clone(),
             "ipn:2.*",
             via("ipn:2.0"),
             100
@@ -239,17 +246,16 @@ async fn routes_are_added_and_removed_once() {
     harness.bpa.shutdown().await;
 }
 
-// A CLA whose only job is to say where the BPA sent each bundle.
 struct ReportingCla {
-    sink: Once<Box<dyn cla::Sink>>,
-    forwarded: mpsc::Sender<ClaAddress>,
+    sink: Once<Box<dyn Sink>>,
+    peers: Sender<ClaAddress>,
 }
 
 #[async_trait]
 impl Cla for ReportingCla {
     async fn on_register(
         &self,
-        sink: Box<dyn cla::Sink>,
+        sink: Box<dyn Sink>,
         _node_ids: &[NodeId],
         _max_bundle_size: Option<NonZeroU64>,
     ) {
@@ -262,14 +268,14 @@ impl Cla for ReportingCla {
         &self,
         _lane: Option<u32>,
         cla_addr: &ClaAddress,
-        _bundle_id: &BundleId,
+        _bundle_id: &Id,
         _total_len: u64,
         stream: &mut dyn Receiver<Segment>,
     ) -> cla::Result<ForwardBundleResult> {
         concat_stream(stream, usize::MAX)
             .await
             .map_err(|e| cla::Error::Internal(e.into()))?;
-        let _ = self.forwarded.send(cla_addr.clone()).await;
+        let _ = self.peers.send(cla_addr.clone()).await;
         Ok(ForwardBundleResult::Sent)
     }
 }
@@ -277,12 +283,12 @@ impl Cla for ReportingCla {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_route_decides_which_peer_a_bundle_leaves_by() {
     let mut harness = harness().await;
-    let registered = register(&mut harness.client, "test-agent").await;
+    let session = register(&mut harness.client, "test-agent").await;
 
-    let (forwarded_tx, mut forwarded_rx) = mpsc::channel(4);
+    let (peers_tx, mut peers_rx) = channel(4);
     let cla = Arc::new(ReportingCla {
         sink: Once::new(),
-        forwarded: forwarded_tx,
+        peers: peers_tx,
     });
     harness
         .watch
@@ -305,11 +311,12 @@ async fn a_route_decides_which_peer_a_bundle_leaves_by() {
         .await
         .unwrap();
 
-    // Neither peer is ipn:2.7's node, so only a route can send a bundle there.
+    // Neither peer is the node of ipn:2.7, so only a route can forward a
+    // bundle there.
     assert!(
         add_route(
             &mut harness.client,
-            registered.token.clone(),
+            session.token.clone(),
             "ipn:2.*",
             via("ipn:3.0"),
             100
@@ -326,14 +333,14 @@ async fn a_route_decides_which_peer_a_bundle_leaves_by() {
         )
         .await
         .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
-    assert_eq!(timeout(forwarded_rx.recv()).await.unwrap(), first);
+    assert_eq!(timeout(peers_rx.recv()).await.unwrap(), first);
 
     assert!(
         remove_route(
             &mut harness.client,
-            registered.token.clone(),
+            session.token.clone(),
             "ipn:2.*",
             via("ipn:3.0"),
             100
@@ -345,7 +352,7 @@ async fn a_route_decides_which_peer_a_bundle_leaves_by() {
     assert!(
         add_route(
             &mut harness.client,
-            registered.token.clone(),
+            session.token.clone(),
             "ipn:2.*",
             via("ipn:4.0"),
             100
@@ -362,9 +369,9 @@ async fn a_route_decides_which_peer_a_bundle_leaves_by() {
         )
         .await
         .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
-    assert_eq!(timeout(forwarded_rx.recv()).await.unwrap(), second);
+    assert_eq!(timeout(peers_rx.recv()).await.unwrap(), second);
 
     harness.bpa.shutdown().await;
 }
@@ -372,11 +379,11 @@ async fn a_route_decides_which_peer_a_bundle_leaves_by() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_invalid_pattern_is_rejected() {
     let mut harness = harness().await;
-    let registered = register(&mut harness.client, "test-agent").await;
+    let session = register(&mut harness.client, "test-agent").await;
 
     let status = add_route(
         &mut harness.client,
-        registered.token.clone(),
+        session.token.clone(),
         "not a pattern",
         via("ipn:2.0"),
         100,
@@ -391,12 +398,12 @@ async fn an_invalid_pattern_is_rejected() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_missing_action_is_rejected() {
     let mut harness = harness().await;
-    let registered = register(&mut harness.client, "test-agent").await;
+    let session = register(&mut harness.client, "test-agent").await;
 
     let status = harness
         .client
         .add_route(AddRouteRequest {
-            session_token: registered.token.clone(),
+            session_token: session.token.clone(),
             pattern: "ipn:2.*".to_string(),
             action: None,
             priority: 100,
@@ -411,11 +418,11 @@ async fn a_missing_action_is_rejected() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reserved_drop_reason_is_rejected() {
     let mut harness = harness().await;
-    let registered = register(&mut harness.client, "test-agent").await;
+    let session = register(&mut harness.client, "test-agent").await;
 
     let status = add_route(
         &mut harness.client,
-        registered.token.clone(),
+        session.token.clone(),
         "ipn:2.*",
         drop_with_reason(255),
         100,
@@ -427,7 +434,7 @@ async fn a_reserved_drop_reason_is_rejected() {
     assert!(
         add_route(
             &mut harness.client,
-            registered.token,
+            session.token,
             "ipn:2.*",
             drop_with_reason(254),
             100,
@@ -462,16 +469,16 @@ async fn a_forged_token_is_rejected() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dropped_stream_tears_the_session_down() {
     let mut harness = harness().await;
-    let registered = register(&mut harness.client, "test-agent").await;
+    let session = register(&mut harness.client, "test-agent").await;
 
-    let mut unregistered = harness.watch.subscribe();
-    drop(registered.events);
-    drop(registered.requests_tx);
-    wait_unregistered(&mut unregistered).await;
+    let mut unregistrations = harness.watch.subscribe();
+    drop(session.events);
+    drop(session.requests_tx);
+    wait_unregistered(&mut unregistrations).await;
 
     let status = add_route(
         &mut harness.client,
-        registered.token.clone(),
+        session.token.clone(),
         "ipn:2.*",
         via("ipn:2.0"),
         100,
@@ -480,20 +487,7 @@ async fn a_dropped_stream_tears_the_session_down() {
     .unwrap_err();
     assert_eq!(status.code(), Code::Unauthenticated);
 
-    let (requests_tx, requests_rx) = mpsc::channel(4);
-    requests_tx
-        .send(SubscribeRequest {
-            request: Some(subscribe_request::Request::Register(Register {
-                name: "test-agent".to_string(),
-            })),
-        })
-        .await
-        .unwrap();
-    harness
-        .client
-        .subscribe(ReceiverStream::new(requests_rx))
-        .await
-        .unwrap();
+    subscribe(&mut harness.client, "test-agent").await.unwrap();
 
     harness.bpa.shutdown().await;
 }
@@ -501,25 +495,23 @@ async fn a_dropped_stream_tears_the_session_down() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unregister_ends_the_session_and_invalidates_the_token() {
     let mut harness = harness().await;
-    let mut registered = register(&mut harness.client, "test-agent").await;
-    registered
+    let mut session = register(&mut harness.client, "test-agent").await;
+    session
         .requests_tx
         .send(SubscribeRequest {
             request: Some(subscribe_request::Request::Unregister(Unregister {})),
         })
         .await
         .unwrap();
-    assert!(
-        timeout(registered.events.message())
-            .await
-            .unwrap()
-            .is_none(),
+    assert_eq!(
+        timeout(session.events.message()).await.unwrap(),
+        None,
         "unregister must end the session stream"
     );
 
     let status = add_route(
         &mut harness.client,
-        registered.token.clone(),
+        session.token.clone(),
         "ipn:2.*",
         via("ipn:2.0"),
         100,
@@ -568,7 +560,7 @@ async fn client_sdk_roundtrip() {
 
     let sink = agent.sink.get().unwrap();
     let pattern: EidPattern = "ipn:2.*".parse().unwrap();
-    let action = routing::RouteAction::Via("ipn:2.0".parse().unwrap());
+    let action = BpaRouteAction::Via("ipn:2.0".parse().unwrap());
 
     assert!(
         sink.add_route(pattern.clone(), action.clone(), 50)
@@ -584,18 +576,17 @@ async fn client_sdk_roundtrip() {
     assert!(sink.remove_route(&pattern, &action, 50).await.unwrap());
     assert!(!sink.remove_route(&pattern, &action, 50).await.unwrap());
 
-    let reserved = routing::RouteAction::Drop(Some(ReasonCode::Unassigned(255)));
-    let Err(routing::Error::Internal(refused)) =
-        sink.add_route(pattern.clone(), reserved, 60).await
+    let action = BpaRouteAction::Drop(Some(ReasonCode::Unassigned(255)));
+    let Err(routing::Error::Internal(err)) = sink.add_route(pattern.clone(), action, 60).await
     else {
         panic!("a reserved reason code must be refused");
     };
     assert!(
         matches!(
-            refused.downcast_ref::<RouteActionError>(),
+            err.downcast_ref::<RouteActionError>(),
             Some(RouteActionError::ReservedReason)
         ),
-        "the SDK refuses the action itself, and says why: {refused}"
+        "the SDK refuses a reserved reason code before the call: {err}"
     );
 
     sink.unregister().await;

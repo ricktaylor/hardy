@@ -10,11 +10,11 @@ use hardy_async::{TaskPool, sync::spin::Once};
 use hardy_bpa::{
     Bytes, async_trait,
     bpa::Bpa,
-    services,
+    services::{self, Application, ApplicationSink, Error, StatusNotify},
     stream::{Receiver, RecvError, Segment, concat_stream},
 };
 use hardy_bpv7::{
-    bundle::Id as BundleId,
+    bundle::Id,
     eid::{Eid, Service},
     status_report::ReasonCode,
 };
@@ -29,13 +29,13 @@ use tokio::{
     spawn,
     sync::{
         Barrier,
-        mpsc::{self, error::TryRecvError},
+        mpsc::{UnboundedReceiver, UnboundedSender, error::TryRecvError, unbounded_channel},
     },
     task::{JoinHandle, JoinSet},
 };
 use tonic::{Code, Status, transport::Server};
 
-use common::{UnregisterWatch, build_bpa, ipn1, serve, timeout, wait_unregistered};
+use self::common::{UnregisterWatch, build_bpa, ipn1, serve, timeout, wait_unregistered};
 
 struct Harness {
     bpa: Arc<Bpa>,
@@ -62,8 +62,8 @@ async fn harness() -> Harness {
     }
 }
 
-// The proxy runs until aborted; a failure before that is returned rather than
-// unwrapped, so `assert_ran_until_aborted` can name it.
+// The proxy runs until it is aborted. An accept or connect failure ends the
+// task with its error, which `assert_ran_until_aborted` reports.
 async fn killable_proxy(upstream: SocketAddr) -> (SocketAddr, JoinHandle<io::Result<()>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -82,12 +82,12 @@ async fn killable_proxy(upstream: SocketAddr) -> (SocketAddr, JoinHandle<io::Res
 
 async fn assert_ran_until_aborted(proxy: JoinHandle<io::Result<()>>) {
     match timeout(proxy).await {
-        Err(join) if join.is_cancelled() => {}
+        Err(err) if err.is_cancelled() => {}
         other => panic!("the proxy must run until it is aborted, got {other:?}"),
     }
 }
 
-enum AppEvent {
+enum ApplicationEvent {
     Registered,
     Unregistered,
     Delivered(Bytes),
@@ -100,42 +100,32 @@ enum DeliveryMode {
     Rendezvous(Arc<Barrier>),
 }
 
-struct LifecycleApp {
-    sink: Once<Box<dyn services::ApplicationSink>>,
-    events: mpsc::UnboundedSender<AppEvent>,
+struct LifecycleApplication {
+    sink: Once<Box<dyn ApplicationSink>>,
+    events: UnboundedSender<ApplicationEvent>,
     keep_sink: bool,
     mode: DeliveryMode,
 }
 
-impl LifecycleApp {
-    fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<AppEvent>) {
+impl LifecycleApplication {
+    fn new() -> (Arc<Self>, UnboundedReceiver<ApplicationEvent>) {
         Self::build(true, DeliveryMode::Collect)
     }
 
-    fn dropping_its_sink() -> (Arc<Self>, mpsc::UnboundedReceiver<AppEvent>) {
+    // The application drops the sink `on_register` hands it.
+    fn without_sink() -> (Arc<Self>, UnboundedReceiver<ApplicationEvent>) {
         Self::build(false, DeliveryMode::Collect)
     }
 
-    fn declining() -> (Arc<Self>, mpsc::UnboundedReceiver<AppEvent>) {
-        Self::build(true, DeliveryMode::Decline)
-    }
-
-    fn stalling() -> (Arc<Self>, mpsc::UnboundedReceiver<AppEvent>) {
-        Self::build(true, DeliveryMode::Stall)
-    }
-
-    fn rendezvousing(parties: usize) -> (Arc<Self>, mpsc::UnboundedReceiver<AppEvent>) {
-        Self::build(
-            true,
-            DeliveryMode::Rendezvous(Arc::new(Barrier::new(parties))),
-        )
+    fn with_mode(mode: DeliveryMode) -> (Arc<Self>, UnboundedReceiver<ApplicationEvent>) {
+        Self::build(true, mode)
     }
 
     fn build(
         keep_sink: bool,
         mode: DeliveryMode,
-    ) -> (Arc<Self>, mpsc::UnboundedReceiver<AppEvent>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    ) -> (Arc<Self>, UnboundedReceiver<ApplicationEvent>) {
+        let (tx, rx) = unbounded_channel();
         (
             Arc::new(Self {
                 sink: Once::new(),
@@ -147,27 +137,27 @@ impl LifecycleApp {
         )
     }
 
-    fn sink(&self) -> &dyn services::ApplicationSink {
+    fn sink(&self) -> &dyn ApplicationSink {
         self.sink.get().unwrap().as_ref()
     }
 }
 
 #[async_trait]
-impl services::Application for LifecycleApp {
-    async fn on_register(&self, _source: &Eid, sink: Box<dyn services::ApplicationSink>) {
+impl Application for LifecycleApplication {
+    async fn on_register(&self, _source: &Eid, sink: Box<dyn ApplicationSink>) {
         if self.keep_sink {
             self.sink.call_once(|| sink);
         }
-        let _ = self.events.send(AppEvent::Registered);
+        let _ = self.events.send(ApplicationEvent::Registered);
     }
 
     async fn on_unregister(&self) {
-        let _ = self.events.send(AppEvent::Unregistered);
+        let _ = self.events.send(ApplicationEvent::Unregistered);
     }
 
     async fn on_deliver(
         &self,
-        _bundle_id: &BundleId,
+        _bundle_id: &Id,
         _expiry: OffsetDateTime,
         _ack_requested: bool,
         _adu_size: u64,
@@ -177,32 +167,29 @@ impl services::Application for LifecycleApp {
             DeliveryMode::Collect => {
                 let data = concat_stream(stream, usize::MAX)
                     .await
-                    .map_err(|e| services::Error::Internal(e.into()))?;
-                let _ = self.events.send(AppEvent::Delivered(data));
+                    .map_err(|e| Error::Internal(e.into()))?;
+                let _ = self.events.send(ApplicationEvent::Delivered(data));
                 Ok(())
             }
             DeliveryMode::Decline => {
-                let _ = self.events.send(AppEvent::Delivered(Bytes::new()));
-                Err(services::Error::Internal("test: declined".into()))
+                let _ = self.events.send(ApplicationEvent::Delivered(Bytes::new()));
+                Err(Error::Internal("test: declined".into()))
             }
             DeliveryMode::Stall => {
-                let _ = self.events.send(AppEvent::Delivered(Bytes::new()));
-                // Reads past the last chunk, where the server holds the
-                // stream open for the ack, so the delivery stays blocked on
-                // the stream until the session ends it.
+                let _ = self.events.send(ApplicationEvent::Delivered(Bytes::new()));
+                // The server holds the stream open past the last chunk until
+                // the ack, so a `recv` there stays pending until the session
+                // ends the stream.
                 loop {
-                    stream
-                        .recv()
-                        .await
-                        .map_err(|_| services::Error::StreamCancelled)?;
+                    stream.recv().await.map_err(|_| Error::StreamCancelled)?;
                 }
             }
             DeliveryMode::Rendezvous(barrier) => {
                 barrier.wait().await;
                 let data = concat_stream(stream, usize::MAX)
                     .await
-                    .map_err(|e| services::Error::Internal(e.into()))?;
-                let _ = self.events.send(AppEvent::Delivered(data));
+                    .map_err(|e| Error::Internal(e.into()))?;
+                let _ = self.events.send(ApplicationEvent::Delivered(data));
                 Ok(())
             }
         }
@@ -210,106 +197,116 @@ impl services::Application for LifecycleApp {
 
     async fn on_status_notify(
         &self,
-        _bundle_id: &BundleId,
+        _bundle_id: &Id,
         _from: &Eid,
-        _kind: services::StatusNotify,
+        _kind: StatusNotify,
         _reason: ReasonCode,
         _timestamp: Option<OffsetDateTime>,
     ) {
     }
 }
 
-async fn expect_registered(events: &mut mpsc::UnboundedReceiver<AppEvent>) {
+async fn expect_registered(events: &mut UnboundedReceiver<ApplicationEvent>) {
     assert!(
-        matches!(timeout(events.recv()).await, Some(AppEvent::Registered)),
+        matches!(
+            timeout(events.recv()).await,
+            Some(ApplicationEvent::Registered)
+        ),
         "expected the registration event"
     );
 }
 
-async fn expect_unregistered(events: &mut mpsc::UnboundedReceiver<AppEvent>) {
+async fn expect_unregistered(events: &mut UnboundedReceiver<ApplicationEvent>) {
     loop {
         match timeout(events.recv()).await {
-            Some(AppEvent::Unregistered) => return,
+            Some(ApplicationEvent::Unregistered) => return,
             Some(_) => continue,
             None => panic!("the application was never unregistered"),
         }
     }
 }
 
+async fn expect_delivered(events: &mut UnboundedReceiver<ApplicationEvent>) -> Bytes {
+    loop {
+        match timeout(events.recv()).await {
+            Some(ApplicationEvent::Delivered(data)) => return data,
+            Some(_) => continue,
+            None => panic!("the delivery was never announced"),
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_unregister_round_trips() {
-    let served = harness().await;
-    let mut unregistered = served.watch.subscribe();
-    let client = BpaClient::new(served.url.clone(), TaskPool::new()).unwrap();
+    let harness = harness().await;
+    let mut unregistrations = harness.watch.subscribe();
+    let client = BpaClient::new(harness.url.clone(), TaskPool::new()).unwrap();
 
-    let (app, mut events) = LifecycleApp::new();
+    let (application, mut events) = LifecycleApplication::new();
     let handle = client
-        .register_application(Service::Ipn(9), app.clone())
+        .register_application(Service::Ipn(9), application.clone())
         .await
         .unwrap();
     let eid = handle.id().clone();
     expect_registered(&mut events).await;
     assert_eq!(eid.to_string(), "ipn:1.9");
 
-    app.sink().unregister().await;
+    application.sink().unregister().await;
     expect_unregistered(&mut events).await;
 
     timeout(handle.join())
         .await
         .expect("a round-tripped unregister must end the session cleanly");
 
-    wait_unregistered(&mut unregistered).await;
-    let (successor, mut successor_events) = LifecycleApp::new();
-    let _successor = client
+    wait_unregistered(&mut unregistrations).await;
+    let (successor, mut successor_events) = LifecycleApplication::new();
+    let _successor_handle = client
         .register_application(Service::Ipn(9), successor.clone())
         .await
         .unwrap();
     expect_registered(&mut successor_events).await;
 
-    served.bpa.shutdown().await;
+    harness.bpa.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bpa_initiated_teardown_reaches_the_client() {
-    let served = harness().await;
-    let client = BpaClient::new(served.url.clone(), TaskPool::new()).unwrap();
+    let harness = harness().await;
+    let client = BpaClient::new(harness.url.clone(), TaskPool::new()).unwrap();
 
-    let (app, mut events) = LifecycleApp::new();
+    let (application, mut events) = LifecycleApplication::new();
     let handle = client
-        .register_application(Service::Ipn(9), app.clone())
+        .register_application(Service::Ipn(9), application.clone())
         .await
         .unwrap();
     expect_registered(&mut events).await;
 
-    served.bpa.shutdown().await;
+    harness.bpa.shutdown().await;
     expect_unregistered(&mut events).await;
 
     assert!(
-        matches!(
-            timeout(handle.join()).await,
-            Err(services::Error::Disconnected)
-        ),
+        matches!(timeout(handle.join()).await, Err(Error::Disconnected)),
         "an unsolicited close must reach the caller as a disconnection"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_pool_shutdown_defers_a_declined_delivery() {
-    let served = harness().await;
-    let mut unregistered = served.watch.subscribe();
+    let harness = harness().await;
+    let mut unregistrations = harness.watch.subscribe();
 
-    let doomed_tasks = TaskPool::new();
-    let doomed_client = BpaClient::new(served.url.clone(), doomed_tasks.clone()).unwrap();
-    let (doomed, mut doomed_events) = LifecycleApp::declining();
-    let handle = doomed_client
-        .register_application(Service::Ipn(9), doomed.clone())
+    let tasks = TaskPool::new();
+    let client = BpaClient::new(harness.url.clone(), tasks.clone()).unwrap();
+    let (application, mut events) = LifecycleApplication::with_mode(DeliveryMode::Decline);
+    let handle = client
+        .register_application(Service::Ipn(9), application.clone())
         .await
         .unwrap();
     let eid = handle.id().clone();
-    expect_registered(&mut doomed_events).await;
+    expect_registered(&mut events).await;
 
     let payload = Bytes::from_static(b"survives the connection");
-    doomed
+    application
         .sink()
         .send(
             eid.clone(),
@@ -319,55 +316,42 @@ async fn a_client_pool_shutdown_defers_a_declined_delivery() {
         )
         .await
         .unwrap();
-    loop {
-        match timeout(doomed_events.recv()).await {
-            Some(AppEvent::Delivered(_)) => break,
-            Some(_) => continue,
-            None => panic!("the delivery was never announced"),
-        }
-    }
+    expect_delivered(&mut events).await;
 
-    doomed_tasks.shutdown().await;
-    drop(doomed);
-    drop(doomed_client);
+    tasks.shutdown().await;
+    drop(application);
+    drop(client);
 
-    wait_unregistered(&mut unregistered).await;
-    let client = BpaClient::new(served.url, TaskPool::new()).unwrap();
-    let (fresh, mut fresh_events) = LifecycleApp::new();
-    let _fresh = client
-        .register_application(Service::Ipn(9), fresh.clone())
+    wait_unregistered(&mut unregistrations).await;
+    let successor_client = BpaClient::new(harness.url, TaskPool::new()).unwrap();
+    let (successor, mut successor_events) = LifecycleApplication::new();
+    let _successor_handle = successor_client
+        .register_application(Service::Ipn(9), successor.clone())
         .await
         .unwrap();
 
-    let collected = loop {
-        match timeout(fresh_events.recv()).await {
-            Some(AppEvent::Delivered(data)) => break data,
-            Some(_) => continue,
-            None => panic!("the parked bundle was never re-announced"),
-        }
-    };
-    assert_eq!(collected, payload);
+    assert_eq!(expect_delivered(&mut successor_events).await, payload);
 
-    served.bpa.shutdown().await;
+    harness.bpa.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn simultaneous_unregister_settles() {
-    let served = harness().await;
+    let harness = harness().await;
     let tasks = TaskPool::new();
-    let client = BpaClient::new(served.url.clone(), tasks.clone()).unwrap();
+    let client = BpaClient::new(harness.url.clone(), tasks.clone()).unwrap();
 
-    let (app, mut events) = LifecycleApp::new();
+    let (application, mut events) = LifecycleApplication::new();
     let _handle = client
-        .register_application(Service::Ipn(9), app.clone())
+        .register_application(Service::Ipn(9), application.clone())
         .await
         .unwrap();
     expect_registered(&mut events).await;
 
-    let bpa = served.bpa.clone();
+    let bpa = harness.bpa.clone();
     let client_side = {
-        let app = app.clone();
-        spawn(async move { app.sink().unregister().await })
+        let application = application.clone();
+        spawn(async move { application.sink().unregister().await })
     };
     let bpa_side = spawn(async move { bpa.shutdown().await });
 
@@ -379,7 +363,7 @@ async fn simultaneous_unregister_settles() {
 
     while let Ok(event) = events.try_recv() {
         assert!(
-            !matches!(event, AppEvent::Unregistered),
+            !matches!(event, ApplicationEvent::Unregistered),
             "unregistration must be observed exactly once"
         );
     }
@@ -387,13 +371,13 @@ async fn simultaneous_unregister_settles() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_the_sink_unregisters() {
-    let served = harness().await;
-    let mut unregistered = served.watch.subscribe();
-    let client = BpaClient::new(served.url.clone(), TaskPool::new()).unwrap();
+    let harness = harness().await;
+    let mut unregistrations = harness.watch.subscribe();
+    let client = BpaClient::new(harness.url.clone(), TaskPool::new()).unwrap();
 
-    let (app, mut events) = LifecycleApp::dropping_its_sink();
+    let (application, mut events) = LifecycleApplication::without_sink();
     let handle = client
-        .register_application(Service::Ipn(9), app.clone())
+        .register_application(Service::Ipn(9), application.clone())
         .await
         .unwrap();
     expect_registered(&mut events).await;
@@ -403,51 +387,51 @@ async fn dropping_the_sink_unregisters() {
         .await
         .expect("a dropped sink must end the session cleanly");
 
-    wait_unregistered(&mut unregistered).await;
-    let (successor, mut successor_events) = LifecycleApp::new();
-    let _successor = client
+    wait_unregistered(&mut unregistrations).await;
+    let (successor, mut successor_events) = LifecycleApplication::new();
+    let _successor_handle = client
         .register_application(Service::Ipn(9), successor.clone())
         .await
         .unwrap();
     expect_registered(&mut successor_events).await;
 
-    served.bpa.shutdown().await;
+    harness.bpa.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_registration_on_a_shut_down_client_is_refused() {
-    let served = harness().await;
+    let harness = harness().await;
     let tasks = TaskPool::new();
-    let client = BpaClient::new(served.url.clone(), tasks.clone()).unwrap();
+    let client = BpaClient::new(harness.url.clone(), tasks.clone()).unwrap();
     tasks.shutdown().await;
 
-    let (app, mut events) = LifecycleApp::new();
-    let result = timeout(client.register_application(Service::Ipn(9), app.clone())).await;
+    let (application, mut events) = LifecycleApplication::new();
+    let result = timeout(client.register_application(Service::Ipn(9), application.clone())).await;
 
     assert!(
-        matches!(result, Err(services::Error::Disconnected)),
+        matches!(result, Err(Error::Disconnected)),
         "a shut down client must refuse a registration"
     );
-    // The refusal came from the client's own shut-down pool, with nothing
-    // left running, so the channel is quiet rather than closed.
+    // `application` still holds the event sender, so the channel is empty
+    // rather than disconnected.
     assert!(
         matches!(events.try_recv(), Err(TryRecvError::Empty)),
         "a refused registration must not have registered the application"
     );
 
-    served.bpa.shutdown().await;
+    harness.bpa.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_shutdown_releases_the_registration() {
-    let served = harness().await;
-    let mut unregistered = served.watch.subscribe();
+    let harness = harness().await;
+    let mut unregistrations = harness.watch.subscribe();
     let tasks = TaskPool::new();
-    let client = BpaClient::new(served.url.clone(), tasks.clone()).unwrap();
+    let client = BpaClient::new(harness.url.clone(), tasks.clone()).unwrap();
 
-    let (app, mut events) = LifecycleApp::new();
+    let (application, mut events) = LifecycleApplication::new();
     let handle = client
-        .register_application(Service::Ipn(9), app.clone())
+        .register_application(Service::Ipn(9), application.clone())
         .await
         .unwrap();
     expect_registered(&mut events).await;
@@ -458,68 +442,65 @@ async fn a_client_shutdown_releases_the_registration() {
         .await
         .expect("a pool shutdown must end the session cleanly");
 
-    wait_unregistered(&mut unregistered).await;
-    let successor_client = BpaClient::new(served.url.clone(), TaskPool::new()).unwrap();
-    let (successor, mut successor_events) = LifecycleApp::new();
-    let _successor = successor_client
+    wait_unregistered(&mut unregistrations).await;
+    let successor_client = BpaClient::new(harness.url.clone(), TaskPool::new()).unwrap();
+    let (successor, mut successor_events) = LifecycleApplication::new();
+    let _successor_handle = successor_client
         .register_application(Service::Ipn(9), successor.clone())
         .await
         .unwrap();
     expect_registered(&mut successor_events).await;
 
-    served.bpa.shutdown().await;
+    harness.bpa.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_server_pool_shutdown_disconnects_the_client() {
-    let served = harness().await;
-    let client = BpaClient::new(served.url.clone(), TaskPool::new()).unwrap();
+    let harness = harness().await;
+    let client = BpaClient::new(harness.url.clone(), TaskPool::new()).unwrap();
 
-    let (app, mut events) = LifecycleApp::new();
+    let (application, mut events) = LifecycleApplication::new();
     let handle = client
-        .register_application(Service::Ipn(9), app.clone())
+        .register_application(Service::Ipn(9), application.clone())
         .await
         .unwrap();
     let eid = handle.id().clone();
     expect_registered(&mut events).await;
 
-    served.tasks.shutdown().await;
+    harness.tasks.shutdown().await;
     expect_unregistered(&mut events).await;
 
     assert!(
-        matches!(
-            timeout(handle.join()).await,
-            Err(services::Error::Disconnected)
-        ),
-        "a bridge teardown must read as a disconnection"
+        matches!(timeout(handle.join()).await, Err(Error::Disconnected)),
+        "a server pool shutdown must reach the caller as a disconnection"
     );
 
-    let result = app
+    let result = application
         .sink()
         .send(
             eid,
-            Bytes::from_static(b"into the void"),
+            Bytes::from_static(b"unsent"),
             Duration::from_secs(3600),
             None,
         )
         .await;
     assert!(
-        matches!(result, Err(services::Error::Disconnected)),
+        matches!(result, Err(Error::Disconnected)),
         "a dead session must fail the send as disconnected"
     );
 
-    served.bpa.shutdown().await;
+    harness.bpa.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transport_loss_surfaces_the_session_error() {
-    let served = harness().await;
-    let (proxy_address, proxy) = killable_proxy(served.address).await;
+    let harness = harness().await;
+    let (proxy_address, proxy) = killable_proxy(harness.address).await;
     let client = BpaClient::new(format!("http://{proxy_address}"), TaskPool::new()).unwrap();
 
-    let (app, mut events) = LifecycleApp::new();
+    let (application, mut events) = LifecycleApplication::new();
     let handle = client
-        .register_application(Service::Ipn(9), app.clone())
+        .register_application(Service::Ipn(9), application.clone())
         .await
         .unwrap();
     expect_registered(&mut events).await;
@@ -527,7 +508,7 @@ async fn a_transport_loss_surfaces_the_session_error() {
     proxy.abort();
     assert_ran_until_aborted(proxy).await;
 
-    let Err(services::Error::Internal(e)) = timeout(handle.join()).await else {
+    let Err(Error::Internal(e)) = timeout(handle.join()).await else {
         panic!("a killed transport must end the session with its own error");
     };
     let status = e
@@ -540,24 +521,25 @@ async fn a_transport_loss_surfaces_the_session_error() {
     );
     expect_unregistered(&mut events).await;
 
-    served.bpa.shutdown().await;
+    harness.bpa.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shutdown_ends_the_stream_a_delivery_is_blocked_on() {
-    let served = harness().await;
+async fn shutdown_ends_the_stream_a_delivery_is_pending_on() {
+    let harness = harness().await;
     let tasks = TaskPool::new();
-    let client = BpaClient::new(served.url.clone(), tasks.clone()).unwrap();
+    let client = BpaClient::new(harness.url.clone(), tasks.clone()).unwrap();
 
-    let (app, mut events) = LifecycleApp::stalling();
+    let (application, mut events) = LifecycleApplication::with_mode(DeliveryMode::Stall);
     let handle = client
-        .register_application(Service::Ipn(9), app.clone())
+        .register_application(Service::Ipn(9), application.clone())
         .await
         .unwrap();
     let eid = handle.id().clone();
     expect_registered(&mut events).await;
 
-    app.sink()
+    application
+        .sink()
         .send(
             eid,
             Bytes::from_static(b"never collected"),
@@ -566,30 +548,24 @@ async fn shutdown_ends_the_stream_a_delivery_is_blocked_on() {
         )
         .await
         .unwrap();
-
-    loop {
-        match timeout(events.recv()).await {
-            Some(AppEvent::Delivered(_)) => break,
-            Some(_) => continue,
-            None => panic!("the delivery was never announced"),
-        }
-    }
+    expect_delivered(&mut events).await;
 
     timeout(tasks.shutdown()).await;
     expect_unregistered(&mut events).await;
 
-    served.bpa.shutdown().await;
+    harness.bpa.shutdown().await;
 }
 
-#[ignore = "the BPA serialises deliveries per service, so a held-open collection blocks the next announcement: see docs/TODO.md"]
+#[ignore = "the BPA serialises deliveries per service, so the next announcement waits for a held-open collection: see docs/TODO.md"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deliveries_collect_concurrently() {
-    let served = harness().await;
-    let client = BpaClient::new(served.url.clone(), TaskPool::new()).unwrap();
+    let harness = harness().await;
+    let client = BpaClient::new(harness.url.clone(), TaskPool::new()).unwrap();
 
-    let (app, mut events) = LifecycleApp::rendezvousing(2);
+    let (application, mut events) =
+        LifecycleApplication::with_mode(DeliveryMode::Rendezvous(Arc::new(Barrier::new(2))));
     let handle = client
-        .register_application(Service::Ipn(9), app.clone())
+        .register_application(Service::Ipn(9), application.clone())
         .await
         .unwrap();
     let eid = handle.id().clone();
@@ -598,7 +574,8 @@ async fn deliveries_collect_concurrently() {
     let first = Bytes::from_static(b"first of the pair");
     let second = Bytes::from_static(b"second of the pair");
     for payload in [&first, &second] {
-        app.sink()
+        application
+            .sink()
             .send(
                 eid.clone(),
                 payload.clone(),
@@ -609,20 +586,16 @@ async fn deliveries_collect_concurrently() {
             .unwrap();
     }
 
-    let mut collected = Vec::new();
-    while collected.len() < 2 {
-        match timeout(events.recv()).await {
-            Some(AppEvent::Delivered(data)) => collected.push(data),
-            Some(_) => continue,
-            None => panic!("both deliveries must complete"),
-        }
-    }
-    collected.sort();
+    let mut payloads = vec![
+        expect_delivered(&mut events).await,
+        expect_delivered(&mut events).await,
+    ];
+    payloads.sort();
     let mut expected = vec![first, second];
     expected.sort();
-    assert_eq!(collected, expected);
+    assert_eq!(payloads, expected);
 
-    served.bpa.shutdown().await;
+    harness.bpa.shutdown().await;
 }
 
 struct StalledProducer;
@@ -636,23 +609,23 @@ impl Receiver<Segment> for StalledProducer {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dead_session_fails_a_send_from_a_stalled_producer() {
-    let served = harness().await;
-    let client = BpaClient::new(served.url.clone(), TaskPool::new()).unwrap();
+    let harness = harness().await;
+    let client = BpaClient::new(harness.url.clone(), TaskPool::new()).unwrap();
 
-    let (app, mut events) = LifecycleApp::new();
+    let (application, mut events) = LifecycleApplication::new();
     let handle = client
-        .register_application(Service::Ipn(9), app.clone())
+        .register_application(Service::Ipn(9), application.clone())
         .await
         .unwrap();
     let eid = handle.id().clone();
     expect_registered(&mut events).await;
 
-    served.tasks.shutdown().await;
+    harness.tasks.shutdown().await;
     expect_unregistered(&mut events).await;
 
-    // The declared length is never delivered: the session is dead before
-    // the first pull.
-    let result = timeout(app.sink().send_streamed(
+    // The session is dead before the first `recv`, so the declared 16 bytes
+    // are never read.
+    let result = timeout(application.sink().send_streamed(
         eid,
         16,
         &mut StalledProducer,
@@ -661,38 +634,38 @@ async fn a_dead_session_fails_a_send_from_a_stalled_producer() {
     ))
     .await;
     assert!(
-        matches!(result, Err(services::Error::Disconnected)),
+        matches!(result, Err(Error::Disconnected)),
         "a dead session must fail the send as disconnected"
     );
 
-    served.bpa.shutdown().await;
+    harness.bpa.shutdown().await;
 }
 
-// An application that holds the registration open inside `on_register`, so a
-// test can give up on a registration while the component is being registered.
-struct SlowApp {
-    started: Arc<Barrier>,
+// `on_register` waits at `start`, then at `release`. A test drops the
+// registration between the two waits.
+struct SlowApplication {
+    start: Arc<Barrier>,
     release: Arc<Barrier>,
-    events: mpsc::UnboundedSender<AppEvent>,
+    events: UnboundedSender<ApplicationEvent>,
 }
 
-impl SlowApp {
+impl SlowApplication {
     fn new() -> (
         Arc<Self>,
         Arc<Barrier>,
         Arc<Barrier>,
-        mpsc::UnboundedReceiver<AppEvent>,
+        UnboundedReceiver<ApplicationEvent>,
     ) {
-        let started = Arc::new(Barrier::new(2));
+        let start = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = unbounded_channel();
         (
             Arc::new(Self {
-                started: started.clone(),
+                start: start.clone(),
                 release: release.clone(),
                 events: tx,
             }),
-            started,
+            start,
             release,
             rx,
         )
@@ -700,20 +673,20 @@ impl SlowApp {
 }
 
 #[async_trait]
-impl services::Application for SlowApp {
-    async fn on_register(&self, _source: &Eid, _sink: Box<dyn services::ApplicationSink>) {
-        self.started.wait().await;
+impl Application for SlowApplication {
+    async fn on_register(&self, _source: &Eid, _sink: Box<dyn ApplicationSink>) {
+        self.start.wait().await;
         self.release.wait().await;
-        let _ = self.events.send(AppEvent::Registered);
+        let _ = self.events.send(ApplicationEvent::Registered);
     }
 
     async fn on_unregister(&self) {
-        let _ = self.events.send(AppEvent::Unregistered);
+        let _ = self.events.send(ApplicationEvent::Unregistered);
     }
 
     async fn on_deliver(
         &self,
-        _bundle_id: &BundleId,
+        _bundle_id: &Id,
         _expiry: OffsetDateTime,
         _ack_requested: bool,
         _adu_size: u64,
@@ -724,9 +697,9 @@ impl services::Application for SlowApp {
 
     async fn on_status_notify(
         &self,
-        _bundle_id: &BundleId,
+        _bundle_id: &Id,
         _from: &Eid,
-        _kind: services::StatusNotify,
+        _kind: StatusNotify,
         _reason: ReasonCode,
         _timestamp: Option<OffsetDateTime>,
     ) {
@@ -735,31 +708,32 @@ impl services::Application for SlowApp {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_registration_the_caller_gives_up_on_is_unregistered() {
-    let served = harness().await;
-    let mut unregistered = served.watch.subscribe();
-    let client = BpaClient::new(served.url.clone(), TaskPool::new()).unwrap();
+    let harness = harness().await;
+    let mut unregistrations = harness.watch.subscribe();
+    let client = BpaClient::new(harness.url.clone(), TaskPool::new()).unwrap();
 
-    let (app, started, release, mut events) = SlowApp::new();
+    let (application, start, release, mut events) = SlowApplication::new();
     {
-        let mut registering = pin!(client.register_application(Service::Ipn(9), app.clone()));
+        let mut registration =
+            pin!(client.register_application(Service::Ipn(9), application.clone()));
         tokio::select! {
-            _ = &mut registering => {
+            _ = &mut registration => {
                 panic!("a registration cannot finish while `on_register` is still running")
             }
-            _ = started.wait() => {}
+            _ = start.wait() => {}
         }
     }
     release.wait().await;
 
     expect_unregistered(&mut events).await;
-    wait_unregistered(&mut unregistered).await;
+    wait_unregistered(&mut unregistrations).await;
 
-    // The service id the abandoned registration held is free again.
-    let (successor, mut successor_events) = LifecycleApp::new();
-    let _successor = timeout(client.register_application(Service::Ipn(9), successor.clone()))
-        .await
-        .expect("an abandoned registration must leave its service id free");
+    let (successor, mut successor_events) = LifecycleApplication::new();
+    let _successor_handle =
+        timeout(client.register_application(Service::Ipn(9), successor.clone()))
+            .await
+            .expect("an abandoned registration must leave its service id free");
     expect_registered(&mut successor_events).await;
 
-    served.bpa.shutdown().await;
+    harness.bpa.shutdown().await;
 }
