@@ -335,7 +335,9 @@ impl From<u8> for SessionTermMessageFlags {
 
 impl From<SessionTermMessageFlags> for u8 {
     fn from(value: SessionTermMessageFlags) -> u8 {
-        let mut flags = value.reserved;
+        // Reserved bits are received information; a sender transmits them
+        // as 0 (RFC 9174 Section 6.1).
+        let mut flags = 0;
         if value.reply {
             flags |= 1;
         }
@@ -575,8 +577,11 @@ pub struct TransferAckMessage {
 
 impl TransferAckMessage {
     fn encode(self, dst: &mut BytesMut) -> Result<(), Error> {
+        // An XFER_ACK mirrors every flag of the segment it acknowledges,
+        // including those this entity cannot decode (RFC 9174 Section 5.2.3).
+        let reserved = self.message_flags.reserved;
         dst.put_u8(MessageType::XFER_ACK as u8);
-        dst.put_u8(self.message_flags.into());
+        dst.put_u8(u8::from(self.message_flags) | reserved);
         dst.put_u64(self.transfer_id);
         dst.put_u64(self.acknowledged_length);
         Ok(())
@@ -800,7 +805,9 @@ impl From<u8> for TransferSegmentMessageFlags {
 
 impl From<TransferSegmentMessageFlags> for u8 {
     fn from(value: TransferSegmentMessageFlags) -> u8 {
-        let mut flags = value.reserved;
+        // Reserved bits are received information; a sender transmits them
+        // as 0 (RFC 9174 Section 5.2.2).
+        let mut flags = 0;
         if value.end {
             flags |= 1;
         }
@@ -854,7 +861,9 @@ impl From<u8> for TransferSegmentExtensionFlags {
 
 impl From<TransferSegmentExtensionFlags> for u8 {
     fn from(value: TransferSegmentExtensionFlags) -> u8 {
-        let mut flags = value.reserved;
+        // Reserved bits are received information; a sender transmits them
+        // as 0 (RFC 9174 Section 5.2.5).
+        let mut flags = 0;
         if value.critical {
             flags |= 1;
         }
@@ -1306,6 +1315,44 @@ mod tests {
         assert_eq!(decoded.session_extensions[0].item_type, 0x00AB);
         assert_eq!(decoded.session_extensions[0].item_length, 0);
         assert!(decoded.session_extensions[0].item_value.is_empty());
+    }
+
+    // RFC 9174 Sections 4.8, 5.2.2, 5.2.5 and 6.1: reserved flag bits are
+    // kept on decode and sent as 0.
+    #[test]
+    fn flags_capture_reserved_bits_and_encode_them_as_zero() {
+        let flags = SessionInitExtensionFlags::from(0xFF);
+        assert!(flags.critical);
+        assert_eq!(flags.reserved, 0xFE);
+        assert_eq!(u8::from(flags), 0x01);
+
+        let flags = SessionTermMessageFlags::from(0xFF);
+        assert!(flags.reply);
+        assert_eq!(flags.reserved, 0xFE);
+        assert_eq!(u8::from(flags), 0x01);
+
+        let flags = TransferSegmentMessageFlags::from(0xFF);
+        assert!(flags.start);
+        assert!(flags.end);
+        assert_eq!(flags.reserved, 0xFC);
+        assert_eq!(u8::from(flags), 0x03);
+
+        let flags = TransferSegmentExtensionFlags::from(0xFF);
+        assert!(flags.critical);
+        assert_eq!(flags.reserved, 0xFE);
+        assert_eq!(u8::from(flags), 0x01);
+    }
+
+    // RFC 9174 Section 5.2.3: an XFER_ACK mirrors the segment's flags, the
+    // reserved bits included.
+    #[test]
+    fn xfer_ack_mirrors_every_segment_flag() {
+        let buf = encode_msg(Message::TransferAck(TransferAckMessage {
+            message_flags: TransferSegmentMessageFlags::from(0xFF),
+            transfer_id: 1,
+            acknowledged_length: 1,
+        }));
+        assert_eq!(buf[1], 0xFF);
     }
 
     // UT-TCP-05: Reason Codes.
