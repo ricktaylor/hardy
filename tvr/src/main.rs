@@ -5,7 +5,7 @@ use hardy_async::TaskPool;
 use hardy_bpa::bpa::BpaRegistration;
 use tracing::{error, info};
 
-use self::contact_plan::{Load, reload};
+use self::contact_plan::{load_at_startup, reload_on_change};
 
 mod config;
 mod contact_plan;
@@ -122,14 +122,7 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
 
     if let Some(contact_plan) = &config.contact_plan {
         let source = format!("file:{}", contact_plan.display());
-        reload(
-            contact_plan,
-            &source,
-            config.priority,
-            &scheduler_handle,
-            Load::Startup,
-        )
-        .await;
+        load_at_startup(contact_plan, &source, config.priority, &scheduler_handle).await;
         if let Some(watch_mode) = config.watch.into() {
             let plan = contact_plan.clone();
             let priority = config.priority;
@@ -148,7 +141,7 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
                     let source = source.clone();
                     let scheduler = scheduler.clone();
                     async move {
-                        reload(&plan, &source, priority, &scheduler, Load::Reload).await;
+                        reload_on_change(&plan, &source, priority, &scheduler).await;
                     }
                 })
                 .await;

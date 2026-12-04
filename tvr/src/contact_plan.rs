@@ -7,7 +7,11 @@ use thiserror::Error;
 use tokio::fs::read_to_string;
 use tracing::{debug, error, info, warn};
 
-use crate::{contacts::Contact, parser::parse_contacts, scheduler::SchedulerHandle};
+use crate::{
+    contacts::Contact,
+    parser::parse_contacts,
+    scheduler::{ReplaceResult, SchedulerHandle},
+};
 
 #[derive(Debug, Error)]
 pub enum LoadError {
@@ -29,16 +33,21 @@ pub enum LoadError {
     Parse { path: PathBuf, errors: String },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Load {
-    Startup,
-    Reload,
+#[derive(Debug, Error)]
+enum ReloadError {
+    /// The contact plan failed to load.
+    #[error(transparent)]
+    Load(#[from] LoadError),
+
+    /// The scheduler has stopped, so the plan was not applied.
+    #[error("the scheduler has stopped")]
+    SchedulerStopped,
 }
 
 /// Reads and parses a contact plan file.
 ///
 /// What a missing or bad file means is the caller's to decide.
-pub async fn load(path: &Path) -> Result<Vec<Contact>, LoadError> {
+async fn load(path: &Path) -> Result<Vec<Contact>, LoadError> {
     let input = read_to_string(path)
         .await
         .map_err(|error| match error.kind() {
@@ -54,50 +63,70 @@ pub async fn load(path: &Path) -> Result<Vec<Contact>, LoadError> {
     })
 }
 
-/// Brings the scheduler in line with the contact plan file.
-///
-/// A file that is missing, or cannot be read or parsed, leaves the current
-/// contacts in place. An empty file withdraws them.
-pub async fn reload(
+/// Loads the contact plan at startup, logging what it installed or why it
+/// installed nothing.
+pub async fn load_at_startup(
     path: &Path,
     source: &str,
     priority: u32,
     scheduler: &SchedulerHandle,
-    load: Load,
 ) {
     info!("Loading contact plan from '{}'", path.display());
-    let contacts = match (self::load(path).await, load) {
-        (Ok(contacts), _) => with_resolved_priority(contacts, priority),
-        (Err(e @ LoadError::NotFound(_)), Load::Startup) => {
-            warn!("No contacts installed: {e}");
-            return;
-        }
-        (Err(e), Load::Startup) => {
-            error!("No contacts installed: {e}");
-            return;
-        }
-        (Err(e), Load::Reload) => {
-            if matches!(e, LoadError::NotFound(_)) {
-                error!("Keeping the current contacts: {e}. Write an empty file to withdraw them");
-            } else {
-                error!("Keeping the current contacts: {e}");
-            }
-            metrics::counter!("tvr_file_reloads", "outcome" => "error").increment(1);
-            return;
-        }
-    };
-
-    let Some(result) = scheduler.replace_contacts(source, contacts, priority).await else {
-        debug!("Contact plan not applied: the scheduler has stopped");
-        return;
-    };
-    info!(
-        "Contact plan loaded: {} added, {} removed, {} unchanged",
-        result.added, result.removed, result.unchanged
-    );
-    if load == Load::Reload {
-        metrics::counter!("tvr_file_reloads", "outcome" => "success").increment(1);
+    match reload(path, source, priority, scheduler).await {
+        Ok(result) => info!(
+            "Contact plan loaded: {} added, {} removed, {} unchanged",
+            result.added, result.removed, result.unchanged
+        ),
+        Err(ReloadError::Load(e @ LoadError::NotFound(_))) => warn!("No contacts installed: {e}"),
+        Err(ReloadError::Load(e)) => error!("No contacts installed: {e}"),
+        Err(e @ ReloadError::SchedulerStopped) => debug!("Contact plan not applied: {e}"),
     }
+}
+
+/// Reloads the contact plan after its file changes, logging the outcome and
+/// counting it in `tvr_file_reloads`.
+pub async fn reload_on_change(
+    path: &Path,
+    source: &str,
+    priority: u32,
+    scheduler: &SchedulerHandle,
+) {
+    info!("Loading contact plan from '{}'", path.display());
+    match reload(path, source, priority, scheduler).await {
+        Ok(result) => {
+            info!(
+                "Contact plan loaded: {} added, {} removed, {} unchanged",
+                result.added, result.removed, result.unchanged
+            );
+            metrics::counter!("tvr_file_reloads", "outcome" => "success").increment(1);
+        }
+        Err(ReloadError::Load(e @ LoadError::NotFound(_))) => {
+            error!("Keeping the current contacts: {e}. Write an empty file to withdraw them");
+            metrics::counter!("tvr_file_reloads", "outcome" => "error").increment(1);
+        }
+        Err(ReloadError::Load(e)) => {
+            error!("Keeping the current contacts: {e}");
+            metrics::counter!("tvr_file_reloads", "outcome" => "error").increment(1);
+        }
+        Err(e @ ReloadError::SchedulerStopped) => debug!("Contact plan not applied: {e}"),
+    }
+}
+
+/// Brings the scheduler in line with the contact plan file.
+///
+/// A file that is missing, or cannot be read or parsed, leaves the current
+/// contacts in place and returns the error. An empty file withdraws them.
+async fn reload(
+    path: &Path,
+    source: &str,
+    priority: u32,
+    scheduler: &SchedulerHandle,
+) -> Result<ReplaceResult, ReloadError> {
+    let contacts = with_resolved_priority(load(path).await?, priority);
+    scheduler
+        .replace_contacts(source, contacts, priority)
+        .await
+        .ok_or(ReloadError::SchedulerStopped)
 }
 
 /// Resolves each contact's priority against the default as the plan is
@@ -122,7 +151,7 @@ mod tests {
     };
 
     use hardy_async::{TaskPool, async_trait};
-    use hardy_bpa::routing::{Result, RouteAction, RoutingSink};
+    use hardy_bpa::routing::{self, RouteAction, RoutingSink};
     use hardy_eid_patterns::EidPattern;
     use tempfile::{TempDir, tempdir};
 
@@ -153,7 +182,7 @@ mod tests {
             pattern: EidPattern,
             action: RouteAction,
             priority: u32,
-        ) -> Result<bool> {
+        ) -> routing::Result<bool> {
             self.calls
                 .lock()
                 .unwrap()
@@ -166,7 +195,7 @@ mod tests {
             pattern: &EidPattern,
             action: &RouteAction,
             priority: u32,
-        ) -> Result<bool> {
+        ) -> routing::Result<bool> {
             self.calls.lock().unwrap().push(Call::Remove(
                 pattern.clone(),
                 action.clone(),
@@ -222,16 +251,12 @@ mod tests {
 
         async fn installed() -> Self {
             let fixture = Self::with_plan(PLAN);
-            fixture.reload().await;
+            fixture.reload().await.unwrap();
             fixture
         }
 
-        async fn load(&self, load: Load) {
-            reload(&self.path, SOURCE, PRIORITY, &self.scheduler, load).await;
-        }
-
-        async fn reload(&self) {
-            self.load(Load::Reload).await;
+        async fn reload(&self) -> Result<ReplaceResult, ReloadError> {
+            reload(&self.path, SOURCE, PRIORITY, &self.scheduler).await
         }
 
         // The scheduler answers a replace only after every earlier command
@@ -244,7 +269,7 @@ mod tests {
 
         async fn restore(self) -> Vec<Call> {
             fs::write(&self.path, PLAN).unwrap();
-            self.reload().await;
+            self.reload().await.unwrap();
             self.finish().await
         }
     }
@@ -254,7 +279,10 @@ mod tests {
         let fixture = Fixture::installed().await;
 
         fs::write(&fixture.path, "ipn:2.*.* via Broken\n").unwrap();
-        fixture.reload().await;
+        assert!(matches!(
+            fixture.reload().await,
+            Err(ReloadError::Load(LoadError::Parse { .. }))
+        ));
 
         assert_eq!(fixture.restore().await, vec![add()]);
     }
@@ -265,7 +293,10 @@ mod tests {
 
         // Not UTF-8, so the read itself fails.
         fs::write(&fixture.path, [0xff, 0xfe]).unwrap();
-        fixture.reload().await;
+        assert!(matches!(
+            fixture.reload().await,
+            Err(ReloadError::Load(LoadError::Io { .. }))
+        ));
 
         assert_eq!(fixture.restore().await, vec![add()]);
     }
@@ -275,7 +306,10 @@ mod tests {
         let fixture = Fixture::installed().await;
 
         fs::remove_file(&fixture.path).unwrap();
-        fixture.reload().await;
+        assert!(matches!(
+            fixture.reload().await,
+            Err(ReloadError::Load(LoadError::NotFound(_)))
+        ));
 
         assert_eq!(fixture.restore().await, vec![add()]);
     }
@@ -285,7 +319,7 @@ mod tests {
         let fixture = Fixture::installed().await;
 
         fs::write(&fixture.path, "").unwrap();
-        fixture.reload().await;
+        fixture.reload().await.unwrap();
 
         assert_eq!(fixture.restore().await, vec![add(), remove(), add()]);
     }
@@ -299,7 +333,7 @@ mod tests {
             format!("ipn:2.*.* via ipn:2.1.0 priority {PRIORITY}\n"),
         )
         .unwrap();
-        fixture.reload().await;
+        fixture.reload().await.unwrap();
 
         assert_eq!(fixture.restore().await, vec![add()]);
     }
@@ -309,7 +343,10 @@ mod tests {
         let fixture = Fixture::with_plan("");
         fs::remove_file(&fixture.path).unwrap();
 
-        fixture.load(Load::Startup).await;
+        assert!(matches!(
+            fixture.reload().await,
+            Err(ReloadError::Load(LoadError::NotFound(_)))
+        ));
 
         assert_eq!(fixture.finish().await, vec![]);
     }
@@ -318,7 +355,10 @@ mod tests {
     async fn a_plan_that_fails_to_parse_at_startup_installs_nothing() {
         let fixture = Fixture::with_plan("ipn:2.*.* via Broken\n");
 
-        fixture.load(Load::Startup).await;
+        assert!(matches!(
+            fixture.reload().await,
+            Err(ReloadError::Load(LoadError::Parse { .. }))
+        ));
 
         assert_eq!(fixture.finish().await, vec![]);
     }

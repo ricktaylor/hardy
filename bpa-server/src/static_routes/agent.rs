@@ -1,4 +1,5 @@
 use std::{
+    fmt::{self, Display, Formatter},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -13,7 +14,7 @@ use hardy_bpv7::eid::NodeId;
 use hardy_eid_patterns::EidPattern;
 use tracing::{error, info, warn};
 
-use super::loader::{self, LoadError};
+use super::loader::{LoadError, load_routes};
 
 const DEFAULT_PRIORITY: u32 = 100;
 
@@ -72,7 +73,13 @@ impl StaticRoutesAgent {
                 let routes = routes.clone();
                 async move {
                     info!("Reloading static routes from '{}'", routes_file.display());
-                    reload_routes(&routes_file, priority, &*sink, &routes, Load::Reload).await;
+                    match reload_routes(&routes_file, priority, &*sink, &routes).await {
+                        Ok(changes) => info!("Static routes loaded: {changes}"),
+                        Err(e @ LoadError::NotFound(_)) => error!(
+                            "Keeping the installed static routes: {e}. Write an empty file to withdraw them"
+                        ),
+                        Err(e) => error!("Keeping the installed static routes: {e}"),
+                    }
                 }
             })
             .await;
@@ -80,26 +87,35 @@ impl StaticRoutesAgent {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Load {
-    Startup,
-    Reload,
+/// The changes a load made to the installed routes.
+#[derive(Debug, PartialEq, Eq)]
+struct Changes {
+    added: usize,
+    removed: usize,
+    unchanged: usize,
+}
+
+impl Display for Changes {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} added, {} removed, {} unchanged",
+            self.added, self.removed, self.unchanged
+        )
+    }
 }
 
 /// Brings the installed routes in line with the file.
 ///
 /// A file that is missing, or cannot be read or parsed, leaves the installed
-/// routes as they are. An empty file withdraws them.
+/// routes as they are and returns the error. An empty file withdraws them.
 async fn reload_routes(
     routes_file: &Path,
     priority: u32,
     sink: &dyn RoutingSink,
     routes: &Mutex<Vec<StaticRoute>>,
-    load: Load,
-) {
-    let Some(new_routes) = load_routes(routes_file, priority, load).await else {
-        return;
-    };
+) -> Result<Changes, LoadError> {
+    let new_routes = load_routes(routes_file, priority).await?;
 
     let (to_remove, to_add, len) = {
         let routes = routes.lock().unwrap();
@@ -123,40 +139,16 @@ async fn reload_routes(
 
     let removals = withdraw_routes(sink, &to_remove).await;
     let additions = install_routes(sink, to_add).await;
-    info!(
-        "Static routes loaded: {} added, {} removed, {} unchanged",
-        additions.len(),
-        removals.len(),
-        len - to_remove.len()
-    );
+    let changes = Changes {
+        added: additions.len(),
+        removed: removals.len(),
+        unchanged: len - to_remove.len(),
+    };
 
     let mut routes = routes.lock().unwrap();
     routes.retain(|r| !removals.contains(r));
     routes.extend(additions);
-}
-
-async fn load_routes(routes_file: &Path, priority: u32, load: Load) -> Option<Vec<StaticRoute>> {
-    match (loader::load_routes(routes_file, priority).await, load) {
-        (Ok(routes), _) => Some(routes),
-        (Err(e @ LoadError::NotFound(_)), Load::Startup) => {
-            warn!("No static routes installed: {e}");
-            None
-        }
-        (Err(e @ LoadError::NotFound(_)), Load::Reload) => {
-            error!(
-                "Keeping the installed static routes: {e}. Write an empty file to withdraw them"
-            );
-            None
-        }
-        (Err(e), Load::Startup) => {
-            error!("No static routes installed: {e}");
-            None
-        }
-        (Err(e), Load::Reload) => {
-            error!("Keeping the installed static routes: {e}");
-            None
-        }
-    }
+    Ok(changes)
 }
 
 /// Returns the routes the RIB withdrew.
@@ -206,14 +198,11 @@ impl RoutingAgent for StaticRoutesAgent {
             self.routes_file.display()
         );
 
-        reload_routes(
-            &self.routes_file,
-            self.priority,
-            &**sink,
-            &self.routes,
-            Load::Startup,
-        )
-        .await;
+        match reload_routes(&self.routes_file, self.priority, &**sink, &self.routes).await {
+            Ok(changes) => info!("Static routes loaded: {changes}"),
+            Err(e @ LoadError::NotFound(_)) => warn!("No static routes installed: {e}"),
+            Err(e) => error!("No static routes installed: {e}"),
+        }
 
         if let Some(mode) = self.watch {
             self.start_watcher(mode);
@@ -232,7 +221,7 @@ mod tests {
         sync::atomic::{AtomicBool, Ordering},
     };
 
-    use hardy_bpa::routing::{Error, Result};
+    use hardy_bpa::routing;
     use tempfile::{TempDir, tempdir};
 
     use super::*;
@@ -264,13 +253,13 @@ mod tests {
             pattern: EidPattern,
             action: RouteAction,
             priority: u32,
-        ) -> Result<bool> {
+        ) -> routing::Result<bool> {
             self.calls
                 .lock()
                 .unwrap()
                 .push(Call::Add(pattern, action, priority));
             if self.refuse_adds.load(Ordering::Relaxed) {
-                return Err(Error::Disconnected);
+                return Err(routing::Error::Disconnected);
             }
             Ok(true)
         }
@@ -280,14 +269,14 @@ mod tests {
             pattern: &EidPattern,
             action: &RouteAction,
             priority: u32,
-        ) -> Result<bool> {
+        ) -> routing::Result<bool> {
             self.calls.lock().unwrap().push(Call::Remove(
                 pattern.clone(),
                 action.clone(),
                 priority,
             ));
             if self.refuse_removes.load(Ordering::Relaxed) {
-                return Err(Error::Disconnected);
+                return Err(routing::Error::Disconnected);
             }
             Ok(true)
         }
@@ -335,16 +324,12 @@ mod tests {
 
         async fn installed() -> Self {
             let fixture = Self::with_file(ROUTES);
-            fixture.reload().await;
+            fixture.reload().await.unwrap();
             fixture
         }
 
-        async fn load(&self, load: Load) {
-            reload_routes(&self.path, PRIORITY, &self.sink, &self.routes, load).await;
-        }
-
-        async fn reload(&self) {
-            self.load(Load::Reload).await;
+        async fn reload(&self) -> Result<Changes, LoadError> {
+            reload_routes(&self.path, PRIORITY, &self.sink, &self.routes).await
         }
 
         fn calls(&self) -> Vec<Call> {
@@ -355,7 +340,7 @@ mod tests {
         // installed is not added again.
         async fn restore(self) -> Vec<Call> {
             fs::write(&self.path, ROUTES).unwrap();
-            self.reload().await;
+            self.reload().await.unwrap();
             self.calls()
         }
     }
@@ -365,7 +350,10 @@ mod tests {
         let fixture = Fixture::installed().await;
 
         fs::write(&fixture.path, "ipn:2.*.* via Broken\n").unwrap();
-        fixture.reload().await;
+        assert!(matches!(
+            fixture.reload().await,
+            Err(LoadError::Parse { .. })
+        ));
 
         assert_eq!(fixture.restore().await, vec![add()]);
     }
@@ -376,7 +364,7 @@ mod tests {
 
         // Not UTF-8, so the read itself fails.
         fs::write(&fixture.path, [0xff, 0xfe]).unwrap();
-        fixture.reload().await;
+        assert!(matches!(fixture.reload().await, Err(LoadError::Io { .. })));
 
         assert_eq!(fixture.restore().await, vec![add()]);
     }
@@ -386,7 +374,10 @@ mod tests {
         let fixture = Fixture::installed().await;
 
         fs::remove_file(&fixture.path).unwrap();
-        fixture.reload().await;
+        assert!(matches!(
+            fixture.reload().await,
+            Err(LoadError::NotFound(_))
+        ));
 
         assert_eq!(fixture.restore().await, vec![add()]);
     }
@@ -396,7 +387,14 @@ mod tests {
         let fixture = Fixture::installed().await;
 
         fs::write(&fixture.path, "").unwrap();
-        fixture.reload().await;
+        assert_eq!(
+            fixture.reload().await.unwrap(),
+            Changes {
+                added: 0,
+                removed: 1,
+                unchanged: 0
+            }
+        );
 
         assert_eq!(fixture.restore().await, vec![add(), remove(), add()]);
     }
@@ -406,7 +404,10 @@ mod tests {
         let fixture = Fixture::with_file("");
         fs::remove_file(&fixture.path).unwrap();
 
-        fixture.load(Load::Startup).await;
+        assert!(matches!(
+            fixture.reload().await,
+            Err(LoadError::NotFound(_))
+        ));
 
         assert_eq!(fixture.calls(), vec![]);
         assert!(fixture.routes.into_inner().unwrap().is_empty());
@@ -416,7 +417,10 @@ mod tests {
     async fn a_routes_file_that_fails_to_parse_at_startup_installs_nothing() {
         let fixture = Fixture::with_file("ipn:2.*.* via Broken\n");
 
-        fixture.load(Load::Startup).await;
+        assert!(matches!(
+            fixture.reload().await,
+            Err(LoadError::Parse { .. })
+        ));
 
         assert_eq!(fixture.calls(), vec![]);
         assert!(fixture.routes.into_inner().unwrap().is_empty());
@@ -431,7 +435,14 @@ mod tests {
             format!("ipn:2.*.* via ipn:2.1.0 priority {PRIORITY}\n"),
         )
         .unwrap();
-        fixture.reload().await;
+        assert_eq!(
+            fixture.reload().await.unwrap(),
+            Changes {
+                added: 0,
+                removed: 0,
+                unchanged: 1
+            }
+        );
 
         assert_eq!(fixture.restore().await, vec![add()]);
     }
@@ -440,7 +451,7 @@ mod tests {
     async fn a_route_with_its_own_priority_is_installed_at_it() {
         let fixture = Fixture::with_file("ipn:2.*.* via ipn:2.1.0 priority 3\n");
 
-        fixture.load(Load::Startup).await;
+        fixture.reload().await.unwrap();
 
         assert_eq!(fixture.calls(), vec![add_at(3)]);
     }
@@ -449,10 +460,10 @@ mod tests {
     async fn a_rejected_route_is_tried_again_at_the_next_reload() {
         let fixture = Fixture::with_file(ROUTES);
         fixture.sink.refuse_adds.store(true, Ordering::Relaxed);
-        fixture.reload().await;
+        fixture.reload().await.unwrap();
         fixture.sink.refuse_adds.store(false, Ordering::Relaxed);
 
-        fixture.reload().await;
+        fixture.reload().await.unwrap();
 
         assert_eq!(fixture.calls(), vec![add(), add()]);
     }
@@ -462,10 +473,10 @@ mod tests {
         let fixture = Fixture::installed().await;
         fs::write(&fixture.path, "").unwrap();
         fixture.sink.refuse_removes.store(true, Ordering::Relaxed);
-        fixture.reload().await;
+        fixture.reload().await.unwrap();
         fixture.sink.refuse_removes.store(false, Ordering::Relaxed);
 
-        fixture.reload().await;
+        fixture.reload().await.unwrap();
 
         assert_eq!(fixture.calls(), vec![add(), remove(), remove()]);
     }
