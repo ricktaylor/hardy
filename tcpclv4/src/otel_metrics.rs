@@ -35,6 +35,11 @@ pub fn init() {
         "Complete bundles received from peers"
     );
     metrics::describe_counter!(
+        "tcpclv4.transfers.dispatch_refused",
+        Unit::Count,
+        "Complete bundles received from peers that the BPA refused"
+    );
+    metrics::describe_counter!(
         "tcpclv4.transfers.refused",
         Unit::Count,
         "Transfers refused by peer (by reason)"
