@@ -28,16 +28,10 @@ use hardy_bpv7::{
     status_report::{AdministrativeRecord, BundleStatusReport, ReasonCode},
 };
 
-// ---------------------------------------------------------------------------
-
 enum Event {
     /// The capture service pulled a report bundle to completion.
     Streamed { segments: Vec<Segment> },
 }
-
-// ---------------------------------------------------------------------------
-// Mock service: captures status reports addressed to it
-// ---------------------------------------------------------------------------
 
 struct CaptureService {
     sink: hardy_async::sync::spin::Once<Box<dyn services::ServiceSink>>,
@@ -97,10 +91,6 @@ impl services::Service for CaptureService {
     ) {
     }
 }
-
-// ---------------------------------------------------------------------------
-// Mock CLAs
-// ---------------------------------------------------------------------------
 
 /// Buffers the transfer, answers `Accepted`, and reports nothing: the
 /// transfer stays owned by the CLA until the test injects the outcome via
@@ -188,10 +178,6 @@ impl cla::Cla for IngressCla {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
 async fn recv_event(rx: &flume::Receiver<Event>, secs: u64) -> Event {
     // Event-driven wait; the timeout only bounds a regression.
     tokio::time::timeout(tokio::time::Duration::from_secs(secs), rx.recv_async())
@@ -218,17 +204,17 @@ fn decode_report(segments: &[Segment]) -> BundleStatusReport {
     status
 }
 
-/// Shared rig for the mid-transfer expiry tests: node ipn:0.1 with report
-/// capture at ipn:0.1.9; bundle A (ipn:0.2.1 → ipn:0.3.1, 2 s lifetime,
-/// deletion report requested) is forwarded to an [`AcceptingCla`] that owns
-/// the transfer across the bundle's expiry. A companion bundle B
-/// (ipn:0.2.2 → ipn:0.1.6, same lifetime, created after A) has no service,
-/// so it parks as WaitingForService at dispatch and is reaped normally: B's
-/// LifetimeExpired deletion report is the deterministic signal that the
-/// reaper's expiry pass has run past A's (earlier) expiry — and popped A's
-/// watch entry — while A's transfer was verifiably still open. Had the
-/// reaper wrongly reaped mid-transfer A, A expires first, so A's report
-/// would arrive *before* B's and fail the first source assertion.
+// Shared rig for the mid-transfer expiry tests: node ipn:0.1 with report
+// capture at ipn:0.1.9; bundle A (ipn:0.2.1 → ipn:0.3.1, 2 s lifetime,
+// forwarding and deletion reports requested) is forwarded to an
+// [`AcceptingCla`] that owns the transfer across the bundle's expiry. A
+// companion bundle B (ipn:0.2.2 → ipn:0.1.6, same lifetime, created after A)
+// has no service, so it parks as WaitingForService at dispatch and is reaped
+// normally: B's LifetimeExpired deletion report is the deterministic signal
+// that the reaper's expiry pass has run past A's (earlier) expiry — and popped
+// A's watch entry — while A's transfer was verifiably still open. Had the
+// reaper wrongly reaped mid-transfer A, A expires first, so A's report would
+// arrive *before* B's and fail the first source assertion.
 async fn expiry_mid_transfer_rig() -> (
     Bpa,
     Arc<MetadataMemStorage>,
@@ -296,6 +282,7 @@ async fn expiry_mid_transfer_rig() -> (
     let (bundle_a, data) = Builder::new("ipn:0.2.1".parse().unwrap(), "ipn:0.3.1".parse().unwrap())
         .with_report_to("ipn:0.1.9".parse().unwrap())
         .with_flags(Flags {
+            forward_report_requested: true,
             delete_report_requested: true,
             ..Default::default()
         })
@@ -326,8 +313,8 @@ async fn expiry_mid_transfer_rig() -> (
     .expect("Accepting CLA gone");
     assert_eq!(accepted_id, a_id);
 
-    // Now create companion B: local destination, no registered service — it
-    // parks as WaitingForService straight from dispatch.
+    // Companion B: local destination, no registered service, so it parks as
+    // WaitingForService straight from dispatch.
     let (_, data) = Builder::new("ipn:0.2.2".parse().unwrap(), "ipn:0.1.6".parse().unwrap())
         .with_report_to("ipn:0.1.9".parse().unwrap())
         .with_flags(Flags {
@@ -392,10 +379,10 @@ async fn assert_fully_resolved(
     );
 }
 
-/// A bundle that expires while a CLA owns its transfer is resolved exactly
-/// once — by the outcome. A completed transfer really was forwarded, so the
-/// resolution reports the local deletion as a completed hand-off
-/// (NoAdditionalInformation) — never LifetimeExpired.
+// A bundle that expires while a CLA owns its transfer is resolved exactly once
+// — by the outcome. A completed transfer really was forwarded, so the
+// resolution reports it forwarded, with no deletion asserted: the bundle is
+// discarded (RFC 9171 §5.11), not deleted (§5.10) — and never as expired.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expiry_mid_transfer_resolves_once() {
     let (bpa, metadata_store, reports_rx, cla, a_id) = expiry_mid_transfer_rig().await;
@@ -410,7 +397,14 @@ async fn expiry_mid_transfer_resolves_once() {
     let Event::Streamed { segments } = recv_event(&reports_rx, 10).await;
     let status = decode_report(&segments);
     assert_eq!(status.bundle_id.source, "ipn:0.2.1".parse::<Eid>().unwrap());
-    assert!(status.deleted.is_some(), "expected a deletion assertion");
+    assert!(
+        status.forwarded.is_some(),
+        "expected a forwarding assertion"
+    );
+    assert!(
+        status.deleted.is_none(),
+        "a completed transfer is discarded, not deleted"
+    );
     assert_eq!(
         status.reason,
         ReasonCode::NoAdditionalInformation,

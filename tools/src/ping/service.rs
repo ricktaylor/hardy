@@ -89,32 +89,33 @@ struct PathHop {
 
 // A hop on the return (Pong) path of one echo response bundle. The client never
 // sent the response, so there is no send time to measure against — the absolute
-// report time is kept and rendered relative to the first report for that bundle.
+// report time is kept and rendered relative to the first report for that
+// bundle.
 struct ReturnHop {
     node: Eid,
     kind: StatusNotify,
     report_time: time::OffsetDateTime,
 }
 
-// Shared mutable state protected by a single mutex.
 struct SharedState {
     sent_bundles: HashMap<Id, SentBundle>,
-    // Sequence number -> (send time, the payload bytes we sent). The send time
+    // Sequence number -> (send time, the payload bytes sent). The send time
     // drives the RTT calculation; the payload bytes are compared against the
     // reflected payload for round-trip integrity.
     expected_responses: HashMap<u32, (time::OffsetDateTime, Box<[u8]>)>,
     stats: Statistics,
-    // Outbound (Ping) path hops, keyed by sequence number.
     path_hops: HashMap<u32, Vec<PathHop>>,
     // Sequence numbers that received a reply (to filter the "lost" display).
     replied: HashSet<u32>,
-    // Sequence numbers already counted towards count-based termination. A single
-    // ping generates several status reports (delivery is always followed by a
-    // deletion, on both legs), so this guards each ping to exactly one permit.
+    // Sequence numbers already counted towards count-based termination. A
+    // single ping can generate several status reports (reception, forwarding
+    // and delivery per hop, and a deletion where a hop drops it), so this
+    // guards each ping to exactly one permit.
     resolved: HashSet<u32>,
     // Return (Pong) journeys, keyed by the echo response bundle-id (echo source
     // + creation timestamp). A status report carries no echoed sequence number,
-    // so return-leg reports can only be grouped per response bundle, not per ping.
+    // so return-leg reports can only be grouped per response bundle, not per
+    // ping.
     return_journeys: HashMap<Id, Vec<ReturnHop>>,
 }
 
@@ -151,7 +152,6 @@ impl Service {
         }
     }
 
-    // Remove entries older than bundle lifetime to prevent unbounded memory growth.
     fn cleanup_expired(&self, now: time::OffsetDateTime) {
         let cutoff = now - self.lifetime;
         let mut expired = Vec::new();
@@ -182,7 +182,6 @@ impl Service {
         }
     }
 
-    // Print and clear the discovered outbound (Ping) path for a sequence number.
     fn print_path(&self, seqno: u32) {
         let hops = self
             .state
@@ -206,7 +205,6 @@ impl Service {
             }
         }
 
-        // Sort nodes by their earliest status time.
         nodes.sort_by_key(|(_, node_hops)| node_hops.iter().map(|h| h.elapsed).min());
 
         let segments: Vec<String> = nodes
@@ -224,7 +222,6 @@ impl Service {
         println!("  path: {}", segments.join(" -> "));
     }
 
-    // Get a copy of the current statistics.
     pub fn statistics(&self) -> Statistics {
         self.state
             .lock()
@@ -233,8 +230,6 @@ impl Service {
             .clone()
     }
 
-    // Print summary statistics in IP ping format.
-    //
     // Takes the snapshot the caller also derives the exit code from, so that a
     // response arriving mid-teardown cannot make the two disagree.
     pub fn print_summary(&self, stats: &Statistics) {
@@ -306,9 +301,9 @@ impl Service {
         }
 
         // Return (Pong) journeys: status reports about the echo's response
-        // bundles. No sequence number is recoverable, so each response bundle is
-        // listed in the order first observed, with times relative to its first
-        // report.
+        // bundles. No sequence number is recoverable, so each response bundle
+        // is listed in the order first observed, with times relative to its
+        // first report.
         if !state.return_journeys.is_empty() {
             println!();
             println!("Return journeys (from {}):", self.destination);
@@ -347,7 +342,6 @@ impl Service {
             eprintln!("Sending ping {seq_no}...");
         }
 
-        // Get sink first (may block on OnceLock initialization)
         let sink = self.sink.wait();
 
         // Record send time immediately before the actual send for accurate RTT
@@ -373,7 +367,6 @@ impl Service {
             state.stats.sent += 1;
         }
 
-        // Periodically clean up expired entries to bound memory usage
         self.cleanup_expired(send_time);
 
         Ok(())
@@ -392,12 +385,11 @@ impl Service {
         }
     }
 
-    // Mark a ping resolved for count-based termination, releasing its single
-    // permit the first time. A ping is resolved by its reply, a payload
-    // mismatch, or an outbound-leg deletion; every subsequent status report for
-    // the same sequence number (notably the deletion that always follows local
-    // delivery) is a no-op. Does nothing outside count mode, where the set is
-    // bounded by the ping count.
+    // A ping resolves once for count-based termination: its reply, a payload
+    // mismatch, or an outbound-leg deletion releases its single permit, and
+    // every later status report for the same sequence number is a no-op.
+    // Outside count mode this does nothing, so the set is bounded by the ping
+    // count.
     fn resolve(&self, seqno: u32) {
         let Some(semaphore) = &self.semaphore else {
             return;
@@ -413,14 +405,12 @@ impl Service {
         }
     }
 
-    // Whether a status report was sourced by this client's own node.
     fn is_local_report(&self, report_source: &Eid) -> bool {
         report_source
             .to_node_id()
             .is_ok_and(|node| node == self.local_node)
     }
 
-    // Handle an incoming status report (administrative record).
     fn handle_status_report(&self, payload_data: &[u8], report_source: &Eid) {
         use hardy_bpv7::status_report::ReasonCode;
 
@@ -431,10 +421,11 @@ impl Service {
 
         // A status report identifies its subject only by bundle-id (source +
         // creation timestamp) — there is no echoed sequence number. Classify by
-        // subject: a forward-leg ("Ping") report is about one of our own request
-        // bundles (known id -> seqno); a return-leg ("Pong") report is about an
-        // echo response bundle (source == the echo endpoint) and cannot be tied
-        // to a sequence number, so it is grouped per response bundle-id.
+        // subject: a forward-leg ("Ping") report is about one of this client's
+        // request bundles (known id -> seqno); a return-leg ("Pong") report is
+        // about an echo response bundle (source == the echo endpoint) and
+        // cannot be tied to a sequence number, so it is grouped per response
+        // bundle-id.
         enum Leg {
             Forward {
                 seqno: u32,
@@ -488,7 +479,6 @@ impl Service {
                     if !self.quiet {
                         println!("Ping {seqno} {}{location}{reason}{after}", verb(kind));
                     }
-                    // Track non-local hops for the per-seqno outbound path.
                     if let Some(elapsed) = elapsed
                         && !self.is_local_report(report_source)
                     {
@@ -504,18 +494,18 @@ impl Service {
                                 kind,
                             });
                     }
-                    // A deletion on the outbound leg ends this ping: it either
-                    // never reached the echo, or was delivered and cleaned up.
-                    // Either way no further reply is expected for this seqno.
+                    // A deletion on the outbound leg ends this ping: a hop
+                    // dropped it before the echo, so no reply is expected for
+                    // this seqno.
                     if matches!(kind, StatusNotify::Deleted) {
                         self.resolve(*seqno);
                     }
                 }
                 Leg::Return => {
-                    // Return-leg reports carry no echoed sequence number, so they
-                    // never resolve a ping for count-based termination; the
-                    // outbound leg always does that. They are recorded only for
-                    // the return-journey display.
+                    // Return-leg reports carry no echoed sequence number, so
+                    // they never resolve a ping for count-based termination;
+                    // the outbound leg always does that. They are recorded only
+                    // for the return-journey display.
                     if !self.quiet {
                         println!(
                             "Pong (from {}) {}{location}{reason}",
@@ -553,7 +543,6 @@ fn same_endpoint(a: &Eid, b: &Eid) -> bool {
         }
 }
 
-// Short label for a status kind, used in path displays.
 fn abbrev(kind: StatusNotify) -> &'static str {
     match kind {
         StatusNotify::Received => "rcv",
@@ -563,7 +552,6 @@ fn abbrev(kind: StatusNotify) -> &'static str {
     }
 }
 
-// Verb for a status kind, used in per-report lines.
 fn verb(kind: StatusNotify) -> &'static str {
     match kind {
         StatusNotify::Received => "received",
@@ -576,13 +564,10 @@ fn verb(kind: StatusNotify) -> &'static str {
 #[async_trait]
 impl hardy_bpa::services::Service for Service {
     async fn on_register(&self, _endpoint: &Eid, sink: Box<dyn hardy_bpa::services::ServiceSink>) {
-        // Ensure single initialization
         self.sink.get_or_init(|| sink);
     }
 
-    async fn on_unregister(&self) {
-        // Nothing to do
-    }
+    async fn on_unregister(&self) {}
 
     // INTERIM BUFFERING: the ping client parses the whole response bundle
     // with a whole-buffer codec, so it assembles the stream in memory via
@@ -601,7 +586,6 @@ impl hardy_bpa::services::Service for Service {
         // Record receive time immediately for accurate RTT
         let receive_time = time::OffsetDateTime::now_utc();
 
-        // Parse the bundle structurally (the client does not use BPSec).
         let Parsed { data, bundle, .. } = match parse(data) {
             Ok(b) => b,
             Err(e) => {
@@ -610,7 +594,6 @@ impl hardy_bpa::services::Service for Service {
             }
         };
 
-        // Extract the payload block contents.
         let Some(payload_data) = bundle.blocks.get(&1).and_then(|b| b.payload(&data)) else {
             eprintln!("Bundle has no payload");
             return Ok(());
@@ -623,7 +606,6 @@ impl hardy_bpa::services::Service for Service {
             return Ok(());
         }
 
-        // A ping response must be sourced by the echo endpoint we pinged.
         if !same_endpoint(&bundle.primary.id.source, &self.destination) {
             eprintln!(
                 "Ignoring bundle from unexpected source EID '{}'",
@@ -632,7 +614,6 @@ impl hardy_bpa::services::Service for Service {
             return Ok(());
         }
 
-        // Parse our sequence number out of the reflected payload.
         let payload = match payload::Payload::parse(payload_data) {
             Ok(p) => p,
             Err(e) => {
@@ -641,8 +622,6 @@ impl hardy_bpa::services::Service for Service {
             }
         };
 
-        // Look up the request we sent for this sequence number: the send time
-        // (for RTT) and the payload we sent (for the integrity check).
         let expected = self
             .state
             .lock()
@@ -658,7 +637,7 @@ impl hardy_bpa::services::Service for Service {
         };
 
         // Integrity: the echo reflects the payload byte-for-byte, so the
-        // returned payload must equal what we sent. No BPSec required, and this
+        // returned payload must equal the one sent. No BPSec required, and this
         // works against any conformant echo.
         if payload_data != sent_payload.as_ref() {
             eprintln!(
@@ -674,8 +653,8 @@ impl hardy_bpa::services::Service for Service {
             return Ok(());
         }
 
-        // Calculate RTT using LOCAL timestamps (not payload timestamps) to avoid
-        // clock synchronization issues between nodes.
+        // Calculate RTT using LOCAL timestamps (not payload timestamps) to
+        // avoid clock synchronization issues between nodes.
         if let Ok(rtt) = (receive_time - sent_time).try_into() {
             {
                 let mut state = self.state.lock().trace_expect("Failed to lock state mutex");
@@ -699,7 +678,6 @@ impl hardy_bpa::services::Service for Service {
             );
         }
 
-        // This ping is resolved; release its permit for count-based termination.
         self.resolve(payload.seqno);
         Ok(())
     }
@@ -742,7 +720,6 @@ mod tests {
         assert_eq!(stats.stddev_rtt(), Some(Duration::from_micros(1632)));
     }
 
-    // Identical samples have zero spread.
     #[test]
     fn test_statistics_identical_samples() {
         let mut stats = Statistics::default();
@@ -756,7 +733,6 @@ mod tests {
         assert_eq!(stats.stddev_rtt(), Some(Duration::ZERO));
     }
 
-    // A single sample has an average but no defined deviation.
     #[test]
     fn test_statistics_single_sample() {
         let mut stats = Statistics::default();
@@ -766,7 +742,6 @@ mod tests {
         assert_eq!(stats.stddev_rtt(), None);
     }
 
-    // No samples: no averages, and 0% loss when nothing was sent.
     #[test]
     fn test_statistics_empty() {
         let stats = Statistics::default();
@@ -815,22 +790,17 @@ mod tests {
     // that differs is a different endpoint.
     #[test]
     fn test_same_endpoint() {
-        // 2-element vs 3-element encodings of ipn:0.1.2 collapse, both ways.
         assert!(same_endpoint(&legacy_ipn(1, 2), &eid("ipn:0.1.2")));
         assert!(same_endpoint(&eid("ipn:0.1.2"), &legacy_ipn(1, 2)));
 
-        // Structural equality still matches.
         assert!(same_endpoint(&eid("ipn:1.2"), &eid("ipn:0.1.2")));
         assert!(same_endpoint(&Eid::Null, &Eid::Null));
 
-        // Different service or node numbers do not match.
         assert!(!same_endpoint(&legacy_ipn(1, 2), &eid("ipn:1.3")));
         assert!(!same_endpoint(&legacy_ipn(1, 2), &eid("ipn:2.2")));
 
-        // dtn endpoints differing only in demux do not match.
         assert!(!same_endpoint(&eid("dtn://node/a"), &eid("dtn://node/b")));
 
-        // Different schemes do not match.
         assert!(!same_endpoint(&eid("dtn://node/a"), &eid("ipn:1.2")));
 
         // The null endpoint has no node-id (the to_node_id Err arm).

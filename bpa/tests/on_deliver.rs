@@ -27,7 +27,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-// ---------------------------------------------------------------------------
 
 enum Event {
     /// The buffering service assembled the whole bundle.
@@ -41,10 +40,6 @@ enum Event {
     /// The delivery failed.
     Failed,
 }
-
-// ---------------------------------------------------------------------------
-// Mock services
-// ---------------------------------------------------------------------------
 
 /// Consumes the stream segment by segment, recording every segment it pulls.
 struct StreamingService {
@@ -246,10 +241,6 @@ impl services::Service for HoldingService {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Minimal CLA to inject inbound bundles
-// ---------------------------------------------------------------------------
-
 struct IngressCla {
     sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
 }
@@ -286,10 +277,6 @@ impl cla::Cla for IngressCla {
         Ok(cla::ForwardBundleResult::Sent)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 
 fn build_bundle(source: &Eid, destination: &Eid, payload: &[u8]) -> Bytes {
     let (_, data) = Builder::new(source.clone(), destination.clone())
@@ -370,10 +357,6 @@ async fn bpa_with_inbound(payload: &[u8]) -> (Bpa, Bytes) {
 
     (bpa, inbound)
 }
-
-// ---------------------------------------------------------------------------
-// Full-path tests: deliver_bundle -> on_deliver
-// ---------------------------------------------------------------------------
 
 /// A streaming service receives the whole bundle as a single `Final`
 /// segment with an exact `total_len`.
@@ -525,19 +508,18 @@ fn decode_report(segments: &[Segment]) -> BundleStatusReport {
     status
 }
 
-/// Shared rig for the mid-delivery expiry tests: node ipn:0.1 with report
-/// capture at ipn:0.1.9; bundle A (ipn:0.2.1 → ipn:0.1.7, 2 s lifetime,
-/// deletion report requested) fails a first delivery — parking it as
-/// WaitingForService, on the reaper's watch — and is then re-delivered to a
-/// [`HoldingService`] that holds it open across its expiry. A companion
-/// bundle B (ipn:0.2.2 → ipn:0.1.6, same lifetime, created after A) has no
-/// service at all, so it parks as WaitingForService at dispatch and is
-/// reaped normally: B's LifetimeExpired deletion report is the
-/// deterministic signal that the reaper's expiry pass has run past A's
-/// (earlier) expiry — and popped A's watch entry — while A was verifiably
-/// still held. Had the reaper wrongly reaped in-flight A, A expires first,
-/// so A's report would arrive *before* B's and fail the first source
-/// assertion.
+// Shared rig for the mid-delivery expiry tests: node ipn:0.1 with report
+// capture at ipn:0.1.9; bundle A (ipn:0.2.1 → ipn:0.1.7, 2 s lifetime, delivery
+// and deletion reports requested) fails a first delivery — parking it as
+// WaitingForService, on the reaper's watch — and is then re-delivered to a
+// [`HoldingService`] that holds it open across its expiry. A companion bundle B
+// (ipn:0.2.2 → ipn:0.1.6, same lifetime, created after A) has no service at
+// all, so it parks as WaitingForService at dispatch and is reaped normally: B's
+// LifetimeExpired deletion report is the deterministic signal that the reaper's
+// expiry pass has run past A's (earlier) expiry — and popped A's watch entry —
+// while A was verifiably still held. Had the reaper wrongly reaped in-flight A,
+// A expires first, so A's report would arrive *before* B's and fail the first
+// source assertion.
 async fn expiry_mid_delivery_rig(
     holding_fails: bool,
 ) -> (
@@ -581,6 +563,7 @@ async fn expiry_mid_delivery_rig(
     let (_, data) = Builder::new("ipn:0.2.1".parse().unwrap(), "ipn:0.1.7".parse().unwrap())
         .with_report_to("ipn:0.1.9".parse().unwrap())
         .with_flags(Flags {
+            delivery_report_requested: true,
             delete_report_requested: true,
             ..Default::default()
         })
@@ -617,14 +600,14 @@ async fn expiry_mid_delivery_rig(
         .await
         .unwrap();
 
-    // The redelivery is in flight (the timeout only bounds a regression)...
+    // The redelivery is in flight (the timeout only bounds a regression).
     tokio::time::timeout(tokio::time::Duration::from_secs(5), started_rx.recv_async())
         .await
         .expect("Timed out waiting for the delivery to start")
         .expect("Holding service gone");
 
-    // ...now create companion B: local destination, no registered service —
-    // it parks as WaitingForService straight from dispatch (never Waiting).
+    // Companion B: local destination, no registered service, so it parks as
+    // WaitingForService straight from dispatch (never Waiting).
     let (_, data) = Builder::new("ipn:0.2.2".parse().unwrap(), "ipn:0.1.6".parse().unwrap())
         .with_report_to("ipn:0.1.9".parse().unwrap())
         .with_flags(Flags {
@@ -691,13 +674,13 @@ async fn assert_fully_resolved(
     );
 }
 
-/// A bundle that expires while its delivery is in flight is resolved
-/// exactly once — by the delivery. Once a delivery has commenced the BPA
-/// is committed: the service consumes the bundle, so a "deleted: lifetime
-/// expired" report would be a lie. The reaper defers the in-flight bundle,
-/// and the released completion wins the terminal claim, reporting the
-/// deletion as a completed delivery (NoAdditionalInformation) — never
-/// LifetimeExpired.
+// A bundle that expires while its delivery is in flight is resolved exactly
+// once — by the delivery. Once a delivery has commenced the BPA is committed:
+// the service consumes the bundle, so a "deleted: lifetime expired" report
+// would be a lie. The reaper defers the in-flight bundle, and the released
+// completion wins the terminal claim, reporting the bundle delivered with no
+// deletion asserted: it is discarded (RFC 9171 §5.11), not deleted (§5.10) —
+// and never as expired.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expiry_mid_delivery_resolves_once() {
     let (bpa, metadata_store, reports_rx, release_tx) = expiry_mid_delivery_rig(false).await;
@@ -705,12 +688,16 @@ async fn expiry_mid_delivery_resolves_once() {
     // Release the held delivery: it completes and claims the resolution.
     release_tx.send(()).expect("Holding service gone");
     let Event::Streamed { segments, .. } = recv_event(&reports_rx, 10).await else {
-        panic!("Expected the completed delivery's deletion report at report_to");
+        panic!("Expected the completed delivery's report at report_to");
     };
     let status = decode_report(&segments);
     assert_eq!(status.bundle_id.source, "ipn:0.2.1".parse::<Eid>().unwrap());
-    assert!(status.deleted.is_some(), "expected a deletion assertion");
-    assert!(status.received.is_none() && status.delivered.is_none());
+    assert!(status.delivered.is_some(), "expected a delivery assertion");
+    assert!(
+        status.deleted.is_none(),
+        "a completed delivery is discarded, not deleted"
+    );
+    assert!(status.received.is_none());
     assert_eq!(
         status.reason,
         ReasonCode::NoAdditionalInformation,
@@ -742,10 +729,6 @@ async fn deferred_delivery_expires_honestly() {
 
     assert_fully_resolved(bpa, &metadata_store, &reports_rx).await;
 }
-
-// ---------------------------------------------------------------------------
-// Direct-call tests: a buffering service over `stream::buffer_stream`
-// ---------------------------------------------------------------------------
 
 fn expiry() -> time::OffsetDateTime {
     time::OffsetDateTime::now_utc() + time::Duration::hours(1)

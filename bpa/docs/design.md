@@ -192,7 +192,7 @@ sequenceDiagram
     Note over BPA: bundle retained,<br/>status ForwardAckPending
     Note over CLA: transfer proceeds<br/>(segments, acks, retries…)
     CLA->>BPA: transfer_outcome(bundle_id, Completed | Failed)
-    Note over BPA: Completed → report + delete<br/>Failed → re-dispatch
+    Note over BPA: Completed → report forwarded, discard<br/>Failed → re-dispatch
 ```
 
 `Sent` and `NoNeighbour` keep their terminal semantics: deferral is a per-transfer choice made by the CLA on each forward — fire-and-forget CLAs like `file-cla` are untouched, and there is no registration-level capability flag or proxy negotiation state. A BPA that predates the extension maps the unknown `accepted` variant to a call error and re-queues the bundle, so version skew degrades safely. The reverse direction is a version floor, not a degradation: the proto CLA client requires `bundle_id` on every forward and rejects requests without one, so a CLA built against the extension requires a BPA that sends it.
@@ -201,7 +201,7 @@ sequenceDiagram
 
 Every `Accepted` resolves in exactly one of three ways:
 
-- **`Completed`** — what `Sent` does today: report forwarded, delete.
+- **`Completed`** — what `Sent` does today: report forwarded, then discard the bundle (RFC 9171 §5.4 Step 5 and §5.11: a completed hand-off removes the retention constraint; it is not a §5.10 deletion, so no deletion report is sent).
 - **`Failed`** — re-enqueued to Dispatch for a fresh routing decision, per-bundle: a deferred failure is bundle-scoped evidence about one transfer, not link-scoped evidence about the peer, so it does not reset the peer queue. A deferred failure does not assert non-delivery — the far end may hold the bundle with only the acknowledgment lost — and receiver-side deduplication absorbs the re-forward. It targets Dispatch rather than `Waiting`, whose meaning is "routed and found nowhere to go" — not this bundle's situation — and parking there would need the RIB gate fired, re-sweeping every waiting bundle for one failure.
 - **CLA unregistration** (including gRPC stream teardown) — every unresolved transfer is outcome-unknown, reset to `Waiting` and re-forwarded at the next opportunity.
 - **Bundle lifetime expiry** — expiry wins, as everywhere else in the store: because an accepted transfer cannot be recalled from the wire, the reaper defers a `ForwardAckPending` bundle and a lifetime that expires mid-transfer is enforced when the outcome arrives.
