@@ -172,7 +172,9 @@ mod tests {
     use crate::scheduler::{channel, start};
 
     const SOURCE: &str = "file:test";
-    const PRIORITY: u32 = 100;
+    // The configured priority: not the built-in default, so a test can tell
+    // which of the two a contact was installed at.
+    const PRIORITY: u32 = 7;
     const PLAN: &str = "ipn:2.*.* via ipn:2.1.0\n";
 
     #[derive(Debug, PartialEq, Eq)]
