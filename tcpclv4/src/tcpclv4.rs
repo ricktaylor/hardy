@@ -11,9 +11,7 @@ use std::{
 use hardy_async::{TaskPool, sync::spin::Once};
 use hardy_bpa::{
     Bytes, async_trait,
-    cla::{
-        self, Cla, ClaAddress, ClaAddressType, ClaInit, ForwardBundleResult, Sink, TransferOutcome,
-    },
+    cla::{self, Address, AddressType, Cla, ClaInit, ForwardOutcome, Sink, TransferOutcome},
     stream::{Receiver, buffer_stream},
 };
 use hardy_bpv7::{bundle::Id, eid::NodeId};
@@ -131,7 +129,7 @@ impl Tcpclv4 {
     /// smaller) clamped MRU.
     pub fn cla_init(&self) -> ClaInit {
         ClaInit {
-            address_type: Some(ClaAddressType::Tcp),
+            address_type: Some(AddressType::Tcp),
             lane_count: None,
             max_bundle_size: Some(self.transfer_mru),
         }
@@ -321,18 +319,18 @@ impl Cla for Tcpclv4 {
     async fn forward(
         &self,
         _lane: Option<u32>,
-        cla_addr: &ClaAddress,
+        cla_addr: &Address,
         bundle_id: &Id,
         total_len: u64,
         stream: &mut dyn Receiver<cla::Segment>,
-    ) -> cla::Result<ForwardBundleResult> {
+    ) -> cla::Result<ForwardOutcome> {
         let context = self.connection_context().ok_or_else(|| {
             error!("forward called before on_register!");
             cla::Error::Disconnected
         })?;
 
-        let ClaAddress::Tcp(remote_addr) = cla_addr else {
-            return Ok(ForwardBundleResult::NoNeighbour);
+        let Address::Tcp(remote_addr) = cla_addr else {
+            return Ok(ForwardOutcome::NoNeighbour);
         };
 
         let bundle = buffer_stream(stream, total_len).await?;
@@ -364,7 +362,7 @@ impl Cla for Tcpclv4 {
             }
         });
 
-        Ok(ForwardBundleResult::Accepted)
+        Ok(ForwardOutcome::Accepted)
     }
 }
 
@@ -484,17 +482,17 @@ mod tests {
         async fn dispatch(
             &self,
             _peer_node: Option<&NodeId>,
-            _peer_addr: Option<&ClaAddress>,
+            _peer_addr: Option<&Address>,
             _stream: &mut dyn Receiver<cla::Segment>,
         ) -> cla::Result<cla::Acceptance> {
             Ok(cla::Acceptance::Accepted)
         }
 
-        async fn add_peer(&self, _cla_addr: ClaAddress, _node_ids: &[NodeId]) -> cla::Result<bool> {
+        async fn add_peer(&self, _cla_addr: Address, _node_ids: &[NodeId]) -> cla::Result<bool> {
             Ok(true)
         }
 
-        async fn remove_peer(&self, _cla_addr: &ClaAddress) -> cla::Result<bool> {
+        async fn remove_peer(&self, _cla_addr: &Address) -> cla::Result<bool> {
             Ok(true)
         }
 
@@ -510,16 +508,16 @@ mod tests {
     // What a `RecordingSink` saw, in order.
     #[derive(Debug, PartialEq, Eq)]
     enum Event {
-        Add(ClaAddress),
-        Remove(ClaAddress),
-        Dispatch(Option<ClaAddress>, Bytes),
+        Add(Address),
+        Remove(Address),
+        Dispatch(Option<Address>, Bytes),
     }
 
     // Keeps the BPA's one claim per address and reports each claim change
     // and delivered bundle, in order. `hold_next_add` parks the next
     // `add_peer` before it claims, as a BPA over gRPC that has not answered.
     struct RecordingSink {
-        claims: Mutex<HashMap<ClaAddress, Vec<NodeId>>>,
+        claims: Mutex<HashMap<Address, Vec<NodeId>>>,
         events: UnboundedSender<Event>,
         held_add: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     }
@@ -554,7 +552,7 @@ mod tests {
         async fn dispatch(
             &self,
             _peer_node: Option<&NodeId>,
-            peer_addr: Option<&ClaAddress>,
+            peer_addr: Option<&Address>,
             stream: &mut dyn Receiver<Segment>,
         ) -> cla::Result<Acceptance> {
             let bundle = concat_stream(stream, usize::MAX).await.unwrap();
@@ -564,7 +562,7 @@ mod tests {
             Ok(Acceptance::Accepted)
         }
 
-        async fn add_peer(&self, cla_addr: ClaAddress, node_ids: &[NodeId]) -> cla::Result<bool> {
+        async fn add_peer(&self, cla_addr: Address, node_ids: &[NodeId]) -> cla::Result<bool> {
             let held = self.held_add.lock().unwrap().take();
             if let Some((started, release)) = held {
                 _ = started.send(());
@@ -579,7 +577,7 @@ mod tests {
             Ok(true)
         }
 
-        async fn remove_peer(&self, cla_addr: &ClaAddress) -> cla::Result<bool> {
+        async fn remove_peer(&self, cla_addr: &Address) -> cla::Result<bool> {
             let removed = self.claims.lock().unwrap().remove(cla_addr).is_some();
             if removed {
                 _ = self.events.send(Event::Remove(cla_addr.clone()));
@@ -635,17 +633,17 @@ mod tests {
         async fn dispatch(
             &self,
             peer_node: Option<&NodeId>,
-            peer_addr: Option<&ClaAddress>,
+            peer_addr: Option<&Address>,
             stream: &mut dyn Receiver<Segment>,
         ) -> cla::Result<Acceptance> {
             self.0.dispatch(peer_node, peer_addr, stream).await
         }
 
-        async fn add_peer(&self, cla_addr: ClaAddress, node_ids: &[NodeId]) -> cla::Result<bool> {
+        async fn add_peer(&self, cla_addr: Address, node_ids: &[NodeId]) -> cla::Result<bool> {
             self.0.add_peer(cla_addr, node_ids).await
         }
 
-        async fn remove_peer(&self, cla_addr: &ClaAddress) -> cla::Result<bool> {
+        async fn remove_peer(&self, cla_addr: &Address) -> cla::Result<bool> {
             self.0.remove_peer(cla_addr).await
         }
 
@@ -673,19 +671,19 @@ mod tests {
         to: SocketAddr,
         payload: &'static [u8],
         peer_events: &mut UnboundedReceiver<Event>,
-    ) -> Option<ClaAddress> {
+    ) -> Option<Address> {
         let mut bundle = Bytes::from_static(payload);
         let result = cla
             .forward(
                 None,
-                &ClaAddress::Tcp(to),
+                &Address::Tcp(to),
                 &Id::default(),
                 payload.len() as u64,
                 &mut bundle,
             )
             .await
             .unwrap();
-        assert!(matches!(result, ForwardBundleResult::Accepted));
+        assert!(matches!(result, ForwardOutcome::Accepted));
         match next_event(peer_events).await {
             Event::Dispatch(peer_addr, bundle) if bundle == payload => peer_addr,
             e => panic!("expected the delivery of {payload:?}, got {e:?}"),
@@ -700,33 +698,33 @@ mod tests {
         let (b, _b_sink, mut b_events, b_listen) = entity(2).await;
 
         b.connect(&a_listen).await.unwrap();
-        let Event::Add(ClaAddress::Tcp(inbound)) = next_event(&mut a_events).await else {
+        let Event::Add(Address::Tcp(inbound)) = next_event(&mut a_events).await else {
             panic!("expected an adjacency for B's session");
         };
         assert_ne!(inbound, b_listen);
         assert_eq!(
             next_event(&mut b_events).await,
-            Event::Add(ClaAddress::Tcp(a_listen))
+            Event::Add(Address::Tcp(a_listen))
         );
 
         a.connect(&b_listen).await.unwrap();
         assert_eq!(
             next_event(&mut a_events).await,
-            Event::Add(ClaAddress::Tcp(b_listen))
+            Event::Add(Address::Tcp(b_listen))
         );
         assert_eq!(
             next_event(&mut a_events).await,
-            Event::Remove(ClaAddress::Tcp(inbound))
+            Event::Remove(Address::Tcp(inbound))
         );
         assert_eq!(
             *a_sink.claims.lock().unwrap(),
-            HashMap::from([(ClaAddress::Tcp(b_listen), vec![ipn(2)])])
+            HashMap::from([(Address::Tcp(b_listen), vec![ipn(2)])])
         );
 
         // B's bundles still arrive over the session B dialled.
         assert_eq!(
             deliver(&b, a_listen, b"from B", &mut a_events).await,
-            Some(ClaAddress::Tcp(inbound))
+            Some(Address::Tcp(inbound))
         );
 
         a.on_unregister().await;
@@ -743,33 +741,33 @@ mod tests {
         a.connect(&b_listen).await.unwrap();
         assert_eq!(
             next_event(&mut a_events).await,
-            Event::Add(ClaAddress::Tcp(b_listen))
+            Event::Add(Address::Tcp(b_listen))
         );
         // B advertises A's session until B's own dial takes over.
-        let Event::Add(ClaAddress::Tcp(at_b)) = next_event(&mut b_events).await else {
+        let Event::Add(Address::Tcp(at_b)) = next_event(&mut b_events).await else {
             panic!("expected an adjacency for A's session at B");
         };
 
         b.connect(&a_listen).await.unwrap();
         assert_eq!(
             next_event(&mut b_events).await,
-            Event::Add(ClaAddress::Tcp(a_listen))
+            Event::Add(Address::Tcp(a_listen))
         );
         assert_eq!(
             next_event(&mut b_events).await,
-            Event::Remove(ClaAddress::Tcp(at_b))
+            Event::Remove(Address::Tcp(at_b))
         );
 
         // The delivery is the barrier: B's session registered at A before
         // its first bundle reached A's sink, with no claim change between.
-        let Some(ClaAddress::Tcp(inbound)) = deliver(&b, a_listen, b"from B", &mut a_events).await
+        let Some(Address::Tcp(inbound)) = deliver(&b, a_listen, b"from B", &mut a_events).await
         else {
             panic!("expected B's session's address");
         };
         assert_ne!(inbound, b_listen);
         assert_eq!(
             *a_sink.claims.lock().unwrap(),
-            HashMap::from([(ClaAddress::Tcp(b_listen), vec![ipn(2)])])
+            HashMap::from([(Address::Tcp(b_listen), vec![ipn(2)])])
         );
 
         a.on_unregister().await;
@@ -1082,9 +1080,9 @@ mod tests {
         a.connect(&b_listen).await.unwrap();
         assert_eq!(
             next_event(&mut a_events).await,
-            Event::Add(ClaAddress::Tcp(b_listen))
+            Event::Add(Address::Tcp(b_listen))
         );
-        let Event::Add(ClaAddress::Tcp(inbound)) = next_event(&mut b_events).await else {
+        let Event::Add(Address::Tcp(inbound)) = next_event(&mut b_events).await else {
             panic!("expected an adjacency for A's session");
         };
         assert_eq!(inbound.ip(), Ipv6Addr::LOCALHOST);

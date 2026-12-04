@@ -6,7 +6,7 @@ use std::{net::SocketAddr, sync::Arc};
 
 use futures::{SinkExt, Stream, StreamExt};
 use hardy_async::TaskPool;
-use hardy_bpa::cla::ClaAddress;
+use hardy_bpa::cla::Address;
 use hardy_bpv7::eid::NodeId;
 use rustls::pki_types::ServerName;
 use tokio::{
@@ -295,7 +295,7 @@ impl Connector {
 
         let (tx, rx) = mpsc::channel(1);
         let peer_node = peer_init.node_id.clone();
-        let peer_addr = Some(ClaAddress::Tcp(*remote_addr));
+        let peer_addr = Some(Address::Tcp(*remote_addr));
         let cancel_token = self.context.session_cancel_token.clone();
         let keepalive_duration = ConnectionContext::keepalive_as_duration(keepalive_interval);
 
