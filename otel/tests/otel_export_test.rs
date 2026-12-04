@@ -13,7 +13,7 @@ use hardy_otel::{LogLevel, init};
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore] // Requires an OTLP collector — run via test_otel_export.sh
 async fn export_telemetry() {
-    let guard = init("otel-test", "0.0.0", LogLevel::default());
+    let guard = init("otel-test", "0.0.0", LogLevel::default()).unwrap();
 
     // Emit traces via tracing
     tracing::info!("test log message");

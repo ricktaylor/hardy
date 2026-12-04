@@ -35,7 +35,7 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 
 ## 3. Unit Test Cases
 
-The metrics bridge tests (§3.1 onwards) are located in `otel/src/metrics_otel.rs`, and the bridge filter test in `otel/src/otlp.rs`; both need the `otlp` feature. The console filter tests are in `otel/src/lib.rs` and run in every build. The `LogLevel` tests are in `otel/tests/log_level.rs`. The console `init` tests need a build without `otlp`; `init` installs a global subscriber, so each is the only test in its binary, `otel/tests/console_init_level.rs` and `otel/tests/console_init_rust_log.rs`.
+The metrics bridge tests (§3.1 onwards) are located in `otel/src/metrics_otel.rs`, and the bridge filter test in `otel/src/otlp.rs`; both need the `otlp` feature. The console filter tests are in `otel/src/lib.rs` and run in every build. The `LogLevel` tests are in `otel/tests/log_level.rs`. The console `init` tests need a build without `otlp`; `init` installs a global subscriber, so each is the only test in its binary, `otel/tests/console_init_level.rs` and `otel/tests/console_init_rust_log.rs`. The `init` error tests need `otlp` and set the environment, so each is likewise alone in its binary, `otel/tests/init_error.rs` and `otel/tests/init_error_metrics.rs`; the `Signal` test, which needs `otlp` too, is in `otel/tests/signal.rs`.
 
 ### 3.0 Log Level (LogLevel)
 
@@ -66,6 +66,14 @@ Each filter is checked as a directive string and through `tracing::enabled!` und
 | **Bridge** | `the_bridge_turns_the_exporters_crates_off` | `bridge_filter`, `RUST_LOG=info,tonic=debug` | Each suppressed crate `=off` by the target it logs under (`opentelemetry-otlp` hyphenated), replacing `tonic=debug`; `info` kept |
 | **Console** | `the_console_turns_the_exporters_crates_off` | `console_filter` at `debug`, `RUST_LOG` unset | Each suppressed crate and every `opentelemetry*` target off; `debug` kept |
 | **Console, `RUST_LOG`** | `a_crate_that_rust_log_names_keeps_its_level_on_the_console` | `console_filter`, `RUST_LOG=info,tonic=debug` | `tonic=debug` kept; the other suppressed crates and every `opentelemetry*` target off |
+
+### 3.0.3 Init Errors
+
+| Test Scenario | Test Function | Operation | Expected Value |
+| ----- | ----- | ----- | ----- |
+| **Malformed endpoint** | `a_malformed_endpoint_is_an_exporter_error` | `init`, outside a runtime, with `OTEL_EXPORTER_OTLP_ENDPOINT=not a uri` | `InitError::Exporter` for `Signal::Traces`, and its message |
+| **Signal names** | `displays_the_lowercase_signal_name` | `to_string()` on each `Signal` | `traces`, `metrics`, `logs` |
+| **Malformed metrics endpoint** | `a_malformed_metrics_endpoint_installs_nothing` | `init` with only `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=not a uri` | `InitError::Exporter` for `Signal::Metrics`; no subscriber, `metrics` recorder or tracer provider installed |
 
 ### 3.1 Gauge State Tracking (InnerGauge)
 
@@ -142,6 +150,6 @@ Each filter is checked as a directive string and through `tracing::enabled!` und
 
 * **Command:** `cargo test -p hardy-otel --all-features`, and `cargo test -p hardy-otel` for the `LogLevel` tests without `serde` and the console `init` tests.
 
-* **Pass Criteria:** All 39 tests listed above other than the console `init` tests must return `ok` under `--all-features`, and those 2 without it.
+* **Pass Criteria:** All 42 tests listed above other than the console `init` tests must return `ok` under `--all-features`, and those 2 without it.
 
 * **Coverage Target:** 100% line coverage for `src/metrics_otel.rs` (all `GaugeFn`, `CounterFn`, `HistogramFn` trait methods and `Recorder` registration methods exercised).

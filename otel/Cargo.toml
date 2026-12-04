@@ -58,3 +58,15 @@ serial_test = "4"
 [[test]]
 name = "otel_export_test"
 required-features = ["otlp"]
+
+[[test]]
+name = "init_error"
+required-features = ["otlp"]
+
+[[test]]
+name = "init_error_metrics"
+required-features = ["otlp"]
+
+[[test]]
+name = "signal"
+required-features = ["otlp"]

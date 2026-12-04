@@ -14,7 +14,7 @@ use tracing::{Level, enabled};
 fn rust_log_overrides_the_configured_level() {
     let _rust_log = EnvGuard::set("RUST_LOG", "error");
 
-    let _guard = init("console-init-test", "0.0.0", Level::TRACE.into());
+    let _guard = init("console-init-test", "0.0.0", Level::TRACE.into()).unwrap();
 
     assert!(enabled!(Level::ERROR));
     assert!(!enabled!(Level::WARN));

@@ -14,7 +14,7 @@ use tracing::{Level, enabled};
 fn logs_at_the_configured_level() {
     let _rust_log = EnvGuard::remove("RUST_LOG");
 
-    let _guard = init("console-init-test", "0.0.0", Level::WARN.into());
+    let _guard = init("console-init-test", "0.0.0", Level::WARN.into()).unwrap();
 
     assert!(enabled!(Level::WARN));
     assert!(!enabled!(Level::INFO));
