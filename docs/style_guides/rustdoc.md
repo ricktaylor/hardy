@@ -40,7 +40,7 @@ Project outline, in that order: a one-line summary, an overview paragraph, a lis
 
 What `missing_docs` covers: `pub` functions, types, traits, modules, constants, statics, fields, and macros reachable from the crate root. Only `btpu` enables the lint, so `cargo doc` alone finds no gaps elsewhere.
 
-**Exceptions.** Private and `pub(crate)` items, and `pub` items inside private modules.
+**Exceptions.** Private and `pub(crate)` items, `pub` items inside private modules, and an item whose signature says everything (RD23).
 
 ### RD5 MUST document a simple item with a single `///` line
 
@@ -55,6 +55,26 @@ The summary is a third-person, present-tense statement of what the item does, as
 **Do.** `/// Returns the bundle's creation timestamp.`
 
 **Don't.** `/// Get the timestamp.`, `/// This function will return the timestamp.`
+
+### RD22 MUST open a summary with the item's noun or a third-person verb, never with an interrogative
+
+Project rule. `How`, `What`, `When`, `Where`, `Which`, `Why` and `Whether` open an indirect question, which the reader completes into a sentence before it parses. std writes the noun the word stands for, or the verb: a type or field is "The origin of…", "The instant…", "The reason…", "An error from…"; a predicate is "Returns `true` if…"; a boolean field states what is in force when it is set. A `//` comment takes the same shape under C70.
+
+**Do.** `/// Returns `true` if `eid` identifies this node.`, `/// The instant the bundle's lifetime ends.`, `/// An error from [`parse_headers`].`
+
+**Don't.** `/// Whether `eid` identifies this node.`, `/// When the bundle's lifetime ends.`, `/// Why [`parse_headers`] failed.`
+
+**Check.** `git diff --name-only HEAD -- '*.rs' | xargs -r grep -nE '^\s*(///|//!)\s*(How|What|Why|When|Where|Which|Whether)\b'` prints nothing.
+
+### RD23 MUST state in a summary only what the signature cannot, and omit the summary when that is nothing
+
+Project rule; the measure of RD5 and the exception to RD4. The signature already shows the parameters, the return type and, through their links, what they mean, so a summary that repeats them says nothing. An accessor named for the field it returns has no summary. A constructor names only its non-obvious initial state or precondition; one that stores its arguments has none. A predicate says when it returns `true`. A summary is one sentence with no semicolon; a second claim the signature cannot make is a second paragraph, never a clause. A crate that enables `missing_docs` keeps a one-line summary on every item instead.
+
+**Do.** `/// Creates a record whose status is [`New`](BundleStatus::New).`; `pub fn origin(&self) -> &Origin` with no summary; `/// The RFC 9173 Section 4.3.2 variant parameter.` followed by a blank `///` and `/// A foreign wire value is carried as `Unrecognised`.`
+
+**Don't.** `/// Wraps a wire bundle with its metadata; the status starts [`New`].`, `/// Returns the bundle's origin.`, `/// The RFC 9173 Section 4.3.2 variant parameter; a foreign wire value is carried as `Unrecognised`.`
+
+**Check.** `git diff --name-only HEAD -- '*.rs' | xargs -r awk '/^[[:space:]]*\/\/\/[^\/]/ && !prev {print FILENAME":"FNR": "$0} {prev = /^[[:space:]]*\/\/\//}' | grep ';'` prints nothing: it lists the first line of every doc comment that contains a semicolon.
 
 ### RD7 SHOULD use structured sections for an item with non-trivial behaviour
 
@@ -202,5 +222,7 @@ The checks are the list below.
 - [ ] Does the code do what the doc says it does? (RD21)
 - [ ] Does every public item reachable through a public module path have a doc comment? (RD4)
 - [ ] Are the sections the standard ones with `# Examples` last, and does every `Result`-returning function have `# Errors`? (RD8, RD9)
+- [ ] Does every summary open with the item's noun or a third-person verb, never with an interrogative? (RD22)
+- [ ] Does every summary say only what the signature cannot, with none on an item whose signature says everything? (RD23)
 - [ ] Is every RFC reference a reference-style link at the bottom of the comment? (RD14)
 - [ ] Is every field of a `serde` `Config` struct documented? (RD17)
