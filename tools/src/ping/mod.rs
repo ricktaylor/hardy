@@ -3,48 +3,15 @@ use std::{num::NonZeroU8, time::Duration};
 use hardy_bpv7::eid::{Eid, NodeId};
 use rand::RngExt;
 
-use self::duration::{format_duration, parse_duration};
 use super::*;
+use crate::{
+    duration::{format_duration, parse_duration},
+    verbosity::Verbosity,
+};
 
-mod duration;
 mod exec;
 mod payload;
 mod service;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum Verbosity {
-    /// Most verbose, all internal details
-    #[value(name = "trace")]
-    Trace,
-
-    /// Debug information
-    #[value(name = "debug")]
-    Debug,
-
-    /// Informational messages
-    #[value(name = "info")]
-    Info,
-
-    /// Warnings only
-    #[value(name = "warn")]
-    Warn,
-
-    /// Errors only
-    #[value(name = "error")]
-    Error,
-}
-
-impl From<Verbosity> for tracing::Level {
-    fn from(value: Verbosity) -> Self {
-        match value {
-            Verbosity::Trace => tracing::Level::TRACE,
-            Verbosity::Debug => tracing::Level::DEBUG,
-            Verbosity::Info => tracing::Level::INFO,
-            Verbosity::Warn => tracing::Level::WARN,
-            Verbosity::Error => tracing::Level::ERROR,
-        }
-    }
-}
 
 /// Send ping bundles to a destination endpoint and measure round-trip times.
 ///
@@ -170,19 +137,14 @@ impl Command {
     }
 
     pub fn exec(mut self) -> ! {
-        if let Some(level) = self.verbose.map(tracing::Level::from) {
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(level)
-                .with_target(level > tracing::Level::INFO)
-                .finish();
-            if let Err(e) = tracing::subscriber::set_global_default(subscriber) {
-                eprintln!("Failed to set global default subscriber: {e}");
-                std::process::exit(exec::ExitCode::Error as i32);
-            }
+        if let Some(verbosity) = self.verbose
+            && let Err(e) = verbosity.set_global_default()
+        {
+            eprintln!("Failed to set global default subscriber: {e}");
+            std::process::exit(exec::ExitCode::Error as i32);
         }
 
         if self.source.is_none() {
-            // Create a random EID
             let mut rng = rand::rng();
             self.source = Some(Eid::Ipn {
                 fqnn: hardy_bpv7::eid::IpnNodeId {

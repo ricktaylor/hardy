@@ -1,8 +1,10 @@
 extern crate alloc;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 
+mod duration;
 mod ping;
+mod verbosity;
 
 /// Bundle Protocol diagnostic and testing tools.
 #[derive(Parser, Debug)]
@@ -19,8 +21,6 @@ enum Commands {
 }
 
 fn main() {
-    // Match on the parsed subcommand and call the appropriate handler function.
-    // This is the core of the dispatch logic.
     match Cli::parse().command {
         Commands::Ping(args) => args.exec(),
     }
