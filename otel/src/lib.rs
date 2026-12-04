@@ -6,8 +6,8 @@
 //! `otlp` feature, `init` installs console logging only and the guard holds
 //! nothing. With it, `init` also installs the full OpenTelemetry
 //! observability stack — distributed traces, metrics, and structured logs
-//! exported via OTLP/gRPC — and the guard's [`Drop`] flushes and shuts down
-//! every provider. A binary calls `init` the same way in both builds.
+//! exported via OTLP/gRPC — and the guard's [`Drop`] shuts down every
+//! provider, each exporting what is pending. A binary calls `init` the same way in both builds.
 //!
 //! Either way, the `RUST_LOG` environment variable overrides the configured
 //! level.
