@@ -19,10 +19,41 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # metadata-action fetches the repository from the GitHub API on every
+  # invocation, and the token's hourly request budget is shared by every
+  # workflow run in the repository, so compute the tags, labels and
+  # annotations once per run rather than once per job.
+  meta:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      json: ${{ steps.meta.outputs.json }}
+      labels: ${{ steps.meta.outputs.labels }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@v6
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: index
+        with:
+          images: |
+            ghcr.io/${{ github.repository }}/hardy-bpa-server
+            ghcr.io/${{ github.repository }}/hardy-tcpclv4-server
+            ghcr.io/${{ github.repository }}/hardy-tvr
+            ghcr.io/${{ github.repository }}/hardy-tools
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+            type=raw,value=latest
+
   # Each platform builds on a runner of its own architecture and pushes its
   # image by digest. Emulating arm64 on an amd64 runner runs rustc under
   # QEMU, which is several times slower than a native build.
   build:
+    needs: meta
     runs-on: ${{ matrix.runner }}
     # Generous regression bound: a cold native build of the largest image
     # takes about twenty minutes, an emulated one over eighty.
@@ -71,12 +102,6 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Docker meta
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: ${{ env.IMAGE }}
-
       - name: Build and push by digest
         id: build
         uses: docker/build-push-action@v7
@@ -86,7 +111,7 @@ jobs:
           target: runtime
           build-args: ${{ matrix.build-args }}
           platforms: ${{ matrix.platform }}
-          labels: ${{ steps.meta.outputs.labels }}
+          labels: ${{ needs.meta.outputs.labels }}
           tags: ${{ env.IMAGE }}
           outputs: type=image,push-by-digest=true,name-canonical=true,push=true
           cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.arch }}
@@ -111,7 +136,7 @@ jobs:
   # the image's tags.
   manifest:
     runs-on: ubuntu-latest
-    needs: build
+    needs: [meta, build]
     permissions:
       packages: write
 
@@ -140,24 +165,13 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Docker meta
-        id: meta
-        uses: docker/metadata-action@v6
-        env:
-          DOCKER_METADATA_ANNOTATIONS_LEVELS: index
-        with:
-          images: ${{ env.IMAGE }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha
-            type=raw,value=latest
-
       - name: Create and push the manifest list
         working-directory: ${{ runner.temp }}/digests
+        env:
+          META_JSON: ${{ needs.meta.outputs.json }}
         run: |
-          mapfile -t tags < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
-          mapfile -t annotations < <(jq -r '.annotations[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          mapfile -t tags < <(jq -r --arg image "$IMAGE" '.tags[] | select(startswith($image + ":"))' <<< "$META_JSON")
+          mapfile -t annotations < <(jq -r '.annotations[]' <<< "$META_JSON")
           digests=(*)
           docker buildx imagetools create \
             "${tags[@]/#/--tag=}" \
@@ -165,4 +179,4 @@ jobs:
             "${digests[@]/#/$IMAGE@sha256:}"
 
       - name: Inspect the manifest list
-        run: docker buildx imagetools inspect "$IMAGE:${{ steps.meta.outputs.version }}"
+        run: docker buildx imagetools inspect "$IMAGE:${{ needs.meta.outputs.version }}"
