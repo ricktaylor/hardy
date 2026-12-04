@@ -432,7 +432,7 @@ impl MessageRejectMessage {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MessageRejectionReasonCode {
     UnknownType,
     Unsupported,
@@ -507,7 +507,7 @@ impl TransferRefuseMessage {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransferRefuseReasonCode {
     Unknown,
     Completed,
@@ -971,7 +971,16 @@ mod tests {
     fn decode_msg(buf: &[u8]) -> Option<Message> {
         let mut codec = test_codec();
         let mut src = BytesMut::from(buf);
-        codec.decode(&mut src).unwrap()
+        let msg = codec.decode(&mut src).unwrap();
+        if msg.is_some() {
+            // Leftover bytes are parsed as the next message on a stream.
+            assert!(
+                src.is_empty(),
+                "decoder left {} unconsumed bytes",
+                src.len()
+            );
+        }
+        msg
     }
 
     // UT-TCP-01: Message SerDes.
@@ -1001,14 +1010,11 @@ mod tests {
         assert_eq!(buf[0], MessageType::SESS_TERM as u8);
         assert_eq!(buf.len(), 3); // header + flags + reason
 
-        let msg = decode_msg(&buf).unwrap();
-        match msg {
-            Message::SessionTerm(decoded) => {
-                assert!(decoded.message_flags.reply);
-                assert_eq!(decoded.reason_code, SessionTermReasonCode::IdleTimeout);
-            }
-            _ => panic!("expected SessionTerm"),
-        }
+        let Message::SessionTerm(decoded) = decode_msg(&buf).unwrap() else {
+            panic!("expected SessionTerm")
+        };
+        assert!(decoded.message_flags.reply);
+        assert_eq!(decoded.reason_code, SessionTermReasonCode::IdleTimeout);
     }
 
     // UT-TCP-01: SESS_INIT round-trip with node ID and no extensions.
@@ -1025,17 +1031,14 @@ mod tests {
         let buf = encode_msg(Message::SessionInit(original));
         assert_eq!(buf[0], MessageType::SESS_INIT as u8);
 
-        let msg = decode_msg(&buf).unwrap();
-        match msg {
-            Message::SessionInit(decoded) => {
-                assert_eq!(decoded.keepalive_interval, 60);
-                assert_eq!(decoded.segment_mru, 16384);
-                assert_eq!(decoded.transfer_mru, 0x4000_0000);
-                assert_eq!(decoded.node_id.unwrap().to_string(), "ipn:1.0");
-                assert!(decoded.session_extensions.is_empty());
-            }
-            _ => panic!("expected SessionInit"),
-        }
+        let Message::SessionInit(decoded) = decode_msg(&buf).unwrap() else {
+            panic!("expected SessionInit")
+        };
+        assert_eq!(decoded.keepalive_interval, 60);
+        assert_eq!(decoded.segment_mru, 16384);
+        assert_eq!(decoded.transfer_mru, 0x4000_0000);
+        assert_eq!(decoded.node_id.unwrap().to_string(), "ipn:1.0");
+        assert!(decoded.session_extensions.is_empty());
     }
 
     // UT-TCP-01: SESS_INIT round-trip with no node ID.
@@ -1050,14 +1053,11 @@ mod tests {
         };
 
         let buf = encode_msg(Message::SessionInit(original));
-        let msg = decode_msg(&buf).unwrap();
-        match msg {
-            Message::SessionInit(decoded) => {
-                assert!(decoded.node_id.is_none());
-                assert_eq!(decoded.keepalive_interval, 0);
-            }
-            _ => panic!("expected SessionInit"),
-        }
+        let Message::SessionInit(decoded) = decode_msg(&buf).unwrap() else {
+            panic!("expected SessionInit")
+        };
+        assert!(decoded.node_id.is_none());
+        assert_eq!(decoded.keepalive_interval, 0);
     }
 
     // UT-TCP-01: SESS_INIT round-trip with a session extension item.
@@ -1081,18 +1081,15 @@ mod tests {
         };
 
         let buf = encode_msg(Message::SessionInit(original));
-        let msg = decode_msg(&buf).unwrap();
-        match msg {
-            Message::SessionInit(decoded) => {
-                assert_eq!(decoded.session_extensions.len(), 1);
-                let ext = &decoded.session_extensions[0];
-                assert!(ext.flags.critical);
-                assert_eq!(ext.item_type, 0x00FF);
-                assert_eq!(ext.item_length, 4);
-                assert_eq!(&ext.item_value[..], &ext_data[..]);
-            }
-            _ => panic!("expected SessionInit"),
-        }
+        let Message::SessionInit(decoded) = decode_msg(&buf).unwrap() else {
+            panic!("expected SessionInit")
+        };
+        assert_eq!(decoded.session_extensions.len(), 1);
+        let ext = &decoded.session_extensions[0];
+        assert!(ext.flags.critical);
+        assert_eq!(ext.item_type, 0x00FF);
+        assert_eq!(ext.item_length, 4);
+        assert_eq!(&ext.item_value[..], &ext_data[..]);
     }
 
     // UT-TCP-01: XFER_SEGMENT round-trip (START+END, single segment).
@@ -1113,16 +1110,13 @@ mod tests {
         let buf = encode_msg(Message::TransferSegment(original));
         assert_eq!(buf[0], MessageType::XFER_SEGMENT as u8);
 
-        let msg = decode_msg(&buf).unwrap();
-        match msg {
-            Message::TransferSegment(decoded) => {
-                assert!(decoded.message_flags.start);
-                assert!(decoded.message_flags.end);
-                assert_eq!(decoded.transfer_id, 42);
-                assert_eq!(&decoded.data[..], b"hello bundle");
-            }
-            _ => panic!("expected TransferSegment"),
-        }
+        let Message::TransferSegment(decoded) = decode_msg(&buf).unwrap() else {
+            panic!("expected TransferSegment")
+        };
+        assert!(decoded.message_flags.start);
+        assert!(decoded.message_flags.end);
+        assert_eq!(decoded.transfer_id, 42);
+        assert_eq!(&decoded.data[..], b"hello bundle");
     }
 
     // UT-TCP-01: XFER_ACK round-trip.
@@ -1139,15 +1133,12 @@ mod tests {
         }));
         assert_eq!(buf.len(), 18); // header(1) + flags(1) + id(8) + length(8)
 
-        let msg = decode_msg(&buf).unwrap();
-        match msg {
-            Message::TransferAck(decoded) => {
-                assert_eq!(decoded.transfer_id, 99);
-                assert_eq!(decoded.acknowledged_length, 1000);
-                assert!(decoded.message_flags.end);
-            }
-            _ => panic!("expected TransferAck"),
-        }
+        let Message::TransferAck(decoded) = decode_msg(&buf).unwrap() else {
+            panic!("expected TransferAck")
+        };
+        assert_eq!(decoded.transfer_id, 99);
+        assert_eq!(decoded.acknowledged_length, 1000);
+        assert!(decoded.message_flags.end);
     }
 
     // UT-TCP-01: XFER_REFUSE round-trip.
@@ -1159,26 +1150,79 @@ mod tests {
         }));
         assert_eq!(buf.len(), 10); // header(1) + reason(1) + id(8)
 
-        let msg = decode_msg(&buf).unwrap();
-        match msg {
-            Message::TransferRefuse(decoded) => {
-                assert_eq!(decoded.transfer_id, 7);
-                assert!(matches!(
-                    decoded.reason_code,
-                    TransferRefuseReasonCode::NoResources
-                ));
-            }
-            _ => panic!("expected TransferRefuse"),
-        }
+        let Message::TransferRefuse(decoded) = decode_msg(&buf).unwrap() else {
+            panic!("expected TransferRefuse")
+        };
+        assert_eq!(decoded.transfer_id, 7);
+        assert_eq!(decoded.reason_code, TransferRefuseReasonCode::NoResources);
     }
 
     // UT-TCP-01: Invalid message type byte returns error.
     #[test]
     fn serdes_invalid_message_type() {
-        let mut codec = test_codec();
         let mut src = BytesMut::from(&[0xFF_u8][..]);
-        let result = codec.decode(&mut src);
-        assert!(result.is_err());
+        assert!(matches!(
+            test_codec().decode(&mut src),
+            Err(Error::InvalidMessageType(0xFF))
+        ));
+    }
+
+    // UT-TCP-01: the variable-length decoders' hand-computed consumed counts
+    // frame the next message on the stream.
+    #[test]
+    fn serdes_back_to_back_messages() {
+        let mut codec = test_codec();
+        let mut buf = BytesMut::new();
+        codec
+            .encode(
+                Message::SessionInit(SessionInitMessage {
+                    keepalive_interval: 15,
+                    segment_mru: 4096,
+                    transfer_mru: 8192,
+                    node_id: Some("ipn:3.0".parse().unwrap()),
+                    session_extensions: vec![SessionInitExtension {
+                        flags: SessionInitExtensionFlags::default(),
+                        item_type: 0x0001,
+                        item_length: 2,
+                        item_value: Bytes::from_static(b"\xAA\xBB"),
+                    }],
+                }),
+                &mut buf,
+            )
+            .unwrap();
+        codec
+            .encode(
+                Message::TransferSegment(TransferSegmentMessage {
+                    message_flags: TransferSegmentMessageFlags {
+                        start: true,
+                        end: true,
+                        reserved: 0,
+                    },
+                    transfer_id: 11,
+                    transfer_extensions: vec![],
+                    data: Bytes::from_static(b"payload"),
+                }),
+                &mut buf,
+            )
+            .unwrap();
+        codec.encode(Message::Keepalive, &mut buf).unwrap();
+
+        let Some(Message::SessionInit(first)) = codec.decode(&mut buf).unwrap() else {
+            panic!("expected SessionInit")
+        };
+        assert_eq!(first.node_id.unwrap().to_string(), "ipn:3.0");
+        assert_eq!(first.session_extensions.len(), 1);
+
+        let Some(Message::TransferSegment(second)) = codec.decode(&mut buf).unwrap() else {
+            panic!("expected TransferSegment")
+        };
+        assert_eq!(second.transfer_id, 11);
+        assert_eq!(&second.data[..], b"payload");
+
+        let Some(Message::Keepalive) = codec.decode(&mut buf).unwrap() else {
+            panic!("expected Keepalive")
+        };
+        assert!(buf.is_empty());
     }
 
     // UT-TCP-01: Incomplete message returns None (needs more data).
@@ -1189,42 +1233,73 @@ mod tests {
         assert!(msg.is_none());
     }
 
-    // The 18-byte XFER_SEGMENT header declaring `data_length`, no data.
-    fn xfer_segment_header(data_length: u64) -> BytesMut {
-        let mut buf = BytesMut::new();
-        buf.put_u8(MessageType::XFER_SEGMENT as u8);
-        buf.put_u8(0x01); // END, so no extension list follows the header
-        buf.put_u64(1); // transfer id
-        buf.put_u64(data_length);
-        buf
-    }
-
-    // UT-TCP-01: a declared data length beyond the local segment MRU is
-    // rejected at decode, before the framed buffer commits to it; the bound
-    // is inclusive, so a maximum-size segment still decodes.
+    // UT-TCP-01: a fragmented TCP read delivers every proper prefix, and an
+    // off-by-one in a decoder's length guard panics the buffer read.
     #[test]
-    fn xfer_segment_huge_data_length_is_rejected() {
-        for data_length in [u64::MAX, TEST_SEGMENT_MRU + 1] {
-            let mut buf = xfer_segment_header(data_length);
-            assert!(
-                matches!(
-                    test_codec().decode(&mut buf),
-                    Err(Error::SegmentTooLarge {
-                        data_length: got,
-                        segment_mru: TEST_SEGMENT_MRU,
-                    }) if got == data_length
-                ),
-                "data length {data_length} must be rejected"
-            );
-        }
+    fn every_prefix_of_each_message_returns_none() {
+        let corpus = [
+            Message::SessionInit(SessionInitMessage {
+                keepalive_interval: 15,
+                segment_mru: 4096,
+                transfer_mru: 8192,
+                node_id: Some("ipn:3.0".parse().unwrap()),
+                session_extensions: vec![SessionInitExtension {
+                    flags: SessionInitExtensionFlags::default(),
+                    item_type: 0x0001,
+                    item_length: 2,
+                    item_value: Bytes::from_static(b"\xAA\xBB"),
+                }],
+            }),
+            Message::SessionTerm(SessionTermMessage::default()),
+            Message::TransferSegment(TransferSegmentMessage {
+                message_flags: TransferSegmentMessageFlags {
+                    start: true,
+                    end: true,
+                    reserved: 0,
+                },
+                transfer_id: 11,
+                transfer_extensions: vec![TransferSegmentExtension {
+                    flags: TransferSegmentExtensionFlags::default(),
+                    item_type: 0x0001,
+                    item_length: 8,
+                    item_value: Bytes::from_static(&[0; 8]),
+                }],
+                data: Bytes::from_static(b"payload"),
+            }),
+            Message::TransferAck(TransferAckMessage {
+                message_flags: TransferSegmentMessageFlags::default(),
+                transfer_id: 99,
+                acknowledged_length: 1000,
+            }),
+            Message::TransferRefuse(TransferRefuseMessage {
+                reason_code: TransferRefuseReasonCode::NoResources,
+                transfer_id: 7,
+            }),
+            Message::Reject(MessageRejectMessage {
+                reason_code: MessageRejectionReasonCode::Unexpected,
+                rejected_message: MessageType::KEEPALIVE as u8,
+            }),
+        ];
 
-        let mut buf = xfer_segment_header(TEST_SEGMENT_MRU);
-        buf.put_bytes(0x42, usize::try_from(TEST_SEGMENT_MRU).unwrap());
-        let Some(Message::TransferSegment(decoded)) = test_codec().decode(&mut buf).unwrap() else {
-            panic!("expected TransferSegment")
-        };
-        assert_eq!(decoded.data.len() as u64, TEST_SEGMENT_MRU);
-        assert!(buf.is_empty());
+        for msg in corpus {
+            let name = format!("{:?}", msg.message_type());
+            let buf = encode_msg(msg);
+            for prefix_len in 0..buf.len() {
+                let mut src = BytesMut::from(&buf[..prefix_len]);
+                let decoded = test_codec().decode(&mut src).unwrap_or_else(|e| {
+                    panic!("{name}: prefix of {prefix_len} bytes errored: {e}")
+                });
+                assert!(
+                    decoded.is_none(),
+                    "{name}: prefix of {prefix_len} bytes decoded to a message"
+                );
+                assert_eq!(
+                    src.len(),
+                    prefix_len,
+                    "{name}: prefix of {prefix_len} bytes was partially consumed"
+                );
+            }
+        }
     }
 
     // The SESS_INIT prelude: header, MRUs, and an empty node ID; the caller
@@ -1317,8 +1392,162 @@ mod tests {
         assert!(decoded.session_extensions[0].item_value.is_empty());
     }
 
+    #[test]
+    fn sess_init_non_utf8_node_id_errors() {
+        let mut buf = BytesMut::new();
+        buf.put_u8(MessageType::SESS_INIT as u8);
+        buf.put_u16(0); // keepalive interval
+        buf.put_u64(1024); // segment MRU
+        buf.put_u64(1024); // transfer MRU
+        buf.put_u16(2); // node ID length
+        buf.put_slice(&[0xFF, 0xFE]); // not UTF-8
+        buf.put_u32(0); // extension list length
+
+        assert!(matches!(
+            test_codec().decode(&mut buf),
+            Err(Error::InvalidNodeIdUtf8(_))
+        ));
+    }
+
+    // UT-TCP-01: a transfer extension item on a START segment (RFC 9174
+    // Section 5.2.5's TRANSFER_LENGTH), followed by a KEEPALIVE so the
+    // extension path's consumed count frames the next message.
+    #[test]
+    fn serdes_xfer_segment_with_transfer_extension() {
+        let ext_value = Bytes::from_static(&[0, 0, 0, 0, 0, 0, 0x30, 0x39]);
+        let segment = || TransferSegmentMessage {
+            message_flags: TransferSegmentMessageFlags {
+                start: true,
+                end: true,
+                reserved: 0,
+            },
+            transfer_id: 42,
+            transfer_extensions: vec![TransferSegmentExtension {
+                flags: TransferSegmentExtensionFlags {
+                    critical: false,
+                    reserved: 0,
+                },
+                item_type: 0x0001,
+                item_length: 8,
+                item_value: ext_value.clone(),
+            }],
+            data: Bytes::from_static(b"hello bundle"),
+        };
+
+        let buf = encode_msg(Message::TransferSegment(segment()));
+        let Message::TransferSegment(decoded) = decode_msg(&buf).unwrap() else {
+            panic!("expected TransferSegment")
+        };
+        assert_eq!(decoded.transfer_id, 42);
+        assert_eq!(&decoded.data[..], b"hello bundle");
+        assert_eq!(decoded.transfer_extensions.len(), 1);
+        let ext = &decoded.transfer_extensions[0];
+        assert!(!ext.flags.critical);
+        assert_eq!(ext.item_type, 0x0001);
+        assert_eq!(ext.item_length, 8);
+        assert_eq!(&ext.item_value[..], &ext_value[..]);
+
+        let mut codec = test_codec();
+        let mut buf = BytesMut::new();
+        codec
+            .encode(Message::TransferSegment(segment()), &mut buf)
+            .unwrap();
+        codec.encode(Message::Keepalive, &mut buf).unwrap();
+
+        let Some(Message::TransferSegment(first)) = codec.decode(&mut buf).unwrap() else {
+            panic!("expected TransferSegment")
+        };
+        assert_eq!(first.transfer_extensions.len(), 1);
+        assert_eq!(&first.data[..], b"hello bundle");
+        let Some(Message::Keepalive) = codec.decode(&mut buf).unwrap() else {
+            panic!("expected Keepalive")
+        };
+        assert!(buf.is_empty());
+    }
+
+    // The 18-byte XFER_SEGMENT header declaring `data_length`, no data.
+    fn xfer_segment_header(data_length: u64) -> BytesMut {
+        let mut buf = BytesMut::new();
+        buf.put_u8(MessageType::XFER_SEGMENT as u8);
+        buf.put_u8(0x01); // END, so no extension list follows the header
+        buf.put_u64(1); // transfer id
+        buf.put_u64(data_length);
+        buf
+    }
+
+    // UT-TCP-01: a declared data length beyond the local segment MRU is
+    // rejected at decode, before the framed buffer commits to it; the bound
+    // is inclusive, so a maximum-size segment still decodes.
+    #[test]
+    fn xfer_segment_huge_data_length_is_rejected() {
+        for data_length in [u64::MAX, TEST_SEGMENT_MRU + 1] {
+            let mut buf = xfer_segment_header(data_length);
+            assert!(
+                matches!(
+                    test_codec().decode(&mut buf),
+                    Err(Error::SegmentTooLarge {
+                        data_length: got,
+                        segment_mru: TEST_SEGMENT_MRU,
+                    }) if got == data_length
+                ),
+                "data length {data_length} must be rejected"
+            );
+        }
+
+        let mut buf = xfer_segment_header(TEST_SEGMENT_MRU);
+        buf.put_bytes(0x42, usize::try_from(TEST_SEGMENT_MRU).unwrap());
+        let Some(Message::TransferSegment(decoded)) = test_codec().decode(&mut buf).unwrap() else {
+            panic!("expected TransferSegment")
+        };
+        assert_eq!(decoded.data.len() as u64, TEST_SEGMENT_MRU);
+        assert!(buf.is_empty());
+    }
+
+    // UT-TCP-01: every defined, unassigned and private reason code round
+    // trips, and a rejected-message octet that is not a message type fails.
+    #[test]
+    fn serdes_msg_reject() {
+        let cases = [
+            (1u8, MessageRejectionReasonCode::UnknownType),
+            (2, MessageRejectionReasonCode::Unsupported),
+            (3, MessageRejectionReasonCode::Unexpected),
+            (0, MessageRejectionReasonCode::Unassigned(0)),
+            (42, MessageRejectionReasonCode::Unassigned(42)),
+            (0xF5, MessageRejectionReasonCode::Private(0xF5)),
+        ];
+
+        for (byte, expected) in cases {
+            let decoded: MessageRejectionReasonCode = byte.into();
+            assert_eq!(decoded, expected, "wrong variant for byte {byte}");
+            assert_eq!(
+                u8::from(decoded.clone()),
+                byte,
+                "round-trip failed for {expected:?}"
+            );
+
+            let buf = encode_msg(Message::Reject(MessageRejectMessage {
+                reason_code: decoded,
+                rejected_message: MessageType::KEEPALIVE as u8,
+            }));
+            assert_eq!(buf.len(), 3); // header + reason + rejected message
+
+            let Message::Reject(msg) = decode_msg(&buf).unwrap() else {
+                panic!("expected Reject")
+            };
+            assert_eq!(msg.reason_code, expected);
+            assert_eq!(msg.rejected_message, MessageType::KEEPALIVE as u8);
+        }
+
+        let mut buf = BytesMut::from(&[MessageType::MSG_REJECT as u8, 1, 0xFF][..]);
+        assert!(matches!(
+            test_codec().decode(&mut buf),
+            Err(Error::InvalidMessageType(0xFF))
+        ));
+    }
+
     // RFC 9174 Sections 4.8, 5.2.2, 5.2.5 and 6.1: reserved flag bits are
     // kept on decode and sent as 0.
+
     #[test]
     fn flags_capture_reserved_bits_and_encode_them_as_zero() {
         let flags = SessionInitExtensionFlags::from(0xFF);
@@ -1371,6 +1600,7 @@ mod tests {
 
         for (byte, expected) in &cases {
             let decoded: SessionTermReasonCode = (*byte).into();
+            assert_eq!(decoded, *expected, "wrong variant for byte {byte}");
             let re_encoded: u8 = decoded.into();
             assert_eq!(re_encoded, *byte, "round-trip failed for {expected:?}");
         }
@@ -1389,10 +1619,11 @@ mod tests {
             (6, TransferRefuseReasonCode::SessionTerminating),
         ];
 
-        for (byte, _expected) in &cases {
+        for (byte, expected) in &cases {
             let decoded: TransferRefuseReasonCode = (*byte).into();
+            assert_eq!(decoded, *expected, "wrong variant for byte {byte}");
             let re_encoded: u8 = decoded.into();
-            assert_eq!(re_encoded, *byte);
+            assert_eq!(re_encoded, *byte, "round-trip failed for {expected:?}");
         }
     }
 
