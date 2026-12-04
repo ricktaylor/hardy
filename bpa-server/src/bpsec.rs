@@ -125,8 +125,8 @@ impl PatternKeySource {
     ///
     /// Every key must be a non-empty symmetric key (`kty: oct`) carrying a
     /// `key_ops` field, and every binding must reference a known key id.
-    /// The file must pass the owner-only permission policy
-    /// ([`check_key_file_permissions`]), on a reload as at startup.
+    /// The file must pass [`check_key_file_permissions`], on a reload as at
+    /// startup.
     pub fn load(config: &BPSecConfig) -> anyhow::Result<Self> {
         check_key_file_permissions(&config.keys_file)?;
 
@@ -792,14 +792,17 @@ mod tests {
 
 #[cfg(test)]
 mod load_tests {
-    use std::path::{Path, PathBuf};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
 
     use hardy_bpv7::{
         bpsec::key::{KeySource, Operation},
         eid::Eid,
     };
-
-    use std::fs;
 
     use super::{PatternKeySource, SecurityRole};
     use crate::config::{
@@ -815,10 +818,7 @@ mod load_tests {
         let path = dir.path().join("keys.jwks");
         fs::write(&path, json).unwrap();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         path
     }
 
@@ -982,14 +982,11 @@ mod load_tests {
         assert!(PatternKeySource::load(&config).is_ok());
     }
 
-    // The reload path applies the same owner-only policy as the config
-    // parse: a group-readable keys file is refused with the typed error,
-    // so a key file loosened after startup never replaces the loaded keys.
+    // A keys file whose permissions were loosened after startup never
+    // replaces the loaded keys on a reload.
     #[cfg(unix)]
     #[test]
     fn group_readable_key_file_is_refused() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let keys_path = write_keys(&dir, VALID_KEYS);
         fs::set_permissions(&keys_path, fs::Permissions::from_mode(0o640)).unwrap();

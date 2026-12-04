@@ -1,18 +1,16 @@
 use core::num::{NonZeroU64, NonZeroUsize};
-#[cfg(unix)]
-use std::fs;
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
 };
+#[cfg(unix)]
+use std::{fs, os::unix::fs::MetadataExt as _};
 
 use hardy_async::watcher::WatchMode;
 use hardy_bpa::node_ids::NodeIds;
 use hardy_bpv7::eid::Service;
 use hardy_eid_patterns::EidPattern;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use tracing::Level;
 
 use crate::error::Error;
@@ -71,9 +69,10 @@ mod log_level_serde {
     }
 }
 
-// A private-key file that fails the owner-only permission policy.
+/// An error from [`check_key_file_permissions`].
 #[derive(Debug, thiserror::Error)]
 pub enum KeyFileError {
+    /// The file is accessible by group or other.
     #[error(
         "key file '{}' has group/other permissions (mode {mode:04o}); \
          restrict to owner-only (chmod 0600)",
@@ -82,16 +81,21 @@ pub enum KeyFileError {
     Insecure { path: PathBuf, mode: u32 },
 }
 
-// The one key-file permission policy: a private-key file must not be
-// accessible by group or other (the sshd and PostgreSQL rule). Applied
-// as the configuration parses and again when a key file is reloaded. A
-// path whose metadata cannot be read, including one that does not exist
-// yet, passes: its absence surfaces when the consumer opens it.
-// Platforms without POSIX permission bits skip the check.
+/// Checks that a private-key file is accessible by its owner alone, as
+/// sshd and PostgreSQL require of theirs.
+///
+/// The check runs as the configuration parses and again when a key file is
+/// reloaded. A path whose metadata cannot be read, including one that does
+/// not exist yet, passes: the consumer reports it on open. A platform
+/// without POSIX permission bits skips the check.
+///
+/// # Errors
+///
+/// Returns [`KeyFileError::Insecure`] with the file's mode.
 pub fn check_key_file_permissions(path: &Path) -> Result<(), KeyFileError> {
     #[cfg(unix)]
-    if let Ok(meta) = fs::metadata(path) {
-        let mode = meta.mode() & 0o777;
+    if let Ok(metadata) = fs::metadata(path) {
+        let mode = metadata.mode() & 0o777;
         if mode & 0o077 != 0 {
             return Err(KeyFileError::Insecure {
                 path: path.to_path_buf(),
@@ -104,16 +108,14 @@ pub fn check_key_file_permissions(path: &Path) -> Result<(), KeyFileError> {
     Ok(())
 }
 
-// Deserializes a private-key file path through
-// `check_key_file_permissions`: the check rides the field's own
-// deserializer, so every key-bearing field enforces it without a central
-// walk to keep in sync.
+// Each key file field applies `check_key_file_permissions` through this
+// `deserialize_with` target, so no field is missed by a later walk.
 fn owner_only_key_file<'de, D>(deserializer: D) -> Result<PathBuf, D::Error>
 where
-    D: serde::Deserializer<'de>,
+    D: Deserializer<'de>,
 {
     let path = PathBuf::deserialize(deserializer)?;
-    check_key_file_permissions(&path).map_err(serde::de::Error::custom)?;
+    check_key_file_permissions(&path).map_err(D::Error::custom)?;
     Ok(path)
 }
 
@@ -299,13 +301,12 @@ impl Config {
             .build()?
             .try_deserialize()?;
 
-        // A tcpclv4 entry is `hardy_tcpclv4`'s own schema, so its TLS key
-        // file cannot ride `owner_only_key_file`; the policy applies to it
-        // once the file is parsed.
+        // `hardy_tcpclv4` owns the schema of a tcpclv4 entry, so its TLS key
+        // file is checked after the parse rather than by `owner_only_key_file`.
         #[cfg(feature = "tcpclv4")]
         for cla in &config.clas {
-            if let cla::ClaType::TcpClv4(tcpcl) = &cla.cla_type
-                && let Some(identity) = tcpcl.tls.as_ref().and_then(|tls| tls.identity.as_ref())
+            if let cla::ClaType::TcpClv4(tcpclv4) = &cla.cla_type
+                && let Some(identity) = tcpclv4.tls.as_ref().and_then(|tls| tls.identity.as_ref())
             {
                 check_key_file_permissions(&identity.key_file)?;
             }
@@ -318,24 +319,24 @@ impl Config {
 
 #[cfg(test)]
 pub mod tests {
+    // The std `Error` trait is aliased beside the crate's `Error`.
+    use std::{error::Error as StdError, iter::successors};
+    #[cfg(unix)]
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+
     #[cfg(feature = "tcpclv4")]
     use hardy_tcpclv4::tls::ClientAuth;
     use serial_test::serial;
 
     use super::*;
 
-    // Helper: an error and its whole source chain as one string, so an
-    // assertion can match text a source carries rather than only the
-    // top-level message.
-    pub fn error_chain(err: &dyn std::error::Error) -> String {
-        let mut out = err.to_string();
-        let mut source = err.source();
-        while let Some(e) = source {
-            out.push_str(": ");
-            out.push_str(&e.to_string());
-            source = e.source();
-        }
-        out
+    // A serde `custom` message is carried by a source of the config error,
+    // not by its own `Display`.
+    pub fn error_chain(err: &(dyn StdError + 'static)) -> String {
+        successors(Some(err), |e| (*e).source())
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(": ")
     }
 
     // Helper: write a config file and load it.
@@ -755,7 +756,7 @@ storage:
         feature = "tcpclv4"
     ))]
     fn example_config_parses() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         Config::load(Some(root.join("config.yaml"))).expect("the shipped config.yaml must parse");
         Config::load(Some(root.join("examples/config.yaml")))
             .expect("the example config.yaml must parse");
@@ -815,10 +816,7 @@ admin-endpoints:
         )
         .unwrap();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&keys_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        fs::set_permissions(&keys_path, fs::Permissions::from_mode(0o600)).unwrap();
 
         let config_path = dir.path().join("config.yaml");
         std::fs::write(
@@ -843,22 +841,19 @@ admin-endpoints:
         assert!(config.bpsec.is_none());
     }
 
-    // A group-readable BPSec keys file is refused at parse: the check
-    // rides the field's deserializer, so a misconfigured key never
-    // reaches its consumer.
+    // The field's deserializer refuses the file, so the typed error is only
+    // reachable as text.
     #[test]
     #[serial]
     #[cfg(unix)]
     fn insecure_bpsec_keys_file_is_refused() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let keys_path = dir.path().join("keys.jwks");
-        std::fs::write(&keys_path, r#"{ "keys": [] }"#).unwrap();
-        std::fs::set_permissions(&keys_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        fs::write(&keys_path, r#"{ "keys": [] }"#).unwrap();
+        fs::set_permissions(&keys_path, fs::Permissions::from_mode(0o640)).unwrap();
 
         let config_path = dir.path().join("config.yaml");
-        std::fs::write(
+        fs::write(
             &config_path,
             format!("bpsec:\n  keys-file: \"{}\"\n", keys_path.display()),
         )
@@ -871,21 +866,17 @@ admin-endpoints:
         assert!(err.contains("group/other permissions"), "{err}");
     }
 
-    // A group-readable TLS private key in a tcpclv4 CLA entry is refused
-    // at parse by the same field-level check.
     #[test]
     #[serial]
     #[cfg(all(unix, feature = "tcpclv4"))]
     fn insecure_cla_tls_key_file_is_refused() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let key_path = dir.path().join("node.key");
-        std::fs::write(&key_path, "").unwrap();
-        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        fs::write(&key_path, "").unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o640)).unwrap();
 
         let config_path = dir.path().join("config.yaml");
-        std::fs::write(
+        fs::write(
             &config_path,
             format!(
                 "clas:\n  - name: tcp\n    type: tcpclv4\n    tls:\n      identity:\n        cert-file: \"{}\"\n        key-file: \"{}\"\n",
@@ -895,11 +886,13 @@ admin-endpoints:
         )
         .unwrap();
 
-        let Err(err) = Config::load(Some(config_path)) else {
+        let Err(Error::KeyFile(KeyFileError::Insecure { path, mode })) =
+            Config::load(Some(config_path))
+        else {
             panic!("a group-readable TLS key must be refused");
         };
-        let err = error_chain(&err);
-        assert!(err.contains("group/other permissions"), "{err}");
+        assert_eq!(path, key_path);
+        assert_eq!(mode, 0o640);
     }
 
     // The removed `address` key of a tcpclv4 CLA entry is refused with the

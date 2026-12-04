@@ -4,8 +4,7 @@
 // The `config` module is pure data; turning that data into running
 // subsystems is this module's job, inline in `BpaServer::new`. Crate-local
 // runtime types construct themselves from config (`PatternKeySource::load`,
-// `StaticRoutesAgent`); the gRPC front end is assembled by the `grpc`
-// module.
+// `StaticRoutesAgent`); the gRPC server is assembled by the `grpc` module.
 
 #[cfg(feature = "grpc")]
 use core::num::NonZeroU64;
@@ -52,8 +51,8 @@ use crate::static_routes::StaticRoutesAgent;
 pub struct BpaServer {
     bpa: Arc<Bpa>,
     recover_storage: bool,
+    /// The composed gRPC server, not yet serving.
     #[cfg(feature = "grpc")]
-    // The composed gRPC front end, not yet serving.
     grpc: Option<GrpcServer>,
     tasks: TaskPool,
 }
@@ -373,11 +372,11 @@ impl BpaServer {
 
         bpa.start(recover_storage).await;
 
-        // A gRPC transport failure fires this channel; a clean cancel-driven
-        // shutdown leaves the sender to drop. Checked after shutdown so the
-        // failure keys the process exit status, matching a bind failure.
+        // A transport failure is sent on this channel; a cancel-driven
+        // shutdown drops the sender. The failure is read after shutdown and
+        // sets the process exit status, as a bind failure does.
         #[cfg(feature = "grpc")]
-        let grpc_failure = if let Some(grpc) = grpc {
+        let failure_rx = if let Some(grpc) = grpc {
             let cancel = tasks.cancel_token().clone();
             let (tx, rx) = oneshot::channel();
             hardy_async::spawn!(tasks, "grpc_server", async move {
@@ -399,10 +398,10 @@ impl BpaServer {
 
         info!("Stopped");
 
-        // After `shutdown` the serve task has ended, so the sender is either
-        // fired (transport failure) or dropped (clean shutdown).
+        // The serve task has ended with `shutdown`, so the sender has sent or
+        // been dropped.
         #[cfg(feature = "grpc")]
-        if let Some(rx) = grpc_failure
+        if let Some(rx) = failure_rx
             && let Ok(err) = rx.await
         {
             return Err(err.into());

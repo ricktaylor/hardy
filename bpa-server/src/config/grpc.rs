@@ -1,15 +1,17 @@
 use core::num::NonZeroUsize;
 use std::{net::SocketAddr, time::Duration};
 
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{Error as _, IntoDeserializer, value},
+};
 
 fn default_drain_timeout() -> Duration {
     Duration::from_secs(5)
 }
 
-// A duration: jiff's ISO 8601 or friendly string (`5s`, `1m 30s`, `PT30S`),
-// written back in the friendly format. Zero is allowed, meaning the wait is
-// disabled outright.
+/// A duration field, read as jiff's ISO 8601 or friendly string (`5s`,
+/// `1m 30s`, `PT30S`) and written in the friendly format.
 mod duration {
     use std::time::Duration;
 
@@ -64,19 +66,15 @@ mod duration {
         }
     }
 
-    // An optional duration that must not be zero.
-    //
-    // Every field using this is a stall bound, where zero disables the
-    // protection rather than relaxing it: a zero handshake refuses every
-    // registration, a zero idle or claim closes every session at its first
-    // quiet moment, and a zero grace puts the rate deadline in the past
-    // before a byte has moved. Omit the key to take the default.
+    /// An optional duration that must not be zero.
+    ///
+    /// Every field read through it is a bound on a wait, and a zero bound has
+    /// already passed when the first wait it covers begins, so zero is
+    /// refused. An absent key takes the default.
     pub mod nonzero_option {
         use std::time::Duration;
 
-        use serde::{Deserializer, de::Error as _};
-
-        pub use super::option::serialize;
+        use serde::{Deserializer, Serializer, de::Error as _};
 
         pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Duration>, D::Error>
         where
@@ -88,37 +86,37 @@ mod duration {
             }
             Ok(duration)
         }
+
+        pub fn serialize<S>(duration: &Option<Duration>, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            super::option::serialize(duration, serializer)
+        }
     }
 }
 
-// A BPA registration surface the gRPC front end can host. Listed by
-// name in `grpc.services`; an unknown name is refused at parse with the
-// known ones listed.
+/// A `hardy-proto` API the gRPC server can serve, named in `grpc.services`.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum GrpcService {
-    // Remote convergence-layer adapters.
+    /// The API remote convergence-layer adapters register through.
     Cla,
-    // Remote low-level services, which exchange whole BPv7 bundles.
+    /// The API remote services register through to exchange whole bundles.
     Service,
-    // Remote applications, which exchange payloads (ADUs).
+    /// The API remote applications register through to exchange ADUs.
     Application,
-    // Remote routing agents.
+    /// The API remote routing agents register through.
     Routing,
 }
 
-// The service list must name at least one surface and each at most once:
-// an empty list is a misconfiguration (omit the `grpc` section to run no
-// gRPC server), and a repeated surface is a mistake, not a doubled mount.
-// Each name re-enters the derived `GrpcService` deserializer, the one
-// source of the kebab-case mapping, so an unknown name is refused with
-// the valid ones listed.
+// Each name is parsed by the derived `GrpcService` deserializer, the one
+// source of the kebab-case mapping, so an unknown name is refused with the
+// known ones listed.
 fn at_least_one_service<'de, D>(deserializer: D) -> Result<Vec<GrpcService>, D::Error>
 where
-    D: serde::Deserializer<'de>,
+    D: Deserializer<'de>,
 {
-    use serde::de::{Error, IntoDeserializer};
-
     let names = Vec::<String>::deserialize(deserializer)?;
     if names.is_empty() {
         return Err(D::Error::custom(
@@ -127,9 +125,8 @@ where
     }
     let mut services = Vec::with_capacity(names.len());
     for name in names {
-        let service = GrpcService::deserialize(name.as_str().into_deserializer()).map_err(
-            |e: serde::de::value::Error| D::Error::custom(format_args!("grpc.services: {e}")),
-        )?;
+        let service = GrpcService::deserialize(name.as_str().into_deserializer())
+            .map_err(|e: value::Error| D::Error::custom(format_args!("grpc.services: {e}")))?;
         if services.contains(&service) {
             return Err(D::Error::custom(format!(
                 "grpc.services lists {service:?} more than once"
@@ -140,93 +137,90 @@ where
     Ok(services)
 }
 
+/// The `grpc.limits` section: the [`hardy_proto::server::Limits`] of every
+/// served API.
+///
+/// An absent field takes the default documented on the matching `Limits`
+/// field.
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields, default, rename_all = "kebab-case")]
 pub struct LimitsConfig {
-    // The longest a new call may take to send its first message: the
-    // register that opens a session, or the metadata that opens a
-    // streaming data-plane call. Absent defers to the surface default
-    // (10s).
+    /// The longest a call may take to send its first message. Default: `10s`.
     #[serde(with = "duration::nonzero_option")]
     pub handshake: Option<Duration>,
 
-    // The longest a live session may leave any single wait unanswered:
-    // the next inbound chunk, room for the next outbound chunk, the ack
-    // after the last chunk, or room on the session stream for the next
-    // event. Exceeding it closes the session. Absent defers to the
-    // surface default (30s).
+    /// The longest a client may leave any single wait in a live session
+    /// unanswered. Default: `30s`.
     #[serde(with = "duration::nonzero_option")]
     pub idle: Option<Duration>,
 
-    // The longest an announced delivery or forwarding may wait for the
-    // call that collects it. Absent defers to the surface default (30s).
+    /// The longest an announced delivery or forwarding may wait for the call
+    /// that collects it. Default: `30s`.
     #[serde(with = "duration::nonzero_option")]
     pub claim: Option<Duration>,
 
-    // How long a transfer runs before `min_rate` starts to apply. Unused
-    // when `min_rate` is zero. Absent defers to the surface default
-    // (30s).
+    /// The time a transfer may spend waiting for its client before
+    /// `min-rate` applies. Default: `30s`.
     #[serde(with = "duration::nonzero_option")]
     pub grace: Option<Duration>,
 
-    // The bytes per second a transfer must sustain once its grace is
-    // spent. Zero disables the rate floor, leaving only `idle`. Absent
-    // defers to the surface default (1024).
+    /// The rate, in bytes per second, a transfer must sustain once its grace
+    /// is spent. Default: `1024`.
+    ///
+    /// Zero disables the rate rule and leaves only `idle`.
     pub min_rate: Option<u64>,
 
-    // The live sessions this surface serves at once; a registration that
-    // finds no free slot is refused with `RESOURCE_EXHAUSTED`. Absent
-    // defers to the surface default (64).
+    /// The number of sessions each API serves at once. Default: `64`.
     pub max_sessions: Option<NonZeroUsize>,
 }
 
-// The `grpc` section: the gRPC front end serving BPA registration to
-// remote CLAs, services, applications, and routing agents. Absent runs
-// no gRPC server. The transport is owned and assembled by this crate
-// (`hardy-proto` provides the per-surface services), so the defaults are
-// this crate's own.
+/// The `grpc` section: the gRPC server remote CLAs, services, applications
+/// and routing agents register through.
+///
+/// An absent section runs no gRPC server.
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct GrpcConfig {
-    // The listen address; absent defers to the server default
-    // (`[::1]:50051`).
+    /// The listen address. Default: `[::1]:50051`.
     #[serde(default)]
     pub address: Option<SocketAddr>,
 
-    // The services to expose, e.g. `["application", "cla", "service",
-    // "routing"]`; required and non-empty.
+    /// The APIs to serve, at least one of `application`, `cla`, `service`
+    /// and `routing`, each at most once. Required.
     #[serde(deserialize_with = "at_least_one_service")]
     pub services: Vec<GrpcService>,
 
-    // How long a graceful shutdown waits for open gRPC connections to
-    // drain before abandoning them, as a duration string; `0s` cuts
-    // them immediately. The drain is shutdown's one unbounded wait: a
-    // client holding an unread response stream keeps its connection
-    // open indefinitely.
+    /// The time a graceful shutdown waits for open connections to drain
+    /// before closing them, as a duration string. Default: `5s`.
+    ///
+    /// A client holding an unread response stream keeps its connection open
+    /// indefinitely, so the drain has a deadline. `0s` closes connections at
+    /// once.
     #[serde(default = "default_drain_timeout", with = "duration")]
     pub drain_timeout: Duration,
 
+    /// The limits of every served API, documented on [`LimitsConfig`].
     #[serde(default)]
     pub limits: LimitsConfig,
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use serial_test::serial;
+    use tempfile::tempdir;
 
     use super::*;
     use crate::config::{Config, tests::error_chain};
 
-    // A `grpc` section enabling no services is refused at parse: absent
-    // and all-off are different spellings, and only an absent section
-    // means "no gRPC server".
     #[test]
     #[serial]
     fn grpc_no_services_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
 
         let path = dir.path().join("all-off.yaml");
-        std::fs::write(&path, "grpc:\n  services: []\n").unwrap();
+        fs::write(&path, "grpc:\n  services: []\n").unwrap();
         let Err(err) = Config::load(Some(path)) else {
             panic!("expected a parse error");
         };
@@ -234,7 +228,7 @@ mod tests {
         assert!(err.contains("at least one"), "{err}");
 
         let path = dir.path().join("missing.yaml");
-        std::fs::write(&path, "grpc:\n  address: \"[::1]:50051\"\n").unwrap();
+        fs::write(&path, "grpc:\n  address: \"[::1]:50051\"\n").unwrap();
         let Err(err) = Config::load(Some(path)) else {
             panic!("expected a parse error");
         };
@@ -245,28 +239,26 @@ mod tests {
         );
     }
 
-    // Unknown gRPC service names are refused at parse with the known ones
-    // listed.
     #[test]
     #[serial]
     fn grpc_unknown_service_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let path = dir.path().join("grpc.yaml");
-        std::fs::write(&path, "grpc:\n  services: [\"clas\"]\n").unwrap();
+        fs::write(&path, "grpc:\n  services: [\"clas\"]\n").unwrap();
         let Err(err) = Config::load(Some(path)) else {
             panic!("expected a parse error");
         };
+        // The known names are listed with the refusal.
         let err = error_chain(&err);
         assert!(err.contains("application"), "{err}");
     }
 
-    // The service list parses into the typed surfaces it names.
     #[test]
     #[serial]
     fn grpc_services_list() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let path = dir.path().join("list.yaml");
-        std::fs::write(&path, "grpc:\n  services: [\"application\", \"routing\"]\n").unwrap();
+        fs::write(&path, "grpc:\n  services: [\"application\", \"routing\"]\n").unwrap();
 
         let config = Config::load(Some(path)).expect("the service list must parse");
         let services = config.grpc.expect("grpc section must be present").services;
@@ -276,19 +268,17 @@ mod tests {
         );
     }
 
-    // The drain timeout is a duration string: defaulted when absent,
-    // zero allowed (cut connections immediately), garbage refused.
     #[test]
     #[serial]
     fn grpc_drain_timeout_parses_as_a_duration() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let path = dir.path().join("config.yaml");
 
-        std::fs::write(&path, "grpc:\n  services: [\"application\"]\n").unwrap();
+        fs::write(&path, "grpc:\n  services: [\"application\"]\n").unwrap();
         let config = Config::load(Some(path.clone())).unwrap();
         assert_eq!(config.grpc.unwrap().drain_timeout, Duration::from_secs(5));
 
-        std::fs::write(
+        fs::write(
             &path,
             "grpc:\n  services: [\"application\"]\n  drain-timeout: 0s\n",
         )
@@ -296,7 +286,7 @@ mod tests {
         let config = Config::load(Some(path.clone())).unwrap();
         assert_eq!(config.grpc.unwrap().drain_timeout, Duration::ZERO);
 
-        std::fs::write(
+        fs::write(
             &path,
             "grpc:\n  services: [\"application\"]\n  drain-timeout: eventually\n",
         )
@@ -311,10 +301,10 @@ mod tests {
     #[test]
     #[serial]
     fn grpc_limits_parse_as_durations() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let path = dir.path().join("config.yaml");
 
-        std::fs::write(&path, "grpc:\n  services: [\"application\"]\n").unwrap();
+        fs::write(&path, "grpc:\n  services: [\"application\"]\n").unwrap();
         let config = Config::load(Some(path.clone())).unwrap();
         let limits = config.grpc.unwrap().limits;
         assert_eq!(limits.handshake, None);
@@ -324,7 +314,7 @@ mod tests {
         assert_eq!(limits.min_rate, None);
         assert_eq!(limits.max_sessions, None);
 
-        std::fs::write(
+        fs::write(
             &path,
             "grpc:\n  services: [\"application\"]\n  limits:\n    handshake: 11s\n    idle: 1m 12s\n    claim: 13s\n    grace: 14s\n    min-rate: 4096\n    max-sessions: 17\n",
         )
@@ -338,7 +328,7 @@ mod tests {
         assert_eq!(limits.min_rate, Some(4096));
         assert_eq!(limits.max_sessions, NonZeroUsize::new(17));
 
-        std::fs::write(
+        fs::write(
             &path,
             "grpc:\n  services: [\"application\"]\n  limits:\n    idle: 2m\n",
         )
@@ -348,7 +338,7 @@ mod tests {
         assert_eq!(limits.idle, Some(Duration::from_secs(120)));
         assert_eq!(limits.handshake, None);
 
-        std::fs::write(
+        fs::write(
             &path,
             "grpc:\n  services: [\"application\"]\n  limits:\n    min-rate: 0\n",
         )
@@ -357,7 +347,7 @@ mod tests {
         let limits = config.grpc.unwrap().limits;
         assert_eq!(limits.min_rate, Some(0));
 
-        std::fs::write(
+        fs::write(
             &path,
             "grpc:\n  services: [\"application\"]\n  limits:\n    idle: forever\n",
         )
@@ -368,7 +358,7 @@ mod tests {
         let err = error_chain(&err);
         assert!(err.contains("invalid duration"), "{err}");
 
-        std::fs::write(
+        fs::write(
             &path,
             "grpc:\n  services: [\"application\"]\n  limits:\n    max-sessions: 0\n",
         )
@@ -383,11 +373,11 @@ mod tests {
     #[test]
     #[serial]
     fn a_zero_stall_bound_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let path = dir.path().join("config.yaml");
 
         for key in ["handshake", "idle", "claim", "grace"] {
-            std::fs::write(
+            fs::write(
                 &path,
                 format!("grpc:\n  services: [\"application\"]\n  limits:\n    {key}: 0s\n"),
             )
@@ -395,21 +385,17 @@ mod tests {
             let Err(err) = Config::load(Some(path.clone())) else {
                 panic!("{key} must refuse a zero duration");
             };
-            assert!(
-                error_chain(&err).contains("duration must not be zero"),
-                "{key}: {}",
-                error_chain(&err)
-            );
+            let err = error_chain(&err);
+            assert!(err.contains("duration must not be zero"), "{key}: {err}");
         }
     }
 
-    // A repeated surface is a mistake, not a doubled mount.
     #[test]
     #[serial]
     fn grpc_duplicate_service_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let path = dir.path().join("dup.yaml");
-        std::fs::write(&path, "grpc:\n  services: [\"cla\", \"cla\"]\n").unwrap();
+        fs::write(&path, "grpc:\n  services: [\"cla\", \"cla\"]\n").unwrap();
         let Err(err) = Config::load(Some(path)) else {
             panic!("expected a parse error");
         };

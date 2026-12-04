@@ -11,8 +11,8 @@ use crate::bpsec::SecurityRole;
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct BPSecConfig {
     /// Path to a JWK Set file (RFC 7517 Section 5).
-    /// The file MUST have owner-only permissions (0600 on Unix); a
-    /// group/other-accessible file is refused at parse and on reload.
+    /// The file must be accessible by its owner alone (mode 0600 on Unix). A
+    /// file accessible by group or other is refused at parse and on reload.
     #[serde(deserialize_with = "owner_only_key_file")]
     pub keys_file: PathBuf,
 
