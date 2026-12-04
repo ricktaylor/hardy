@@ -837,8 +837,31 @@ mod tests {
         assert_eq!(r, Err(Bytes::from_static(b"bundle")));
     }
 
+    // Exactly max_idle busy connections is the bound, not over it: an
+    // inclusive comparison would keep signalling dials past it.
     #[tokio::test]
     async fn queues_on_busy_session_at_capacity() {
+        let (conn1, rx1) = conn(1);
+        let (conn2, rx2) = conn(2);
+        serve_completed(rx1);
+        serve_completed(rx2);
+
+        let pool = ConnectionPool::new(conn1, Origin::Dialled, Arc::new(MockSink), addr(4556), 2);
+        make_busy(&pool);
+        pool.inner
+            .lock()
+            .unwrap()
+            .active
+            .insert(conn2.local_addr, conn2.tx);
+
+        let r = pool
+            .try_send(Bytes::from_static(b"bundle"), OnBusy::Dial)
+            .await;
+        assert_eq!(r, Ok(TransferOutcome::Completed));
+    }
+
+    #[tokio::test]
+    async fn queues_on_busy_session_over_capacity() {
         let (conn1, rx1) = conn(1);
         let (conn2, rx2) = conn(2);
         serve_completed(rx1);
@@ -858,6 +881,53 @@ mod tests {
             .try_send(Bytes::from_static(b"bundle"), OnBusy::Dial)
             .await;
         assert_eq!(r, Ok(TransferOutcome::Completed));
+    }
+
+    // Concurrent dials can overshoot max_idle; the overshoot is reclaimed
+    // when a connection completes a transfer while another is still active.
+    #[tokio::test]
+    async fn excess_connection_is_shed_on_return() {
+        let (conn1, rx1) = conn(1);
+        let (conn2, _rx2) = conn(2);
+        serve_completed(rx1);
+
+        let pool = ConnectionPool::new(conn1, Origin::Dialled, Arc::new(MockSink), addr(4556), 1);
+        pool.inner
+            .lock()
+            .unwrap()
+            .active
+            .insert(conn2.local_addr, conn2.tx);
+
+        let r = pool
+            .try_send(Bytes::from_static(b"bundle"), OnBusy::Dial)
+            .await;
+        assert_eq!(r, Ok(TransferOutcome::Completed));
+
+        let inner = pool.inner.lock().unwrap();
+        assert!(
+            inner.idle.is_empty(),
+            "the excess connection must be shed, not returned to idle"
+        );
+        assert_eq!(inner.active.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn try_send_gives_up_after_bounded_retries() {
+        let (conn, _rx) = conn(1);
+        let pool = ConnectionPool::new(conn, Origin::Dialled, Arc::new(MockSink), addr(4556), 6);
+        // Nothing idle or active can take the bundle, and OnBusy::Queue
+        // rules out signalling a dial.
+        pool.inner.lock().unwrap().idle.clear();
+
+        // The timeout only bounds a regression; the retry cap is reached at
+        // once.
+        let r = timeout(
+            Duration::from_secs(5),
+            pool.try_send(Bytes::from_static(b"bundle"), OnBusy::Queue),
+        )
+        .await
+        .expect("try_send must give up after bounded retries");
+        assert_eq!(r, Err(Bytes::from_static(b"bundle")));
     }
 
     #[tokio::test]
