@@ -162,7 +162,7 @@ The library is `no_std` compatible, suitable for embedded platforms with only a 
 
 Feature flags control optional functionality:
 
-- **`std`**: Enables system clock access for `CreationTimestamp` generation and propagates `std` to cryptographic dependencies. Without this feature, timestamps follow RFC 9171's "no accurate clock" behaviour.
+- **`std`**: Enables system clock access for `CreationTimestamp` generation, computes CRC-32C on x86-64 and aarch64 through the `crc32c` crate (the CPU's CRC instructions, detected at runtime, with a software fallback), and propagates `std` to cryptographic dependencies. Without this feature, timestamps follow RFC 9171's "no accurate clock" behaviour and CRC-32C uses a slice-by-16 table, as it also does with the feature on any other architecture.
 - **`serde`**: Enables serde-based serialization of bundle structures. Requires `std`.
 - **`rfc9173`**: Enables RFC 9173 default security contexts (HMAC-SHA and AES-GCM variants). Enables `bpsec`.
 - **`critical-section`**: Enables the `portable-atomic` critical-section fallback for targets without native 64-bit atomics (e.g., thumbv6m). Requires a `critical-section` implementation from your HAL or runtime.
