@@ -56,6 +56,16 @@ The summary is a third-person, present-tense statement of what the item does, as
 
 **Don't.** `/// Get the timestamp.`, `/// This function will return the timestamp.`
 
+### RD22 MUST open a summary with the item's noun or a third-person verb, never with an interrogative
+
+Project rule. `How`, `What`, `When`, `Where`, `Which`, `Why` and `Whether` open an indirect question, which the reader completes into a sentence before it parses. std writes the noun the word stands for, or the verb: a type or field is "The origin of…", "The instant…", "The reason…", "An error from…"; a predicate is "Returns `true` if…"; a boolean field states what is in force when it is set. A `//` comment takes the same shape under C70.
+
+**Do.** `/// Returns `true` if `eid` identifies this node.`, `/// The instant the bundle's lifetime ends.`, `/// An error from [`parse_headers`].`
+
+**Don't.** `/// Whether `eid` identifies this node.`, `/// When the bundle's lifetime ends.`, `/// Why [`parse_headers`] failed.`
+
+**Check.** `git diff --name-only HEAD -- '*.rs' | xargs -r grep -nE '^\s*(///|//!)\s*(How|What|Why|When|Where|Which|Whether)\b'` prints nothing.
+
 ### RD7 SHOULD use structured sections for an item with non-trivial behaviour
 
 Sections and order: RD8. std's `Vec::with_capacity`:
@@ -202,5 +212,6 @@ The checks are the list below.
 - [ ] Does the code do what the doc says it does? (RD21)
 - [ ] Does every public item reachable through a public module path have a doc comment? (RD4)
 - [ ] Are the sections the standard ones with `# Examples` last, and does every `Result`-returning function have `# Errors`? (RD8, RD9)
+- [ ] Does every summary open with the item's noun or a third-person verb, never with an interrogative? (RD22)
 - [ ] Is every RFC reference a reference-style link at the bottom of the comment? (RD14)
 - [ ] Is every field of a `serde` `Config` struct documented? (RD17)
