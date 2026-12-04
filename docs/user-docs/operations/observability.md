@@ -24,8 +24,7 @@ Then start Hardy — it will automatically export telemetry to
 
 ## Configuration
 
-OpenTelemetry is enabled by default. When an OTLP collector is
-reachable, Hardy automatically exports logs, traces, and metrics.
+OpenTelemetry is enabled by default in `hardy-bpa-server`; `hardy-tcpclv4-server` and `hardy-tvr` include it only when built with the `otel` feature. When an OTLP collector is reachable, Hardy automatically exports logs, traces, and metrics.
 
 ### OTLP Endpoint
 
@@ -35,15 +34,14 @@ environment variable:
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP collector address. | `http://localhost:4317` |
-| `OTEL_SERVICE_NAME` | Service name reported in telemetry. | Binary name |
 
 ### Log Levels
 
 | Level | Description |
 |-------|-------------|
-| `error` | Errors only (default). |
+| `error` | Errors only. |
 | `warn` | Warnings and errors. |
-| `info` | Informational messages, warnings, and errors. |
+| `info` | Informational messages, warnings, and errors (default). |
 | `debug` | Debug output including internal state changes. |
 | `trace` | Most verbose — all internal details including per-bundle processing. |
 
@@ -54,7 +52,7 @@ for how to set the log level.
 
 Hardy uses structured logging. Log output goes to two destinations:
 
-1. **Console** — human-readable formatted output to stderr.
+1. **Console** — human-readable formatted output to stdout.
 2. **OTLP** — structured log records exported to the collector.
 
 Logs include structured fields such as bundle IDs, peer addresses, and
@@ -154,8 +152,7 @@ The store logs the same 95%/90% edge-triggered `info` lines, measured on the liv
 
 ### TCPCLv4 Metrics
 
-When TCPCLv4 is enabled (embedded or standalone), the following metrics
-are available:
+When TCPCLv4 is enabled, embedded in `hardy-bpa-server` or as a standalone `hardy-tcpclv4-server` built with the `otel` feature, the following metrics are available:
 
 #### Sessions
 
@@ -190,8 +187,7 @@ are available:
 
 ### TVR Metrics
 
-When the [TVR agent](https://github.com/ricktaylor/hardy/blob/main/tvr/README.md)
-is deployed, the following additional metrics are available:
+When the [TVR agent](https://github.com/ricktaylor/hardy/blob/main/tvr/README.md) is built with the `otel` feature, the following additional metrics are available:
 
 | Metric | Type | Description |
 |--------|------|-------------|
