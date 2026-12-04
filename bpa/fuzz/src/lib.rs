@@ -33,6 +33,7 @@ fn get_runtime() -> &'static Runtime {
                 env!("CARGO_PKG_VERSION"),
                 LogLevel::default(),
             )
+            .unwrap()
         });
         (rt, guard)
     })

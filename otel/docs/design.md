@@ -39,7 +39,7 @@ All providers use OTLP export over gRPC (via tonic) to a collector at `localhost
 
 ### Single init() Entry Point
 
-Rather than requiring applications to configure each provider separately, `init()` sets up all three signal types with sensible defaults. It returns an `OtelGuard` that the caller must keep alive; dropping the guard triggers provider shutdown with proper flushing.
+Rather than requiring applications to configure each provider separately, `init()` sets up all three signal types with sensible defaults. It returns an `OtelGuard` that the caller must keep alive; dropping the guard triggers provider shutdown with proper flushing. An exporter that refuses its `OTEL_EXPORTER_OTLP_*` configuration (an endpoint that is not a URI, say) is an `InitError` for the binary to report at startup; `init()` builds all three exporters before it installs anything global, so the error leaves no state behind. Installing a second subscriber or `metrics` recorder is a caller's bug, and panics.
 
 This trades flexibility for simplicity - most Hardy applications need identical telemetry configuration. The `level` parameter (a `LogLevel`) sets the default log level, which can be overridden at runtime via the `RUST_LOG` environment variable (e.g. `RUST_LOG=debug` or `RUST_LOG=hardy_bpa=trace`).
 

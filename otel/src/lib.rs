@@ -16,6 +16,7 @@
 //!
 //! - [`LogLevel`] — the `log-level` setting, `info` unless configured.
 //! - [`init`] / [`OtelGuard`] — the subscriber, and the guard to hold.
+//! - [`InitError`] — an OTLP exporter refusing its configuration.
 //!
 //! # Feature flags
 //!
@@ -35,6 +36,8 @@ use core::{
     str::FromStr,
 };
 
+#[cfg(feature = "otlp")]
+pub use opentelemetry_otlp::ExporterBuildError;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use thiserror::Error;
@@ -109,6 +112,22 @@ impl Display for LogLevel {
             Level::TRACE => "trace",
         })
     }
+}
+
+/// Returned when [`init`] fails. Without the `otlp` feature `init` cannot
+/// fail, and this enum has no variants.
+#[derive(Debug, Error)]
+pub enum InitError {
+    /// An OTLP exporter refused its configuration, read from the
+    /// `OTEL_EXPORTER_OTLP_*` environment variables.
+    #[cfg(feature = "otlp")]
+    #[error("the OTLP {signal} exporter refused its configuration")]
+    Exporter {
+        /// The signal whose exporter failed: `traces`, `metrics`, or `logs`.
+        signal: &'static str,
+        /// The exporter's error, naming the setting.
+        source: ExporterBuildError,
+    },
 }
 
 /// Returned when a [`LogLevel`] fails to parse.

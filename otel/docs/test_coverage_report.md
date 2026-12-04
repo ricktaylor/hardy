@@ -76,6 +76,12 @@ The `hardy-otel` crate has no formal LLRs — it is internal infrastructure. The
 
 **Total: 7 tests (2 under the `serde` feature).**
 
+### Init Error Test (`tests/init_error.rs`, `otlp` feature)
+
+| Test Function | Assertions | Scope |
+| :--- | :--- | :--- |
+| `a_malformed_endpoint_is_an_exporter_error` | 1 | A malformed `OTEL_EXPORTER_OTLP_ENDPOINT` is `InitError::Exporter` for `traces` |
+
 ### Integration Tests (`tests/test_otel_export.sh`)
 
 | Test | Scope |
@@ -92,8 +98,9 @@ Uses a minimal OpenTelemetry Collector (contrib image) with file exporters. Test
 | :--- | :--- | :--- | :--- | :--- |
 | UTP-OTEL-01 | Metrics bridge unit tests | 28 | 28 | Complete |
 | UTP-OTEL-01 §3.0 | `LogLevel` tests | 7 | 7 | Complete |
+| UTP-OTEL-01 §3.0.1 | `init` error test | 1 | 1 | Complete |
 | OTEL-01..03 | OTLP export integration (traces, metrics, logs) | 3 | 3 | Complete (`test_otel_export.sh`) |
-| | **Total** | **38** | **38** | **100%** |
+| | **Total** | **39** | **39** | **100%** |
 
 ## 4. Line Coverage
 
@@ -134,7 +141,7 @@ The 2 uncovered lines in `metrics_otel.rs`:
 | Counter/histogram | No readable state for assertions | Low | OTEL SDK owns aggregation; verified via no-panic + registration cache presence |
 | Console `init` | No test | Low | `console.rs` installs a global subscriber, which a test binary can do only once; CI lints the build without `otlp` |
 
-Note: `otlp.rs` is not unit-tested but is fully covered by the OTEL export integration test ([`COMP-OTEL-01`](component_test_plan.md)). This is by design — it requires an OTLP endpoint and sets global state.
+Note: `otlp.rs`'s success path is not unit-tested but is fully covered by the OTEL export integration test ([`COMP-OTEL-01`](component_test_plan.md)). This is by design — it requires an OTLP endpoint and sets global state. Its error path, which installs nothing, is tested by `tests/init_error.rs`.
 
 ## 6. Conclusion
 

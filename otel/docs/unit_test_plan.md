@@ -35,7 +35,7 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 
 ## 3. Unit Test Cases
 
-The metrics bridge tests (§3.1 onwards) are located in `otel/src/metrics_otel.rs` and need the `otlp` feature. The `LogLevel` tests are in `otel/tests/log_level.rs`.
+The metrics bridge tests (§3.1 onwards) are located in `otel/src/metrics_otel.rs` and need the `otlp` feature. The `LogLevel` tests are in `otel/tests/log_level.rs`, and the `init` error test, which needs `otlp`, is in `otel/tests/init_error.rs`.
 
 ### 3.0 Log Level (LogLevel)
 
@@ -48,6 +48,12 @@ The metrics bridge tests (§3.1 onwards) are located in `otel/src/metrics_otel.r
 | **Display** | `display_writes_the_lowercase_name` | `to_string()` | The lowercase name |
 | **Serialize round trip** (`serde`) | `serializes_the_lowercase_name_and_parses_back` | serialize then parse each level | The lowercase name; the same level back |
 | **Deserialize refused** (`serde`) | `an_unknown_name_is_refused` | `"banana"` | The `ParseLogLevelError` message |
+
+### 3.0.1 Init Errors
+
+| Test Scenario | Test Function | Operation | Expected Value |
+| ----- | ----- | ----- | ----- |
+| **Malformed endpoint** | `a_malformed_endpoint_is_an_exporter_error` | `init` with `OTEL_EXPORTER_OTLP_ENDPOINT=not a uri` | `InitError::Exporter` for `traces` |
 
 ### 3.1 Gauge State Tracking (InnerGauge)
 
@@ -124,6 +130,6 @@ The metrics bridge tests (§3.1 onwards) are located in `otel/src/metrics_otel.r
 
 * **Command:** `cargo test -p hardy-otel --all-features`, and `cargo test -p hardy-otel` for the `LogLevel` tests without `serde`.
 
-* **Pass Criteria:** All 35 tests listed above must return `ok` under `--all-features`.
+* **Pass Criteria:** All 36 tests listed above must return `ok` under `--all-features`.
 
 * **Coverage Target:** 100% line coverage for `src/metrics_otel.rs` (all `GaugeFn`, `CounterFn`, `HistogramFn` trait methods and `Recorder` registration methods exercised).
