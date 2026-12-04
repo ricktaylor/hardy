@@ -75,6 +75,7 @@ The rule text lives only in its guide; this is an index.
 - **C55** MUST write a comment as `//` lines in the present tense, without first person, lead-ins, block comments, banners, or end markers
 - **C70** SHOULD shape a comment as std does: one sentence that opens with its subject or its condition
 - **RD22** MUST open a summary with the item's noun or a third-person verb, never with an interrogative
+- **RD23** MUST state in a summary only what the signature cannot, and omit the summary when that is nothing
 - **C54** MUST write `// SAFETY:` immediately above every `unsafe` block or `unsafe impl`, stating why its invariants hold
 - **C60** MUST NOT write a comment about the task, the conversation, the author, or the tool
 - **C46** MUST NOT let plaintext key material transit an unzeroized buffer
