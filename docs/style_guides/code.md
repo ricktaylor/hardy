@@ -72,7 +72,11 @@ There is no `[workspace.lints]` table; lint levels are Clippy's defaults under `
 
 **Check.** `cargo clippy --locked --all-targets --all-features -- -D warnings`
 
-### C10 MUST NOT add per-crate lint configuration without discussing it first
+### C10 MUST NOT set lint levels for one crate
+
+Project rule: every crate builds at the same levels, so code that passes in one crate passes in any other. No crate root carries `#![warn]`, `#![deny]`, `#![forbid]`, `#![allow]` or `#![expect]`, and no crate manifest has a `[lints]` table; a lint that does not apply is suppressed on its item (C9). A change of level is made for the whole workspace, in a `[workspace.lints]` table every crate inherits.
+
+**Check.** `git ls-files '*/src/lib.rs' '*/src/main.rs' | xargs grep -nE '^#!\[(warn|deny|forbid|allow|expect)\('` and `git ls-files '*/Cargo.toml' | xargs grep -n '^\[lints'` print nothing for the files you changed.
 
 ## Naming
 
@@ -524,7 +528,7 @@ Placement, synchronisation, and assertions: the [test style guide](tests.md). Th
 
 ## Checklist
 
-- [ ] Do `cargo fmt --check` and Clippy under `-D warnings` pass, with every suppression an `#[expect(lint, reason = "…")]` on one item? (C8, C9)
+- [ ] Do `cargo fmt --check` and Clippy under `-D warnings` pass, with every suppression an `#[expect(lint, reason = "…")]` on one item and no lint level set for a whole crate? (C8, C9, C10)
 - [ ] Is every name a word from `std`, the RFCs, or this crate, with no noise-word type, vague-verb function, type-prefixed field, or type-named variable? (C13, C61, C62, C64, C65)
 - [ ] Is every named local closure a predicate the function applies more than once? (C71)
 - [ ] Are `use` statements in three ordered blocks, one nested `use` per crate, none inside a function, and every glob one of the four allowed? (C14, C15, C16, C18)
