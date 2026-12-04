@@ -501,7 +501,12 @@ where
                             "Mismatched transfer id in TransferAck message: expected {:?} got {:?}",
                             ack.transfer_id, msg.transfer_id
                         );
-                    } else if ack.flags != msg.message_flags {
+                    } else if (ack.flags.start, ack.flags.end)
+                        != (msg.message_flags.start, msg.message_flags.end)
+                    {
+                        // RFC 9174 Section 5.2.3: the ack mirrors every flag of
+                        // the segment, and a receiver ignores the bits it
+                        // cannot decode, so only START and END are matched.
                         debug!(
                             "Mismatched flags in TransferAck message: expected {:?} got {:?}",
                             ack.flags, msg.message_flags
@@ -1330,7 +1335,11 @@ mod tests {
     // acknowledged length) as it arrives at the writer, and records what was
     // sent. Acks are generated from received segments, never precomputed, so
     // the test cannot drift from the production framing.
-    async fn run_send_once(bundle_len: usize, mtu: usize) -> Vec<(usize, bool, bool)> {
+    async fn run_send_once(
+        bundle_len: usize,
+        mtu: usize,
+        ack_reserved: u8,
+    ) -> Vec<(usize, bool, bool)> {
         let (writer_tx, mut writer_rx) = mpsc::channel(16);
         let (ack_tx, ack_rx) = mpsc::channel::<Message>(16);
         let segments = Arc::new(Mutex::new(Vec::new()));
@@ -1350,10 +1359,12 @@ mod tests {
                             seg.message_flags.end,
                         ));
                         let end = seg.message_flags.end;
+                        let mut message_flags = seg.message_flags;
+                        message_flags.reserved |= ack_reserved;
                         _ = ack_tx
                             .send(Message::TransferAck(TransferAckMessage {
                                 transfer_id: seg.transfer_id,
-                                message_flags: seg.message_flags,
+                                message_flags,
                                 acknowledged_length: cumulative,
                             }))
                             .await;
@@ -1407,7 +1418,7 @@ mod tests {
     #[tokio::test]
     async fn send_once_single_segment() {
         for len in [500usize, 1000] {
-            let segments = run_send_once(len, 1000).await;
+            let segments = run_send_once(len, 1000, 0).await;
             assert_eq!(segments, vec![(len, true, true)]);
         }
     }
@@ -1416,7 +1427,7 @@ mod tests {
     // on the first and END on the last.
     #[tokio::test]
     async fn send_once_segments_and_flags() {
-        let segments = run_send_once(1050, 100).await;
+        let segments = run_send_once(1050, 100, 0).await;
 
         assert_eq!(segments.len(), 11);
         assert!(segments[..10].iter().all(|(size, _, _)| *size == 100));
@@ -1435,5 +1446,13 @@ mod tests {
             (false, true),
             "last segment is END"
         );
+    }
+
+    // RFC 9174 Section 5.2.3: a peer's ack is matched on START and END; the
+    // reserved bits it mirrors or sets are ignored.
+    #[tokio::test]
+    async fn send_once_ignores_reserved_bits_in_acks() {
+        let segments = run_send_once(250, 100, 0xFC).await;
+        assert_eq!(segments.len(), 3);
     }
 }
