@@ -48,6 +48,8 @@ environment variable:
 See [BPA Server Configuration](../configuration/bpa-server.md#top-level-options)
 for how to set the log level.
 
+The `RUST_LOG` environment variable, when it holds at least one valid [directive](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html#directives), replaces the configured level rather than adding to it: a target that no directive covers is not logged. `RUST_LOG=debug` raises the level to `debug`, but `RUST_LOG=hardy_bpa=trace` logs only `hardy_bpa`; write `RUST_LOG=info,hardy_bpa=trace` to keep every other target at `info`.
+
 ## Logging
 
 Hardy uses structured logging. Log output goes to two destinations:
