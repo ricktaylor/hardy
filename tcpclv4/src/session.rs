@@ -6,7 +6,7 @@ use std::{
 };
 
 use futures::{Stream, StreamExt as _};
-use hardy_bpa::cla::{Acceptance, ClaAddress, Sink, TransferOutcome};
+use hardy_bpa::cla::{Acceptance, Address, Sink, TransferOutcome};
 use hardy_bpv7::eid::NodeId;
 use tokio::{
     spawn,
@@ -170,7 +170,7 @@ async fn run_ingest(
     mut queue: mpsc::Receiver<Ingest>,
     sink: Arc<dyn Sink>,
     peer_node: Option<NodeId>,
-    peer_addr: Option<ClaAddress>,
+    peer_addr: Option<Address>,
     writer: WriterHandle<codec::Error>,
     cancel_token: CancellationToken,
 ) {
@@ -266,7 +266,7 @@ where
     writer: WriterHandle<codec::Error>,
     sink: Arc<dyn Sink>,
     peer_node: Option<NodeId>,
-    peer_addr: Option<ClaAddress>,
+    peer_addr: Option<Address>,
     keepalive_interval: Option<Duration>,
     segment_mtu: usize,
     transfer_mru: usize,
@@ -294,7 +294,7 @@ where
         writer: WriterHandle<codec::Error>,
         sink: Arc<dyn Sink>,
         peer_node: Option<NodeId>,
-        peer_addr: Option<ClaAddress>,
+        peer_addr: Option<Address>,
         keepalive_interval: Option<Duration>,
         segment_mtu: usize,
         transfer_mru: usize,
@@ -952,7 +952,7 @@ pub mod tests {
         async fn dispatch(
             &self,
             _peer_node: Option<&NodeId>,
-            _peer_addr: Option<&ClaAddress>,
+            _peer_addr: Option<&Address>,
             stream: &mut dyn Receiver<Segment>,
         ) -> cla::Result<Acceptance> {
             let Ok(bundle) = concat_stream(stream, usize::MAX).await else {
@@ -971,11 +971,11 @@ pub mod tests {
             Ok(Acceptance::Accepted)
         }
 
-        async fn add_peer(&self, _cla_addr: ClaAddress, _node_ids: &[NodeId]) -> cla::Result<bool> {
+        async fn add_peer(&self, _cla_addr: Address, _node_ids: &[NodeId]) -> cla::Result<bool> {
             Ok(true)
         }
 
-        async fn remove_peer(&self, _cla_addr: &ClaAddress) -> cla::Result<bool> {
+        async fn remove_peer(&self, _cla_addr: &Address) -> cla::Result<bool> {
             Ok(true)
         }
         async fn transfer_outcome(

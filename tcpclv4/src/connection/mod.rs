@@ -9,7 +9,7 @@ use std::{
 
 use hardy_bpa::{
     Bytes,
-    cla::{ClaAddress, Sink, TransferOutcome},
+    cla::{Address, Sink, TransferOutcome},
 };
 use hardy_bpv7::eid::NodeId;
 use rand::seq::IteratorRandom as _;
@@ -69,7 +69,7 @@ struct ConnectionPool {
     inner: Mutex<ConnectionPoolInner>,
     sink: Arc<dyn Sink>,
     max_idle: usize,
-    remote_addr: ClaAddress,
+    remote_addr: Address,
 }
 
 impl ConnectionPool {
@@ -91,7 +91,7 @@ impl ConnectionPool {
             }),
             sink,
             max_idle,
-            remote_addr: ClaAddress::Tcp(remote_addr),
+            remote_addr: Address::Tcp(remote_addr),
         }
     }
 
@@ -650,17 +650,17 @@ mod tests {
         async fn dispatch(
             &self,
             _peer_node: Option<&NodeId>,
-            _peer_addr: Option<&ClaAddress>,
+            _peer_addr: Option<&Address>,
             _stream: &mut dyn Receiver<Segment>,
         ) -> cla::Result<Acceptance> {
             Ok(Acceptance::Accepted)
         }
 
-        async fn add_peer(&self, _cla_addr: ClaAddress, _node_ids: &[NodeId]) -> cla::Result<bool> {
+        async fn add_peer(&self, _cla_addr: Address, _node_ids: &[NodeId]) -> cla::Result<bool> {
             Ok(true)
         }
 
-        async fn remove_peer(&self, _cla_addr: &ClaAddress) -> cla::Result<bool> {
+        async fn remove_peer(&self, _cla_addr: &Address) -> cla::Result<bool> {
             Ok(true)
         }
 
@@ -678,17 +678,17 @@ mod tests {
     // `fail_add` and `fail_remove` fail one call with `Internal`.
     #[derive(Default)]
     struct ClaimingSink {
-        claims: Mutex<HashMap<ClaAddress, Vec<NodeId>>>,
+        claims: Mutex<HashMap<Address, Vec<NodeId>>>,
         hold_remove: Mutex<Option<oneshot::Receiver<()>>>,
-        fail_add: Mutex<Option<ClaAddress>>,
-        fail_remove: Mutex<Option<ClaAddress>>,
+        fail_add: Mutex<Option<Address>>,
+        fail_remove: Mutex<Option<Address>>,
         calls: Mutex<Vec<Call>>,
     }
 
     #[derive(Debug, PartialEq, Eq)]
     enum Call {
-        Add(ClaAddress),
-        Remove(ClaAddress),
+        Add(Address),
+        Remove(Address),
     }
 
     impl ClaimingSink {
@@ -698,15 +698,15 @@ mod tests {
             release_remove
         }
 
-        fn fail_next_add(&self, cla_addr: ClaAddress) {
+        fn fail_next_add(&self, cla_addr: Address) {
             *self.fail_add.lock().unwrap() = Some(cla_addr);
         }
 
-        fn fail_next_remove(&self, cla_addr: ClaAddress) {
+        fn fail_next_remove(&self, cla_addr: Address) {
             *self.fail_remove.lock().unwrap() = Some(cla_addr);
         }
 
-        fn claims(&self) -> HashMap<ClaAddress, Vec<NodeId>> {
+        fn claims(&self) -> HashMap<Address, Vec<NodeId>> {
             self.claims.lock().unwrap().clone()
         }
 
@@ -722,13 +722,13 @@ mod tests {
         async fn dispatch(
             &self,
             _peer_node: Option<&NodeId>,
-            _peer_addr: Option<&ClaAddress>,
+            _peer_addr: Option<&Address>,
             _stream: &mut dyn Receiver<Segment>,
         ) -> cla::Result<Acceptance> {
             Ok(Acceptance::Accepted)
         }
 
-        async fn add_peer(&self, cla_addr: ClaAddress, node_ids: &[NodeId]) -> cla::Result<bool> {
+        async fn add_peer(&self, cla_addr: Address, node_ids: &[NodeId]) -> cla::Result<bool> {
             if self
                 .fail_add
                 .lock()
@@ -748,7 +748,7 @@ mod tests {
             })
         }
 
-        async fn remove_peer(&self, cla_addr: &ClaAddress) -> cla::Result<bool> {
+        async fn remove_peer(&self, cla_addr: &Address) -> cla::Result<bool> {
             let held = self.hold_remove.lock().unwrap().take();
             if let Some(held) = held {
                 _ = held.await;
@@ -792,8 +792,8 @@ mod tests {
         })
     }
 
-    fn tcp(port: u16) -> ClaAddress {
-        ClaAddress::Tcp(addr(port))
+    fn tcp(port: u16) -> Address {
+        Address::Tcp(addr(port))
     }
 
     fn registry() -> ConnectionRegistry {

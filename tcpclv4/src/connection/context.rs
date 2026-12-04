@@ -5,7 +5,7 @@ use core::{
 use std::{net::SocketAddr, num::NonZeroU64, sync::Arc};
 
 use futures::{SinkExt, StreamExt};
-use hardy_bpa::cla::{ClaAddress, Sink};
+use hardy_bpa::cla::{Address, Sink};
 use hardy_bpv7::eid::NodeId;
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
@@ -285,7 +285,7 @@ impl ConnectionContext {
 
         let (tx, rx) = channel(1);
         let peer_node = peer_init.node_id.clone();
-        let peer_addr = Some(ClaAddress::Tcp(remote_addr));
+        let peer_addr = Some(Address::Tcp(remote_addr));
         let cancel_token = self.session_cancel_token.clone();
         let keepalive_duration = Self::keepalive_as_duration(keepalive_interval);
 

@@ -193,7 +193,7 @@ Abort's operational use is the failed drain: a stream that ends without `Final` 
 
 ## 4. Stream Traits: Sender and Receiver
 
-> **Landed state (2026-08).** The pull-side foundations of this section are now real, with the landed shape diverging from the sketch below in naming and location, not substance: `Receiver<T>`, `RecvError` (a unit struct), `Segment`, and the interim `concat_stream` (size-capped, truncation-as-error) live in `bpa::stream` rather than `hardy-async`, with blanket impls on the `hardy_async` channel endpoints in place of adapter types. The trait seams are `cla::Sink::dispatch` and `services::ServiceSink::send` (streamed-only since the buffered/streamed pairs were collapsed; a caller holding a whole buffer passes `&mut Bytes` directly — `Bytes` implements `Receiver<Segment>`, draining as a single `Final` segment), not the `write()` naming sketched in this section. A producer death before `Segment::Final` is a truncation error surfaced to the door (`StreamCancelled` — a CLA withholds its transfer ack), reassembly is bounded by `BpaBuilder::max_bundle_size` (`max-bundle-size` in bpa-server config), and registration liveness is enforced per segment by sink-side receiver wrappers. The forward design below is otherwise unchanged and still governs the remaining work.
+> **Landed state (2026-08).** The pull-side foundations of this section are now real, with the landed shape diverging from the sketch below in naming and location, not substance: `Receiver<T>`, `RecvError` (a unit struct), `Segment`, and the interim `concat_stream` (size-capped, truncation-as-error) live in `bpa::stream` rather than `hardy-async`, with blanket impls on the `hardy_async` channel endpoints in place of adapter types. The trait seams are `cla::Sink::dispatch` and `service::ServiceSink::send` (streamed-only since the buffered/streamed pairs were collapsed; a caller holding a whole buffer passes `&mut Bytes` directly — `Bytes` implements `Receiver<Segment>`, draining as a single `Final` segment), not the `write()` naming sketched in this section. A producer death before `Segment::Final` is a truncation error surfaced to the door (`StreamCancelled` — a CLA withholds its transfer ack), reassembly is bounded by `BpaBuilder::max_bundle_size` (`max-bundle-size` in bpa-server config), and registration liveness is enforced per segment by sink-side receiver wrappers. The forward design below is otherwise unchanged and still governs the remaining work.
 
 The pipeline streams items between components without coupling the trait surface to a specific channel implementation. The storage subsystem already establishes the **`Sender<T>` pattern** for this — see [storage_subsystem_design.md](storage_subsystem_design.md) §"Streaming results via `Sender<T>`" for the canonical definition and rationale. This section reuses that pattern across the BPA's storage, CLA, and filter trait surfaces.
 
@@ -276,7 +276,7 @@ The target shape:
 
 - **Proto crate impact is minimal.** The remote Sink impl in proto already holds its own state and lifecycle; the same drop-detector pattern lives inside it, with the reconciler closing the gRPC stream when the local-side Sink is dropped. The split reader/writer `RpcProxy` is largely unchanged.
 
-The reconciler loop uses `Closeable` (§4) rather than a hand-rolled `select_biased!(cancel | recv)` shape. The same lifecycle design applies uniformly to `ServiceSink`, `ApplicationSink`, and `RoutingSink` — one pattern across all registries.
+The reconciler loop uses `Closeable` (§4) rather than a hand-rolled `select_biased!(cancel | recv)` shape. The same lifecycle design applies uniformly to `service::ServiceSink`, `service::ApplicationSink`, and `routing::Sink` — one pattern across all registries.
 
 Inverting the ownership — the component holding `Arc<dyn Sink>` and the registry a `Weak<dyn Sink>`, with one `alive: AtomicBool` replacing the per-call `Weak::upgrade()` — was considered and rejected: the component owns its Sink.
 
@@ -581,9 +581,9 @@ trait Cla {
     // Existing — full bundle in memory
     async fn forward(
         &self, queue: Option<u32>,
-        cla_addr: &ClaAddress,
+        cla_addr: &cla::Address,
         data: Bytes,
-    ) -> Result<ForwardBundleResult>;
+    ) -> Result<cla::ForwardOutcome>;
 
     // New — streaming forward. BPA passes a Receiver<Segment>;
     // CLA pulls Segment::Next(bytes) until Segment::Final (transfer
@@ -592,10 +592,10 @@ trait Cla {
     // a partial bundle).
     async fn write(
         &self, queue: Option<u32>,
-        cla_addr: &ClaAddress,
+        cla_addr: &cla::Address,
         stream: &dyn Receiver<Segment>,
         total_len: u64,
-    ) -> Result<ForwardBundleResult>;
+    ) -> Result<cla::ForwardOutcome>;
 }
 ```
 

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use hardy_bpa::{
     Bytes, async_trait,
-    services::{Error, Result, Service as _, ServiceSink},
+    service::{Error, Result, Service as _, ServiceSink},
     stream::{Receiver, Segment},
 };
 use hardy_bpv7::{

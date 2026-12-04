@@ -197,7 +197,7 @@ mod tests {
 
     use hardy_bpa::{
         async_trait,
-        cla::{self, Acceptance, Cla as _, ClaAddress, Segment, Sink, TransferOutcome},
+        cla::{self, Acceptance, Address, Cla as _, Segment, Sink, TransferOutcome},
         stream::Receiver,
     };
     use hardy_bpv7::{
@@ -224,7 +224,7 @@ mod tests {
     use super::*;
 
     // Reports each adjacency the entity registers on a channel.
-    struct AddPeerSink(UnboundedSender<ClaAddress>);
+    struct AddPeerSink(UnboundedSender<Address>);
 
     #[async_trait]
     impl Sink for AddPeerSink {
@@ -233,18 +233,18 @@ mod tests {
         async fn dispatch(
             &self,
             _peer_node: Option<&NodeId>,
-            _peer_addr: Option<&ClaAddress>,
+            _peer_addr: Option<&Address>,
             _stream: &mut dyn Receiver<Segment>,
         ) -> cla::Result<Acceptance> {
             Ok(Acceptance::Accepted)
         }
 
-        async fn add_peer(&self, cla_addr: ClaAddress, _node_ids: &[NodeId]) -> cla::Result<bool> {
+        async fn add_peer(&self, cla_addr: Address, _node_ids: &[NodeId]) -> cla::Result<bool> {
             _ = self.0.send(cla_addr);
             Ok(true)
         }
 
-        async fn remove_peer(&self, _cla_addr: &ClaAddress) -> cla::Result<bool> {
+        async fn remove_peer(&self, _cla_addr: &Address) -> cla::Result<bool> {
             Ok(true)
         }
 
@@ -266,7 +266,7 @@ mod tests {
 
     // A registered entity listening on an ephemeral loopback port, its
     // listen address, and the adjacencies it registers.
-    async fn listening_entity() -> (Tcpclv4, SocketAddr, UnboundedReceiver<ClaAddress>) {
+    async fn listening_entity() -> (Tcpclv4, SocketAddr, UnboundedReceiver<Address>) {
         let cla = Tcpclv4::builder()
             .listen("127.0.0.1:0".parse().unwrap())
             .build()
@@ -335,7 +335,7 @@ mod tests {
         // dialler's side last, just before `connect` returns.
         let first = next(&mut relayed).await;
         let first_session = next(&mut peer_adjacencies).await;
-        assert_eq!(next(&mut adjacencies).await, ClaAddress::Tcp(relay_address));
+        assert_eq!(next(&mut adjacencies).await, Address::Tcp(relay_address));
 
         // The link goes away under the established session.
         first.abort();
@@ -343,7 +343,7 @@ mod tests {
         let _second = next(&mut relayed).await;
         let second_session = next(&mut peer_adjacencies).await;
         assert_ne!(second_session, first_session);
-        assert_eq!(next(&mut adjacencies).await, ClaAddress::Tcp(relay_address));
+        assert_eq!(next(&mut adjacencies).await, Address::Tcp(relay_address));
 
         cancel.cancel();
         // The timeout only bounds a regression; cancellation is immediate.
@@ -516,7 +516,7 @@ mod tests {
         });
 
         // The fourth dial is relayed, and its session registers.
-        assert_eq!(next(&mut adjacencies).await, ClaAddress::Tcp(relay_address));
+        assert_eq!(next(&mut adjacencies).await, Address::Tcp(relay_address));
         cancel.cancel();
         // The timeout only bounds a regression; cancellation is immediate.
         timeout(Duration::from_secs(10), keep_up)
