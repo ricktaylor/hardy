@@ -64,7 +64,7 @@ metrics::counter!("bundles.received").increment(1);
 metrics::gauge!("bundles.pending", "reason" => "no_route").increment(1.0);
 metrics::histogram!("dispatch.latency").record(0.042);
 
-// With `otlp`, OtelGuard flushes pending telemetry on drop.
+// With `otlp`, dropping the OtelGuard exports pending telemetry.
 ```
 
 A `RUST_LOG` that holds at least one valid directive replaces the configured level rather than adding to it: `RUST_LOG=info,tonic=debug` logs at `info` plus `tonic` at `debug`, while `RUST_LOG=tonic=debug` logs `tonic` alone. An unset or empty `RUST_LOG`, or one with no valid directive, leaves the configured level in place. The HTTP/gRPC crates (`tonic`, `h2`, `hyper_util`, `tower`, `reqwest`) are off on the console unless `RUST_LOG` names them, as in that example, and with `otlp` they never reach the collector. The exporters report their own failures under the `opentelemetry_sdk` and `opentelemetry-otlp` targets, which the console shows only when `RUST_LOG` names them, as in `RUST_LOG=info,opentelemetry_sdk=debug,opentelemetry-otlp=debug`.

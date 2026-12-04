@@ -12,7 +12,7 @@ Consolidated OpenTelemetry integration providing logs, traces, and metrics expor
 
 - **One logging setup, with or without export.** The `log-level` setting, its `RUST_LOG` override, and the console layer come from this crate whether or not telemetry is exported, so binaries own none of them.
 
-- **Guard-based lifecycle.** Telemetry resources must be flushed and shut down properly. The `OtelGuard` ensures providers are cleaned up when the application exits.
+- **Guard-based lifecycle.** Telemetry still pending at exit must be exported and every provider shut down. Dropping the `OtelGuard` does both when the application exits.
 
 ## Architecture Overview
 
@@ -39,7 +39,7 @@ All providers use OTLP export over gRPC (via tonic) to a collector at `localhost
 
 ### Single init() Entry Point
 
-Rather than requiring applications to configure each provider separately, `init()` sets up all three signal types with sensible defaults. It returns an `OtelGuard` that the caller must keep alive; dropping the guard triggers provider shutdown with proper flushing.
+Rather than requiring applications to configure each provider separately, `init()` sets up all three signal types with sensible defaults. It returns an `OtelGuard` that the caller must keep alive; dropping the guard shuts down each provider, which exports what is pending.
 
 This trades flexibility for simplicity - most Hardy applications need identical telemetry configuration. The `level` parameter (a `LogLevel`) sets the default level of logs and exported spans, which can be overridden at runtime via the `RUST_LOG` environment variable (e.g. `RUST_LOG=debug` or `RUST_LOG=hardy_bpa=trace`).
 
