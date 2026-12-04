@@ -75,7 +75,7 @@ impl StaticRoutesAgent {
                     info!("Reloading static routes from '{}'", routes_file.display());
                     match reload_routes(&routes_file, priority, sink.as_ref(), &routes).await {
                         Ok(changes) => info!("Static routes loaded: {changes}"),
-                        Err(e @ LoadError::NotFound(_)) => error!(
+                        Err(e @ LoadError::NotFound { .. }) => error!(
                             "Keeping the installed static routes: {e}. Write an empty file to withdraw them"
                         ),
                         Err(e) => error!("Keeping the installed static routes: {e}"),
@@ -214,7 +214,7 @@ impl RoutingAgent for StaticRoutesAgent {
         .await
         {
             Ok(changes) => info!("Static routes loaded: {changes}"),
-            Err(e @ LoadError::NotFound(_)) => warn!("No static routes installed: {e}"),
+            Err(e @ LoadError::NotFound { .. }) => warn!("No static routes installed: {e}"),
             Err(e) => error!("No static routes installed: {e}"),
         }
 
@@ -390,7 +390,7 @@ mod tests {
         fs::remove_file(&fixture.path).unwrap();
         assert!(matches!(
             fixture.reload().await,
-            Err(LoadError::NotFound(_))
+            Err(LoadError::NotFound { .. })
         ));
 
         assert_eq!(fixture.restore().await, vec![add()]);
@@ -420,7 +420,7 @@ mod tests {
 
         assert!(matches!(
             fixture.reload().await,
-            Err(LoadError::NotFound(_))
+            Err(LoadError::NotFound { .. })
         ));
 
         assert_eq!(fixture.calls(), vec![]);

@@ -16,8 +16,8 @@ use crate::{
 #[derive(Debug, Error)]
 pub enum LoadError {
     /// The file does not exist.
-    #[error("'{0}' not found")]
-    NotFound(PathBuf),
+    #[error("'{path}' not found")]
+    NotFound { path: PathBuf },
 
     /// The file could not be read.
     ///
@@ -51,7 +51,9 @@ async fn load(path: &Path) -> Result<Vec<Contact>, LoadError> {
     let input = read_to_string(path)
         .await
         .map_err(|error| match error.kind() {
-            ErrorKind::NotFound => LoadError::NotFound(path.to_path_buf()),
+            ErrorKind::NotFound => LoadError::NotFound {
+                path: path.to_path_buf(),
+            },
             _ => LoadError::Io {
                 path: path.to_path_buf(),
                 error,
@@ -77,7 +79,9 @@ pub async fn load_at_startup(
             "Contact plan loaded: {} added, {} removed, {} unchanged",
             result.added, result.removed, result.unchanged
         ),
-        Err(ReloadError::Load(e @ LoadError::NotFound(_))) => warn!("No contacts installed: {e}"),
+        Err(ReloadError::Load(e @ LoadError::NotFound { .. })) => {
+            warn!("No contacts installed: {e}")
+        }
         Err(ReloadError::Load(e)) => error!("No contacts installed: {e}"),
         Err(e @ ReloadError::SchedulerStopped) => debug!("Contact plan not applied: {e}"),
     }
@@ -100,7 +104,7 @@ pub async fn reload_on_change(
             );
             metrics::counter!("tvr_file_reloads", "outcome" => "success").increment(1);
         }
-        Err(ReloadError::Load(e @ LoadError::NotFound(_))) => {
+        Err(ReloadError::Load(e @ LoadError::NotFound { .. })) => {
             error!("Keeping the current contacts: {e}. Write an empty file to withdraw them");
             metrics::counter!("tvr_file_reloads", "outcome" => "error").increment(1);
         }
@@ -307,7 +311,7 @@ mod tests {
         fs::remove_file(&fixture.path).unwrap();
         assert!(matches!(
             fixture.reload().await,
-            Err(ReloadError::Load(LoadError::NotFound(_)))
+            Err(ReloadError::Load(LoadError::NotFound { .. }))
         ));
 
         assert_eq!(fixture.restore().await, vec![add()]);
@@ -344,7 +348,7 @@ mod tests {
 
         assert!(matches!(
             fixture.reload().await,
-            Err(ReloadError::Load(LoadError::NotFound(_)))
+            Err(ReloadError::Load(LoadError::NotFound { .. }))
         ));
 
         assert_eq!(fixture.finish().await, vec![]);

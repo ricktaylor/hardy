@@ -187,8 +187,8 @@ fn format_error(input: &str, error: &Rich<'_, char, Span>) -> String {
 #[derive(Debug, Error)]
 pub enum LoadError {
     /// The file does not exist.
-    #[error("'{0}' not found")]
-    NotFound(PathBuf),
+    #[error("'{path}' not found")]
+    NotFound { path: PathBuf },
 
     /// The file could not be read.
     ///
@@ -215,7 +215,9 @@ pub async fn load_routes(
     let input = read_to_string(routes_file)
         .await
         .map_err(|error| match error.kind() {
-            ErrorKind::NotFound => LoadError::NotFound(routes_file.to_path_buf()),
+            ErrorKind::NotFound => LoadError::NotFound {
+                path: routes_file.to_path_buf(),
+            },
             _ => LoadError::Io {
                 path: routes_file.to_path_buf(),
                 error,
