@@ -1,15 +1,14 @@
 //! The chunked-transfer grammar, as capabilities of the generated message
 //! types.
 //!
-//! Every streaming call in every API speaks one vocabulary: a run of `chunk`
+//! Every streaming call in every API uses the same messages: a run of `chunk`
 //! messages ended by `last_chunk`, an in-stream `cancel` from the client, an
 //! `ack` that commits a collection, and on the session stream a `register`
 //! request answered by a `registration` event and ended by an `unregister`.
-//! The generated message
-//! types spell these `oneof` variants differently per API, so each trait here
-//! is one capability and each `impl_*` macro implements it for a message type
-//! by naming the `oneof` field and variant. The transport code is written once
-//! against the traits.
+//! The generated message types spell these `oneof` variants differently per
+//! API, so each trait here is one capability and each `impl_*` macro
+//! implements it for a message type by naming the `oneof` field and variant.
+//! The transport code is written once against the traits.
 
 use hardy_bpa::stream::Segment;
 use tonic::Status;
@@ -229,9 +228,8 @@ macro_rules! impl_unregister {
     };
 }
 
-// A `macro_rules!` macro is crate-local, and rustc only lets it be re-exported
-// as `pub(crate)`, so these keep the qualifier the module would not need
-// otherwise.
+// rustc re-exports a `macro_rules!` macro as `pub(crate)` at most, which the
+// private module would not otherwise need (C23).
 #[cfg(feature = "server")]
 pub(crate) use impl_register;
 #[cfg(feature = "client")]

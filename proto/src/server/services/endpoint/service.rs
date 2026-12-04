@@ -1,6 +1,6 @@
 //! The `hardy.service.v1` API.
 
-use core::fmt;
+use core::fmt::{self, Debug, Formatter};
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -9,24 +9,25 @@ use hardy_async::{CancellationToken, TaskPool, sync::spin::Once};
 use hardy_bpa::{
     Bytes, async_trait,
     bpa::BpaRegistration,
-    services::{self, ServiceSink},
-    stream::{Receiver, Segment},
+    services::{self, Error, Service, ServiceSink, StatusNotify},
+    stream::{self, Segment},
 };
+// `Service` is the BPA trait above; the EID service number is aliased (C20).
 use hardy_bpv7::{
     bundle::Id as BundleId,
-    eid::{Eid, Service},
-    status_report,
+    eid::{Eid, Service as ServiceId},
+    status_report::ReasonCode,
 };
 use time::OffsetDateTime;
 use tokio::sync::{
     OwnedSemaphorePermit, Semaphore,
-    mpsc::{self, WeakSender, channel},
+    mpsc::{self, WeakSender},
     oneshot,
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 #[cfg(feature = "instrument")]
-use tracing::{Instrument, Span, instrument, trace_span};
+use tracing::{Instrument as _, Span, instrument, trace_span};
 use tracing::{debug, warn};
 
 use super::deliver;
@@ -38,14 +39,28 @@ use crate::{
         announce::{AnnounceError, Announcements},
         services::{
             EventStream, dtn_service_id, expect_first, expect_register, prepend, send_event,
-            token_subject, transfer_slot, wait_for_unregister,
+            token_subject, transfer_permit, wait_for_unregister,
         },
         status::{internal, service_status},
     },
     service::{
-        BundleStatusReport, Delivery, ReceiveMetadata, ReceiveRequest, ReceiveResponse,
-        Registration, SendMetadata, SendRequest, SendResponse, StatusAssertion, SubscribeRequest,
-        SubscribeResponse, receive_request, register, send_request,
+        BundleStatusReport,
+        Delivery,
+        ReceiveMetadata,
+        ReceiveRequest,
+        ReceiveResponse,
+        Registration,
+        SendMetadata,
+        SendRequest,
+        SendResponse,
+        StatusAssertion,
+        SubscribeRequest,
+        SubscribeResponse,
+        receive_request,
+        // The wire `ServiceId` oneof is aliased: `ServiceId` is the EID service
+        // number above (C20).
+        register::ServiceId as RegisterServiceId,
+        send_request,
         service_service_server::{ServiceService, ServiceServiceServer},
         subscribe_response,
     },
@@ -57,26 +72,26 @@ use crate::{
 /// The API's name, used in token subjects, logs, and spans.
 const LABEL: &str = "service";
 
-/// The number of events a session stream buffers ahead of the client; one more
-/// slot is reserved for the status the session ends with.
+/// The number of events a session stream buffers ahead of the client.
+///
+/// One more permit is reserved for the status the session ends with.
 const EVENT_DEPTH: usize = 16;
 
-/// What a session hands back once it has registered: the `Registration` event
-/// and the receiving end of its event channel.
+/// The `Registration` event and the receiving end of the session's event
+/// channel.
 type Session = (
     Registration,
     mpsc::Receiver<Result<SubscribeResponse, Status>>,
 );
 
-/// The server side of one service session: the [`services::Service`] the BPA
-/// holds, and the handler a data-plane call resolves its token to.
+/// The [`Service`] the BPA holds for one session, and what a data-plane call
+/// resolves its token to.
 ///
-/// The BPA's callbacks become wire exchanges. `on_deliver` announces the
-/// bundle, waits for the client's `Receive`, streams the bundle to it, and
-/// waits for its `ack`; `on_status_notify` pushes a status report event;
-/// `on_unregister` ends the session. The handler keeps only a weak sender for
-/// the event stream, so a call that resolved the handler cannot hold the stream
-/// open past the session task.
+/// `on_deliver` announces the bundle, waits for the client's `Receive`, streams
+/// the bundle to it and waits for its `ack`; `on_status_notify` sends a status
+/// report event; `on_unregister` ends the session. The `WeakSender` keeps a
+/// call that resolved the token from holding the event stream open past the
+/// session task.
 struct GrpcService {
     timeouts: Arc<Timeouts>,
     max_chunk_size: MaxChunkSize,
@@ -88,8 +103,7 @@ struct GrpcService {
 }
 
 impl GrpcService {
-    /// Creates the handler of a session that `cancel` ends, `limits` bounds,
-    /// `events_tx` feeds, and whose transfers chunk at `max_chunk_size`.
+    /// Creates the session with [`MAX_INBOUND_TRANSFERS`] transfer permits.
     fn new(
         cancel: CancellationToken,
         limits: Limits,
@@ -107,7 +121,7 @@ impl GrpcService {
         }
     }
 
-    /// Pushes one event onto the session stream.
+    /// Sends `event` on the session stream.
     async fn send_event(&self, event: subscribe_response::Event) -> Result<(), Status> {
         send_event(
             &self.events_tx,
@@ -119,7 +133,7 @@ impl GrpcService {
 }
 
 #[async_trait]
-impl services::Service for GrpcService {
+impl Service for GrpcService {
     async fn on_register(&self, _endpoint: &Eid, sink: Box<dyn ServiceSink>) {
         self.registered.call_once(|| sink);
     }
@@ -128,20 +142,20 @@ impl services::Service for GrpcService {
         self.timeouts.cancel_token().cancel();
     }
 
-    /// Announces the bundle, then hands it to [`deliver`], which streams it to
-    /// the client's `Receive` call and waits for the client to commit it with
-    /// an `ack` or abandon it.
+    /// Announces the bundle, then streams it through [`deliver`] to the
+    /// client's `Receive` call and waits for the `ack` that commits it.
     ///
     /// # Errors
     ///
-    /// Returns the BPA's error, so that the bundle is kept: a stall or a closed
-    /// session as `Disconnected`, anything else as `StreamCancelled`.
+    /// Returns [`Error::Disconnected`] for a stall or a closed session and
+    /// [`Error::StreamCancelled`] for any other ending; both make the BPA keep
+    /// the bundle.
     async fn on_deliver(
         &self,
         bundle_id: &BundleId,
         expiry: OffsetDateTime,
         bundle_size: u64,
-        stream: &mut dyn Receiver<Segment>,
+        stream: &mut dyn stream::Receiver<Segment>,
     ) -> services::Result<()> {
         let delivery = subscribe_response::Event::Delivery(Delivery {
             bundle_id: bundle_id.to_key(),
@@ -156,10 +170,10 @@ impl services::Service for GrpcService {
             .await
             .map_err(|error| match error {
                 AnnounceError::AlreadyAnnounced => {
-                    warn!("refusing duplicate announcement: bundle already being delivered");
-                    services::Error::StreamCancelled
+                    warn!(%bundle_id, "duplicate announcement refused");
+                    Error::StreamCancelled
                 }
-                AnnounceError::Uncollected => services::Error::Disconnected,
+                AnnounceError::Uncollected => Error::Disconnected,
             })?;
 
         deliver(collection, stream, &self.timeouts, self.max_chunk_size).await
@@ -169,26 +183,21 @@ impl services::Service for GrpcService {
         &self,
         bundle_id: &BundleId,
         from: &Eid,
-        kind: services::StatusNotify,
-        reason: status_report::ReasonCode,
+        kind: StatusNotify,
+        reason: ReasonCode,
         timestamp: Option<OffsetDateTime>,
     ) {
-        let sent = self
-            .send_event(subscribe_response::Event::BundleStatusReport(
-                BundleStatusReport {
-                    bundle_id: bundle_id.to_key(),
-                    reporting_node: from.to_string(),
-                    assertion: StatusAssertion::from(kind).into(),
-                    reason_code: u64::from(reason),
-                    status_time: timestamp.map(to_timestamp),
-                },
-            ))
-            .await;
-        // A report is informational, so one the session cannot take is
-        // dropped; the stall or the closing it ran into ends the session on
-        // its own.
-        if let Err(status) = sent {
-            debug!("dropping a status report the session cannot take: {status}");
+        let report = subscribe_response::Event::BundleStatusReport(BundleStatusReport {
+            bundle_id: bundle_id.to_key(),
+            reporting_node: from.to_string(),
+            assertion: StatusAssertion::from(kind).into(),
+            reason_code: u64::from(reason),
+            status_time: timestamp.map(to_timestamp),
+        });
+        // A report the session cannot take is dropped: the stall or the close
+        // that refused it ends the session by itself.
+        if let Err(status) = self.send_event(report).await {
+            debug!(%status, "status report dropped");
         }
     }
 }
@@ -196,40 +205,40 @@ impl services::Service for GrpcService {
 /// The `hardy.service.v1` API of a BPA.
 ///
 /// Implements the generated tonic trait [`ServiceService`] over a
-/// [`BpaRegistration`]. Each `Subscribe` registers a proxy
-/// [`services::Service`] with the BPA and runs a session task on the API's
-/// [`TaskPool`]; `Send` and `Receive` present the session token and move
-/// complete bundles. A host wraps the API in
+/// [`BpaRegistration`]. Each `Subscribe` registers a [`Service`] with the BPA
+/// and runs a session task on the API's [`TaskPool`]; `Send` and `Receive`
+/// present the session token and move complete bundles. A host wraps the API
+/// in
 /// [`ServiceServiceServer`](crate::service::service_service_server::ServiceServiceServer)
 /// and adds it to a tonic server; the [`server`](crate::server) module shows
 /// how.
 ///
-/// Clones share one session index and one session ceiling, so an API may be
-/// cloned freely. Shutting the pool down ends every session and the host should
-/// do so when the tonic server stops.
+/// Clones share the session map and the session semaphore. Shutting the pool
+/// down ends every session; a host does so when the tonic server stops.
 #[derive(Clone)]
 pub struct ServiceServiceImpl {
     bpa: Arc<dyn BpaRegistration>,
     tasks: TaskPool,
     limits: Limits,
-    slots: Arc<Semaphore>,
+    session_permits: Arc<Semaphore>,
     sessions: Arc<DashMap<Token, Arc<GrpcService>, RandomState>>,
 }
 
 impl ServiceServiceImpl {
-    /// Creates the API over `bpa` with the default [`Limits`], running its sessions
-    /// on `tasks`.
+    /// Creates the API over `bpa` with the default [`Limits`], running its
+    /// sessions on `tasks`.
     pub fn new(bpa: Arc<dyn BpaRegistration>, tasks: TaskPool) -> Self {
         Self::with_limits(bpa, tasks, Limits::default())
     }
 
-    /// Creates the API over `bpa` with `limits`, running its sessions on `tasks`.
+    /// Creates the API over `bpa` with `limits`, running its sessions on
+    /// `tasks`.
     pub fn with_limits(bpa: Arc<dyn BpaRegistration>, tasks: TaskPool, limits: Limits) -> Self {
         Self {
             bpa,
             tasks,
             limits,
-            slots: Arc::new(Semaphore::new(
+            session_permits: Arc::new(Semaphore::new(
                 limits.max_sessions.get().min(Semaphore::MAX_PERMITS),
             )),
             sessions: Arc::new(DashMap::with_hasher(RandomState::default())),
@@ -240,7 +249,7 @@ impl ServiceServiceImpl {
     /// number of the BPA's choosing if `None`, and returns the endpoint id.
     async fn register(
         &self,
-        service_id: Option<Service>,
+        service_id: Option<ServiceId>,
         service: Arc<GrpcService>,
     ) -> services::Result<Eid> {
         match service_id {
@@ -253,19 +262,18 @@ impl ServiceServiceImpl {
     /// contract.
     ///
     /// The server accepts and sends messages of up to
-    /// [`MAX_SERVER_MESSAGE_SIZE`] bytes, which is a chunk of any size a
-    /// session can negotiate plus room for the rest of its message, and is
-    /// what the `Registration` announces. A host that mounts the API another
-    /// way must apply the same bounds, or a client can make it hold more per
-    /// call than [`SESSION_FOOTPRINT`](crate::server::SESSION_FOOTPRINT)
-    /// accounts for.
+    /// [`MAX_SERVER_MESSAGE_SIZE`] bytes, a chunk of any negotiable size plus
+    /// the rest of its message, which is what the `Registration` announces. A
+    /// host that mounts the API another way must apply the same bounds, or a
+    /// client can make it hold more per call than
+    /// [`SESSION_FOOTPRINT`](crate::server::SESSION_FOOTPRINT) accounts for.
     pub fn into_server(self) -> ServiceServiceServer<Self> {
         ServiceServiceServer::new(self)
             .max_encoding_message_size(MAX_SERVER_MESSAGE_SIZE)
             .max_decoding_message_size(MAX_SERVER_MESSAGE_SIZE)
     }
 
-    /// Resolves a session token to its live handler.
+    /// Resolves a session token to its live service.
     ///
     /// # Errors
     ///
@@ -278,26 +286,23 @@ impl ServiceServiceImpl {
 
     /// Runs one session from registration to its end.
     ///
-    /// Registers the handler with the BPA, indexes its token, hands the
-    /// `Registration` and the event channel back through `registration_tx`, and
-    /// then waits for whichever comes first: the client dropping the response
-    /// stream, a stall, server shutdown, the BPA unregistering the handler, or the
-    /// client's `Unregister` or half-close. The exit sequence is then fixed: cancel
-    /// the session's token, retire it from the index, and unregister the sink from
-    /// the BPA. Only then is an ending the client did not ask for written as the
-    /// stream's final status, into the slot reserved on the event channel so that a
-    /// full buffer cannot swallow it. By the time the client sees the stream end
-    /// the token is dead and the endpoint id is free again.
+    /// Registers the service with the BPA, indexes its token, sends the
+    /// `Registration` and the event channel through `registration_tx`, and
+    /// waits for the first of: the client dropping the response stream, a
+    /// stall, server shutdown, the BPA unregistering the service, or the
+    /// client's `Unregister` or half-close. The exit sequence is in
+    /// `proto/docs/design.md`, "One `CancellationToken` per session, one exit
+    /// sequence".
     async fn run_session(
         self,
-        _slot: OwnedSemaphorePermit,
-        service_id: Option<Service>,
+        _session_permit: OwnedSemaphorePermit,
+        service_id: Option<ServiceId>,
         max_chunk_size: MaxChunkSize,
         mut requests: Streaming<SubscribeRequest>,
         registration_tx: oneshot::Sender<Result<Session, Status>>,
     ) {
-        let (events_tx, events_rx) = channel(EVENT_DEPTH + 1);
-        let permit = events_tx
+        let (events_tx, events_rx) = mpsc::channel(EVENT_DEPTH + 1);
+        let status_permit = events_tx
             .clone()
             .try_reserve_owned()
             .expect("a freshly created channel has spare capacity");
@@ -355,19 +360,18 @@ impl ServiceServiceImpl {
         if let Some(sink) = service.registered.get() {
             sink.unregister().await;
         }
-        // The final status goes out last, once the BPA has released the
-        // registration, so a client that re-registers the moment it sees its
-        // stream end cannot collide with the registration it just closed.
+        // The status is sent after the BPA has released the registration, so a
+        // client that re-registers when its stream ends cannot collide with the
+        // registration it closed.
         if let Err(status) = result {
-            let _ = permit.send(Err(status));
+            let _ = status_permit.send(Err(status));
         }
     }
 }
 
-/// Prints the API's bounds and how many sessions it is running, never a
-/// session's token.
-impl fmt::Debug for ServiceServiceImpl {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+/// Prints the limits and the session count, never a token.
+impl Debug for ServiceServiceImpl {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServiceServiceImpl")
             .field("limits", &self.limits)
             .field("sessions", &self.sessions.len())
@@ -394,15 +398,16 @@ impl ServiceService for ServiceServiceImpl {
         .await?;
         let max_chunk_size = MaxChunkSize::negotiate(register.max_chunk_size)?;
 
-        // The slot is taken only once the client has asked for a session, so
-        // a connection that opens the call and then says nothing cannot hold
-        // one for the whole handshake window.
-        let Ok(slot) = self.slots.clone().try_acquire_owned() else {
-            // Nothing has authenticated yet, so this is not worth more than a
-            // debug line: a peer can trigger it as often as it likes.
+        // The permit is taken only once the client has sent `Register`, so a
+        // connection that opens the call and sends nothing holds none for the
+        // handshake.
+        let Ok(session_permit) = self.session_permits.clone().try_acquire_owned() else {
+            // A peer that has not registered can repeat this at will, so it is
+            // logged at `debug`.
             debug!(
-                "refusing a {LABEL} session: the limit of {} is reached",
-                self.limits.max_sessions
+                api = LABEL,
+                max_sessions = %self.limits.max_sessions,
+                "session limit reached"
             );
             return Err(Status::resource_exhausted("session limit reached"));
         };
@@ -410,15 +415,19 @@ impl ServiceService for ServiceServiceImpl {
         let service_id = register
             .service_id
             .map(|id| match id {
-                register::ServiceId::Ipn(n) => Ok(Service::Ipn(n)),
-                register::ServiceId::Dtn(demux) => dtn_service_id(demux),
+                RegisterServiceId::Ipn(n) => Ok(ServiceId::Ipn(n)),
+                RegisterServiceId::Dtn(demux) => dtn_service_id(demux),
             })
             .transpose()?;
 
         let (registration_tx, registration_rx) = oneshot::channel();
-        let session =
-            self.clone()
-                .run_session(slot, service_id, max_chunk_size, requests, registration_tx);
+        let session = self.clone().run_session(
+            session_permit,
+            service_id,
+            max_chunk_size,
+            requests,
+            registration_tx,
+        );
         #[cfg(feature = "instrument")]
         {
             let span = trace_span!(parent: None, "grpc_session", api = LABEL);
@@ -465,7 +474,7 @@ impl ServiceService for ServiceServiceImpl {
         };
 
         let service = self.resolve(session_token)?;
-        let _transfer = transfer_slot(&service.transfers, &service.timeouts).await?;
+        let _transfer_permit = transfer_permit(&service.transfers, &service.timeouts).await?;
         let mut receiver = BoundedChunkReceiver::new(
             &mut requests,
             &service.timeouts,
@@ -483,11 +492,10 @@ impl ServiceService for ServiceServiceImpl {
                 bundle_id: bundle_id.to_key(),
             })),
             Err(error) => Err(receiver.into_error().unwrap_or_else(|| match error {
-                // The receiver recorded no ending of its own, so the stream
-                // was ended from the BPA's side: the registration is being
-                // torn down, which cancels its streams before it tells this
-                // session.
-                services::Error::StreamCancelled => Status::unavailable("registration closed"),
+                // The receiver recorded no ending, so the BPA ended the stream:
+                // a registration being closed cancels its streams before it
+                // notifies this session.
+                Error::StreamCancelled => Status::unavailable("registration closed"),
                 error => service_status(error),
             })),
         }

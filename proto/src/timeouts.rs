@@ -15,25 +15,25 @@ use tracing::warn;
 
 use crate::limits::Limits;
 
-/// The message every wait a client outlasted ends with. The stage is logged
-/// and never sent: a client can do nothing with the server's internals that it
-/// cannot do with the fact that it was too slow.
+/// The message every wait a client outlasted ends with.
+///
+/// The stage is logged and never sent: a client can do nothing with the
+/// server's internals that it cannot do with the fact that it was too slow.
 pub const SLOW_CONSUMER: &str = "timed out waiting for the client";
 
 /// The waits a client can stall the server in, each held to one [`Limits`]
 /// bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
-    /// Waiting for the call that collects an announced delivery or forwarding.
+    /// The wait for the call that collects an announced delivery or forwarding.
     Claim,
-    /// Waiting for the client's next inbound chunk.
+    /// The wait for the client's next inbound chunk.
     Feed,
-    /// Waiting for the client to make room for the next outbound chunk.
+    /// The wait for the client to take an outbound chunk off the channel.
     Drain,
-    /// Waiting for the client's `ack` or result after the last chunk.
+    /// The wait for the client's `ack` or result after the last chunk.
     Ack,
-    /// Waiting for the client to make room on the session stream for the next
-    /// event.
+    /// The wait for the client to take an event off the session stream.
     Event,
 }
 
@@ -55,11 +55,10 @@ impl Display for Stage {
 /// Each wait a client can extend is either run under
 /// [`bound`](Timeouts::bound), which ends it with `DEADLINE_EXCEEDED` once the
 /// [`Limits`] bound of its stage passes, or bounded by the transfer it belongs
-/// to, whose owner then calls [`time_out`](Timeouts::time_out). The
-/// first timeout is the one recorded, and it wakes
-/// [`timed_out`](Timeouts::timed_out) and so the session task, so a session
-/// closes on the first bound its client missed and a later one does not
-/// overwrite the record.
+/// to, whose owner then calls [`time_out`](Timeouts::time_out). The first
+/// timeout is the one recorded, and it wakes [`timed_out`](Timeouts::timed_out)
+/// and so the session task, so a session closes on the first bound its client
+/// missed and a later one does not overwrite the record.
 pub struct Timeouts {
     limits: Limits,
     cancel: CancellationToken,
@@ -68,8 +67,9 @@ pub struct Timeouts {
 
 impl Timeouts {
     /// Creates the timeouts of a session that `cancel` ends and `limits`
-    /// bounds. Nothing is armed until a wait calls one of the bounding
-    /// methods.
+    /// bounds.
+    ///
+    /// No timer runs until a wait calls [`bound`](Timeouts::bound).
     pub fn new(limits: Limits, cancel: CancellationToken) -> Self {
         Self {
             limits,
@@ -104,9 +104,9 @@ impl Timeouts {
 
     /// Runs `work` under the bound `stage` is held to.
     ///
-    /// The session's ending wins over the work, and the work over the bound,
-    /// so a session that is already going does not report a timeout and a
-    /// client that answers in time is never charged for the race.
+    /// The branches are polled in order: the session ending, then `work`, then
+    /// the bound. A session that is ending therefore reports no timeout, and
+    /// a client that answers in time is never charged for the race.
     ///
     /// # Errors
     ///
@@ -122,7 +122,7 @@ impl Timeouts {
             biased;
             () = self.cancelled() => Err(Status::unavailable("registration closed")),
             result = work => result,
-            timed_out = self.expire(stage) => Err(timed_out),
+            status = self.expire(stage) => Err(status),
         }
     }
 
@@ -141,7 +141,6 @@ impl Timeouts {
         self.time_out(stage)
     }
 
-    /// Returns the limits these timeouts are read from.
     pub fn limits(&self) -> Limits {
         self.limits
     }
@@ -150,10 +149,9 @@ impl Timeouts {
     /// missed its bound ends with.
     ///
     /// A transfer bounded on its own, by a
-    /// [`BoundedChunkReceiver`](crate::chunking::BoundedChunkReceiver) or
-    /// [`BoundedChunkSender`](crate::chunking::BoundedChunkSender), reports a
-    /// [`TransferError::TimedOut`](crate::chunking::TransferError::TimedOut) to the call that
-    /// owns it, which names the stage here.
+    /// [`BoundedChunkReceiver`](crate::chunking::BoundedChunkReceiver) or a
+    /// [`BoundedChunkSender`](crate::chunking::BoundedChunkSender), calls this
+    /// from its own wait and keeps the status for the call that owns it.
     pub fn time_out(&self, stage: Stage) -> Status {
         self.record(stage);
         Status::deadline_exceeded(SLOW_CONSUMER)
@@ -170,7 +168,7 @@ impl Timeouts {
             }
         });
         if first {
-            warn!("slow consumer detected while waiting for {stage}");
+            warn!(%stage, "slow consumer detected");
         }
     }
 }
@@ -214,12 +212,12 @@ mod tests {
     async fn work_that_answers_within_the_bound_is_not_charged() {
         let timeouts = Timeouts::new(Limits::default(), CancellationToken::new());
 
-        let answered = timeouts
+        let value = timeouts
             .bound(Stage::Ack, async { Ok(7) })
             .await
             .expect("work that answers at once must not be bounded out");
 
-        assert_eq!(answered, 7);
+        assert_eq!(value, 7);
         assert!(
             timeouts.first.borrow().is_none(),
             "work that answered must leave no timeout recorded"
@@ -248,13 +246,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_timeout_wakes_a_waiting_session() {
         let timeouts = Arc::new(Timeouts::new(Limits::default(), CancellationToken::new()));
-        let door = tokio::spawn({
+        let handle = tokio::spawn({
             let timeouts = timeouts.clone();
             async move { timeouts.expire(Stage::Ack).await }
         });
 
         assert_eq!(timeouts.timed_out().await, Stage::Ack);
-        assert_slow_consumer(&door.await.expect("the door task must not panic"));
+        assert_slow_consumer(&handle.await.expect("the expiring task must not panic"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -274,9 +272,9 @@ mod tests {
             .await
             .expect("work that answers at once must not be bounded out");
 
-        let mut waiter = pin!(timeouts.timed_out());
+        let mut timed_out = pin!(timeouts.timed_out());
         assert!(
-            waiter
+            timed_out
                 .as_mut()
                 .poll(&mut Context::from_waker(Waker::noop()))
                 .is_pending(),

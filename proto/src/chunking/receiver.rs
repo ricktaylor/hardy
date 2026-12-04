@@ -6,7 +6,6 @@
 //! status that ended the transfer.
 
 use hardy_async::CancellationToken;
-// The BPA's `RecvError` is qualified: the name here is the receiver's own.
 use hardy_bpa::{
     async_trait,
     stream::{self, Receiver, Segment},
@@ -22,7 +21,7 @@ use crate::{
     timeouts::{Stage, Timeouts},
 };
 
-/// What ended a transfer short of its next segment.
+/// The reason a transfer ended short of its next segment.
 #[derive(Debug, thiserror::Error)]
 enum RecvError<M> {
     /// The session ended.
@@ -45,8 +44,8 @@ enum RecvError<M> {
 /// Each `chunk` or `last_chunk` message becomes one segment. Anything else ends
 /// the transfer: the stream closing before its last chunk, a status, the
 /// session ending, or a message that is not a chunk. Through [`Receiver`] all
-/// of them are a bare [`stream::RecvError`], which is what a component reads
-/// as a truncated transfer: it must not act on the partial bytes. Ending the
+/// of them are a bare [`stream::RecvError`], which a component reads as a
+/// truncated transfer: it must not act on the partial bytes. Ending the
 /// transfer through the stream, rather than by dropping the reader's future,
 /// is what the in-process BPA does too, so a component unwinds the same way on
 /// either side of the wire.
@@ -70,8 +69,9 @@ impl<'a, M: Chunk> ChunkReceiver<'a, M> {
 #[cfg(feature = "server")]
 impl<M: Chunk + Cancel> ChunkReceiver<'_, M> {
     /// Returns the status a `Send` or `Dispatch` call ends with when the
-    /// transfer ended short of its last chunk, consuming the receiver. Returns
-    /// `None` if it did not.
+    /// transfer ended short of its last chunk, consuming the receiver.
+    ///
+    /// Returns `None` if the transfer did not end short.
     pub fn into_error(self) -> Option<Status> {
         self.error.map(|error| match error {
             RecvError::SessionClosed => Status::unavailable("registration closed"),
@@ -92,7 +92,7 @@ impl<M: Chunk + Cancel> ChunkReceiver<'_, M> {
 #[async_trait]
 impl<M: Chunk + Send + 'static> Receiver<Segment> for ChunkReceiver<'_, M> {
     async fn recv(&mut self) -> Result<Segment, stream::RecvError> {
-        let message = tokio::select! {
+        let segment = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => Err(RecvError::SessionClosed),
             message = self.messages.message() => match message {
@@ -101,8 +101,8 @@ impl<M: Chunk + Send + 'static> Receiver<Segment> for ChunkReceiver<'_, M> {
                 Err(status) => Err(RecvError::Status(status)),
             },
         };
-        message.map_err(|error| {
-            debug!("{error}");
+        segment.map_err(|error| {
+            debug!(%error, "transfer ended short of its last chunk");
             self.error.get_or_insert(error);
             stream::RecvError
         })
@@ -115,13 +115,13 @@ impl<M: Chunk + Send + 'static> Receiver<Segment> for ChunkReceiver<'_, M> {
 /// Besides whatever ends the stream, a chunk above the size the session
 /// negotiated, an empty chunk before the last, the client falling behind the
 /// `Feed` bound, or the bytes disagreeing with a declared size end the
-/// transfer. The BPA sees only [`stream::RecvError`]; how the transfer broke
-/// is kept for [`into_error`](BoundedChunkReceiver::into_error).
+/// transfer. The BPA sees only [`stream::RecvError`]; the status that ended
+/// the transfer is kept for [`into_error`](BoundedChunkReceiver::into_error).
 ///
 /// The `Feed` bound is the transfer's [`Budget`]: each wait for the next
 /// segment is a wait on the client, and the time the BPA takes between them is
-/// not. How fast a client may push chunks is nobody's bound here: the server
-/// reads one only when the BPA asks for it, so HTTP/2 flow control already
+/// not. The rate at which a client pushes chunks is not bounded here: the
+/// server reads one only when the BPA asks for it, so HTTP/2 flow control
 /// paces the client, and any chunk size up to the agreed one is legal.
 #[cfg(feature = "server")]
 pub struct BoundedChunkReceiver<'a, M> {
@@ -137,11 +137,10 @@ pub struct BoundedChunkReceiver<'a, M> {
 impl<'a, M: Chunk + Cancel> BoundedChunkReceiver<'a, M> {
     /// Creates a receiver over `messages` for the session `timeouts` belongs
     /// to and bounds, whose agreed chunk size is `max_chunk_size`, holding the
-    /// transfer to `declared_size` bytes if the client declared one. The
-    /// transfer's clock starts now.
+    /// transfer to `declared_size` bytes if the client declared one.
     ///
-    /// A declaration is binding, unlike the advisory size hint of the BPA's
-    /// send door: a transfer that ends at any other size fails.
+    /// A declaration is binding, unlike the advisory `total_len` of the BPA's
+    /// ADU send: a transfer that ends at any other size fails.
     ///
     /// # Errors
     ///
@@ -171,9 +170,11 @@ impl<'a, M: Chunk + Cancel> BoundedChunkReceiver<'a, M> {
         })
     }
 
-    /// Returns what ended the transfer short of its last segment, consuming
-    /// the receiver: a bound the client crossed, or else whatever ended the
-    /// stream. Returns `None` if the transfer was not ended.
+    /// Returns the status that ended the transfer short of its last segment,
+    /// consuming the receiver: a bound the client crossed, or else whatever
+    /// ended the stream.
+    ///
+    /// Returns `None` if the transfer did not end short.
     pub fn into_error(self) -> Option<Status> {
         let Self { inner, error, .. } = self;
         error.or_else(|| inner.into_error())
@@ -185,26 +186,22 @@ impl<'a, M: Chunk + Cancel> BoundedChunkReceiver<'a, M> {
     /// # Errors
     ///
     /// Returns `RESOURCE_EXHAUSTED` if the segment is above the agreed chunk
-    /// size, a limit like the others the server announces, and
-    /// `INVALID_ARGUMENT` if it is an empty segment that does not end the
-    /// transfer, if more has now arrived than was declared, or if it is the
-    /// final segment and less did, the stream contradicting its own
-    /// declaration.
+    /// size, and `INVALID_ARGUMENT` if it is an empty segment that does not
+    /// end the transfer, if more has now arrived than was declared, or if it
+    /// is the final segment and less did.
     fn account(&mut self, segment: Segment) -> Result<Segment, Status> {
         let last = matches!(segment, Segment::Final(_));
-        let moved = segment_len(&segment);
-        self.moved = self.moved.saturating_add(moved);
-        if moved > self.max_chunk_size {
+        let len = segment_len(&segment);
+        self.moved = self.moved.saturating_add(len);
+        if len > self.max_chunk_size {
             return Err(Status::resource_exhausted(format!(
-                "a chunk of {moved} bytes exceeds the agreed {} bytes",
+                "a chunk of {len} bytes exceeds the agreed {} bytes",
                 self.max_chunk_size
             )));
         }
-        // An empty chunk that is not the last carries nothing and ends
-        // nothing, so a stream of them is a transfer that never finishes and
-        // never grows: the only thing the transport's own pacing cannot
-        // eventually bring to an end.
-        if moved == 0 && !last {
+        // A stream of empty chunks neither finishes nor grows, so no transport
+        // bound ends it.
+        if len == 0 && !last {
             return Err(Status::invalid_argument(
                 "only the last chunk of a transfer may be empty",
             ));
@@ -230,14 +227,14 @@ impl<'a, M: Chunk + Cancel> BoundedChunkReceiver<'a, M> {
 #[async_trait]
 impl<M: Chunk + Cancel + Send + 'static> Receiver<Segment> for BoundedChunkReceiver<'_, M> {
     async fn recv(&mut self) -> Result<Segment, stream::RecvError> {
-        let read = match self.budget.spend(self.moved, self.inner.recv()).await {
+        let result = match self.budget.spend(self.moved, self.inner.recv()).await {
             Ok(Ok(segment)) => self.account(segment),
             // What ended the stream is the inner receiver's to report.
-            Ok(Err(ended)) => return Err(ended),
-            Err(timed_out) => Err(timed_out),
+            Ok(Err(error)) => return Err(error),
+            Err(status) => Err(status),
         };
-        read.map_err(|error| {
-            self.error.get_or_insert(error);
+        result.map_err(|status| {
+            self.error.get_or_insert(status);
             stream::RecvError
         })
     }
@@ -264,7 +261,7 @@ mod tests {
     };
 
     // Frames `message` as a request stream carries it.
-    fn framed_message(message: SendRequest) -> Bytes {
+    fn frame_message(message: SendRequest) -> Bytes {
         let payload = message.encode_to_vec();
         let mut frame = Vec::with_capacity(payload.len() + 5);
         frame.push(0);
@@ -274,13 +271,13 @@ mod tests {
     }
 
     // Frames the chunk message of `segment` as a request stream carries it.
-    fn framed(segment: Segment) -> Bytes {
-        framed_message(SendRequest::chunk(segment))
+    fn frame_segment(segment: Segment) -> Bytes {
+        frame_message(SendRequest::chunk(segment))
     }
 
     // A request stream that carries the already framed `frames`, one every
     // `delay`, and then stays open and silent.
-    fn paced_frames(frames: Vec<Bytes>, delay: Duration) -> Streaming<SendRequest> {
+    fn frames_every(frames: Vec<Bytes>, delay: Duration) -> Streaming<SendRequest> {
         let frames = tokio_stream::iter(frames)
             .then(move |frame| async move {
                 sleep(delay).await;
@@ -297,14 +294,14 @@ mod tests {
 
     // A request stream that carries `segments`, one every `delay`, and then
     // stays open and silent.
-    fn paced(segments: Vec<Segment>, delay: Duration) -> Streaming<SendRequest> {
-        paced_frames(segments.into_iter().map(framed).collect(), delay)
+    fn segments_every(segments: Vec<Segment>, delay: Duration) -> Streaming<SendRequest> {
+        frames_every(segments.into_iter().map(frame_segment).collect(), delay)
     }
 
     // A request stream that carries `segments` the moment they are asked for
     // and then closes.
-    fn closing(segments: Vec<Segment>) -> Streaming<SendRequest> {
-        let frames = tokio_stream::iter(segments.into_iter().map(framed))
+    fn segments_then_close(segments: Vec<Segment>) -> Streaming<SendRequest> {
+        let frames = tokio_stream::iter(segments.into_iter().map(frame_segment))
             .map(|frame| Ok::<_, Status>(Frame::data(frame)));
         Streaming::new_request(
             ProstCodec::<SendRequest, SendRequest>::default().decoder(),
@@ -315,13 +312,13 @@ mod tests {
     }
 
     // A request stream that carries `segments` the moment they are asked for.
-    fn queued(segments: Vec<Segment>) -> Streaming<SendRequest> {
-        paced(segments, Duration::ZERO)
+    fn segments_at_once(segments: Vec<Segment>) -> Streaming<SendRequest> {
+        segments_every(segments, Duration::ZERO)
     }
 
     // A request stream of `count` one byte segments, one every `delay`.
-    fn dripping(count: usize, delay: Duration) -> Streaming<SendRequest> {
-        paced(
+    fn one_byte_segments(count: usize, delay: Duration) -> Streaming<SendRequest> {
+        segments_every(
             (0..count)
                 .map(|_| Segment::Next(Bytes::from_static(b"1")))
                 .collect(),
@@ -330,7 +327,7 @@ mod tests {
     }
 
     // The timeouts of a session holding its clients to a minimum rate.
-    fn rated() -> Timeouts {
+    fn rated_timeouts() -> Timeouts {
         Timeouts::new(
             Limits {
                 idle: Duration::from_secs(30),
@@ -342,12 +339,12 @@ mod tests {
         )
     }
 
-    // The timeouts of a session with room to spare.
-    fn unhurried() -> Timeouts {
+    // The timeouts of a session with time to spare.
+    fn unhurried_timeouts() -> Timeouts {
         Timeouts::new(Limits::default(), CancellationToken::new())
     }
 
-    fn bounded<'a>(
+    fn receiver<'a>(
         messages: &'a mut Streaming<SendRequest>,
         timeouts: &'a Timeouts,
     ) -> BoundedChunkReceiver<'a, SendRequest> {
@@ -355,33 +352,33 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_drip_feeding_client_is_stalled_once_its_grace_is_spent() {
-        let timeouts = rated();
-        let mut messages = dripping(60, Duration::from_secs(1));
-        let mut receiver = bounded(&mut messages, &timeouts);
+    async fn a_client_at_one_byte_per_second_is_stalled_once_its_grace_is_spent() {
+        let timeouts = rated_timeouts();
+        let mut messages = one_byte_segments(60, Duration::from_secs(1));
+        let mut receiver = receiver(&mut messages, &timeouts);
 
-        let mut fed = 0;
+        let mut count = 0;
         while receiver.recv().await.is_ok() {
-            fed += 1;
+            count += 1;
         }
 
-        assert_eq!(fed, 30, "a drip feeder must survive its grace and no more");
-        let stalled = receiver
+        assert_eq!(count, 30, "a client must survive its grace and no more");
+        let status = receiver
             .into_error()
             .expect("one byte per second must not outlive a 1024 byte/s minimum");
-        assert_eq!(stalled.code(), Code::DeadlineExceeded);
+        assert_eq!(status.code(), Code::DeadlineExceeded);
         assert_eq!(timeouts.timed_out().await, Stage::Feed);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_prompt_client_does_not_pay_for_the_bpa_s_time() {
-        let timeouts = rated();
-        let mut messages = dripping(60, Duration::ZERO);
-        let mut receiver = bounded(&mut messages, &timeouts);
+        let timeouts = rated_timeouts();
+        let mut messages = one_byte_segments(60, Duration::ZERO);
+        let mut receiver = receiver(&mut messages, &timeouts);
 
         for _ in 0..60 {
             assert!(
-                receiver.recv().await.is_ok(),
+                matches!(receiver.recv().await, Ok(Segment::Next(bytes)) if bytes == "1"),
                 "a client answering at once must never be stalled"
             );
             // The BPA takes longer over one segment than the whole budget.
@@ -391,43 +388,43 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_client_that_stops_feeding_is_stalled_and_the_stall_is_kept() {
-        let timeouts = rated();
-        let mut messages = queued(vec![Segment::Next(Bytes::from_static(b"one"))]);
-        let mut receiver = bounded(&mut messages, &timeouts);
+        let timeouts = rated_timeouts();
+        let mut messages = segments_at_once(vec![Segment::Next(Bytes::from_static(b"one"))]);
+        let mut receiver = receiver(&mut messages, &timeouts);
 
-        assert!(matches!(receiver.recv().await, Ok(Segment::Next(_))));
+        assert!(matches!(receiver.recv().await, Ok(Segment::Next(bytes)) if bytes == "one"));
         assert!(receiver.recv().await.is_err(), "a silent client must stall");
 
-        let stalled = receiver
+        let status = receiver
             .into_error()
             .expect("the stall is this receiver's to report");
-        assert_eq!(stalled.code(), Code::DeadlineExceeded);
+        assert_eq!(status.code(), Code::DeadlineExceeded);
         assert_eq!(timeouts.timed_out().await, Stage::Feed);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_stream_that_closes_early_is_reported_when_no_bound_was_crossed() {
-        let timeouts = unhurried();
-        let mut messages = closing(vec![Segment::Next(Bytes::from_static(b"one"))]);
-        let mut receiver = bounded(&mut messages, &timeouts);
+        let timeouts = unhurried_timeouts();
+        let mut messages = segments_then_close(vec![Segment::Next(Bytes::from_static(b"one"))]);
+        let mut receiver = receiver(&mut messages, &timeouts);
 
-        assert!(matches!(receiver.recv().await, Ok(Segment::Next(_))));
+        assert!(matches!(receiver.recv().await, Ok(Segment::Next(bytes)) if bytes == "one"));
         assert!(receiver.recv().await.is_err());
 
-        let error = receiver
+        let status = receiver
             .into_error()
             .expect("the stream's ending must be reported through the bounded receiver");
-        assert_eq!(error.code(), Code::Aborted);
+        assert_eq!(status.code(), Code::Aborted);
         assert_eq!(
-            error.message(),
+            status.message(),
             "request stream closed before the last chunk"
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_chunk_above_the_agreed_size_ends_the_transfer() {
-        let timeouts = unhurried();
-        let mut messages = queued(vec![Segment::Next(Bytes::from(vec![0u8; 4097]))]);
+        let timeouts = unhurried_timeouts();
+        let mut messages = segments_at_once(vec![Segment::Next(Bytes::from(vec![0u8; 4097]))]);
         let mut receiver = BoundedChunkReceiver::new(
             &mut messages,
             &timeouts,
@@ -438,69 +435,69 @@ mod tests {
 
         assert!(receiver.recv().await.is_err());
 
-        let error = receiver
+        let status = receiver
             .into_error()
             .expect("an oversize chunk is this receiver's to report");
-        assert_eq!(error.code(), Code::ResourceExhausted);
+        assert_eq!(status.code(), Code::ResourceExhausted);
         assert_eq!(
-            error.message(),
+            status.message(),
             "a chunk of 4097 bytes exceeds the agreed 4096 bytes"
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_empty_chunk_before_the_last_ends_the_transfer() {
-        let timeouts = unhurried();
-        let mut messages = queued(vec![Segment::Next(Bytes::new())]);
-        let mut receiver = bounded(&mut messages, &timeouts);
+        let timeouts = unhurried_timeouts();
+        let mut messages = segments_at_once(vec![Segment::Next(Bytes::new())]);
+        let mut receiver = receiver(&mut messages, &timeouts);
 
         assert!(receiver.recv().await.is_err());
 
-        let error = receiver
+        let status = receiver
             .into_error()
             .expect("an empty chunk is this receiver's to report");
-        assert_eq!(error.code(), Code::InvalidArgument);
+        assert_eq!(status.code(), Code::InvalidArgument);
         assert_eq!(
-            error.message(),
+            status.message(),
             "only the last chunk of a transfer may be empty"
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_message_that_is_neither_a_chunk_nor_a_cancel_ends_the_transfer() {
-        let timeouts = unhurried();
+        let timeouts = unhurried_timeouts();
         let metadata = SendRequest {
             request: Some(send_request::Request::Metadata(SendMetadata::default())),
         };
-        let mut messages = paced_frames(vec![framed_message(metadata)], Duration::ZERO);
-        let mut receiver = bounded(&mut messages, &timeouts);
+        let mut messages = frames_every(vec![frame_message(metadata)], Duration::ZERO);
+        let mut receiver = receiver(&mut messages, &timeouts);
 
         assert!(receiver.recv().await.is_err());
 
-        let error = receiver
+        let status = receiver
             .into_error()
             .expect("a stray message is this receiver's to report");
-        assert_eq!(error.code(), Code::InvalidArgument);
-        assert_eq!(error.message(), "the message must be a chunk or a cancel");
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert_eq!(status.message(), "the message must be a chunk or a cancel");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_empty_last_chunk_ends_the_transfer_normally() {
-        let timeouts = unhurried();
-        let mut messages = queued(vec![Segment::Final(Bytes::new())]);
-        let mut receiver = bounded(&mut messages, &timeouts);
+        let timeouts = unhurried_timeouts();
+        let mut messages = segments_at_once(vec![Segment::Final(Bytes::new())]);
+        let mut receiver = receiver(&mut messages, &timeouts);
 
-        assert!(matches!(receiver.recv().await, Ok(Segment::Final(_))));
+        assert!(matches!(receiver.recv().await, Ok(Segment::Final(bytes)) if bytes.is_empty()));
         assert!(
             receiver.into_error().is_none(),
             "an empty last chunk ends a transfer, it does not break one"
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_transfer_is_held_to_its_declared_size() {
-        let timeouts = unhurried();
-        let mut messages = queued(vec![
+        let timeouts = unhurried_timeouts();
+        let mut messages = segments_at_once(vec![
             Segment::Next(Bytes::from_static(b"four")),
             Segment::Final(Bytes::from_static(b"four")),
         ]);
@@ -508,24 +505,24 @@ mod tests {
             BoundedChunkReceiver::new(&mut messages, &timeouts, MaxChunkSize::default(), Some(5))
                 .unwrap();
 
-        assert!(matches!(receiver.recv().await, Ok(Segment::Next(_))));
+        assert!(matches!(receiver.recv().await, Ok(Segment::Next(bytes)) if bytes == "four"));
         assert!(receiver.recv().await.is_err());
 
-        let error = receiver
+        let status = receiver
             .into_error()
             .expect("a declaration mismatch is this receiver's to report");
-        assert_eq!(error.code(), Code::InvalidArgument);
+        assert_eq!(status.code(), Code::InvalidArgument);
         assert_eq!(
-            error.message(),
+            status.message(),
             "the transfer declared 5 bytes, more arrived"
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_declaration_above_the_transfer_limit_is_refused_before_reading() {
-        let timeouts = unhurried();
-        let mut messages = queued(Vec::new());
-        let Err(refused) = BoundedChunkReceiver::new(
+        let timeouts = unhurried_timeouts();
+        let mut messages = segments_at_once(Vec::new());
+        let Err(status) = BoundedChunkReceiver::new(
             &mut messages,
             &timeouts,
             MaxChunkSize::default(),
@@ -533,9 +530,9 @@ mod tests {
         ) else {
             panic!("a declaration above the limit must be refused");
         };
-        assert_eq!(refused.code(), Code::ResourceExhausted);
+        assert_eq!(status.code(), Code::ResourceExhausted);
         assert_eq!(
-            refused.message(),
+            status.message(),
             format!(
                 "a declared transfer of {} bytes exceeds the limit of {MAX_DECLARED_TRANSFER_SIZE} bytes",
                 MAX_TRANSFER_SIZE + 1

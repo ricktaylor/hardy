@@ -34,9 +34,9 @@ pub const DEFAULT_CHUNK_SIZE: usize = 1024 * 1024;
 
 /// The largest chunk size a session may run at.
 ///
-/// It is the largest whole multiple of [`DEFAULT_CHUNK_SIZE`] that leaves room
-/// in one message for the rest of its fields, so that splitting a transfer at
-/// it never leaves a ragged chunk against the default.
+/// It is the largest whole multiple of [`DEFAULT_CHUNK_SIZE`] that leaves
+/// space in one message for the rest of its fields, so a chunk of it splits
+/// into whole chunks of the default size.
 pub const MAX_CHUNK_SIZE: usize = (MAX_MESSAGE_SIZE / DEFAULT_CHUNK_SIZE - 1) * DEFAULT_CHUNK_SIZE;
 
 const _: () = assert!(
@@ -45,14 +45,16 @@ const _: () = assert!(
 );
 
 /// The number of chunks the response channel of a collection buffers ahead of
-/// the client, besides the slot held back for the message the call ends with.
+/// the client, besides the permit reserved for the message the call ends with.
 #[cfg(feature = "server")]
 pub(crate) const BUFFERED_CHUNKS: usize = 4;
 
 /// The largest transfer size a server accepts a declaration of, and announces
-/// as `max_transfer_size`: [`MAX_TRANSFER_SIZE`], or `isize::MAX` on a target
-/// that cannot address that much, since an offset into a transfer must stay
-/// addressable even though it is buffered a chunk at a time.
+/// as `max_transfer_size`.
+///
+/// It is [`MAX_TRANSFER_SIZE`], or `isize::MAX` on a target that cannot
+/// address that much, since an offset into a transfer must stay addressable
+/// even though it is buffered a chunk at a time.
 #[cfg(feature = "server")]
 pub(crate) const MAX_DECLARED_TRANSFER_SIZE: u64 = if MAX_TRANSFER_SIZE > isize::MAX as u64 {
     isize::MAX as u64
@@ -62,11 +64,9 @@ pub(crate) const MAX_DECLARED_TRANSFER_SIZE: u64 = if MAX_TRANSFER_SIZE > isize:
 
 /// The smallest chunk size a session may run at.
 ///
-/// A session below this would spend more of every message on its envelope
-/// than on payload, for no gain to either end. It is a floor on what is worth
-/// agreeing to, not a defence: how fast a client may push messages at the
-/// server is HTTP/2 flow control's to decide, since the server reads a
-/// transfer only as fast as the BPA takes it.
+/// A session below this spends more of every message on its envelope than on
+/// payload. It is not a defence: HTTP/2 flow control paces a client, since the
+/// server reads a transfer only as fast as the BPA takes it.
 #[cfg(any(feature = "client", feature = "server"))]
 const MIN_CHUNK_SIZE: usize = 1024;
 
@@ -85,37 +85,35 @@ impl MaxChunkSize {
     /// Returns a ceiling of `size` bytes, or `None` if that is below
     /// [`MIN_CHUNK_SIZE`] or above [`MAX_CHUNK_SIZE`].
     ///
-    /// This is where the range is enforced; everything holding a `MaxChunkSize`
-    /// takes it as given.
+    /// The range is checked here alone.
     pub fn new(size: u64) -> Option<Self> {
         if !(MIN_CHUNK_SIZE as u64..=MAX_CHUNK_SIZE as u64).contains(&size) {
             return None;
         }
-        // Narrowed only once in range, so a 64-bit size cannot wrap a 32-bit
-        // `usize`.
+        // `size` is at most `MAX_CHUNK_SIZE`, a `usize`, so it fits one.
         usize::try_from(size).ok().map(Self)
     }
 
     /// Returns the ceiling a session runs under, given the `max_chunk_size`
-    /// its client asked for.
+    /// its client requested.
     ///
-    /// A client that asks for nothing gets [`DEFAULT_CHUNK_SIZE`], and one that
-    /// asks for more than that gets [`DEFAULT_CHUNK_SIZE`] too: the ask is a
-    /// ceiling, never a floor.
+    /// A client that requests nothing gets [`DEFAULT_CHUNK_SIZE`], and one
+    /// that requests more than that gets [`DEFAULT_CHUNK_SIZE`] too: the
+    /// request is a ceiling, never a floor.
     ///
     /// # Errors
     ///
-    /// Returns `INVALID_ARGUMENT` if the ask is below [`MIN_CHUNK_SIZE`]. The
-    /// server refuses the session rather than answering with a size above what
-    /// was asked for.
+    /// Returns `INVALID_ARGUMENT` if the request is below [`MIN_CHUNK_SIZE`].
+    /// The server refuses the session rather than answering with a size above
+    /// what was requested.
     #[cfg(feature = "server")]
     pub fn negotiate(max_chunk_size: Option<u64>) -> Result<Self, Status> {
-        let Some(asked) = max_chunk_size else {
+        let Some(size) = max_chunk_size else {
             return Ok(Self::default());
         };
-        Self::new(asked.min(DEFAULT_CHUNK_SIZE as u64)).ok_or_else(|| {
+        Self::new(size.min(DEFAULT_CHUNK_SIZE as u64)).ok_or_else(|| {
             Status::invalid_argument(format!(
-                "Register.max_chunk_size is {asked} bytes, below the {MIN_CHUNK_SIZE} byte minimum"
+                "Register.max_chunk_size is {size} bytes, below the {MIN_CHUNK_SIZE} byte minimum"
             ))
         })
     }
@@ -126,8 +124,8 @@ impl MaxChunkSize {
     }
 }
 
-/// [`DEFAULT_CHUNK_SIZE`], which is what a session that asked for nothing runs
-/// at.
+/// Returns [`DEFAULT_CHUNK_SIZE`], the ceiling of a session that requested
+/// none.
 #[cfg(any(feature = "client", feature = "server"))]
 impl Default for MaxChunkSize {
     fn default() -> Self {
@@ -184,7 +182,7 @@ mod tests {
 
     #[test]
     #[cfg(feature = "server")]
-    fn a_client_that_asks_for_nothing_runs_at_the_servers_chunk_size() {
+    fn a_client_that_requests_nothing_runs_at_the_servers_chunk_size() {
         assert_eq!(
             MaxChunkSize::negotiate(None).unwrap().get(),
             DEFAULT_CHUNK_SIZE
@@ -193,8 +191,8 @@ mod tests {
 
     #[test]
     #[cfg(feature = "server")]
-    fn an_ask_is_a_ceiling_and_never_a_floor() {
-        let negotiate = |asked| MaxChunkSize::negotiate(Some(asked)).unwrap().get();
+    fn a_request_is_a_ceiling_and_never_a_floor() {
+        let negotiate = |size| MaxChunkSize::negotiate(Some(size)).unwrap().get();
 
         assert_eq!(negotiate(4096), 4096);
         assert_eq!(negotiate(DEFAULT_CHUNK_SIZE as u64), DEFAULT_CHUNK_SIZE);
@@ -203,7 +201,7 @@ mod tests {
 
     #[test]
     #[cfg(feature = "server")]
-    fn an_ask_below_the_minimum_is_refused() {
+    fn a_request_below_the_minimum_is_refused() {
         let status = MaxChunkSize::negotiate(Some(MIN_CHUNK_SIZE as u64 - 1)).unwrap_err();
 
         assert_eq!(status.code(), Code::InvalidArgument);

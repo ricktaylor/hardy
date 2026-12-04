@@ -14,11 +14,11 @@ use crate::{
 /// when it has run out.
 ///
 /// A transfer starts with [`Limits::grace`] and earns more by moving bytes, at
-/// [`Limits::min_rate`]. Only the time it spends blocked on the client is
+/// [`Limits::min_rate`]. Only the time it spends waiting for the client is
 /// spent out of that: the server's own work between one chunk and the next is
-/// not the client's to pay for. [`Limits::idle`] is the ceiling on any single
-/// wait, so a client that goes quiet is caught even with budget to spare, and
-/// the rate rule can only tighten a bound.
+/// not charged to the client. [`Limits::idle`] is the ceiling on any single
+/// wait, so a client that stops answering is caught even with time to spare,
+/// and the rate rule can only tighten a bound.
 ///
 /// Time is earned only by moving bytes, so a client moving one byte at a time
 /// cannot hold a transfer open by resetting `idle`.
@@ -26,13 +26,11 @@ pub struct Budget<'a> {
     timeouts: &'a Timeouts,
     /// The stage whose waits this budget bounds.
     stage: Stage,
-    /// How long the waits so far have taken.
+    /// The time the waits so far have taken.
     spent: Duration,
 }
 
 impl<'a> Budget<'a> {
-    /// Creates the budget of a transfer whose waits on the client are those of
-    /// `stage`, bounded by the session's `timeouts`.
     pub fn new(timeouts: &'a Timeouts, stage: Stage) -> Self {
         Self {
             timeouts,
@@ -41,17 +39,17 @@ impl<'a> Budget<'a> {
         }
     }
 
-    /// Waits for `waiting`, charging the time it takes against the budget,
-    /// given the `moved` bytes the transfer has moved so far.
+    /// Awaits `waiting`, charging the time it takes against the budget the
+    /// `moved` bytes so far have earned.
     ///
-    /// Only what is awaited here is the client's to pay for, so a caller holds
-    /// its own work outside.
+    /// Only the time spent here is charged, so a caller does its own work
+    /// outside it.
     ///
     /// # Errors
     ///
-    /// Returns `DEADLINE_EXCEEDED` if the budget runs out first, leaving
-    /// `waiting` undone and the session's first timeout recorded at the
-    /// budget's stage.
+    /// Returns `DEADLINE_EXCEEDED` if the budget runs out first, dropping
+    /// `waiting` and recording the session's first timeout at the budget's
+    /// stage.
     pub async fn spend<T>(
         &mut self,
         moved: u64,
@@ -63,24 +61,24 @@ impl<'a> Budget<'a> {
             min_rate,
             ..
         } = self.timeouts.limits();
-        let since = Instant::now();
-        let allowed = match min_rate {
+        let start = Instant::now();
+        let bound = match min_rate {
             Some(min_rate) => {
-                let earned = Duration::from_secs(moved / min_rate.get());
-                let left = grace.saturating_add(earned).saturating_sub(self.spent);
-                left.min(idle)
+                let credit = Duration::from_secs(moved / min_rate.get());
+                let balance = grace.saturating_add(credit).saturating_sub(self.spent);
+                balance.min(idle)
             }
             None => idle,
         };
         // `sleep` saturates where `Instant + Duration` would overflow, so a
         // host that sets a bound to `Duration::MAX` has disabled it.
-        let waited = tokio::select! {
+        let result = tokio::select! {
             biased;
             value = waiting => Ok(value),
-            () = sleep(allowed) => Err(self.timeouts.time_out(self.stage)),
+            () = sleep(bound) => Err(self.timeouts.time_out(self.stage)),
         };
-        self.spent += since.elapsed();
-        waited
+        self.spent += start.elapsed();
+        result
     }
 }
 
@@ -95,7 +93,7 @@ mod tests {
     use super::*;
 
     // The timeouts of a session holding its clients to a minimum rate.
-    fn rated() -> Timeouts {
+    fn rated_timeouts() -> Timeouts {
         Timeouts::new(
             Limits {
                 idle: Duration::from_secs(30),
@@ -107,26 +105,26 @@ mod tests {
         )
     }
 
-    // Spends `taken` of the budget on a client that has moved `moved` bytes.
-    async fn wait(budget: &mut Budget<'_>, moved: u64, taken: Duration) -> Result<(), Status> {
-        budget.spend(moved, sleep(taken)).await
+    // Spends `delay` of the budget on a client that has moved `moved` bytes.
+    async fn wait(budget: &mut Budget<'_>, moved: u64, delay: Duration) -> Result<(), Status> {
+        budget.spend(moved, sleep(delay)).await
     }
 
-    // Asserts that `stalled` is what a transfer the client outlasted ends with,
+    // Asserts that `result` is what a transfer the client outlasted ends with,
     // and that `timeouts` recorded the stall at the feed stage.
-    async fn assert_stalled_feeding(stalled: Result<(), Status>, timeouts: &Timeouts) {
-        let status = stalled.expect_err("the budget must have run out");
+    async fn assert_stalled_feeding(result: Result<(), Status>, timeouts: &Timeouts) {
+        let status = result.expect_err("the budget must have run out");
         assert_eq!(status.code(), Code::DeadlineExceeded);
         assert_eq!(timeouts.timed_out().await, Stage::Feed);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_client_that_goes_quiet_is_caught_by_the_idle_ceiling() {
-        let timeouts = rated();
+    async fn a_client_that_stops_answering_is_caught_by_the_idle_ceiling() {
+        let timeouts = rated_timeouts();
         let mut budget = Budget::new(&timeouts, Stage::Feed);
 
-        let stalled = wait(&mut budget, 1024 * 1024 * 1024, Duration::from_secs(31)).await;
-        assert_stalled_feeding(stalled, &timeouts).await;
+        let result = wait(&mut budget, 1024 * 1024 * 1024, Duration::from_secs(31)).await;
+        assert_stalled_feeding(result, &timeouts).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -134,7 +132,7 @@ mod tests {
         let timeouts = Timeouts::new(
             Limits {
                 min_rate: None,
-                ..rated().limits()
+                ..rated_timeouts().limits()
             },
             CancellationToken::new(),
         );
@@ -148,15 +146,15 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_drip_feeder_is_stalled_once_its_grace_is_spent() {
-        let timeouts = rated();
+    async fn a_client_at_one_byte_per_second_is_stalled_once_its_grace_is_spent() {
+        let timeouts = rated_timeouts();
         let mut budget = Budget::new(&timeouts, Stage::Feed);
 
         for second in 0..60 {
-            let waited = wait(&mut budget, second, Duration::from_secs(1)).await;
-            if waited.is_err() {
-                assert_eq!(second, 30, "a drip feeder must survive its grace period");
-                assert_stalled_feeding(waited, &timeouts).await;
+            let result = wait(&mut budget, second, Duration::from_secs(1)).await;
+            if result.is_err() {
+                assert_eq!(second, 30, "a client must survive its grace period");
+                assert_stalled_feeding(result, &timeouts).await;
                 return;
             }
         }
@@ -165,7 +163,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_client_sustaining_the_minimum_rate_is_never_stalled() {
-        let timeouts = rated();
+        let timeouts = rated_timeouts();
         let mut budget = Budget::new(&timeouts, Stage::Feed);
 
         for second in 0..600 {
@@ -177,7 +175,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_servers_own_time_is_not_charged_to_the_client() {
-        let timeouts = rated();
+        let timeouts = rated_timeouts();
         let mut budget = Budget::new(&timeouts, Stage::Feed);
 
         for _ in 0..60 {
@@ -191,7 +189,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_waits_of_a_transfer_are_charged_together() {
-        let timeouts = rated();
+        let timeouts = rated_timeouts();
         let mut budget = Budget::new(&timeouts, Stage::Feed);
 
         for _ in 0..3 {
@@ -200,7 +198,7 @@ mod tests {
                 .expect("ten seconds at a time must fit in a thirty second grace");
         }
 
-        let stalled = wait(&mut budget, 0, Duration::from_secs(1)).await;
-        assert_stalled_feeding(stalled, &timeouts).await;
+        let result = wait(&mut budget, 0, Duration::from_secs(1)).await;
+        assert_stalled_feeding(result, &timeouts).await;
     }
 }

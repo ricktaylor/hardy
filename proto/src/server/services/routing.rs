@@ -1,6 +1,6 @@
 //! The `hardy.routing.v1` API.
 
-use core::fmt;
+use core::fmt::{self, Debug, Formatter};
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -9,19 +9,19 @@ use hardy_async::{CancellationToken, TaskPool, sync::spin::Once};
 use hardy_bpa::{
     Bytes, async_trait,
     bpa::BpaRegistration,
-    routing::{self, RoutingAgent, RoutingSink},
+    routing::{RouteAction, RoutingAgent, RoutingSink},
 };
 use hardy_bpv7::eid::NodeId;
 use hardy_eid_patterns::EidPattern;
 use tokio::sync::{
     OwnedSemaphorePermit, Semaphore,
-    mpsc::{Receiver, channel},
+    mpsc::{self, Receiver},
     oneshot,
 };
 use tonic::{Request, Response, Status, Streaming};
 use tracing::debug;
 #[cfg(feature = "instrument")]
-use tracing::{Instrument, Span, instrument, trace_span};
+use tracing::{Instrument as _, Span, instrument, trace_span};
 
 use super::{EventStream, expect_register, prepend, registered_name, wait_for_unregister};
 use crate::{
@@ -43,9 +43,10 @@ use crate::{
 /// The API's name, used in token subjects, logs, and spans.
 const LABEL: &str = "routing";
 
-/// The number of events a session stream buffers ahead of the client; one more
-/// slot is reserved for the status the session ends with. A routing session
-/// carries no events after its registration, so only the ending needs room.
+/// The number of events a session stream buffers ahead of the client.
+///
+/// One more permit is reserved for the status the session ends with. A routing
+/// session carries no events after its registration, so the depth is zero.
 const EVENT_DEPTH: usize = 0;
 
 impl From<RouteActionError> for Status {
@@ -57,16 +58,16 @@ impl From<RouteActionError> for Status {
     }
 }
 
-/// What a session hands back once it has registered: the `Registration` event
-/// and the receiving end of its event channel.
+/// The `Registration` event and the receiving end of the session's event
+/// channel.
 type Session = (Registration, Receiver<Result<SubscribeResponse, Status>>);
 
-/// The server side of one routing agent session: the [`RoutingAgent`] the BPA
-/// holds, and the handler a route call resolves its token to.
+/// The [`RoutingAgent`] the BPA holds for one session, and what a route call
+/// resolves its token to.
 ///
 /// The BPA calls a routing agent back only to register and unregister it;
 /// `on_unregister` ends the session. The route calls drive the sink the BPA
-/// handed over at registration.
+/// passed at registration.
 struct GrpcRoutingAgent {
     cancel: CancellationToken,
     registered: Once<Box<dyn RoutingSink>>,
@@ -86,48 +87,48 @@ impl RoutingAgent for GrpcRoutingAgent {
 /// The `hardy.routing.v1` API of a BPA.
 ///
 /// Implements the generated tonic trait [`RoutingService`] over a
-/// [`BpaRegistration`]. Each `Subscribe` registers a proxy [`RoutingAgent`]
-/// with the BPA and runs a session task on the API's [`TaskPool`]; `AddRoute`
-/// and `RemoveRoute` present the session token and maintain the agent's routes
-/// in the BPA's routing information base, which the BPA removes when the
-/// session ends. A host wraps the API in
+/// [`BpaRegistration`]. Each `Subscribe` registers a [`RoutingAgent`] with the
+/// BPA and runs a session task on the API's [`TaskPool`]; `AddRoute` and
+/// `RemoveRoute` present the session token and maintain the agent's routes in
+/// the BPA's routing information base, which the BPA removes when the session
+/// ends. A host wraps the API in
 /// [`RoutingServiceServer`](crate::routing::routing_service_server::RoutingServiceServer)
 /// and adds it to a tonic server; the [`server`](crate::server) module shows
 /// how.
 ///
-/// Clones share one session index and one session ceiling, so an API may be
-/// cloned freely. Shutting the pool down ends every session and the host should
-/// do so when the tonic server stops.
+/// Clones share the session map and the session semaphore. Shutting the pool
+/// down ends every session; a host does so when the tonic server stops.
 #[derive(Clone)]
 pub struct RoutingServiceImpl {
     bpa: Arc<dyn BpaRegistration>,
     tasks: TaskPool,
     limits: Limits,
-    slots: Arc<Semaphore>,
+    session_permits: Arc<Semaphore>,
     sessions: Arc<DashMap<Token, Arc<GrpcRoutingAgent>, RandomState>>,
 }
 
 impl RoutingServiceImpl {
-    /// Creates the API over `bpa` with the default [`Limits`], running its sessions
-    /// on `tasks`.
+    /// Creates the API over `bpa` with the default [`Limits`], running its
+    /// sessions on `tasks`.
     ///
-    /// Of the limits, only the handshake and the session ceiling apply to a routing
-    /// session, which has no transfers and no events.
+    /// Of the limits, only the handshake and the session ceiling apply to a
+    /// routing session, which has no transfers and no events.
     pub fn new(bpa: Arc<dyn BpaRegistration>, tasks: TaskPool) -> Self {
         Self::with_limits(bpa, tasks, Limits::default())
     }
 
-    /// Creates the API over `bpa` with `limits`, running its sessions on `tasks`.
+    /// Creates the API over `bpa` with `limits`, running its sessions on
+    /// `tasks`.
     ///
     /// Of the limits, only [`handshake`](Limits::handshake) and
-    /// [`max_sessions`](Limits::max_sessions) apply to a routing session, which has
-    /// no transfers and no events.
+    /// [`max_sessions`](Limits::max_sessions) apply to a routing session, which
+    /// has no transfers and no events.
     pub fn with_limits(bpa: Arc<dyn BpaRegistration>, tasks: TaskPool, limits: Limits) -> Self {
         Self {
             bpa,
             tasks,
             limits,
-            slots: Arc::new(Semaphore::new(
+            session_permits: Arc::new(Semaphore::new(
                 limits.max_sessions.get().min(Semaphore::MAX_PERMITS),
             )),
             sessions: Arc::new(DashMap::with_hasher(RandomState::default())),
@@ -138,19 +139,18 @@ impl RoutingServiceImpl {
     /// contract.
     ///
     /// The server accepts and sends messages of up to
-    /// [`MAX_SERVER_MESSAGE_SIZE`] bytes, which is a chunk of any size a
-    /// session can negotiate plus room for the rest of its message, and is
-    /// what the `Registration` announces. A host that mounts the API another
-    /// way must apply the same bounds, or a client can make it hold more per
-    /// call than [`SESSION_FOOTPRINT`](crate::server::SESSION_FOOTPRINT)
-    /// accounts for.
+    /// [`MAX_SERVER_MESSAGE_SIZE`] bytes, a chunk of any negotiable size plus
+    /// the rest of its message, which is what the `Registration` announces. A
+    /// host that mounts the API another way must apply the same bounds, or a
+    /// client can make it hold more per call than
+    /// [`SESSION_FOOTPRINT`](crate::server::SESSION_FOOTPRINT) accounts for.
     pub fn into_server(self) -> RoutingServiceServer<Self> {
         RoutingServiceServer::new(self)
             .max_encoding_message_size(MAX_SERVER_MESSAGE_SIZE)
             .max_decoding_message_size(MAX_SERVER_MESSAGE_SIZE)
     }
 
-    /// Resolves a session token to its live handler.
+    /// Resolves a session token to its live agent.
     ///
     /// # Errors
     ///
@@ -163,25 +163,21 @@ impl RoutingServiceImpl {
 
     /// Runs one session from registration to its end.
     ///
-    /// Registers the handler with the BPA under `name`, indexes its token, hands
-    /// the `Registration` and the event channel back through `registration_tx`, and
-    /// then waits for whichever comes first: the client dropping the response
-    /// stream, server shutdown, the BPA unregistering the handler, or the client's
-    /// `Unregister` or half-close. The exit sequence is then fixed: cancel the
-    /// session's token, retire it from the index, and unregister the sink from the
-    /// BPA, which removes the agent's routes. Only then is an ending the client did
-    /// not ask for written as the stream's final status, into the slot reserved on
-    /// the event channel so that a full buffer cannot swallow it. By the time the
-    /// client sees the stream end the token is dead and the name is free again.
+    /// Registers the agent with the BPA under `name`, indexes its token, sends
+    /// the `Registration` and the event channel through `registration_tx`, and
+    /// waits for the first of: the client dropping the response stream, server
+    /// shutdown, the BPA unregistering the agent, or the client's `Unregister`
+    /// or half-close. The exit sequence is in `proto/docs/design.md`, "One
+    /// `CancellationToken` per session, one exit sequence".
     async fn run_session(
         self,
-        _slot: OwnedSemaphorePermit,
+        _session_permit: OwnedSemaphorePermit,
         name: String,
         mut requests: Streaming<SubscribeRequest>,
         registration_tx: oneshot::Sender<Result<Session, Status>>,
     ) {
-        let (events_tx, events_rx) = channel(EVENT_DEPTH + 1);
-        let permit = events_tx
+        let (events_tx, events_rx) = mpsc::channel(EVENT_DEPTH + 1);
+        let status_permit = events_tx
             .clone()
             .try_reserve_owned()
             .expect("a freshly created channel has spare capacity");
@@ -213,7 +209,8 @@ impl RoutingServiceImpl {
             session_token: token.clone().into(),
             sizes: Some(Sizes {
                 max_message_size: MAX_SERVER_MESSAGE_SIZE as u64,
-                // The routing API has no transfers, so it announces the server's own chunk size.
+                // The routing API has no transfers, so it announces the
+                // server's own chunk size.
                 max_chunk_size: DEFAULT_CHUNK_SIZE as u64,
                 max_transfer_size: MAX_DECLARED_TRANSFER_SIZE,
             }),
@@ -237,19 +234,18 @@ impl RoutingServiceImpl {
         if let Some(sink) = agent.registered.get() {
             sink.unregister().await;
         }
-        // The final status goes out last, once the BPA has released the
-        // registration, so a client that re-registers the moment it sees its
-        // stream end cannot collide with the registration it just closed.
+        // The status is sent after the BPA has released the registration, so a
+        // client that re-registers when its stream ends cannot collide with the
+        // registration it closed.
         if let Err(status) = result {
-            let _ = permit.send(Err(status));
+            let _ = status_permit.send(Err(status));
         }
     }
 }
 
-/// Prints the API's bounds and how many sessions it is running, never a
-/// session's token.
-impl fmt::Debug for RoutingServiceImpl {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+/// Prints the limits and the session count, never a token.
+impl Debug for RoutingServiceImpl {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("RoutingServiceImpl")
             .field("limits", &self.limits)
             .field("sessions", &self.sessions.len())
@@ -276,15 +272,16 @@ impl RoutingService for RoutingServiceImpl {
         .await?;
         let name = registered_name("Register.name", register.name)?;
 
-        // The slot is taken only once the client has asked for a session, so
-        // a connection that opens the call and then says nothing cannot hold
-        // one for the whole handshake window.
-        let Ok(slot) = self.slots.clone().try_acquire_owned() else {
-            // Nothing has authenticated yet, so this is not worth more than a
-            // debug line: a peer can trigger it as often as it likes.
+        // The permit is taken only once the client has sent `Register`, so a
+        // connection that opens the call and sends nothing holds none for the
+        // handshake.
+        let Ok(session_permit) = self.session_permits.clone().try_acquire_owned() else {
+            // A peer that has not registered can repeat this at will, so it is
+            // logged at `debug`.
             debug!(
-                "refusing a {LABEL} session: the limit of {} is reached",
-                self.limits.max_sessions
+                api = LABEL,
+                max_sessions = %self.limits.max_sessions,
+                "session limit reached"
             );
             return Err(Status::resource_exhausted("session limit reached"));
         };
@@ -292,7 +289,7 @@ impl RoutingService for RoutingServiceImpl {
         let (registration_tx, registration_rx) = oneshot::channel();
         let session = self
             .clone()
-            .run_session(slot, name, requests, registration_tx);
+            .run_session(session_permit, name, requests, registration_tx);
         #[cfg(feature = "instrument")]
         {
             let span = trace_span!(parent: None, "grpc_session", api = LABEL);
@@ -329,7 +326,7 @@ impl RoutingService for RoutingServiceImpl {
         let pattern = pattern.parse::<EidPattern>().map_err(|_| {
             Status::invalid_argument("AddRouteRequest.pattern is not a valid EID pattern")
         })?;
-        let action: routing::RouteAction = action
+        let action: RouteAction = action
             .and_then(|action| action.action)
             .ok_or_else(|| Status::invalid_argument("AddRouteRequest.action is required"))?
             .try_into()?;
@@ -359,7 +356,7 @@ impl RoutingService for RoutingServiceImpl {
         let pattern = pattern.parse::<EidPattern>().map_err(|_| {
             Status::invalid_argument("RemoveRouteRequest.pattern is not a valid EID pattern")
         })?;
-        let action: routing::RouteAction = action
+        let action: RouteAction = action
             .and_then(|action| action.action)
             .ok_or_else(|| Status::invalid_argument("RemoveRouteRequest.action is required"))?
             .try_into()?;

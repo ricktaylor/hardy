@@ -1,8 +1,8 @@
-//! One session type per API, and the helpers they share.
+//! One session type per API, and the functions they share.
 //!
-//! Each API's `*Session` is created by its `subscribe`, which performs the
-//! registration handshake and hands the component its sink, and then driven by
-//! `handle_events`, which runs the event loop to the session's end.
+//! An API's `*Session` is created by its `subscribe`, which performs the
+//! registration handshake and hands the component its sink, and driven by
+//! `handle_events`, which runs the event loop until the session ends.
 
 pub mod cla;
 pub mod endpoint;
@@ -16,21 +16,21 @@ use tracing::debug;
 
 use crate::grammar::Registration;
 
-/// The depth of the request channel feeding a data-plane call: one message may
-/// queue while tonic sends the one before it.
+/// The capacity of the request channel of a data-plane call.
+///
+/// One message queues while tonic sends the one before it.
 pub const TRANSFER_REQUEST_CAPACITY: usize = 2;
 
-/// The depth of the request channel feeding a session's `Subscribe` call.
+/// The capacity of the request channel of a session's `Subscribe` call.
 pub const SUBSCRIBE_REQUEST_CAPACITY: usize = 4;
 
-/// Reads the `Registration` event that must open a session's response stream.
+/// Reads the `Registration` event that opens a session's response stream.
 ///
 /// # Errors
 ///
 /// Returns the stream's own status if it fails, and `INTERNAL` if the stream
-/// ends or yields any other event first. No Hardy server decided that
-/// `INTERNAL`: it is the client's own reading of an answer the contract does
-/// not allow.
+/// ends or yields any other event first. That `INTERNAL` is the client's own
+/// status for an answer the contract does not allow.
 async fn expect_registration<M: Registration>(
     events: &mut Streaming<M>,
 ) -> Result<M::Registration, Status> {
@@ -58,8 +58,20 @@ async fn next_event<M>(
         Ok(Some(message)) => ControlFlow::Continue(message),
         Ok(None) => ControlFlow::Break(None),
         Err(status) => {
-            debug!("session stream failed: {status}");
+            debug!(%status, "session stream failed");
             ControlFlow::Break(Some(status))
         }
     }
+}
+
+/// Reads a response stream to its end, discarding what it yields.
+///
+/// Dropping a response stream cancels its call, possibly before a request
+/// already sent on it reaches the server.
+async fn read_to_end<M>(responses: &mut Streaming<M>) {
+    while responses
+        .message()
+        .await
+        .is_ok_and(|message| message.is_some())
+    {}
 }

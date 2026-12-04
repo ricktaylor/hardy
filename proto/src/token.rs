@@ -1,7 +1,7 @@
 //! The session token.
 
 #[cfg(feature = "server")]
-use core::fmt::Write;
+use core::fmt::Write as _;
 use core::{
     fmt,
     hash::{Hash, Hasher},
@@ -15,8 +15,9 @@ use rand::{
 };
 use subtle::ConstantTimeEq;
 
-/// The most bytes of the subject a token keeps, so that a client-chosen name
-/// cannot size the token.
+/// The most bytes of the subject a token keeps.
+///
+/// The bound keeps a client-chosen name from sizing the token.
 #[cfg(feature = "server")]
 const MAX_SUB_LEN: usize = 64;
 
@@ -33,9 +34,10 @@ const MAX_TOKEN_LEN: usize = MAX_SUB_LEN + 1 + 2 * RANDOM_LEN;
 /// A session token: the bearer credential a `Registration` event carries and
 /// every other RPC of the session presents.
 ///
-/// Possession is the whole proof. The server keeps the token as the key of its
-/// session index, and a call presenting a token the index does not hold fails
-/// with `UNAUTHENTICATED`. To a client the token is opaque bytes.
+/// Possession of the token authenticates the session. The server keeps the
+/// token as the key of its session index, and a call presenting a token the
+/// index does not hold fails with `UNAUTHENTICATED`. To a client the token is
+/// opaque bytes.
 ///
 /// The token is not key material: it lives in plain memory for the life of
 /// its session, as it does in every message that carries it. `Debug` prints
@@ -47,16 +49,16 @@ pub struct Token(Bytes);
 impl Token {
     /// Mints a fresh token for the subject `sub`.
     ///
-    /// The token is `sub`, cut to at most 64 bytes on a character boundary, then a
-    /// `.`, then 32 hexadecimal digits drawn from the operating system's random
-    /// source. The prefix lets an operator attribute a token to its session; the
-    /// suffix is what makes it unguessable, and two tokens minted for the same
-    /// subject differ.
+    /// The token is `sub`, cut to at most 64 bytes on a character boundary,
+    /// then a `.`, then 32 hexadecimal digits drawn from the operating
+    /// system's random source. The prefix lets an operator attribute a token
+    /// to its session; the suffix makes it unguessable, and two tokens minted
+    /// for the same subject differ.
     ///
     /// # Errors
     ///
-    /// Returns the operating system's error if its random source fails, so
-    /// that one registration fails rather than the process.
+    /// Returns the error of the operating system's random source, which fails
+    /// one registration rather than the process.
     #[cfg(feature = "server")]
     pub fn mint(sub: &str) -> Result<Self, SysError> {
         let mut random = [0u8; RANDOM_LEN];
@@ -89,8 +91,10 @@ impl Token {
     }
 }
 
-/// Compares the bytes in constant time, so that what a guess has in common
-/// with a live token does not show in how long the comparison took.
+/// Compares the bytes in constant time.
+///
+/// A short-circuiting comparison would leak how many leading bytes a guess
+/// shares with a live token.
 impl PartialEq for Token {
     fn eq(&self, other: &Self) -> bool {
         self.0.ct_eq(&other.0).into()
@@ -99,7 +103,7 @@ impl PartialEq for Token {
 
 impl Eq for Token {}
 
-/// Hashes the bytes, so that tokens equal under [`PartialEq`] hash alike.
+/// Hashes the bytes, as [`PartialEq`] compares them.
 impl Hash for Token {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.0.hash(state);
@@ -113,8 +117,9 @@ impl fmt::Debug for Token {
     }
 }
 
-/// The client side holds whatever bytes the server gave it; a token a server
-/// is presented with goes through [`Token::presented`] instead.
+/// Wraps the bytes a server issued, unchecked.
+///
+/// A server checks a token a call presented through [`Token::presented`].
 #[cfg(feature = "client")]
 impl From<Bytes> for Token {
     fn from(bytes: Bytes) -> Self {
@@ -141,25 +146,25 @@ mod tests {
     #[test]
     fn the_cleartext_prefix_cannot_size_the_token() {
         let token = Bytes::from(mint(&"a".repeat(64 * 1024)));
-        assert!(
-            token.len() <= MAX_TOKEN_LEN,
-            "a {} byte token was minted",
-            token.len()
-        );
+        assert_eq!(token.len(), MAX_TOKEN_LEN);
     }
 
     #[test]
-    fn truncating_the_prefix_keeps_the_token_printable() {
-        let token = Bytes::from(mint(&"é".repeat(MAX_SUB_LEN)));
-        from_utf8(&token).expect("a token is printable UTF-8");
+    fn the_prefix_is_cut_on_a_character_boundary() {
+        // A three byte character never ends on the 64 byte bound.
+        let token = Bytes::from(mint(&"€".repeat(MAX_SUB_LEN)));
+        let text = from_utf8(&token).expect("a token is printable UTF-8");
+        let (sub, suffix) = text.split_once('.').expect("a token has a separator");
+        assert_eq!(sub, "€".repeat(MAX_SUB_LEN / 3));
+        assert_eq!(suffix.len(), 2 * RANDOM_LEN);
     }
 
     #[test]
     fn a_token_longer_than_a_minted_one_is_not_presentable() {
-        let minted = Bytes::from(mint(&"a".repeat(MAX_SUB_LEN)));
-        assert_eq!(minted.len(), MAX_TOKEN_LEN);
+        let token = Bytes::from(mint(&"a".repeat(MAX_SUB_LEN)));
+        assert_eq!(token.len(), MAX_TOKEN_LEN);
 
-        assert!(Token::presented(minted).is_some());
+        assert!(Token::presented(token).is_some());
         assert!(Token::presented(Bytes::from(vec![b'a'; MAX_TOKEN_LEN])).is_some());
         assert!(Token::presented(Bytes::from(vec![b'a'; MAX_TOKEN_LEN + 1])).is_none());
     }

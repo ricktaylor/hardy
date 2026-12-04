@@ -11,15 +11,14 @@ use time::OffsetDateTime;
 pub fn to_timestamp(t: OffsetDateTime) -> Timestamp {
     Timestamp {
         seconds: t.unix_timestamp(),
-        // A nanosecond count is below one billion, so it fits.
-        nanos: i32::try_from(t.nanosecond()).expect("nanoseconds fit in an i32"),
+        nanos: i32::try_from(t.nanosecond()).expect("a nanosecond count is below one billion"),
     }
 }
 
 /// Converts a wire timestamp to a point in time.
 ///
-/// Returns `None` if the timestamp lies outside the range `OffsetDateTime`
-/// represents, so that a peer's value can never panic this side.
+/// Returns `None` if the timestamp lies outside the range [`OffsetDateTime`]
+/// represents.
 #[cfg(feature = "client")]
 pub fn from_timestamp(t: Timestamp) -> Option<OffsetDateTime> {
     OffsetDateTime::from_unix_timestamp(t.seconds)
@@ -34,7 +33,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_unrepresentable_timestamp_is_skipped_not_panicked_on() {
+    fn an_unrepresentable_timestamp_converts_to_none() {
         let max = OffsetDateTime::new_utc(Date::MAX, Time::MAX).unix_timestamp();
         assert_eq!(
             from_timestamp(Timestamp {
@@ -43,7 +42,10 @@ mod tests {
             }),
             None
         );
+    }
 
+    #[test]
+    fn a_representable_timestamp_keeps_its_nanoseconds() {
         let t = from_timestamp(Timestamp {
             seconds: 1,
             nanos: 500,

@@ -1508,7 +1508,7 @@ async fn the_sdk_rejects_an_over_declared_lane_count() {
     assert_eq!(
         refused.downcast_ref::<LaneCountError>(),
         Some(&LaneCountError {
-            declared: MAX_LANE_COUNT + 1,
+            lane_count: MAX_LANE_COUNT + 1,
             max: MAX_LANE_COUNT,
         }),
         "the SDK refuses the declaration itself, and says which field"

@@ -6,18 +6,19 @@ use std::sync::Arc;
 use hardy_async::{CancellationToken, TaskPool};
 use hardy_bpa::{
     async_trait,
-    services::{self, Error, Result, ServiceSink},
+    services::{Error, Result, Service, ServiceSink},
     stream::{Receiver, Segment},
 };
+// `Service` is the trait above; the EID service number is aliased (C20).
 use hardy_bpv7::{
     bundle::Id as BundleId,
-    eid::{self, Eid, Service},
+    eid::{Eid, Service as ServiceId},
     status_report::ReasonCode,
 };
 use time::OffsetDateTime;
 use tokio::{
     select,
-    sync::mpsc::{self, Sender, WeakSender, channel},
+    sync::mpsc::{self, Sender, WeakSender},
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Streaming, transport::Channel};
@@ -29,6 +30,7 @@ use crate::{
     chunking::{ChunkReceiver, ChunkSender, MaxChunkSize},
     client::services::{
         SUBSCRIBE_REQUEST_CAPACITY, TRANSFER_REQUEST_CAPACITY, expect_registration, next_event,
+        read_to_end,
     },
     grammar::{Ack, Cancel, Unregister},
     service::{
@@ -60,22 +62,21 @@ impl ServiceSink for GrpcServiceSink {
         let metadata = SendRequest {
             request: Some(send_request::Request::Metadata(SendMetadata {
                 session_token: self.token.clone().into(),
-                // The BPA's send door declares no size, so the server sees
-                // an undeclared transfer.
+                // The `ServiceSink` contract carries no bundle size to
+                // declare.
                 bundle_size: None,
             })),
         };
         let mut client = self.client.clone();
-        let (requests_tx, requests_rx) = channel(TRANSFER_REQUEST_CAPACITY);
+        let (requests_tx, requests_rx) = mpsc::channel(TRANSFER_REQUEST_CAPACITY);
         let sender = ChunkSender::new(requests_tx, stream, self.max_chunk_size);
-        // The call runs against the writing, because the server may answer
-        // before the stream is finished and the rest of it then has nowhere
-        // to go.
-        let mut call = pin!(client.send(ReceiverStream::new(requests_rx)));
+        // If the server responds before `send_all` completes, the rest of the
+        // stream is dropped.
+        let mut send = pin!(client.send(ReceiverStream::new(requests_rx)));
         let response = select! {
             biased;
-            response = &mut call => response,
-            () = sender.send_all(metadata) => call.await,
+            response = &mut send => response,
+            () = sender.send_all(metadata) => send.await,
         }
         .map_err(transfer_error)?
         .into_inner();
@@ -86,7 +87,7 @@ impl ServiceSink for GrpcServiceSink {
 /// The state a session's tasks share: the service, a client for its data-plane
 /// calls, its token, and the token that cancels them all.
 struct ServiceSessionContext {
-    service: Arc<dyn services::Service>,
+    service: Arc<dyn Service>,
     client: ServiceServiceClient<Channel>,
     token: Token,
     cancel: CancellationToken,
@@ -94,7 +95,7 @@ struct ServiceSessionContext {
 
 impl ServiceSessionContext {
     fn new(
-        service: Arc<dyn services::Service>,
+        service: Arc<dyn Service>,
         client: ServiceServiceClient<Channel>,
         token: Token,
         cancel: CancellationToken,
@@ -109,13 +110,13 @@ impl ServiceSessionContext {
 
     /// Collects one announced delivery.
     ///
-    /// Opens a `Receive` call for the bundle, hands its response stream to the
-    /// service's `on_deliver` as the bundle's source, and then reports the
-    /// service's verdict: an `ack` if it returned `Ok`, after which the response
-    /// stream is read to its end so the ack cannot be lost in transit, or a
-    /// `cancel` if it returned `Err`, so the BPA keeps the bundle. Session
-    /// cancellation ends the stream the service is reading, so `on_deliver`
-    /// returns on its own terms, and the BPA then keeps the bundle too.
+    /// Opens a `Receive` call for the bundle and hands its response stream to
+    /// the service's `on_deliver` as the bundle's source. An `Ok` from
+    /// `on_deliver` sends an `ack`, after which the response stream is read to
+    /// its end (see `read_to_end`); an `Err` sends a `cancel`, and the BPA
+    /// keeps the bundle. Session cancellation ends the stream the service is
+    /// reading, `on_deliver` returns on its own, and the BPA keeps the bundle
+    /// too.
     async fn deliver(
         self: Arc<Self>,
         bundle_id: BundleId,
@@ -124,7 +125,7 @@ impl ServiceSessionContext {
     ) {
         let mut client = self.client.clone();
 
-        let (requests_tx, requests_rx) = mpsc::channel::<ReceiveRequest>(TRANSFER_REQUEST_CAPACITY);
+        let (requests_tx, requests_rx) = mpsc::channel(TRANSFER_REQUEST_CAPACITY);
         if requests_tx
             .send(ReceiveRequest {
                 request: Some(receive_request::Request::Metadata(ReceiveMetadata {
@@ -137,12 +138,12 @@ impl ServiceSessionContext {
         {
             return;
         }
-        let mut responses = tokio::select! {
+        let mut responses = select! {
             biased;
             result = client.receive(ReceiverStream::new(requests_rx)) => match result {
                 Ok(call) => call.into_inner(),
                 Err(status) => {
-                    warn!("failed to collect delivery {}: {status}", delivery.bundle_id);
+                    warn!(bundle_id = %delivery.bundle_id, %status, "receive call failed");
                     return;
                 }
             },
@@ -157,20 +158,18 @@ impl ServiceSessionContext {
 
         match result {
             Ok(()) => {
-                tokio::select! {
+                select! {
                     biased;
-                    _ = async {
-                        // The stream is read to its end so the ack cannot be
-                        // lost in transit; nothing is expected on it.
+                    () = async {
                         if requests_tx.send(ReceiveRequest::ack()).await.is_ok() {
-                            while responses.message().await.is_ok_and(|message| message.is_some()) {}
+                            read_to_end(&mut responses).await;
                         }
                     } => {}
-                    _ = self.cancel.cancelled() => {}
+                    () = self.cancel.cancelled() => {}
                 }
             }
             Err(error) => {
-                debug!("service declined delivery {}: {error}", delivery.bundle_id);
+                debug!(bundle_id = %delivery.bundle_id, %error, "service declined delivery");
                 let _ = requests_tx.send(ReceiveRequest::cancel()).await;
             }
         }
@@ -178,24 +177,30 @@ impl ServiceSessionContext {
 
     /// Passes a bundle status report to the service.
     ///
-    /// A report with no assertion, a malformed bundle id or reporting node, or a
-    /// reserved reason code is logged and dropped; a status time that cannot be
-    /// represented is passed as `None`.
+    /// A report with no assertion, a malformed bundle id or reporting node, or
+    /// a reserved reason code is logged and dropped; a status time that cannot
+    /// be represented is passed as `None`.
     async fn status_notify(&self, report: BundleStatusReport) {
         let Some(kind) = report.assertion().notify() else {
-            warn!("ignoring status report with no assertion: {report:?}");
+            warn!(?report, "ignoring status report with no assertion");
             return;
         };
         let Ok(bundle_id) = BundleId::from_key(&report.bundle_id) else {
-            warn!("ignoring status report with a malformed bundle id: {report:?}");
+            warn!(?report, "ignoring status report with a malformed bundle id");
             return;
         };
         let Ok(from) = report.reporting_node.parse::<Eid>() else {
-            warn!("ignoring status report with a malformed reporting node: {report:?}");
+            warn!(
+                ?report,
+                "ignoring status report with a malformed reporting node"
+            );
             return;
         };
         let Ok(reason) = ReasonCode::try_from(report.reason_code) else {
-            warn!("ignoring status report with an invalid reason code: {report:?}");
+            warn!(
+                ?report,
+                "ignoring status report with an invalid reason code"
+            );
             return;
         };
         let timestamp = report.status_time.and_then(from_timestamp);
@@ -218,20 +223,21 @@ impl ServiceSession {
     ///
     /// Sends `Register` for `service_id`, or for a service number of the BPA's
     /// choosing if `None`, waits for the `Registration` event, and runs the
-    /// service's `on_register` with its sink before returning the assigned endpoint
-    /// id and the session, which [`handle_events`](ServiceSession::handle_events)
-    /// then drives. `cancel` is the token that ends the session from this side.
+    /// service's `on_register` with its sink before returning the assigned
+    /// endpoint id and the session, which
+    /// [`handle_events`](ServiceSession::handle_events) then drives. `cancel`
+    /// is the token that ends the session from this side.
     ///
     /// # Errors
     ///
-    /// Returns the BPA's error as recorded on the status, `ServiceIdInUse` for a
-    /// bare `ALREADY_EXISTS`, `Disconnected` if the BPA is unreachable or `cancel`
-    /// fires during the handshake, and `Internal` for any other status or for an
-    /// endpoint id that does not parse.
+    /// Returns the BPA's error as recorded on the status, `ServiceIdInUse` for
+    /// a bare `ALREADY_EXISTS`, `Disconnected` if the BPA is unreachable or
+    /// `cancel` fires during the handshake, and `Internal` for any other
+    /// status or for an endpoint id that does not parse.
     pub async fn subscribe(
         channel: Channel,
-        service_id: Option<Service>,
-        service: Arc<dyn services::Service>,
+        service_id: Option<ServiceId>,
+        service: Arc<dyn Service>,
         cancel: CancellationToken,
     ) -> Result<(Eid, Self)> {
         let mut client = ServiceServiceClient::new(channel)
@@ -242,10 +248,10 @@ impl ServiceSession {
         let weak_requests_tx = requests_tx.downgrade();
         let register = Register {
             service_id: service_id.as_ref().map(|id| match id {
-                Service::Ipn(n) => register::ServiceId::Ipn(*n),
-                Service::Dtn(name) => register::ServiceId::Dtn(name.to_string()),
+                ServiceId::Ipn(n) => register::ServiceId::Ipn(*n),
+                ServiceId::Dtn(name) => register::ServiceId::Dtn(name.to_string()),
             }),
-            // The SDK buffers at `DEFAULT_CHUNK_SIZE`, so it asks for no smaller ceiling.
+            // `None` asks for the server's default, `DEFAULT_CHUNK_SIZE`.
             max_chunk_size: None,
         };
         requests_tx
@@ -255,7 +261,7 @@ impl ServiceSession {
             .await
             .map_err(|error| Error::Internal(error.into()))?;
 
-        let (events, registration) = tokio::select! {
+        let (events, registration) = select! {
             biased;
             _ = cancel.cancelled() => return Err(Error::Disconnected),
             handshake = async {
@@ -270,13 +276,13 @@ impl ServiceSession {
                 Ok::<_, Error>((events, registration))
             } => handshake?,
         };
-        let eid: Eid = registration
+        let eid = registration
             .endpoint_id
-            .parse()
-            .map_err(|error: eid::Error| Error::Internal(error.into()))?;
+            .parse::<Eid>()
+            .map_err(|error| Error::Internal(error.into()))?;
 
-        // A server announcing a size no session may run at is not one this
-        // crate wrote, so the SDK runs at its own default instead.
+        // A size outside the range `MaxChunkSize` allows is replaced by the
+        // default.
         let max_chunk_size = registration
             .sizes
             .as_ref()
@@ -310,13 +316,12 @@ impl ServiceSession {
     ///
     /// Each delivery is collected on its own task, without a concurrency
     /// bound: the server announces one bundle per endpoint at a time and holds
-    /// each announcement to a claim bound that closes the session, so a
-    /// collection made to wait here would cost the session rather than save
-    /// it. Status reports are passed on inline, so a collection never delays
-    /// one. On the way out collections
-    /// still in flight are cancelled and awaited, and the service's `on_unregister`
-    /// runs, and the session sends `Unregister`, so the BPA retires the token even
-    /// when it was this side that ended the session.
+    /// each announcement to its `claim` limit, which closes the session, so a
+    /// bound here could only close the session. Status reports are passed on
+    /// inline. When the loop ends, collections still in flight are cancelled
+    /// and awaited, the service's `on_unregister` runs, and the session sends
+    /// `Unregister`, which retires the token on the BPA even when this side
+    /// ended the session.
     ///
     /// # Errors
     ///
@@ -345,11 +350,11 @@ impl ServiceSession {
                 }
                 subscribe_response::Event::Delivery(delivery) => {
                     let Ok(bundle_id) = BundleId::from_key(&delivery.bundle_id) else {
-                        warn!("ignoring delivery with invalid bundle id: {delivery:?}");
+                        warn!(?delivery, "ignoring delivery with an invalid bundle id");
                         continue;
                     };
                     let Some(expiry) = delivery.expire_time.and_then(from_timestamp) else {
-                        warn!("ignoring delivery with invalid expiry: {delivery:?}");
+                        warn!(?delivery, "ignoring delivery with an invalid expiry");
                         continue;
                     };
                     let ctx = ctx.clone();
@@ -366,10 +371,9 @@ impl ServiceSession {
         deliveries.shutdown().await;
         ctx.service.on_unregister().await;
 
-        // End the registration from this side, so the BPA retires the token
-        // now rather than when the connection dies. The sender is weak: the
-        // component's sink owns the request stream, and dropping that sink is
-        // its own way of ending the registration.
+        // An `Unregister` retires the token now rather than when the
+        // connection closes. The sender is weak: a dropped sink has already
+        // closed the request stream and with it the registration.
         if let Some(requests_tx) = weak_requests_tx.upgrade() {
             let _ = requests_tx.try_send(SubscribeRequest::unregister());
         }

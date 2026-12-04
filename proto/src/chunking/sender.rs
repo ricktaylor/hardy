@@ -49,11 +49,6 @@ impl<'a, M: Chunk> ChunkSender<'a, M> {
         }
     }
 
-    /// Pulls the next segment from the stream.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RecvError`] if the stream ends before its final segment.
     async fn pull(&mut self) -> Result<Segment, RecvError> {
         self.stream.recv().await
     }
@@ -63,7 +58,7 @@ impl<'a, M: Chunk> ChunkSender<'a, M> {
         chunks(segment, self.max_chunk_size)
     }
 
-    /// Sends one chunk, waiting for room on the channel.
+    /// Sends one chunk, waiting for capacity on the channel.
     ///
     /// # Errors
     ///
@@ -73,14 +68,15 @@ impl<'a, M: Chunk> ChunkSender<'a, M> {
         self.messages_tx.send(M::chunk(chunk)).await
     }
 
-    /// Waits until `depth` slots of the channel are free, which is when the
-    /// call has taken everything but that many messages off it.
+    /// Waits until the channel has capacity for `depth` messages.
+    ///
+    /// The call has then taken all but that many messages off the channel.
     ///
     /// # Errors
     ///
     /// Returns an error if the channel is closed.
     #[cfg(feature = "server")]
-    async fn flushed(&mut self, depth: usize) -> Result<(), SendError<()>> {
+    async fn wait_for_capacity(&mut self, depth: usize) -> Result<(), SendError<()>> {
         self.messages_tx.reserve_many(depth).await.map(drop)
     }
 }
@@ -88,7 +84,7 @@ impl<'a, M: Chunk> ChunkSender<'a, M> {
 #[cfg(feature = "client")]
 impl<M: Chunk + Cancel> ChunkSender<'_, M> {
     /// Sends `metadata` and then every chunk of the stream, returning once the
-    /// transfer is sent, cancelled, or has nowhere left to go.
+    /// transfer is sent, cancelled, or the channel is closed.
     ///
     /// If the stream fails before its final segment the sender sends a
     /// `cancel` so the server discards the partial transfer.
@@ -120,17 +116,17 @@ impl<M: Chunk + Cancel> ChunkSender<'_, M> {
 /// The pull from the BPA is unbounded, because bounding it would charge the
 /// client for the server's slowness. A stream that ends before its final
 /// segment breaks the transfer with `ABORTED`, since the client must not act on
-/// the partial bytes. Each send waits for room on the channel under the
+/// the partial bytes. Each send waits for capacity on the channel under the
 /// `Drain` bound: a client that stops reading is stalled, and a client that
-/// dropped the call has nothing left to tell.
+/// dropped the call ends the transfer.
 ///
 /// The `Drain` bound is the transfer's [`Budget`]: a send only waits once the
 /// channel is full, which is the client not reading, so a send the channel
 /// takes at once costs nothing.
 ///
-/// The channel is the one a collection opens: [`BUFFERED_CHUNKS`] chunk
-/// slots and one more that the exchange holds for its ending, which the sender
-/// never uses.
+/// The channel is the one a collection opens, with capacity for
+/// [`BUFFERED_CHUNKS`] chunks and one more message, which the exchange
+/// reserves for the message that ends the call and the sender never uses.
 #[cfg(feature = "server")]
 pub struct BoundedChunkSender<'a, Rsp> {
     inner: ChunkSender<'a, Result<Rsp, Status>>,
@@ -141,8 +137,8 @@ pub struct BoundedChunkSender<'a, Rsp> {
 #[cfg(feature = "server")]
 impl<'a, Rsp: Chunk> BoundedChunkSender<'a, Rsp> {
     /// Creates a sender from `stream` onto `responses_tx`, chunking at the
-    /// session's `max_chunk_size` and bounded by its `timeouts`. The transfer's
-    /// clock starts now.
+    /// session's `max_chunk_size`, whose waits `timeouts` bounds at
+    /// [`Stage::Drain`].
     pub fn new(
         responses_tx: Sender<Result<Rsp, Status>>,
         timeouts: &'a Timeouts,
@@ -165,10 +161,9 @@ impl<'a, Rsp: Chunk> BoundedChunkSender<'a, Rsp> {
     /// than under whatever bound the caller applies to what the client owes
     /// after the last chunk.
     ///
-    /// Dropping this future ends the transfer rather than pausing it: the
-    /// sender has pulled bytes the client was never told of, and the chunk it
-    /// was waiting to send goes with them, so a sender given up on must not
-    /// be driven again. The bundle goes back to the BPA, which re-reads it.
+    /// Dropping the future ends the transfer: the segments pulled and not yet
+    /// sent are dropped with it, so the sender must not be driven again, and
+    /// the BPA re-reads the bundle.
     ///
     /// # Errors
     ///
@@ -193,23 +188,24 @@ impl<'a, Rsp: Chunk> BoundedChunkSender<'a, Rsp> {
         }
     }
 
-    /// Sends one chunk, waiting for room under the `Drain` bound.
+    /// Sends one chunk, waiting for capacity under the `Drain` bound.
     async fn send(&mut self, chunk: Segment) -> Result<(), Status> {
-        let sent = segment_len(&chunk);
+        let len = segment_len(&chunk);
         self.budget
             .spend(self.moved, self.inner.send(chunk))
             .await?
             .map_err(|_| Status::cancelled("the client dropped the call"))?;
-        self.moved = self.moved.saturating_add(sent);
+        self.moved = self.moved.saturating_add(len);
 
         Ok(())
     }
 
-    /// Waits, under the `Drain` bound, until every chunk slot of the channel
-    /// is free again, which is when the client has taken the last chunk.
+    /// Waits, under the `Drain` bound, until the channel has capacity for
+    /// [`BUFFERED_CHUNKS`] messages again, which is when the client has taken
+    /// the last chunk.
     async fn flush(&mut self) -> Result<(), Status> {
         self.budget
-            .spend(self.moved, self.inner.flushed(BUFFERED_CHUNKS))
+            .spend(self.moved, self.inner.wait_for_capacity(BUFFERED_CHUNKS))
             .await?
             .map_err(|_| Status::cancelled("the client dropped the call"))?;
 
@@ -223,7 +219,7 @@ mod tests {
 
     use hardy_async::CancellationToken;
     use hardy_bpa::{Bytes, async_trait, stream::RecvError};
-    use tokio::sync::mpsc::{self, OwnedPermit};
+    use tokio::sync::mpsc::{self, OwnedPermit, error::TryRecvError};
     use tonic::Code;
 
     use super::*;
@@ -242,9 +238,9 @@ mod tests {
         mpsc::channel(BUFFERED_CHUNKS + 1)
     }
 
-    // Holds back the slot a collection keeps for its ending, which the sender
-    // may not use.
-    fn ending(
+    // Reserves the permit a collection keeps for the message that ends the
+    // call, which the sender may not use.
+    fn reserve_ending(
         responses_tx: &mpsc::Sender<Result<ReceiveResponse, Status>>,
     ) -> OwnedPermit<Result<ReceiveResponse, Status>> {
         responses_tx
@@ -255,7 +251,7 @@ mod tests {
 
     // The timeouts of a session a client has already outlasted, so the first
     // wait a sender makes is one too many.
-    fn stalling() -> Timeouts {
+    fn stalled_timeouts() -> Timeouts {
         Timeouts::new(
             Limits {
                 idle: Duration::ZERO,
@@ -266,8 +262,8 @@ mod tests {
         )
     }
 
-    // The timeouts of a session with room to spare.
-    fn unhurried() -> Timeouts {
+    // The timeouts of a session with time to spare.
+    fn unhurried_timeouts() -> Timeouts {
         Timeouts::new(Limits::default(), CancellationToken::new())
     }
 
@@ -304,7 +300,7 @@ mod tests {
     #[tokio::test]
     async fn a_stream_that_ends_early_aborts_the_transfer() {
         let (responses_tx, mut responses_rx) = collection_channel();
-        let timeouts = unhurried();
+        let timeouts = unhurried_timeouts();
         let mut stream = EndedStream;
         let mut sender = BoundedChunkSender::new(
             responses_tx.clone(),
@@ -313,29 +309,29 @@ mod tests {
             MaxChunkSize::default(),
         );
 
-        let withdrawn = sender
+        let status = sender
             .send_all()
             .await
             .expect_err("a stream that ends early must break the transfer");
-        assert_eq!(withdrawn.code(), Code::Aborted);
+        assert_eq!(status.code(), Code::Aborted);
 
         assert!(
-            responses_rx.try_recv().is_err(),
-            "the status is the exchange's to send, through the slot it holds"
+            matches!(responses_rx.try_recv(), Err(TryRecvError::Empty)),
+            "the status is the exchange's to send, through the permit it holds"
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_client_that_stops_reading_stalls_at_the_drain_stage() {
         let (responses_tx, mut responses_rx) = collection_channel();
-        let _ending = ending(&responses_tx);
+        let _ending = reserve_ending(&responses_tx);
         let mut stream = Segments(
             (0..BUFFERED_CHUNKS)
                 .map(|_| Segment::Next(Bytes::from_static(b"fits")))
                 .chain(once(Segment::Final(Bytes::from_static(b"stalls"))))
                 .collect(),
         );
-        let timeouts = stalling();
+        let timeouts = stalled_timeouts();
         let mut sender = BoundedChunkSender::new(
             responses_tx.clone(),
             &timeouts,
@@ -343,11 +339,11 @@ mod tests {
             MaxChunkSize::default(),
         );
 
-        let stalled = sender
+        let status = sender
             .send_all()
             .await
-            .expect_err("a chunk with nowhere to go must break as stalled");
-        assert_stalled_draining(&stalled, &timeouts).await;
+            .expect_err("a chunk the channel cannot take must break as stalled");
+        assert_stalled_draining(&status, &timeouts).await;
 
         for _ in 0..BUFFERED_CHUNKS {
             let Some(Ok(ReceiveResponse {
@@ -360,17 +356,17 @@ mod tests {
         }
 
         assert!(
-            responses_rx.try_recv().is_err(),
-            "the stall is the exchange's to send, through the slot it holds"
+            matches!(responses_rx.try_recv(), Err(TryRecvError::Empty)),
+            "the stall is the exchange's to send, through the permit it holds"
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_client_that_leaves_the_tail_unread_stalls_at_the_drain_stage() {
         let (responses_tx, mut responses_rx) = collection_channel();
-        let _ending = ending(&responses_tx);
+        let _ending = reserve_ending(&responses_tx);
         let mut stream = Segments(vec![Segment::Final(Bytes::from_static(b"tail"))]);
-        let timeouts = stalling();
+        let timeouts = stalled_timeouts();
         let mut sender = BoundedChunkSender::new(
             responses_tx.clone(),
             &timeouts,
@@ -378,11 +374,11 @@ mod tests {
             MaxChunkSize::default(),
         );
 
-        let stalled = sender
+        let status = sender
             .send_all()
             .await
             .expect_err("a last chunk nobody reads must break as stalled");
-        assert_stalled_draining(&stalled, &timeouts).await;
+        assert_stalled_draining(&status, &timeouts).await;
 
         let Some(Ok(ReceiveResponse {
             response: Some(receive_response::Response::LastChunk(chunk)),
@@ -396,12 +392,12 @@ mod tests {
     #[tokio::test]
     async fn a_transfer_completes_once_the_client_has_taken_the_last_chunk() {
         let (responses_tx, mut responses_rx) = collection_channel();
-        let _ending = ending(&responses_tx);
+        let _ending = reserve_ending(&responses_tx);
         let mut stream = Segments(vec![
             Segment::Next(Bytes::from_static(b"head")),
             Segment::Final(Bytes::from_static(b"tail")),
         ]);
-        let timeouts = unhurried();
+        let timeouts = unhurried_timeouts();
         let mut sender = BoundedChunkSender::new(
             responses_tx.clone(),
             &timeouts,
@@ -409,7 +405,7 @@ mod tests {
             MaxChunkSize::default(),
         );
 
-        let reader = tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let mut chunks = Vec::new();
             for _ in 0..2 {
                 let Some(Ok(ReceiveResponse {
@@ -423,9 +419,12 @@ mod tests {
             (chunks, responses_rx)
         });
 
-        assert!(matches!(sender.send_all().await, Ok(())));
+        sender
+            .send_all()
+            .await
+            .expect("a transfer the client reads must complete");
 
-        let (chunks, mut responses_rx) = reader.await.expect("the reader must not panic");
+        let (chunks, mut responses_rx) = handle.await.expect("the reader must not panic");
         assert_eq!(
             chunks,
             [
@@ -434,7 +433,7 @@ mod tests {
             ]
         );
         assert!(
-            responses_rx.try_recv().is_err(),
+            matches!(responses_rx.try_recv(), Err(TryRecvError::Empty)),
             "nothing follows the last chunk on the sender's side"
         );
     }

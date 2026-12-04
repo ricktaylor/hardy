@@ -2,18 +2,21 @@
 //! it.
 //!
 //! The BPA offers a bundle through a trait call (`on_deliver`, `forward`) that
-//! holds the segment stream, and the client collects it through a separate call
-//! (`Receive`, `Forward`) that names the bundle by id. [`Announcements`] joins
-//! the two: the offering side announces the id, pushes the event that offers it
-//! and waits, and the collecting call presents the id, hands over its request
-//! stream and takes the response stream the announcer writes.
+//! borrows the segment stream, and the client collects it through a separate
+//! call (`Receive`, `Forward`) that names the bundle by id. [`Announcements`]
+//! joins the two: the offering side announces the id, sends the event that
+//! offers it and waits; the collecting call presents the id, passes its request
+//! stream to the announcer and returns the response stream the announcer
+//! writes. See `proto/docs/design.md`, "Announce-and-collect delivery".
 
 use std::collections::{HashMap, hash_map::Entry};
 
 use hardy_async::sync::spin::Mutex;
+// `bundle::Id` is written `BundleId` across the workspace (C20).
 use hardy_bpv7::bundle::Id as BundleId;
+use thiserror::Error;
 use tokio::sync::{
-    mpsc::{self, OwnedPermit, Receiver, Sender},
+    mpsc::{self, OwnedPermit},
     oneshot,
 };
 use tokio_stream::wrappers::ReceiverStream;
@@ -24,28 +27,26 @@ use crate::{
     timeouts::{Stage, Timeouts},
 };
 
-/// A guard on how a collecting call ends, holding the one slot kept back on
-/// its response channel so that the message it ends with always has room.
+/// A permit reserved on a collecting call's response channel for the message
+/// the call ends with.
 ///
-/// A client that stops reading fills the channel, and the status that says so
-/// is exactly the message it then needs; without the reservation that status
-/// would be dropped and the client would see the stream simply stop. The
-/// guard is armed from the announcement: dropped as it is, it ends the call
-/// with `ABORTED`, since an exchange abandoned where it stands, before or
-/// after the client claimed it, must not end as a completed transfer.
-/// [`disarm`](CollectionGuard::disarm) hands the slot to the caller to end the
-/// call its own way, with a status sent through it or by dropping it unused,
-/// which closes the stream `OK`.
+/// A client that stops reading fills the channel, and the status that reports
+/// it is the message the call then needs. The guard is created with the
+/// announcement. Dropped, it ends the call with `ABORTED`: an exchange
+/// abandoned before or after the client collected it must not end as a
+/// completed transfer. [`disarm`](CollectionGuard::disarm) returns the permit
+/// to the caller, which ends the call with a status sent through it or, by
+/// dropping it unused, with `OK`.
 pub struct CollectionGuard<Rsp>(Option<OwnedPermit<Result<Rsp, Status>>>);
 
 impl<Rsp> CollectionGuard<Rsp> {
-    /// Reserves the ending slot on `responses_tx`.
+    /// Reserves the permit on `responses_tx`.
     ///
     /// # Panics
     ///
-    /// Panics if the channel has no room, which cannot happen: the slot is
-    /// taken as the channel is created, before anything is written.
-    fn reserve(responses_tx: &Sender<Result<Rsp, Status>>) -> Self {
+    /// Panics if the channel is full, which a channel nothing has written to
+    /// cannot be.
+    fn reserve(responses_tx: &mpsc::Sender<Result<Rsp, Status>>) -> Self {
         Self(Some(
             responses_tx
                 .clone()
@@ -54,12 +55,12 @@ impl<Rsp> CollectionGuard<Rsp> {
         ))
     }
 
-    /// Disarms the guard and returns the reserved slot, for the caller to end
-    /// the call with.
+    /// Consumes the guard and returns the reserved permit, for the caller to
+    /// end the call with.
     pub fn disarm(mut self) -> OwnedPermit<Result<Rsp, Status>> {
         self.0
             .take()
-            .expect("the slot is only taken by `disarm`, which consumes the guard")
+            .expect("the permit is only taken by `disarm`, which consumes the guard")
     }
 }
 
@@ -71,84 +72,83 @@ impl<Rsp> Drop for CollectionGuard<Rsp> {
     }
 }
 
-/// The collecting call, as the side that announced the bundle receives it.
+/// The ends of a collecting call, as the announcer receives them.
 pub struct Collection<Rsp, Req> {
-    /// The call's request stream, on which the client's `ack`, result, or `cancel`
-    /// arrives.
+    /// The call's request stream, carrying the client's `ack`, result or
+    /// `cancel`.
     pub requests: Streaming<Req>,
-    /// The channel the call's responses go down.
-    pub responses_tx: Sender<Result<Rsp, Status>>,
-    /// The guard on the call's ending, holding the room reserved for it.
+    /// The sending end of the call's response channel.
+    pub responses_tx: mpsc::Sender<Result<Rsp, Status>>,
+    /// The permit reserved for the message the call ends with.
     pub guard: CollectionGuard<Rsp>,
 }
 
-/// Why an announcement yielded no collecting call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+/// An error from [`Announcements::announce`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum AnnounceError {
-    /// The bundle id is announced already. The BPA is offering a bundle this
-    /// session already holds, and the refusal is the answer.
+    /// The bundle id is announced and not yet collected.
     #[error("the bundle is already announced")]
     AlreadyAnnounced,
-    /// The session ended, or the client outlasted a bound, before the bundle
-    /// was collected. A stall is recorded and logged where it is detected.
+    /// The session ended, or the claim bound elapsed, before the bundle was
+    /// collected.
     #[error("the bundle was not collected")]
     Uncollected,
 }
 
-/// What an announcement holds for the call that collects it: the read end of
-/// the response stream, and the hand-over for the call's request stream.
+/// The ends an announcement holds for the call that collects it.
 struct Pending<Rsp, Req> {
-    responses_rx: Receiver<Result<Rsp, Status>>,
+    responses_rx: mpsc::Receiver<Result<Rsp, Status>>,
     requests_tx: oneshot::Sender<Streaming<Req>>,
 }
 
-/// A session's table of announced, uncollected bundles.
+/// A session's announced, uncollected bundles.
 ///
-/// An announcement is keyed by bundle id and is single-use: the first
-/// collection removes it, so a second `Receive` or `Forward` for the same
-/// bundle finds nothing. A duplicate announcement is refused while the first is
-/// live, and an announcement nobody collects is withdrawn.
+/// An announcement is keyed by bundle id and collected once: the first
+/// collection removes it, so a second `Receive` or `Forward` for the bundle
+/// finds nothing. A duplicate announcement is refused while the first is
+/// pending, and an announcement nobody collects is removed when the
+/// announcer's call ends.
 pub struct Announcements<Rsp, Req> {
-    /// The table holds one live entry per bundle the BPA is offering, which
-    /// is one at a time per endpoint or peer, so a map under one lock is the
-    /// right size for it.
-    state: Mutex<HashMap<BundleId, Pending<Rsp, Req>>>,
+    // The BPA offers one bundle at a time per endpoint or peer, so the map
+    // holds a few entries and a spin lock suffices.
+    entries: Mutex<HashMap<BundleId, Pending<Rsp, Req>>>,
 }
 
 impl<Rsp, Req> Default for Announcements<Rsp, Req> {
     fn default() -> Self {
         Self {
-            state: Mutex::new(HashMap::new()),
+            entries: Mutex::new(HashMap::new()),
         }
     }
 }
 
 impl<Rsp, Req> Announcements<Rsp, Req> {
-    /// Announces `bundle_id`, offers it to the client with `offer`, and waits,
-    /// under the claim bound of `timeouts`, for the call that collects it.
+    /// Announces `bundle_id`, offers it to the client with `offer`, and waits
+    /// under the [`Claim`](Stage::Claim) bound of `timeouts` for the call that
+    /// collects it.
     ///
-    /// The announcement is entered before `offer` runs, so that a client which
-    /// collects the instant it reads the event finds it, and it is withdrawn
-    /// when this call ends, including when the BPA drops the wait, so neither
-    /// end can wedge an id. The response stream is this side's from the start,
-    /// so a collecting call that arrives as the announcement is withdrawn is
-    /// ended with `ABORTED` by the guard, like one abandoned later.
+    /// The entry is made before `offer` runs, so a client that collects as
+    /// soon as it reads the event finds it, and is removed when this future
+    /// completes or is dropped. The response channel belongs to the announcer
+    /// from the start, so a collecting call that arrives as the entry is
+    /// removed is ended with `ABORTED` by the guard.
     ///
     /// # Errors
     ///
     /// Returns [`AnnounceError::AlreadyAnnounced`] if `bundle_id` is announced
-    /// and not yet collected, and [`AnnounceError::Uncollected`] if the offer
-    /// cannot be pushed, the session ends or the claim bound passes first.
+    /// and not yet collected, and [`AnnounceError::Uncollected`] if `offer`
+    /// fails, the session ends or the claim bound elapses first.
     pub async fn announce(
         &self,
         timeouts: &Timeouts,
         bundle_id: &BundleId,
         offer: impl AsyncFnOnce() -> Result<(), Status>,
     ) -> Result<Collection<Rsp, Req>, AnnounceError> {
-        // One slot above the chunk depth, for the ending.
+        // One permit beyond the chunk depth is reserved for the message the
+        // call ends with.
         let (responses_tx, responses_rx) = mpsc::channel(BUFFERED_CHUNKS + 1);
         let (requests_tx, requests_rx) = oneshot::channel();
-        match self.state.lock().entry(bundle_id.clone()) {
+        match self.entries.lock().entry(bundle_id.clone()) {
             Entry::Occupied(_) => return Err(AnnounceError::AlreadyAnnounced),
             Entry::Vacant(entry) => {
                 entry.insert(Pending {
@@ -164,8 +164,7 @@ impl<Rsp, Req> Announcements<Rsp, Req> {
             requests_rx,
         };
 
-        // An offer the client was never told of ends the same way a claim the
-        // client never made does.
+        // An offer the client never received ends like a claim it never made.
         offer().await.map_err(|_| AnnounceError::Uncollected)?;
         let requests = timeouts
             .bound(Stage::Claim, async {
@@ -183,11 +182,11 @@ impl<Rsp, Req> Announcements<Rsp, Req> {
         })
     }
 
-    /// Collects the announcement for `bundle_id`, handing the announcer
-    /// `requests`, and returns the stream the collecting call answers with.
+    /// Collects the announcement for `bundle_id`, passing `requests` to the
+    /// announcer, and returns the response stream of the collecting call.
     ///
-    /// Returns `None` if `bundle_id` is not announced, has already been collected,
-    /// or was withdrawn before the hand-over.
+    /// Returns `None` if `bundle_id` is not announced, was collected already,
+    /// or was removed first.
     pub fn collect(
         &self,
         bundle_id: &BundleId,
@@ -201,18 +200,17 @@ impl<Rsp, Req> Announcements<Rsp, Req> {
         Some(ReceiverStream::new(responses_rx))
     }
 
-    /// Removes the announcement for `bundle_id` and returns what it holds, if
-    /// it is announced.
+    /// Removes and returns the entry for `bundle_id`.
     fn take(&self, bundle_id: &BundleId) -> Option<Pending<Rsp, Req>> {
-        self.state.lock().remove(bundle_id)
+        self.entries.lock().remove(bundle_id)
     }
 }
 
-/// Withdraws an announcement when the call that made it ends, however it ends.
+/// Removes an announcement when the future that made it completes or is
+/// dropped.
 ///
-/// The entry is made before the client is told of the bundle, so the
-/// withdrawal has to run even when the BPA drops the wait. Everything it does
-/// is synchronous, so it runs from `Drop`.
+/// The entry is made before the client is told of the bundle, so it must be
+/// removed even when the BPA drops the wait, and `Drop` is where that runs.
 struct Withdrawal<'a, Rsp, Req> {
     announcements: &'a Announcements<Rsp, Req>,
     bundle_id: &'a BundleId,
@@ -221,16 +219,16 @@ struct Withdrawal<'a, Rsp, Req> {
 
 impl<Rsp, Req> Drop for Withdrawal<'_, Rsp, Req> {
     fn drop(&mut self) {
-        let mut state = self.announcements.state.lock();
-        // Closing the hand-over under the lock marks this call's entry, and
-        // only this one, as spent, so the removal cannot take an announcement
-        // made after a collection took this one.
+        let mut entries = self.announcements.entries.lock();
+        // Closing `requests_rx` under the lock closes this announcement's
+        // `requests_tx`, and only it, so the removal cannot take a later
+        // announcement of the same id.
         self.requests_rx.close();
-        if state
+        if entries
             .get(self.bundle_id)
             .is_some_and(|pending| pending.requests_tx.is_closed())
         {
-            state.remove(self.bundle_id);
+            entries.remove(self.bundle_id);
         }
     }
 }
@@ -238,7 +236,8 @@ impl<Rsp, Req> Drop for Withdrawal<'_, Rsp, Req> {
 #[cfg(test)]
 mod tests {
     use core::{
-        pin::pin,
+        future::Future,
+        pin::{Pin, pin},
         task::{Context, Waker},
         time::Duration,
     };
@@ -252,11 +251,11 @@ mod tests {
 
     type Table = Announcements<(), ()>;
 
-    fn unhurried() -> Timeouts {
+    fn timeouts() -> Timeouts {
         Timeouts::new(Limits::default(), CancellationToken::new())
     }
 
-    fn ticket(n: u32) -> BundleId {
+    fn bundle_id(n: u32) -> BundleId {
         BundleId {
             source: format!("ipn:{n}.1").parse().unwrap(),
             timestamp: CreationTimestamp::now(),
@@ -265,57 +264,60 @@ mod tests {
     }
 
     // An offer the client reads at once.
-    async fn offered() -> Result<(), Status> {
+    async fn offer() -> Result<(), Status> {
         Ok(())
+    }
+
+    fn is_pending<F: Future>(mut future: Pin<&mut F>) -> bool {
+        future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
     }
 
     #[tokio::test]
     async fn a_collect_is_single_use() {
-        let timeouts = unhurried();
+        let timeouts = timeouts();
         let announcements = Table::default();
-        let a = ticket(1);
-        let mut announced = pin!(announcements.announce(&timeouts, &a, offered));
+        let bundle_id = bundle_id(1);
+        let mut announce = pin!(announcements.announce(&timeouts, &bundle_id, offer));
         assert!(
-            announced
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending(),
+            is_pending(announce.as_mut()),
             "the announcement must wait to be collected"
         );
 
-        assert!(announcements.take(&a).is_some());
-        assert!(announcements.take(&a).is_none(), "a collect is single-use");
+        assert!(announcements.take(&bundle_id).is_some());
+        assert!(
+            announcements.take(&bundle_id).is_none(),
+            "a collect is single-use"
+        );
     }
 
     #[tokio::test]
-    async fn an_abandoned_announcement_frees_its_id() {
-        let timeouts = unhurried();
+    async fn an_abandoned_announcement_releases_its_id() {
+        let timeouts = timeouts();
         let announcements = Table::default();
-        let a = ticket(1);
+        let bundle_id = bundle_id(1);
         {
-            let mut announced = pin!(announcements.announce(&timeouts, &a, offered));
+            let mut announce = pin!(announcements.announce(&timeouts, &bundle_id, offer));
             assert!(
-                announced
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending(),
+                is_pending(announce.as_mut()),
                 "the announcement must wait to be collected"
             );
         }
 
         assert!(
-            announcements.take(&a).is_none(),
-            "an abandoned announcement must be withdrawn, not left behind"
+            announcements.take(&bundle_id).is_none(),
+            "an abandoned announcement must be removed"
         );
-        let mut again = pin!(announcements.announce(&timeouts, &a, offered));
+        let mut announce = pin!(announcements.announce(&timeouts, &bundle_id, offer));
         assert!(
-            again
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending(),
+            is_pending(announce.as_mut()),
             "an abandoned announcement must leave its id free"
         );
-        let pending = announcements.take(&a).expect("the id must be announced");
+        let pending = announcements
+            .take(&bundle_id)
+            .expect("the id must be announced");
         assert!(
             !pending.requests_tx.is_closed(),
             "a collection must reach the live announcement, not the abandoned one"
@@ -324,79 +326,76 @@ mod tests {
 
     #[tokio::test]
     async fn a_collection_racing_a_withdrawal_is_aborted() {
-        let timeouts = unhurried();
+        let timeouts = timeouts();
         let announcements = Table::default();
-        let a = ticket(1);
-        // A collection takes the hand-over, and the announcement ends before
-        // the collection can use it.
+        let bundle_id = bundle_id(1);
+        // The announcement ends after the collection took the entry and before
+        // the collection could use it.
         let mut pending = {
-            let mut announced = pin!(announcements.announce(&timeouts, &a, offered));
+            let mut announce = pin!(announcements.announce(&timeouts, &bundle_id, offer));
             assert!(
-                announced
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending(),
+                is_pending(announce.as_mut()),
                 "the announcement must wait to be collected"
             );
 
-            announcements.take(&a).expect("the id must be announced")
+            announcements
+                .take(&bundle_id)
+                .expect("the id must be announced")
         };
 
         assert!(
             pending.requests_tx.is_closed(),
-            "a withdrawn announcement must not still accept a collection"
+            "a withdrawn announcement must not accept a collection"
         );
-        let Some(Err(aborted)) = pending.responses_rx.try_recv().ok() else {
+        let Ok(Err(status)) = pending.responses_rx.try_recv() else {
             panic!("a collection the announcer abandoned must be told so");
         };
-        assert_eq!(aborted.code(), Code::Aborted);
+        assert_eq!(status.code(), Code::Aborted);
     }
 
     #[tokio::test]
     async fn a_duplicate_announcement_is_refused() {
-        let timeouts = unhurried();
+        let timeouts = timeouts();
         let announcements = Table::default();
-        let a = ticket(1);
-        let mut live = pin!(announcements.announce(&timeouts, &a, offered));
+        let bundle_id = bundle_id(1);
+        let mut announce = pin!(announcements.announce(&timeouts, &bundle_id, offer));
         assert!(
-            live.as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending(),
+            is_pending(announce.as_mut()),
             "the announcement must wait to be collected"
         );
 
-        let Err(refused) = announcements.announce(&timeouts, &a, offered).await else {
+        let Err(error) = announcements.announce(&timeouts, &bundle_id, offer).await else {
             panic!("a second announcement under a live id must be refused");
         };
-        assert_eq!(refused, AnnounceError::AlreadyAnnounced);
+        assert_eq!(error, AnnounceError::AlreadyAnnounced);
         assert!(
-            announcements.take(&a).is_some(),
+            announcements.take(&bundle_id).is_some(),
             "a refused duplicate must not disturb the live entry"
         );
     }
 
     #[tokio::test]
     async fn an_announcement_the_client_is_never_told_of_is_withdrawn() {
-        let timeouts = unhurried();
+        let timeouts = timeouts();
         let announcements = Table::default();
-        let a = ticket(1);
+        let bundle_id = bundle_id(1);
 
-        let Err(refused) = announcements
-            .announce(&timeouts, &a, async || {
+        let Err(error) = announcements
+            .announce(&timeouts, &bundle_id, async || {
                 Err(Status::unavailable("registration closed"))
             })
             .await
         else {
             panic!("an offer that cannot be sent leaves nobody to collect");
         };
-        assert_eq!(refused, AnnounceError::Uncollected);
+        assert_eq!(error, AnnounceError::Uncollected);
         assert!(
-            announcements.take(&a).is_none(),
-            "an announcement the client never heard must be withdrawn"
+            announcements.take(&bundle_id).is_none(),
+            "an announcement the client never received must be removed"
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_uncollected_announcement_stalls_at_the_claim_stage() {
         let timeouts = Timeouts::new(
             Limits {
@@ -405,13 +404,13 @@ mod tests {
             },
             CancellationToken::new(),
         );
-        let unclaimed = Table::default();
-        let a = ticket(1);
+        let announcements = Table::default();
+        let bundle_id = bundle_id(1);
 
-        let Err(refused) = unclaimed.announce(&timeouts, &a, offered).await else {
+        let Err(error) = announcements.announce(&timeouts, &bundle_id, offer).await else {
             panic!("an offer nobody collects must end the announcement");
         };
-        assert_eq!(refused, AnnounceError::Uncollected);
+        assert_eq!(error, AnnounceError::Uncollected);
         assert_eq!(
             timeouts.timed_out().await,
             Stage::Claim,

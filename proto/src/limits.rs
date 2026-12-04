@@ -10,8 +10,7 @@ use crate::{
     chunking::{BUFFERED_CHUNKS, DEFAULT_CHUNK_SIZE, MAX_CHUNK_SIZE},
 };
 
-/// The default [`Limits::handshake`]: short, because a call that has not
-/// identified its session yet is worth nothing to anyone.
+/// The default [`Limits::handshake`].
 const DEFAULT_HANDSHAKE: Duration = Duration::from_secs(10);
 
 /// The default [`Limits::idle`].
@@ -33,10 +32,10 @@ const DEFAULT_MAX_SESSIONS: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 ///
 /// A session this server runs never carries a chunk above
 /// [`DEFAULT_CHUNK_SIZE`], so nothing either end sends needs more than one of
-/// those plus the room [`MAX_CHUNK_SIZE`] was chosen to leave for the rest of
-/// a message. It is well below the SDK's [`MAX_MESSAGE_SIZE`], which must also
-/// fit a chunk from a server that negotiates higher, and it is what bounds
-/// what a client can make this server allocate per call.
+/// those plus the space [`MAX_CHUNK_SIZE`] leaves for the rest of a message.
+/// It is well below the SDK's [`MAX_MESSAGE_SIZE`], which must also fit a
+/// chunk from a server that negotiates higher, and it bounds what a client
+/// can make this server allocate per call.
 pub const MAX_SERVER_MESSAGE_SIZE: usize = DEFAULT_CHUNK_SIZE + (MAX_MESSAGE_SIZE - MAX_CHUNK_SIZE);
 
 /// The number of inbound transfers one session may have open at once: the
@@ -47,9 +46,9 @@ pub const MAX_SERVER_MESSAGE_SIZE: usize = DEFAULT_CHUNK_SIZE + (MAX_MESSAGE_SIZ
 /// without closing the session. Each open transfer holds a message being
 /// decoded and a chunk being handed to the BPA, so this is what bounds the
 /// memory a client can commit the server to with transfers that are moving. A
-/// call parked on this bound holds only its metadata, its HTTP/2 stream and
+/// call waiting on this bound holds only its metadata, its HTTP/2 stream and
 /// what the client has pushed into that stream's flow-control window, and how
-/// many may park at once is the transport's `max_concurrent_streams`, not a
+/// many may wait at once is the transport's `max_concurrent_streams`, not a
 /// bound of this crate.
 pub const MAX_INBOUND_TRANSFERS: usize = 4;
 
@@ -58,9 +57,9 @@ pub const MAX_INBOUND_TRANSFERS: usize = 4;
 ///
 /// The BPA forwards to a CLA once per peer queue concurrently, and a client
 /// adds peers itself, so without this bound the buffers one session can hold
-/// grow with the peers it has asked for. A forwarding beyond it waits its
-/// turn, which backpressures the queue it came from rather than failing it.
-/// Each one in flight holds the chunks queued ahead of the client.
+/// grow with the peers it has asked for. A forwarding beyond it waits for one
+/// to end, which applies backpressure to the queue it came from rather than
+/// failing it. Each one in flight holds the chunks queued ahead of the client.
 pub const MAX_OUTBOUND_FORWARDINGS: usize = 4;
 
 /// The chunk buffers one stalled application or service session holds at most,
@@ -69,11 +68,11 @@ pub const MAX_OUTBOUND_FORWARDINGS: usize = 4;
 /// It is [`MAX_INBOUND_TRANSFERS`] transfers, each holding one inbound message
 /// being decoded, at most [`MAX_SERVER_MESSAGE_SIZE`], and one chunk in flight to the
 /// BPA, at most [`DEFAULT_CHUNK_SIZE`]; plus one collection, whose channel
-/// queues a fixed depth of chunks ahead of the client with the reserved
-/// terminal slot beside them. A session that negotiated a smaller chunk size
-/// holds less. It counts chunk buffers alone: the event channel, which holds
-/// small messages, and the calls parked on [`MAX_INBOUND_TRANSFERS`], which
-/// the transport bounds, sit outside it.
+/// queues a fixed depth of chunks ahead of the client with the permit reserved
+/// for the message that ends the call beside them. A session that negotiated
+/// a smaller chunk size holds less. It counts chunk buffers alone: the event
+/// channel, which holds small messages, and the calls waiting on
+/// [`MAX_INBOUND_TRANSFERS`], which the transport bounds, are not counted.
 ///
 /// A CLA session holds more, because the BPA forwards to it once per peer
 /// queue concurrently: see [`CLA_SESSION_FOOTPRINT`].
@@ -102,9 +101,9 @@ pub const CLA_SESSION_FOOTPRINT: u64 = MAX_INBOUND_TRANSFERS as u64
 /// that exceeds a bound has its session closed: the wait that missed its bound
 /// ends with `DEADLINE_EXCEEDED`, every other call in flight on the session
 /// ends with `UNAVAILABLE`, and any bundle it held mid-exchange is kept by the
-/// BPA to be offered again. The bounds sit above the transport on purpose: a client
-/// that answers HTTP/2 keep-alive pings while refusing to read or write is
-/// invisible to keep-alive.
+/// BPA to be offered again. The bounds are enforced above the transport: a
+/// client that answers HTTP/2 keepalive pings while refusing to read or
+/// write is invisible to keepalive.
 ///
 /// `Default` yields the value documented on each field. Pass a `Limits` to the
 /// `with_limits` constructor of an API. A zero duration means the bound has
@@ -137,10 +136,10 @@ pub struct Limits {
 
     /// The longest a client may leave any single wait in a live session unanswered.
     ///
-    /// The waits are for the next inbound chunk of a transfer, for room to send the
-    /// next outbound chunk, for the `ack` or result once the client has taken the
-    /// last chunk, and for room on the session stream for the next event.
-    /// Exceeding it closes the session. Defaults to 30 seconds.
+    /// The waits are for the next inbound chunk of a transfer, for capacity to
+    /// send the next outbound chunk, for the `ack` or result once the client
+    /// has taken the last chunk, and for capacity on the session stream for
+    /// the next event. Exceeding it closes the session. Defaults to 30 seconds.
     pub idle: Duration,
 
     /// The longest an announced delivery or forwarding may wait for the call that
@@ -171,12 +170,12 @@ pub struct Limits {
 
     /// The number of sessions the API serves at once.
     ///
-    /// A `Subscribe` that finds no free slot is refused with `RESOURCE_EXHAUSTED`
-    /// before it registers anything, and a slot is held for the life of its
-    /// session. A stalled session holds at most [`SESSION_FOOTPRINT`] bytes of
-    /// buffers, or [`CLA_SESSION_FOOTPRINT`] on the CLA API, so this ceiling
-    /// times that footprint is the memory an API can have committed to clients
-    /// that have stopped answering. Defaults to 64 sessions.
+    /// A `Subscribe` that arrives while this many sessions are live is refused
+    /// with `RESOURCE_EXHAUSTED` before it registers anything. A stalled
+    /// session holds at most [`SESSION_FOOTPRINT`] bytes of buffers, or
+    /// [`CLA_SESSION_FOOTPRINT`] on the CLA API, so this ceiling times that
+    /// footprint is the memory an API can have committed to clients that have
+    /// stopped answering. Defaults to 64 sessions.
     pub max_sessions: NonZeroUsize,
 }
 

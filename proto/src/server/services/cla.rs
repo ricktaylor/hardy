@@ -1,7 +1,7 @@
 //! The `hardy.cla.v1` API.
 
 use core::{
-    fmt,
+    fmt::{self, Debug, Formatter},
     future::Future,
     num::{NonZeroU32, NonZeroU64},
 };
@@ -10,33 +10,32 @@ use std::sync::Arc;
 use dashmap::DashMap;
 use foldhash::fast::RandomState;
 use hardy_async::{CancellationToken, TaskPool, sync::spin::Once};
-// The BPA's address type and error are aliased: the wire `ClaAddressType` is
-// the one this file converts, and `Error` is the BPA's error to the wire's
-// `Status`.
+// The BPA's `ClaAddressType` is aliased: the wire message of that name is the
+// one this file converts (C20).
 use hardy_bpa::{
     Bytes, async_trait,
     bpa::BpaRegistration,
     cla::{
-        Cla, ClaAddress, ClaAddressType as DomainClaAddressType, ClaInit, Error as ClaError,
-        ForwardBundleResult, Sink, TransferOutcome,
+        Cla, ClaAddress, ClaAddressType as BpaClaAddressType, ClaInit, Error, ForwardBundleResult,
+        Sink, TransferOutcome,
     },
-    stream::{Receiver, Segment},
+    stream::{self, Segment},
 };
 use hardy_bpv7::{bundle::Id as BundleId, eid::NodeId};
 use tokio::sync::{
     OwnedSemaphorePermit, Semaphore,
-    mpsc::{self, WeakSender, channel},
+    mpsc::{self, WeakSender},
     oneshot,
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 #[cfg(feature = "instrument")]
-use tracing::{Instrument, Span, instrument, trace_span};
+use tracing::{Instrument as _, Span, instrument, trace_span};
 use tracing::{debug, warn};
 
 use super::{
     EventStream, expect_first, expect_register, is_disconnect, prepend, registered_name,
-    send_event, transfer_slot, wait_for_unregister,
+    send_event, transfer_permit, wait_for_unregister,
 };
 use crate::{
     MAX_LANE_COUNT,
@@ -66,32 +65,31 @@ use crate::{
 /// The API's name, used in token subjects, logs, and spans.
 const LABEL: &str = "cla";
 
-/// The number of events a session stream buffers ahead of the client; one more
-/// slot is reserved for the status the session ends with.
+/// The number of events a session stream buffers ahead of the client.
+///
+/// One more permit is reserved for the status the session ends with.
 const EVENT_DEPTH: usize = 16;
 
-/// What a session hands back once it has registered: the `Registration` event
-/// and the receiving end of its event channel.
+/// The `Registration` event and the receiving end of the session's event
+/// channel.
 type Session = (
     Registration,
     mpsc::Receiver<Result<SubscribeResponse, Status>>,
 );
 
-/// What the BPA hands a CLA at registration: its sink, and the bundle size
-/// limit the BPA agreed to.
+/// The sink and the bundle size limit the BPA passed at registration.
 struct Registered {
     sink: Box<dyn Sink>,
     max_bundle_size: Option<NonZeroU64>,
 }
 
-/// The server side of one CLA session: the [`Cla`] the BPA holds, and the
-/// handler a data-plane call resolves its token to.
+/// The [`Cla`] the BPA holds for one session, and what a data-plane call
+/// resolves its token to.
 ///
-/// The BPA's `forward` becomes a wire exchange: it announces the bundle, waits
-/// for the client's `Forward`, streams the bundle to it, and waits for its
-/// result. `on_unregister` ends the session. The handler keeps only a weak
-/// sender for the event stream, so a call that resolved the handler cannot hold
-/// the stream open past the session task.
+/// `forward` announces the bundle, waits for the client's `Forward`, streams
+/// the bundle to it and waits for its result; `on_unregister` ends the session.
+/// The `WeakSender` keeps a call that resolved the token from holding the event
+/// stream open past the session task.
 struct GrpcCla {
     timeouts: Arc<Timeouts>,
     max_chunk_size: MaxChunkSize,
@@ -105,8 +103,8 @@ struct GrpcCla {
 }
 
 impl GrpcCla {
-    /// Creates the handler of a session that `cancel` ends, `limits` bounds,
-    /// `events_tx` feeds, and whose transfers chunk at `max_chunk_size`.
+    /// Creates the session with [`MAX_INBOUND_TRANSFERS`] transfer permits and
+    /// [`MAX_OUTBOUND_FORWARDINGS`] forwarding permits.
     fn new(
         cancel: CancellationToken,
         limits: Limits,
@@ -125,7 +123,7 @@ impl GrpcCla {
         }
     }
 
-    /// Pushes one event onto the session stream.
+    /// Sends `event` on the session stream.
     async fn send_event(&self, event: subscribe_response::Event) -> Result<(), Status> {
         send_event(
             &self.events_tx,
@@ -135,16 +133,16 @@ impl GrpcCla {
         .await
     }
 
-    /// Drives `call` on the sink unless the session ends first.
+    /// Awaits `call` unless the session ends first.
     ///
-    /// A call that resolved its token just before the session was torn down
-    /// would otherwise reach the BPA after the registration it belongs to has
-    /// started to unwind, and the state it adds then is never swept.
+    /// A call that resolved its token just before the session ended would
+    /// otherwise reach the BPA after the registration began to close, and the
+    /// state it adds is never removed.
     ///
     /// # Errors
     ///
     /// Returns `UNAVAILABLE` if the session ends before `call` completes.
-    async fn alive<T>(&self, call: impl Future<Output = T>) -> Result<T, Status> {
+    async fn unless_closed<T>(&self, call: impl Future<Output = T>) -> Result<T, Status> {
         tokio::select! {
             biased;
             _ = self.timeouts.cancelled() => Err(Status::unavailable("registration closed")),
@@ -153,10 +151,10 @@ impl GrpcCla {
     }
 }
 
-/// What the client sent to end a forwarding.
+/// The message the client ends a forwarding with.
 ///
-/// A `cancel` is the client asking for the ending, not a fault, so the call it
-/// arrives on ends `OK` and nothing is sent back.
+/// A `cancel` is an ending the client asked for, not a fault, so the call ends
+/// `OK` with nothing sent back.
 enum ForwardCompletion {
     /// The client reported the transfer's result.
     Reported(ForwardBundleResult),
@@ -206,7 +204,7 @@ async fn wait_for_forward_completion(
                 return Err(Status::cancelled("request stream closed before the result"));
             }
             Err(error) => {
-                debug!("request stream failed: {error}");
+                debug!(%error, "request stream failed");
                 return Err(Status::aborted("request stream failed"));
             }
         }
@@ -234,30 +232,33 @@ impl Cla for GrpcCla {
     /// Announces the bundle, streams it to the client's `Forward` call, and
     /// returns the result the CLA reports.
     ///
-    /// The result is awaited from the first chunk, since a neighbour can go
-    /// away at any point, and once the client has taken the last chunk it owes
-    /// the result within the idle bound, so a CLA whose transmission may
-    /// outlast that owes `accepted` and a later `ReportTransferOutcome` rather
-    /// than a late `sent`. Every failure is told to the client, through the slot the
-    /// collection holds for its ending, and becomes the BPA's error so that the
-    /// bundle is kept: a stall or a closed session as `Disconnected`, anything
-    /// else as `StreamCancelled`.
+    /// The result is awaited from the first chunk, since a neighbour can be
+    /// lost at any point. Once the client has taken the last chunk it owes the
+    /// result within the idle bound, so a CLA whose transmission may take
+    /// longer reports `accepted` and a later `ReportTransferOutcome`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Disconnected`] for a stall or a closed session and
+    /// [`Error::StreamCancelled`] for any other ending; both make the BPA keep
+    /// the bundle. The status the call ends with is sent through the reserved
+    /// permit first.
     async fn forward(
         &self,
         lane: Option<u32>,
         cla_addr: &ClaAddress,
         bundle_id: &BundleId,
         total_len: u64,
-        stream: &mut dyn Receiver<Segment>,
-    ) -> Result<ForwardBundleResult, ClaError> {
-        // A forwarding beyond the session's bound waits its turn, so what the
-        // BPA's fan-out over a client's peers can commit the server to is
-        // bounded by the session rather than by the peers the client added.
-        let _forward = tokio::select! {
+        stream: &mut dyn stream::Receiver<Segment>,
+    ) -> Result<ForwardBundleResult, Error> {
+        // A forwarding beyond the session's bound waits for a permit, so the
+        // BPA's fan-out over the client's peers is bounded by the session, not
+        // by the number of peers the client added.
+        let _forward_permit = tokio::select! {
             biased;
-            _ = self.timeouts.cancelled() => return Err(ClaError::Disconnected),
+            _ = self.timeouts.cancelled() => return Err(Error::Disconnected),
             permit = self.forwards.acquire() => {
-                permit.map_err(|_| ClaError::Disconnected)?
+                permit.map_err(|_| Error::Disconnected)?
             }
         };
 
@@ -279,29 +280,25 @@ impl Cla for GrpcCla {
             .await
             .map_err(|error| match error {
                 AnnounceError::AlreadyAnnounced => {
-                    warn!("refusing duplicate announcement: bundle already being forwarded");
-                    ClaError::StreamCancelled
+                    warn!(%bundle_id, "duplicate announcement refused");
+                    Error::StreamCancelled
                 }
-                AnnounceError::Uncollected => ClaError::Disconnected,
+                AnnounceError::Uncollected => Error::Disconnected,
             })?;
 
         let mut sender =
             BoundedChunkSender::new(responses_tx, &self.timeouts, stream, self.max_chunk_size);
-        // The send is polled before the request side, because the client's
-        // result and the send's own completion become ready together: the send
-        // ends by waiting for the client to take the last chunk, which is what
-        // the client reports on. Reading the request side first would charge a
-        // prompt client with a result that in fact came after the chunk it
-        // reports.
+        // `send_all` completes when the client takes the last chunk, which is
+        // the chunk the result reports on, so the send is polled first:
+        // otherwise a result arriving with it would count as an early one.
         let transfer = tokio::select! {
             biased;
             _ = self.timeouts.cancelled() => Err(Status::unavailable("registration closed")),
             sent = sender.send_all() => sent,
             result = wait_for_forward_completion(&mut requests) => match result {
-                // A neighbour can go away at any point, so this one result may
-                // arrive before the bundle does. The transfer is abandoned
-                // where it stands, and the BPA re-reads the bundle to route it
-                // elsewhere.
+                // A neighbour can be lost at any point, so `no_neighbour` may
+                // arrive before the last chunk; the BPA re-reads the bundle to
+                // route it elsewhere.
                 Ok(ForwardCompletion::Reported(ForwardBundleResult::NoNeighbour)) => {
                     drop(guard.disarm());
                     return Ok(ForwardBundleResult::NoNeighbour);
@@ -309,11 +306,11 @@ impl Cla for GrpcCla {
                 Ok(ForwardCompletion::Reported(
                     ForwardBundleResult::Sent | ForwardBundleResult::Accepted,
                 )) => Err(Status::invalid_argument("result before the last chunk")),
-                // A cancel is the client asking for the ending, so the slot
-                // is released unused and the stream closes `OK`.
+                // A cancel is an ending the client asked for: the permit is
+                // dropped unused and the stream ends `OK`.
                 Ok(ForwardCompletion::Cancelled) => {
                     drop(guard.disarm());
-                    return Err(ClaError::StreamCancelled);
+                    return Err(Error::StreamCancelled);
                 }
                 Err(status) => Err(status),
             },
@@ -333,19 +330,20 @@ impl Cla for GrpcCla {
                     }
                     Ok(ForwardCompletion::Cancelled) => {
                         drop(guard.disarm());
-                        return Err(ClaError::StreamCancelled);
+                        return Err(Error::StreamCancelled);
                     }
                     Err(status) => status,
                 }
             }
         };
 
-        // The client is told how the call ends, through the slot the collection
-        // holds for its ending.
+        // The status is sent on the permit reserved before the transfer, so the
+
+        // send does not wait on a client that left responses unread.
         let error = if is_disconnect(&status) {
-            ClaError::Disconnected
+            Error::Disconnected
         } else {
-            ClaError::StreamCancelled
+            Error::StreamCancelled
         };
         guard.disarm().send(Err(status));
         Err(error)
@@ -355,39 +353,39 @@ impl Cla for GrpcCla {
 /// The `hardy.cla.v1` API of a BPA.
 ///
 /// Implements the generated tonic trait [`ClaService`] over a
-/// [`BpaRegistration`]. Each `Subscribe` registers a proxy [`Cla`] with the BPA
-/// and runs a session task on the API's [`TaskPool`]; `Dispatch` and `Forward`
+/// [`BpaRegistration`]. Each `Subscribe` registers a [`Cla`] with the BPA and
+/// runs a session task on the API's [`TaskPool`]; `Dispatch` and `Forward`
 /// present the session token and move bundles, and `AddPeer`, `RemovePeer` and
 /// `ReportTransferOutcome` drive the CLA's sink. A host wraps the API in
 /// [`ClaServiceServer`](crate::cla::cla_service_server::ClaServiceServer) and
 /// adds it to a tonic server; the [`server`](crate::server) module shows how.
 ///
-/// Clones share one session index and one session ceiling, so an API may be
-/// cloned freely. Shutting the pool down ends every session and the host should
-/// do so when the tonic server stops.
+/// Clones share the session map and the session semaphore. Shutting the pool
+/// down ends every session; a host does so when the tonic server stops.
 #[derive(Clone)]
 pub struct ClaServiceImpl {
     bpa: Arc<dyn BpaRegistration>,
     tasks: TaskPool,
     limits: Limits,
-    slots: Arc<Semaphore>,
+    session_permits: Arc<Semaphore>,
     sessions: Arc<DashMap<Token, Arc<GrpcCla>, RandomState>>,
 }
 
 impl ClaServiceImpl {
-    /// Creates the API over `bpa` with the default [`Limits`], running its sessions
-    /// on `tasks`.
+    /// Creates the API over `bpa` with the default [`Limits`], running its
+    /// sessions on `tasks`.
     pub fn new(bpa: Arc<dyn BpaRegistration>, tasks: TaskPool) -> Self {
         Self::with_limits(bpa, tasks, Limits::default())
     }
 
-    /// Creates the API over `bpa` with `limits`, running its sessions on `tasks`.
+    /// Creates the API over `bpa` with `limits`, running its sessions on
+    /// `tasks`.
     pub fn with_limits(bpa: Arc<dyn BpaRegistration>, tasks: TaskPool, limits: Limits) -> Self {
         Self {
             bpa,
             tasks,
             limits,
-            slots: Arc::new(Semaphore::new(
+            session_permits: Arc::new(Semaphore::new(
                 limits.max_sessions.get().min(Semaphore::MAX_PERMITS),
             )),
             sessions: Arc::new(DashMap::with_hasher(RandomState::default())),
@@ -398,19 +396,18 @@ impl ClaServiceImpl {
     /// contract.
     ///
     /// The server accepts and sends messages of up to
-    /// [`MAX_SERVER_MESSAGE_SIZE`] bytes, which is a chunk of any size a
-    /// session can negotiate plus room for the rest of its message, and is
-    /// what the `Registration` announces. A host that mounts the API another
-    /// way must apply the same bounds, or a client can make it hold more per
-    /// call than [`SESSION_FOOTPRINT`](crate::server::SESSION_FOOTPRINT)
-    /// accounts for.
+    /// [`MAX_SERVER_MESSAGE_SIZE`] bytes, a chunk of any negotiable size plus
+    /// the rest of its message, which is what the `Registration` announces. A
+    /// host that mounts the API another way must apply the same bounds, or a
+    /// client can make it hold more per call than
+    /// [`SESSION_FOOTPRINT`](crate::server::SESSION_FOOTPRINT) accounts for.
     pub fn into_server(self) -> ClaServiceServer<Self> {
         ClaServiceServer::new(self)
             .max_encoding_message_size(MAX_SERVER_MESSAGE_SIZE)
             .max_decoding_message_size(MAX_SERVER_MESSAGE_SIZE)
     }
 
-    /// Resolves a session token to its live handler.
+    /// Resolves a session token to its live CLA.
     ///
     /// # Errors
     ///
@@ -423,28 +420,25 @@ impl ClaServiceImpl {
 
     /// Runs one session from registration to its end.
     ///
-    /// Registers the handler with the BPA under `name` and `init`, indexes its
-    /// token, hands the `Registration`, which carries the bundle size limit the BPA
-    /// agreed to, and the event channel back through `registration_tx`, and then
-    /// waits for whichever comes first: the client dropping the response stream, a
-    /// stall, server shutdown, the BPA unregistering the handler, or the client's
-    /// `Unregister` or half-close. The exit sequence is then fixed: cancel the
-    /// session's token, retire it from the index, and unregister the sink from the
-    /// BPA. Only then is an ending the client did not ask for written as the
-    /// stream's final status, into the slot reserved on the event channel so that a
-    /// full buffer cannot swallow it. By the time the client sees the stream end
-    /// the token is dead and the name is free again.
+    /// Registers the CLA with the BPA under `name` and `init`, indexes its
+    /// token, sends the `Registration`, which carries the bundle size limit the
+    /// BPA agreed to, and the event channel through `registration_tx`, and
+    /// waits for the first of: the client dropping the response stream, a
+    /// stall, server shutdown, the BPA unregistering the CLA, or the client's
+    /// `Unregister` or half-close. The exit sequence is in
+    /// `proto/docs/design.md`, "One `CancellationToken` per session, one exit
+    /// sequence".
     async fn run_session(
         self,
-        _slot: OwnedSemaphorePermit,
+        _session_permit: OwnedSemaphorePermit,
         name: String,
         init: ClaInit,
         max_chunk_size: MaxChunkSize,
         mut requests: Streaming<SubscribeRequest>,
         registration_tx: oneshot::Sender<Result<Session, Status>>,
     ) {
-        let (events_tx, events_rx) = channel(EVENT_DEPTH + 1);
-        let permit = events_tx
+        let (events_tx, events_rx) = mpsc::channel(EVENT_DEPTH + 1);
+        let status_permit = events_tx
             .clone()
             .try_reserve_owned()
             .expect("a freshly created channel has spare capacity");
@@ -471,13 +465,10 @@ impl ClaServiceImpl {
             }
         };
 
-        // `BpaRegistration::register_cla` must drive `on_register` to
-        // completion before it returns. One that does not has left nothing to
-        // serve the session with, and no sink to give the registration back
-        // through either.
+        // `register_cla` must drive `on_register` to completion before it
+        // returns; a BPA that did not has given this session no sink.
         let Some(registered) = cla.registered.get() else {
-            // The BPA holds a registration this session cannot drive or end,
-            // so at least every call on it fails fast.
+            // Every call on the registration the BPA still holds fails at once.
             child.cancel();
             let _ = registration_tx.send(Err(internal(format!(
                 "the BPA registered the {LABEL} without delivering its sink"
@@ -518,19 +509,18 @@ impl ClaServiceImpl {
         if let Some(registered) = cla.registered.get() {
             registered.sink.unregister().await;
         }
-        // The final status goes out last, once the BPA has released the
-        // registration, so a client that re-registers the moment it sees its
-        // stream end cannot collide with the registration it just closed.
+        // The status is sent after the BPA has released the registration, so a
+        // client that re-registers when its stream ends cannot collide with the
+        // registration it closed.
         if let Err(status) = result {
-            let _ = permit.send(Err(status));
+            let _ = status_permit.send(Err(status));
         }
     }
 }
 
-/// Prints the API's bounds and how many sessions it is running, never a
-/// session's token.
-impl fmt::Debug for ClaServiceImpl {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+/// Prints the limits and the session count, never a token.
+impl Debug for ClaServiceImpl {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClaServiceImpl")
             .field("limits", &self.limits)
             .field("sessions", &self.sessions.len())
@@ -558,15 +548,16 @@ impl ClaService for ClaServiceImpl {
         let max_chunk_size = MaxChunkSize::negotiate(register.max_chunk_size)?;
         let name = registered_name("Register.name", register.name)?;
 
-        // The slot is taken only once the client has asked for a session, so
-        // a connection that opens the call and then says nothing cannot hold
-        // one for the whole handshake window.
-        let Ok(slot) = self.slots.clone().try_acquire_owned() else {
-            // Nothing has authenticated yet, so this is not worth more than a
-            // debug line: a peer can trigger it as often as it likes.
+        // The permit is taken only once the client has sent `Register`, so a
+        // connection that opens the call and sends nothing holds none for the
+        // handshake.
+        let Ok(session_permit) = self.session_permits.clone().try_acquire_owned() else {
+            // A peer that has not registered can repeat this at will, so it is
+            // logged at `debug`.
             debug!(
-                "refusing a {LABEL} session: the limit of {} is reached",
-                self.limits.max_sessions
+                api = LABEL,
+                max_sessions = %self.limits.max_sessions,
+                "session limit reached"
             );
             return Err(Status::resource_exhausted("session limit reached"));
         };
@@ -576,7 +567,7 @@ impl ClaService for ClaServiceImpl {
             .map(|address_type| {
                 ClaAddressType::try_from(address_type)
                     .ok()
-                    .and_then(|address_type| DomainClaAddressType::try_from(address_type).ok())
+                    .and_then(|address_type| BpaClaAddressType::try_from(address_type).ok())
                     .ok_or_else(|| {
                         Status::invalid_argument("Register.address_type is unspecified or unknown")
                     })
@@ -613,9 +604,14 @@ impl ClaService for ClaServiceImpl {
         };
 
         let (registration_tx, registration_rx) = oneshot::channel();
-        let session =
-            self.clone()
-                .run_session(slot, name, init, max_chunk_size, requests, registration_tx);
+        let session = self.clone().run_session(
+            session_permit,
+            name,
+            init,
+            max_chunk_size,
+            requests,
+            registration_tx,
+        );
         #[cfg(feature = "instrument")]
         {
             let span = trace_span!(parent: None, "grpc_session", api = LABEL);
@@ -676,15 +672,15 @@ impl ClaService for ClaServiceImpl {
             .registered
             .get()
             .ok_or_else(|| Status::unavailable("registration closed"))?;
-        if let Some((declared, limit)) = bundle_size.zip(registered.max_bundle_size)
-            && declared > limit.get()
+        if let Some((bundle_size, max)) = bundle_size.zip(registered.max_bundle_size)
+            && bundle_size > max.get()
         {
             return Err(Status::resource_exhausted(format!(
-                "a declared bundle of {declared} bytes exceeds the registration's limit of {limit} bytes"
+                "a declared bundle of {bundle_size} bytes exceeds the registration's limit of {max} bytes"
             )));
         }
 
-        let _transfer = transfer_slot(&cla.transfers, &cla.timeouts).await?;
+        let _transfer_permit = transfer_permit(&cla.transfers, &cla.timeouts).await?;
         let mut receiver = BoundedChunkReceiver::new(
             &mut requests,
             &cla.timeouts,
@@ -695,9 +691,8 @@ impl ClaService for ClaServiceImpl {
             .sink
             .dispatch(peer_node.as_ref(), peer_address.as_ref(), &mut receiver)
             .await;
-        // A chunk the receiver refused, or a stream the client cancelled, is
-        // what the BPA's own refusal of the truncation that follows cannot
-        // say, so it ends the call ahead of any verdict.
+        // A chunk the receiver refused, or a stream the client cancelled,
+        // outranks the BPA's refusal of the truncated bundle that follows.
         if let Some(status) = receiver.into_error() {
             return Err(status);
         }
@@ -705,10 +700,10 @@ impl ClaService for ClaServiceImpl {
             Ok(acceptance) => Ok(Response::new(DispatchResponse {
                 acceptance: Acceptance::from(acceptance).into(),
             })),
-            // The receiver recorded no ending of its own, so the stream was
-            // ended from the BPA's side: the registration is being torn down,
-            // which cancels its streams before it tells this session.
-            Err(ClaError::StreamCancelled) => Err(Status::unavailable("registration closed")),
+            // The receiver recorded no ending, so the BPA ended the stream: a
+            // registration being closed cancels its streams before it notifies
+            // this session.
+            Err(Error::StreamCancelled) => Err(Status::unavailable("registration closed")),
             Err(error) => Err(cla_status(error)),
         }
     }
@@ -776,7 +771,7 @@ impl ClaService for ClaServiceImpl {
             .get()
             .ok_or_else(|| Status::unavailable("registration closed"))?;
         let added = cla
-            .alive(registered.sink.add_peer(address, &node_ids))
+            .unless_closed(registered.sink.add_peer(address, &node_ids))
             .await?
             .map_err(cla_status)?;
         Ok(Response::new(AddPeerResponse { added }))
@@ -801,7 +796,7 @@ impl ClaService for ClaServiceImpl {
             .get()
             .ok_or_else(|| Status::unavailable("registration closed"))?;
         let removed = cla
-            .alive(registered.sink.remove_peer(&address))
+            .unless_closed(registered.sink.remove_peer(&address))
             .await?
             .map_err(cla_status)?;
         Ok(Response::new(RemovePeerResponse { removed }))
@@ -839,7 +834,7 @@ impl ClaService for ClaServiceImpl {
             .registered
             .get()
             .ok_or_else(|| Status::unavailable("registration closed"))?;
-        cla.alive(registered.sink.transfer_outcome(&bundle_id, outcome))
+        cla.unless_closed(registered.sink.transfer_outcome(&bundle_id, outcome))
             .await?
             .map_err(cla_status)?;
         Ok(Response::new(ReportTransferOutcomeResponse {}))

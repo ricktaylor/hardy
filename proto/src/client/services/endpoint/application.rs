@@ -11,13 +11,16 @@ use hardy_bpa::{
 };
 use hardy_bpv7::{
     bundle::Id as BundleId,
-    eid::{self, Eid, Service},
+    eid::{Eid, Service},
     status_report::ReasonCode,
 };
+// `Duration` is core's, for the trait's signature; the wire form is aliased
+// (C20).
+use prost_types::Duration as ProstDuration;
 use time::OffsetDateTime;
 use tokio::{
     select,
-    sync::mpsc::{self, Sender, WeakSender, channel},
+    sync::mpsc::{self, Sender, WeakSender},
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Streaming, transport::Channel};
@@ -35,6 +38,7 @@ use crate::{
     chunking::{ChunkReceiver, ChunkSender, MaxChunkSize},
     client::services::{
         SUBSCRIBE_REQUEST_CAPACITY, TRANSFER_REQUEST_CAPACITY, expect_registration, next_event,
+        read_to_end,
     },
     grammar::{Ack, Cancel, Unregister},
     timestamp::from_timestamp,
@@ -83,8 +87,7 @@ impl ApplicationSink for GrpcApplicationSink {
 }
 
 impl GrpcApplicationSink {
-    /// Runs one `Send` call declaring `total_len`, which the server holds the
-    /// transfer to as the BPA's send door would.
+    /// Runs one `Send` call that declares an ADU of `total_len` bytes.
     async fn send_declared(
         &self,
         destination: Eid,
@@ -97,8 +100,7 @@ impl GrpcApplicationSink {
             request: Some(send_request::Request::Metadata(SendMetadata {
                 session_token: self.token.clone().into(),
                 destination: destination.to_string(),
-                // Qualified: the `Duration` in scope is the trait's `core` one.
-                lifetime: Some(prost_types::Duration {
+                lifetime: Some(ProstDuration {
                     seconds: i64::try_from(lifetime.as_secs())
                         .map_err(|_| Error::Internal("bundle lifetime out of range".into()))?,
                     nanos: lifetime.subsec_nanos() as i32,
@@ -108,16 +110,15 @@ impl GrpcApplicationSink {
             })),
         };
         let mut client = self.client.clone();
-        let (requests_tx, requests_rx) = channel(TRANSFER_REQUEST_CAPACITY);
+        let (requests_tx, requests_rx) = mpsc::channel(TRANSFER_REQUEST_CAPACITY);
         let sender = ChunkSender::new(requests_tx, stream, self.max_chunk_size);
-        // The call runs against the writing, because the server may answer
-        // before the stream is finished and the rest of it then has nowhere
-        // to go.
-        let mut call = pin!(client.send(ReceiverStream::new(requests_rx)));
+        // If the server responds before `send_all` completes, the rest of the
+        // stream is dropped.
+        let mut send = pin!(client.send(ReceiverStream::new(requests_rx)));
         let response = select! {
             biased;
-            response = &mut call => response,
-            () = sender.send_all(metadata) => call.await,
+            response = &mut send => response,
+            () = sender.send_all(metadata) => send.await,
         }
         .map_err(transfer_error)?
         .into_inner();
@@ -151,13 +152,13 @@ impl ApplicationSessionContext {
 
     /// Collects one announced delivery.
     ///
-    /// Opens a `Receive` call for the bundle, hands its response stream to the
-    /// application's `on_deliver` as the ADU's source, and then reports the
-    /// application's verdict: an `ack` if it returned `Ok`, after which the
-    /// response stream is read to its end so the ack cannot be lost in transit, or
-    /// a `cancel` if it returned `Err`, so the BPA keeps the bundle. Session
-    /// cancellation ends the stream the application is reading, so `on_deliver`
-    /// returns on its own terms, and the BPA then keeps the bundle too.
+    /// Opens a `Receive` call for the bundle and hands its response stream to
+    /// the application's `on_deliver` as the ADU's source. An `Ok` from
+    /// `on_deliver` sends an `ack`, after which the response stream is read to
+    /// its end (see `read_to_end`); an `Err` sends a `cancel`, and the BPA
+    /// keeps the bundle. Session cancellation ends the stream the application
+    /// is reading, `on_deliver` returns on its own, and the BPA keeps the
+    /// bundle too.
     async fn deliver(
         self: Arc<Self>,
         bundle_id: BundleId,
@@ -166,7 +167,7 @@ impl ApplicationSessionContext {
     ) {
         let mut client = self.client.clone();
 
-        let (requests_tx, requests_rx) = mpsc::channel::<ReceiveRequest>(TRANSFER_REQUEST_CAPACITY);
+        let (requests_tx, requests_rx) = mpsc::channel(TRANSFER_REQUEST_CAPACITY);
         if requests_tx
             .send(ReceiveRequest {
                 request: Some(receive_request::Request::Metadata(ReceiveMetadata {
@@ -179,12 +180,12 @@ impl ApplicationSessionContext {
         {
             return;
         }
-        let mut responses = tokio::select! {
+        let mut responses = select! {
             biased;
             result = client.receive(ReceiverStream::new(requests_rx)) => match result {
                 Ok(call) => call.into_inner(),
                 Err(status) => {
-                    warn!("failed to collect delivery {}: {status}", delivery.bundle_id);
+                    warn!(bundle_id = %delivery.bundle_id, %status, "receive call failed");
                     return;
                 }
             },
@@ -205,23 +206,18 @@ impl ApplicationSessionContext {
 
         match result {
             Ok(()) => {
-                tokio::select! {
+                select! {
                     biased;
-                    _ = async {
-                        // The stream is read to its end so the ack cannot be
-                        // lost in transit; nothing is expected on it.
+                    () = async {
                         if requests_tx.send(ReceiveRequest::ack()).await.is_ok() {
-                            while responses.message().await.is_ok_and(|message| message.is_some()) {}
+                            read_to_end(&mut responses).await;
                         }
                     } => {}
-                    _ = self.cancel.cancelled() => {}
+                    () = self.cancel.cancelled() => {}
                 }
             }
             Err(error) => {
-                debug!(
-                    "application declined delivery {}: {error}",
-                    delivery.bundle_id
-                );
+                debug!(bundle_id = %delivery.bundle_id, %error, "application declined delivery");
                 let _ = requests_tx.send(ReceiveRequest::cancel()).await;
             }
         }
@@ -229,24 +225,30 @@ impl ApplicationSessionContext {
 
     /// Passes a bundle status report to the application.
     ///
-    /// A report with no assertion, a malformed bundle id or reporting node, or a
-    /// reserved reason code is logged and dropped; a status time that cannot be
-    /// represented is passed as `None`.
+    /// A report with no assertion, a malformed bundle id or reporting node, or
+    /// a reserved reason code is logged and dropped; a status time that cannot
+    /// be represented is passed as `None`.
     async fn status_notify(&self, report: BundleStatusReport) {
         let Some(kind) = report.assertion().notify() else {
-            warn!("ignoring status report with no assertion: {report:?}");
+            warn!(?report, "ignoring status report with no assertion");
             return;
         };
         let Ok(bundle_id) = BundleId::from_key(&report.bundle_id) else {
-            warn!("ignoring status report with a malformed bundle id: {report:?}");
+            warn!(?report, "ignoring status report with a malformed bundle id");
             return;
         };
         let Ok(from) = report.reporting_node.parse::<Eid>() else {
-            warn!("ignoring status report with a malformed reporting node: {report:?}");
+            warn!(
+                ?report,
+                "ignoring status report with a malformed reporting node"
+            );
             return;
         };
         let Ok(reason) = ReasonCode::try_from(report.reason_code) else {
-            warn!("ignoring status report with an invalid reason code: {report:?}");
+            warn!(
+                ?report,
+                "ignoring status report with an invalid reason code"
+            );
             return;
         };
         let timestamp = report.status_time.and_then(from_timestamp);
@@ -271,15 +273,15 @@ impl ApplicationSession {
     /// choosing if `None`, waits for the `Registration` event, and runs the
     /// application's `on_register` with its sink before returning the assigned
     /// endpoint id and the session, which
-    /// [`handle_events`](ApplicationSession::handle_events) then drives. `cancel`
-    /// is the token that ends the session from this side.
+    /// [`handle_events`](ApplicationSession::handle_events) then drives.
+    /// `cancel` is the token that ends the session from this side.
     ///
     /// # Errors
     ///
-    /// Returns the BPA's error as recorded on the status, `ServiceIdInUse` for a
-    /// bare `ALREADY_EXISTS`, `Disconnected` if the BPA is unreachable or `cancel`
-    /// fires during the handshake, and `Internal` for any other status or for an
-    /// endpoint id that does not parse.
+    /// Returns the BPA's error as recorded on the status, `ServiceIdInUse` for
+    /// a bare `ALREADY_EXISTS`, `Disconnected` if the BPA is unreachable or
+    /// `cancel` fires during the handshake, and `Internal` for any other
+    /// status or for an endpoint id that does not parse.
     pub async fn subscribe(
         channel: Channel,
         service_id: Option<Service>,
@@ -297,7 +299,7 @@ impl ApplicationSession {
                 Service::Ipn(n) => register::ServiceId::Ipn(*n),
                 Service::Dtn(name) => register::ServiceId::Dtn(name.to_string()),
             }),
-            // The SDK buffers at `DEFAULT_CHUNK_SIZE`, so it asks for no smaller ceiling.
+            // `None` asks for the server's default, `DEFAULT_CHUNK_SIZE`.
             max_chunk_size: None,
         };
         requests_tx
@@ -307,7 +309,7 @@ impl ApplicationSession {
             .await
             .map_err(|error| Error::Internal(error.into()))?;
 
-        let (events, registration) = tokio::select! {
+        let (events, registration) = select! {
             biased;
             _ = cancel.cancelled() => return Err(Error::Disconnected),
             handshake = async {
@@ -322,13 +324,13 @@ impl ApplicationSession {
                 Ok::<_, Error>((events, registration))
             } => handshake?,
         };
-        let eid: Eid = registration
+        let eid = registration
             .endpoint_id
-            .parse()
-            .map_err(|error: eid::Error| Error::Internal(error.into()))?;
+            .parse::<Eid>()
+            .map_err(|error| Error::Internal(error.into()))?;
 
-        // A server announcing a size no session may run at is not one this
-        // crate wrote, so the SDK runs at its own default instead.
+        // A size outside the range `MaxChunkSize` allows is replaced by the
+        // default.
         let max_chunk_size = registration
             .sizes
             .as_ref()
@@ -366,13 +368,12 @@ impl ApplicationSession {
     ///
     /// Each delivery is collected on its own task, without a concurrency
     /// bound: the server announces one bundle per endpoint at a time and holds
-    /// each announcement to a claim bound that closes the session, so a
-    /// collection made to wait here would cost the session rather than save
-    /// it. Status reports are passed on inline, so a collection never delays
-    /// one. On the way out collections
-    /// still in flight are cancelled and awaited, and the application's
-    /// `on_unregister` runs, and the session sends `Unregister`, so the BPA retires
-    /// the token even when it was this side that ended the session.
+    /// each announcement to its `claim` limit, which closes the session, so a
+    /// bound here could only close the session. Status reports are passed on
+    /// inline. When the loop ends, collections still in flight are cancelled
+    /// and awaited, the application's `on_unregister` runs, and the session
+    /// sends `Unregister`, which retires the token on the BPA even when this
+    /// side ended the session.
     ///
     /// # Errors
     ///
@@ -401,11 +402,11 @@ impl ApplicationSession {
                 }
                 subscribe_response::Event::Delivery(delivery) => {
                     let Ok(bundle_id) = BundleId::from_key(&delivery.bundle_id) else {
-                        warn!("ignoring delivery with invalid bundle id: {delivery:?}");
+                        warn!(?delivery, "ignoring delivery with an invalid bundle id");
                         continue;
                     };
                     let Some(expiry) = delivery.expire_time.and_then(from_timestamp) else {
-                        warn!("ignoring delivery with invalid expiry: {delivery:?}");
+                        warn!(?delivery, "ignoring delivery with an invalid expiry");
                         continue;
                     };
                     let ctx = ctx.clone();
@@ -422,10 +423,9 @@ impl ApplicationSession {
         deliveries.shutdown().await;
         ctx.application.on_unregister().await;
 
-        // End the registration from this side, so the BPA retires the token
-        // now rather than when the connection dies. The sender is weak: the
-        // component's sink owns the request stream, and dropping that sink is
-        // its own way of ending the registration.
+        // An `Unregister` retires the token now rather than when the
+        // connection closes. The sender is weak: a dropped sink has already
+        // closed the request stream and with it the registration.
         if let Some(requests_tx) = weak_requests_tx.upgrade() {
             let _ = requests_tx.try_send(SubscribeRequest::unregister());
         }

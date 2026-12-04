@@ -9,7 +9,7 @@ pub mod application;
 pub mod service;
 
 use hardy_bpa::{
-    services,
+    services::{self, Error},
     stream::{Receiver, Segment},
 };
 use tonic::{Status, Streaming};
@@ -22,12 +22,11 @@ use crate::{
     timeouts::{Stage, Timeouts},
 };
 
-/// What the client sent to end a collection.
+/// The message the client ends a collection with.
 ///
-/// A `cancel` is the client asking for the ending, not a fault, so the call it
-/// arrives on ends `OK` and nothing is sent back. Keeping it on this side of
-/// the result is what lets every genuine fault be a [`Status`] and nothing
-/// else.
+/// A `cancel` is an ending the client asked for, not a fault, so the call ends
+/// `OK` with nothing sent back. Keeping it out of the error leaves every
+/// [`Status`] a fault.
 pub enum Completion {
     /// The client sent `ack`.
     Acked,
@@ -60,39 +59,36 @@ pub async fn wait_for_completion<R: Ack + Cancel>(
             Ok(Some(_)) => {}
             Ok(None) => return Err(Status::cancelled("request stream closed before the ack")),
             Err(error) => {
-                debug!("request stream failed: {error}");
+                debug!(%error, "request stream failed");
                 return Err(Status::aborted("request stream failed"));
             }
         }
     }
 }
 
-/// Streams the bundle from `stream` to the client, then awaits the `ack` or
+/// Streams the bundle from `stream` to the client, then waits for the `ack` or
 /// `cancel` that ends the call.
 ///
-/// `collection` supplies the request stream, the response sender, and the
-/// [`CollectionGuard`](crate::server::announce::CollectionGuard) holding the
-/// slot reserved for the terminal message, so the call can always report how
-/// it ended even if the client has filled the channel. The request stream is polled concurrently with the
-/// transfer, since either message may arrive mid-stream; once the client has
-/// taken the final chunk, [`Limits::idle`](crate::server::Limits::idle) bounds
-/// the wait for the `ack`. The bundle goes out in chunks of at most
-/// `max_chunk_size` bytes, the size the session negotiated. The session ending,
-/// through `timeouts`, aborts the call.
+/// `collection` holds the call's request stream, its response sender and the
+/// [`CollectionGuard`](crate::server::announce::CollectionGuard) with the
+/// permit for the message the call ends with, so the ending is reported even
+/// when the client has filled the channel. The request stream is polled
+/// alongside the transfer, since either message may arrive before the last
+/// chunk; once the client has taken the last chunk,
+/// [`Limits::idle`](crate::server::Limits::idle) bounds the wait for the
+/// `ack`. Chunks are at most `max_chunk_size` bytes, the size the session
+/// negotiated. The session ending, through `timeouts`, aborts the call.
 ///
-/// An ending that is not the completed transfer abandons the transfer where
-/// it stands, so `stream` is left drained as far as the client was told of.
-/// Every such ending hands the bundle back to the BPA to be offered again,
-/// which re-reads it. That includes this future being dropped mid-exchange,
-/// which the guard reports to the client as `ABORTED`.
+/// Any ending other than the `ack` leaves the transfer where it stopped, and
+/// the BPA re-reads the bundle to offer it again. Dropping this future ends the
+/// call with `ABORTED`, through the guard.
 ///
 /// # Errors
 ///
-/// Returns [`services::Error::Disconnected`] when the session itself is gone,
-/// which is the session ending or one of its bounds elapsing, and
-/// [`services::Error::StreamCancelled`] for every other failure; both tell the
-/// BPA to keep the bundle. The terminal [`Status`] is sent through the
-/// reserved slot first.
+/// Returns [`Error::Disconnected`] if the session ended or one of its bounds
+/// elapsed, and [`Error::StreamCancelled`] for every other failure; both make
+/// the BPA keep the bundle. The status the call ends with is sent through the
+/// reserved permit first.
 pub async fn deliver<Rsp: Chunk + Send + 'static, Req: Ack + Cancel>(
     collection: Collection<Rsp, Req>,
     stream: &mut dyn Receiver<Segment>,
@@ -106,22 +102,20 @@ pub async fn deliver<Rsp: Chunk + Send + 'static, Req: Ack + Cancel>(
     } = collection;
 
     let mut sender = BoundedChunkSender::new(responses_tx, timeouts, stream, max_chunk_size);
-    // The send is polled before the request side, because the client's `ack`
-    // and the send's own completion become ready together: the send ends by
-    // waiting for the client to take the last chunk, which is what the client
-    // acks. Reading the request side first would charge a prompt client with
-    // an `ack` that in fact came after the chunk it acknowledges.
+    // `send_all` completes when the client takes the last chunk, which is the
+    // chunk the `ack` acknowledges, so the send is polled first: otherwise an
+    // `ack` arriving with it would count as one sent before the chunk.
     let transfer = tokio::select! {
         biased;
         _ = timeouts.cancelled() => Err(Status::unavailable("registration closed")),
         sent = sender.send_all() => sent,
         result = wait_for_completion(&mut requests) => match result {
             Ok(Completion::Acked) => Err(Status::invalid_argument("ack before the last chunk")),
-            // A cancel is the client asking for the ending, so the slot is
-            // released unused and the stream closes `OK`.
+            // A cancel is an ending the client asked for: the permit is dropped
+            // unused and the stream ends `OK`.
             Ok(Completion::Cancelled) => {
                 drop(guard.disarm());
-                return Err(services::Error::StreamCancelled);
+                return Err(Error::StreamCancelled);
             }
             Err(status) => Err(status),
         },
@@ -140,19 +134,20 @@ pub async fn deliver<Rsp: Chunk + Send + 'static, Req: Ack + Cancel>(
                 }
                 Ok(Completion::Cancelled) => {
                     drop(guard.disarm());
-                    return Err(services::Error::StreamCancelled);
+                    return Err(Error::StreamCancelled);
                 }
                 Err(status) => status,
             }
         }
     };
 
-    // The reserved slot guarantees room for this, whatever the client has
-    // left queued.
+    // The status is sent on the permit reserved before the transfer, so the
+
+    // send does not wait on a client that left responses unread.
     let error = if is_disconnect(&status) {
-        services::Error::Disconnected
+        Error::Disconnected
     } else {
-        services::Error::StreamCancelled
+        Error::StreamCancelled
     };
     guard.disarm().send(Err(status));
     Err(error)
@@ -171,8 +166,8 @@ mod tests {
     use hardy_bpv7::{bundle::Id as BundleId, creation_timestamp::CreationTimestamp};
     use http_body::Frame;
     use http_body_util::StreamBody;
-    use tokio_stream::{StreamExt, pending};
-    use tonic::{Code, codec::Codec};
+    use tokio_stream::{StreamExt as _, pending};
+    use tonic::{Code, codec::Codec as _};
     use tonic_prost::ProstCodec;
 
     use super::*;
@@ -182,7 +177,7 @@ mod tests {
     };
 
     // A request stream that stays open and silent: a client that never acks.
-    fn silent() -> Streaming<ReceiveRequest> {
+    fn silent_requests() -> Streaming<ReceiveRequest> {
         Streaming::new_request(
             ProstCodec::<ReceiveRequest, ReceiveRequest>::default().decoder(),
             StreamBody::new(pending::<Result<Frame<Bytes>, Status>>()),
@@ -200,26 +195,26 @@ mod tests {
             timestamp: CreationTimestamp::now(),
             fragment_info: None,
         };
-        let mut announced = pin!(announcements.announce(&timeouts, &bundle_id, async || Ok(())));
+        let mut announce = pin!(announcements.announce(&timeouts, &bundle_id, async || Ok(())));
         assert!(
-            announced
+            announce
                 .as_mut()
                 .poll(&mut Context::from_waker(Waker::noop()))
                 .is_pending(),
             "the announcement must wait to be collected"
         );
         let mut responses = announcements
-            .collect(&bundle_id, silent())
+            .collect(&bundle_id, silent_requests())
             .expect("the bundle is announced");
-        let collection = announced
+        let collection = announce
             .await
             .expect("the collection must win the hand-over");
 
         let adu = Bytes::from_static(b"taken but never acked");
         let mut stream = adu.clone();
-        let delivered = deliver(collection, &mut stream, &timeouts, MaxChunkSize::default());
-        // The client takes every chunk the moment it is sent, and then says
-        // nothing: the only bound left to miss is the one on its ack.
+        let deliver = deliver(collection, &mut stream, &timeouts, MaxChunkSize::default());
+        // The client reads every chunk as it is sent and never acks, so the
+        // only bound that can elapse is the ack stage's.
         let reader = async {
             let mut chunks = Vec::new();
             let mut ending = None;
@@ -231,10 +226,10 @@ mod tests {
             }
             (chunks, ending)
         };
-        let (delivered, (chunks, ending)) = tokio::join!(delivered, reader);
+        let (result, (chunks, ending)) = tokio::join!(deliver, reader);
 
         assert!(
-            matches!(delivered, Err(services::Error::Disconnected)),
+            matches!(result, Err(Error::Disconnected)),
             "a stall closes the session, so the BPA must keep the bundle"
         );
         assert_eq!(chunks, [ReceiveResponse::chunk(Segment::Final(adu))]);

@@ -8,21 +8,26 @@ use core::{
 use std::sync::Arc;
 
 use hardy_async::{CancellationToken, TaskPool};
+// The BPA's address type is aliased, as `lib.rs` aliases it, beside this
+// crate's wire message of the same name (C20).
 use hardy_bpa::{
     async_trait,
-    cla::{self, Cla, ClaInit, Error, ForwardBundleResult, Result, Sink, TransferOutcome},
+    cla::{
+        Acceptance, Cla, ClaAddress as BpaClaAddress, ClaInit, Error, ForwardBundleResult, Result,
+        Sink, TransferOutcome,
+    },
     stream::{Receiver, Segment},
 };
 use hardy_bpv7::{bundle::Id as BundleId, eid::NodeId};
 use tokio::{
     select,
-    sync::mpsc::{self, Sender, WeakSender, channel},
+    sync::mpsc::{self, Sender, WeakSender},
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Status, Streaming, transport::Channel};
 use tracing::warn;
 
-use super::{expect_registration, next_event};
+use super::{expect_registration, next_event, read_to_end};
 use crate::{
     MAX_LANE_COUNT, MAX_MESSAGE_SIZE,
     chunking::{ChunkReceiver, ChunkSender, MaxChunkSize},
@@ -41,10 +46,9 @@ use crate::{
 
 /// Maps a status from the registration handshake to the CLA's error.
 ///
-/// As [`session_error`], except that `ALREADY_EXISTS` is `name` held by
-/// another session. The caller passes the name because the status does not
-/// carry it: the client asked for it, so it already knows which one was
-/// refused.
+/// As [`session_error`], except that `ALREADY_EXISTS` is `AlreadyExists` for
+/// `name`. The status carries no name, so the caller passes the one it asked
+/// for.
 fn registration_error(status: Status, name: &str) -> Error {
     if status.code() == Code::AlreadyExists {
         Error::AlreadyExists(name.to_string())
@@ -56,10 +60,9 @@ fn registration_error(status: Status, name: &str) -> Error {
 /// Maps the status a session stream or a unary call ends with to the CLA's
 /// error.
 ///
-/// The status is a gRPC code and a message, so this reads the code: a code the
-/// server only ever sends when it has ended the session is `Disconnected`, and
-/// anything else, which includes a transport failure, is `Internal`, which
-/// keeps the status and so its message.
+/// A code the server sends only when it has ended the session maps to
+/// `Disconnected`. Any other code, a transport failure included, maps to
+/// `Internal`, which keeps the status and its message.
 fn session_error(status: Status) -> Error {
     match status.code() {
         Code::Unauthenticated | Code::Unavailable | Code::DeadlineExceeded => Error::Disconnected,
@@ -69,12 +72,12 @@ fn session_error(status: Status) -> Error {
 
 /// The [`Sink`] a CLA receives from [`ClaSession::subscribe`].
 ///
-/// `dispatch` is a `Dispatch` call, whose response carries the verdict;
-/// anything but an explicit acceptance, including a call that fails for that
-/// one transfer, is [`Refused`](cla::Acceptance::Refused), so the CLA never
-/// acknowledges to its peer a bundle the BPA did not confirm. `add_peer`,
-/// `remove_peer` and `transfer_outcome` are the unary calls of the same names,
-/// and `unregister` is an `Unregister` on the session stream.
+/// `dispatch` is a `Dispatch` call, whose response carries the verdict.
+/// Anything but an explicit acceptance, a call that fails for that one
+/// transfer included, is [`Refused`](Acceptance::Refused), and the CLA then
+/// withholds its acknowledgement of a bundle the BPA did not confirm.
+/// `add_peer`, `remove_peer` and `transfer_outcome` are the unary calls of the
+/// same names, and `unregister` is an `Unregister` on the session stream.
 pub struct GrpcClaSink {
     client: ClaServiceClient<Channel>,
     token: Token,
@@ -91,51 +94,44 @@ impl Sink for GrpcClaSink {
     async fn dispatch(
         &self,
         peer_node: Option<&NodeId>,
-        peer_addr: Option<&cla::ClaAddress>,
+        peer_addr: Option<&BpaClaAddress>,
         stream: &mut dyn Receiver<Segment>,
-    ) -> Result<cla::Acceptance> {
+    ) -> Result<Acceptance> {
         let metadata = DispatchRequest {
             request: Some(dispatch_request::Request::Metadata(DispatchMetadata {
                 session_token: self.token.clone().into(),
                 peer_node_id: peer_node.map(ToString::to_string),
                 peer_address: peer_addr.cloned().map(ClaAddress::from),
-                // The BPA's receive door announces no size, so the server sees
-                // an undeclared transfer.
+                // The `Sink` contract carries no bundle size to declare.
                 bundle_size: None,
             })),
         };
         let mut client = self.client.clone();
-        let (requests_tx, requests_rx) = channel(TRANSFER_REQUEST_CAPACITY);
+        let (requests_tx, requests_rx) = mpsc::channel(TRANSFER_REQUEST_CAPACITY);
         let sender = ChunkSender::new(requests_tx, stream, self.max_chunk_size);
-        // The call runs against the writing, because the server may answer
-        // before the stream is finished and the rest of it then has nowhere
-        // to go.
-        let mut call = pin!(client.dispatch(ReceiverStream::new(requests_rx)));
+        // If the server responds before `send_all` completes, the rest of the
+        // stream is dropped.
+        let mut dispatch = pin!(client.dispatch(ReceiverStream::new(requests_rx)));
         let response = select! {
             biased;
-            response = &mut call => response,
-            () = sender.send_all(metadata) => call.await,
+            response = &mut dispatch => response,
+            () = sender.send_all(metadata) => dispatch.await,
         };
 
         match response {
             Ok(response) => Ok(response.into_inner().acceptance().into()),
-            // A call that fails carries no verdict, and no verdict means
-            // refusal, so a code the server sends for one transfer, a
-            // cancelled or truncated stream or a bundle over a size cap, is
-            // `Refused`: the CLA withholds its acknowledgement and carries
-            // on, as the `Sink` contract has it do for a transfer the BPA did
-            // not take. A code the server sends only when the session is over
-            // is `Disconnected`, and anything else is `Internal`.
+            // A code the server sends for one transfer refuses that transfer;
+            // a code it sends only when the session is over disconnects.
             Err(status) => match status.code() {
                 Code::Cancelled | Code::Aborted | Code::ResourceExhausted => {
-                    Ok(cla::Acceptance::Refused)
+                    Ok(Acceptance::Refused)
                 }
                 _ => Err(session_error(status)),
             },
         }
     }
 
-    async fn add_peer(&self, cla_addr: cla::ClaAddress, node_ids: &[NodeId]) -> Result<bool> {
+    async fn add_peer(&self, cla_addr: BpaClaAddress, node_ids: &[NodeId]) -> Result<bool> {
         let response = self
             .client
             .clone()
@@ -149,7 +145,8 @@ impl Sink for GrpcClaSink {
             .into_inner();
         Ok(response.added)
     }
-    async fn remove_peer(&self, cla_addr: &cla::ClaAddress) -> Result<bool> {
+
+    async fn remove_peer(&self, cla_addr: &BpaClaAddress) -> Result<bool> {
         let response = self
             .client
             .clone()
@@ -208,13 +205,12 @@ impl ClaSessionContext {
     /// Executes one announced forwarding.
     ///
     /// Opens a `Forward` call for the bundle, hands its response stream to the
-    /// CLA's `forward` as the bundle's source, and sends the CLA's result on the
-    /// request stream, after which the response stream is read to its end so the
-    /// result cannot be lost in transit. A malformed bundle id or address in the
-    /// announcement, or an error from the CLA, sends a `cancel` instead, so the BPA
-    /// keeps the bundle. Session cancellation ends the stream the CLA is reading,
-    /// so `forward` returns on its own terms, and the BPA then keeps the bundle
-    /// too.
+    /// CLA's `forward` as the bundle's source, sends the CLA's result on the
+    /// request stream, and then reads the response stream to its end (see
+    /// `read_to_end`). A malformed bundle id or address in the announcement,
+    /// or an error from the CLA, sends a `cancel` instead, and the BPA keeps
+    /// the bundle. Session cancellation ends the stream the CLA is reading,
+    /// `forward` returns on its own, and the BPA keeps the bundle too.
     async fn forward(self: Arc<Self>, forwarding: Forwarding) {
         let Forwarding {
             bundle_id,
@@ -224,7 +220,7 @@ impl ClaSessionContext {
         } = forwarding;
         let mut client = self.client.clone();
 
-        let (requests_tx, requests_rx) = mpsc::channel::<ForwardRequest>(TRANSFER_REQUEST_CAPACITY);
+        let (requests_tx, requests_rx) = mpsc::channel(TRANSFER_REQUEST_CAPACITY);
         if requests_tx
             .send(ForwardRequest {
                 request: Some(forward_request::Request::Metadata(ForwardMetadata {
@@ -237,35 +233,34 @@ impl ClaSessionContext {
         {
             return;
         }
-        let mut responses = tokio::select! {
+        let mut responses = select! {
             biased;
             result = client.forward(ReceiverStream::new(requests_rx)) => match result {
                 Ok(call) => call.into_inner(),
                 Err(status) => {
-                    warn!("Forward call failed: {status}");
+                    warn!(%bundle_id, %status, "forward call failed");
                     return;
                 }
             },
             _ = self.cancel.cancelled() => return,
         };
 
-        // The call is opened before the announcement is read, so that a
-        // malformed one is answered with a `cancel`, which leaves the bundle
-        // queued, rather than left to outlast the server's claim bound, which
-        // would close the session.
+        // A malformed announcement is answered with a `cancel` on the call
+        // opened above; one left unanswered outlasts the server's `claim`
+        // limit, which closes the session.
         let id = BundleId::from_key(&bundle_id);
         let cla_addr = address
             .ok_or(AddressError::Unspecified)
-            .and_then(cla::ClaAddress::try_from);
+            .and_then(BpaClaAddress::try_from);
         let (id, cla_addr) = match (id, cla_addr) {
             (Ok(id), Ok(cla_addr)) => (id, cla_addr),
             (Err(_), _) => {
-                warn!("cancelling forwarding {bundle_id}: malformed bundle id");
+                warn!(%bundle_id, "cancelling forwarding: malformed bundle id");
                 let _ = requests_tx.send(ForwardRequest::cancel()).await;
                 return;
             }
             (_, Err(error)) => {
-                warn!("cancelling forwarding {bundle_id}: {error}");
+                warn!(%bundle_id, %error, "cancelling forwarding: malformed address");
                 let _ = requests_tx.send(ForwardRequest::cancel()).await;
                 return;
             }
@@ -293,15 +288,15 @@ impl ClaSessionContext {
                     .await
                     .is_ok()
                 {
-                    tokio::select! {
+                    select! {
                         biased;
-                        _ = async { while responses.message().await.is_ok_and(|message| message.is_some()) {} } => {}
-                        _ = self.cancel.cancelled() => {}
+                        () = read_to_end(&mut responses) => {}
+                        () = self.cancel.cancelled() => {}
                     }
                 }
             }
             Err(error) => {
-                warn!("failed to forward {bundle_id}: {error}");
+                warn!(%bundle_id, %error, "cancelling forwarding: forward failed");
                 let _ = requests_tx.send(ForwardRequest::cancel()).await;
             }
         }
@@ -319,20 +314,21 @@ pub struct ClaSession {
 impl ClaSession {
     /// Opens the session and registers the CLA.
     ///
-    /// Sends `Register` with `name` and the declarations in `init`, waits for the
-    /// `Registration` event, and runs the CLA's `on_register` with its sink, the
-    /// BPA's node ids, and the bundle size limit the BPA agreed to, before
-    /// returning the node ids and the session, which
-    /// [`handle_events`](ClaSession::handle_events) then drives. `cancel` is the
-    /// token that ends the session from this side.
+    /// Sends `Register` with `name` and the declarations in `init`, waits for
+    /// the `Registration` event, and runs the CLA's `on_register` with its
+    /// sink, the BPA's node ids, and the bundle size limit the BPA agreed to,
+    /// before returning the node ids and the session, which
+    /// [`handle_events`](ClaSession::handle_events) then drives. `cancel` is
+    /// the token that ends the session from this side.
     ///
     /// # Errors
     ///
-    /// Returns `Internal` carrying a [`LaneCountError`] if `init` declares more
-    /// than [`MAX_LANE_COUNT`] lanes, before anything is sent; otherwise the
-    /// BPA's error as recorded on the status, `AlreadyExists` for a bare `ALREADY_EXISTS`, `Disconnected` if the
-    /// BPA is unreachable or `cancel` fires during the handshake, and `Internal`
-    /// for any other status or for a node id that does not parse.
+    /// Returns `Internal` carrying a [`LaneCountError`] if `init` declares
+    /// more than [`MAX_LANE_COUNT`] lanes, before anything is sent; otherwise
+    /// the BPA's error as recorded on the status, `AlreadyExists` for a bare
+    /// `ALREADY_EXISTS`, `Disconnected` if the BPA is unreachable or `cancel`
+    /// fires during the handshake, and `Internal` for any other status or for
+    /// a node id that does not parse.
     pub async fn subscribe(
         channel: Channel,
         name: String,
@@ -345,11 +341,11 @@ impl ClaSession {
             .max_decoding_message_size(MAX_MESSAGE_SIZE);
 
         let lane_count = init.lane_count.map(NonZeroU32::get);
-        if let Some(declared) = lane_count
-            && declared > MAX_LANE_COUNT
+        if let Some(lane_count) = lane_count
+            && lane_count > MAX_LANE_COUNT
         {
             return Err(Error::Internal(Box::new(LaneCountError {
-                declared,
+                lane_count,
                 max: MAX_LANE_COUNT,
             })));
         }
@@ -365,14 +361,15 @@ impl ClaSession {
                         .map(|address_type| ClaAddressType::from(address_type) as i32),
                     lane_count,
                     max_bundle_size: init.max_bundle_size.map(NonZeroU64::get),
-                    // The SDK buffers at `DEFAULT_CHUNK_SIZE`, so it asks for no smaller ceiling.
+                    // `None` asks for the server's default,
+                    // `DEFAULT_CHUNK_SIZE`.
                     max_chunk_size: None,
                 })),
             })
             .await
             .map_err(|error| Error::Internal(error.into()))?;
 
-        let (events, registration) = tokio::select! {
+        let (events, registration) = select! {
             biased;
             _ = cancel.cancelled() => return Err(Error::Disconnected),
             handshake = async {
@@ -390,13 +387,15 @@ impl ClaSession {
         let node_ids = registration
             .node_ids
             .iter()
-            .map(|node_id| node_id.parse::<NodeId>())
-            // Qualified: `Result` here is the CLA's own alias.
-            .collect::<core::result::Result<Vec<_>, _>>()
-            .map_err(|error| Error::Internal(error.into()))?;
+            .map(|node_id| {
+                node_id
+                    .parse::<NodeId>()
+                    .map_err(|error| Error::Internal(error.into()))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let max_bundle_size = registration.max_bundle_size.and_then(NonZeroU64::new);
-        // A server announcing a size no session may run at is not one this
-        // crate wrote, so the SDK runs at its own default instead.
+        // A size outside the range `MaxChunkSize` allows is replaced by the
+        // default.
         let max_chunk_size = registration
             .sizes
             .as_ref()
@@ -427,11 +426,15 @@ impl ClaSession {
 
     /// Runs the session until its stream ends, fails, or is cancelled.
     ///
-    /// Each `Forwarding` event is executed on its own task, without a concurrency
-    /// bound, because the BPA already paces a CLA by the lane count it declared.
-    /// On the way out forwardings still in flight are cancelled and awaited,
-    /// and the CLA's `on_unregister` runs, and the session sends `Unregister`, so
-    /// the BPA retires the token even when it was this side that ended the session.
+    /// Each `Forwarding` event is executed on its own task, without a
+    /// concurrency bound: the BPA runs at most one transfer per lane and the
+    /// server bounds the forwardings it has in flight per session, and a bound
+    /// here would let one lane block another, which the CLA contract forbids.
+    /// Beyond the connection's stream limit the calls queue in HTTP/2. When
+    /// the loop ends, forwardings still in flight are cancelled and awaited,
+    /// the CLA's `on_unregister` runs, and the session sends `Unregister`,
+    /// which retires the token on the BPA even when this side ended the
+    /// session.
     ///
     /// # Errors
     ///
@@ -443,12 +446,7 @@ impl ClaSession {
             requests_tx: weak_requests_tx,
             mut events,
         } = self;
-        // The forwardings are unbounded on purpose: the server already bounds
-        // how many it has in flight per session, and the BPA runs at most one
-        // transfer per lane, so a bound here would only let one lane
-        // head-of-line block another, which the CLA contract forbids. Beyond
-        // the connection's stream limit the calls queue in HTTP/2 rather than
-        // fail.
+        // Unbounded: the BPA paces a CLA by its lane count.
         let forwardings = TaskPool::new();
         let result = loop {
             let SubscribeResponse { event, .. } = match next_event(&mut events, &ctx.cancel).await {
@@ -476,10 +474,9 @@ impl ClaSession {
         forwardings.shutdown().await;
         ctx.cla.on_unregister().await;
 
-        // End the registration from this side, so the BPA retires the token
-        // now rather than when the connection dies. The sender is weak: the
-        // component's sink owns the request stream, and dropping that sink is
-        // its own way of ending the registration.
+        // An `Unregister` retires the token now rather than when the
+        // connection closes. The sender is weak: a dropped sink has already
+        // closed the request stream and with it the registration.
         if let Some(requests_tx) = weak_requests_tx.upgrade() {
             let _ = requests_tx.try_send(SubscribeRequest::unregister());
         }
