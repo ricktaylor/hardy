@@ -4,9 +4,12 @@ use hardy_bpv7::{creation_timestamp::CreationTimestamp, eid::Eid};
 ///
 /// Tracks where a bundle is in the dispatch/forward/deliver lifecycle.
 /// Persisted to metadata storage so processing can resume after restart —
-/// but never through serde: backends encode it in their own typed columns
-/// and re-impose it via
-/// [`StoredBundle::into_bundle`](super::StoredBundle::into_bundle).
+/// but never through serde: backends encode it in their own typed columns.
+#[cfg_attr(
+    feature = "serde",
+    doc = "A backend re-imposes it through",
+    doc = "[`StoredBundle::into_bundle`](super::StoredBundle::into_bundle)."
+)]
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub enum BundleStatus {
     /// Freshly received, not yet processed.
