@@ -63,6 +63,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Session termination follows RFC 9174 Section 6.1: no new outgoing transfers start once the session is Ending (queued forwards return to the pool for retry on another session), and a crossing `SESS_TERM` is not acknowledged with a second one.
 - Peer-supplied `segment_mru` and configured `transfer_mru` are clamped rather than truncated on 32-bit targets, where truncation to a zero segment MTU turned the segmentation loop into an infinite empty-segment spin.
 - The connection pool now dials a new connection when every pooled session is busy and the pool is under capacity, matching the documented pooling strategy — previously a forward queued behind a busy session and parallel connections were only established when none existed at all. If the peer cannot accept a new connection, the forward falls back to queueing on a busy session, preserving delivery to peers with asymmetric reachability.
+- `tcpclv4.transfers.dispatch_refused` is described at startup with the other TCPCLv4 metrics, so it is exported with a unit and a description; it had neither.
 
 ## [0.4.0]
 
