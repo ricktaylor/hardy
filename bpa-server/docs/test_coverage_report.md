@@ -31,7 +31,7 @@ All 13 server-specific scenarios pass: 8 configuration, 2 static routes, and 3 l
 
 ### Unit Tests (83 tests)
 
-The tables below list 59 of them by name. The configuration table predates 11 of the 34 configuration tests, and still names three that have since been renamed or removed.
+The configuration tests are listed by name below; the other groups are described by what they cover.
 
 #### Configuration (`config/mod.rs`, `config/storage.rs` — 34 tests)
 
@@ -43,6 +43,7 @@ The tables below list 59 of them by name. The configuration table predates 11 of
 | `json_config` | CFG-02 | JSON file works identically |
 | `env_overrides_file` | CFG-03 | Env var overrides file value |
 | `env_overrides_nested_fields` | CFG-03 | `__` separator for nested fields |
+| `config_file_env_var_is_not_a_schema_key` | CFG-03 | `HARDY_BPA_SERVER_CONFIG_FILE` names the file and is not a schema key |
 | `missing_config_file_errors` | CFG-04 | Non-existent file → error |
 | `invalid_log_level_errors` | CFG-04 | Bad log level → error |
 | `zero_pool_size_errors` | CFG-04 | Zero processing pool → error |
@@ -51,15 +52,27 @@ The tables below list 59 of them by name. The configuration table predates 11 of
 | `malformed_yaml_errors` | CFG-04 | Invalid YAML → error |
 | `malformed_toml_errors` | CFG-04 | Invalid TOML → error |
 | `malformed_json_errors` | CFG-04 | Invalid JSON → error |
+| `unknown_fields_are_refused` | CFG-04 | Unknown key → error, at the top level and inside a section |
 | `storage_memory_config` | CFG-05 | Memory storage type selection |
+| `pool_timings_parse_and_round_trip` | CFG-05 | PostgreSQL pool timings parse as durations and serialize back |
+| `absent_and_null_timings_are_none` | CFG-05 | Absent or null pool timing → backend default |
+| `non_positive_calendar_and_malformed_timings_are_refused` | CFG-05 | Zero, negative, calendar-unit or malformed pool timing → error |
 | `cla_list_parsing` | CFG-06 | TCPCLv4 CLA entry |
 | `empty_cla_list` | CFG-06 | Empty CLA list valid |
+| `cla_tls_block_parsing` | CFG-06 | TCPCLv4 `tls` block: trust anchor, identity, client auth |
+| `tcpclv4_address_is_refused` | CFG-06 | Removed `address` key → error naming `listeners` |
+| `tcpclv4_empty_listeners_is_dial_only` | CFG-06 | `listeners: []` → dial-only |
+| `tcpclv4_keepalive_null_is_refused` | CFG-06 | `keepalive-interval: null` → error |
 | `echo_service_parsing` | — | Integer + string service IDs |
-| `unknown_fields_ignored` | — | Extra fields accepted |
-| `single_node_id` | — | Single string node ID |
-| `multiple_node_ids` | — | List with IPN + DTN |
+| `single_admin_endpoint_via_alias` | — | Single admin endpoint, through the `node-ids` alias |
+| `admin_endpoint_per_scheme` | — | Admin endpoint list with IPN + DTN |
+| `ipn_legacy_nodes_and_rfc9171_validity_parse` | — | `ipn-legacy-nodes` and `rfc9171-validity` sections |
 | `bpsec_config_parses` | — | BPSec section parsed into typed config |
 | `no_bpsec_config` | — | Absent BPSec section is valid |
+| `example_config_parses` | — | Shipped `config.yaml` parses |
+| `examples_config_parses` | — | Shipped `examples/config.yaml` parses |
+
+The three pool timing tests build only with the `postgres-storage` feature, and `example_config_parses` only with `grpc`, `postgres-storage`, `s3-storage` and `tcpclv4` together, so a default build runs 30 of the 34.
 
 #### BPSec Key Configuration (`bpsec.rs` `load_tests` — 8 tests)
 
