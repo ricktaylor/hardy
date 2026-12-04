@@ -9,8 +9,8 @@ use core::num::NonZeroU64;
 use hardy_async::TaskPool;
 use hardy_async::sync::spin::Once;
 use hardy_bpa::{
-    bpa::BpaRegistration,
     cla::{ClaAddressType, ClaInit},
+    registration::BpaRegistration,
 };
 use hardy_bpv7::eid::NodeId;
 use hardy_otel::init;
