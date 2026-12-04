@@ -84,6 +84,13 @@ The `hardy-otel` crate has no formal LLRs — it is internal infrastructure. The
 | `logs_at_the_configured_level` | 2 | With `RUST_LOG` unset, `init` enables the configured level and nothing finer |
 | `rust_log_overrides_the_configured_level` | 2 | `RUST_LOG` replaces the configured level |
 
+### Layer Filter Tests (`otlp.rs`, `otlp` feature)
+
+| Test Function | Assertions | Scope |
+| :--- | :--- | :--- |
+| `the_bridge_turns_the_exporters_crates_off` | 4 | The bridge's directives; the exporters' crates off even where `RUST_LOG` names them |
+| `the_console_keeps_rust_log_and_turns_opentelemetry_off` | 4 | The console's directives; `RUST_LOG` kept, `opentelemetry*` off |
+
 ### Integration Tests (`tests/test_otel_export.sh`)
 
 | Test | Scope |
@@ -101,8 +108,9 @@ Uses a minimal OpenTelemetry Collector (contrib image) with file exporters. Test
 | UTP-OTEL-01 | Metrics bridge unit tests | 28 | 28 | Complete |
 | UTP-OTEL-01 §3.0 | `LogLevel` tests | 8 | 8 | Complete |
 | UTP-OTEL-01 §3.0.1 | Console `init` tests | 2 | 2 | Complete |
+| UTP-OTEL-01 §3.0.2 | Layer filter tests | 2 | 2 | Complete |
 | OTEL-01..03 | OTLP export integration (traces, metrics, logs) | 3 | 3 | Complete (`test_otel_export.sh`) |
-| | **Total** | **41** | **41** | **100%** |
+| | **Total** | **43** | **43** | **100%** |
 
 ## 4. Line Coverage
 

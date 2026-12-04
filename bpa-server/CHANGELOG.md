@@ -26,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 - A watched static-routes file that fails to read or parse on reload keeps the installed routes. Previously the error became an empty route list, so one bad edit withdrew every static route, operator `drop` routes included.
 - An edit that only names the default priority on a static route, or drops it, no longer withdraws and re-adds the route.
+- With the `otel` feature, a `RUST_LOG` directive for `reqwest`, `tonic`, `tower`, `h2`, or `hyper_util` reaches the console. It used to be replaced by `=off`, so `RUST_LOG=tonic=debug` logged nothing. With `log-level: debug` the console now also shows these crates' output, including the exporters' reconnection attempts.
 
 ## [0.2.0]
 

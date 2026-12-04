@@ -14,6 +14,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **BREAKING:** the OpenTelemetry exporters and the `metrics` recorder are behind the new `otlp` feature, off by default; enable it for the behaviour of 0.2's `init`.
 - **BREAKING:** `init` takes its level as a `LogLevel` instead of a `tracing::Level` (`Level::INFO.into()` converts).
 
+### Fixed
+- With `otlp`, the console layer keeps a `RUST_LOG` directive for `reqwest`, `tonic`, `tower`, `h2`, or `hyper_util`. It used to replace it with `=off`, so `RUST_LOG=tonic=debug` logged nothing. These crates stay off in the OpenTelemetry bridge, where their logs would loop through the exporter. At level `debug` or `trace` the console now also shows their own output, including the exporters' reconnection attempts.
+
 ## [0.2.0]
 
 ### Changed
