@@ -146,6 +146,8 @@ Applies to text that describes a Rust construct, wherever it is written: an iden
 
 **Don't.** lambda, interface, base class, static method, member or property, enum value, namespace, package for a crate, template, pointer for a reference, lease for a borrow, copy for a move, destroy or free for a drop, array or list for a `Vec`, dictionary for a `HashMap`, null for `None`, exception or throw for `Err` or a panic, thread for a task, callback for a future, object for a value; `// The sink slot is consumed.`, `// The session exits.`, `// while this blocks`
 
+**Check.** `git diff --name-only HEAD -- '*.rs' | xargs -r grep -nE '^\s*//.*\b(callback|lambda|namespace|base class|static method|enum value|dictionary|destroy(s|ed)?|freed|holder|(future|handle)s? (resolve|block)s?)\b'` prints nothing for the files you changed; `interface` is left off the list because it also names an operator's surface, so a review reads for it.
+
 
 ## Imports
 
@@ -420,7 +422,7 @@ The form is `//`, one space, a capital, a full stop, within 80 columns, identifi
 
 **Don't.** `// Note that in order to avoid a race, here we take the lock first.`, `// This used to be a Vec`, `// ---- helpers ----`
 
-**Check.** `git diff --name-only HEAD -- '*.rs' | xargs -r grep -nE '^\s*(/\*[^!*]|// *[-=*#]{4,}|//.*(\bNote that\b|\bIn order to\b|This is because|\bBasically\b|\bImportant\b|\b(we|our)\b|\?\s*$))'` prints nothing for the files you changed.
+**Check.** `git diff --name-only HEAD -- '*.rs' | xargs -r grep -nE '^\s*(/\*[^!*]|// *[-=*#]{4,}|//.*(\bNote that\b|\bIn order to\b|This is because|\bBasically\b|\bImportant\b|\b(we|our)\b|\?\s*$))'` prints nothing for the files you changed, and `git diff --name-only HEAD -- '*.rs' | xargs -r awk '{ c = ($0 ~ /^[[:space:]]*\/\/[^\/!]/) } !c && pc && pl !~ /[.:|+]$/ { print FILENAME":"FNR-1": "pl } { pc = c; pl = $0 }'` prints nothing: it lists the last line of every `//` comment that ends without a full stop, which is how a fragment or a narration label (`// Collect results`, `// Exit fast`) reads.
 
 ### C70 SHOULD shape a comment as std does: one sentence that opens with its subject or its condition
 
