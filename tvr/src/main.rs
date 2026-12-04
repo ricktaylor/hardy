@@ -33,7 +33,7 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let config = config::Config::load(args.config)?;
 
-    let _guard = init(PKG_NAME, PKG_VERSION, config.log_level);
+    let _guard = init(PKG_NAME, PKG_VERSION, config.log_level)?;
 
     info!("{} version {} starting...", PKG_NAME, PKG_VERSION);
 

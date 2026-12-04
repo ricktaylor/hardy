@@ -91,6 +91,14 @@ The `hardy-otel` crate has no formal LLRs — it is internal infrastructure. The
 | `the_bridge_turns_the_exporters_crates_off` | 5 | The bridge's directives; the exporters' crates off even where `RUST_LOG` names them |
 | `the_console_keeps_rust_log_and_turns_opentelemetry_off` | 4 | The console's directives; `RUST_LOG` kept, `opentelemetry*` off |
 
+### Init Error Tests (`tests/init_error.rs`, `tests/init_error_metrics.rs`, `tests/signal.rs`, `otlp` feature)
+
+| Test Function | Assertions | Scope |
+| :--- | :--- | :--- |
+| `a_malformed_endpoint_is_an_exporter_error` | 2 | A malformed `OTEL_EXPORTER_OTLP_ENDPOINT` is `InitError::Exporter` for `Signal::Traces`, with its message, even outside a Tokio runtime |
+| `displays_the_lowercase_signal_name` | 3 | Each `Signal` displays as its lowercase name |
+| `a_malformed_metrics_endpoint_installs_nothing` | 4 | A malformed metrics endpoint alone is `InitError::Exporter` for `Signal::Metrics`, after which no subscriber is set, a `metrics` recorder can still be installed, and the global tracer is a no-op |
+
 ### Integration Tests (`tests/test_otel_export.sh`)
 
 | Test | Scope |
@@ -109,8 +117,9 @@ Uses a minimal OpenTelemetry Collector (contrib image) with file exporters. Test
 | UTP-OTEL-01 §3.0 | `LogLevel` tests | 8 | 8 | Complete |
 | UTP-OTEL-01 §3.0.1 | Console `init` tests | 2 | 2 | Complete |
 | UTP-OTEL-01 §3.0.2 | Layer filter tests | 2 | 2 | Complete |
+| UTP-OTEL-01 §3.0.3 | `init` error and `Signal` tests | 3 | 3 | Complete |
 | OTEL-01..03 | OTLP export integration (traces, metrics, logs) | 3 | 3 | Complete (`test_otel_export.sh`) |
-| | **Total** | **43** | **43** | **100%** |
+| | **Total** | **46** | **46** | **100%** |
 
 ## 4. Line Coverage
 
@@ -150,7 +159,7 @@ The 2 uncovered lines in `metrics_otel.rs`:
 | :--- | :--- | :--- | :--- |
 | Counter/histogram | No readable state for assertions | Low | OTEL SDK owns aggregation; verified via no-panic + registration cache presence |
 
-Note: `otlp.rs` is not unit-tested but is fully covered by the OTEL export integration test ([`COMP-OTEL-01`](component_test_plan.md)). This is by design — it requires an OTLP endpoint and sets global state.
+Note: `otlp.rs`'s success path is not unit-tested but is fully covered by the OTEL export integration test ([`COMP-OTEL-01`](component_test_plan.md)). This is by design — it requires an OTLP endpoint and sets global state. Its error path, which installs nothing, is tested by `tests/init_error.rs` and `tests/init_error_metrics.rs`.
 
 ## 6. Conclusion
 

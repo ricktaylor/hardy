@@ -53,11 +53,13 @@ With `otlp`:
 // In your binary's main():
 // `config.log_level` is a `hardy_otel::LogLevel`, read from the
 // binary's configuration (`LogLevel::default()` is `info`).
+// With `otlp`, an `OTEL_EXPORTER_OTLP_*` setting an exporter refuses is
+// an `InitError`.
 let _guard = hardy_otel::init(
     env!("CARGO_PKG_NAME"),
     env!("CARGO_PKG_VERSION"),
     config.log_level,
-);
+)?;
 
 // Now use metrics macros anywhere in your crate:
 metrics::counter!("bundles.received").increment(1);

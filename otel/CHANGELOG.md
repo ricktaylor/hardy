@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 - **BREAKING:** the OpenTelemetry exporters and the `metrics` recorder are behind the new `otlp` feature, off by default; enable it for the behaviour of 0.2's `init`.
 - **BREAKING:** `init` takes its level as a `LogLevel` instead of a `tracing::Level` (`Level::INFO.into()` converts).
+- **BREAKING:** `init` returns `Result<OtelGuard, InitError>`. An OTLP exporter that refuses its `OTEL_EXPORTER_OTLP_*` configuration is an `InitError::Exporter` naming the `Signal` (a new enum) and carrying the exporter's `ExporterBuildError` (re-exported), where `init` used to panic. Without `otlp`, `init` never fails.
 - With `otlp`, exported spans carry `pkg_name` as their instrumentation scope, as metrics do, instead of `tracing-otel-subscriber`.
 
 ### Fixed

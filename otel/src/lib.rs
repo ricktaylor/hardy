@@ -16,6 +16,7 @@
 //!
 //! - [`LogLevel`] — the `log-level` setting, `info` unless configured.
 //! - [`init`] / [`OtelGuard`] — the subscriber, and the guard to hold.
+//! - [`InitError`] — an OTLP exporter refusing its configuration.
 //!
 //! # Feature flags
 //!
@@ -35,6 +36,8 @@ use core::{
     str::FromStr,
 };
 
+#[cfg(feature = "otlp")]
+pub use opentelemetry_otlp::ExporterBuildError;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use thiserror::Error;
@@ -104,6 +107,46 @@ impl Display for LogLevel {
     /// Writes the lowercase level name, the spelling the config files use.
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         Display::fmt(&LevelFilter::from_level(self.0), f)
+    }
+}
+
+/// Returned when [`init`] fails. Without the `otlp` feature `init` cannot
+/// fail, and this enum has no variants.
+#[derive(Debug, Error)]
+pub enum InitError {
+    /// An OTLP exporter refused its configuration, read from the
+    /// `OTEL_EXPORTER_OTLP_*` environment variables.
+    #[cfg(feature = "otlp")]
+    #[error("the OTLP {signal} exporter refused its configuration")]
+    Exporter {
+        /// The signal whose exporter failed.
+        signal: Signal,
+        /// The exporter's error, naming the setting.
+        source: ExporterBuildError,
+    },
+}
+
+/// An OpenTelemetry signal, each exported by its own OTLP exporter.
+#[cfg(feature = "otlp")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Signal {
+    /// Spans.
+    Traces,
+    /// Measurements from the `metrics` facade.
+    Metrics,
+    /// Log records.
+    Logs,
+}
+
+#[cfg(feature = "otlp")]
+impl Display for Signal {
+    /// Writes the lowercase name, as in `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            Self::Traces => "traces",
+            Self::Metrics => "metrics",
+            Self::Logs => "logs",
+        })
     }
 }
 

@@ -18,7 +18,7 @@ use tracing_subscriber::{
     EnvFilter, Layer as _, fmt, layer::SubscriberExt as _, registry, util::SubscriberInitExt as _,
 };
 
-use crate::{LogLevel, metrics_otel::OpenTelemetryRecorder};
+use crate::{InitError, LogLevel, Signal, metrics_otel::OpenTelemetryRecorder};
 
 fn endpoint_configured() -> bool {
     var_os("OTEL_EXPORTER_OTLP_ENDPOINT").is_some()
@@ -27,52 +27,46 @@ fn endpoint_configured() -> bool {
         || var_os("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT").is_some()
 }
 
-fn init_tracer(resource: &Resource) -> SdkTracerProvider {
+fn build_tracer_provider(resource: &Resource) -> Result<SdkTracerProvider, InitError> {
     let exporter = SpanExporter::builder()
         .with_tonic()
         .build()
-        .expect("Failed to create span exporter");
-
-    let tracer_provider = SdkTracerProvider::builder()
+        .map_err(|source| InitError::Exporter {
+            signal: Signal::Traces,
+            source,
+        })?;
+    Ok(SdkTracerProvider::builder()
         .with_resource(resource.clone())
         .with_batch_exporter(exporter)
-        .build();
-
-    // The global provider serves `global::tracer()` callers; the returned
-    // clone is the one `OtelGuard` shuts down.
-    global::set_tracer_provider(tracer_provider.clone());
-
-    tracer_provider
+        .build())
 }
 
-fn init_metrics(resource: &Resource, pkg_name: &'static str) -> SdkMeterProvider {
+fn build_meter_provider(resource: &Resource) -> Result<SdkMeterProvider, InitError> {
     let exporter = MetricExporter::builder()
         .with_tonic()
         .build()
-        .expect("Failed to create metric exporter");
-
-    let meter_provider = SdkMeterProvider::builder()
+        .map_err(|source| InitError::Exporter {
+            signal: Signal::Metrics,
+            source,
+        })?;
+    Ok(SdkMeterProvider::builder()
         .with_periodic_exporter(exporter)
         .with_resource(resource.clone())
-        .build();
-
-    let meter = meter_provider.meter(pkg_name);
-    let recorder = OpenTelemetryRecorder::new(meter);
-    set_global_recorder(recorder).expect("failed to install recorder");
-
-    meter_provider
+        .build())
 }
 
-fn init_logs(resource: &Resource) -> SdkLoggerProvider {
+fn build_logger_provider(resource: &Resource) -> Result<SdkLoggerProvider, InitError> {
     let exporter = LogExporter::builder()
         .with_tonic()
         .build()
-        .expect("Failed to create log exporter");
-
-    SdkLoggerProvider::builder()
+        .map_err(|source| InitError::Exporter {
+            signal: Signal::Logs,
+            source,
+        })?;
+    Ok(SdkLoggerProvider::builder()
         .with_resource(resource.clone())
         .with_batch_exporter(exporter)
-        .build()
+        .build())
 }
 
 // These crates' logs reach the bridge without OpenTelemetry context and
@@ -128,19 +122,38 @@ fn console_filter(base: EnvFilter) -> EnvFilter {
 /// The log level defaults to `level` but can be overridden via the
 /// `RUST_LOG` environment variable.
 ///
+/// # Errors
+///
+/// Returns [`InitError::Exporter`] if an OTLP exporter refuses its
+/// configuration, read from the `OTEL_EXPORTER_OTLP_*` environment
+/// variables. Nothing global is installed then.
+///
 /// # Panics
 ///
-/// Panics if an OTLP exporter cannot be built, or if a global `metrics`
-/// recorder or `tracing` subscriber is already installed.
-pub fn init(pkg_name: &'static str, pkg_ver: &'static str, level: LogLevel) -> OtelGuard {
+/// Panics if a global `metrics` recorder, `tracing` subscriber or `log`
+/// logger is already installed, or if called outside a Tokio runtime,
+/// which the exporters' gRPC channels need.
+pub fn init(
+    pkg_name: &'static str,
+    pkg_ver: &'static str,
+    level: LogLevel,
+) -> Result<OtelGuard, InitError> {
     let resource = Resource::builder()
         .with_service_name(pkg_name)
         .with_schema_url([KeyValue::new(SERVICE_VERSION, pkg_ver)], SCHEMA_URL)
         .build();
 
-    let tracer_provider = init_tracer(&resource);
-    let meter_provider = init_metrics(&resource, pkg_name);
-    let logger_provider = init_logs(&resource);
+    let tracer_provider = build_tracer_provider(&resource)?;
+    let meter_provider = build_meter_provider(&resource)?;
+    let logger_provider = build_logger_provider(&resource)?;
+
+    // The recorder goes first: a second `init` panics here, before it
+    // replaces the global tracer provider.
+    set_global_recorder(OpenTelemetryRecorder::new(meter_provider.meter(pkg_name)))
+        .expect("no other `metrics` recorder is installed");
+    // The global provider serves `global::tracer()` callers; the guard keeps
+    // a clone to shut down.
+    global::set_tracer_provider(tracer_provider.clone());
 
     let log_layer = OpenTelemetryTracingBridge::new(&logger_provider)
         .with_filter(bridge_filter(level.env_filter()));
@@ -154,12 +167,12 @@ pub fn init(pkg_name: &'static str, pkg_ver: &'static str, level: LogLevel) -> O
         .with(trace_layer)
         .init();
 
-    OtelGuard {
+    Ok(OtelGuard {
         tracer_provider,
         meter_provider,
         logger_provider,
         endpoint_configured: endpoint_configured(),
-    }
+    })
 }
 
 /// RAII guard that owns the OpenTelemetry trace, metric, and log providers.

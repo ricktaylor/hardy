@@ -5,7 +5,7 @@ use tracing_subscriber::{
     Layer as _, fmt, layer::SubscriberExt as _, registry, util::SubscriberInitExt as _,
 };
 
-use crate::LogLevel;
+use crate::{InitError, LogLevel};
 
 /// Installs a console `tracing` subscriber that logs at `level`, unless
 /// `RUST_LOG` is set, in which case `RUST_LOG` decides.
@@ -13,17 +13,24 @@ use crate::LogLevel;
 /// Built without the `otlp` feature, nothing is exported; `pkg_name` and
 /// `pkg_ver` name the service only to the exporters. The returned
 /// [`OtelGuard`] holds nothing, but keeping it alive matches the `otlp`
-/// build, so a binary calls `init` the same way in both.
+/// build, so a binary calls `init` the same way in both. For the same
+/// reason it returns a `Result`, though without the `otlp` feature it never
+/// fails.
 ///
 /// # Panics
 ///
-/// Panics if a global `tracing` subscriber is already installed.
-pub fn init(pkg_name: &'static str, pkg_ver: &'static str, level: LogLevel) -> OtelGuard {
+/// Panics if a global `tracing` subscriber or `log` logger is already
+/// installed.
+pub fn init(
+    pkg_name: &'static str,
+    pkg_ver: &'static str,
+    level: LogLevel,
+) -> Result<OtelGuard, InitError> {
     let _ = (pkg_name, pkg_ver);
     registry()
         .with(fmt::layer().with_filter(level.env_filter()))
         .init();
-    OtelGuard(())
+    Ok(OtelGuard(()))
 }
 
 /// The guard [`init`] returns. Built without the `otlp` feature there are

@@ -57,3 +57,15 @@ opentelemetry_sdk = { version = "0.33", features = ["trace", "metrics", "logs", 
 [[test]]
 name = "otel_export_test"
 required-features = ["otlp"]
+
+[[test]]
+name = "init_error"
+required-features = ["otlp"]
+
+[[test]]
+name = "init_error_metrics"
+required-features = ["otlp"]
+
+[[test]]
+name = "signal"
+required-features = ["otlp"]
