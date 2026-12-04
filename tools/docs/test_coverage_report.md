@@ -16,14 +16,18 @@ This crate provides the `bp` CLI binary (ping, bundle, cbor subcommands). CLI in
 | 19.2 | Tools for testing correct functioning of the solution | **Pass** | 26 CLI integration tests + interop ping tests |
 | 19.2.1 | Rate-controlled bundle sending | **Pass** | Interop test scripts (`bp ping -c N -i DURATION`) |
 | 19.2.3 | Round-trip time reporting | **Pass** | Interop test scripts (`bp ping` RTT output) |
-| 19.2.4 | Tools do not rely on status reports | **Pass** | Design review — uses echo service, not status reports |
-| 19.2.5 | Tools run without a local BPA | **Pass** | Design review — standalone binary with embedded BPA |
+| 19.2.4 | Tools do not rely on status reports | **Pass** | Design review — `bp ping` uses an echo service, not reports; `bp send`'s reports are opt-in (`--report`), and `a_wait_that_expires_still_succeeds` pins that a report that never comes exits `0` |
+| 19.2.5 | Tools run without a local BPA | **Pass** | Design review — standalone binary with an embedded BPA |
 
 ## 2. Test Inventory
 
 ### Unit Tests
 
-No unit tests are implemented — see [`PLAN-TOOLS-01`](test_plan.md) §4 for rationale.
+Four inline tests cover `bp send`'s report resolution, nine what its arguments resolve to, six the argument types both subcommands share and the refusals they make before a BPA is built, and one runs clap's own checks over the derived command line — see [`PLAN-TOOLS-01`](test_plan.md) §4.
+
+### `bp send` Integration Tests
+
+Test file: [`tools/tests/send.rs`](../tests/send.rs) — 8 tests running the `bp` binary against one in-process peer node it dials over TCPCLv4: a deletion report from the next hop (reason 6, exit status 1), a delivery report from a destination that sends nothing back, a reply ending a wait asked for without any report, a send without reports, a destination the command cannot route, dropped at the originate door (exit status 2, since the bundle never left this node, with the `--via` hint on standard error), a payload read from standard input with `--file -`, a wait that expires with nothing to report (exit status 0), and a deleting hop whose reception and deletion share one report, where only the deletion carries the reason code and both lines carry the node's own status time.
 
 ### CLI Integration Tests
 
@@ -49,19 +53,20 @@ Coverage is measured against [`PLAN-TOOLS-01`](test_plan.md). The CLI tests are 
 | Scope | Planned | Implemented | Status |
 | :--- | :--- | :--- | :--- |
 | CLI integration (via bpv7 component plan) | 26 | 26 | Complete |
-| Unit tests (CLI argument parsing, privilege checks) | — | 0 | No plan exists |
+| Unit tests (report resolution, argument resolution, argument types, command-line validity) | 20 | 20 | Complete |
+| Unit tests (privilege checks) | — | 0 | No plan exists |
 
 ## 4. Line Coverage
 
-Line coverage is not useful for this crate. The `bp` binary is ~100 lines of CLI dispatch code. All substantive logic lives in `hardy-bpv7`, `hardy-proto`, and `hardy-tcpclv4`, which have their own coverage reports.
+Line coverage is not useful for this crate. The `bp` binary is ~100 lines of CLI dispatch code. All substantive logic lives in `hardy-bpa`, `hardy-bpv7`, and `hardy-tcpclv4`, which have their own coverage reports.
 
 ## 5. Key Gaps
 
 | Area | Gap | Severity | Notes |
 | :--- | :--- | :--- | :--- |
-| CLI wrappers | No unit tests for argument parsing or privilege checks | Low | Thin wrapper; logic verified end-to-end by CLI integration tests |
+| CLI wrappers | No unit tests for privilege checks | Low | Thin wrapper; logic verified end-to-end by CLI integration tests |
 | Ping subcommand | No dedicated test coverage for `bp ping` | Low | Exercised by interop tests |
 
 ## 6. Conclusion
 
-26 CLI integration tests verify end-to-end bundle operations through the `bp` tool, covering creation, inspection, signing, encryption, validation, rewriting, and pipeline workflows. These tests are attributed to the bpv7 component test plan and provide evidence for bpv7 LLR verification. No unit tests are implemented for the thin CLI wrapper. Line coverage is not applicable.
+26 CLI integration tests verify end-to-end bundle operations through the `bp` tool, covering creation, inspection, signing, encryption, validation, rewriting, and pipeline workflows. These tests are attributed to the bpv7 component test plan and provide evidence for bpv7 LLR verification. `bp send` adds 8 integration tests against an in-process peer, and 20 unit tests cover what the arguments resolve to and the refusals they make before a BPA is built. Line coverage is not applicable.

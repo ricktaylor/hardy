@@ -1,5 +1,11 @@
+use std::io::stderr;
+
 use clap::ValueEnum;
-use tracing::{Level, subscriber::SetGlobalDefaultError};
+use tracing::{
+    Level,
+    subscriber::{SetGlobalDefaultError, set_global_default},
+};
+use tracing_subscriber::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Verbosity {
@@ -41,11 +47,11 @@ impl Verbosity {
     // lines a caller reads.
     pub fn set_global_default(self) -> Result<(), SetGlobalDefaultError> {
         let level = Level::from(self);
-        tracing::subscriber::set_global_default(
-            tracing_subscriber::fmt()
+        set_global_default(
+            fmt()
                 .with_max_level(level)
                 .with_target(level > Level::INFO)
-                .with_writer(std::io::stderr)
+                .with_writer(stderr)
                 .finish(),
         )
     }

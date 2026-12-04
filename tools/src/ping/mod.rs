@@ -1,8 +1,10 @@
-use std::{net::SocketAddr, num::NonZeroU8, time::Duration};
+use std::{num::NonZeroU8, time::Duration};
 
-use super::*;
+use clap::Parser;
+
 use crate::{
-    duration::{format_duration, parse_duration},
+    duration::parse_duration,
+    exit::{self, Code as _},
     node::{self, Endpoint, Source},
     verbosity::Verbosity,
 };
@@ -74,10 +76,6 @@ pub struct Command {
     /// Destination EID to ping
     destination: Endpoint,
 
-    /// Peer address (ip:port) for built-in CLAs
-    #[arg(required_unless_present = "cla")]
-    peer: Option<SocketAddr>,
-
     #[command(flatten)]
     node: node::Options,
 }
@@ -101,13 +99,10 @@ impl Command {
     }
 
     pub fn exec(self) -> ! {
-        if let Some(verbosity) = self.verbose
-            && let Err(e) = verbosity.set_global_default()
-        {
-            eprintln!("Failed to set global default subscriber: {e}");
-            std::process::exit(exec::ExitCode::Error as i32);
-        }
+        // Settled before anything is built: arguments that name no reachable
+        // peer are an argument error, not a connection failure.
+        let transport = exec::ExitCode::or_fail(self.node.transport());
 
-        exec::exec(self)
+        exit::run(self.verbose, exec::exec_async(&self, &transport))
     }
 }

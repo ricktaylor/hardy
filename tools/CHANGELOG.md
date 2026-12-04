@@ -6,10 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- `bp send [OPTIONS] DESTINATION [PEER]` sends one bundle to a destination endpoint and prints the status reports that come back, exiting when the bundle is reported delivered or deleted, a bundle is delivered to the source endpoint, the wait expires, or on Ctrl+C. It embeds a BPA and dials one peer as `bp ping` does, and takes the same CLA and TLS options. The payload is `-p, --payload TEXT` or `-f, --file PATH` (`-` for standard input), and is empty when neither is given. The exit status is `1` when another node reported deleting the bundle, which is how a peer's "unroutable destination" test reads: the hop with no route deletes the bundle and reports reason 6 (RFC 9171 §5.4.2, §5.10). A bundle that never left this node — dropped at the originate door, or deleted by this node's own BPA — exits `2` instead, since it says nothing about what the peer would have done with it. Each report line carries the time elapsed at this end and, when the node gave one, its own status time; the reason code is shown against a deletion alone, because RFC 9171 §6.1.1 carries one reason code for the whole report and its Table 1 lists reasons a bundle was deleted.
+- `--via NODE` names the next hop to route the destination through, for both `bp ping` and `bp send`. Only the way out is arranged: beyond the first hop, a reply or a status report needs the network to route back to the node ID the command runs as, so give `-S` a node ID the peer knows the way to.
+
 ### Changed
 - Tracing diagnostics (`-v`) are written to standard error, leaving standard output to the lines a caller reads.
-- `bp ping -S, --source` must name a service: a node's administrative endpoint, such as `ipn:1.0`, is refused while the command line is parsed. A source that named none was registered dynamically but still sent its pings from the administrative endpoint, so replies and reports came back to an endpoint `bp ping` was not listening on.
-- `bp ping`'s peer address is required unless `--cla` names an external CLA binary, which dials its own peers, and is parsed as `ip:port`; it was previously accepted and rejected after the BPA had started.
+- `-S, --source` must name a service: a node's administrative endpoint, such as `ipn:1.0`, is refused while the command line is parsed. `bp ping` previously registered a service dynamically for such a source but still sent its pings from the administrative endpoint, so replies and reports came back to an endpoint it was not listening on.
+- The peer address is a positional argument rather than `--peer`, is parsed as `ip:port`, and is required with a built-in CLA and refused with an external one, which dials peers of its own; it was previously accepted and rejected after the BPA had started, and an address given alongside an external CLA was silently unused.
 - A `--cla` value that is neither `tcpclv4` nor a path is refused while the command line is parsed, rather than at CLA startup.
 - The "External CLA started" notice is a tracing log line (`-v=info`), not an unconditional one on standard error.
 - `bp ping` no longer sleeps after connecting the built-in TCPCLv4 CLA: `Tcpclv4::connect` returns once the session is registered.

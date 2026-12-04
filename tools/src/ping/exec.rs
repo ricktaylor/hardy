@@ -1,6 +1,16 @@
-use hardy_bpa::bpa::BpaRegistration;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
-use super::*;
+use anyhow::anyhow;
+use hardy_async::{TaskPool, signal::listen_for_cancel};
+use hardy_bpa::bpa::{Bpa, BpaRegistration};
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+
+use super::{Command, service};
+use crate::{duration::format_duration, exit::Code, node::Transport};
 
 // Exit codes matching Linux/BSD ping conventions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,19 +23,24 @@ pub enum ExitCode {
     Error = 2,
 }
 
-async fn exec_async(args: &Command) -> anyhow::Result<ExitCode> {
+impl From<ExitCode> for i32 {
+    fn from(code: ExitCode) -> Self {
+        code as Self
+    }
+}
+
+impl Code for ExitCode {
+    const ERROR: Self = Self::Error;
+}
+
+pub async fn exec_async(args: &Command, transport: &Transport) -> anyhow::Result<ExitCode> {
     if !args.quiet {
         eprintln!("Pinging {} from {}", args.destination, args.source);
     }
 
     let node = args
         .node
-        .start(
-            args.source.node().clone(),
-            args.peer,
-            &args.destination,
-            args.destination.node(),
-        )
+        .start(args.source.node(), transport, &args.destination)
         .await?;
 
     let result = run_ping(args, node.bpa()).await;
@@ -33,16 +48,16 @@ async fn exec_async(args: &Command) -> anyhow::Result<ExitCode> {
     result
 }
 
-async fn run_ping(args: &Command, bpa: &hardy_bpa::bpa::Bpa) -> anyhow::Result<ExitCode> {
-    let tasks = hardy_async::TaskPool::new();
-    hardy_async::signal::listen_for_cancel(&tasks);
+async fn run_ping(args: &Command, bpa: &Bpa) -> anyhow::Result<ExitCode> {
+    let tasks = TaskPool::new();
+    listen_for_cancel(&tasks);
 
-    let service = alloc::sync::Arc::new(service::Service::new(args));
+    let service = Arc::new(service::Service::new(args));
 
     // Set by the deadline task alone, so an expired deadline can be told apart
     // from an operator's Ctrl+C when choosing the exit code — both cancel the
     // same token, but only the former is a failure.
-    let timed_out = alloc::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let timed_out = Arc::new(AtomicBool::new(false));
 
     // A session deadline is a scheduled Ctrl+C, so drive it through the same
     // cancellation token the session already observes. Racing the session future
@@ -54,8 +69,8 @@ async fn run_ping(args: &Command, bpa: &hardy_bpa::bpa::Bpa) -> anyhow::Result<E
         let cancel = tasks.cancel_token().clone();
         let timed_out = timed_out.clone();
         hardy_async::spawn!(tasks, "ping_deadline", async move {
-            if tokio::time::timeout(t, cancel.cancelled()).await.is_err() {
-                timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
+            if timeout(t, cancel.cancelled()).await.is_err() {
+                timed_out.store(true, Ordering::Relaxed);
                 cancel.cancel();
             }
         });
@@ -70,8 +85,8 @@ async fn run_ping(args: &Command, bpa: &hardy_bpa::bpa::Bpa) -> anyhow::Result<E
     // iputils `ping -c N -w D` exits 1 when the deadline arrives having received
     // fewer than N replies, so a run the deadline truncated is a failure even
     // when everything it managed to send was answered.
-    let truncated = timed_out.load(std::sync::atomic::Ordering::Relaxed)
-        && args.count.is_some_and(|count| stats.received < count);
+    let truncated =
+        timed_out.load(Ordering::Relaxed) && args.count.is_some_and(|count| stats.received < count);
 
     if stats.received > 0 && !truncated {
         Ok(ExitCode::Success)
@@ -83,17 +98,17 @@ async fn run_ping(args: &Command, bpa: &hardy_bpa::bpa::Bpa) -> anyhow::Result<E
 async fn exec_inner(
     args: &Command,
     bpa: &dyn BpaRegistration,
-    cancel_token: &tokio_util::sync::CancellationToken,
-    service: alloc::sync::Arc<service::Service>,
+    cancel_token: &CancellationToken,
+    service: Arc<service::Service>,
 ) -> anyhow::Result<()> {
     bpa.register_service(args.source.service().clone(), service.clone())
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to register as {}: {e}", args.source))?;
+        .map_err(|e| anyhow!("Failed to register as {}: {e}", args.source))?;
 
     for seq_no in 0..args.count.unwrap_or(u32::MAX) {
         service.send(args, seq_no).await?;
 
-        if tokio::time::timeout(args.interval, cancel_token.cancelled())
+        if timeout(args.interval, cancel_token.cancelled())
             .await
             .is_ok()
         {
@@ -113,7 +128,7 @@ async fn exec_inner(
                 format_duration(wait_time)
             );
         }
-        if tokio::time::timeout(wait_time, service.wait_for_responses(cancel_token))
+        if timeout(wait_time, service.wait_for_responses(cancel_token))
             .await
             .is_err()
             && !args.quiet
@@ -122,25 +137,4 @@ async fn exec_inner(
         }
     }
     Ok(())
-}
-
-pub fn exec(args: Command) -> ! {
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("Failed to build tokio runtime: {e}");
-            std::process::exit(ExitCode::Error as i32);
-        }
-    };
-
-    match runtime.block_on(exec_async(&args)) {
-        Ok(exit_code) => std::process::exit(exit_code as i32),
-        Err(e) => {
-            eprintln!("Error: {e}");
-            std::process::exit(ExitCode::Error as i32);
-        }
-    }
 }

@@ -40,6 +40,9 @@ tracing = { version = "0.1", default-features = false }
 tracing-subscriber = "0.3"
 trace-err = "1"
 
+[dev-dependencies]
+tokio = { version = "1", features = ["macros"] }
+
 # --- Linux-specific dependencies ---
 [target.'cfg(target_os = "linux")'.dependencies]
 caps = "0.5"
