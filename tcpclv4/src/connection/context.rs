@@ -403,8 +403,32 @@ pub fn negotiate_segment_mtu(local_mtu: Option<usize>, peer_segment_mru: u64) ->
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
+    use core::num::NonZeroUsize;
+    use std::fs;
+
+    use rcgen::{CertificateParams, KeyPair};
+    use tokio::net::TcpListener;
+
     use super::*;
+    use crate::session::tests::MockSink;
+
+    // A context with builder defaults, keepalives disabled and a recording
+    // sink, shared with the connector tests (T17).
+    pub fn test_context(tls: Option<Arc<Tls>>) -> ConnectionContext {
+        ConnectionContext {
+            contact_timeout: ContactTimeout::new(5).unwrap(),
+            keepalive_interval: KeepaliveInterval::DISABLED,
+            segment_mru: NonZeroU64::new(16384).unwrap(),
+            transfer_mru: NonZeroU64::new(0x4000_0000).unwrap(),
+            node_ids: Vec::new().into(),
+            sink: MockSink::new(false, None),
+            registry: Arc::new(ConnectionRegistry::new(6, NonZeroUsize::new(16).unwrap())),
+            tls,
+            session_cancel_token: tokio_util::sync::CancellationToken::new(),
+            task_cancel_token: hardy_async::CancellationToken::new(),
+        }
+    }
 
     // UT-TCP-03: segment MTU negotiation, including the 32-bit clamp.
     #[test]
@@ -413,5 +437,124 @@ mod tests {
         assert_eq!(negotiate_segment_mtu(None, 16384), 16384);
         assert_eq!(negotiate_segment_mtu(None, u64::MAX), isize::MAX as usize);
         assert_eq!(negotiate_segment_mtu(Some(8192), u64::MAX), 8192);
+    }
+
+    // UT-TCP-02, RFC 9174 Section 4.2: the dialling side offers TLS with any
+    // material, the accepting side only with an identity to serve it.
+    #[test]
+    fn contact_header_flags_are_role_honest() {
+        let context = test_context(None);
+        assert_eq!(context.dialing_contact_header(), *b"dtn!\x04\x00");
+        assert_eq!(context.accepting_contact_header(), *b"dtn!\x04\x00");
+
+        let tls = Arc::new(
+            Tls::builder()
+                .dangerous()
+                .insecure_skip_verify()
+                .build()
+                .unwrap(),
+        );
+        let context = test_context(Some(tls));
+        assert_eq!(context.dialing_contact_header(), *b"dtn!\x04\x01");
+        assert_eq!(context.accepting_contact_header(), *b"dtn!\x04\x00");
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = KeyPair::generate().unwrap();
+        let cert = CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let cert_path = dir.path().join("node.crt");
+        let key_path = dir.path().join("node.key");
+        fs::write(&cert_path, cert.pem()).unwrap();
+        fs::write(&key_path, key.serialize_pem()).unwrap();
+        let tls = Arc::new(
+            Tls::builder()
+                .dangerous()
+                .insecure_skip_verify()
+                .identity(cert_path, key_path)
+                .build()
+                .unwrap(),
+        );
+        let context = test_context(Some(tls));
+        assert_eq!(context.dialing_contact_header(), *b"dtn!\x04\x01");
+        assert_eq!(context.accepting_contact_header(), *b"dtn!\x04\x01");
+    }
+
+    // A connected loopback pair, with the acceptor's view of the client's
+    // address.
+    async fn socket_pair() -> (TcpStream, TcpStream, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, (server, peer_addr)) = tokio::join!(TcpStream::connect(addr), async {
+            listener.accept().await.unwrap()
+        });
+        (client.unwrap(), server, peer_addr)
+    }
+
+    // UT-TCP-02, RFC 9174 Section 4.1: a failed contact header negotiation
+    // drops the connection without a reply.
+    #[tokio::test]
+    async fn passive_rejects_bad_magic_without_a_reply() {
+        let (mut client, server, peer_addr) = socket_pair().await;
+        let contact = tokio::spawn(test_context(None).new_contact(server, peer_addr));
+
+        client.write_all(b"xxx!\x04\x00").await.unwrap();
+        let mut reply = Vec::new();
+        let n = client.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(n, 0, "a bad magic must be dropped without a reply");
+        contact.await.unwrap();
+    }
+
+    // UT-TCP-02, RFC 9174 Section 4.3: the local contact header is sent
+    // before the version is judged, then SESS_TERM with Version Mismatch.
+    #[tokio::test]
+    async fn passive_version_mismatch_terminates() {
+        let (mut client, server, peer_addr) = socket_pair().await;
+        let contact = tokio::spawn(test_context(None).new_contact(server, peer_addr));
+
+        client.write_all(b"dtn!\x05\x00").await.unwrap();
+
+        let mut reply = [0u8; 6];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, *b"dtn!\x04\x00");
+
+        // SESS_TERM: header, flags (not a reply), reason VersionMismatch
+        let mut term = [0u8; 3];
+        client.read_exact(&mut term).await.unwrap();
+        assert_eq!(term, [0x05, 0x00, 0x02]);
+
+        client.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+        contact.await.unwrap();
+    }
+
+    // UT-TCP-02, RFC 9174 Section 4.3: a plaintext peer under required TLS
+    // is terminated with Contact Failure instead of downgraded.
+    #[tokio::test]
+    async fn passive_required_tls_terminates_plaintext_peer() {
+        let (mut client, server, peer_addr) = socket_pair().await;
+        let tls = Arc::new(
+            Tls::builder()
+                .dangerous()
+                .insecure_skip_verify()
+                .required(true)
+                .build()
+                .unwrap(),
+        );
+        let contact = tokio::spawn(test_context(Some(tls)).new_contact(server, peer_addr));
+
+        client.write_all(b"dtn!\x04\x00").await.unwrap();
+
+        let mut reply = [0u8; 6];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, *b"dtn!\x04\x00");
+
+        // SESS_TERM: header, flags (not a reply), reason ContactFailure
+        let mut term = [0u8; 3];
+        client.read_exact(&mut term).await.unwrap();
+        assert_eq!(term, [0x05, 0x00, 0x04]);
+
+        client.write_all(&[0x05, 0x01, 0x04]).await.unwrap();
+        contact.await.unwrap();
     }
 }

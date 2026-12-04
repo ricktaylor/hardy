@@ -390,3 +390,42 @@ impl Connector {
         registered_rx.await.map_err(|_| Error::ShuttingDown)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::connection::context::tests::test_context;
+
+    // UT-TCP-02, RFC 9174 Section 4.3: a TCPCLv3 peer gets the TCPCLv3
+    // SHUTDOWN message [0x45, 0x01] and the dial fails as InvalidProtocol.
+    #[tokio::test]
+    async fn active_v3_peer_gets_tcpclv3_shutdown() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0u8; 6];
+            stream.read_exact(&mut header).await.unwrap();
+            assert_eq!(header, *b"dtn!\x04\x00");
+
+            stream.write_all(b"dtn!\x03\x00").await.unwrap();
+
+            let mut reply = Vec::new();
+            stream.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, [0x45, 0x01]);
+        });
+
+        let connector = Connector {
+            tasks: Arc::new(TaskPool::new()),
+            context: test_context(None),
+        };
+        assert!(matches!(
+            connector.connect(&addr).await,
+            Err(Error::InvalidProtocol)
+        ));
+        server.await.unwrap();
+    }
+}
