@@ -122,24 +122,23 @@ async fn reload(
     priority: u32,
     scheduler: &SchedulerHandle,
 ) -> Result<ReplaceResult, ReloadError> {
-    let contacts = with_resolved_priority(load(path).await?, priority);
+    let mut contacts = load(path).await?;
+    resolve_priorities(&mut contacts, priority);
     scheduler
         .replace_contacts(source, contacts, priority)
         .await
         .ok_or(ReloadError::SchedulerStopped)
 }
 
-/// Resolves each contact's priority against the default as the plan is
-/// loaded, so a contact that names the default and one that leaves it out
-/// compare equal, and an edit from one to the other changes nothing.
-fn with_resolved_priority(contacts: Vec<Contact>, priority: u32) -> Vec<Contact> {
-    contacts
-        .into_iter()
-        .map(|c| Contact {
-            priority: Some(c.priority.unwrap_or(priority)),
-            ..c
-        })
-        .collect()
+/// Gives each contact that names no priority the default.
+///
+/// The scheduler compares contacts by the priority they carry, so without
+/// this a contact that names the default and one that leaves it out differ,
+/// and an edit from one to the other withdraws the contact and adds it again.
+fn resolve_priorities(contacts: &mut [Contact], default_priority: u32) {
+    for contact in contacts {
+        contact.priority.get_or_insert(default_priority);
+    }
 }
 
 #[cfg(test)]

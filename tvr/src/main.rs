@@ -120,11 +120,11 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
 
     server::start(config.grpc_listen, &agent, &tasks).await;
 
-    if let Some(contact_plan) = &config.contact_plan {
-        let source = format!("file:{}", contact_plan.display());
-        load_at_startup(contact_plan, &source, config.priority, &scheduler_handle).await;
+    if let Some(plan) = &config.contact_plan {
+        let source = format!("file:{}", plan.display());
+        load_at_startup(plan, &source, config.priority, &scheduler_handle).await;
         if let Some(watch_mode) = config.watch.into() {
-            let plan = contact_plan.clone();
+            let plan = plan.clone();
             let priority = config.priority;
             let scheduler = scheduler_handle.clone();
             let cancel = tasks.cancel_token().clone();

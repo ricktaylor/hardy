@@ -73,7 +73,7 @@ impl StaticRoutesAgent {
                 let routes = routes.clone();
                 async move {
                     info!("Reloading static routes from '{}'", routes_file.display());
-                    match reload_routes(&routes_file, priority, &*sink, &routes).await {
+                    match reload_routes(&routes_file, priority, sink.as_ref(), &routes).await {
                         Ok(changes) => info!("Static routes loaded: {changes}"),
                         Err(e @ LoadError::NotFound(_)) => error!(
                             "Keeping the installed static routes: {e}. Write an empty file to withdraw them"
@@ -117,7 +117,7 @@ async fn reload_routes(
 ) -> Result<Changes, LoadError> {
     let new_routes = load_routes(routes_file, priority).await?;
 
-    let (to_remove, to_add, len) = {
+    let (to_remove, to_add, unchanged_count) = {
         let routes = routes.lock().unwrap();
         let to_remove: Vec<_> = routes
             .iter()
@@ -134,15 +134,16 @@ async fn reload_routes(
             .into_iter()
             .filter(|r| !routes.iter().any(|r2| r == r2))
             .collect();
-        (to_remove, to_add, routes.len())
+        let unchanged_count = routes.len() - to_remove.len();
+        (to_remove, to_add, unchanged_count)
     };
 
-    let removals = withdraw_routes(sink, &to_remove).await;
-    let additions = install_routes(sink, to_add).await;
+    let removals = remove_routes(sink, to_remove).await;
+    let additions = add_routes(sink, to_add).await;
     let changes = Changes {
         added: additions.len(),
         removed: removals.len(),
-        unchanged: len - to_remove.len(),
+        unchanged: unchanged_count,
     };
 
     let mut routes = routes.lock().unwrap();
@@ -155,14 +156,17 @@ async fn reload_routes(
 ///
 /// A route whose withdrawal fails stays tracked, so the next reload tries it
 /// again.
-async fn withdraw_routes(sink: &dyn RoutingSink, routes: &[StaticRoute]) -> Vec<StaticRoute> {
+async fn remove_routes(sink: &dyn RoutingSink, routes: Vec<StaticRoute>) -> Vec<StaticRoute> {
     let mut removals = Vec::new();
-    for r in routes {
-        match sink.remove_route(&r.pattern, &r.action, r.priority).await {
-            Ok(_) => removals.push(r.clone()),
+    for route in routes {
+        match sink
+            .remove_route(&route.pattern, &route.action, route.priority)
+            .await
+        {
+            Ok(_) => removals.push(route),
             Err(e) => warn!(
                 "Failed to withdraw static route {} => {}: {e}",
-                r.pattern, r.action
+                route.pattern, route.action
             ),
         }
     }
@@ -173,15 +177,18 @@ async fn withdraw_routes(sink: &dyn RoutingSink, routes: &[StaticRoute]) -> Vec<
 ///
 /// A rejected route stays untracked, so each reload tries it and warns again
 /// instead of treating a route the RIB refused as installed.
-async fn install_routes(sink: &dyn RoutingSink, routes: Vec<StaticRoute>) -> Vec<StaticRoute> {
+async fn add_routes(sink: &dyn RoutingSink, routes: Vec<StaticRoute>) -> Vec<StaticRoute> {
     let mut additions = Vec::new();
-    for r in routes {
+    for route in routes {
         match sink
-            .add_route(r.pattern.clone(), r.action.clone(), r.priority)
+            .add_route(route.pattern.clone(), route.action.clone(), route.priority)
             .await
         {
-            Ok(_) => additions.push(r),
-            Err(e) => warn!("Rejected static route {} => {}: {e}", r.pattern, r.action),
+            Ok(_) => additions.push(route),
+            Err(e) => warn!(
+                "Rejected static route {} => {}: {e}",
+                route.pattern, route.action
+            ),
         }
     }
     additions
@@ -198,7 +205,14 @@ impl RoutingAgent for StaticRoutesAgent {
             self.routes_file.display()
         );
 
-        match reload_routes(&self.routes_file, self.priority, &**sink, &self.routes).await {
+        match reload_routes(
+            &self.routes_file,
+            self.priority,
+            sink.as_ref(),
+            &self.routes,
+        )
+        .await
+        {
             Ok(changes) => info!("Static routes loaded: {changes}"),
             Err(e @ LoadError::NotFound(_)) => warn!("No static routes installed: {e}"),
             Err(e) => error!("No static routes installed: {e}"),
