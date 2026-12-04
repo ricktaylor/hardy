@@ -245,9 +245,9 @@ the scheduler through the same interface as gRPC sessions, using
 |----|-------------|-----------|-----------|
 | 6.1 | Specify start of contact period | Yes | `start` field or cron expression |
 | 6.2 | Specify duration of contact period | Yes | `end` field or `duration` with cron |
-| 6.2a | Specify expected periodicity | Yes | Cron expression |
 | 6.3 | Specify expected bandwidth | Partial | `bandwidth` field parsed; not enforced (PeerLinkInfo pending) |
-| 6.4 | Updatable without restart | Yes | File hot-reload + TVR gRPC service |
+| 6.4 | Specify expected periodicity | Yes | Cron expression |
+| 6.6 | Updatable without restart | Yes | File hot-reload + TVR gRPC service |
 
 ### TVR Schedule YANG alignment
 
