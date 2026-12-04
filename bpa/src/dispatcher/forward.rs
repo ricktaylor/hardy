@@ -7,7 +7,7 @@ use super::{
     output::{LoadedBundle, pull_headers},
     *,
 };
-use crate::rebuilt_headers::RebuiltHeaders;
+use crate::{keys::derive_keys, rebuilt_headers::RebuiltHeaders};
 
 impl Dispatcher {
     #[cfg_attr(feature = "instrument", instrument(skip(self,cla,bundle),fields(bundle.id = %bundle.id())))]
@@ -31,10 +31,10 @@ impl Dispatcher {
 
         // Open the stored bundle, now we know we need it, and hold it until
         // its headers are resident: the payload streams on to the CLA.
-        let Some((mut bundle, stream)) = self.load_stream_or_drop(bundle).await else {
+        let Some((mut bundle, stream)) = self.load_or_drop(bundle).await else {
             return;
         };
-        let loaded = pull_headers(&bundle.bpv7, stream).await;
+        let loaded = pull_headers(&bundle.bpv7, stream, 0).await;
 
         // Snapshot the routing table before the claim: the parks below
         // re-check it to close the park-vs-poll window (see park_bundle).
@@ -236,7 +236,7 @@ impl Dispatcher {
         let keys = self
             .filters
             .has_egress_rewriters()
-            .then(|| filter::output_keys(&bundle.bpv7, resident, &*self.key_provider));
+            .then(|| derive_keys(&bundle.bpv7, resident, &*self.key_provider));
         let no_keys = KeySet::EMPTY;
         let keys = keys.as_deref().unwrap_or(&no_keys);
         let mut editor = Editor::new(&bundle.bpv7, resident);
@@ -244,7 +244,7 @@ impl Dispatcher {
         // Nothing at Egress drops a bundle, and the edits are in-memory only,
         // so a re-route runs the Egress chain again with fresh context.
         self.filters
-            .run_egress(&mut editor, &bundle.metadata, next_hop, keys);
+            .rewrite_egress(&mut editor, &bundle.metadata, next_hop, keys);
 
         // The per-hop writes follow the Rewriters, so they supersede any
         // Rewriter edit to the blocks they write.
@@ -491,12 +491,12 @@ mod tests {
         }
     }
 
-    /// `forward_bundle` never commences a transfer for an expired bundle:
-    /// the pre-claim expiry checkpoint resolves it as `LifetimeExpired`
-    /// before the CLA sees an offer. Driven as a direct call because this
-    /// is exactly the egress fast path's shape — a bundle that expired
-    /// while queued arrives here from the in-memory buffer, bypassing the
-    /// storage poller's expiry filter.
+    // `forward_bundle` never commences a transfer for an expired bundle:
+    // the pre-claim expiry checkpoint resolves it as `LifetimeExpired`
+    // before the CLA sees an offer. Driven as a direct call because this
+    // is exactly the egress fast path's shape — a bundle that expired
+    // while queued arrives here from the in-memory buffer, bypassing the
+    // storage poller's expiry filter.
     #[tokio::test]
     async fn expired_queued_bundle_is_never_offered() {
         let metadata_store = Arc::new(MetadataMemStorage::new(None));

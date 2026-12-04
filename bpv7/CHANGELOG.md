@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- `editor::Editor::is_modified()`: whether the editor holds any staged edit, so a caller asks the editor whether to rebuild rather than thread a flag beside it.
 - `bundle::Bundle::primary_has_integrity` and `editor::Editor::primary_has_integrity`: whether the primary block carries a CRC or a BIB that targets it or may (RFC 9171 §4.3.1), the editor's judged on the primary and coverage as its staged edits leave them.
 - `bpsec::DecryptingReader`: a `reader::Reader` that decrypts BCB-covered blocks on demand and memoises each block's outcome — plaintext, no-key, or decrypt-failure — for the reader's lifetime, so a chain of consumers sharing one reader through the trait costs one decrypt attempt per covered block (the give doors re-run a cached failure to report its exact cause). The trait impl lends (cache borrows, zeroized when the reader drops); the inherent `block_data()` gives (owned plaintext, typed errors carrying the diagnostic cause, and `Ok(None)` for non-resident extents), preserving the free `bpsec::block_data` contract; `into_block_data()` is its consuming form, which moves a covered block's plaintext out instead of cloning it, for callers that read one block and drop the reader.
 - `block::BibCoverage` is `Copy`.

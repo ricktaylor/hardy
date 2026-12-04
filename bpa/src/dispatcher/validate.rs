@@ -7,7 +7,7 @@
 //! incremental [`bib::Verifier`] per deferred payload BIB. An input
 //! door — CLA ingress, or the raw originate door — marries those to the
 //! arrival's segment stream through a [`ValidatingReceiver`], then drains it
-//! through `Store::save_stream`: the validation is invisible downstream,
+//! through `Store::save`: the validation is invisible downstream,
 //! surfacing only as a pull that fails when the bytes are bad. Every verdict
 //! settles before the bundle's `Final` is yielded — the payload's tags and
 //! BIBs included — so the store never commits a bundle the decorator
@@ -26,7 +26,6 @@ use hardy_bpv7::{
     status_report::ReasonCode,
 };
 use thiserror::Error;
-
 use trace_err::*;
 
 use crate::{
@@ -194,11 +193,9 @@ impl Rewrite {
 // block-type-specific data prefix passes the decrypt stage into the Verify
 // stage, before the segment flows onward —
 // one receiver carries the whole bundle, ready to drive
-// `Store::save_stream`. The validation is invisible downstream, surfacing
-// only as a pull that fails when the bytes are bad: the payload's stages
-// settle as the stream's `Final` is absorbed, so a tag or BIB that fails
-// there fails that pull and the store, seeing no `Final`, commits nothing.
-// The categorised verdict is read from `finish` once the drain returns.
+// `Store::save`. The validation surfaces only as a failed pull: the
+// payload's stages settle as the `Final` is absorbed, so a failing tag or BIB
+// fails that pull and the store, seeing no `Final`, commits nothing.
 pub struct ValidatingReceiver<'a> {
     inner: &'a mut dyn Receiver<Segment>,
     // The resident prefix, yielded as the first segment so one receiver
@@ -373,7 +370,8 @@ impl<'a> ValidatingReceiver<'a> {
         };
         let before = tail.body_remaining();
         tail.push(bytes).map_err(ValidationFailure::Invalid)?;
-        let body_len = (before - tail.body_remaining()) as usize;
+        let body_len = usize::try_from(before - tail.body_remaining())
+            .trace_expect("the body taken from a run is at most the run's length");
         if body_len > 0 {
             self.verify.update(self.decrypt.update(&bytes[..body_len]));
         }
@@ -388,7 +386,8 @@ impl<'a> ValidatingReceiver<'a> {
         };
         let before = tail.body_remaining();
         tail.push(bytes).map_err(ValidationFailure::Invalid)?;
-        let body_len = (before - tail.body_remaining()) as usize;
+        let body_len = usize::try_from(before - tail.body_remaining())
+            .trace_expect("the body taken from a run is at most the run's length");
         if body_len > 0 {
             self.hand_on(bytes.slice(..body_len));
         }
@@ -489,22 +488,25 @@ impl ValidatingReceiver<'_> {
 
 #[cfg(all(test, feature = "rfc9173"))]
 mod tests {
+    use hardy_async::channel::bounded;
     use hardy_bpv7::{
         bpsec::{
             key::{Key, KeyAlgorithm, Operation, Type},
             signer::{Context, Signer},
         },
         builder::Builder,
-        crc,
+        crc::{self, CrcType},
         creation_timestamp::CreationTimestamp,
         editor::{Chunk, Editor},
-        parse::{self, BundleParser, ParserProgress},
+        parse::{BundleParser, ParserProgress, parse},
     };
     use rand::{TryRng, rngs::SysRng};
 
     use super::*;
-    use crate::bundle::arrival;
-    use crate::keys::tests::Keys;
+    use crate::{
+        bundle::arrival::{Pass, parse_headers},
+        keys::tests::Keys,
+    };
 
     const PAYLOAD: usize = 50_000;
     const CHUNK: usize = 1000;
@@ -535,18 +537,18 @@ mod tests {
         let Some(key) = key else {
             return base;
         };
-        let parsed = parse::parse(base).expect("parse the built bundle");
+        let parsed = parse(base).expect("the built bundle parses");
         let mut editor = Editor::new(&parsed.bundle, &parsed.data);
         editor
             .update_block(1)
-            .expect("edit the payload block")
-            .with_crc_type(crc::CrcType::None)
+            .expect("the payload block is editable")
+            .with_crc_type(CrcType::None)
             .rebuild();
         let crc_free = editor
             .rebuild()
             .map(|chunks| Chunk::flatten(chunks, &parsed.data))
-            .expect("rebuild the bundle without the payload's CRC");
-        let parsed = parse::parse(Bytes::from(crc_free)).expect("parse the CRC-free bundle");
+            .expect("the bundle rebuilds without the payload's CRC");
+        let parsed = parse(Bytes::from(crc_free)).expect("the CRC-free bundle parses");
         let mut signer = Signer::new(&parsed.bundle, &parsed.data);
         signer
             .sign_block(
@@ -555,8 +557,8 @@ mod tests {
                 "ipn:2.1".parse().unwrap(),
                 key,
             )
-            .expect("sign block 1");
-        Bytes::from(signer.rebuild().expect("rebuild signed bundle"))
+            .expect("block 1 signs");
+        Bytes::from(signer.rebuild().expect("the signed bundle rebuilds"))
     }
 
     // Drive the structural parser to `Partial` in CLA-sized chunks, handing
@@ -623,7 +625,7 @@ mod tests {
 
     // The payload's data range, from a parse of the whole bundle.
     fn payload_range(full: &Bytes) -> Range<u64> {
-        parse::parse(full.clone())
+        parse(full.clone())
             .expect("the bundle parses")
             .bundle
             .blocks[&1]
@@ -1032,11 +1034,10 @@ mod tests {
     ) -> (Vec<(u64, bib::Verifier)>, Bytes, PayloadTail, Range<u64>) {
         let keys = Keys(vec![key.clone()]);
         let mut rx = segment_stream(full).await;
-        let (hv, tail) =
-            arrival::parse_headers(&mut rx, arrival::Pass::Receiver, 1 << 20, peek, &keys)
-                .await
-                .map_err(|_| ())
-                .expect("header pass verifies (payload deferred)");
+        let (hv, tail) = parse_headers(&mut rx, Pass::Receiver, 1 << 20, peek, &keys)
+            .await
+            .map_err(|_| ())
+            .expect("the header pass verifies, deferring the payload");
         let tail = tail.expect("a payload segmented past its header takes the Partial route");
         assert!(
             !hv.deferred_verifiers.is_empty(),
@@ -1057,7 +1058,7 @@ mod tests {
     async fn a_body_resident_at_the_header_pass_defers_no_bib() {
         let key = sign_key();
         let full = oversized_bundle(Some(&key));
-        let payload = parse::parse(full.clone()).unwrap().bundle.blocks[&1].payload_range();
+        let payload = parse(full.clone()).unwrap().bundle.blocks[&1].payload_range();
         let body_end = payload.end as usize;
         assert_eq!(body_end, full.len() - 1, "the trailer is the outer break");
 
@@ -1069,11 +1070,10 @@ mod tests {
             .await
             .expect("channel open");
         let keys = Keys(vec![key]);
-        let (hv, tail) =
-            arrival::parse_headers(&mut rx, arrival::Pass::Receiver, 1 << 20, 0, &keys)
-                .await
-                .map_err(|_| ())
-                .expect("the header pass verifies the resident payload");
+        let (hv, tail) = parse_headers(&mut rx, Pass::Receiver, 1 << 20, 0, &keys)
+            .await
+            .map_err(|_| ())
+            .expect("the header pass verifies the resident payload");
         let tail = tail.expect("the outer break is still to come");
         assert!(
             hv.deferred_verifiers.is_empty(),
@@ -1186,10 +1186,7 @@ mod tests {
     async fn a_tamper_inside_the_peek_fails_the_deferred_bib() {
         let key = sign_key();
         let mut tampered = oversized_bundle(Some(&key)).to_vec();
-        let payload_start = parse::parse(Bytes::from(tampered.clone()))
-            .unwrap()
-            .bundle
-            .blocks[&1]
+        let payload_start = parse(Bytes::from(tampered.clone())).unwrap().bundle.blocks[&1]
             .payload_range()
             .start as usize;
         tampered[payload_start + 1500] ^= 0xFF;
@@ -1237,7 +1234,7 @@ mod tests {
         // pass's prefix: what remains for the deferred BIB to check.
         let mut whole = full.to_vec();
         whole[headers.len() + 5] ^= 0xFF;
-        let (tx, mut rx) = hardy_async::channel::bounded::<Segment>(1);
+        let (tx, mut rx) = bounded::<Segment>(1);
         drop(tx);
         let mut tr = ValidatingReceiver::new(
             &mut rx,
