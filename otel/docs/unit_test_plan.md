@@ -46,7 +46,6 @@ The metrics bridge tests (§3.1 onwards) are located in `otel/src/metrics_otel.r
 | **Numeric forms** | `numeric_forms_parse` | parse `1`..`5` | `ERROR`..`TRACE` |
 | **Unknown input refused** | `unknown_names_are_refused` | parse `banana`, `""`, `0`, `6`, `warning` | `ParseLogLevelError` naming the input |
 | **Display** | `display_writes_the_lowercase_name` | `to_string()` | The lowercase name |
-| **Deserialize** (`serde`) | `deserializes_from_a_name` | `"debug"` | `Level::DEBUG` |
 | **Serialize round trip** (`serde`) | `serializes_the_lowercase_name_and_parses_back` | serialize then parse each level | The lowercase name; the same level back |
 | **Deserialize refused** (`serde`) | `an_unknown_name_is_refused` | `"banana"` | The `ParseLogLevelError` message |
 
@@ -125,6 +124,6 @@ The metrics bridge tests (§3.1 onwards) are located in `otel/src/metrics_otel.r
 
 * **Command:** `cargo test -p hardy-otel --all-features`, and `cargo test -p hardy-otel` for the `LogLevel` tests without `serde`.
 
-* **Pass Criteria:** All 36 tests listed above must return `ok` under `--all-features`.
+* **Pass Criteria:** All 35 tests listed above must return `ok` under `--all-features`.
 
 * **Coverage Target:** 100% line coverage for `src/metrics_otel.rs` (all `GaugeFn`, `CounterFn`, `HistogramFn` trait methods and `Recorder` registration methods exercised).

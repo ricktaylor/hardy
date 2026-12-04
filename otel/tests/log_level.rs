@@ -55,12 +55,6 @@ mod serde {
     use super::*;
 
     #[test]
-    fn deserializes_from_a_name() {
-        let level: LogLevel = from_value(Value::from("debug")).unwrap();
-        assert_eq!(level.get(), Level::DEBUG);
-    }
-
-    #[test]
     fn serializes_the_lowercase_name_and_parses_back() {
         for (level, name) in LEVELS {
             let value = to_value(LogLevel::new(level)).unwrap();
