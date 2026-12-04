@@ -62,6 +62,7 @@ The rule text lives only in its guide; this is an index.
 - **C61** MUST NOT name a type with a noise word; name it for what it is or what it adds
 - **C62** MUST NOT name a function with a vague verb; name it for its effect or its result
 - **C64** MUST NOT name a variable for its type or with a vague word; name it for its meaning
+- **C73** MUST name a binding with the noun it holds, never with a bare adjective or participle
 - **C65** MUST NOT prefix a field or a variant with the name of its enclosing type
 - **C67** MUST NOT rename a Rust concept; call it, and what happens to it, what the Reference and the Book call it
 - **C22** MUST set an item's visibility at its own definition, never indirectly through re-exports

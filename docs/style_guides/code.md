@@ -136,6 +136,16 @@ A value whose kind Rust or a dependency already names takes that name, never a p
 
 **Check.** `git ls-files '*.rs' | xargs grep -nE '\blet (mut )?([a-z_]+_(vec|str|string|arr|opt|flag|fut|future|guard)|tmp|temp|my_[a-z]+)\b'` prints nothing for the files you changed.
 
+### C73 MUST name a binding for what the value is, never for the operation that produced it or the role it plays
+
+Project rule, refining C64. `parsed`, `decoded`, `forwarded`, `written` name a value by its provenance, the verb that made it, and `watched`, `verified`, `claimed` by its role in the scenario; both leave the thing itself unnamed, and the reader supplies it. Rust has a place for each of those facts already: provenance is the call on the right of the `=` and the shadowing that keeps the noun as the value changes form (`let guess: u32 = guess.trim().parse()`, Book ch. 2), the type names what it is (`let parsed: Parsed`), and the role is the parameter the value is passed to. So the binding is the noun, as std's own bindings are (`path`, `buf`, `src`, `dst`, `len`): `let bundle = parse(bytes)?`, `let path = PathBuf::from(…)` beside `let sibling = …`. A qualifier is a noun that tells two values of one kind apart (`src`/`dst`, `inner`/`outer`), not the verb that made one of them. The assertion pair `expected` and `actual` stays, as std's docs write it.
+
+**Do.** `let path = PathBuf::from("/tmp/watched/config.toml");`, `let bundle = parse(bytes)?;`, `let (mut bundle, mut buffer) = (…)` where a later `bundle` shadows the first
+
+**Don't.** `let watched = PathBuf::from(…);`, `let decoded = parse(bytes)?;`, `let forwarded = cla.take();`, a parameter `watch_file: &Path` for a `path`
+
+**Check.** `git diff --name-only HEAD -- '*.rs' | xargs -r grep -nE '\blet (mut )?[a-z_]*[a-z](ed|en)\s*(:|=)' | grep -vE '\b(expected)\b'` prints only shadowings and type-named values for the files you changed.
+
 ### C65 MUST NOT prefix a field or a variant with the name of its enclosing type
 
 The type's name is already in the path: `entry.path`, not `entry.entry_path`; `Ordering::Less`, not `Ordering::OrderingLess`. `std`'s practice: none of its 438 struct fields repeats the struct's name, and its boolean fields are states or adjectives (`poisoned`, `mutable`, `signed`), with the `is_` form kept for the predicate method. Clippy's `enum_variant_names` and `struct_field_names` check this only on private items. An RFC or JWK term that repeats the type's name keeps its spelling (`block_type`, `key_type`; C13).
