@@ -12,17 +12,29 @@ on:
       - ".github/workflows/oci-images.yml"
       - "proto/**"
 
-env:
-  REGISTRY: ghcr.io
+# A newer push to a ref supersedes the images an older push would publish,
+# and two runs that export to one cache ref discard each other's layers.
+concurrency:
+  group: images-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-and-push-image:
-    runs-on: ubuntu-latest
+  # Each platform builds on a runner of its own architecture and pushes its
+  # image by digest. Emulating arm64 on an amd64 runner runs rustc under
+  # QEMU, which is several times slower than a native build.
+  build:
+    runs-on: ${{ matrix.runner }}
+    # Generous regression bound: a cold native build of the largest image
+    # takes about twenty minutes, an emulated one over eighty.
+    timeout-minutes: 60
     permissions:
+      contents: read
       packages: write
 
     strategy:
       matrix:
+        image: [hardy-bpa-server, hardy-tcpclv4-server, hardy-tvr, hardy-tools]
+        platform: [linux/amd64, linux/arm64]
         include:
           - image: hardy-bpa-server
             dockerfile: ./bpa-server/Dockerfile
@@ -36,6 +48,15 @@ jobs:
           - image: hardy-tools
             dockerfile: ./tools/Dockerfile
             build-args: ""
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}/${{ matrix.image }}
 
     steps:
       - uses: actions/checkout@v7
@@ -43,7 +64,7 @@ jobs:
       - name: Login to the Container registry
         uses: docker/login-action@v4
         with:
-          registry: ${{ env.REGISTRY }}
+          registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
@@ -54,23 +75,94 @@ jobs:
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.image }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha
-            type=raw,value=latest
+          images: ${{ env.IMAGE }}
 
-      - name: Build and push with cache
+      - name: Build and push by digest
+        id: build
         uses: docker/build-push-action@v7
         with:
           context: "."
           file: ${{ matrix.dockerfile }}
           target: runtime
           build-args: ${{ matrix.build-args }}
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.image }}:buildcache
-          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.image }}:buildcache,mode=max
-          platforms: linux/amd64,linux/arm64
+          tags: ${{ env.IMAGE }}
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.arch }}
+          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.arch }},mode=max
+
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.image }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Combine the per-platform images into one manifest list per image under
+  # the image's tags.
+  manifest:
+    runs-on: ubuntu-latest
+    needs: build
+    permissions:
+      packages: write
+
+    strategy:
+      matrix:
+        image: [hardy-bpa-server, hardy-tcpclv4-server, hardy-tvr, hardy-tools]
+
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}/${{ matrix.image }}
+
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-${{ matrix.image }}-*
+          merge-multiple: true
+
+      - name: Login to the Container registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@v6
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: index
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+            type=raw,value=latest
+
+      - name: Create and push the manifest list
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          mapfile -t tags < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          mapfile -t annotations < <(jq -r '.annotations[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          digests=(*)
+          docker buildx imagetools create \
+            "${tags[@]/#/--tag=}" \
+            "${annotations[@]/#/--annotation=}" \
+            "${digests[@]/#/$IMAGE@sha256:}"
+
+      - name: Inspect the manifest list
+        run: docker buildx imagetools inspect "$IMAGE:${{ steps.meta.outputs.version }}"
