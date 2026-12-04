@@ -973,23 +973,24 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use core::mem::take;
+pub mod tests {
     use std::sync::Mutex;
 
-    use futures::stream::{empty, unfold};
+    use futures::stream::{self, empty};
     use hardy_bpa::{
         async_trait,
         cla::{self, Segment},
         stream::{Receiver, concat_stream},
     };
     use hardy_bpv7::bundle::Id;
-    use tokio::time::sleep;
+    use tokio::time::{Instant, sleep};
 
     use super::*;
     use crate::writer::WriteCommand;
 
-    struct MockSink {
+    // A recording `hardy_bpa::cla::Sink`, shared with the connection tests
+    // (T17): `dispatch` optionally delays, fails, or refuses.
+    pub struct MockSink {
         fail: bool,
         refuse: bool,
         delay: Option<Duration>,
@@ -997,7 +998,7 @@ mod tests {
     }
 
     impl MockSink {
-        fn new(fail: bool, delay: Option<Duration>) -> Arc<Self> {
+        pub fn new(fail: bool, delay: Option<Duration>) -> Arc<Self> {
             Arc::new(Self {
                 fail,
                 refuse: false,
@@ -1059,23 +1060,86 @@ mod tests {
         }
     }
 
-    // Later transfers' expectations stay intact: stale ones would
-    // desynchronise the acknowledgment matcher and tear the session down.
-    #[tokio::test]
-    async fn refuse_clears_all_expectations_for_refused_transfer() {
-        let (writer_tx, _writer_rx) = mpsc::channel(16);
+    // A session with keepalives disabled over a recording sink. The outbound
+    // bundle channel is owned and closed by the helper: these tests drive the
+    // receive side directly and never pull from the sink.
+    fn test_session<R>(
+        reader: R,
+        writer_tx: mpsc::Sender<WriteCommand<codec::Error>>,
+        segment_mtu: usize,
+        transfer_mru: usize,
+    ) -> (Session<R>, mpsc::Receiver<Ingest>)
+    where
+        R: Stream<Item = Result<Message, codec::Error>> + Unpin,
+    {
         let (_sink_tx, from_sink) = mpsc::channel(1);
-        let (mut session, _ingest_rx) = Session::new(
-            empty::<Result<Message, codec::Error>>(),
+        Session::new(
+            reader,
             WriterHandle::new(writer_tx),
             MockSink::new(false, None),
             None,
             None,
             None,
-            1024,
-            1 << 20,
+            segment_mtu,
+            transfer_mru,
             from_sink,
             CancellationToken::new(),
+        )
+    }
+
+    // A stand-in writer task that reports every `Send` as written and
+    // exposes the messages it received.
+    fn stub_writer() -> (
+        mpsc::Sender<WriteCommand<codec::Error>>,
+        mpsc::UnboundedReceiver<Message>,
+    ) {
+        let (writer_tx, mut writer_rx) = mpsc::channel(16);
+        let (msg_tx, msg_rx) = mpsc::unbounded_channel();
+        spawn(async move {
+            while let Some(cmd) = writer_rx.recv().await {
+                match cmd {
+                    WriteCommand::Send { msg, result } => {
+                        _ = msg_tx.send(msg);
+                        _ = result.send(Ok(()));
+                    }
+                    WriteCommand::Feed { msg } => {
+                        _ = msg_tx.send(msg);
+                    }
+                    WriteCommand::Close => break,
+                }
+            }
+        });
+        (writer_tx, msg_rx)
+    }
+
+    fn seg(
+        transfer_id: u64,
+        start: bool,
+        end: bool,
+        data: &'static [u8],
+    ) -> TransferSegmentMessage {
+        TransferSegmentMessage {
+            message_flags: TransferSegmentMessageFlags {
+                start,
+                end,
+                reserved: 0,
+            },
+            transfer_id,
+            transfer_extensions: vec![],
+            data: Bytes::from_static(data),
+        }
+    }
+
+    // Later transfers' expectations stay intact: stale ones would
+    // desynchronise the acknowledgment matcher and tear the session down.
+    #[tokio::test]
+    async fn refuse_clears_all_expectations_for_refused_transfer() {
+        let (writer_tx, _writer_rx) = mpsc::channel(16);
+        let (mut session, _ingest_rx) = test_session(
+            empty::<Result<Message, codec::Error>>(),
+            writer_tx,
+            1024,
+            1 << 20,
         );
 
         for (transfer_id, end) in [(7, false), (7, true), (8, false)] {
@@ -1178,13 +1242,15 @@ mod tests {
         );
     }
 
-    // The session observes the closed ingest queue as a send error.
+    // The session observes the closed ingest queue as a send error, and the
+    // cancelled token tears it down without waiting on a quiet peer.
     #[tokio::test]
     async fn ingest_stops_unacknowledged_on_dispatch_failure() {
         let (writer_tx, mut writer_rx) = mpsc::channel(16);
         let writer = WriterHandle::<codec::Error>::new(writer_tx);
         let sink = MockSink::new(true, None);
         let permits = Arc::new(Semaphore::new(INGEST_MAX_PENDING_DISPATCH));
+        let cancel_token = CancellationToken::new();
 
         let (tx, rx) = mpsc::channel(INGEST_QUEUE_DEPTH);
         let task = spawn(run_ingest(
@@ -1193,7 +1259,7 @@ mod tests {
             None,
             None,
             writer,
-            CancellationToken::new(),
+            cancel_token.clone(),
         ));
 
         tx.send(Ingest::Dispatch {
@@ -1206,9 +1272,35 @@ mod tests {
 
         task.await.unwrap();
 
+        assert!(cancel_token.is_cancelled());
+
         assert!(tx.send(Ingest::Ack(ack(1, true, false, 1))).await.is_err());
 
         assert!(writer_rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn ingest_stops_and_cancels_on_writer_close() {
+        let (writer_tx, writer_rx) = mpsc::channel(16);
+        drop(writer_rx);
+        let writer = WriterHandle::<codec::Error>::new(writer_tx);
+        let cancel_token = CancellationToken::new();
+
+        let (tx, rx) = mpsc::channel(INGEST_QUEUE_DEPTH);
+        let task = spawn(run_ingest(
+            rx,
+            MockSink::new(false, None),
+            None,
+            None,
+            writer,
+            cancel_token.clone(),
+        ));
+
+        tx.send(Ingest::Ack(ack(0, true, false, 1))).await.unwrap();
+        task.await.unwrap();
+
+        assert!(cancel_token.is_cancelled());
+        assert!(tx.send(Ingest::Ack(ack(1, false, true, 2))).await.is_err());
     }
 
     // Refusing per bundle without tearing the session down is what ends the
@@ -1306,18 +1398,11 @@ mod tests {
     async fn reject_msg_reports_writer_closed() {
         let (writer_tx, writer_rx) = mpsc::channel(16);
         drop(writer_rx);
-        let (_sink_tx, from_sink) = mpsc::channel(1);
-        let (mut session, _ingest_rx) = Session::new(
+        let (mut session, _ingest_rx) = test_session(
             empty::<Result<Message, codec::Error>>(),
-            WriterHandle::new(writer_tx),
-            MockSink::new(false, None),
-            None,
-            None,
-            None,
+            writer_tx,
             1024,
             1 << 20,
-            from_sink,
-            CancellationToken::new(),
         );
 
         assert!(matches!(
@@ -1341,19 +1426,19 @@ mod tests {
         ack_reserved: u8,
     ) -> Vec<(usize, bool, bool)> {
         let (writer_tx, mut writer_rx) = mpsc::channel(16);
-        let (ack_tx, ack_rx) = mpsc::channel::<Message>(16);
-        let segments = Arc::new(Mutex::new(Vec::new()));
+        let (ack_tx, mut ack_rx) = mpsc::channel::<Message>(16);
 
-        let pump_segments = segments.clone();
+        // The pump owns the segment log and returns it when it joins.
         let pump = spawn(async move {
             let mut cumulative = 0u64;
+            let mut segments = Vec::new();
             while let Some(cmd) = writer_rx.recv().await {
                 match cmd {
                     WriteCommand::Feed {
                         msg: Message::TransferSegment(seg),
                     } => {
                         cumulative += seg.data.len() as u64;
-                        pump_segments.lock().unwrap().push((
+                        segments.push((
                             seg.data.len(),
                             seg.message_flags.start,
                             seg.message_flags.end,
@@ -1376,26 +1461,14 @@ mod tests {
                     _ => {}
                 }
             }
+            segments
         });
 
-        let reader = Box::pin(unfold(ack_rx, |mut rx| async move {
-            rx.recv().await.map(|m| (Ok(m), rx))
-        }));
+        let reader = stream::poll_fn(move |cx| ack_rx.poll_recv(cx)).map(Ok);
 
-        let (_sink_tx, from_sink) = mpsc::channel(1);
-        let (mut session, _ingest_rx) = Session::new(
-            reader,
-            WriterHandle::new(writer_tx),
-            MockSink::new(false, None),
-            None,
-            None,
-            None,
-            mtu,
-            1 << 20,
-            from_sink,
-            CancellationToken::new(),
-        );
+        let (mut session, _ingest_rx) = test_session(reader, writer_tx, mtu, 1 << 20);
 
+        // The timeout only bounds a regression; the pump acknowledges at once.
         let refused = timeout(
             Duration::from_secs(5),
             session.send_once(Bytes::from(vec![0u8; bundle_len])),
@@ -1410,8 +1483,7 @@ mod tests {
         );
 
         drop(session);
-        _ = pump.await;
-        take(&mut *segments.lock().unwrap())
+        pump.await.unwrap()
     }
 
     // A bundle at or under the MTU ships as one START+END segment.
@@ -1454,5 +1526,169 @@ mod tests {
     async fn send_once_ignores_reserved_bits_in_acks() {
         let segments = run_send_once(250, 100, 0xFC).await;
         assert_eq!(segments.len(), 3);
+    }
+
+    // RFC 9174 Section 5.2.4: the transfer past the MRU is refused with
+    // NotAcceptable and its remaining segments are swallowed, not rejected
+    // one by one.
+    #[tokio::test]
+    async fn on_transfer_refuses_over_mru_and_swallows_remainder() {
+        let (writer_tx, mut written) = stub_writer();
+        let (mut session, mut ingest_rx) =
+            test_session(empty::<Result<Message, codec::Error>>(), writer_tx, 1024, 8);
+
+        session
+            .on_transfer(seg(7, true, false, b"123456"))
+            .await
+            .unwrap();
+        let Ok(Ingest::Ack(ack)) = ingest_rx.try_recv() else {
+            panic!("the first segment must be acknowledged")
+        };
+        assert_eq!(ack.acknowledged_length, 6);
+
+        session
+            .on_transfer(seg(7, false, false, b"789"))
+            .await
+            .unwrap();
+        let Ok(Message::TransferRefuse(refuse)) = written.try_recv() else {
+            panic!("the over-MRU segment must be refused")
+        };
+        assert_eq!(refuse.transfer_id, 7);
+        assert_eq!(refuse.reason_code, TransferRefuseReasonCode::NotAcceptable);
+        assert_eq!(session.refusing, Some(7));
+        assert!(session.ingress_bundle.is_none());
+
+        session
+            .on_transfer(seg(7, false, false, b"abc"))
+            .await
+            .unwrap();
+        assert!(written.try_recv().is_err());
+        assert!(ingest_rx.try_recv().is_err());
+
+        session.on_transfer(seg(7, false, true, b"")).await.unwrap();
+        assert!(session.refusing.is_none());
+        assert!(written.try_recv().is_err());
+        assert!(ingest_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn on_transfer_accepts_exactly_mru_sized_transfer() {
+        let (writer_tx, mut written) = stub_writer();
+        let (mut session, mut ingest_rx) =
+            test_session(empty::<Result<Message, codec::Error>>(), writer_tx, 1024, 8);
+
+        session
+            .on_transfer(seg(1, true, true, b"12345678"))
+            .await
+            .unwrap();
+        let Ok(Ingest::Dispatch { bundle, ack, .. }) = ingest_rx.try_recv() else {
+            panic!("an exactly-MRU transfer must dispatch")
+        };
+        assert_eq!(bundle.as_ref(), b"12345678".as_slice());
+        assert_eq!(ack.acknowledged_length, 8);
+        assert!(ack.message_flags.end);
+        assert!(written.try_recv().is_err());
+    }
+
+    // Appending the second transfer to the first would dispatch a
+    // cross-transfer amalgam to the BPA.
+    #[tokio::test]
+    async fn on_transfer_second_start_drops_reassembly() {
+        let (writer_tx, mut written) = stub_writer();
+        let (mut session, mut ingest_rx) = test_session(
+            empty::<Result<Message, codec::Error>>(),
+            writer_tx,
+            1024,
+            1 << 20,
+        );
+
+        session
+            .on_transfer(seg(1, true, false, b"abc"))
+            .await
+            .unwrap();
+        assert!(matches!(ingest_rx.try_recv(), Ok(Ingest::Ack(_))));
+
+        session
+            .on_transfer(seg(2, true, false, b"def"))
+            .await
+            .unwrap();
+        let Ok(Message::Reject(reject)) = written.try_recv() else {
+            panic!("the out-of-order START must be rejected")
+        };
+        assert_eq!(reject.reason_code, MessageRejectionReasonCode::Unexpected);
+        assert_eq!(reject.rejected_message, MessageType::XFER_SEGMENT as u8);
+        assert!(session.ingress_bundle.is_none());
+        assert_eq!(session.refusing, Some(2));
+
+        session
+            .on_transfer(seg(2, false, true, b"ghi"))
+            .await
+            .unwrap();
+        assert!(session.refusing.is_none());
+        assert!(written.try_recv().is_err());
+        assert!(ingest_rx.try_recv().is_err());
+    }
+
+    // A retransmission reusing the refused transfer id must be reassembled,
+    // not swallowed.
+    #[tokio::test]
+    async fn on_transfer_new_start_clears_refusal_of_same_id() {
+        let (writer_tx, mut written) = stub_writer();
+        let (mut session, mut ingest_rx) =
+            test_session(empty::<Result<Message, codec::Error>>(), writer_tx, 1024, 8);
+
+        session
+            .on_transfer(seg(7, true, false, b"123456"))
+            .await
+            .unwrap();
+        session
+            .on_transfer(seg(7, false, false, b"789"))
+            .await
+            .unwrap();
+        assert!(matches!(ingest_rx.try_recv(), Ok(Ingest::Ack(_))));
+        assert!(matches!(written.try_recv(), Ok(Message::TransferRefuse(_))));
+        assert_eq!(session.refusing, Some(7));
+
+        session
+            .on_transfer(seg(7, true, false, b"ab"))
+            .await
+            .unwrap();
+        assert!(matches!(ingest_rx.try_recv(), Ok(Ingest::Ack(_))));
+
+        session
+            .on_transfer(seg(7, false, true, b"cd"))
+            .await
+            .unwrap();
+        let Ok(Ingest::Dispatch { bundle, .. }) = ingest_rx.try_recv() else {
+            panic!("the retransmitted transfer must dispatch")
+        };
+        assert_eq!(bundle.as_ref(), b"abcd".as_slice());
+        assert!(written.try_recv().is_err());
+    }
+
+    // RFC 9174 Section 5.1.1: a peer is silent only after twice the keepalive
+    // interval, so a keepalive due at exactly one interval never trips it.
+    #[tokio::test(start_paused = true)]
+    async fn next_msg_filters_keepalives_and_times_out_at_twice_the_interval() {
+        let mut reader =
+            stream::iter([Ok::<_, codec::Error>(Message::Keepalive)]).chain(stream::pending());
+        let interval = Duration::from_secs(5);
+        let start = Instant::now();
+
+        let fut = next_msg(&mut reader, Some(interval));
+        tokio::pin!(fut);
+
+        // The keepalive was filtered, not returned, and restarted the window.
+        tokio::select! {
+            r = &mut fut => panic!("next_msg resolved before twice the interval: {r:?}"),
+            _ = sleep(interval * 2 - Duration::from_millis(1)) => {}
+        }
+
+        let r = fut.await;
+        assert_eq!(start.elapsed(), interval * 2);
+        assert!(matches!(
+            r,
+            Err(Error::LocalShutdown(SessionTermReasonCode::IdleTimeout))
+        ));
     }
 }
