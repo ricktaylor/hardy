@@ -38,7 +38,7 @@ Project outline, in that order: a one-line summary, an overview paragraph, a lis
 
 ### RD4 MUST document every public item that is part of the published API
 
-What `missing_docs` covers: `pub` functions, types, traits, modules, constants, statics, fields, and macros reachable from the crate root. Only `btpu` enables the lint, so `cargo doc` alone finds no gaps elsewhere.
+What `missing_docs` covers: `pub` functions, types, traits, modules, constants, statics, fields, and macros reachable from the crate root. No crate sets its own lint levels (code guide C10), so the lint stays off and a gap is found in review, not by `cargo doc`.
 
 **Exceptions.** Private and `pub(crate)` items, `pub` items inside private modules, and an item whose signature says everything (RD23).
 
@@ -68,7 +68,7 @@ Project rule. `How`, `What`, `When`, `Where`, `Which`, `Why` and `Whether` open 
 
 ### RD23 MUST state in a summary only what the signature cannot, and omit the summary when that is nothing
 
-Project rule; the measure of RD5 and the exception to RD4. The signature already shows the parameters, the return type and, through their links, what they mean, so a summary that repeats them says nothing. An accessor named for the field it returns has no summary. A constructor names only its non-obvious initial state or precondition; one that stores its arguments has none. A predicate says when it returns `true`. A summary is one sentence with no semicolon; a second claim the signature cannot make is a second paragraph, never a clause. A crate that enables `missing_docs` keeps a one-line summary on every item instead.
+Project rule; the measure of RD5 and the exception to RD4. The signature already shows the parameters, the return type and, through their links, what they mean, so a summary that repeats them says nothing. An accessor named for the field it returns has no summary. A constructor names only its non-obvious initial state or precondition; one that stores its arguments has none. A predicate says when it returns `true`. A summary is one sentence with no semicolon; a second claim the signature cannot make is a second paragraph, never a clause.
 
 **Do.** `/// Creates a record whose status is [`New`](BundleStatus::New).`; `pub fn origin(&self) -> &Origin` with no summary; `/// The RFC 9173 Section 4.3.2 variant parameter.` followed by a blank `///` and `/// A foreign wire value is carried as `Unrecognised`.`
 
@@ -210,7 +210,7 @@ Re-exports: project rule, document at the source. Test code: T20. `#[doc(hidden)
 
 The checks are the list below.
 
-**Check.** `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --package <crate>` succeeds; it catches broken links, and missing docs only where the crate sets `#![warn(missing_docs)]`.
+**Check.** `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --package <crate>` succeeds; it catches broken links, not missing docs (RD4).
 
 ## Checklist
 
