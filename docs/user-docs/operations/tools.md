@@ -40,7 +40,7 @@ bp ping [OPTIONS] DESTINATION [PEER]
 | Argument | Description |
 |----------|-------------|
 | `DESTINATION` | Destination EID of the echo service, e.g. `ipn:2.7` |
-| `PEER` | TCPCLv4 peer address as `HOST:PORT`, e.g. `192.168.1.1:4556` |
+| `PEER` | TCPCLv4 peer address as `IP:PORT`, e.g. `192.168.1.1:4556`. Required unless `--cla` names an external CLA binary |
 
 ### Core Options
 
@@ -63,7 +63,8 @@ bp ping [OPTIONS] DESTINATION [PEER]
 | `-t`, `--ttl` *N* | Hop count limit (like IP TTL). | No limit |
 | `--lifetime` *DUR* | Bundle lifetime (time-based expiry). | Auto-calculated |
 | `--no-payload-crc` | Disable CRC on the payload block only. Use for DTNME compatibility. | CRC enabled |
-| `-S`, `--source` *EID* | Source endpoint identifier. | Random IPN EID |
+| `--lax-rfc9171` | Relax the RFC 9171 ingress validity checks on received bundles: accept a bundle whose primary block has no CRC or BIB, and one with an unclocked creation timestamp and no Bundle Age block. | Off |
+| `-S`, `--source` *EID* | Source EID. It must name a service: its node ID is the embedded BPA's node ID, and its service is the endpoint the pings are sent from. | A random ipn endpoint |
 
 ### CLA Options
 
@@ -74,7 +75,7 @@ are available:
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `--cla` *NAME_OR_PATH* | CLA to use: `tcpclv4` (built-in) or path to an external CLA binary. | `tcpclv4` |
+| `--cla` *NAME_OR_PATH* | CLA to use: `tcpclv4` (built-in) or the path to an external CLA binary. Any other value is refused when the command line is parsed. | `tcpclv4` |
 | `--cla-args` *ARGS* | Arguments to pass to the external CLA binary. | *(none)* |
 | `--grpc-listen` *ADDR* | gRPC listen address for external CLA registration. | `[::1]:50051` |
 

@@ -3,6 +3,7 @@ extern crate alloc;
 use clap::{Parser, Subcommand};
 
 mod duration;
+mod node;
 mod ping;
 mod verbosity;
 

@@ -1,11 +1,9 @@
-use std::{num::NonZeroU8, time::Duration};
-
-use hardy_bpv7::eid::{Eid, NodeId};
-use rand::RngExt;
+use std::{net::SocketAddr, num::NonZeroU8, time::Duration};
 
 use super::*;
 use crate::{
     duration::{format_duration, parse_duration},
+    node::{self, Endpoint, Source},
     verbosity::Verbosity,
 };
 
@@ -69,44 +67,19 @@ pub struct Command {
     #[arg(long)]
     no_payload_crc: bool,
 
-    /// Relax RFC9171 ingress validity checks on received bundles.
-    ///
-    /// Accepts echoes whose primary block has no CRC/BIB, and bundles with an
-    /// unclocked creation timestamp and no Bundle Age block. Some peers (e.g.
-    /// dtn7-rs's dtnecho2) reflect bundles without a primary-block CRC. The
-    /// reflected payload is still verified by the byte-for-byte comparison.
-    #[arg(long)]
-    lax_rfc9171: bool,
-
-    /// Source EID
-    #[arg(short = 'S', long)]
-    source: Option<Eid>,
+    /// Source EID, naming a service [default: a random ipn endpoint]
+    #[arg(short = 'S', long, default_value_t = Source::random(), hide_default_value = true)]
+    source: Source,
 
     /// Destination EID to ping
-    destination: Eid,
+    destination: Endpoint,
 
-    /// Peer address (host:port) for built-in CLAs
-    peer: Option<String>,
+    /// Peer address (ip:port) for built-in CLAs
+    #[arg(required_unless_present = "cla")]
+    peer: Option<SocketAddr>,
 
-    /// CLA to use: built-in name (tcpclv4) or path to an external CLA binary
-    #[arg(long, default_value = "tcpclv4")]
-    cla: String,
-
-    /// Arguments to pass to the external CLA binary (use with --cla /path/to/binary)
-    #[arg(long = "cla-args", allow_hyphen_values = true)]
-    cla_args: Option<String>,
-
-    /// gRPC listen address for external CLA registration (use with --cla /path/to/binary)
-    #[arg(long = "grpc-listen", default_value = "[::1]:50051")]
-    grpc_listen: std::net::SocketAddr,
-
-    /// Accept self-signed TLS certificates (TCPCLv4 only)
-    #[arg(long = "tls-insecure", conflicts_with = "tls_ca")]
-    tls_insecure: bool,
-
-    /// CA certificate directory for TLS (TCPCLv4 only)
-    #[arg(long = "tls-ca")]
-    tls_ca: Option<std::path::PathBuf>,
+    #[command(flatten)]
+    node: node::Options,
 }
 
 impl Command {
@@ -127,32 +100,12 @@ impl Command {
         })
     }
 
-    pub fn node_id(&self) -> anyhow::Result<NodeId> {
-        self.source.clone().unwrap().try_to_node_id().map_err(|_| {
-            anyhow::anyhow!(
-                "Invalid source EID '{}' for ping service",
-                self.source.as_ref().unwrap()
-            )
-        })
-    }
-
-    pub fn exec(mut self) -> ! {
+    pub fn exec(self) -> ! {
         if let Some(verbosity) = self.verbose
             && let Err(e) = verbosity.set_global_default()
         {
             eprintln!("Failed to set global default subscriber: {e}");
             std::process::exit(exec::ExitCode::Error as i32);
-        }
-
-        if self.source.is_none() {
-            let mut rng = rand::rng();
-            self.source = Some(Eid::Ipn {
-                fqnn: hardy_bpv7::eid::IpnNodeId {
-                    allocator_id: 0,
-                    node_number: rng.random_range(1..=16383),
-                },
-                service_number: rng.random_range(1..=127),
-            })
         }
 
         exec::exec(self)

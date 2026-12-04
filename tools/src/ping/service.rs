@@ -134,8 +134,8 @@ impl Service {
     pub fn new(args: &Command) -> Self {
         Self {
             sink: OnceLock::new(),
-            local_node: args.node_id().unwrap(),
-            destination: args.destination.clone(),
+            local_node: args.source.node().clone(),
+            destination: args.destination.eid().clone(),
             lifetime: args.lifetime(),
             quiet: args.quiet,
             count: args.count,

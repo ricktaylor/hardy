@@ -62,8 +62,9 @@ bp ping -v=debug ipn:2.0 192.168.1.10:4556
 | `-v, --verbose` | -- | Verbose output (`trace`, `debug`, `info`, `warn`, `error`) |
 | `-t, --ttl` | -- | Hop limit (like IP TTL) |
 | `--lifetime` | auto | Bundle lifetime |
-| `-S, --source` | random | Source EID |
-| `--cla` | `tcpclv4` | CLA name or path to external CLA binary |
+| `-S, --source` | random ipn endpoint | Source EID, which must name a service |
+| `--lax-rfc9171` | -- | Relax RFC 9171 ingress checks on received bundles |
+| `--cla` | `tcpclv4` | The built-in `tcpclv4`, or a path to an external CLA binary |
 | `--cla-args` | -- | Arguments for external CLA binary |
 | `--grpc-listen` | `[::1]:50051` | gRPC listen address for external CLAs |
 | `--no-payload-crc` | -- | Disable CRC on payload block (DTNME compat) |

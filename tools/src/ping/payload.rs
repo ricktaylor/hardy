@@ -71,7 +71,7 @@ fn build_bundle_with_padding(
     let payload = Payload::new(seq_no).with_padding(padding);
     let payload_bytes = payload.to_bytes();
 
-    let source = args.source.clone().unwrap();
+    let source = args.source.eid().clone();
 
     // Always request all status reports - receiver decides whether to generate them
     let bundle_flags = hardy_bpv7::bundle::Flags {
@@ -83,7 +83,7 @@ fn build_bundle_with_padding(
         ..Default::default()
     };
 
-    let mut builder = Builder::new(source.clone(), args.destination.clone())
+    let mut builder = Builder::new(source.clone(), args.destination.eid().clone())
         .with_report_to(source)
         .with_flags(bundle_flags)
         .with_lifetime(args.lifetime());
@@ -195,7 +195,7 @@ mod tests {
     use super::*;
 
     fn base_command() -> Command {
-        Command::try_parse_from(["bp-ping", "-S", "ipn:1.1", "ipn:2.7"]).unwrap()
+        Command::try_parse_from(["bp-ping", "-S", "ipn:1.1", "ipn:2.7", "127.0.0.1:4556"]).unwrap()
     }
 
     // The wire format is a CBOR sequence number followed by raw 0xAA padding.
