@@ -224,5 +224,6 @@ The checks are the list below.
 - [ ] Are the sections the standard ones with `# Examples` last, and does every `Result`-returning function have `# Errors`? (RD8, RD9)
 - [ ] Does every summary open with the item's noun or a third-person verb, never with an interrogative? (RD22)
 - [ ] Does every summary say only what the signature cannot, with none on an item whose signature says everything? (RD23)
+- [ ] Is every word in the docs std's, the owning crate's or the RFC's, with the crate's own terms defined where they are introduced and no metaphor or idiom? (C67, C74)
 - [ ] Is every RFC reference a reference-style link at the bottom of the comment? (RD14)
 - [ ] Is every field of a `serde` `Config` struct documented? (RD17)

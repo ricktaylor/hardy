@@ -75,6 +75,7 @@ The rule text lives only in its guide; this is an index.
 - **C45** MUST NOT draw cryptographic randomness from anything but the OS-backed RNG
 - **C55** MUST write a comment as `//` lines in the present tense, without first person, lead-ins, block comments, banners, or end markers
 - **C70** SHOULD shape a comment as std does: one sentence that opens with its subject or its condition
+- **C74** MUST write prose in the words std, the owning crate or the RFC uses for the thing, with no metaphor, idiom or coinage
 - **RD22** MUST open a summary with the item's noun or a third-person verb, never with an interrogative
 - **RD23** MUST state in a summary only what the signature cannot, and omit the summary when that is nothing
 - **C54** MUST write `// SAFETY:` immediately above every `unsafe` block or `unsafe impl`, stating why its invariants hold
