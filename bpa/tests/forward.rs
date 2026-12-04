@@ -42,8 +42,8 @@ use hardy_bpv7::{
     reader::ReaderExt as _,
     status_report::AdministrativeRecord,
 };
-// `Bundle` is the BPA record above; bpv7's is aliased (C20), and the EID
-// service number beside the `services` module.
+// Bpv7's `Bundle` is aliased beside the BPA record, and the EID service
+// number beside the `services` module (C20).
 use hardy_bpv7::{
     builder::Builder,
     bundle::{Bundle as Bpv7Bundle, Id},
@@ -862,7 +862,7 @@ async fn assert_forwarded_legacy(
         forwarded.bundle.primary.destination,
         legacy(&received.bundle.primary.destination)
     );
-    // shutdown() joins the pools; the deletion report the forward requests
+    // shutdown() joins the pools. The deletion report the forward requests
     // follows the bundle unless shutdown() unregisters the CLA first.
     bpa.shutdown().await;
     for event in events_rx.drain() {

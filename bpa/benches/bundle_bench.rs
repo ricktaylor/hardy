@@ -10,7 +10,7 @@ use std::{
 };
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-// `Receiver` is the BPA stream trait below; flume's channel end is aliased (C20).
+// Flume's `Receiver` is aliased beside the BPA stream trait (C20).
 use flume::{Receiver as FlumeReceiver, Sender, bounded};
 use hardy_async::sync::spin::Once;
 use hardy_bpa::{
@@ -26,7 +26,7 @@ use hardy_bpv7::{
     creation_timestamp::CreationTimestamp,
     eid::{Eid, IpnNodeId, NodeId},
 };
-// `Builder` is bpv7's bundle builder above; tokio's is aliased (C20).
+// Tokio's `Builder` is aliased beside bpv7's bundle builder (C20).
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 
 struct BenchCla {

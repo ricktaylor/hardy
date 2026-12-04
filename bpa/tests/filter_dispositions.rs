@@ -34,8 +34,8 @@ use hardy_bpa::{
     },
     stream::{Receiver, RecvError, Segment, Sender, buffer_stream},
 };
-// `Bundle` is the BPA record above; bpv7's is aliased (C20), as is the key
-// `Type` beside the block `Type`.
+// Bpv7's `Bundle` is aliased beside the BPA record, and the key `Type`
+// beside the block `Type` (C20).
 #[cfg(feature = "rfc9173")]
 use hardy_bpv7::{
     Bundle as Bpv7Bundle,
@@ -62,8 +62,7 @@ use hardy_bpv7::{
     reader::Availability,
     status_report::{AdministrativeRecord, BundleStatusReport, ReasonCode},
 };
-// `parse` is bpv7's bundle parser above; the CBOR one is written through
-// its module (C52).
+// The CBOR `parse` is written through its module beside bpv7's (C52).
 use hardy_cbor::{decode, encode::emit};
 #[cfg(feature = "rfc9173")]
 use rand::{TryRng, rngs::SysRng};

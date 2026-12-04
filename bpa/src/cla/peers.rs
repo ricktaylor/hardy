@@ -100,7 +100,8 @@ impl Peer {
     )]
     pub async fn forward(&self, next_hop: Eid, bundle: Bundle) -> core::result::Result<(), Bundle> {
         let queue = self.controller.queue_for();
-        // An out-of-range index is a policy bug; queue 0 always exists.
+        // An out-of-range index is a policy bug that falls back to queue 0,
+        // which always exists.
         let queue = self.queues.get(queue as usize).unwrap_or_else(|| {
             warn!("Egress policy classified a bundle into out-of-range queue {queue}");
             &self.queues[0]

@@ -5,8 +5,8 @@ use futures::join;
 use hardy_async::{
     BoundedTaskPool, TaskPool, channel::bounded, closeable::Receiver, sync::spin::Once,
 };
-// `Bpv7Bundle` is the wire-format bundle, and `Bpv7Error` its error;
-// `Bundle` and `Error` are this crate's.
+// The wire-format bundle and its error are aliased beside this crate's
+// `Bundle` and `Error` (C20).
 use hardy_bpv7::{
     Bundle as Bpv7Bundle, Error as Bpv7Error,
     block::Payload,

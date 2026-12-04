@@ -7,7 +7,7 @@
 //! verdict.
 
 use hardy_async::async_trait;
-// `Bpv7Error` is the wire-format error; `Error` is thiserror's derive.
+// The wire-format error is aliased beside thiserror's `Error` derive (C20).
 use hardy_bpv7::{Error as Bpv7Error, bpsec::bib, parse::PayloadTail, status_report::ReasonCode};
 use thiserror::Error;
 

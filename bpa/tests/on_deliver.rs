@@ -28,10 +28,9 @@ use hardy_bpv7::{
     parse::parse,
     status_report::{AdministrativeRecord, BundleStatusReport, ReasonCode},
 };
-// `parse` is bpv7's bundle parser above; the CBOR one is written through
-// its module (C52).
+// The CBOR `parse` is written through its module beside bpv7's (C52).
 use hardy_cbor::decode;
-// `Duration` is core's above; time's is aliased (C20).
+// Time's `Duration` is aliased beside core's (C20).
 use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::time::timeout;
 

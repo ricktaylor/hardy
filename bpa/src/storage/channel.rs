@@ -393,7 +393,8 @@ mod tests {
 
     use hardy_bpv7::eid::Eid;
     use hashbrown::HashSet;
-    // `time::Duration` is the re-open tick's; the regression bounds are tokio's.
+    // Tokio's `Duration` is aliased beside the re-open tick's `time::Duration`
+    // (C20).
     use tokio::time::{Duration as TokioDuration, timeout};
 
     use super::*;
