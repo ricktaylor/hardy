@@ -155,10 +155,10 @@ async fn reload_routes(
     Ok(changes)
 }
 
-/// Returns the routes the RIB withdrew.
+/// Returns the routes the RIB removed.
 ///
-/// A route whose withdrawal fails stays tracked, so the next reload tries it
-/// again.
+/// A route the RIB did not confirm removing is left out, so the agent keeps
+/// tracking it as installed.
 async fn remove_routes(sink: &dyn RoutingSink, routes: Vec<StaticRoute>) -> Vec<StaticRoute> {
     let mut removals = Vec::new();
     for route in routes {

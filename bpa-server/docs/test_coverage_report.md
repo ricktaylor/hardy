@@ -75,7 +75,7 @@ Parser tests for the static routes file format: via/drop/reflect actions, priori
 
 #### Static Routes Reload (`static_routes/agent.rs` — 10 tests)
 
-`reload_routes` through a recording `RoutingSink`: a routes file that is deleted, or fails to parse or to read, keeps the installed routes (no `remove_route`); an empty file withdraws them; a file missing or failing to parse at startup installs nothing. A route that names the default priority is the same route as one that leaves it out, and a route with its own priority is installed at it. A route the RIB rejects, or whose withdrawal fails, is tried again at the next reload.
+`reload_routes` through a recording `RoutingSink`: a routes file that is deleted, or fails to parse or to read, keeps the installed routes (no `remove_route`) and returns the matching `LoadError`; a file with no routes withdraws them; a file missing or failing to parse at startup installs nothing. A route that names the default priority is the same route as one that leaves it out, and a route with its own priority is installed at it. A route the RIB rejects stays untracked and is tried again at the next reload, and a route whose withdrawal fails stays tracked.
 
 #### Static Routes Integration (`tests/test_static_routes.sh` — 7 tests)
 

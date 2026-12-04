@@ -119,9 +119,9 @@ Unless `watch` is `none`, hardy-tvr monitors the contact plan file for changes, 
 
 - **File modified**: re-parse and compute the difference. New contacts are scheduled, removed contacts are withdrawn, and unchanged contacts are left alone. A contact that names the default priority is the same contact as one that leaves it out.
 - **File deleted, unreadable or unparseable**: logged as an error beginning `Keeping the current contacts`, and the existing contacts are kept.
-- **File emptied**: all contacts from the file source are withdrawn.
+- **File left with no contacts** (empty, blank, or with every line commented out): all contacts from the file source are withdrawn, and a warning `'<file>' contains no contacts: withdrew N contacts` is logged.
 
-Each load logs `Contact plan loaded: N added, M removed, K unchanged`, and a reload increments `tvr_file_reloads` with `outcome` set to `success` or `error`. To replace the plan, write the new one to a temporary file in the same directory and rename it over the plan, so the watcher never reads a half-written file.
+Each load logs `Contact plan loaded: N added, M removed, K unchanged`. In a build with the `otel` feature, a reload also increments `tvr_file_reloads` with `outcome` set to `success` or `error`. To replace the plan, write the new one to a temporary file in the same directory and rename it over the plan. A plan rewritten in place can be read while it is empty or holds only its first lines, and either is a valid plan that withdraws the contacts it does not yet name.
 
 ## Metrics
 

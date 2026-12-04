@@ -135,7 +135,7 @@ impl SchedulerHandle {
     }
 
     // Withdraw all contacts for a source, removing any active routes.
-    // Used on session close or file deletion for automatic cleanup.
+    // Used on session close for automatic cleanup.
     pub async fn withdraw_all(&self, source: &str) {
         let _ = self
             .tx

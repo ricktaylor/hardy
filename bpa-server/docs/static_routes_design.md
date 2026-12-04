@@ -68,9 +68,9 @@ File changes are debounced with a 1-second window to handle:
 
 - Editors that write to temp files then rename
 - Multiple rapid saves
-- Incomplete writes during file copy
+- The several events of one file copy
 
-Only after the debounce period does the reload trigger.
+Only after the debounce period does the reload trigger. A write that takes longer than the window can still be read part-way through, which is why the user guide advises renaming a new file over the old one.
 
 ### Protocol ID Isolation
 
@@ -88,8 +88,8 @@ Errors in the routes file don't crash the server:
 - Missing file on a reload: log an error and keep the routes already installed. An editor or a deploy can leave the file absent for longer than the watcher's debounce, and an empty file says "no routes" on purpose.
 - Read or parse error at startup: log an error and install no routes.
 - Read or parse error on a reload: log an error and keep the routes already installed.
-- Empty file: withdraws every route this protocol installed.
-- A route's priority is resolved against the configured default when the file is loaded, so a route that names the default priority and one that leaves it out are the same route, and an edit from one to the other changes nothing.
+- A file with no routes (empty, blank, or every line commented out): withdraws every route this protocol installed, with a warning naming the file.
+- A route's priority is resolved against the configured default as the file is parsed, so a route that names the default priority and one that leaves it out are the same route, and an edit from one to the other changes nothing.
 
 ## Future Work
 
