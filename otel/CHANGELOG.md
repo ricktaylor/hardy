@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - With `otlp`, the console layer keeps a `RUST_LOG` directive for `reqwest`, `tonic`, `tower`, `h2`, or `hyper_util`. It used to replace it with `=off`, so `RUST_LOG=tonic=debug` logged nothing. These crates stay off in the OpenTelemetry bridge, where their logs would loop through the exporter.
+- Dropping the `OtelGuard` exports pending telemetry once. It used to flush each provider and then shut it down, and the metrics reader exported on both, so exit took about twice as long when no collector answers.
 
 ## [0.2.0]
 

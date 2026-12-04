@@ -80,7 +80,8 @@ fn init_logs(resource: &Resource) -> SdkLoggerProvider {
 /// `tracing-subscriber` with both a formatted console layer and an
 /// OpenTelemetry bridge layer, and registers a `metrics` recorder backed by
 /// OpenTelemetry. The returned [`OtelGuard`] must be held for the lifetime
-/// of the application; dropping it flushes and shuts down all providers.
+/// of the application; dropping it shuts down all providers, each
+/// exporting what is pending.
 ///
 /// The log level defaults to `level` but can be overridden via the
 /// `RUST_LOG` environment variable.
@@ -153,8 +154,8 @@ pub fn init(pkg_name: &'static str, pkg_ver: &'static str, level: LogLevel) -> O
 
 /// RAII guard that owns the OpenTelemetry trace, metric, and log providers.
 ///
-/// Dropping this guard flushes all pending telemetry and shuts down each
-/// provider. Hold it in `main` until the application exits.
+/// Dropping this guard shuts down each provider, which exports what is
+/// pending. Hold it in `main` until the application exits.
 #[must_use = "dropping the OtelGuard immediately shuts down all telemetry exporters"]
 #[derive(Debug)]
 pub struct OtelGuard {
@@ -165,10 +166,11 @@ pub struct OtelGuard {
 }
 
 impl OtelGuard {
-    /// Flushes all pending telemetry to the collector.
+    /// Exports all pending telemetry now, without waiting for the batch and
+    /// periodic export intervals (60s for metrics).
     ///
-    /// A short-lived process calls this before shutdown, where the periodic
-    /// export interval (60s for metrics) may not have fired.
+    /// Dropping the guard needs no flush first: each provider's shutdown
+    /// exports what is pending.
     pub fn force_flush(&self) {
         self.tracer_provider.force_flush().unwrap_or_else(|e| {
             if self.endpoint_configured {
@@ -192,10 +194,6 @@ impl OtelGuard {
 
 impl Drop for OtelGuard {
     fn drop(&mut self) {
-        // Flush pending telemetry before shutdown to avoid timeout errors
-        // when the periodic export interval hasn't fired yet.
-        self.force_flush();
-
         self.tracer_provider.shutdown().unwrap_or_else(|e| {
             if self.endpoint_configured {
                 tracing::warn!(error = %e, "OTEL tracer provider did not shut down cleanly");

@@ -38,13 +38,14 @@ async fn export_telemetry() {
     // multi_thread runtime is required — tonic needs background workers for HTTP/2.
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
-    // Explicit flush while the tokio runtime is fully active. OtelGuard::drop()
-    // also calls force_flush(), which works correctly in production (server binaries
-    // drop the guard during main() cleanup while the runtime is alive). But in
-    // #[tokio::test], the runtime tears down its worker threads immediately after
-    // the async fn returns, before drop() runs — so the tonic gRPC flush for
-    // metrics and logs fails silently. This explicit call ensures all three
-    // providers flush while workers are still available.
+    // Explicit flush while the tokio runtime is fully active. Dropping the
+    // guard shuts the providers down, which also exports what is pending, and
+    // that works in production (server binaries drop the guard during main()
+    // cleanup while the runtime is alive). But in #[tokio::test], the runtime
+    // tears down its worker threads immediately after the async fn returns,
+    // before drop() runs — so the tonic gRPC export for metrics and logs fails
+    // silently. This explicit call ensures all three providers export while
+    // workers are still available.
     guard.force_flush();
 
     // Drop guard — shutdown() called automatically
