@@ -67,7 +67,7 @@ pub enum Verdict<T = ()> {
     Drop(Option<ReasonCode>),
 }
 
-/// What a [`Verifier`] reads: the wire bundle, a [`Reader`] over its block
+/// The view a [`Verifier`] reads: the wire bundle, a [`Reader`] over its block
 /// bodies, and the BPA-local record state.
 #[derive(Clone, Copy)]
 pub struct VerifyContext<'a> {
@@ -134,7 +134,7 @@ impl Debug for VerifyContext<'_> {
     }
 }
 
-/// What a [`Classifier`] reads: the wire bundle, a [`Reader`] over its block
+/// The view a [`Classifier`] reads: the wire bundle, a [`Reader`] over its block
 /// bodies, and the BPA-local record state as the preceding links of the pass
 /// left it.
 #[derive(Clone, Copy)]
@@ -197,7 +197,7 @@ impl Debug for ClassifyContext<'_> {
     }
 }
 
-/// What a [`Rewriter`] works with: the wire bundle, a [`Reader`] over its
+/// The view a [`Rewriter`] works with: the wire bundle, a [`Reader`] over its
 /// block bodies, the BPA-local record state, the [`Boundary`] it runs at,
 /// and the scoped [`ExtensionEditor`] its edits go through.
 pub struct RewriteContext<'a> {

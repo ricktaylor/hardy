@@ -82,8 +82,8 @@ impl fmt::Debug for Cla {
 }
 
 impl Cla {
-    /// Whether `peer_id` is one of this CLA's peers: the ownership check for
-    /// deferred transfer outcomes.
+    /// Returns `true` if `peer_id` is one of this CLA's peers: the ownership
+    /// check for deferred transfer outcomes.
     pub fn owns_peer(&self, peer_id: u32) -> bool {
         self.peers.lock().values().any(|(_, id)| *id == peer_id)
     }

@@ -46,9 +46,9 @@ pub enum Error {
 // RFC 9758 Section 9.1: the Experimental Use allocator identifiers.
 const EXPERIMENTAL_USE_ALLOCATORS: Range<u32> = 0x40000000..0x80000000;
 
-/// Whether `service_id` denotes a node's administrative endpoint: ipn
-/// service 0 (RFC 9758 Section 5.7) or the zero-length dtn demux (RFC 9171
-/// Section 4.2.5.1.1).
+/// Returns `true` if `service_id` denotes a node's administrative endpoint:
+/// ipn service 0 (RFC 9758 Section 5.7) or the zero-length dtn demux
+/// (RFC 9171 Section 4.2.5.1.1).
 pub(crate) fn service_is_admin_endpoint(service_id: &Service) -> bool {
     matches!(service_id, Service::Ipn(0))
         || matches!(service_id, Service::Dtn(name) if name.is_empty())
@@ -82,8 +82,9 @@ impl NodeIds {
         }
     }
 
-    /// Whether `eid` identifies this node, ignoring its service component.
-    /// A `LocalNode` EID is local even with no ipn node ID configured.
+    /// Returns `true` if `eid` identifies this node, ignoring its service
+    /// component. A `LocalNode` EID is local even with no ipn node ID
+    /// configured.
     pub(crate) fn is_local(&self, eid: &Eid) -> bool {
         matches!(eid, Eid::LocalNode(_)) || self.local_service_eid(eid).is_some()
     }

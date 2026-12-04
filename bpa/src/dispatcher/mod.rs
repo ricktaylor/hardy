@@ -58,7 +58,7 @@ const ADDRESSABLE_CAP: NonZeroU64 = NonZeroU64::new(isize::MAX as u64).unwrap();
 /// The dispatcher's plain configuration values, gathered by the builder.
 #[derive(Debug)]
 pub struct Config {
-    /// Whether status reports are generated at all.
+    /// Status reports are generated only when set.
     pub status_reports: bool,
     /// The depth of each storage-backed queue's channel.
     pub poll_channel_depth: NonZeroUsize,
@@ -66,12 +66,12 @@ pub struct Config {
     pub processing_pool_size: NonZeroUsize,
     /// The largest bundle admitted; `None` takes the private default.
     pub max_bundle_size: Option<NonZeroU64>,
-    /// Whether a primary block must carry integrity protection
+    /// Requires integrity protection on the primary block when set
     /// ([RFC 9171 Section 4.3.1]).
     ///
     /// [RFC 9171 Section 4.3.1]: https://datatracker.ietf.org/doc/html/rfc9171#section-4.3.1
     pub primary_block_integrity: bool,
-    /// Whether a clockless bundle must carry a Bundle Age block
+    /// Requires a Bundle Age block on a clockless bundle when set
     /// ([RFC 9171 Section 4.4.2]).
     ///
     /// [RFC 9171 Section 4.4.2]: https://datatracker.ietf.org/doc/html/rfc9171#section-4.4.2

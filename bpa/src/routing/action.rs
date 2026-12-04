@@ -5,7 +5,8 @@ use hardy_bpv7::{eid::Eid, status_report::ReasonCode};
 
 use crate::services::registry::Service;
 
-/// What routing agents configure. Validated on insert into the route table.
+/// The action a routing agent configures for a route. Validated on insert
+/// into the route table.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RouteAction {
     /// Forward towards a next-hop EID, which the table resolves in turn;

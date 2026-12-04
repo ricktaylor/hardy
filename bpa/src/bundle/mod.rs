@@ -107,8 +107,9 @@ impl Bundle {
         )
     }
 
-    /// When the bundle's lifetime ends: [`creation_time`](Self::creation_time)
-    /// plus the primary block's lifetime, saturating.
+    /// The instant the bundle's lifetime ends:
+    /// [`creation_time`](Self::creation_time) plus the primary block's
+    /// lifetime, saturating.
     pub fn expiry(&self) -> OffsetDateTime {
         expiry(
             self.primary(),
@@ -117,7 +118,7 @@ impl Bundle {
         )
     }
 
-    /// Whether [`expiry`](Self::expiry) has passed.
+    /// Returns `true` if [`expiry`](Self::expiry) has passed.
     #[inline]
     pub fn has_expired(&self) -> bool {
         self.expiry() <= OffsetDateTime::now_utc()

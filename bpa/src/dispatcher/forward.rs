@@ -349,7 +349,7 @@ impl Dispatcher {
     }
 }
 
-/// Why the per-hop rewrite produced no bundle for this attempt.
+/// The reason the per-hop rewrite produced no bundle for this attempt.
 #[derive(Debug)]
 enum PerHopRefusal {
     /// A BPSec operation covers the primary block the legacy re-encode

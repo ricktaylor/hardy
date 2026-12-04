@@ -1,6 +1,6 @@
 use hardy_bpv7::{creation_timestamp::CreationTimestamp, eid::Eid};
 
-/// Where a bundle is in the dispatch, forward and deliver lifecycle.
+/// A bundle's position in the dispatch, forward and deliver lifecycle.
 ///
 /// Persisted so processing resumes after a restart, but never through
 /// serde: backends keep it in typed columns of their own and re-impose it
@@ -68,7 +68,7 @@ pub enum BundleStatus {
 }
 
 impl BundleStatus {
-    /// Whether the expiry reaper defers a bundle in this status: an
+    /// Returns `true` if the expiry reaper defers a bundle in this status: an
     /// in-flight hand-off cannot be recalled, so expiring it would report a
     /// deletion that did not happen. Exhaustive, so a new status chooses a
     /// side.
@@ -86,9 +86,9 @@ impl BundleStatus {
         }
     }
 
-    /// Whether two statuses name the same queue, ignoring the per-bundle
-    /// routing payload of [`ForwardPending`](Self::ForwardPending): the
-    /// relation the storage channels recover queued bundles by, while the
+    /// Returns `true` if two statuses name the same queue, ignoring the
+    /// per-bundle routing payload of [`ForwardPending`](Self::ForwardPending):
+    /// the relation the storage channels recover queued bundles by, while the
     /// conditional status swaps keep full equality.
     pub fn same_queue(&self, other: &Self) -> bool {
         match (self, other) {

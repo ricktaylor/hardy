@@ -68,8 +68,8 @@ pub struct RoutingKey {
 }
 
 impl RoutingKey {
-    /// Whether both halves are unset: the serde skip predicate that keeps
-    /// unkeyed records byte-identical to the earlier at-rest shape.
+    /// Returns `true` if both halves are unset: the serde skip predicate
+    /// that keeps unkeyed records byte-identical to the earlier at-rest shape.
     #[cfg(feature = "serde")]
     pub fn is_unset(&self) -> bool {
         self.table.is_none() && self.key.is_none()
@@ -302,7 +302,8 @@ impl Rib {
         RibSnapshot(self.snapshot.load_full())
     }
 
-    /// Whether the route table has changed since `seen` was captured.
+    /// Returns `true` if the route table has changed since `seen` was
+    /// captured.
     pub fn table_changed_since(&self, seen: &RibSnapshot) -> bool {
         !Arc::ptr_eq(&seen.0, &self.snapshot.load_full())
     }

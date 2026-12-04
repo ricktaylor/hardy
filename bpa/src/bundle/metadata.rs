@@ -20,7 +20,7 @@ use crate::{
     routing::{RoutingKey, TableId},
 };
 
-/// How a bundle entered this BPA's custody; write-once.
+/// The origin of a bundle in this BPA's custody; write-once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum Origin {
@@ -175,7 +175,7 @@ impl BundleMetadata {
         self
     }
 
-    /// When the bundle entered this BPA's custody.
+    /// The instant the bundle entered this BPA's custody.
     pub fn received_at(&self) -> OffsetDateTime {
         self.provenance.received_at
     }
@@ -187,18 +187,19 @@ impl BundleMetadata {
         super::creation_time(primary, self.extensions.age, self.received_at())
     }
 
-    /// When the bundle's lifetime ends: [`creation_time`](Self::creation_time)
-    /// plus the primary block's lifetime, saturating.
+    /// The instant the bundle's lifetime ends:
+    /// [`creation_time`](Self::creation_time) plus the primary block's
+    /// lifetime, saturating.
     pub fn expiry(&self, primary: &PrimaryBlock) -> OffsetDateTime {
         super::expiry(primary, self.extensions.age, self.received_at())
     }
 
-    /// Whether [`expiry`](Self::expiry) has passed.
+    /// Returns `true` if [`expiry`](Self::expiry) has passed.
     pub fn has_expired(&self, primary: &PrimaryBlock) -> bool {
         self.expiry(primary) <= OffsetDateTime::now_utc()
     }
 
-    /// How the bundle entered this BPA's custody.
+    /// The way the bundle entered this BPA's custody.
     pub fn origin(&self) -> &Origin {
         &self.provenance.origin
     }

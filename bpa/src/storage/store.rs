@@ -157,9 +157,9 @@ impl Store {
             .trace_expect("Failed to delete bundle data")
     }
 
-    /// Whether `bundle_id` was recently committed, or refused as a duplicate,
-    /// by this node. A hit is definitive; a miss means nothing, and settles at
-    /// [`insert_metadata`](Self::insert_metadata)'s atomic refusal.
+    /// Returns `true` if `bundle_id` was recently committed, or refused as a
+    /// duplicate, by this node. A hit is definitive; a miss means nothing, and
+    /// settles at [`insert_metadata`](Self::insert_metadata)'s atomic refusal.
     pub fn seen_recently(&self, bundle_id: &Id) -> bool {
         // `get`, not `peek`: an actively replayed id stays hot.
         self.recent.lock().get(bundle_id).is_some()

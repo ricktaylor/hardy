@@ -18,7 +18,7 @@ use crate::{
     stream::{Receiver, RecvError},
 };
 
-/// Why a [`ValidatingReceiver`] rejected the payload's bytes.
+/// The reason a [`ValidatingReceiver`] rejected the payload's bytes.
 #[derive(Debug, Error)]
 pub enum ValidationFailure {
     /// The stream ended before its `Final`: a resend may complete it, so

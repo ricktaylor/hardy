@@ -82,8 +82,8 @@ impl ReceptionReport {
         }
     }
 
-    /// Whether the report is emitted even when the bundle-level receipt
-    /// flag is clear (RFC 9171 Section 5.6 Step 4).
+    /// Returns `true` if the report is emitted even when the bundle-level
+    /// receipt flag is clear (RFC 9171 Section 5.6 Step 4).
     pub fn demanded(&self) -> bool {
         matches!(self, Self::Demanded(_))
     }
@@ -240,7 +240,7 @@ where
     }
 }
 
-/// Why [`parse_headers`] failed. [`Cancelled`](Self::Cancelled) and
+/// An error from [`parse_headers`]. [`Cancelled`](Self::Cancelled) and
 /// [`TooLarge`](Self::TooLarge) are the CLA's business: the transfer is not
 /// acknowledged, or is refused. [`Invalid`](Self::Invalid) is an internal
 /// drop of a completed transfer.
@@ -265,7 +265,7 @@ pub enum HeaderFailure {
     Invalid {
         /// The parse or verification failure.
         error: Bpv7Error,
-        /// What the CLA ingress door reports the drop with.
+        /// The report the CLA ingress door emits for the drop.
         report: Option<(Bpv7Bundle, ReceptionReport, ReasonCode)>,
     },
 }
