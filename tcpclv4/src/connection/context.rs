@@ -33,9 +33,8 @@ use crate::{
     writer::create_writer,
 };
 
-/// Shared by the dialling and accepting sides. It holds no
-/// [`TaskPool`](hardy_async::TaskPool), which would make an `Arc` cycle when
-/// spawning tasks.
+/// Holds no [`TaskPool`](hardy_async::TaskPool), which would make an `Arc`
+/// cycle.
 #[derive(Clone)]
 pub struct ConnectionContext {
     pub contact_timeout: ContactTimeout,
@@ -68,10 +67,8 @@ impl ConnectionContext {
         Duration::from_secs(u64::from(self.contact_timeout.get()))
     }
 
-    // The CAN_TLS flag must be honest per role (RFC 9174 Section 4.2:
-    // TLS is used only when both peers set it): the dialing side can
-    // always play the TLS client when material is configured, but the
-    // accepting side can only serve TLS with an identity.
+    // RFC 9174 Section 4.2: the accepting side can serve TLS only with an
+    // identity, so CAN_TLS is honest per role.
     fn contact_header(can_tls: bool) -> [u8; 6] {
         [b'd', b't', b'n', b'!', 4, u8::from(can_tls)]
     }
@@ -101,8 +98,7 @@ impl ConnectionContext {
 
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
     pub async fn new_contact(self, mut stream: TcpStream, remote_addr: SocketAddr) {
-        // Small messages (XFER_ACK, KEEPALIVE, SESS_TERM) must not wait on
-        // Nagle's algorithm.
+        // Small messages must not wait on Nagle's algorithm.
         stream
             .set_nodelay(true)
             .inspect_err(|e| debug!("Failed to set TCP_NODELAY: {e}"))
@@ -138,7 +134,7 @@ impl ConnectionContext {
         debug!(%local_addr, %remote_addr, "Contact header received");
 
         // Sent before the version check, so a peer on another version still
-        // sees ours.
+        // sees this side's header.
         if let Err(e) = stream.write_all(&self.accepting_contact_header()).await {
             debug!(%local_addr, %remote_addr, "Failed to send contact header: {e}");
             return;
@@ -148,7 +144,7 @@ impl ConnectionContext {
             debug!(%local_addr, %remote_addr, "Unsupported protocol version {}", buffer[4]);
 
             return terminate(
-                MessageCodec::new_framed(stream),
+                MessageCodec::new_framed(stream, self.segment_mru.get()),
                 SessionTermReasonCode::VersionMismatch,
                 self.contact_timeout_duration(),
                 &self.task_cancel_token,
@@ -169,14 +165,13 @@ impl ConnectionContext {
                     .tls_accept(stream, remote_addr, local_addr, tls_config)
                     .await;
             }
-            // The accepting header did not advertise TLS, so a peer flag
-            // here does not commit the session to it (RFC 9174 Section
-            // 4.2: TLS is used only when both peers set the flag).
+            // RFC 9174 Section 4.2: TLS needs both flags, and the accepting
+            // header did not advertise it.
             debug!(%local_addr, %remote_addr, "TLS requested by peer, but this listener cannot serve TLS (no identity configured)");
         } else if self.tls.as_ref().is_some_and(|tls| tls.is_required()) {
             warn!(%local_addr, %remote_addr, "Peer does not support TLS, but TLS is required by configuration");
             return terminate(
-                MessageCodec::new_framed(stream),
+                MessageCodec::new_framed(stream, self.segment_mru.get()),
                 SessionTermReasonCode::ContactFailure,
                 self.contact_timeout_duration(),
                 &self.task_cancel_token,
@@ -185,11 +180,12 @@ impl ConnectionContext {
         }
 
         debug!(%local_addr, %remote_addr, "New TCP (NO-TLS) connection accepted");
+        let segment_mru = self.segment_mru.get();
         self.new_passive(
             local_addr,
             remote_addr,
             None,
-            MessageCodec::new_framed(stream),
+            MessageCodec::new_framed(stream, segment_mru),
         )
         .await
     }
@@ -266,8 +262,8 @@ impl ConnectionContext {
             return;
         }
 
-        // RFC 9174 Section 4.7: the negotiated keepalive is the minimum of
-        // the two SESS_INIT values.
+        // RFC 9174 Section 4.7: the keepalive is the minimum of the two
+        // SESS_INIT values.
         let keepalive_interval = self
             .keepalive_interval
             .negotiate(peer_init.keepalive_interval)
@@ -293,15 +289,15 @@ impl ConnectionContext {
         let cancel_token = self.session_cancel_token.clone();
         let keepalive_duration = Self::keepalive_as_duration(keepalive_interval);
 
-        // The transport is split so the writer task can send keepalives while
-        // `dispatch()` blocks the session loop.
+        // Split so the writer task can send keepalives while `dispatch()`
+        // blocks the loop.
         let (transport_writer, transport_reader) = transport.split();
 
         let (writer_handle, writer_task) =
             create_writer(transport_writer, keepalive_duration, cancel_token.clone());
 
-        // The writer runs outside the `TaskPool`: the session owns its
-        // lifecycle through `WriteCommand::Close` and the cancellation token.
+        // Outside the `TaskPool`: the session owns the writer through
+        // `WriteCommand::Close` and the token.
         let task = async move {
             writer_task.run().await;
         };
@@ -355,26 +351,23 @@ impl ConnectionContext {
         local_addr: SocketAddr,
         tls_config: Arc<Tls>,
     ) {
-        // Guarded by the has_identity() check before tls_accept is called
+        // `has_identity()` was checked before `tls_accept`.
         let acceptor = tls_config
             .acceptor()
             .trace_expect("TLS server config not available");
 
         match acceptor.accept(stream).await {
             Ok(tls_stream) => {
-                // Client certificates are requested and verified inside the
-                // handshake, per the configured client-auth policy, so a
-                // verified peer holds a certificate from a trusted CA.
-                // TODO(RFC 9174 Section 4.4.4.3): bind the certificate to
-                // the peer's Node ID (match the SESS_INIT NODE-ID against
-                // the certificate), so a verified peer is the node it
-                // claims to be, not merely a member of the PKI.
+                // A verified peer holds a certificate from a trusted CA, not one
+                // bound to its Node ID (RFC 9174 Section 4.4.4.3): see Peer
+                // identity in the design document.
                 debug!(%local_addr, %remote_addr, "TLS session key negotiation completed");
+                let segment_mru = self.segment_mru.get();
                 self.new_passive(
                     local_addr,
                     remote_addr,
                     None,
-                    MessageCodec::new_framed(tls_stream),
+                    MessageCodec::new_framed(tls_stream, segment_mru),
                 )
                 .await;
             }
@@ -385,13 +378,9 @@ impl ConnectionContext {
     }
 }
 
-// Negotiate the outbound segment MTU: the configured MTU capped by the
-// peer's advertised segment MRU. The wire-derived u64 is clamped, not
-// truncated: on a 32-bit target `as usize` can truncate a large MRU to 0,
-// turning the sender's segmentation loop into an infinite empty-segment
-// spin. The clamp is taken in the u64 domain and lands on the allocator's
-// addressable bound (`isize::MAX`) rather than `usize::MAX`, so downstream
-// size arithmetic against the MTU stays satisfiable.
+/// The configured MTU capped by the peer's segment MRU, clamped in u64 to the
+/// allocator's bound: `as usize` could truncate a large MRU to 0 and spin the
+/// segmentation loop on empty segments.
 pub fn negotiate_segment_mtu(local_mtu: Option<usize>, peer_segment_mru: u64) -> usize {
     let peer_segment_mru = usize::try_from(peer_segment_mru.min(isize::MAX as u64))
         .expect("clamped into the addressable range");
@@ -401,15 +390,151 @@ pub fn negotiate_segment_mtu(local_mtu: Option<usize>, peer_segment_mru: u64) ->
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub mod tests {
+    use core::num::NonZeroUsize;
+    use std::fs;
 
-    // UT-TCP-03: segment MTU negotiation, including the 32-bit clamp.
+    use rcgen::{CertificateParams, KeyPair};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::session::tests::MockSink;
+
+    // Shared with the connector tests (T17).
+    pub fn test_context(tls: Option<Arc<Tls>>) -> ConnectionContext {
+        ConnectionContext {
+            contact_timeout: ContactTimeout::new(5).unwrap(),
+            keepalive_interval: KeepaliveInterval::DISABLED,
+            segment_mru: NonZeroU64::new(16384).unwrap(),
+            transfer_mru: NonZeroU64::new(0x4000_0000).unwrap(),
+            node_ids: Vec::new().into(),
+            sink: MockSink::new(false, None),
+            registry: Arc::new(ConnectionRegistry::new(6, NonZeroUsize::new(16).unwrap())),
+            tls,
+            session_cancel_token: tokio_util::sync::CancellationToken::new(),
+            task_cancel_token: hardy_async::CancellationToken::new(),
+        }
+    }
+
+    // UT-TCP-03
     #[test]
     fn negotiate_segment_mtu_cases() {
         assert_eq!(negotiate_segment_mtu(Some(8192), 16384), 8192);
         assert_eq!(negotiate_segment_mtu(None, 16384), 16384);
         assert_eq!(negotiate_segment_mtu(None, u64::MAX), isize::MAX as usize);
         assert_eq!(negotiate_segment_mtu(Some(8192), u64::MAX), 8192);
+    }
+
+    // UT-TCP-02, RFC 9174 Section 4.2.
+    #[test]
+    fn contact_header_flags_are_role_honest() {
+        let context = test_context(None);
+        assert_eq!(context.dialing_contact_header(), *b"dtn!\x04\x00");
+        assert_eq!(context.accepting_contact_header(), *b"dtn!\x04\x00");
+
+        let tls = Arc::new(
+            Tls::builder()
+                .dangerous()
+                .insecure_skip_verify()
+                .build()
+                .unwrap(),
+        );
+        let context = test_context(Some(tls));
+        assert_eq!(context.dialing_contact_header(), *b"dtn!\x04\x01");
+        assert_eq!(context.accepting_contact_header(), *b"dtn!\x04\x00");
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = KeyPair::generate().unwrap();
+        let cert = CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let cert_path = dir.path().join("node.crt");
+        let key_path = dir.path().join("node.key");
+        fs::write(&cert_path, cert.pem()).unwrap();
+        fs::write(&key_path, key.serialize_pem()).unwrap();
+        let tls = Arc::new(
+            Tls::builder()
+                .dangerous()
+                .insecure_skip_verify()
+                .identity(cert_path, key_path)
+                .build()
+                .unwrap(),
+        );
+        let context = test_context(Some(tls));
+        assert_eq!(context.dialing_contact_header(), *b"dtn!\x04\x01");
+        assert_eq!(context.accepting_contact_header(), *b"dtn!\x04\x01");
+    }
+
+    async fn socket_pair() -> (TcpStream, TcpStream, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, (server, peer_addr)) = tokio::join!(TcpStream::connect(addr), async {
+            listener.accept().await.unwrap()
+        });
+        (client.unwrap(), server, peer_addr)
+    }
+
+    // UT-TCP-02, RFC 9174 Section 4.1.
+    #[tokio::test]
+    async fn passive_rejects_bad_magic_without_a_reply() {
+        let (mut client, server, peer_addr) = socket_pair().await;
+        let contact = spawn(test_context(None).new_contact(server, peer_addr));
+
+        client.write_all(b"xxx!\x04\x00").await.unwrap();
+        let mut reply = Vec::new();
+        let n = client.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(n, 0, "a bad magic must be dropped without a reply");
+        contact.await.unwrap();
+    }
+
+    // UT-TCP-02, RFC 9174 Section 4.3.
+    #[tokio::test]
+    async fn passive_version_mismatch_terminates() {
+        let (mut client, server, peer_addr) = socket_pair().await;
+        let contact = spawn(test_context(None).new_contact(server, peer_addr));
+
+        client.write_all(b"dtn!\x05\x00").await.unwrap();
+
+        let mut reply = [0u8; 6];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, *b"dtn!\x04\x00");
+
+        // Header, flags (not a reply), reason.
+        let mut term = [0u8; 3];
+        client.read_exact(&mut term).await.unwrap();
+        assert_eq!(term, [0x05, 0x00, 0x02]);
+
+        client.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+        contact.await.unwrap();
+    }
+
+    // UT-TCP-02, RFC 9174 Section 4.3.
+    #[tokio::test]
+    async fn passive_required_tls_terminates_plaintext_peer() {
+        let (mut client, server, peer_addr) = socket_pair().await;
+        let tls = Arc::new(
+            Tls::builder()
+                .dangerous()
+                .insecure_skip_verify()
+                .required(true)
+                .build()
+                .unwrap(),
+        );
+        let contact = spawn(test_context(Some(tls)).new_contact(server, peer_addr));
+
+        client.write_all(b"dtn!\x04\x00").await.unwrap();
+
+        let mut reply = [0u8; 6];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, *b"dtn!\x04\x00");
+
+        // Header, flags (not a reply), reason.
+        let mut term = [0u8; 3];
+        client.read_exact(&mut term).await.unwrap();
+        assert_eq!(term, [0x05, 0x00, 0x04]);
+
+        client.write_all(&[0x05, 0x01, 0x04]).await.unwrap();
+        contact.await.unwrap();
     }
 }

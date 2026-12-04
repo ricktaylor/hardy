@@ -54,9 +54,9 @@ impl Debug for Connector {
 impl Connector {
     #[cfg_attr(feature = "instrument", instrument)]
     pub async fn connect(self, remote_addr: &SocketAddr) -> Result<(), Error> {
-        // Bound the connect itself: a silently dropped SYN otherwise hangs
-        // for the OS connect timeout (minutes at Linux defaults), and the
-        // dial-before-queueing preference makes that stall a forward
+        // A silently dropped SYN otherwise hangs for the OS connect timeout,
+        // minutes at Linux defaults, and the dial-before-queueing preference
+        // turns that stall into a stalled forward.
         let mut stream = timeout(
             self.context.contact_timeout_duration(),
             TcpStream::connect(remote_addr),
@@ -68,8 +68,7 @@ impl Connector {
         })?
         .inspect_err(|e| debug!("Failed to TCP connect to {remote_addr}: {e}"))?;
 
-        // Small messages (XFER_ACK, KEEPALIVE, SESS_TERM) must not wait on
-        // Nagle's algorithm.
+        // Small messages must not wait on Nagle's algorithm.
         stream
             .set_nodelay(true)
             .inspect_err(|e| debug!("Failed to set TCP_NODELAY: {e}"))
@@ -115,7 +114,7 @@ impl Connector {
                 stream.shutdown().await?;
             } else {
                 terminate(
-                    MessageCodec::new_framed(stream),
+                    MessageCodec::new_framed(stream, self.context.segment_mru.get()),
                     SessionTermReasonCode::VersionMismatch,
                     self.context.contact_timeout_duration(),
                     &self.context.task_cancel_token,
@@ -148,7 +147,7 @@ impl Connector {
         {
             debug!(%local_addr, %remote_addr, "Peer does not support TLS, but TLS is required by configuration");
             terminate(
-                MessageCodec::new_framed(stream),
+                MessageCodec::new_framed(stream, self.context.segment_mru.get()),
                 SessionTermReasonCode::ContactFailure,
                 self.context.contact_timeout_duration(),
                 &self.context.task_cancel_token,
@@ -159,11 +158,12 @@ impl Connector {
         }
 
         debug!(%local_addr, %remote_addr, "New TCP (NO-TLS) connection connected");
+        let segment_mru = self.context.segment_mru.get();
         self.new_active(
             local_addr,
             remote_addr,
             None,
-            MessageCodec::new_framed(stream),
+            MessageCodec::new_framed(stream, segment_mru),
         )
         .await
     }
@@ -176,7 +176,6 @@ impl Connector {
         local_addr: SocketAddr,
         tls_config: Arc<Tls>,
     ) -> Result<(), Error> {
-        // Priority: configured name > localhost (loopback) > IP address
         let server_name = if let Some(configured_name) = tls_config.server_name() {
             ServerName::try_from(configured_name.to_string()).map_err(|e| {
                 error!("Invalid configured server name for TLS: {e}");
@@ -188,7 +187,7 @@ impl Connector {
                 Error::InvalidProtocol
             })?
         } else {
-            // May fail if the certificate names a domain.
+            // A certificate naming a domain rejects an IP.
             ServerName::from(remote_addr.ip())
         };
 
@@ -198,15 +197,14 @@ impl Connector {
             Error::InvalidProtocol
         })?;
 
-        // A configured identity was presented if the peer requested client
-        // authentication; a rejected certificate fails the handshake above
         debug!(%local_addr, %remote_addr, "TLS session key negotiation completed");
 
+        let segment_mru = self.context.segment_mru.get();
         self.new_active(
             local_addr,
             remote_addr,
             None,
-            MessageCodec::new_framed(tls_stream),
+            MessageCodec::new_framed(tls_stream, segment_mru),
         )
         .await
     }
@@ -272,8 +270,8 @@ impl Connector {
 
         debug!(%local_addr, %remote_addr, "Received SESS_INIT {peer_init:?}");
 
-        // RFC 9174 Section 4.7: the negotiated keepalive is the minimum of
-        // the two SESS_INIT values.
+        // RFC 9174 Section 4.7: the keepalive is the minimum of the two
+        // SESS_INIT values.
         let keepalive_interval = self
             .context
             .keepalive_interval
@@ -301,8 +299,8 @@ impl Connector {
         let cancel_token = self.context.session_cancel_token.clone();
         let keepalive_duration = ConnectionContext::keepalive_as_duration(keepalive_interval);
 
-        // The transport is split so the writer task can send keepalives while
-        // `dispatch()` blocks the session loop.
+        // Split so the writer task can send keepalives while `dispatch()`
+        // blocks the loop.
         let (transport_writer, transport_reader) = transport.split();
 
         let (writer_handle, writer_task) =
@@ -316,9 +314,8 @@ impl Connector {
             peer_addr,
             keepalive_duration,
             negotiate_segment_mtu(segment_mtu, peer_init.segment_mru),
-            // Clamped in the u64 domain to the allocator's addressable
-            // bound, not usize::MAX, so the session's accumulation guard
-            // stays satisfiable.
+            // Clamped to the allocator's bound in u64, so the accumulation
+            // guard stays satisfiable.
             usize::try_from(self.context.transfer_mru.get().min(isize::MAX as u64))
                 .expect("clamped into the addressable range"),
             rx,
@@ -339,15 +336,12 @@ impl Connector {
         .await
     }
 
-    /// Spawns the session's task, which registers the session, runs it and
-    /// unregisters it, and returns once the session is registered: the
-    /// dialling forward re-checks the pool as soon as `connect` returns,
-    /// and must find the session it dialled rather than dial again.
+    /// Returns once the session is registered, so the dialling forward finds
+    /// it in the pool rather than dialling again.
     ///
-    /// Registration belongs to the task, not to this future, because a
-    /// caller may drop `connect` at any await: a session registered by a
-    /// future that is then dropped would stay in its pool with no task to
-    /// remove it.
+    /// Registration belongs to the task, not to this future: a caller may drop
+    /// `connect` at any await, and a session registered by a dropped future
+    /// would stay in its pool with no task to remove it.
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
     async fn spawn_session<R>(
         self,
@@ -372,8 +366,7 @@ impl Connector {
 
             metrics::counter!("tcpclv4.session.established").increment(1);
 
-            // Nobody is waiting if the dial was dropped; the session runs
-            // all the same.
+            // Nobody is waiting if the dial was dropped.
             _ = registered_tx.send(());
 
             session.run(ingest_rx).await;
@@ -383,8 +376,46 @@ impl Connector {
             registry.unregister_session(&local_addr, &remote_addr).await
         });
 
-        // The task signals before it runs the session, so the signal is
-        // lost only with the runtime.
+        // The task signals before it runs the session, so the signal is lost
+        // only with the runtime.
         registered_rx.await.map_err(|_| Error::ShuttingDown)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::{net::TcpListener, spawn};
+
+    use super::*;
+    use crate::connection::context::tests::test_context;
+
+    // UT-TCP-02, RFC 9174 Section 4.3.
+    #[tokio::test]
+    async fn active_v3_peer_gets_tcpclv3_shutdown() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0u8; 6];
+            stream.read_exact(&mut header).await.unwrap();
+            assert_eq!(header, *b"dtn!\x04\x00");
+
+            stream.write_all(b"dtn!\x03\x00").await.unwrap();
+
+            let mut reply = Vec::new();
+            stream.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, [0x45, 0x01]);
+        });
+
+        let connector = Connector {
+            tasks: Arc::new(TaskPool::new()),
+            context: test_context(None),
+        };
+        assert!(matches!(
+            connector.connect(&addr).await,
+            Err(Error::InvalidProtocol)
+        ));
+        server.await.unwrap();
     }
 }
