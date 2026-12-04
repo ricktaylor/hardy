@@ -367,18 +367,173 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::codec;
+    use core::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use std::io;
 
-    // send() reports Closed, not success, when the writer task is gone.
+    use futures::Sink;
+    use tokio::{
+        sync::mpsc::{UnboundedReceiver, UnboundedSender, channel, unbounded_channel},
+        time::{Duration, Instant},
+    };
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::codec::{Error, Message, SessionTermMessage};
+
     #[tokio::test]
     async fn send_reports_closed_writer() {
-        let (tx, rx) = mpsc::channel::<WriteCommand<codec::Error>>(1);
+        let (tx, rx) = channel::<WriteCommand<Error>>(1);
         drop(rx);
         let handle = WriterHandle::new(tx);
         assert!(matches!(
             handle.send(Message::Keepalive).await,
             Err(SendError::Closed)
         ));
+    }
+
+    // What the transport observed, in order.
+    #[derive(Debug)]
+    enum SinkEvent {
+        Msg(Message),
+        Flush,
+        Close,
+    }
+
+    // A `Sink` that reports each operation on a channel the test awaits.
+    struct RecordingSink {
+        events: UnboundedSender<SinkEvent>,
+        fail_send: bool,
+    }
+
+    fn recording_sink(fail_send: bool) -> (RecordingSink, UnboundedReceiver<SinkEvent>) {
+        let (events, events_rx) = unbounded_channel();
+        (RecordingSink { events, fail_send }, events_rx)
+    }
+
+    impl Sink<Message> for RecordingSink {
+        type Error = Error;
+
+        fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Error> {
+            if self.fail_send {
+                return Err(Error::Io(io::Error::other("sink failed")));
+            }
+            _ = self.events.send(SinkEvent::Msg(item));
+            Ok(())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
+            _ = self.events.send(SinkEvent::Flush);
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
+            _ = self.events.send(SinkEvent::Close);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    // On the paused clock the runtime advances to the next timer whenever
+    // every task is blocked, so the keepalive schedule is exact.
+    #[tokio::test(start_paused = true)]
+    async fn run_emits_keepalives_when_idle_and_resets_on_send() {
+        let interval = Duration::from_secs(5);
+        let start = Instant::now();
+        let (sink, mut events) = recording_sink(false);
+        let (handle, writer) = create_writer(sink, Some(interval), CancellationToken::new());
+        let task = tokio::spawn(writer.run());
+
+        assert!(matches!(
+            events.recv().await,
+            Some(SinkEvent::Msg(Message::Keepalive))
+        ));
+        assert!(matches!(events.recv().await, Some(SinkEvent::Flush)));
+        assert_eq!(start.elapsed(), interval);
+
+        handle
+            .send(Message::SessionTerm(SessionTermMessage::default()))
+            .await
+            .expect("send must succeed");
+        let sent_at = Instant::now();
+        assert!(matches!(
+            events.recv().await,
+            Some(SinkEvent::Msg(Message::SessionTerm(_)))
+        ));
+        assert!(matches!(events.recv().await, Some(SinkEvent::Flush)));
+
+        assert!(matches!(
+            events.recv().await,
+            Some(SinkEvent::Msg(Message::Keepalive))
+        ));
+        assert_eq!(
+            sent_at.elapsed(),
+            interval,
+            "the send must reset the idle clock"
+        );
+
+        // Dropping the last handle closes the command channel.
+        drop(handle);
+        assert!(matches!(events.recv().await, Some(SinkEvent::Flush)));
+        assert!(matches!(events.recv().await, Some(SinkEvent::Close)));
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_flushes_once_when_feed_queue_runs_dry() {
+        let (tx, rx) = channel(16);
+        // Both feeds are queued before the writer starts so the drain sees
+        // them back to back.
+        for _ in 0..2 {
+            tx.send(WriteCommand::Feed {
+                msg: Message::Keepalive,
+            })
+            .await
+            .unwrap();
+        }
+
+        let (sink, mut events) = recording_sink(false);
+        let writer = SessionWriter::new(sink, rx, None, CancellationToken::new());
+        let task = tokio::spawn(writer.run());
+
+        assert!(matches!(events.recv().await, Some(SinkEvent::Msg(_))));
+        assert!(matches!(events.recv().await, Some(SinkEvent::Msg(_))));
+        assert!(matches!(events.recv().await, Some(SinkEvent::Flush)));
+
+        WriterHandle::new(tx).close().await;
+        assert!(matches!(events.recv().await, Some(SinkEvent::Close)));
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_reports_transport_failure_and_closes() {
+        let (sink, mut events) = recording_sink(true);
+        let (handle, writer) = create_writer(sink, None, CancellationToken::new());
+        let task = tokio::spawn(writer.run());
+
+        assert!(matches!(
+            handle.send(Message::Keepalive).await,
+            Err(SendError::Transport(_))
+        ));
+        task.await.unwrap();
+        assert!(!handle.feed(Message::Keepalive).await);
+        assert!(matches!(events.recv().await, Some(SinkEvent::Close)));
+    }
+
+    #[tokio::test]
+    async fn run_stops_on_cancellation() {
+        let token = CancellationToken::new();
+        let (sink, mut events) = recording_sink(false);
+        let (_handle, writer) = create_writer(sink, None, token.clone());
+        let task = tokio::spawn(writer.run());
+
+        token.cancel();
+        task.await.unwrap();
+        assert!(matches!(events.recv().await, Some(SinkEvent::Close)));
     }
 }
