@@ -19,7 +19,7 @@ hardy-otel sets up logging for Hardy binaries. `LogLevel` is the `log-level` key
 
 With the `otlp` feature, `init()` also wires the subscriber to OpenTelemetry trace and log exporters, and bridges the [`metrics`](https://docs.rs/metrics) crate facade to the OpenTelemetry SDK, so that Hardy binaries can emit metrics via standard Rust macros (`metrics::counter!`, `metrics::gauge!`, `metrics::histogram!`) and have them exported as OTLP telemetry. Without it, `init()` installs console logging only, the OpenTelemetry stack is not compiled in, and no `metrics` recorder is installed, so the `metrics` macros record nothing.
 
-Used by hardy-bpa-server, hardy-tcpclv4-server, and hardy-tvr, each of which turns `otlp` on through its own `otel` feature (on by default in hardy-bpa-server), and by the mtcp interop CLA for logging alone.
+Used by hardy-bpa-server, hardy-tcpclv4-server, and hardy-tvr, each of which turns `otlp` on through its own default `otel` feature, and by the mtcp interop CLA for logging alone.
 
 ## Features
 

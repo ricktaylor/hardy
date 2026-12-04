@@ -9,7 +9,7 @@ repository.workspace = true
 publish = false
 
 [features]
-default = []
+default = ["otel"]
 otel = ["hardy-otel/otlp"]
 instrument = [
     "tracing/attributes",
