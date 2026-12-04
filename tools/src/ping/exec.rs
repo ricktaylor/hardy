@@ -49,7 +49,7 @@ async fn exec_async(args: &Command) -> anyhow::Result<ExitCode> {
     // Add a default 'drop' route, we don't want to cache locally
     bpa.register_routing_agent(
         "ping".to_string(),
-        alloc::sync::Arc::new(hardy_bpa::routing::StaticRoutingAgent::new(&[(
+        alloc::sync::Arc::new(hardy_bpa::routing::StaticAgent::new(&[(
             "*:**".parse().unwrap(),
             hardy_bpa::routing::RouteAction::Drop(Some(
                 hardy_bpv7::status_report::ReasonCode::NoKnownRouteToDestinationFromHere,
@@ -138,7 +138,7 @@ async fn exec_builtin_cla(
     if args.destination.service().is_some() {
         bpa.register_routing_agent(
             "ping-target".to_string(),
-            alloc::sync::Arc::new(hardy_bpa::routing::StaticRoutingAgent::new(&[(
+            alloc::sync::Arc::new(hardy_bpa::routing::StaticAgent::new(&[(
                 args.destination.clone().into(),
                 hardy_bpa::routing::RouteAction::Via(peer.into()),
                 1,
@@ -227,7 +227,7 @@ async fn exec_external_cla(
 
         bpa.register_routing_agent(
             "ping-target".to_string(),
-            alloc::sync::Arc::new(hardy_bpa::routing::StaticRoutingAgent::new(&[(
+            alloc::sync::Arc::new(hardy_bpa::routing::StaticAgent::new(&[(
                 args.destination.clone().into(),
                 hardy_bpa::routing::RouteAction::Via(peer.into()),
                 1,

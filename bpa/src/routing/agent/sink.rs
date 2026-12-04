@@ -1,6 +1,6 @@
 use hardy_eid_patterns::EidPattern;
 
-use super::{Error, Result, RoutingSink};
+use super::{Error, Result};
 use crate::{
     Arc, Weak, async_trait,
     routing::{action::RouteAction, rib::Rib},
@@ -35,8 +35,10 @@ impl Sink {
     }
 }
 
+// This module's `Sink` is the BPA's implementation, so the trait it
+// implements stays module-qualified.
 #[async_trait]
-impl RoutingSink for Sink {
+impl super::Sink for Sink {
     async fn unregister(&self) {
         if let Some(rib) = self.rib.upgrade() {
             rib.unregister_agent(&self.name).await;
