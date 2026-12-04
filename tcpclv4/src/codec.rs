@@ -29,8 +29,10 @@ pub enum Error {
     #[error("invalid Node Id: {0}")]
     InvalidNodeId(#[from] eid::Error),
 
-    /// A session extension item claims more bytes than its message holds.
-    #[error("extension item exceeds remaining length")]
+    /// A session or transfer extension item claims more bytes than its list
+    /// declares, or the declared list length leaves a residue too short for
+    /// an item header.
+    #[error("extension list length disagrees with its items")]
     InvalidExtensionLength,
 
     /// An XFER_SEGMENT declares a data length beyond the local segment MRU
@@ -180,8 +182,13 @@ impl SessionInitMessage {
         let mut session_extensions = Vec::new();
         // RFC 9174 Section 4.6: parse by remaining byte length, not by count
         let mut ext_remaining = session_extensions_byte_length;
-        while ext_remaining >= 5 {
-            // Minimum extension item: flags(1) + type(2) + length(2) = 5
+        while ext_remaining > 0 {
+            // Minimum extension item: flags(1) + type(2) + length(2) = 5. A
+            // shorter residue means the list disagrees with its declared
+            // length; left in the buffer, it is parsed as the next message.
+            if ext_remaining < 5 {
+                return Err(Error::InvalidExtensionLength);
+            }
             if src_cloned.len() < 5 {
                 return Ok(None);
             }
@@ -700,8 +707,14 @@ impl TransferSegmentMessage {
             consumed += 4;
             // RFC 9174 Section 5.2.2: parse by remaining byte length, not by count
             let mut ext_remaining = transfer_extensions_byte_length;
-            while ext_remaining >= 5 {
-                // Minimum extension item: flags(1) + type(2) + length(2) = 5
+            while ext_remaining > 0 {
+                // Minimum extension item: flags(1) + type(2) + length(2) = 5.
+                // A shorter residue means the list disagrees with its
+                // declared length; left in the buffer, it is parsed as the
+                // next message.
+                if ext_remaining < 5 {
+                    return Err(Error::InvalidExtensionLength);
+                }
                 if src_cloned.len() < 5 {
                     return Ok(None);
                 }
@@ -1203,6 +1216,96 @@ mod tests {
         };
         assert_eq!(decoded.data.len() as u64, TEST_SEGMENT_MRU);
         assert!(buf.is_empty());
+    }
+
+    // The SESS_INIT prelude: header, MRUs, and an empty node ID; the caller
+    // appends the extension list length and items.
+    fn sess_init_prelude() -> BytesMut {
+        let mut buf = BytesMut::new();
+        buf.put_u8(MessageType::SESS_INIT as u8);
+        buf.put_u16(0); // keepalive interval
+        buf.put_u64(1024); // segment MRU
+        buf.put_u64(1024); // transfer MRU
+        buf.put_u16(0); // node ID length
+        buf
+    }
+
+    // UT-TCP-01: an item claiming more octets than the declared list length
+    // holds fails the message (RFC 9174 Section 4.6) rather than consuming
+    // past the declared list.
+    #[test]
+    fn sess_init_extension_overrunning_declared_length_errors() {
+        let mut buf = sess_init_prelude();
+        buf.put_u32(5); // declared list length: one header-only item
+        buf.put_u8(0); // item flags
+        buf.put_u16(0x00FF); // item type
+        buf.put_u16(200); // item length overruns the declared list
+        buf.put_bytes(0, 200);
+
+        assert!(matches!(
+            test_codec().decode(&mut buf),
+            Err(Error::InvalidExtensionLength)
+        ));
+    }
+
+    // UT-TCP-01: a declared list length too short for one item header fails
+    // the message; consumed without its residue, the residue would be parsed
+    // as the next message's header.
+    #[test]
+    fn sess_init_trailing_extension_residue_is_rejected() {
+        let mut buf = sess_init_prelude();
+        buf.put_u32(3); // declared list length below the 5-byte item header
+        buf.put_bytes(0xAA, 3);
+        buf.put_u8(MessageType::KEEPALIVE as u8); // next message on the stream
+
+        assert!(matches!(
+            test_codec().decode(&mut buf),
+            Err(Error::InvalidExtensionLength)
+        ));
+    }
+
+    // The START segment's twin of the SESS_INIT residue case: consumed without
+    // its residue, the residue would be parsed as the next message's header.
+    #[test]
+    fn xfer_segment_trailing_extension_residue_is_rejected() {
+        let mut buf = BytesMut::new();
+        buf.put_u8(MessageType::XFER_SEGMENT as u8);
+        buf.put_u8(0x02); // START, so an extension list follows
+        buf.put_u64(1); // transfer id
+        buf.put_u32(3); // declared list length below the 5-byte item header
+        buf.put_bytes(0xAA, 3);
+        buf.put_u8(MessageType::KEEPALIVE as u8); // next message on the stream
+
+        assert!(matches!(
+            test_codec().decode(&mut buf),
+            Err(Error::InvalidExtensionLength)
+        ));
+    }
+
+    // UT-TCP-01: a zero-length item value is legal (RFC 9174 Section 4.8),
+    // so a list of exactly one 5-byte item header pins the loop's boundary.
+    #[test]
+    fn sess_init_zero_length_extension_round_trips() {
+        let buf = encode_msg(Message::SessionInit(SessionInitMessage {
+            keepalive_interval: 0,
+            segment_mru: 1024,
+            transfer_mru: 1024,
+            node_id: None,
+            session_extensions: vec![SessionInitExtension {
+                flags: SessionInitExtensionFlags::default(),
+                item_type: 0x00AB,
+                item_length: 0,
+                item_value: Bytes::new(),
+            }],
+        }));
+
+        let Message::SessionInit(decoded) = decode_msg(&buf).unwrap() else {
+            panic!("expected SessionInit")
+        };
+        assert_eq!(decoded.session_extensions.len(), 1);
+        assert_eq!(decoded.session_extensions[0].item_type, 0x00AB);
+        assert_eq!(decoded.session_extensions[0].item_length, 0);
+        assert!(decoded.session_extensions[0].item_value.is_empty());
     }
 
     // UT-TCP-05: Reason Codes.
