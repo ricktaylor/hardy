@@ -90,10 +90,8 @@ pub(crate) struct Dispatcher {
     filters: FilterChains,
     cla_registry: hardy_async::sync::spin::Once<Arc<cla::registry::ClaRegistry>>,
 
-    // Dispatch queue
     dispatch_tx: storage::channel::Sender,
 
-    // Config options
     status_reports: bool,
     node_ids: Arc<node_ids::NodeIds>,
     poll_channel_depth: usize,
@@ -126,10 +124,10 @@ impl Dispatcher {
 
         let poll_channel_depth_usize: usize = config.poll_channel_depth.into();
 
-        // Create the dispatch queue channel. DispatchPending marks "queued":
-        // the consumer claims each bundle to Dispatching on dequeue, so the
-        // channel's storage poller (which recovers by this status) can never
-        // re-queue a bundle that is already being processed.
+        // DispatchPending marks "queued": the consumer claims each bundle to
+        // Dispatching on dequeue, so the channel's storage poller (which
+        // recovers by this status) can never re-queue a bundle that is
+        // already being processed.
         let (dispatch_tx, dispatch_rx) = store.channel(
             bundle::BundleStatus::DispatchPending,
             poll_channel_depth_usize,
@@ -303,7 +301,6 @@ impl Dispatcher {
 
     #[cfg_attr(feature = "instrument", instrument(skip(self, bundle)))]
     async fn delete_bundle(&self, bundle: bundle::Bundle) {
-        // Delete the bundle from the bundle store
         if let Some(storage_name) = &bundle.metadata.storage_name {
             self.store.delete_data(storage_name).await;
         }
@@ -339,10 +336,11 @@ impl Dispatcher {
                         self.report_bundle_delivery(&bundle).await;
                     }
                 }
-                // Not drop_bundle(): a completed hand-off is not a
-                // 'dropped bundle'.
-                self.report_bundle_deletion(&bundle, ReasonCode::NoAdditionalInformation)
-                    .await;
+                // Not drop_bundle(): a completed hand-off removes the bundle's
+                // "Forward pending" retention constraint and discards it (RFC
+                // 9171 §5.4 Step 5 for a forward, §5.4.2 Step 2 via §5.3 Step 2
+                // for a delivery, then §5.11); only a §5.10 deletion reports a
+                // deletion.
                 self.delete_bundle(bundle).await
             }
             OfferOutcome::Dropped(bundle, Some(reason)) => self.drop_bundle(bundle, reason).await,
@@ -490,8 +488,6 @@ pub mod tests {
         storage::{BundleMemStorage, MetadataMemStorage},
     };
 
-    // A dispatcher over the given stores, with no filters, no legacy peers
-    // and no status reports.
     pub async fn dispatcher(
         metadata_store: Arc<MetadataMemStorage>,
         data_store: Arc<BundleMemStorage>,
