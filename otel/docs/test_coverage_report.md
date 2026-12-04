@@ -72,11 +72,10 @@ The `hardy-otel` crate has no formal LLRs — it is internal infrastructure. The
 | `unknown_names_are_refused` | 5 | `ParseLogLevelError` naming the input |
 | `display_writes_the_lowercase_name` | 5 | `Display` writes the config spelling |
 | `converts_to_and_compares_with_a_level` | 5 | `From<LogLevel> for Level`; `PartialEq<Level>` both ways |
-| `deserializes_from_a_name` | 1 | `serde`: deserialize from a name |
-| `serializes_the_lowercase_name_and_parses_back` | 10 | `serde`: serialize, then parse back |
+| `serializes_the_lowercase_name_and_parses_back` | 10 | `serde`: each level writes its lowercase name and parses back |
 | `an_unknown_name_is_refused` | 1 | `serde`: refusal carries the parse error |
 
-**Total: 9 tests (3 under the `serde` feature).**
+**Total: 8 tests (2 under the `serde` feature).**
 
 ### Console Init Tests (`tests/console_init_level.rs`, `tests/console_init_rust_log.rs`, without `otlp`)
 
@@ -100,10 +99,10 @@ Uses a minimal OpenTelemetry Collector (contrib image) with file exporters. Test
 | Section | Scenario | Planned | Implemented | Status |
 | :--- | :--- | :--- | :--- | :--- |
 | UTP-OTEL-01 | Metrics bridge unit tests | 28 | 28 | Complete |
-| UTP-OTEL-01 §3.0 | `LogLevel` tests | 9 | 9 | Complete |
+| UTP-OTEL-01 §3.0 | `LogLevel` tests | 8 | 8 | Complete |
 | UTP-OTEL-01 §3.0.1 | Console `init` tests | 2 | 2 | Complete |
 | OTEL-01..03 | OTLP export integration (traces, metrics, logs) | 3 | 3 | Complete (`test_otel_export.sh`) |
-| | **Total** | **42** | **42** | **100%** |
+| | **Total** | **41** | **41** | **100%** |
 
 ## 4. Line Coverage
 
