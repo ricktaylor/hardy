@@ -15,13 +15,8 @@ mod iv;
 mod key_wrap;
 mod mac_tag;
 
-/// Return the bytes to feed into BPSec IPPT/AAD for the primary block.
-///
-/// - Already canonical (`bool = true`): borrows `raw` — zero copy.
-/// - Non-canonical (`bool = false`): re-emits to canonical form (owned).
-///   Errors if re-encoding fails — once non-canonical is confirmed we
-///   cannot silently fall back to raw bytes and produce a wrong IPPT/AAD.
-/// - Parse fails: errors — we cannot verify or produce a canonical form.
+/// The primary block's bytes for the IPPT or AAD: `raw` when canonical, else
+/// a canonical re-emit, as a wrong form must never be hashed.
 pub(super) fn canonical_primary(raw: &[u8]) -> Result<Cow<'_, [u8]>, Error> {
     match parse_exact::<(primary_block::PrimaryBlock, bool)>(raw) {
         Ok((_, true)) => Ok(Cow::Borrowed(raw)),
@@ -46,25 +41,22 @@ fn rand_array<const N: usize>() -> Result<[u8; N], Error> {
     Ok(buf)
 }
 
-/// Scope flags controlling which bundle fields are included in the IPPT (RFC 9173 Section 3.3/4.3).
+/// The scope flags selecting what the IPPT or AAD covers (RFC 9173 §3.3,
+/// §4.3).
 ///
-/// A bit carried in [`unrecognised`](Self::unrecognised) that names a flag
-/// is an alias of that flag: it encodes as the flag's bit, so the verifier
-/// includes what the bit names. Equality and hashing compare what the value
-/// encodes, so an alias equals its named flag. Signing and encryption
-/// [`canonicalize`](Self::canonicalize) the scope before computing the
-/// IPPT or AAD, so both sides agree on what it covers. Direct field writes
-/// are not canonicalized.
+/// A bit in [`unrecognised`](Self::unrecognised) that names a flag is an
+/// alias of it; signing and encryption [`canonicalize`](Self::canonicalize)
+/// the scope first, so both sides agree on what it covers. Direct field
+/// writes are not canonicalized.
 #[derive(Debug, Clone)]
 pub struct ScopeFlags {
-    /// Include the primary block in the Integrity-Protected Plaintext (bit 0).
+    /// The primary block is in the IPPT (bit 0).
     pub include_primary_block: bool,
-    /// Include the target block header in the IPPT (bit 1).
+    /// The target block header is in the IPPT (bit 1).
     pub include_target_header: bool,
-    /// Include the security block header in the IPPT (bit 2).
+    /// The security block header is in the IPPT (bit 2).
     pub include_security_header: bool,
-    /// Any unrecognised scope flag bits, preserved for forward
-    /// compatibility; zero when there are none.
+    /// The scope bits this implementation does not name.
     pub unrecognised: u64,
 }
 
@@ -78,21 +70,16 @@ impl ScopeFlags {
         unrecognised: 0,
     };
 
-    /// Folds every bit of [`unrecognised`](Self::unrecognised) that names a
-    /// flag into its named field; genuinely unrecognised bits are kept.
-    ///
-    /// A hand-built `unrecognised` encodes bit for bit, so `1 << 0`
-    /// *is* `include_primary_block` to the verifier. Code that reads the
-    /// named fields must canonicalize first, or it misreads the scope the
-    /// bytes carry.
+    /// Folds every alias bit of [`unrecognised`](Self::unrecognised) into its
+    /// named field; code that reads the named fields without it misreads the
+    /// scope the bytes carry.
     #[must_use]
     pub fn canonicalize(self) -> Self {
         Self::from(u64::from(&self))
     }
 
-    /// Whether no bit of [`unrecognised`](Self::unrecognised) names a flag —
-    /// the form [`canonicalize`](Self::canonicalize) returns. Equality
-    /// cannot tell an alias from its canonical form; this can.
+    /// Returns `true` if no bit of [`unrecognised`](Self::unrecognised) names
+    /// a flag, which `==` cannot tell.
     #[must_use]
     pub fn is_canonical(&self) -> bool {
         Self::from(self.unrecognised).unrecognised == self.unrecognised

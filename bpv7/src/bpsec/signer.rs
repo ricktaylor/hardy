@@ -18,7 +18,7 @@ use crate::{
 /// Errors that can occur during bundle signing.
 #[derive(Debug, Error)]
 pub enum Error {
-    /// The target block number is not a valid signing target (e.g., it is a BPSec block).
+    /// The target is not a valid signing target, as a security block is not.
     #[error("invalid block target {0}, either BCB or BIB block")]
     InvalidTarget(u64),
 
@@ -53,21 +53,19 @@ impl From<bpsec::Error> for Error {
 #[allow(non_camel_case_types)]
 #[derive(Clone, Hash, Eq, PartialEq)]
 pub enum Context {
-    /// BIB-HMAC-SHA2 context with the specified IPPT scope flags (RFC 9173 Section 3).
+    /// BIB-HMAC-SHA2 with the given IPPT scope flags (RFC 9173 §3).
     #[cfg(feature = "rfc9173")]
     HMAC_SHA2(rfc9173::ScopeFlags),
 
-    /// Placeholder for future context types
+    /// A placeholder for future contexts.
     #[doc(hidden)]
     __Reserved,
 }
 
 impl Context {
-    /// Whether operations under this context can share one BIB. Each
-    /// security context decides: BIB-HMAC-SHA2 shares only under a scope
-    /// that leaves the security header out, since a result bound to its
-    /// BIB's block number breaks when an RFC 9172 §3.9 split at a waypoint
-    /// moves it into a new BIB (RFC 9172 erratum 8723).
+    /// Returns `true` if operations under this context can share one BIB;
+    /// BIB-HMAC-SHA2 does only under a scope that leaves the security header
+    /// out (RFC 9172 erratum 8723).
     pub fn can_share(&self) -> bool {
         match self {
             #[cfg(feature = "rfc9173")]
@@ -83,7 +81,7 @@ struct BlockTemplate<'a> {
     key: &'a key::Key,
 }
 
-/// Accumulates BIB signing operations and rebuilds the bundle with integrity blocks.
+/// Queues BIB signing operations and rebuilds the bundle with the BIBs added.
 pub struct Signer<'a> {
     original: &'a bundle::Bundle,
     source_data: &'a [u8],
@@ -91,7 +89,6 @@ pub struct Signer<'a> {
 }
 
 impl<'a> Signer<'a> {
-    /// Creates a new signer for the given parsed bundle and its raw wire bytes.
     pub fn new(original: &'a bundle::Bundle, source_data: &'a [u8]) -> Self {
         Self {
             original,
@@ -100,21 +97,15 @@ impl<'a> Signer<'a> {
         }
     }
 
-    /// Sign a block in the bundle.
-    ///
-    /// Targets queued with the same source, context and key reference (the
-    /// same `&Key`, not merely an equal one) share one BIB when the context
-    /// lets them (see [`Context::can_share`]); otherwise each gets its own.
+    /// Targets queued with the same source, context and key reference share
+    /// one BIB when the context lets them.
     ///
     /// # Errors
     ///
-    /// Besides the target checks, signing a primary block that carries a CRC
-    /// removes it (RFC 9173 §3.8.1), changing the primary's bytes, so it is
-    /// refused with
-    /// [`PrimaryInSecurityScope`](editor::Error::PrimaryInSecurityScope)
-    /// while an operation already in the bundle has the primary in its
-    /// scope. On error, returns the signer along with the error so it can
-    /// be reused for recovery.
+    /// Besides the target checks,
+    /// [`PrimaryInSecurityScope`](editor::Error::PrimaryInSecurityScope) when
+    /// signing the primary would remove its CRC (RFC 9173 §3.8.1) under an
+    /// operation that scopes it.
     #[allow(clippy::result_large_err)]
     pub fn sign_block(
         mut self,
@@ -175,7 +166,6 @@ impl<'a> Signer<'a> {
         Ok(self)
     }
 
-    /// Applies all queued signing operations and rebuilds the bundle as raw bytes.
     pub fn rebuild(self) -> Result<Box<[u8]>, Error> {
         let source_data = self.source_data;
         self.rebuild_editor()?
@@ -184,8 +174,6 @@ impl<'a> Signer<'a> {
             .map_err(Error::from)
     }
 
-    /// Applies all queued signing operations and rebuilds the bundle,
-    /// returning both the updated `Bundle` and the serialized data.
     pub fn rebuild_bundle(self) -> Result<(bundle::Bundle, Box<[u8]>), Error> {
         let source_data = self.source_data;
         self.rebuild_editor()?
@@ -199,10 +187,9 @@ impl<'a> Signer<'a> {
             return Ok(Editor::new(self.original, self.source_data));
         }
 
-        // Where the context lets operations share a block, targets group
-        // per source, context and key: a BIB carries one parameter set, so
-        // one key (RFC 9173 §3.8.2), and the key stands for the security
-        // acceptors, which must not differ within a block (RFC 9172 §3.3).
+        // A BIB carries one parameter set, so one key (RFC 9173 §3.8.2), and
+        // the key stands for the acceptors, which cannot differ within a block
+        // (RFC 9172 §3.3).
         type GroupKey = (eid::Eid, Context, *const key::Key, Option<u64>);
         type Group<'b> = (&'b key::Key, SmallVec<[u64; 4]>);
         let mut groups = HashMap::<GroupKey, Group<'a>>::new();
@@ -222,15 +209,9 @@ impl<'a> Signer<'a> {
 
         let mut editor = Editor::new(self.original, self.source_data);
 
-        // RFC 9173 §3.8.1 states:
-        //
-        //     Prior to the generation of the IPPT, if a Cyclic Redundancy
-        //     Check (CRC) value is present for the target block of the BIB,
-        //     then that CRC value MUST be removed from the target block.
-        //
-        // Every group's CRCs go before any group's IPPT is computed: a
-        // primary-block target's CRC is part of every other target's IPPT
-        // whose scope includes the primary.
+        // RFC 9173 §3.8.1: a target's CRC is removed before any IPPT is
+        // computed, as the primary's CRC is part of every IPPT whose scope
+        // includes it.
         for target in groups.values().flat_map(|(_, targets)| targets) {
             let target_block = self
                 .original
@@ -238,13 +219,9 @@ impl<'a> Signer<'a> {
                 .get(target)
                 .expect("Missing target block");
             if !matches!(target_block.crc_type, crc::CrcType::None) {
-                // The rule applies to every target, including the primary
-                // (RFC 9171 permits the primary to carry no CRC when a BIB
-                // targets it).
                 if *target == 0 {
-                    // The primary is re-emitted canonically with no CRC, so
-                    // the IPPT, which reads it via `block(0)`, and the
-                    // rebuilt bundle agree on the CRC-removed form.
+                    // Re-emitted canonically with no CRC, so the IPPT and the
+                    // rebuilt bundle agree.
                     let mut primary = self.original.primary.clone();
                     primary.crc_type = crc::CrcType::None;
                     let canonical = primary.emit().map_err(editor::Error::from)?;
@@ -298,7 +275,6 @@ impl<'a> Signer<'a> {
     }
 }
 
-/// Signs every target of one BIB, all under one keying.
 #[allow(unused_variables)]
 fn sign_targets<'b>(
     context: &Context,
@@ -329,8 +305,7 @@ fn sign_targets<'b>(
             .collect();
     }
 
-    // Reachable with no security context feature enabled, or from a
-    // caller's `Context::__Reserved`: a typed error rather than a panic, so
-    // an unsupported context is a signature-level failure.
+    // Reachable with no context feature or from `Context::__Reserved`: a
+    // typed error, not a panic.
     Err(bpsec::Error::UnsupportedOperation)
 }

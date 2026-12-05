@@ -54,10 +54,7 @@ pub enum Error {
     #[error("scheme {0} has a text form of its own, not the unknown-scheme one")]
     KnownSchemeAsUnknown(u64),
 
-    /// Indicates a violation of the canonical CBOR encoding requirements
-    /// from RFC 9171 §4.1 — non-shortest scalar encoding, non-shortest
-    /// array head, or unexpected tags in an EID field (refused from the
-    /// tag's first byte, without reading the run).
+    /// The bytes break RFC 9171 §4.1's canonical CBOR rules, a tag included.
     #[error("the EID violates RFC 9171 canonical CBOR encoding requirements")]
     NotCanonical,
 
@@ -66,9 +63,8 @@ pub enum Error {
     InvalidCBOR(hardy_cbor::decode::Error),
 }
 
-/// Manual rather than `#[from]`: an `UnexpectedTag` from an `Untagged`
-/// decode is an RFC 9171 §4.1 violation in this domain, so it surfaces as
-/// `NotCanonical` (see `crate::error` for the rationale).
+// Manual rather than `#[from]`: an `UnexpectedTag` is an RFC 9171 §4.1
+// violation here, so it surfaces as `NotCanonical`.
 impl From<hardy_cbor::decode::Error> for Error {
     fn from(e: hardy_cbor::decode::Error) -> Self {
         match e {

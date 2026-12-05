@@ -1,7 +1,5 @@
-//! This module provides functionality for creating, parsing, and managing BPv7 bundle status reports.
-//!
-//! A `BundleStatusReport` is a type of `AdministrativeRecord` used in a Bundle Protocol agent to report
-//! on the status of a bundle. This can include events like bundle reception, forwarding, delivery, and deletion.
+//! Bundle status reports and the administrative record that carries them
+//! (RFC 9171 §6).
 
 use alloc::boxed::Box;
 
@@ -18,15 +16,15 @@ use crate::{
 /// Errors that can occur when working with status reports.
 #[derive(Error, Debug)]
 pub enum Error {
-    /// Indicates that an unknown administrative record type was encountered.
+    /// The administrative record type is unknown.
     #[error("unknown administrative record type {0}")]
     UnknownAdminRecordType(u64),
 
-    /// Indicates that a reserved and unassigned reason code (255) was used.
+    /// The reason code is the reserved 255.
     #[error("reserved status report reason code (255)")]
     ReservedStatusReportReason,
 
-    /// Error resulting from a failure to parse a field within the status report.
+    /// A field of the status report failed to parse.
     #[error("failed to parse {field}: {source}")]
     InvalidField {
         field: &'static str,
@@ -41,21 +39,17 @@ pub enum Error {
     #[error(transparent)]
     InvalidBundle(Box<crate::Error>),
 
-    /// Indicates a violation of the canonical CBOR encoding requirements
-    /// from RFC 9171 §4.1 — non-shortest scalar encoding, non-shortest
-    /// array head, or unexpected tags in a status-report field (refused
-    /// from the tag's first byte, without reading the run).
+    /// The bytes break RFC 9171 §4.1's canonical CBOR rules, a tag included.
     #[error("status report violates RFC 9171 canonical CBOR encoding requirements")]
     NotCanonical,
 
-    /// Error resulting from invalid CBOR data.
+    /// The CBOR does not decode.
     #[error(transparent)]
     InvalidCBOR(hardy_cbor::decode::Error),
 }
 
-/// Manual rather than `#[from]`: an `UnexpectedTag` from an `Untagged`
-/// decode is an RFC 9171 §4.1 violation in this domain, so it surfaces as
-/// `NotCanonical` (see `crate::error` for the rationale).
+// Manual rather than `#[from]`: an `UnexpectedTag` is an RFC 9171 §4.1
+// violation here, so it surfaces as `NotCanonical`.
 impl From<hardy_cbor::decode::Error> for Error {
     fn from(e: hardy_cbor::decode::Error) -> Self {
         match e {
@@ -80,9 +74,7 @@ impl crate::error::HasInvalidField for Error {
     }
 }
 
-/// Represents the reason for a bundle status report.
-///
-/// These codes are defined in the BPv7 specification and indicate why the status report was generated.
+/// The reason for a status report (RFC 9171 §6.1.1).
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ReasonCode {
     /// No additional information is available.
@@ -194,10 +186,7 @@ impl FromCbor for ReasonCode {
     }
 }
 
-/// Represents a status assertion, which may include a timestamp.
-///
-/// A `StatusAssertion` is used to indicate that a particular event (e.g., reception, forwarding)
-/// has occurred. It can optionally include the time at which the event happened.
+/// A status assertion: an event occurred, with the time if reported.
 #[derive(Debug, Clone)]
 pub struct StatusAssertion(pub Option<time::OffsetDateTime>);
 
@@ -216,15 +205,14 @@ fn parse_status_assertion(
     canonical: &mut bool,
 ) -> Result<Option<StatusAssertion>, Error> {
     a.parse_array(|a, s, tags| {
-        // RFC 9171 §4.1 carveout: indefinite-length array OK; non-shortest
-        // array head and unexpected tags are RFC violations.
+        // RFC 9171 §4.1: an indefinite-length array is allowed; a non-shortest
+        // head or a tag is not.
         if !s || !tags.is_empty() {
             return Err(Error::NotCanonical);
         }
         *canonical = *canonical && a.is_definite();
 
-        // `require_canonical` rather than a bare parse: a bare `bool`
-        // decode folds tag presence into the (discarded) canonical flag,
+        // A bare `bool` decode folds a tag into the discarded canonical flag,
         // silently accepting a tagged status.
         let status: bool = require_canonical(a, "status", Error::NotCanonical)?;
         if status {
@@ -246,23 +234,14 @@ fn parse_status_assertion(
     })
 }
 
-/// Represents a bundle status report.
-///
-/// This struct contains information about the status of a bundle, including which events
-/// have occurred (reception, forwarding, delivery, deletion) and the reason for the report.
+/// A bundle status report (RFC 9171 §6.1.1).
 #[derive(Default, Debug, Clone)]
 pub struct BundleStatusReport {
-    /// The ID of the bundle that this report pertains to.
     pub bundle_id: bundle::Id,
-    /// Status assertion for when the bundle was received.
     pub received: Option<StatusAssertion>,
-    /// Status assertion for when the bundle was forwarded.
     pub forwarded: Option<StatusAssertion>,
-    /// Status assertion for when the bundle was delivered.
     pub delivered: Option<StatusAssertion>,
-    /// Status assertion for when the bundle was deleted.
     pub deleted: Option<StatusAssertion>,
-    /// The reason for this status report.
     pub reason: ReasonCode,
 }
 
@@ -300,10 +279,8 @@ impl ToCbor for BundleStatusReport {
 impl FromCbor for BundleStatusReport {
     type Error = Error;
 
-    /// Strict-canonical-with-§4.1-carveout decode: non-shortest scalars
-    /// and unexpected tags are RFC violations and rejected;
-    /// indefinite-length arrays are RFC-permitted and demote the
-    /// returned `shortest` flag without erroring.
+    /// RFC 9171 §4.1: non-shortest scalars and tags are rejected; an
+    /// indefinite-length array is allowed and reported as not shortest.
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
         parse_array(data, |a, s, tags| {
             if !s || !tags.is_empty() {
@@ -341,9 +318,8 @@ impl FromCbor for BundleStatusReport {
                 fragment_info: None,
             };
 
-            // `Error::from` first, so a tag refused by `Untagged` is
-            // labelled as this domain's `NotCanonical`, not the raw cbor
-            // error.
+            // `Error::from` first, so a refused tag is this domain's
+            // `NotCanonical`.
             if let Some((Untagged(offset), s, _)) = a
                 .try_parse::<(Untagged<u64>, bool, usize)>()
                 .map_err(Error::from)
@@ -365,13 +341,10 @@ impl FromCbor for BundleStatusReport {
     }
 }
 
-/// Represents an administrative record.
-///
-/// An administrative record is a special type of bundle payload that is used for network
-/// management purposes. The only type currently supported is the `BundleStatusReport`.
+/// An administrative record (RFC 9171 §6); only the status report is
+/// supported.
 #[derive(Debug)]
 pub enum AdministrativeRecord {
-    /// A bundle status report.
     BundleStatusReport(BundleStatusReport),
 }
 
@@ -388,13 +361,10 @@ impl ToCbor for AdministrativeRecord {
 impl FromCbor for AdministrativeRecord {
     type Error = Error;
 
-    /// Strict-canonical-with-§4.1-carveout decode: non-shortest scalars
-    /// and unexpected tags are RFC violations and rejected;
-    /// indefinite-length arrays are RFC-permitted and demote the
-    /// returned `shortest` flag without erroring.
+    /// RFC 9171 §4.1: non-shortest scalars and tags are rejected; an
+    /// indefinite-length array is allowed and reported as not shortest.
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
         parse_array(data, |a, s, tags| {
-            // Canonical: reject non-shortest encodings and any tags.
             if !s || !tags.is_empty() {
                 return Err(Error::NotCanonical);
             }

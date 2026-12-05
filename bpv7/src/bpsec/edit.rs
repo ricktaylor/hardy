@@ -1,32 +1,6 @@
-//! BPSec-aware editing primitives.
-//!
-//! Layer 2 of bpv7's editing stack — adds key-aware operations to the
-//! BPSec-agnostic [`crate::editor::Editor`]. The [`BPSecEditor`] extension
-//! trait provides:
-//!
-//! - [`BPSecEditor::remove_blocks`](crate::bpsec::edit::BPSecEditor::remove_blocks) — bulk
-//!   cascade-through-encrypted-BIB block removal. Lenient: silently
-//!   retains the covered targets of any BIB that would be partially shrunk
-//!   without an available Encrypt key, and returns the actually-removed
-//!   set. For naive single-block removal that errors on any BPSec
-//!   involvement, use [`Editor::remove_block`](crate::editor::Editor::remove_block) instead.
-//! - [`BPSecEditor::remove_integrity`](crate::bpsec::edit::BPSecEditor::remove_integrity) — strip a target block's BIB
-//!   signature, restoring CRC if necessary. Keyless.
-//!
-//! and the free function [`remove_encryption`](crate::bpsec::edit::remove_encryption) decrypts a target block and
-//! rewrites it in plaintext, including the §3.8 share-target handshake with
-//! any BIB that covers the decrypted block.
-//!
-//! The bare [`crate::editor::Editor`] stays key-free and refuses cascades
-//! through encrypted BIBs with [`crate::editor::Error::BibIsEncrypted`].
-//! The capability is opt-in: callers that want it pull
-//! `use hardy_bpv7::bpsec::edit::BPSecEditor;` into scope; callers that
-//! don't, don't see the methods.
-//!
-//! Both the BPA's output doors (applying the RFC 9172 §5.1.1 removals its
-//! ingress scheduled) and external tools / third-party callers (including
-//! `rewrite::apply_rewrites`) go through this trait for anything that
-//! needs a [`key::KeySource`].
+//! Key-aware editing over [`crate::editor::Editor`]: the
+//! [`BPSecEditor`](crate::bpsec::edit::BPSecEditor) extension trait and
+//! [`remove_encryption`](crate::bpsec::edit::remove_encryption).
 
 use alloc::{boxed::Box, vec::Vec};
 
@@ -40,57 +14,15 @@ use crate::{
     editor::{Editor, EditorReader, Error as EditorError},
 };
 
-/// BPSec-aware operations on an [`Editor`]. See module docs for the
-/// capability list. Implemented on [`Editor<'_>`] in this module.
+/// BPSec-aware operations on an [`Editor`], implemented on [`Editor<'_>`] here.
 pub trait BPSecEditor: Sized {
-    /// Bulk-remove blocks with full BPSec cascade handling. Returns the
-    /// editor and the set of block numbers actually removed.
-    ///
-    /// For naive single-block removal that errors on any BPSec
-    /// involvement, use [`Editor::remove_block`](crate::editor::Editor::remove_block) (the inherent method).
-    /// For cascade-aware single-block removal, call this with a
-    /// 1-element set and inspect the returned set.
-    ///
-    /// Lenient on four fronts: (a) when the cascade would partially shrink
-    /// a BCB-encrypted BIB and no Encrypt-capable key is available, the
-    /// affected BIB's covered targets are silently retained — a dangling
-    /// BIB reference would be worse; (b) a BCB-encrypted BIB that cannot
-    /// be decrypted at all (NoKey or DecryptionFailed) is left encrypted
-    /// and skipped during staging. If such a BIB is in `blocks` it is
-    /// removed wholesale in the cascade step via `remove_block_inner`,
-    /// which strips it from its BCB's plaintext OperationSet without
-    /// needing to read the BIB body; (c) a target whose encrypted-BIB
-    /// coverage is unresolved ([`block::BibCoverage::Maybe`]) is silently
-    /// retained while any undecryptable BIB survives — removing it would
-    /// leave that BIB's ciphertext OperationSet listing a nonexistent
-    /// block for downstream key-holders; (d) the BIB that targets the
-    /// primary block is retained while another operation's scope includes
-    /// the primary ([`Editor`]'s rule), since removing it would restore the
-    /// primary's CRC and break that operation. An encrypted BIB counts as
-    /// such an operation whether or not a key is supplied: the rule judges
-    /// the bundle before the cascade stages any decrypted BIB.
-    ///
-    /// Strict on the rest: requests naming the primary block, the payload
-    /// block, or a BCB whose targets are not all also in `blocks` (which
-    /// would strand ciphertext that reparses as plaintext) are errors.
-    ///
-    /// The returned set contains the requested blocks that were actually
-    /// removed: never phantom numbers the bundle doesn't hold, and not the
-    /// blocks the leniency rules above pulled back — so an entirely
-    /// pulled-back request reports an empty set, which
-    /// [`rewrite::apply_rewrites`](crate::rewrite::apply_rewrites) maps to
-    /// "no rewrite".
-    ///
-    /// All-dead shrinks (every target of a covering BIB is in `blocks`)
-    /// need no Encrypt key: the cascade empties the OperationSet and
-    /// recursively drops the BIB.
-    ///
-    /// Targets uncovered by a removed BIB keep their original CRC type —
-    /// see [`remove_integrity`] for why no CRC is restored on this path —
-    /// except the primary block, which must carry a CRC once no BIB
-    /// targets it (RFC 9171 §4.3.1): a primary without one gains CRC32.
-    ///
-    /// [`remove_integrity`]: BPSecEditor::remove_integrity
+    /// The primary block, the payload block and a BCB without all its targets
+    /// are refused. A target is kept, and left out of the returned set, when
+    /// removing it would shrink an encrypted BIB no Encrypt key can rewrite,
+    /// would leave an undecryptable BIB listing it, or would restore the
+    /// primary's CRC under another operation's scope. No CRC is restored on
+    /// an uncovered target, except the primary, which RFC 9171 §4.3.1 wants
+    /// one on.
     #[allow(clippy::result_large_err)]
     fn remove_blocks<K>(
         self,
@@ -100,28 +32,12 @@ pub trait BPSecEditor: Sized {
     where
         K: key::KeySource + ?Sized;
 
-    /// Strip the integrity check (BIB) covering a target block. Restores
-    /// a CRC on the target if it had none and is no longer BCB-protected.
+    /// Restores a CRC on a target left with neither BIB nor BCB.
     ///
-    /// The CRC restoration is deliberately unique to this path. It edits
-    /// a *processable* BIB — a checkable integrity statement — so the CRC
-    /// preserves the continuity of protection the caller is knowingly
-    /// downgrading. Removing a BIB wholesale (via [`remove_blocks`])
-    /// restores nothing: that path exists for BIBs that cannot be
-    /// processed here (unknown context, malformed — the RFC 9172 §5.1.1
-    /// failure-drop), which never made a checkable integrity statement
-    /// this node could transcribe into a CRC it vouches for.
-    ///
-    /// Errors with [`Error::NotSigned`] if the target has no covering
-    /// BIB. Errors if the covering BIB is itself BCB-encrypted (the BIB
-    /// OpSet parse on ciphertext fails) — use [`remove_blocks`] for
-    /// that case. On the primary block, the restored CRC changes its
-    /// bytes, so it errors with
-    /// [`PrimaryInSecurityScope`](EditorError::PrimaryInSecurityScope)
-    /// while another operation's scope includes the primary, before any
-    /// edit.
-    ///
-    /// [`remove_blocks`]: crate::bpsec::edit::BPSecEditor::remove_blocks
+    /// Errors with [`Error::NotSigned`] when no BIB covers the block, when
+    /// the covering BIB is itself encrypted (use `remove_blocks`), and with
+    /// [`PrimaryInSecurityScope`](EditorError::PrimaryInSecurityScope) when
+    /// the primary's restored CRC would break another operation.
     #[allow(clippy::result_large_err)]
     fn remove_integrity(self, block_number: u64) -> Result<Self, (Self, EditorError)>;
 }
@@ -135,11 +51,8 @@ impl<'a> BPSecEditor for Editor<'a> {
     where
         K: key::KeySource + ?Sized,
     {
-        // The primary and payload blocks are never removable, and a BCB
-        // may only go together with all of its targets — removing it alone
-        // would strand ciphertext that reparses as plaintext downstream. A
-        // BIB in the request is fine: removing one wholesale is the RFC
-        // 9172 §5.1.1 failure-drop.
+        // A BCB may only go with all its targets: alone, it strands ciphertext
+        // that reparses as plaintext.
         if to_remove.contains(&0) {
             return Err((self, EditorError::PrimaryBlock));
         }
@@ -192,11 +105,9 @@ impl<'a> BPSecEditor for Editor<'a> {
             self = editor;
             let (plaintext, bib_opset) = match outcome {
                 CoveredBib::NotCovered => continue,
-                // A corrupt (undecryptable) BIB is handled as NoKey: left
-                // encrypted and unstaged here, and removed wholesale below
-                // if the caller asked for it (RFC 9172 §5.1.1). Its
-                // targets, if requested, are pulled back unless the BIB
-                // goes too.
+                // An undecryptable BIB is left encrypted and unstaged; if
+                // requested it goes wholesale (RFC 9172 §5.1.1), else its
+                // targets are pulled back.
                 CoveredBib::DecryptFailed => {
                     undecrypted_bibs.push(bib_num);
                     continue;
@@ -220,9 +131,8 @@ impl<'a> BPSecEditor for Editor<'a> {
                     .key(&bcb_opset.source, &[key::Operation::Encrypt])
                     .is_none()
                 {
-                    // Keeping the BIB intact wins over honouring delete
-                    // flags on its surviving targets; the alternative is
-                    // dangling BIB references.
+                    // A dangling BIB reference is worse than an unhonoured
+                    // delete.
                     for t in bib_opset.operations.keys() {
                         to_remove.remove(t);
                     }
@@ -230,12 +140,8 @@ impl<'a> BPSecEditor for Editor<'a> {
                 }
                 staging.reencrypt_bib_nums.push(bib_num);
             }
-            // An all-dead shrink falls through here too: the cascade
-            // empties the OperationSet and drops the BIB, no re-encryption
-            // needed. The decrypt resolves the dead targets' `Maybe`
-            // coverage to this BIB, which is what lets the cascade strip
-            // them; the survivors keep `Maybe`, as a keyless reader still
-            // sees them.
+            // An all-dead shrink empties the set and drops the BIB; the
+            // survivors keep `Maybe`, as a keyless reader still sees them.
             for &target in bib_opset.operations.keys() {
                 if to_remove.contains(&target) {
                     self.set_bib_target(target, bib_num);
@@ -245,12 +151,8 @@ impl<'a> BPSecEditor for Editor<'a> {
             decrypted_plaintexts.insert(bib_num, plaintext);
         }
 
-        // A `Maybe`-covered target must not be removed before its coverage
-        // is resolved: if an encrypted BIB survives undecrypted, dropping
-        // the target could leave that BIB's ciphertext OperationSet listing
-        // a nonexistent block for downstream key-holders. When every
-        // undecryptable BIB is itself being removed, no stale listing can
-        // survive and the targets may go.
+        // A `Maybe` target removed under a surviving undecrypted BIB would
+        // leave that BIB's ciphertext listing a block that is gone.
         if undecrypted_bibs.iter().any(|n| !to_remove.contains(n)) {
             to_remove.retain(|&n| {
                 resolved_targets.contains(&n)
@@ -260,9 +162,8 @@ impl<'a> BPSecEditor for Editor<'a> {
             });
         }
 
-        // Removing the BIB that targets the primary restores the primary's
-        // CRC (RFC 9171 §4.3.1), changing its bytes, so that BIB is
-        // retained while another operation's scope includes the primary.
+        // Removing the primary's BIB restores its CRC (RFC 9171 §4.3.1), which
+        // another operation's scope may forbid.
         let mut restore_primary_crc = false;
         if let Some(bib) = self.primary_bib()
             && to_remove.contains(&bib)
@@ -277,9 +178,7 @@ impl<'a> BPSecEditor for Editor<'a> {
             }
         }
 
-        // Stage the plaintext into the editor's templates, so
-        // `remove_from_bib_targets` reads plaintext instead of tripping on
-        // ciphertext.
+        // Staged so `remove_from_bib_targets` reads plaintext.
         for &bib_num in &staging.stage_bib_plaintext {
             let plaintext = decrypted_plaintexts
                 .get(&bib_num)
@@ -290,9 +189,7 @@ impl<'a> BPSecEditor for Editor<'a> {
                 .rebuild();
         }
 
-        // `HashSet` iteration order is non-deterministic, but the cascade
-        // is order-independent: BIB and BCB shrinkage commute. Only the
-        // requested blocks the bundle actually holds are reported, as a
+        // The cascade is order-independent, so `HashSet` order is fine; a
         // phantom number must not read as a removal.
         let removed: HashSet<u64> = to_remove
             .iter()
@@ -304,8 +201,7 @@ impl<'a> BPSecEditor for Editor<'a> {
         }
 
         for bib_num in staging.reencrypt_bib_nums {
-            // The BIB may have been all-dead-shrunk away if its plaintext
-            // OpSet was emptied — check before re-encrypting.
+            // An all-dead shrink may have dropped the BIB already.
             let Some(bcb_num) = self.block(bib_num).and_then(|(b, _)| b.bcb) else {
                 continue;
             };
@@ -338,20 +234,11 @@ impl<'a> BPSecEditor for Editor<'a> {
     }
 }
 
-/// Remove the encryption from a block in the bundle: decrypt the target
-/// under its BCB, rewrite it in plaintext, and drop the target from the
-/// BCB (removing the BCB entirely if it has no remaining targets).
+/// Decrypts `block_number` under its BCB, rewrites it in plaintext and drops
+/// it from the BCB, removing an emptied BCB.
 ///
-/// Per RFC 9172 Section 3.8 ("A BCB MUST NOT target a BIB unless it shares
-/// a security target with that BIB"), any BIB *in the same BCB* that also
-/// covers the decrypted block must itself be decrypted and stripped. That
-/// path is reached only by future multi-target security contexts:
-/// BCB-AES-GCM (RFC 9173) keeps its IV in the context parameters and so
-/// cannot share a BCB across targets ([`bcb::Operation::can_share`] is
-/// false).
-///
-/// On error, returns the editor along with the error so it can be reused
-/// for recovery.
+/// RFC 9172 §3.8: a BIB in the same BCB that covers the decrypted block is
+/// decrypted and stripped too, a path only a multi-target context reaches.
 #[allow(clippy::result_large_err)]
 pub fn remove_encryption<'a, K>(
     mut editor: Editor<'a>,
@@ -379,8 +266,7 @@ where
         Err(e) => return Err((editor, e)),
     };
 
-    // The BCB might not actually list this block (inconsistent bundle):
-    // nothing to decrypt, leave it untouched.
+    // An inconsistent bundle may not list the block: nothing to decrypt.
     let Some(op) = opset.operations.get(&block_number) else {
         return Ok(editor);
     };
@@ -400,15 +286,12 @@ where
     };
     editor = block_set.editor;
 
-    // Steal the plaintext out of the Zeroizing guard — this is an explicit
-    // 'remove the encryption', so dropping the guard is intended.
+    // Dropping the `Zeroizing` guard is the point: the plaintext goes on the
+    // wire.
     let target_payload: Box<[u8]> = core::mem::take(&mut target_payload);
 
-    // Rewrite the block in plaintext. Only restore a CRC when no BIB
-    // covers it — RFC 9172 §3.8 (and §4.8 for BCBs) forbid CRCs on
-    // BIB/BCB targets. `BibCoverage::Maybe` means a BCB-encrypted BIB
-    // exists whose targets cannot be enumerated yet; assume the worst (it
-    // might cover this block) and leave the CRC off.
+    // RFC 9172 §3.8 and §4.8 forbid a CRC on a BIB or BCB target, and a
+    // `Maybe` coverage may be one, so the CRC stays off.
     let mut block = editor
         .update_block_inner(block_number)?
         .with_data(target_payload.into_vec().into());
@@ -419,9 +302,7 @@ where
     }
     editor = block.rebuild();
 
-    // §3.8 share-target handshake (multi-target contexts only — see the
-    // doc comment): strip any BIB in this BCB that also covers the
-    // now-decrypted block.
+    // RFC 9172 §3.8: strip any BIB in this BCB that also covers the block.
     if opset.can_share() {
         let bib_targets: SmallVec<[u64; 4]> = opset
             .operations
@@ -439,7 +320,7 @@ where
             editor = ed;
             let (plaintext, bib_opset) = match outcome {
                 CoveredBib::NotCovered => continue,
-                // Can't decrypt the BIB — leaving it would violate §3.8.
+                // Leaving an undecryptable BIB would violate §3.8.
                 CoveredBib::DecryptFailed => {
                     return Err((editor, EditorError::CannotDecryptRelatedBib(bib_block_num)));
                 }
@@ -461,18 +342,12 @@ where
     editor.remove_from_bcb_targets(block_number, bcb)
 }
 
-/// Internal record of which BCB-encrypted BIBs the cascade will touch
-/// (`stage_bib_plaintext`) and the subset that survive a partial shrink
-/// and therefore need re-encryption (`reencrypt_bib_nums`).
 #[derive(Default)]
 struct CascadeStaging {
     stage_bib_plaintext: SmallVec<[u64; 4]>,
     reencrypt_bib_nums: SmallVec<[u64; 4]>,
 }
 
-/// Decode the BCB's plaintext OperationSet from the editor's current
-/// view of the BCB block. Returns `Ok(None)` if the block is missing or
-/// has no payload (defensive); `Err` only if the CBOR parse fails.
 fn decode_bcb_opset(
     editor: &Editor<'_>,
     bcb_num: u64,
@@ -490,24 +365,15 @@ fn decode_bcb_opset(
     }
 }
 
-/// Outcome of decrypting and parsing a BCB-covered BIB's OperationSet.
-/// The failure policy is left to the caller: `NoKey` is a soft skip during
-/// a bulk delete but a hard error when decrypting a block for delivery.
+/// The failure policy is the caller's: `NoKey` is a skip in a bulk delete, an
+/// error for delivery.
 enum CoveredBib {
-    /// The BCB OperationSet has no entry for this BIB — nothing to do.
     NotCovered,
-    /// Decryption failed (NoKey or DecryptionFailed).
     DecryptFailed,
-    /// Decryption succeeded but the plaintext is not a valid BIB OpSet.
     ParseFailed(EditorError),
-    /// Decryption and parse succeeded — the plaintext and its OperationSet.
     Decrypted(zeroize::Zeroizing<Box<[u8]>>, bib::OperationSet),
 }
 
-/// Decrypt a BCB-covered BIB body and parse its OperationSet, using the
-/// per-target `Operation` already decoded into `bcb_opset`. Threads the
-/// editor through (the [`EditorReader`] borrows it for the AAD lookup)
-/// and returns it alongside the [`CoveredBib`] outcome.
 fn decrypt_covered_bib<'a, K>(
     editor: Editor<'a>,
     bcb_opset: &bcb::OperationSet,
@@ -551,27 +417,9 @@ where
     }
 }
 
-/// Re-encrypt a BCB-covered BIB whose plaintext OperationSet has changed
-/// during the cascading block-delete in
-/// [`BPSecEditor::remove_blocks`](crate::bpsec::edit::BPSecEditor::remove_blocks).
-///
-/// When the cascade drops a non-security block, any BIB referencing it
-/// has its OperationSet shrunk. A shrunk BIB that (a) survives the empty
-/// check and (b) is itself covered by a BCB has stale ciphertext under
-/// that BCB and must be re-encrypted before the bundle is re-serialised.
-///
-/// Bypasses the [`encryptor::Encryptor`] orchestrator and calls
-/// [`rfc9173::bcb_aes_gcm::Operation::encrypt`] directly. AAD inputs
-/// (primary block bytes, target/source block headers) are unchanged
-/// across the cascade — only the BIB's BTSD differs — so reusing the
-/// original `scope_flags`, BCB source EID, and key is sound. The
-/// primitive generates a fresh 12-byte IV internally.
-///
-/// **Caller contract:** the BIB block must have already been updated in
-/// `editor` to carry the new plaintext OperationSet bytes.
-///
-/// Returns `(editor, error)` on encryption failure so the caller can
-/// preserve the editor for cleanup.
+/// Re-encrypts a BCB-covered BIB whose plaintext the cascade shrank; the AAD
+/// inputs are unchanged, so the original scope flags, source and key carry
+/// over. The editor must already hold the new plaintext.
 #[allow(clippy::result_large_err)]
 fn reencrypt_covered_bib<'a, K>(
     editor: Editor<'a>,
@@ -588,12 +436,9 @@ where
         mut operations,
     } = bcb_opset;
 
-    // The existing per-target Operation is the template: block numbers,
-    // and so the AAD inputs, are unchanged across the cascade, so the
-    // context parameters carry over and `encrypt` produces a fresh entry
-    // with rotated per-context state plus the ciphertext. `remove_blocks`
-    // only re-encrypts a BIB that is a target of this BCB, so the
-    // OperationSet always has an entry for it.
+    // The per-target `Operation` is the template: the AAD inputs are
+    // unchanged, so its parameters carry over; `remove_blocks` only
+    // re-encrypts a target of this BCB, so the entry exists.
     let template_op = operations.get(&bib_block_number).unwrap_or_else(|| {
         panic!(
             "BCB OperationSet must contain the target BIB {bib_block_number} being re-encrypted (logic bug)"
@@ -615,9 +460,8 @@ where
         Err(e) => return Err((editor, e)),
     };
 
-    // Overwrite the BIB block with ciphertext. The plaintext staged by
-    // the caller never reaches wire output — the editor's plan for this
-    // block now ends in the ciphertext state.
+    // The staged plaintext never reaches the wire: the plan now ends in
+    // ciphertext.
     let editor = editor
         .update_block_inner(bib_block_number)
         .unwrap_or_else(|(_, e)| {
@@ -642,8 +486,6 @@ where
     Ok(editor)
 }
 
-/// Remove integrity from a block when the BIB block number is already known.
-/// Removes the target from the BIB and restores the CRC if needed.
 #[allow(clippy::result_large_err)]
 fn remove_integrity_inner<'a>(
     mut editor: Editor<'a>,
@@ -655,9 +497,8 @@ fn remove_integrity_inner<'a>(
         .map(|(b, _)| (b.bcb.is_some(), matches!(b.crc_type, crc::CrcType::None)))
         .unwrap_or((false, false));
 
-    // Restoring the primary's CRC changes its bytes, which would break
-    // every other operation whose scope includes the primary: refused
-    // before any edit.
+    // A restored primary CRC changes bytes every operation scoping the
+    // primary covers; refused before any edit.
     if block_number == 0
         && !has_bcb
         && needs_crc

@@ -15,8 +15,7 @@ pub enum Iv {
 }
 
 impl Iv {
-    /// The sole wire entry point: the only place `InvalidIvLength` can
-    /// arise.
+    /// The sole wire entry point, so the only source of `InvalidIvLength`.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         macro_rules! sized {
             ($v:ident) => {

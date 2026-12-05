@@ -1,6 +1,5 @@
-//! This module defines the `CreationTimestamp`, a critical component of a bundle's unique identification.
-//! As per RFC 9171, it combines a timestamp with a sequence number to ensure that each bundle from a
-//! given source node can be uniquely identified, even if created at the same time.
+//! The creation timestamp that, with the source EID, identifies a bundle
+//! (RFC 9171 §4.2.7).
 
 use core::fmt::{self, Display, Formatter};
 
@@ -19,35 +18,22 @@ use crate::{
 
 static GLOBAL_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// The last `(time, sequence)` pair issued by [`CreationTimestamp::now`],
-/// packed as `dtn_millisecs << SEQ_BITS | sequence` in one atomic so issuance
-/// is lock-free and strictly monotonic per process: bundles created in the
-/// same millisecond take ascending sequence numbers, and a wall clock that
-/// steps backwards never re-issues an earlier pair.
+/// The last pair [`CreationTimestamp::now`] issued, packed
+/// `millis << SEQ_BITS | sequence`, so issuance is lock-free and monotonic.
 #[cfg(feature = "std")]
 static LAST_ISSUED: AtomicU64 = AtomicU64::new(0);
 
-/// 2^20 sequence numbers per millisecond leaves 44 bits of DTN milliseconds —
-/// good until the year 2557 (a clock reading past that clamps rather than
-/// wraps). A fresh millisecond's first sequence number is seeded from the
-/// sub-millisecond nanoseconds (< 2^20), leaving at least ~48K in-millisecond
-/// pairs; issuing more rolls the excess into the next millisecond's pairs,
-/// which stays unique and self-corrects as the clock catches up.
+/// 2^20 sequences per millisecond leaves 44 bits of milliseconds, good until
+/// 2557; a surplus rolls into the next millisecond's pairs.
 #[cfg(feature = "std")]
 const SEQ_BITS: u32 = 20;
 
-/// Represents the BPv7 Creation Timestamp, a tuple of creation time and a sequence number.
-///
-/// As defined in RFC 9171, the creation timestamp is a tuple `[time, sequence]`.
-/// The `time` is a DTN Time, which is the number of non-leap milliseconds since the
-/// DTN epoch (2000-01-01 00:00:00 UTC). If a node does not have an accurate clock,
-/// this value is set to 0.
-/// The `sequence` number is a sequence number that is larger than the sequence number
-/// of any previously transmitted bundle from the same node.
+/// The creation timestamp (RFC 9171 §4.2.7): the DTN time, `None` without an
+/// accurate clock, and a per-source sequence number.
 #[derive(Default, Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CreationTimestamp {
-    /// The time the bundle was created. `None` if the source node does not have an accurate clock.
+    /// The creation time; `None` if the source has no accurate clock.
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Option::is_none")
@@ -58,27 +44,11 @@ pub struct CreationTimestamp {
 }
 
 impl CreationTimestamp {
-    /// Creates a new `CreationTimestamp` based on the current system time.
-    ///
-    /// With a well-behaved system clock the creation time is truly the
-    /// current UTC time (as DTN milliseconds), and every call returns a
-    /// `(time, sequence)` pair strictly greater than any pair this process
-    /// has issued before, so a caller never needs to check the result for a
-    /// collision with its own earlier bundles. When the two conflict,
-    /// monotonicity wins over the clock: after a backward clock step (or a
-    /// burst past the sequence range) pairs keep climbing from the last
-    /// issued value while the wall clock catches up. A transient *forward*
-    /// clock spike consequently pins issuance high until the clock catches
-    /// up or the process restarts — deliberate, since stepping back down
-    /// could re-issue a pair minted during the spike.
-    ///
-    /// Uniqueness across process restarts rests on the wall clock moving
-    /// forward (RFC 9171 §4.2.7); each fresh millisecond's sequence numbers
-    /// start from the sub-millisecond nanoseconds, so even a restart across
-    /// a backward clock step is overwhelmingly unlikely to re-issue a
-    /// pre-restart pair.
-    ///
-    /// This function is only available when the `std` feature is enabled.
+    /// Creates a timestamp from the system clock, with every pair strictly
+    /// greater than any this process issued: after a backward clock step the
+    /// pairs keep climbing from the last issued value until the clock catches
+    /// up. Across restarts uniqueness rests on the clock moving forward (RFC
+    /// 9171 §4.2.7). Requires the `std` feature.
     #[cfg(feature = "std")]
     pub fn now() -> Self {
         let now = OffsetDateTime::now_utc();
@@ -106,12 +76,8 @@ impl CreationTimestamp {
         }
     }
 
-    /// Creates a new `CreationTimestamp` without a time value.
-    ///
-    /// The creation time is set to `None`, indicating the absence of an accurate clock.
-    /// The sequence number is generated from a globally unique atomic counter.
-    ///
-    /// This function is only available when the `std` feature is *not* enabled.
+    /// The sequence number comes from a global counter; for builds without the
+    /// `std` feature.
     pub fn new_sequential() -> Self {
         Self {
             creation_time: None,
@@ -119,8 +85,6 @@ impl CreationTimestamp {
         }
     }
 
-    /// Create a new `CreationTimestamp` with the given time and sequence
-    /// number values.
     pub fn from_parts(creation_time: Option<DtnTime>, sequence_number: u64) -> Self {
         Self {
             creation_time,
@@ -128,8 +92,6 @@ impl CreationTimestamp {
         }
     }
 
-    /// Disassembles the `CreationTimestamp` into its parts, the time value
-    /// and the sequence number.
     pub fn into_parts(self) -> (Option<DtnTime>, u64) {
         let Self {
             creation_time,
@@ -138,35 +100,24 @@ impl CreationTimestamp {
         (creation_time, sequence_number)
     }
 
-    /// Access the creation_time value of this timestamp.
     pub fn creation_time(&self) -> Option<&DtnTime> {
         self.creation_time.as_ref()
     }
 
-    /// Access the sequence number of this timestamp.
     pub fn sequence_number(&self) -> u64 {
         self.sequence_number
     }
 
-    /// Returns `true` if the `CreationTimestamp` was created by a source with an accurate clock.
-    ///
-    /// This is determined by the presence of a `creation_time` value.
+    /// Returns `true` if the source had an accurate clock, so a time is
+    /// present.
     pub fn is_clocked(&self) -> bool {
         self.creation_time.is_some()
     }
 
-    /// Converts the `CreationTimestamp` to a `time::OffsetDateTime`, if possible.
-    ///
-    /// Returns `Some(OffsetDateTime)` if the `creation_time` is present, nudged
-    /// forward by the sequence number for sub-millisecond ordering. Returns
-    /// `None` if the `creation_time` is not set.
-    ///
-    /// The sequence number is an unrestricted `u64` on the wire and need not
-    /// be nanoseconds — [`CreationTimestamp::now`] issues a per-millisecond
-    /// counter, and other implementations vary. The nudge is therefore
-    /// clamped below the millisecond resolution of
-    /// [`DtnTime`], so a sender-chosen sequence number
-    /// cannot shift the result outside the creation millisecond.
+    /// The creation time as an [`OffsetDateTime`], nudged forward by the
+    /// sequence number for ordering but clamped within the creation
+    /// millisecond, as a wire sequence number is any `u64`; `None` without a
+    /// time.
     pub fn as_datetime(&self) -> Option<OffsetDateTime> {
         let t: OffsetDateTime = self.creation_time?.into();
         Some(t.saturating_add(Duration::nanoseconds(
@@ -199,19 +150,14 @@ impl ToCbor for CreationTimestamp {
 impl FromCbor for CreationTimestamp {
     type Error = Error;
 
-    /// Strict-canonical decode per RFC 9171 §4.1: non-shortest array
-    /// head, non-shortest sub-field encoding, and unexpected tags are
-    /// rejected with `NotCanonical` (a tag on a sub-field is refused
-    /// from its first byte, without reading the run). Indefinite-length
-    /// array encoding is accepted (§4.1 carveout) and reflected in the
-    /// returned `shortest` flag as `false`.
+    /// RFC 9171 §4.1: non-shortest or tagged content is `NotCanonical`; an
+    /// indefinite-length array is accepted and reported as not shortest.
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
         parse_array(data, |a, shortest, tags| {
             if !shortest || !tags.is_empty() {
                 return Err(Error::NotCanonical);
             }
-            // `DtnTime` self-enforces canonical form, so delegate to it
-            // rather than re-checking via `require_canonical`.
+            // `DtnTime` enforces canonical form itself.
             let creation_time: DtnTime =
                 a.parse().map_field_err::<Error>("bundle creation time")?;
             let sequence_number = require_canonical(a, "sequence number", Error::NotCanonical)?;
@@ -261,10 +207,8 @@ mod tests {
         assert_eq!(nudged - base, Duration::nanoseconds(500));
     }
 
-    // Wire sequence numbers are unrestricted u64: values at or above 2^63
-    // must not wrap to a negative nanosecond offset, and large positive
-    // values must not shift the time by centuries. Both clamp to less than
-    // one millisecond.
+    // A wire sequence number is any `u64`: neither a value past 2^63 nor a
+    // large one may move the time out of the millisecond.
     #[test]
     fn as_datetime_clamps_wire_range_sequence_numbers() {
         let base = clocked(0).as_datetime().unwrap();

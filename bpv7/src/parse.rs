@@ -1,11 +1,5 @@
-//! The streaming wire parser for BPv7 bundles ([RFC 9171]). [`BundleParser`]
-//! drives the structural decode incrementally; [`parse()`] is the one-shot
-//! convenience over it. Both yield a [`Parsed`] — the authoritative byte
-//! buffer, the structural [`Bundle`], and the decoded
-//! BPSec OperationSets. Keyed BPSec validation is layered on top by composing
-//! [`crate::checks`] and [`crate::rewrite`].
-//!
-//! [RFC 9171]: https://www.rfc-editor.org/rfc/rfc9171.html
+//! The streaming wire parser for BPv7 bundles (RFC 9171): [`BundleParser`]
+//! decodes incrementally and [`parse()`] is the one-shot form over it.
 
 use alloc::boxed::Box;
 
@@ -27,11 +21,6 @@ use crate::{
 };
 
 struct BlockHeader {
-    /// `true` if the block array uses indefinite-length encoding (a trailing
-    /// `0xFF` break byte must be consumed after the CRC). `false` for the
-    /// definite-length forms (`0x85` = 5 items / no CRC, `0x86` = 6 items /
-    /// with CRC), whose item count is validated against `crc_type` by
-    /// `from_cbor`.
     is_indefinite: bool,
     number: u64,
     block_type: Type,
@@ -46,11 +35,8 @@ impl FromCbor for BlockHeader {
     type Error = Error;
 
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
-        // Block array head — RFC 9171 §4.3.2: a block SHALL be a CBOR
-        // array of 5 items (no CRC) or 6 (with CRC), and §4.1 permits the
-        // indefinite form, so the only legal head bytes are 0x85, 0x86 and
-        // 0x9F. A tag head never gets this far: the caller's
-        // `parse_canonical` rejects it from the first byte.
+        // RFC 9171 §4.3.2 and §4.1: the only legal block array heads are
+        // 0x85, 0x86 and 0x9F.
         let (is_indefinite, mut offset) = match data.first() {
             Some(&0x85) => (false, 1),
             Some(&0x86) => (false, 1),
@@ -82,20 +68,10 @@ impl FromCbor for BlockHeader {
             _ => return Err(Error::InvalidCBOR(CborError::AdditionalItems)),
         }
 
-        // Block-type-specific data byte string head. RFC 9171 §4.3.2 is
-        // categorical for this field — "a single definite-length CBOR byte
-        // string" — overriding §4.1's general carve-out, so `Bytes(None)`
-        // is rejected rather than canonicalised: a definite extent is also
-        // what makes zero-copy payload ranges and payload spooling
-        // possible.
-        //
-        // Appendix B permits an optional `#6.24` tag here and no other, the
-        // one grammar position where a tag is legal at all, so this guard
-        // is hand-rolled instead of riding `Untagged`. The only shortest
-        // form of tag 24 is `D8 18`, so any other tag head is rejected from
-        // at most three bytes, never reading an adversarial tag run; a
-        // buffer truncated inside a `D8 18` prefix falls through to the
-        // `Head` parse below, so a streamed caller gets `NeedMoreData`.
+        // RFC 9171 §4.3.2: the block data is a single definite-length byte
+        // string, so the §4.1 carve-out does not apply.
+        // Appendix B allows only tag 24 here, whose one shortest form is
+        // `D8 18`, so any other tag head is refused before its run is read.
         if let Some(first @ 0xC0..=0xDB) = data.get(offset)
             && (*first != 0xD8
                 || matches!(data.get(offset + 1), Some(b) if *b != 0x18)
@@ -145,22 +121,11 @@ impl FromCbor for BlockHeader {
     }
 }
 
-/// A successfully-parsed [`Bundle`] paired with the authoritative
-/// `Bytes` buffer the parser owns (the source of truth that the
-/// returned `Bundle::blocks` extent/data offsets index into) and its
-/// decoded BPSec OperationSet maps (BCBs and BIBs, keyed by block
-/// number). Returned by [`BundleParser::finish`] and [`parse()`].
-///
-/// Slice with `&parsed.data[block.payload_range()]` (or `block.extent`)
-/// using [`data`](Self::data) rather than a separate copy of the input —
-/// for the single-`push()` / one-shot [`parse()`] path this is the input
-/// verbatim, but the multi-`push()` streaming path freezes the
-/// concatenated staging buffer, so the offsets are only meaningful
-/// against *that* buffer.
+/// Block offsets index `data`, not the caller's copy of the input: the
+/// streaming path freezes its own staging buffer.
 pub struct Parsed {
     /// The authoritative byte buffer the returned block offsets index into.
     pub data: Bytes,
-    /// The structural bundle (primary block + blocks map).
     pub bundle: Bundle,
     /// Decoded BCB OperationSets, keyed by BCB block number.
     pub bcbs: HashMap<u64, bcb::OperationSet>,
@@ -173,94 +138,56 @@ enum State {
     PrimaryBlock(usize),
     Blocks(usize),
     Done,
-    /// Headers + all BPSec blocks parsed, and the payload block's tail is
-    /// the caller's: not complete in the buffer, or failed on what is.
-    /// Terminal, like `Done`, but `push` reports it as
-    /// [`ParserProgress::Partial`].
+    /// Terminal like `Done`, but reported as [`ParserProgress::Partial`].
     Partial,
 }
 
 /// The outcome of a [`BundleParser::push`] call.
 ///
-/// Through the header region a push answers [`NeedMore`](Self::NeedMore).
-/// Once the payload block's header has parsed, a push is terminal:
-/// [`Ready`](Self::Ready) if the bundle is complete through the outer break
-/// and its payload trailer verifies, else [`Partial`](Self::Partial), whose
-/// tail owns the rest of the payload block and its verdict.
+/// A push answers [`NeedMore`](Self::NeedMore) through the header region, and
+/// is terminal once the payload block's header has parsed.
 pub enum ParserProgress {
-    /// The header region is incomplete: more input is required before
-    /// parsing can continue. Carries a lower-bound hint for the number of
-    /// additional bytes to feed next.
+    /// The header region is incomplete; carries a lower-bound hint of the
+    /// bytes to feed next.
     NeedMore(usize),
-    /// Parsing is complete and the payload trailer verified. Carries the
-    /// concatenation of all bytes received via `push()` as a single contiguous
-    /// `Bytes`. Yielded exactly once.
+    /// The bundle is complete and its payload trailer verified; carries every
+    /// byte pushed, contiguous.
     Ready(Bytes),
-    /// Headers and all BPSec blocks are parsed; the rest of the payload block
-    /// is the tail's. `consumed` is everything received so far — headers plus
-    /// any of the payload block, possibly all of it and more; pass it to
-    /// [`BundleParser::finish`] to obtain the (header-only) [`Parsed`] index —
-    /// in that `Parsed` the payload block's `extent` may over-claim and
-    /// `data` holds only `consumed`.
-    ///
-    /// The caller owns the rest of the stream from here: it drains the
-    /// remaining bytes (e.g. from the CLA segment stream) and persists them.
-    /// `tail` is a synchronous continuation, already fed what `consumed` holds
-    /// of the payload block; feed it each subsequent run of bytes via
-    /// [`PayloadTail::push`] to carry the payload CRC and the block/outer-break
-    /// checks to completion. The tail may already have failed on the bytes in
-    /// `consumed` — a CRC mismatch, a malformed break, bytes after the outer
-    /// break — in which case its next `push`, or its `finish`, reports that.
-    /// Yielded at most once; do not `push` the parser after it.
+    /// The headers and every BPSec block are parsed; the rest of the payload
+    /// block is the tail's. Pass `consumed` to [`BundleParser::finish`] for
+    /// the header-only [`Parsed`], and feed each later run of bytes to
+    /// [`PayloadTail::push`]. Do not `push` the parser after it.
     Partial { consumed: Bytes, tail: PayloadTail },
 }
 
-/// Synchronous continuation that carries a payload block's CRC and termination
-/// checks: over the bytes the parser's buffer already holds, then across the
-/// streamed rest. Handed back in [`ParserProgress::Partial`], already fed what
-/// `consumed` holds of the payload block — and failed, if those bytes failed a
-/// check. The caller pushes each subsequent run of bytes through
-/// [`push`](Self::push); the continuation feeds the running CRC
-/// (entering the CRC-value field as zeros per RFC 9171 §4.2.2), validates the
-/// block-level and outer `0xFF` breaks, verifies the CRC, and reports when the
-/// bundle is complete. It performs no I/O and owns no storage — persisting the
-/// drained bytes is the caller's job.
+/// The continuation that carries a payload block's CRC and termination checks
+/// across the bytes still to be streamed.
+///
+/// It performs no I/O and owns no storage: persisting the drained bytes is the
+/// caller's job.
 pub struct PayloadTail {
-    /// `None` when the payload block declared no CRC; otherwise pre-fed the
-    /// block header + body prefix, and consumed by `verify_crc`.
     digest: Option<Digest>,
     crc_type: CrcType,
     is_indefinite: bool,
     phase: TailPhase,
-    /// Body bytes not yet seen (decrements through the `Body` phase).
     body_remaining: u64,
-    /// Total bytes still expected, through the outer `0xFF` break.
     remaining: u64,
-    /// Captured wire CRC value bytes (`crc_value[..crc_value_len]`).
     crc_value: [u8; 4],
     crc_filled: usize,
-    /// A check that failed on the bytes the parser fed in: reported once, by
-    /// the next `push` or by `finish`.
+    /// A check that failed on the pre-fed bytes, reported by the next `push` or
+    /// by `finish`.
     failure: Option<Error>,
 }
 
-/// Where in the post-`consumed` byte stream a [`PayloadTail`] currently is.
 enum TailPhase {
-    /// Consuming the rest of the payload body (fed to the digest).
     Body,
-    /// Expecting the 1-byte CRC byte-string head (`0x42`/`0x44`).
     CrcHead,
-    /// Capturing the CRC value bytes (not fed to the digest — zeros were).
     CrcValue,
-    /// Expecting the block array's `0xFF` break (indefinite-length blocks only).
     BlockBreak,
-    /// Expecting the bundle's outer `0xFF` break.
     OuterBreak,
-    /// Bundle complete; any further bytes are trailing data.
     Done,
 }
 
-/// Wire width of the CRC value for `crc_type` (0 if none).
 fn crc_value_len(crc_type: CrcType) -> usize {
     match crc_type {
         CrcType::CRC16_X25 => 2,
@@ -269,8 +196,6 @@ fn crc_value_len(crc_type: CrcType) -> usize {
     }
 }
 
-/// CBOR byte-string head for the CRC value (`0x42` for CRC-16, `0x44` for
-/// CRC-32). Only meaningful — and only consulted — when a CRC is present.
 fn crc_head_byte(crc_type: CrcType) -> u8 {
     match crc_type {
         CrcType::CRC16_X25 => 0x42,
@@ -279,7 +204,6 @@ fn crc_head_byte(crc_type: CrcType) -> u8 {
     }
 }
 
-/// The phase that follows the payload body, given the trailer shape.
 fn after_body(crc_type: CrcType, is_indefinite: bool) -> TailPhase {
     if !matches!(crc_type, CrcType::None) {
         TailPhase::CrcHead
@@ -316,10 +240,8 @@ impl PayloadTail {
         }
     }
 
-    /// Feeds the bytes the parser's buffer already holds, and returns whether
-    /// they complete the bundle. A check that fails on them is kept rather
-    /// than returned, so the parser still hands the tail back; the next `push`
-    /// or `finish` reports it.
+    /// A check that fails here is kept for the next `push` or `finish`, so the
+    /// parser still hands the tail back.
     fn prefeed(&mut self, data: &[u8]) -> bool {
         match self.push(data) {
             Ok(complete) => complete,
@@ -336,25 +258,18 @@ impl PayloadTail {
         self.remaining
     }
 
-    /// Payload block-type-specific data bytes not yet seen — the target's
-    /// own content, excluding the CRC and break trailer. A caller feeding a
-    /// per-target digest (e.g. a deferred payload BIB) reads this before and
-    /// after each [`push`](Self::push) to slice the body prefix of the run
-    /// out from the trailer: the body is always consumed from the front, so
-    /// `body_remaining` before minus after is the run's leading body length.
+    /// Payload body bytes not yet seen, excluding the CRC and break trailer:
+    /// the body is consumed from the front, so the difference across a
+    /// [`push`](Self::push) is the run's leading body length.
     pub fn body_remaining(&self) -> u64 {
         self.body_remaining
     }
 
-    /// Feed the next run of streamed bytes. Returns `true` once the bundle is
-    /// complete (body drained, CRC verified, breaks consumed). Errors on a CRC
-    /// mismatch ([`crc::Error::IncorrectCrc`]), a malformed trailer
-    /// ([`Error::NotCanonical`]), or bytes after the outer break
-    /// ([`Error::AdditionalData`]). On `Ok`, the whole run belonged to the
-    /// bundle and should be persisted by the caller. A tail handed back
-    /// already failed reports that failure here. After an `Err` the tail
-    /// must not be pushed again: its state past the failure is unspecified.
-    /// Every caller settles on the first `Err`.
+    /// Feeds the next run of streamed bytes and returns `true` once the bundle
+    /// is complete.
+    ///
+    /// A tail handed back already failed reports that failure here; after an
+    /// `Err` the tail must not be pushed again.
     pub fn push(&mut self, mut bytes: &[u8]) -> Result<bool, Error> {
         if let Some(failure) = self.failure.take() {
             return Err(failure);
@@ -431,10 +346,8 @@ impl PayloadTail {
         Ok(matches!(self.phase, TailPhase::Done))
     }
 
-    /// Assert the bundle completed. Errors with the failure a tail handed back
-    /// already failed carries, else with `NeedMoreData` (the still-outstanding
-    /// count) if the stream ended before the outer break — i.e. the bundle was
-    /// truncated.
+    /// Asserts the bundle completed, else reports the kept failure or
+    /// `NeedMoreData` with the outstanding count.
     pub fn finish(self) -> Result<(), Error> {
         if let Some(failure) = self.failure {
             return Err(failure);
@@ -448,9 +361,8 @@ impl PayloadTail {
         }
     }
 
-    /// Transition out of the `Body` phase, running the CRC verification eagerly
-    /// when the next thing expected is the outer break (no CRC / no block break
-    /// between here and it).
+    /// Verifies the CRC eagerly when nothing but the outer break follows the
+    /// body.
     fn enter_after_body(&mut self) -> Result<(), Error> {
         self.phase = after_body(self.crc_type, self.is_indefinite);
         if matches!(self.phase, TailPhase::OuterBreak) {
@@ -459,8 +371,6 @@ impl PayloadTail {
         Ok(())
     }
 
-    /// Compare the accumulated digest against the captured wire value. A no-op
-    /// when the block declared no CRC. Consumes the digest so it runs once.
     fn verify_crc(&mut self) -> Result<(), Error> {
         if let Some(digest) = self.digest.take()
             && !digest.verify(&self.crc_value[..crc_value_len(self.crc_type)])
@@ -478,36 +388,16 @@ pub struct BundleParser {
     state: State,
     bundle: Option<Bundle>,
 
-    /// RFC 9171 §4.4: PreviousNode, BundleAge, and HopCount blocks
-    /// MUST appear at most once per bundle. Tracked as a small set
-    /// during the streaming walk; `insert` returning `false` is the
-    /// duplicate detection.
+    /// RFC 9171 §4.4: PreviousNode, BundleAge and HopCount appear at most once.
     unique_blocks: HashSet<Type>,
 
-    /// Block numbers of every BIB encountered, recorded in walk
-    /// order. BIBs are NOT parsed inline because a BIB may itself be
-    /// the target of a BCB — in which case its body is ciphertext,
-    /// not a valid OperationSet, and we can't decrypt without keys.
-    /// `finish()` resolves this after BCBs are processed: BIBs that
-    /// aren't BCB-protected get parsed and validated (body range
-    /// recovered from `bundle.blocks[n].extent + .data`); BCB-protected
-    /// BIBs are skipped and trigger a `BibCoverage::Maybe` sweep on
-    /// the remaining BCB-covered blocks. Empty (no allocation) for
-    /// bundles with no BIBs.
+    /// BIBs decode in `finish`, once BCB coverage says whose body is
+    /// ciphertext.
     pending_bibs: SmallVec<[u64; 4]>,
 
-    /// Parsed BCB OperationSets for every BCB encountered, keyed by
-    /// BCB block number. BCB bodies are always plaintext (the ASB
-    /// describes what the BCB encrypts; the ASB itself isn't encrypted),
-    /// so we can parse them inline during `parse_blocks`. Consumed by
-    /// `finish()` for BCB cross-block validation and to mark BCB
-    /// coverage on target blocks before the BIB pass runs.
+    /// A BCB's body is never encrypted, so it decodes inline.
     bcbs: HashMap<u64, bcb::OperationSet>,
 
-    /// Set when the payload block's tail is the caller's — not complete in
-    /// the buffer, or failed on what is: the CRC continuation, fed whatever
-    /// of the payload block arrived, that `push` hands out in
-    /// [`ParserProgress::Partial`]. `None` on every other path.
     deferred: Option<PayloadTail>,
 }
 
@@ -518,8 +408,7 @@ impl Default for BundleParser {
 }
 
 impl BundleParser {
-    /// Creates a parser that grows its internal buffer in `chunk_size`-byte
-    /// increments. [`Default`] uses 4096.
+    /// The buffer grows in `chunk_size`-byte increments; [`Default`] uses 4096.
     pub fn new(chunk_size: usize) -> Self {
         Self {
             chunk_size,
@@ -533,8 +422,7 @@ impl BundleParser {
         }
     }
 
-    /// Feeds the next run of bytes and advances parsing, returning a
-    /// [`ParserProgress`] — see there for when a push is terminal.
+    /// See [`ParserProgress`] for when a push is terminal.
     ///
     /// # Panics
     ///
@@ -578,20 +466,16 @@ impl BundleParser {
                     _ => Ok(ParserProgress::Ready(bytes)),
                 }
             }
-            // `NeedMoreData` surfaces directly or wrapped in
-            // `InvalidField` labels, when a field straddles a chunk
-            // boundary and bubbles up through `parse_canonical`, so
-            // `need_more` unwraps the chain to find it.
+            // `NeedMoreData` may arrive wrapped in `InvalidField`, so
+            // `need_more` unwraps the chain.
             Err(e) => {
                 if let Some(more) = need_more(&e) {
                     let mut buf = cached.unwrap_or_else(|| match data_in.try_into_mut() {
                         Ok(b) => b,
                         Err(orig) => BytesMut::from(orig.as_ref()),
                     });
-                    // `more` is a wire-derived shortfall and only a growth
-                    // hint, never an allocation size: reserving it verbatim
-                    // lets a hostile length abort the process before the
-                    // caller's own size cap is consulted.
+                    // `more` is wire-derived: reserving it verbatim lets a
+                    // hostile length abort the process.
                     buf.reserve(more.min(self.chunk_size));
                     self.data = Some(buf);
                     Ok(ParserProgress::NeedMore(more))
@@ -602,30 +486,15 @@ impl BundleParser {
         }
     }
 
-    /// Drains the parser into the final bundle index plus the BIB and
-    /// BCB `OperationSet`s decoded along the way. Returning the
-    /// OperationSets lets the keyed BPSec filter skip a full CBOR
-    /// re-decode of every BIB/BCB body (see `bpv7/docs/TODO.md` M1).
-    /// Bundles with no BPSec return empty maps.
-    ///
-    /// `data` should be the buffer this parser handed back from
-    /// [`push`](Self::push) — the [`ParserProgress::Ready`] buffer, or the
-    /// [`ParserProgress::Partial`] `consumed` buffer. It is moved through
-    /// `finish` and returned in the [`Parsed`] result so callers have a single
-    /// authoritative byte source for the returned offsets — slicing their own
-    /// copy of the input risks aliasing against a different buffer in the
-    /// streaming case.
-    ///
-    /// After a [`ParserProgress::Partial`] the returned [`Parsed`] is
-    /// header-only: `data` holds just `consumed` and the payload block's
-    /// `extent` over-claims (its `end` lies beyond `data`). The keyless BPSec
-    /// structural checks `finish` runs are header-only, so this is sound; the
-    /// payload body — and its CRC — are the streaming caller's to validate.
+    /// `data` is the buffer [`push`](Self::push) handed back; it is returned
+    /// in the [`Parsed`] so the offsets have one authoritative source. After
+    /// a [`ParserProgress::Partial`] the result is header-only: `data` holds
+    /// just `consumed` and the payload block's `extent` over-claims.
     ///
     /// # Panics
     ///
-    /// Panics if called before [`push`](Self::push) has returned a terminal
-    /// [`ParserProgress::Ready`] or [`ParserProgress::Partial`] result.
+    /// Panics if called before [`push`](Self::push) returned a terminal
+    /// result.
     pub fn finish(mut self, data: Bytes) -> Result<Parsed, Error> {
         assert!(
             matches!(self.state, State::Done | State::Partial),
@@ -647,21 +516,8 @@ impl BundleParser {
         })
     }
 
-    /// Cross-block structural validation of every BIB / BCB against
-    /// the keyless rules from RFC 9172 §3.7 and §3.9. BCBs are processed
-    /// first so each block's BCB-coverage is known, then BIBs (skipping any
-    /// that are BCB-encrypted — their bodies are ciphertext and we can't
-    /// decode the OperationSet without keys). BCB-protected BIBs trigger a
-    /// `BibCoverage::Maybe` sweep on the remaining BCB-covered blocks.
-    ///
-    /// All errors map to existing `bpsec::Error` variants — no new
-    /// error surface. As a side effect, populates `Block::bib` and
-    /// `Block::bcb` on every targeted block so downstream filters
-    /// can query coverage directly off the block index. Drains
-    /// `self.pending_bibs` and returns the freshly-decoded BIB
-    /// `OperationSet`s so the keyed BPSec filter can reuse them
-    /// without re-decoding; `self.bcbs` is borrowed and left intact
-    /// for `finish()` to hand back to the caller.
+    /// RFC 9172 §3.7 and §3.9, keyless: BCBs first, so each block's coverage
+    /// is known, then the BIBs no BCB encrypts.
     fn validate_bpsec_structure(
         &mut self,
         data: &[u8],
@@ -705,9 +561,8 @@ impl BundleParser {
             let body = bib_block.payload_range();
             let body_end = usize::try_from(body.end).map_err(|_| CborError::TooBig)?;
             let mut o = usize::try_from(body.start).map_err(|_| CborError::TooBig)?;
-            // Bound the slice to the body: `OperationSet::from_cbor` parses
-            // a sequence, which requires `offset == data.len()` at
-            // completion, so the whole bundle would trip `AdditionalItems`.
+            // `OperationSet::from_cbor` wants the slice to end with the item,
+            // so the whole bundle would trip `AdditionalItems`.
             let ops: bib::OperationSet =
                 parse_canonical(&data[..body_end], &mut o, "BIB operation set")?;
             debug_assert_eq!(o, body_end);
@@ -731,13 +586,8 @@ impl BundleParser {
             bibs.insert(bib_block_number, ops);
         }
 
-        // Encrypted BIBs whose targets could not be read: every
-        // BCB-covered non-security block whose BIB coverage is still `None`
-        // becomes `Maybe`. Under RFC 9172 §3.9 an encrypted BIB targets
-        // only blocks a BCB also covers, so this over-approximates only
-        // where a security acceptor decrypted a target but not the BIB over
-        // it (§5.1.1 permits that, and `bpsec::edit::remove_encryption`
-        // does it), or where the sender was non-conformant.
+        // RFC 9172 §3.9: an encrypted BIB targets only blocks a BCB also
+        // covers, so every BCB-covered block with no known BIB may carry one.
         if has_undecryptable_bibs {
             for block in bundle.blocks.values_mut() {
                 if block.bcb.is_some()
@@ -753,26 +603,16 @@ impl BundleParser {
     }
 
     fn parse_start(&mut self, data: &[u8]) -> Result<usize, Error> {
-        // Bundle outer array head. RFC 9171 §4.1: a bundle SHALL be a CBOR
-        // indefinite-length array, so 0x9F is the only conformant first
-        // byte and the match below maps a definite-length head to
-        // `NotCanonical`, as §4.1's "MAY discard any sequence of bytes that
-        // does not conform" allows. The companion MAY-accept carve-out,
-        // which would transform the non-conformant bytes first, is
-        // declined: every real BPv7 encoder emits the indefinite form, and
-        // the outer 0xFF break is load-bearing both here and in the
-        // completeness check in `parse`. A `BlockHeader` is the asymmetric
-        // case, accepting 0x85/0x86/0x9F, as only the outer array is pinned
-        // to indefinite. Appendix B's `#6.55799` self-describing tag is
-        // informational, so it is rejected here too.
+        // RFC 9171 §4.1: a bundle is an indefinite-length array, so 0x9F is
+        // the only conformant first byte; §4.1's MAY-accept carve-out for a
+        // definite head is declined, as the outer break is load-bearing.
         let offset = match data.first() {
             None => return Err(Error::InvalidCBOR(CborError::NeedMoreData(1))),
             Some(0x9F) => 1,
-            // Major type 4, definite length: a canonical-encoding violation
-            // of §4.1's indefinite-length requirement, not a non-bundle.
+            // A definite-length array head: a §4.1 canonical violation, not a
+            // non-bundle.
             Some(0x80..=0x9B) => return Err(Error::NotCanonical),
-            // CBOR unsigned integer 6 == the version byte opening an
-            // RFC 5050 primary block.
+            // 0x06 opens an RFC 5050 primary block.
             Some(0x06) => return Err(Error::PossibleBpv6),
             Some(first) => return Err(Error::NotABundle(*first)),
         };
@@ -785,9 +625,8 @@ impl BundleParser {
         let primary: PrimaryBlock = parse_canonical(data, &mut offset, "primary block")
             .map_err(|e| Self::bound_primary_shortfall(data.len(), e))?;
 
-        // RFC 9171 §4.2.3-4/-5: a null source must not be a fragment, must
-        // set do_not_fragment and must request no status report; an admin
-        // record must request no status report.
+        // RFC 9171 §4.2.3-4 and §4.2.3-5: the flags a null source or an admin
+        // record may set.
         {
             let f = &primary.flags;
             let any_report = f.receipt_report_requested
@@ -802,12 +641,8 @@ impl BundleParser {
             }
         }
 
-        // A primary block has no inner byte-string wrapper — the CBOR
-        // array is the block — and must be definite-length, which
-        // `parse_canonical` enforces above through its `!s` check. So
-        // `data` always spans the full canonical extent: what BPSec hashes
-        // for the primary AAD (RFC 9173 §3.7/§4.5) and what `Builder` and
-        // `Editor` emit via `as_block`.
+        // A primary block has no byte-string wrapper and is definite-length,
+        // so `data` spans the exact extent BPSec hashes (RFC 9173 §3.7, §4.5).
         self.bundle = Some(Bundle {
             blocks: [(
                 0,
@@ -828,18 +663,13 @@ impl BundleParser {
         self.parse_blocks(data, offset)
     }
 
-    /// The pre-payload bound: everything before the payload block's data —
-    /// the primary, every extension block and the payload block's header —
-    /// must end within 256 MiB. An implementation limit, not RFC: real
-    /// header chains are kilobytes, the whole pre-payload region must be
-    /// resident for verification, and a fixed bound keeps accept/reject
-    /// decisions identical on every node regardless of pointer width.
+    /// An implementation limit, not RFC: the pre-payload region must be
+    /// resident, and a fixed bound keeps verdicts identical across pointer
+    /// widths.
     const MAX_PRE_PAYLOAD_EXTENT: u64 = 256 * 1024 * 1024;
 
-    /// Bounds an incomplete primary like the blocks after it: when the
-    /// input it still needs (a declared EID length, say) would take the
-    /// buffer past the bound, it is refused now, from the declaration alone,
-    /// rather than asking for bytes the parser must reject anyway.
+    /// Refuses an incomplete primary from its declared lengths alone when
+    /// they would exceed the bound.
     fn bound_primary_shortfall(have: usize, e: Error) -> Error {
         match need_more(&e) {
             Some(shortfall) => {
@@ -861,9 +691,8 @@ impl BundleParser {
             .expect("parse_blocks called without a bundle");
 
         loop {
-            // RFC 9171 §4.1: the outer indefinite array terminates with
-            // `0xFF`, so meeting it here means the bundle had no payload
-            // block.
+            // RFC 9171 §4.1: the outer break here means the bundle has no
+            // payload block.
             match data.get(offset) {
                 Some(&0xFF) => return Err(Error::MissingPayload),
                 None => return Err(Error::InvalidCBOR(CborError::NeedMoreData(1))),
@@ -873,12 +702,9 @@ impl BundleParser {
             let block_start = offset;
             let header: BlockHeader = parse_canonical(data, &mut offset, "block")?;
 
-            // RFC 9171 §4.4.1-3: PreviousNode, BundleAge and HopCount MUST
-            // each appear at most once. Payload uniqueness follows from its
-            // block number, a second one tripping `DuplicateBlockNumber`.
-            // The bookkeeping lands only after the block's last fallible
-            // step, as a `NeedMore` below re-parses the block from
-            // `block_start` on the next push.
+            // RFC 9171 §4.4.1-3: PreviousNode, BundleAge and HopCount appear at
+            // most once. Recorded after the block's last fallible step, as a
+            // `NeedMore` re-parses it.
             match header.block_type {
                 Type::PreviousNode | Type::BundleAge | Type::HopCount
                     if self.unique_blocks.contains(&header.block_type) =>
@@ -891,16 +717,14 @@ impl BundleParser {
                 return Err(Error::DuplicateBlockNumber(header.number));
             }
 
-            // RFC 9171 §4.2.3-4 / §4.2.3-5: an admin-record or null-source
-            // bundle MUST NOT have the `report_on_failure` flag set on any
-            // extension block.
+            // RFC 9171 §4.2.3-4 and -5: no `report_on_failure` on an admin
+            // record's or a null source's extension blocks.
             if bundle.primary.forbids_report_on_failure() && header.flags.report_on_failure {
                 return Err(Error::InvalidFlags);
             }
 
-            // Per §4.3.2 the byte string is definite-length, so the body
-            // end is known from the header, and so is the post-trailer end
-            // (CRC head byte and value per §4.2.2, plus a possible break).
+            // §4.3.2: the body is definite-length, so the block's end is known
+            // from its header.
             let block_start_u64 = block_start as u64;
             let body_end = block_start_u64
                 .checked_add(header.data_end)
@@ -912,11 +736,9 @@ impl BundleParser {
 
             let is_payload = matches!(header.block_type, Type::Payload);
 
-            // Everything before the payload body — every extension block
-            // and the payload block's header — must end within
-            // `MAX_PRE_PAYLOAD_EXTENT`, as callers slice header extents as
-            // `usize` on the strength of it. The check fires from the
-            // declared lengths alone, before any body byte arrives.
+            // Callers slice header extents as `usize` on the strength of
+            // `MAX_PRE_PAYLOAD_EXTENT`; the check fires from the declared
+            // lengths alone.
             if is_payload {
                 let payload_data_start = block_start_u64.saturating_add(header.data_start);
                 if payload_data_start > Self::MAX_PRE_PAYLOAD_EXTENT {
@@ -926,9 +748,8 @@ impl BundleParser {
                 return Err(Error::PrePayloadTooLarge(extent_end));
             }
 
-            // The payload block's trailer (CRC, breaks) is the tail's, fed
-            // whatever of the block the buffer holds (see `ParserProgress`).
-            // Extension blocks must arrive whole and are checked inline.
+            // Extension blocks arrive whole and are checked inline; the payload
+            // block's trailer is the tail's.
             let mut payload_tail = None;
             if is_payload {
                 let digest = match header.crc_type {
@@ -939,10 +760,8 @@ impl BundleParser {
                         Some(digest)
                     }
                 };
-                // The bundle ends with the payload block's trailer and the
-                // outer break, kept in `u64`: an extent ending at
-                // `u64::MAX` leaves no room for the break, so the declared
-                // length is unrepresentable and the declaration too big.
+                // An extent ending at `u64::MAX` leaves no room for the outer
+                // break, so the declaration is too big.
                 let bundle_end = extent_end
                     .checked_add(1)
                     .ok_or(Error::InvalidCBOR(CborError::TooBig))?;
@@ -960,8 +779,7 @@ impl BundleParser {
                     payload_tail = Some(tail);
                 }
             } else if (data.len() as u64) < body_end {
-                // An extension block's body must arrive whole, and a
-                // shortfall beyond `usize` is unrepresentable here.
+                // A shortfall beyond `usize` is unrepresentable here.
                 let shortfall =
                     usize::try_from(body_end - data.len() as u64).map_err(|_| CborError::TooBig)?;
                 return Err(Error::InvalidCBOR(CborError::NeedMoreData(shortfall)));
@@ -980,29 +798,23 @@ impl BundleParser {
                     digest.push(&data[block_start..crc_value_start]);
                     let crc_value_end = digest.push_zeros() + crc_value_start;
                     digest.push(&data[crc_value_end..offset]);
-                    // consume_crc above already enforced the exact
-                    // value length, so no length pre-check is needed.
+                    // The slice is in bounds: `consume_crc` enforced the value
+                    // length.
                     if digest.finalize() != data[crc_value_start..crc_value_end] {
                         return Err(crc::Error::IncorrectCrc.into());
                     }
                 }
             }
 
-            // A BCB is decoded inline, its body always plaintext: the
-            // OperationSet describes what the BCB encrypts and is never
-            // itself encrypted. A BIB may be the target of a BCB, so its
-            // body may be ciphertext that would fail to decode here, or
-            // decode to garbage on a chance CBOR shape match; its body
-            // range is stashed for `finish` to decide, once BCB coverage on
-            // each block is known.
+            // A BCB's body is never encrypted, so it decodes inline; a BIB's
+            // may be ciphertext under a BCB, so `finish` decides once coverage
+            // is known.
             let bcb_ops = match header.block_type {
                 Type::BlockSecurity => {
                     let mut o = block_start
                         + usize::try_from(header.data_start).map_err(|_| CborError::TooBig)?;
                     let body_end = block_start
                         + usize::try_from(header.data_end).map_err(|_| CborError::TooBig)?;
-                    // See the BIB call in `finish` for the slice-bound
-                    // rationale.
                     Some(parse_canonical::<bcb::OperationSet>(
                         &data[..body_end],
                         &mut o,
@@ -1012,7 +824,6 @@ impl BundleParser {
                 _ => None,
             };
 
-            // Past every fallible step for this block — record it.
             match header.block_type {
                 Type::PreviousNode | Type::BundleAge | Type::HopCount => {
                     self.unique_blocks.insert(header.block_type);
@@ -1056,19 +867,9 @@ impl BundleParser {
     }
 }
 
-/// Extract a `NeedMoreData` shortfall from an error, seeing through the
-/// `InvalidField` field-label chain that wrap-time conversion builds around
-/// errors from nested field parses. `NeedMoreData` always means "the input
-/// is truncated here", never "this is malformed", so any occurrence in the
-/// chain is a genuine need-more signal for the streaming `push` loop.
-/// Returns the innermost shortfall (a lower-bound hint for buffer
-/// reservation).
-///
-/// Each domain gets its own recursive helper, and every arm that is not a
-/// wrapper or a shortfall falls through to `None`. A newly wrapped domain
-/// therefore needs an arm added here by hand: without one it reads as "not
-/// a shortfall", and the streaming `push` loop reports the truncation as
-/// malformed input instead of asking for more.
+/// The innermost `NeedMoreData` shortfall in `e`, seen through the
+/// `InvalidField` wrappers; a newly wrapped domain needs an arm here, or its
+/// truncation reads as malformed input.
 fn need_more(e: &Error) -> Option<usize> {
     match e {
         Error::InvalidCBOR(e) => cbor_need_more(e),
@@ -1103,10 +904,6 @@ fn bpsec_need_more(e: &bpsec::Error) -> Option<usize> {
     }
 }
 
-/// Wire-form length of a block's post-body trailer: optional CRC byte
-/// string (head byte 0x42 / 0x44 + 2 / 4 value bytes, §4.2.2) and an
-/// optional `0xFF` break if the block array used indefinite-length
-/// encoding.
 fn trailer_byte_len(crc_type: CrcType, is_indefinite_array: bool) -> usize {
     let crc_len = match crc_type {
         CrcType::None => 0,
@@ -1117,14 +914,8 @@ fn trailer_byte_len(crc_type: CrcType, is_indefinite_array: bool) -> usize {
     crc_len + if is_indefinite_array { 1 } else { 0 }
 }
 
-/// Consume the bytes after a block's body: the CRC byte string (if
-/// declared) and any trailing `0xFF` break for indefinite-length block
-/// arrays. Strict canonical layout per §4.2.2 / §4.3.2 makes the CRC
-/// head byte exact (`0x42` for CRC-16, `0x44` for CRC-32) and the
-/// value length fixed (2 or 4), so this reduces to byte matching plus
-/// arithmetic. Returns the new cursor position plus the absolute start
-/// offset of the CRC value bytes (if any), for the caller to run
-/// `Digest::finalize` over the now-known full block extent.
+/// Returns the cursor after the trailer and the start of the CRC value bytes,
+/// if any.
 fn try_consume_block_after_body(
     data: &[u8],
     mut offset: usize,
@@ -1149,12 +940,8 @@ fn try_consume_block_after_body(
     Ok((offset, crc_value_start))
 }
 
-/// Strict-shape CRC byte-string consumer: expects `head` (0x42 or 0x44)
-/// at `data[*offset]`, followed by exactly `value_len` value bytes.
-/// Returns the absolute offset of the first CRC value byte and advances
-/// `*offset` past the CRC. `NeedMoreData` is reported for the exact
-/// shortfall, so an extension block whose trailer has not arrived waits for
-/// it; any other shape is a canonical-encoding violation.
+/// `NeedMoreData` carries the exact shortfall, so an extension block whose
+/// trailer has not arrived waits for it.
 fn consume_crc(
     data: &[u8],
     offset: &mut usize,
@@ -1175,18 +962,9 @@ fn consume_crc(
     Ok(value_start)
 }
 
-/// Parses a `T` from `data` starting at `*offset`, advancing `*offset`
-/// by the bytes consumed (TooBig on overflow). Fails with `NotCanonical`
-/// if the encoding isn't shortest-form; labels both that failure and any
-/// underlying parse error with `field` (so the diagnostic carries the
-/// field name in either case). A non-shortest encoding is rejected
-/// outright as `NotCanonical`.
-/// Decodes through [`Untagged`], so a tag run in front of the item is
-/// rejected from its first byte without being read, surfacing as a
-/// field-labelled `NotCanonical` (the `Error::from` conversion below is
-/// what translates the cbor-level rejection into the domain error). The
-/// one grammar position where a tag is legal (`#6.24` on block data) has
-/// its own hand-rolled guard in `BlockHeader::from_cbor` instead.
+/// Decodes through [`Untagged`], so a tag run is refused from its first byte;
+/// the one legal tag, `#6.24` on block data, has its own guard in
+/// `BlockHeader::from_cbor`.
 fn parse_canonical<T>(data: &[u8], offset: &mut usize, field: &'static str) -> Result<T, Error>
 where
     T: FromCbor,
@@ -1208,12 +986,8 @@ where
     Ok(v)
 }
 
-/// Array-element decode that accepts non-canonical encodings —
-/// for CBOR array fields (EIDs, timestamps) where RFC 9171 §4.1 permits
-/// indefinite-length encoding. Returns the value and its canonical flag;
-/// the caller accumulates the flag to decide whether re-encoding is
-/// needed. Still decodes through [`Untagged`] — §4.1 has no carveout for
-/// tags. The strict counterpart (shortest-form required) is
+/// Decodes an array element that RFC 9171 §4.1 lets be non-canonical,
+/// returning its canonical flag; the strict counterpart is
 /// [`crate::error::require_canonical`].
 pub(super) fn parse_item<T>(block: &mut Array<'_>, field: &'static str) -> Result<(T, bool), Error>
 where
@@ -1225,15 +999,9 @@ where
     Ok((v, s))
 }
 
-/// Cold path: the block-array first byte wasn't `0x85`, `0x86`, or
-/// `0x9F`. Re-parse via `Head` to distinguish "not an array" from
-/// "definite-length array with the wrong item count" (the latter is
-/// still a canonical violation, but we map it to `InvalidCBOR` for
-/// diagnostic continuity with the underlying CBOR machinery). The
-/// re-parse is bounded: a tag head never reaches here — the caller's
-/// `parse_canonical` rejects a tag run from its first byte — and for any
-/// non-tag first byte the `Head` tag scan exits immediately, so this
-/// reject path stays free of attacker-driven work and allocation.
+/// The cold path for a bad block array head: a `Head` re-parse tells "not an
+/// array" from "wrong item count", and stays bounded as a tag head never
+/// reaches here.
 #[cold]
 fn slow_block_array_error(data: &[u8]) -> Error {
     match decode::parse::<(Head, bool, usize)>(data) {
@@ -1249,15 +1017,8 @@ fn slow_block_array_error(data: &[u8]) -> Error {
     }
 }
 
-/// One-shot bundle parse: feeds `data` to a fresh [`BundleParser`],
-/// asserts it parsed to completion (otherwise the input was truncated
-/// — returned as `InvalidCBOR(NeedMoreData)`), then returns the
-/// finalised [`Parsed`].
-///
-/// For streamed input arriving in pieces, drive a [`BundleParser`]
-/// directly via [`BundleParser::push`] until it yields
-/// [`ParserProgress::Ready`] (complete) or [`ParserProgress::Partial`]
-/// (headers parsed, the rest still to come — the caller drains it).
+/// A truncated input is `InvalidCBOR(NeedMoreData)`; for input arriving in
+/// pieces, drive a [`BundleParser`] directly.
 pub fn parse(data: Bytes) -> Result<Parsed, Error> {
     let mut parser = BundleParser::default();
     let data = match parser.push(data)? {
@@ -1276,13 +1037,8 @@ pub fn parse(data: Bytes) -> Result<Parsed, Error> {
 
     let parsed = parser.finish(data)?;
 
-    // `extent.end` is a `u64` derived from an attacker-controlled
-    // byte-string length and can exceed both the buffer and `usize` on
-    // 32-bit targets, so the bounds test runs in `u64` before any cast:
-    // casting first would truncate the high bits and could let a huge
-    // declared payload alias onto an in-bounds index, falsely accepting a
-    // truncated bundle. A payload ending at or past the buffer end leaves
-    // no room for the outer break, so the bundle was truncated.
+    // `extent.end` is wire-derived and can exceed `usize` on 32-bit targets,
+    // so the bound is tested in `u64` before the conversion.
     let payload_end = parsed
         .bundle
         .blocks
@@ -1298,9 +1054,8 @@ pub fn parse(data: Bytes) -> Result<Parsed, Error> {
         )));
     }
 
-    // The outer bundle array is always indefinite-length, so in a complete
-    // bundle the outer 0xFF break sits at `payload_end` with nothing after
-    // it.
+    // A complete bundle's outer break sits at `payload_end` with nothing
+    // after.
     let payload_end = usize::try_from(payload_end).expect("payload_end < data_len");
     if parsed.data[payload_end] != 0xFF || payload_end + 1 != parsed.data.len() {
         return Err(Error::AdditionalData);
@@ -1313,13 +1068,8 @@ pub fn parse(data: Bytes) -> Result<Parsed, Error> {
 mod tests {
     use super::*;
 
-    // A block whose byte-string body header claims far more bytes than are
-    // present must not drive an unbounded `BytesMut::reserve`: the raw wire
-    // shortfall aborts the process with a capacity overflow before any
-    // caller size cap is consulted, a remotely reachable DoS the
-    // `random_bundles` fuzzer found. The guarded regression is
-    // abort-versus-return, so the assertion is on graceful failure rather
-    // than a specific error variant, which evolves down the parse train.
+    // The fuzzer found an unbounded `reserve` abort, so the assertion is on
+    // graceful failure, not a variant.
     #[test]
     fn oversized_block_length_does_not_abort_the_reserve() {
         let (bundle, full) =
@@ -1328,10 +1078,8 @@ mod tests {
                 .build(crate::creation_timestamp::CreationTimestamp::now())
                 .unwrap();
 
-        // A valid canonical primary keeps the input on the block-length
-        // path across the whole parse train; the unknown extension block
-        // then claims 2^63 body bytes, past `isize::MAX`, so an unclamped
-        // `reserve` aborts with a capacity overflow.
+        // The unknown extension block claims 2^63 body bytes, past
+        // `isize::MAX`.
         let payload_start = usize::try_from(bundle.blocks[&1].extent.start).unwrap();
         let mut input = full[..payload_start].to_vec();
         input.extend_from_slice(&[

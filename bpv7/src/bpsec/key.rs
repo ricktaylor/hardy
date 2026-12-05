@@ -5,20 +5,17 @@ use zeroize::Zeroizing;
 
 use crate::{HashSet, eid};
 
-/// Resolves cryptographic keys for BPSec operations by source EID and required operations.
+/// Resolves keys for BPSec operations by source EID and required operations.
 pub trait KeySource {
-    /// Get the key suitable for the specified operations from the given source.
-    /// Returns None if no key is available for this source/operations.
-    /// If a key is returned, it is expected to be valid for the operation;
-    /// verification/decryption failure with a provided key indicates corruption.
+    /// A returned key is expected to be valid, so a failure with it indicates
+    /// corruption.
     fn key<'a>(&'a self, source: &eid::Eid, operations: &[Operation]) -> Option<&'a Key>;
 }
 
-/// A collection of cryptographic keys that implements [`KeySource`] by linear search.
+/// Keys searched linearly as a [`KeySource`].
 #[derive(Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct KeySet {
-    /// The keys available for BPSec operations.
     pub keys: Vec<Key>,
 }
 
@@ -46,27 +43,23 @@ impl KeySource for KeySet {
 #[derive(Default, Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct Key {
-    /// The key type (e.g., symmetric octet sequence, elliptic curve, RSA).
     #[cfg_attr(feature = "serde", serde(flatten))]
     pub key_type: Type,
 
-    /// The key management algorithm, if applicable.
     #[cfg_attr(feature = "serde", serde(flatten))]
     pub key_algorithm: Option<KeyAlgorithm>,
 
-    /// The content encryption algorithm, if applicable.
     #[cfg_attr(feature = "serde", serde(flatten))]
     pub enc_algorithm: Option<EncAlgorithm>,
 
-    /// Permitted operations for this key (e.g., sign, verify, encrypt, decrypt).
     #[cfg_attr(feature = "serde", serde(rename = "key_ops"))]
     pub operations: Option<HashSet<Operation>>,
 
-    /// Optional key identifier (JWK `kid`). Not used internally; available for crate users.
+    /// The JWK `kid`; unused by the crate.
     #[cfg_attr(feature = "serde", serde(rename = "kid"))]
     pub id: Option<String>,
 
-    /// Intended key usage (JWK `use`). Not used internally; available for crate users.
+    /// The JWK `use`; unused by the crate.
     #[cfg_attr(
         feature = "serde",
         serde(rename = "use", skip_serializing_if = "Option::is_none")
@@ -74,18 +67,14 @@ pub struct Key {
     pub key_use: Option<Use>,
 }
 
-/// Raw symmetric key bytes: zeroized on drop, length-only `Debug`, no
-/// `Display`, base64url in serde (JWK `k`). The bytes are reachable only
-/// through the deliberately named [`SecretBytes::expose_secret`].
+/// Raw symmetric key bytes: zeroized on drop, length-only `Debug`, reachable
+/// only through [`expose_secret`](Self::expose_secret).
 #[derive(Clone)]
 pub struct SecretBytes(Zeroizing<Box<[u8]>>);
 
 impl SecretBytes {
-    /// Builds the secret from raw bytes.
-    ///
-    /// The input is moved into a zeroize guard before any conversion, so
-    /// no reallocation can strand an unwiped copy on the heap. Callers
-    /// passing a borrowed slice should wipe their own source buffer.
+    /// Moves the bytes into a zeroize guard before any conversion, so no
+    /// reallocation strands an unwiped copy.
     pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
         let guarded = Zeroizing::new(bytes.into());
         let mut out = Zeroizing::new(alloc::vec![0u8; guarded.len()].into_boxed_slice());
@@ -126,8 +115,8 @@ impl serde::Serialize for SecretBytes {
 impl<'de> serde::Deserialize<'de> for SecretBytes {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s: Zeroizing<String> = Zeroizing::new(serde::Deserialize::deserialize(d)?);
-        // Decode into a wiped buffer sized by the base64 estimate, then
-        // copy into an exactly-sized buffer: no unwiped temporaries.
+        // Decoded into a wiped buffer, then copied exactly sized: no unwiped
+        // temporaries.
         let mut buf = Zeroizing::new(alloc::vec![0u8; decoded_len_estimate(s.len())]);
         let n = BASE64_URL_SAFE_NO_PAD
             .decode_slice(s.as_bytes(), &mut buf)
@@ -138,9 +127,8 @@ impl<'de> serde::Deserialize<'de> for SecretBytes {
     }
 }
 
-/// JWK key type (`kty`) as defined in RFC 7517.
-///
-/// The `Debug` derive is safe: `SecretBytes` self-redacts.
+/// The JWK key type (`kty`, RFC 7517); `Debug` is safe, as `SecretBytes`
+/// redacts itself.
 #[derive(Default, Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(tag = "kty"))]
@@ -150,10 +138,9 @@ pub enum Type {
     EllipticCurve,
     /// RSA key.
     RSA,
-    /// Symmetric octet sequence (`oct`), used by HMAC-SHA2 and AES-GCM contexts.
+    /// A symmetric octet sequence (`oct`), as HMAC-SHA2 and AES-GCM use.
     #[cfg_attr(feature = "serde", serde(rename = "oct"))]
     OctetSequence {
-        /// The raw symmetric key bytes, base64url-encoded for serialization.
         #[cfg_attr(feature = "serde", serde(rename = "k"))]
         key: SecretBytes,
     },
@@ -164,10 +151,7 @@ pub enum Type {
 }
 
 impl Type {
-    /// Builds a symmetric octet-sequence key (`kty: oct`) from raw bytes.
-    ///
-    /// The bytes are zeroized on drop; callers do not need to handle the
-    /// [`SecretBytes`] wrapper themselves.
+    /// Builds a symmetric `oct` key from raw bytes, zeroized on drop.
     pub fn octet_sequence(key: impl Into<Vec<u8>>) -> Self {
         Self::OctetSequence {
             key: SecretBytes::new(key),

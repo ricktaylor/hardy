@@ -1,15 +1,5 @@
-//! Composable BPSec validation primitives over a structurally-parsed bundle.
-//!
-//! Each helper is policy-free: it produces facts (classifications,
-//! decrypt/verify outcomes, coverage stamps) and applies no policy of its
-//! own. Consumers — the BPA ingress pipeline, the bpv7 CLI tools — compose
-//! the helpers they need (or call [`verify`] for the whole keyed pass) and
-//! layer their own policy on top. The structural parser lives in
-//! [`crate::parse`]; rewrite application in [`crate::rewrite`].
-//!
-//! The §A–§E pipeline these helpers implement — what each `A1` / `A2` /
-//! `A3` / `B` / `B6` / `C7` / `C8` / `D` / `E` label means — is documented
-//! in `bpv7/docs/parser_design.md`.
+//! Policy-free BPSec validation primitives over a parsed bundle; the §A–§E
+//! labels follow `bpv7/docs/parser_design.md`.
 
 use alloc::{boxed::Box, vec::Vec};
 
@@ -21,13 +11,8 @@ use crate::{
     error::CaptureFieldErr,
     reader::{Availability, PlainReader, Reader},
 };
-/// View into a partially-processed bundle for BPSec operations.
-///
-/// Returns the current best payload for each block: a decrypted body if a
-/// BCB target has been decrypted, an in-progress canonical rewrite if its
-/// OperationSet was shrunk, or the original byte range from `source_data`.
-/// Takes `&HashMap<u64, block::Block>` directly — no Bundle type
-/// dependency.
+/// A reader over each block's current best payload: decrypted, rewritten or
+/// original.
 struct OverlayReader<'a> {
     blocks: &'a HashMap<u64, block::Block>,
     source_data: &'a [u8],
@@ -67,53 +52,33 @@ where
     hardy_cbor::decode::parse_exact::<T>(data).map_field_err(field)
 }
 
-/// Output of [`classify_unsupported`]: the blocks this node can't process,
-/// classified by what the caller may do about them.
+/// The blocks this node cannot process, from [`classify_unsupported`], by
+/// what the caller may do about them.
 #[derive(Debug, Default)]
 pub struct Classification {
-    /// Unrecognised blocks flagged `delete_block_on_failure`. The caller
-    /// decides whether to honour the request (schedule them for removal).
+    /// Unrecognised blocks flagged `delete_block_on_failure`.
     pub unrecognised_deletable: SmallVec<[u64; 4]>,
-    /// Plaintext BIB blocks with an unrecognised security context, flagged
-    /// `delete_block_on_failure`. The caller decides whether to honour:
-    /// removing each from its own `bib_ops` map and scheduling the block
-    /// for removal.
+    /// Plaintext BIBs with an unrecognised context, flagged
+    /// `delete_block_on_failure`.
     pub bib_deletable: SmallVec<[u64; 4]>,
-    /// At least one unrecognised (non-security) block had
-    /// `report_on_failure` set.
+    /// An unrecognised block set `report_on_failure`.
     pub report_unsupported_block: bool,
-    /// At least one BCB/BIB carrying an unsupported security operation had
-    /// `report_on_failure` set.
+    /// A security block with an unsupported operation set `report_on_failure`.
     pub report_unsupported_security: bool,
 }
 
-/// §A: Classify the blocks this node can't process — `Type::Unrecognised`
-/// blocks (A1), BCBs with an unsupported security operation (A2), and
-/// plaintext BIBs with an unsupported security operation (A3) — into the
-/// per-flag [`Classification`] facts. If any such block sets
-/// `delete_bundle_on_failure`, returns `Err(Error::Unsupported(n))` for an
-/// A1 block, or the security block's
-/// [`unsupported_error`](bpsec::bib::OperationSet::unsupported_error) for
-/// an A2/A3 block — so the caller can tell the two kinds apart. The facts
-/// do not survive that `Err`; a caller that reports the deletion needs
-/// them, and takes both from [`classify_unsupported_and_verdict`].
+/// §A: classifies the blocks this node cannot process into
+/// [`Classification`] facts; a block that sets `delete_bundle_on_failure`
+/// returns `Err` instead, `Error::Unsupported` for an unrecognised block and
+/// the security block's own error otherwise.
 ///
-/// `supported` lists block-type codes the caller actually understands
-/// (e.g. extension types it has registered handlers for); a
-/// `Type::Unrecognised(t)` block whose `t` is in `supported` is treated as
-/// recognised and ignored. Pass `&[]` when the caller supports no
-/// extension types beyond the bpv7 built-ins.
-///
-/// BCB-encrypted BIBs aren't visible here — their bodies are ciphertext;
-/// they surface in §B after decryption. Pure classification: the caller
-/// decides whether to honour the `*_deletable` lists.
+/// A `Type::Unrecognised(t)` block with `t` in `supported` counts as
+/// recognised. BCB-encrypted BIBs surface in §B, after decryption.
 ///
 /// # Panics
 ///
-/// Panics if `bcb_ops` / `bib_ops` name a block number absent from
-/// `blocks`. The three arguments are companion outputs of a single
-/// [`parse`](crate::parse::parse) over the same bundle; mixing outputs
-/// from different parses is a caller error, not a recoverable state.
+/// Panics if `bcb_ops` or `bib_ops` name a block absent from `blocks`: the
+/// three are companion outputs of one [`parse`](crate::parse::parse).
 pub fn classify_unsupported(
     blocks: &HashMap<u64, block::Block>,
     bcb_ops: &HashMap<u64, bpsec::bcb::OperationSet>,
@@ -126,13 +91,9 @@ pub fn classify_unsupported(
     }
 }
 
-/// [`classify_unsupported`]'s facts and its delete-bundle verdict together.
-/// The [`Classification`] is complete even when a block demands the
-/// bundle's deletion, so a caller reporting that deletion still sees which
-/// blocks request a status report: RFC 9171 §5.6 Step 4 reports, then
-/// deletes. The verdict is the error [`classify_unsupported`] returns: an A1
-/// block's before an A2 block's before an A3 block's, and within a kind the
-/// first such block visited.
+/// [`classify_unsupported`]'s facts together with its verdict, complete even
+/// when a block demands the bundle's deletion: RFC 9171 §5.6 Step 4 reports,
+/// then deletes.
 ///
 /// # Panics
 ///
@@ -204,21 +165,13 @@ pub fn classify_unsupported_and_verdict(
     (out, verdict)
 }
 
-/// §B: For every BCB-encrypted BIB, decrypt the body, parse the
-/// `bib::OperationSet`, run §3.8 / §3.9 structural checks, stamp BIB
-/// coverage on every target, stash the plaintext into `decrypted_data`,
-/// and insert the freshly-decoded OperationSet into `bib_ops`.
+/// §B: decrypts every BCB-encrypted BIB, checks it, stamps its coverage and
+/// adds its operation set to `bib_ops`; returns the BIBs whose ciphertext did
+/// not authenticate (RFC 9172 §5.1.1), for the caller's failure policy.
 ///
-/// Returns the block numbers of any BIBs that failed to decrypt
-/// (`DecryptionFailed` — ciphertext corrupt, RFC 9172 §5.1.1). The
-/// caller applies the failure policy: for a Verifier, failure-drop
-/// (schedule for removal); for a strict acceptor, reject the bundle.
-///
-/// `NoKey` on any individual BIB is a soft skip (loop continues; that
-/// BIB's `BibCoverage::Maybe` markers are left in place). Any non-NoKey,
-/// non-`DecryptionFailed` BPSec error fails the whole call. When all
-/// covered BIBs decrypted with no failures, residual `BibCoverage::Maybe`
-/// markers are collapsed to `None` before returning.
+/// `NoKey` on a BIB is a skip that leaves its `Maybe` markers in place; any
+/// other BPSec error fails the call. With every covered BIB decrypted and
+/// none failed, the residual `Maybe` markers collapse to `None`.
 pub fn decrypt_and_validate_covered_bibs(
     data: &[u8],
     key_source: &dyn bpsec::key::KeySource,
@@ -231,8 +184,7 @@ pub fn decrypt_and_validate_covered_bibs(
     let mut had_nokey = false;
     let mut failed: SmallVec<[u64; 4]> = SmallVec::new();
 
-    // The encrypted-BIB list is snapshotted up front, so the loop body can
-    // mutate `blocks` for coverage stamping.
+    // Snapshotted so the loop can stamp coverage on `blocks`.
     let encrypted_bibs: SmallVec<[u64; 4]> = blocks
         .iter()
         .filter_map(|(&n, b)| {
@@ -251,8 +203,7 @@ pub fn decrypt_and_validate_covered_bibs(
             .get(&bcb_block_number)
             .expect("BCB referenced by an encrypted BIB must be in bcb_ops");
 
-        // Scope the reader so its `blocks` borrow ends before the
-        // coverage stamping mutates them.
+        // The reader's borrow of `blocks` ends before the stamping.
         let plaintext = {
             let block_set = OverlayReader {
                 blocks,
@@ -279,9 +230,7 @@ pub fn decrypt_and_validate_covered_bibs(
                     continue;
                 }
                 Err(bpsec::Error::DecryptionFailed) => {
-                    // RFC 9172 §5.1.1: ciphertext corrupt — surface as a
-                    // failed fact. Caller applies failure-drop policy.
-                    // Coverage stamps are NOT applied (targets remain Maybe).
+                    // RFC 9172 §5.1.1: a failed fact; the targets stay `Maybe`.
                     failed.push(bib_block_number);
                     continue;
                 }
@@ -289,16 +238,11 @@ pub fn decrypt_and_validate_covered_bibs(
             }
         };
 
-        // `bib::OperationSet` is strict-canonical end-to-end, so the
-        // shortest flag is always true and `parse_exact` handles the
+        // `bib::OperationSet` is strict-canonical, so `parse_exact` covers the
         // trailing-garbage check.
         let bib_op_set =
             parse_exact::<bpsec::bib::OperationSet>(&plaintext, "BPSec integrity extension block")?;
 
-        // Per-OperationSet structural rules, shared with the keyless
-        // parser. The §3.9 "if the target is BCB-encrypted the BIB must be
-        // too" check inside `OperationSet::check` is trivially satisfied
-        // here, as only a BCB-encrypted BIB reaches this branch.
         bib_op_set.check(
             bib_block_number,
             &PlainReader {
@@ -307,8 +251,8 @@ pub fn decrypt_and_validate_covered_bibs(
             },
         )?;
 
-        // §3.8 BCB-shares-target-with-BIB. Only fires when the BCB
-        // context permits sharing — BCB-AES-GCM cannot (IV uniqueness).
+        // RFC 9172 §3.8; BCB-AES-GCM cannot share a BCB, as its IV must be
+        // unique.
         if bcb_op_set.can_share()
             && !bib_op_set
                 .operations
@@ -318,8 +262,8 @@ pub fn decrypt_and_validate_covered_bibs(
             return Err(bpsec::Error::BCBMustShareTarget.into());
         }
 
-        // Stamp coverage. The parser stamped these targets as Maybe
-        // because of this encrypted BIB; the actual targets are now known.
+        // The parser stamped these `Maybe` for this BIB; the targets are now
+        // known.
         for &target_number in bib_op_set.operations.keys() {
             blocks
                 .get_mut(&target_number)
@@ -331,9 +275,8 @@ pub fn decrypt_and_validate_covered_bibs(
         bib_ops.insert(bib_block_number, bib_op_set);
     }
 
-    // Collapse residual Maybe markers only when every covered BIB both
-    // decrypted and authenticated. A NoKey BIB may still claim any Maybe
-    // target; a failed BIB leaves its targets unknown until it is dropped.
+    // A `NoKey` BIB may still claim any `Maybe` target, and a failed one
+    // leaves its targets unknown until dropped.
     if !had_nokey && failed.is_empty() {
         for block in blocks.values_mut() {
             if matches!(block.bib, block::BibCoverage::Maybe) {
@@ -345,44 +288,31 @@ pub fn decrypt_and_validate_covered_bibs(
     Ok(failed)
 }
 
-/// The C7 defer-set: BIB block numbers whose op-set still has an **unchecked
-/// block-1 (payload) target**. `#[must_use]`: an unchecked payload target is
-/// an unverified integrity statement — defer it to
-/// [`begin_payload_verification`] or assert the set empty; silently dropping
-/// it skips verification.
+/// The BIBs whose payload (block 1) target is still unchecked; `#[must_use]`,
+/// as dropping it skips a verification.
 #[must_use = "an unchecked payload target is an unverified integrity statement — defer to begin_payload_verification or assert empty"]
 #[derive(Debug, Default)]
 pub struct DeferredBibs(SmallVec<[u64; 4]>);
 
 impl DeferredBibs {
-    /// No BIB was deferred: every target was resident and checked.
+    /// Returns `true` if every target was resident and checked.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    /// The deferred BIB block numbers.
     pub fn iter(&self) -> impl Iterator<Item = u64> + '_ {
         self.0.iter().copied()
     }
 }
 
-/// C7: Verify every BIB OperationSet against its targets, returning the
-/// [`DeferredBibs`] whose op-set still has an unchecked block-1 (payload)
-/// target — which happens when run on a headers-only buffer (the streaming
-/// ingress gate), where the payload's over-claiming extent isn't resident so
-/// its bytes can't be read yet. Those are the op-sets
-/// [`begin_payload_verification`] re-checks as the payload streams ([`verify`]
-/// hands them over, drained out of its `bib_ops`, in
-/// [`VerifyFacts::deferred_bibs`]). For an all-resident buffer every target
-/// is checked and the returned set is **empty** — nothing to defer.
+/// §C7: verifies every BIB operation set against its targets, returning the
+/// [`DeferredBibs`] whose payload target was not resident, as on the
+/// headers-only buffer of the streaming ingress gate;
+/// [`begin_payload_verification`] re-checks those as the payload streams.
 ///
-/// `bib_ops` is **borrowed**, not drained: this stays a reusable verifier for
-/// the all-resident callers (tools, tests) that still need the map afterwards.
-///
-/// NoKey on verify is a policy skip (matches BIB-decrypt-NoKey semantics); any
-/// other verify error fails. Targets that are BCB-encrypted but absent from
-/// `decrypted_data` (a confidentiality-protected payload) are skipped and *not*
-/// deferred — re-verified at delivery once decrypted.
+/// `bib_ops` is borrowed, not drained. `NoKey` is a skip; a BCB-encrypted
+/// target absent from `decrypted_data` is skipped and not deferred, as it is
+/// re-verified at delivery.
 pub fn verify_all_bibs(
     data: &[u8],
     key_source: &dyn bpsec::key::KeySource,
@@ -401,10 +331,8 @@ pub fn verify_all_bibs(
             if target_block.bcb.is_some() && !decrypted_data.contains_key(&target_number) {
                 continue;
             }
-            // Target bytes not resident: the payload (block 1), whose
-            // over-claiming extent is not in a headers-only buffer. Its
-            // op-set is deferred to `begin_payload_verification`, which
-            // verifies it as the payload streams.
+            // The payload's over-claiming extent is not in a headers-only
+            // buffer.
             if !decrypted_data.contains_key(&target_number)
                 && !to_update.contains_key(&target_number)
                 && target_block.payload(data).is_none()
@@ -439,19 +367,11 @@ pub fn verify_all_bibs(
     Ok(DeferredBibs(deferred))
 }
 
-/// Streaming companion to [`verify_all_bibs`] for the ingress drain: begin
-/// incremental verification of the **block-1 (payload)** target of every
-/// BIB in `bib_ops` (the [`VerifyFacts::deferred_bibs`] hand-over), against
-/// a headers-only buffer. The caller feeds each returned verifier the
-/// payload's block-type-specific data as it streams past, then settles it
-/// with [`bpsec::bib::Verifier::finish`] — no resident payload is
-/// ever required, which is the point.
-///
-/// Skip rules: a BCB-encrypted payload is not verified here (its integrity
-/// is established at delivery, once decrypted), and `NoKey` is a soft policy
-/// skip. The result pairs each
-/// verifier with its BIB's block number so the caller can attribute a
-/// failure to the block that made the claim.
+/// The streaming companion to [`verify_all_bibs`]: starts a verifier for the
+/// payload target of every BIB in `bib_ops`, paired with the BIB's block
+/// number; the caller feeds it the payload as it streams and settles it with
+/// [`bpsec::bib::Verifier::finish`]. A BCB-encrypted payload is left for
+/// delivery, and `NoKey` is a skip.
 pub fn begin_payload_verification(
     data: &[u8],
     key_source: &dyn bpsec::key::KeySource,
@@ -493,44 +413,24 @@ pub fn begin_payload_verification(
     Ok(verifiers)
 }
 
-/// Per-operation outcomes from [`verify`] that the caller layers policy
-/// on. Successful decrypts are stashed into `decrypted` and BIB coverage
-/// is stamped on `blocks` in place during the call; these are the
-/// outcomes that still need a policy decision.
+/// The outcomes of [`verify`] that still need a policy decision.
 #[derive(Debug, Default)]
 pub struct VerifyFacts {
-    /// BCB-protected extension blocks whose ciphertext did not
-    /// authenticate (`DecryptionFailed`) — corruption (RFC 9172 §5.1.1).
-    /// Caller applies the failure policy: failure-drop (Verifier/Acceptor)
-    /// or reject.
+    /// BCB-protected extension blocks whose ciphertext did not authenticate
+    /// (RFC 9172 §5.1.1).
     pub failed: SmallVec<[u64; 4]>,
-    /// BCB-protected extension blocks for which no key was available, with
-    /// their block type — caller applies the per-type NoKey policy
-    /// (Preserve-soft; strict for `HopCount` + unclocked `BundleAge`).
+    /// BCB-protected extension blocks with no key available, with their type.
     pub nokey_ext: SmallVec<[(u64, block::Type); 4]>,
-    /// BIB OperationSets (keyed by block number) with an unchecked block-1
-    /// (payload) target — the payload wasn't resident in this buffer (the
-    /// streaming ingress gate ran on headers only). [`verify`] drains them
-    /// out of its `bib_ops` and hands them over **owned**, so the caller
-    /// passes this map straight to [`begin_payload_verification`] to verify as
-    /// the payload streams. Empty for an all-resident buffer.
+    /// The BIB operation sets with an unchecked payload target, drained out of
+    /// `bib_ops` for [`begin_payload_verification`].
     pub deferred_bibs: HashMap<u64, bpsec::bib::OperationSet>,
 }
 
-/// Composed keyed verification: §B → §C8 → §C7.
-///
-/// * §B — [`decrypt_and_validate_covered_bibs`]: decrypts and validates
-///   BCB-covered BIBs, stamps BIB coverage, collapses residual `Maybe`
-///   markers when every covered BIB decrypted with no failures.
-/// * §C8 — decrypts BCB-protected `PreviousNode` / `BundleAge` /
-///   `HopCount`, recording per-block outcomes.
-/// * §C7 — [`verify_all_bibs`]: verifies all BIB OperationSets.
-///
-/// Successful decrypts are stashed into `decrypted`; BIB coverage is
-/// stamped on `blocks`. Returns [`VerifyFacts`] — the caller applies its
-/// policy to `failed` (corrupt blocks, RFC 9172 §5.1.1) and `nokey_ext`.
-/// A non-`NoKey` / non-`DecryptionFailed` BPSec error, or a BIB-verify
-/// failure, propagates as `Err`.
+/// The composed keyed pass: §B [`decrypt_and_validate_covered_bibs`], §C8
+/// decrypts of BCB-protected per-hop blocks, then §C7 [`verify_all_bibs`].
+/// Decrypts land in `decrypted` and BIB coverage on `blocks`; the
+/// [`VerifyFacts`] carry what still needs policy. Any other BPSec error, or a
+/// BIB that fails to verify, is an `Err`.
 pub fn verify(
     data: &[u8],
     key_source: &dyn bpsec::key::KeySource,
@@ -593,10 +493,8 @@ pub fn verify(
         }
     }
 
-    // Verify every BIB, draining the op-sets with a deferred block-1
-    // target out of `bib_ops` and handing them over owned in
-    // `facts.deferred_bibs`, the exact map `begin_payload_verification`
-    // re-checks as the payload streams.
+    // The deferred op-sets are drained out of `bib_ops`, as
+    // `begin_payload_verification` takes them owned.
     for n in verify_all_bibs(data, key_source, blocks, bib_ops, decrypted, to_update)?.iter() {
         let ops = bib_ops
             .remove(&n)

@@ -6,18 +6,14 @@ use hardy_cbor::{
     encode::{Encoder, ToCbor},
 };
 use zeroize::Zeroizing;
-/// Block Confidentiality Block (BCB) types and operations (RFC 9172 Section 3.7).
+/// Block Confidentiality Block (BCB) types and operations (RFC 9172 §3.7).
 pub mod bcb;
-/// Block Integrity Block (BIB) types and operations (RFC 9172 Section 3.6).
+/// Block Integrity Block (BIB) types and operations (RFC 9172 §3.6).
 pub mod bib;
 /// Cryptographic key types and key source abstraction for BPSec operations.
 pub mod key;
 
-/// BPSec-aware editing primitives ([`BPSecEditor`] extension trait on
-/// [`crate::editor::Editor`]). Cascade-through-encrypted-BIB block
-/// removal, integrity stripping, and decryption.
-///
-/// [`BPSecEditor`]: edit::BPSecEditor
+/// Key-aware editing over [`crate::editor::Editor`].
 pub mod edit;
 
 mod error;
@@ -29,30 +25,22 @@ mod parse;
 #[cfg(feature = "rfc9173")]
 pub mod rfc9173;
 
-/// Bundle encryption API for adding BCB blocks to bundles.
-///
-/// Always compiled: with no security context feature enabled (e.g.
-/// `rfc9173`), [`encryptor::Context`] carries only the `__Reserved`
-/// placeholder variant, so a caller cannot construct a usable context and
-/// the build paths return [`Error::UnsupportedOperation`].
+/// The BCB-adding API; always compiled, with no usable context unless a
+/// security context feature is on.
 #[cfg(feature = "bpsec")]
 pub mod encryptor;
-/// Bundle signing API for adding BIB blocks to bundles.
-///
-/// Always compiled, on the same terms as [`encryptor`].
+/// The BIB-adding API, on the same terms as [`encryptor`].
 #[cfg(feature = "bpsec")]
 pub mod signer;
 
-// `crate::Error` is written qualified throughout, deliberately: this
-// module's own `Error` (re-exported above) takes the bare name.
+// This module's own `Error` takes the bare name, so the crate's is qualified.
 use crate::{
     HashMap, block, bundle,
     error::CaptureFieldErr,
     reader::{Availability, PlainReader, Reader},
 };
 
-/// A key provider function that returns no keys.
-/// Use this when parsing bundles that don't require decryption.
+/// A key source with no keys, for bundles that need no decryption.
 pub fn no_keys(_bundle: &bundle::Bundle, _data: &[u8]) -> Box<dyn key::KeySource> {
     Box::new(key::KeySet::EMPTY)
 }
@@ -105,62 +93,34 @@ impl FromCbor for Context {
     }
 }
 
-/// The memoised outcome of one covered block's decrypt attempt.
 enum Decrypt {
     Plain(Zeroizing<Box<[u8]>>),
     NoKey,
     Failed,
 }
 
-/// A [`Reader`] that decrypts BCB-covered blocks on demand, memoising each
-/// block's outcome for the reader's lifetime.
+/// A [`Reader`] that decrypts BCB-covered blocks on demand and memoises each
+/// outcome for its lifetime, zeroizing cached plaintext on drop.
 ///
-/// Uncovered blocks read as borrowed wire slices, exactly like
-/// [`PlainReader`]. A covered block's first request runs the BCB operation
-/// (with [`PlainReader`] serving the AAD lookups) and caches the outcome —
-/// plaintext, no-usable-key, or decrypt-failure. Through the [`Reader`]
-/// impl every later request replays the cached state, so a covered block
-/// is decrypted at most once. The give doors replay a cached plaintext or
-/// no-key the same way but re-run a cached failure, since the cache
-/// records that a decrypt failed, not why, and they return the exact
-/// cause. Cached plaintext is zeroized when the reader drops, so its
-/// lifetime bounds how long decrypted bytes stay in memory.
-///
-/// The two read doors serve different possession needs:
-///
-/// - The [`Reader`] impl **lends**: `Available` payloads borrow from the
-///   wire or from the cache, which is what a chain of consumers sharing
-///   one reader wants.
-/// - [`block_data`](Self::block_data) **gives**: available plaintext comes
-///   back owned (never a cache borrow), and failures come back as typed
-///   errors carrying the diagnostic cause. Its consuming twin
-///   [`into_block_data`](Self::into_block_data) gives by move, for a
-///   caller that reads one block and is then done with the reader.
-///
-/// The `blocks` and `bcb_ops` given to [`new`](Self::new) MUST be products
-/// of the same parse of `source_data`: mixing parse products is a logic
-/// error. When a block's coverage index names a BCB that is absent from
-/// `bcb_ops`, or whose OperationSet has no operation for the block, the
-/// [`Reader`] impl panics (the lending door has no error channel), while the
-/// give doors return `Err(Altered)`.
-///
-/// The memoisation uses interior mutability without locking, so the
-/// reader is not `Sync`; share it within one thread of work.
+/// The [`Reader`] impl lends: payloads borrow from the wire or the cache.
+/// [`block_data`](Self::block_data) and
+/// [`into_block_data`](Self::into_block_data) give: plaintext comes back
+/// owned and a failure as a typed error with its cause. The `blocks` and
+/// `bcb_ops` given to [`new`](Self::new) must come from one parse of
+/// `source_data`; a mismatch panics in the [`Reader`] impl and is
+/// `Err(Altered)` from the give doors. Memoisation is unsynchronised, so the
+/// reader is not `Sync`.
 pub struct DecryptingReader<'a> {
-    /// Private, with the cache derived from them at construction: replacing
-    /// any of them afterwards would pair the memoised outcomes with other
-    /// blocks, bytes or keys.
     blocks: &'a HashMap<u64, block::Block>,
     source_data: &'a [u8],
     bcb_ops: &'a HashMap<u64, bcb::OperationSet>,
     keys: &'a dyn key::KeySource,
-    /// One cell per BCB-covered block, memoising its decrypt outcome.
     cache: HashMap<u64, OnceCell<Decrypt>>,
 }
 
 impl<'a> DecryptingReader<'a> {
-    /// Builds a reader over a parsed bundle's blocks, its complete
-    /// in-memory bytes, its decoded BCB OperationSets, and a key source.
+    /// Builds a reader over one parse's blocks, bytes and BCB operation sets,
+    /// with a key source.
     pub fn new(
         blocks: &'a HashMap<u64, block::Block>,
         source_data: &'a [u8],
@@ -180,16 +140,12 @@ impl<'a> DecryptingReader<'a> {
         }
     }
 
-    /// Returns whether the block's payload extents lie within the resident
-    /// bytes. Compared in u64: a block past `usize::MAX` on a 32-bit target
-    /// is equally non-resident.
+    /// Compared in `u64`: a block past `usize::MAX` on a 32-bit target is
+    /// equally non-resident.
     fn is_resident(&self, block: &block::Block) -> bool {
         block.payload_range().end <= self.source_data.len() as u64
     }
 
-    /// Runs the BCB decrypt operation for `block_number` (covered by BCB
-    /// `bcb_num`), with PlainReader serving the AAD lookups. Missing
-    /// OperationSet entries surface as `Altered`, matching [`block_data`].
     fn decrypt_target(
         &self,
         block_number: u64,
@@ -215,9 +171,8 @@ impl<'a> DecryptingReader<'a> {
         .map_err(crate::Error::InvalidBPSec)
     }
 
-    /// The shared front of both doors: `Break` carries the finished
-    /// answer for a non-resident or uncovered block, `Continue` the number
-    /// of the BCB covering the block, leaving the decrypt to the caller.
+    /// `Break` carries the finished answer for a non-resident or uncovered
+    /// block, `Continue` the covering BCB.
     fn wire_or_covering_bcb(
         &self,
         block_number: u64,
@@ -238,30 +193,18 @@ impl<'a> DecryptingReader<'a> {
         }
     }
 
-    /// Block `block_number`'s plaintext, owned: `Payload::Borrowed` only
-    /// ever slices `source_data` (the uncovered case), and a covered
-    /// block's plaintext comes back as an owned `Payload::Decrypted` —
-    /// never a borrow of this reader's cache — so the result can outlive
-    /// the reader's other borrows and feed zero-copy `Bytes` construction.
-    /// A block whose extents lie beyond the resident bytes (the
-    /// headers-only or streaming case) returns `Ok(None)`.
-    ///
-    /// Shares the memo cells with the [`Reader`] impl: a cached plaintext
-    /// is cloned out, a cached no-key replays without touching the key
-    /// source, and a cached failure re-runs the decrypt so the returned
-    /// error carries the exact cause. A caller reading one block and then
-    /// dropping the reader uses [`into_block_data`](Self::into_block_data)
-    /// instead, which moves the plaintext out rather than cloning it.
+    /// Block `block_number`'s plaintext, owned, so it can outlive the reader's
+    /// borrows; `Ok(None)` for a block whose extents lie beyond the resident
+    /// bytes. A cached failure re-runs the decrypt, so the error carries the
+    /// exact cause.
     ///
     /// # Errors
     ///
-    /// - [`MissingBlock`](crate::Error::MissingBlock) for a block number
-    ///   not in the bundle.
-    /// - [`InvalidBPSec`](crate::Error::InvalidBPSec) carrying the BPSec
-    ///   cause for a covered block with no usable key, or whose decrypt
-    ///   fails.
-    /// - [`Altered`](crate::Error::Altered) when the coverage index and
-    ///   `bcb_ops` disagree (mismatched parse products).
+    /// [`MissingBlock`](crate::Error::MissingBlock) for a block not in the
+    /// bundle; [`InvalidBPSec`](crate::Error::InvalidBPSec) for a covered
+    /// block with no usable key or a failed decrypt;
+    /// [`Altered`](crate::Error::Altered) when the coverage index and
+    /// `bcb_ops` disagree.
     pub fn block_data(
         &self,
         block_number: u64,
@@ -280,9 +223,8 @@ impl<'a> DecryptingReader<'a> {
                 Ok(Some(block::Payload::Decrypted(plaintext.clone())))
             }
             Some(Decrypt::NoKey) => Err(crate::Error::InvalidBPSec(Error::NoKey)),
-            // Uncached, or a cached failure: (re-)run the decrypt — a
-            // repeat failure is deterministic, and re-running surfaces
-            // the exact cause instead of a cached summary.
+            // A cached failure re-runs: the repeat is deterministic and yields
+            // the exact cause.
             Some(Decrypt::Failed) | None => match self.decrypt_target(block_number, bcb_num) {
                 Ok(plaintext) => {
                     let payload = block::Payload::Decrypted(plaintext.clone());
@@ -294,8 +236,8 @@ impl<'a> DecryptingReader<'a> {
                         crate::Error::InvalidBPSec(Error::NoKey) => {
                             let _ = cell.set(Decrypt::NoKey);
                         }
-                        // Structural mismatch is a precondition violation,
-                        // not a decrypt outcome — never cached.
+                        // A structural mismatch is a precondition violation,
+                        // never cached.
                         crate::Error::Altered => {}
                         _ => {
                             let _ = cell.set(Decrypt::Failed);
@@ -307,11 +249,8 @@ impl<'a> DecryptingReader<'a> {
         }
     }
 
-    /// Block `block_number`'s plaintext, consuming the reader: the one-shot
-    /// form of [`block_data`](Self::block_data), with the same contract. A
-    /// covered block's plaintext moves out of its memo cell, or straight
-    /// out of the decrypt, instead of being cloned, so a caller that reads
-    /// one block holds a single plaintext copy.
+    /// The one-shot form of [`block_data`](Self::block_data): the plaintext
+    /// moves out instead of being cloned.
     pub fn into_block_data(
         mut self,
         block_number: u64,
@@ -338,12 +277,9 @@ impl<'a> DecryptingReader<'a> {
 impl<'a> Reader<'a> for DecryptingReader<'a> {
     /// # Panics
     ///
-    /// Panics when a block's coverage index names a BCB absent from
-    /// `bcb_ops`, or one with no operation for the block. The parser derives
-    /// the coverage index from the OperationSets themselves, so either means
-    /// mismatched parse products (see the type doc) — a logic error, not a
-    /// runtime state — and this infallible door has no error channel to
-    /// report it through.
+    /// Panics when a block's coverage index names a BCB absent from `bcb_ops`
+    /// or with no operation for the block: mismatched parse products, which
+    /// this infallible door cannot report.
     fn block(&'a self, block_number: u64) -> Option<(&'a block::Block, Availability<'a>)> {
         let block = self.blocks.get(&block_number)?;
         if !self.is_resident(block) {

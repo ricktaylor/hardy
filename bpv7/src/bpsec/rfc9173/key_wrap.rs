@@ -10,9 +10,8 @@ use zeroize::Zeroizing;
 
 use crate::bpsec::key::KeyAlgorithm;
 
-/// An AES key-wrap (RFC 3394) algorithm, selected from a JWK `alg` by
-/// the security contexts. Owns the per-cipher dispatch for both
-/// directions, so the contexts never name the cipher types themselves.
+/// An AES key-wrap (RFC 3394) cipher, selected from a JWK `alg`; it owns the
+/// per-cipher dispatch so the contexts never name the cipher types.
 #[derive(Clone, Copy)]
 pub enum KeyWrap {
     Aes128,
@@ -21,10 +20,8 @@ pub enum KeyWrap {
 }
 
 impl KeyWrap {
-    /// The cipher a bare `A*KW` JWK `alg` names, or `None` for any other
-    /// algorithm — including the compound `HS*+A*KW` forms, which name a
-    /// MAC alongside the wrap and so belong only to a context that
-    /// performs one.
+    /// The cipher a bare `A*KW` names; a compound `HS*+A*KW` names a MAC too
+    /// and belongs to a context that performs one.
     pub fn from_bare_alg(alg: KeyAlgorithm) -> Option<Self> {
         match alg {
             KeyAlgorithm::A128KW => Some(Self::Aes128),
@@ -34,9 +31,7 @@ impl KeyWrap {
         }
     }
 
-    /// The cipher a JWK `alg` names in any form, bare or compound: the
-    /// wrap half of an `HS*+A*KW` is the same AES-KW as the `A*KW` it
-    /// ends in.
+    /// The cipher any `alg` names, the wrap half of a compound form included.
     pub fn from_alg(alg: KeyAlgorithm) -> Option<Self> {
         match alg {
             KeyAlgorithm::HS256_A128KW
@@ -88,9 +83,8 @@ where
         .map_err(|e| e.to_string())
 }
 
-/// Unwraps an AES-KW wrapped CEK. The plaintext buffer is owned by
-/// `Zeroizing` while still all-zero, so every exit path, including `?`,
-/// wipes it on drop.
+/// The plaintext buffer is `Zeroizing` while still all-zero, so every exit
+/// path wipes it.
 fn unwrap<C>(kek: &[u8], wrapped_key: &[u8]) -> Result<Zeroizing<Box<[u8]>>, String>
 where
     C: BlockCipherDecrypt + BlockSizeUser<BlockSize = U16>,

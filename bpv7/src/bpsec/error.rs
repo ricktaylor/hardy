@@ -125,10 +125,7 @@ pub enum Error {
     #[error("invalid context {0:?}")]
     InvalidContext(Context),
 
-    /// Decryption failed.
-    ///
-    /// Deliberately opaque, so that it leaks nothing a side channel such as
-    /// a padding oracle could use.
+    /// Decryption failed; opaque, so a side channel learns nothing.
     #[error("decryption failed")]
     DecryptionFailed,
 
@@ -140,10 +137,7 @@ pub enum Error {
     #[error("integrity check failed")]
     IntegrityCheckFailed,
 
-    /// Encryption failed.
-    ///
-    /// Deliberately opaque, so that it leaks nothing a side channel such as
-    /// a padding oracle could use.
+    /// Encryption failed; opaque, so a side channel learns nothing.
     #[error("encryption failed")]
     EncryptionFailed,
 
@@ -193,10 +187,8 @@ pub enum Error {
     Algorithm(String),
 }
 
-/// Manual rather than `#[from]`: an `UnexpectedTag` from an `Untagged`
-/// decode is an RFC 9172 §4 canonical-encoding violation in this domain,
-/// so it surfaces as `NotCanonical` (see `crate::error` for the
-/// rationale).
+// Manual rather than `#[from]`: an `UnexpectedTag` is an RFC 9172 §4 canonical
+// violation here, so it surfaces as `NotCanonical`.
 impl From<hardy_cbor::decode::Error> for Error {
     fn from(e: hardy_cbor::decode::Error) -> Self {
         match e {

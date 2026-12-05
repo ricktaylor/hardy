@@ -1,13 +1,4 @@
-//! This module defines the `Lifetime` newtype, the encoded representation
-//! of the RFC 9171 §4.2.1 bundle lifetime field carried in the primary
-//! block. The lifetime is the maximum number of milliseconds the bundle
-//! may live in the network from its creation timestamp before forwarders
-//! should drop it.
-//!
-//! The on-wire encoding is a bare unsigned integer (no array, no tag).
-//! Bare uints have **no** indefinite-length form, so the §4.1 carveout
-//! that `HopInfo` exploits does not apply — any non-shortest encoding
-//! is an unambiguous canonical-CBOR violation and is rejected.
+//! The bundle lifetime field of the primary block (RFC 9171 §4.2.1).
 
 use core::time::Duration;
 
@@ -18,12 +9,8 @@ use hardy_cbor::{
 
 use crate::{Error, error::parse_canonical};
 
-/// Bundle lifetime in milliseconds (RFC 9171 §4.2.1).
-///
-/// Constructed via `From<u64>` or `From<core::time::Duration>` (saturating
-/// at `u64::MAX` milliseconds — the upper bound of the wire format).
-/// Convert back with `u64::from(lifetime)` or
-/// `core::time::Duration::from(lifetime)`.
+/// The bundle lifetime in milliseconds (RFC 9171 §4.2.1); `From<Duration>`
+/// saturates at `u64::MAX`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Lifetime(u64);
@@ -63,14 +50,9 @@ impl ToCbor for Lifetime {
 impl FromCbor for Lifetime {
     type Error = Error;
 
-    /// Strict-canonical decode per RFC 9171 §4.1 + §4.2.1:
-    ///   * Field is a bare unsigned integer. Bare uints have no
-    ///     indefinite-length form, so the §4.1 carveout does not apply
-    ///     and any non-shortest encoding is rejected with `NotCanonical`.
-    ///   * Unexpected tags are rejected with `NotCanonical`, refused
-    ///     from the tag's first byte without reading the run.
-    ///   * Returns `shortest = true` on success (no encoder discretion
-    ///     left to surface), so callers can drop the flag check.
+    /// A bare uint has no indefinite-length form, so RFC 9171 §4.1's
+    /// carve-out does not apply and any non-shortest encoding or tag is
+    /// `NotCanonical`; the flag is always `true`.
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
         let (v, len) = parse_canonical::<u64, _>(data, Error::NotCanonical)?;
         Ok((Self(v), true, len))
@@ -82,7 +64,6 @@ mod tests {
     use super::*;
     use hex_literal::hex;
 
-    /// Canonical encoding of `Lifetime(0)` is the single byte `0x00`.
     #[test]
     fn accepts_zero() {
         let body = hex!("00");
@@ -92,8 +73,6 @@ mod tests {
         assert_eq!(len, 1);
     }
 
-    /// `Lifetime(86_400_000)` — 24 hours in milliseconds, the default
-    /// in `Builder::new`. Three-byte canonical encoding.
     #[test]
     fn accepts_one_day() {
         let body = hex!("1A 05265C00"); // uint 86_400_000
@@ -103,9 +82,6 @@ mod tests {
         assert_eq!(len, 5);
     }
 
-    /// Non-shortest encoding of `0` (using the 1-byte argument form
-    /// `0x18 0x00` instead of the canonical `0x00`) is rejected. Bare
-    /// uints have no §4.1 carveout — this is a real violation.
     #[test]
     fn rejects_non_shortest_zero() {
         let body = hex!("18 00"); // uint 0, 1-byte argument
@@ -115,11 +91,8 @@ mod tests {
         ));
     }
 
-    /// Non-shortest encoding of `1000` using the 4-byte argument form
-    /// instead of the canonical 2-byte form.
     #[test]
     fn rejects_non_shortest_uint() {
-        // Uint 1000 as four bytes; the canonical encoding is `19 03E8`.
         let body = hex!("1A 000003E8");
         assert!(matches!(
             Lifetime::from_cbor(&body),
@@ -127,9 +100,7 @@ mod tests {
         ));
     }
 
-    /// Tagged encoding is rejected (RFC 9171 §4.1 disallows unexpected
-    /// tags on canonical bodies), refused from the tag's first byte
-    /// without reading the run.
+    // RFC 9171 §4.1: no unexpected tags.
     #[test]
     fn rejects_tagged() {
         let body = hex!("C0 00"); // tag(0) on a uint
@@ -139,8 +110,6 @@ mod tests {
         ));
     }
 
-    /// Round-trip: encode a value, decode it back, verify equality and
-    /// canonical-form flag.
     #[test]
     fn round_trip() {
         for &millis in &[
@@ -163,8 +132,6 @@ mod tests {
         }
     }
 
-    /// `Duration` conversion is saturating at `u64::MAX` ms (the upper
-    /// bound of what the wire format can carry).
     #[test]
     fn duration_saturates() {
         let huge = Duration::from_secs(u64::MAX);

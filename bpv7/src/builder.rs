@@ -8,8 +8,7 @@ use crate::{HashMap, block, bundle, crc, creation_timestamp, eid, error, hop_inf
 /// Errors that can occur when building a bundle.
 #[derive(Debug, Error)]
 pub enum Error {
-    /// The primary block cannot be added as a block; the builder emits it
-    /// from its own fields.
+    /// The primary block is emitted from the builder's own fields, not added.
     #[error("cannot add a primary block")]
     PrimaryBlock,
 
@@ -22,18 +21,12 @@ pub enum Error {
     #[error("a payload of {0} bytes carries the bundle's wire form past u64::MAX")]
     PayloadLengthOverflow(u64),
 
-    /// The bundle the builder emitted does not hold together — an
-    /// unrecognised CRC type, for one.
+    /// The emitted bundle does not hold together, as with an unrecognised CRC
+    /// type.
     #[error(transparent)]
     InternalError(#[from] error::Error),
 }
 
-/// A builder for creating a new bundle.
-///
-/// [`Builder::build`] returns the parsed [`bundle::Bundle`]
-/// view alongside the encoded wire bytes.
-///
-/// See [`Builder::new()`] for more information.
 pub struct Builder<'a> {
     bundle_flags: bundle::Flags,
     crc_type: crc::CrcType,
@@ -46,8 +39,6 @@ pub struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    /// Creates a new [`Builder`] for creating a bundle.
-    ///
     /// # Examples
     /// ```
     /// use hardy_bpv7::{block, builder::Builder, creation_timestamp::CreationTimestamp};
@@ -75,39 +66,34 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Sets the [`bundle::Flags`] for this [`Builder`], canonicalized so an
-    /// alias bit in `unrecognised` counts as the flag it encodes.
+    /// Canonicalized so an alias bit in `unrecognised` counts as the flag it
+    /// encodes.
     pub fn with_flags(mut self, flags: bundle::Flags) -> Self {
         self.bundle_flags = flags.canonicalize();
 
-        // The fragment flag is owned by the fragmentation logic, not the
-        // caller: flag it in debug builds to catch API misuse, but always
-        // normalise rather than panic in release (this is public API).
+        // The fragment flag belongs to fragmentation; normalised, not refused,
+        // in a public API.
         debug_assert!(!self.bundle_flags.is_fragment);
         self.bundle_flags.is_fragment = false;
 
         self
     }
 
-    /// Sets the [`crc::CrcType`] for this [`Builder`].
     pub fn with_crc_type(mut self, crc_type: crc::CrcType) -> Self {
         self.crc_type = crc_type;
         self
     }
 
-    /// Sets the report_to [`eid::Eid`] for this [`Builder`].
     pub fn with_report_to(mut self, report_to: eid::Eid) -> Self {
         self.report_to = Some(report_to);
         self
     }
 
-    /// Sets the lifetime for this [`Builder`].
     pub fn with_lifetime(mut self, lifetime: Duration) -> Self {
         self.lifetime = lifetime.min(Duration::from_millis(u64::MAX));
         self
     }
 
-    /// Adds an extension block to this [`Builder`].
     pub fn add_extension_block(self, block_type: block::Type) -> Result<BlockBuilder<'a>, Error> {
         // Canonicalized so an `Unrecognised(0)` alias cannot bypass the
         // primary-block refusal.
@@ -119,7 +105,6 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Adds the payload block to this [`Builder`].
     pub fn with_payload(self, data: Cow<'a, [u8]>) -> Self {
         self.add_extension_block(block::Type::Payload)
             .expect("Failed to add payload block")
@@ -130,8 +115,7 @@ impl<'a> Builder<'a> {
             .build(data)
     }
 
-    /// Adds the HopCount block to this [`Builder`], requesting
-    /// `report_on_failure`; [`build`](Self::build) clears that flag on a
+    /// Requests `report_on_failure`, which [`build`](Self::build) clears on a
     /// bundle that forbids it.
     pub fn with_hop_count(self, hop_info: &hop_info::HopInfo) -> Self {
         self.add_extension_block(block::Type::HopCount)
@@ -144,19 +128,13 @@ impl<'a> Builder<'a> {
             .build(emit(hop_info).0.into())
     }
 
-    /// Builds the bundle with the given timestamp, returning the parsed
-    /// [`Bundle`](bundle::Bundle) view (primary block + blocks map) alongside
-    /// the encoded wire bytes.
-    ///
-    /// An administrative record or null-source bundle is built with
-    /// `report_on_failure` clear on every block (RFC 9171 §4.2.3-4/-5),
-    /// whatever the block templates asked for.
+    /// An administrative record or null-source bundle gets `report_on_failure`
+    /// cleared on every block (RFC 9171 §4.2.3-4/-5).
     ///
     /// # Errors
     ///
-    /// [`NoBlockData`](Error::NoBlockData) if no payload block was
-    /// configured, and [`InternalError`](Error::InternalError) for an
-    /// unrecognised CRC type, the bundle's or a block's.
+    /// [`NoBlockData`](Error::NoBlockData) without a payload block, and
+    /// [`InternalError`](Error::InternalError) for an unrecognised CRC type.
     pub fn build(
         mut self,
         timestamp: creation_timestamp::CreationTimestamp,
@@ -178,10 +156,7 @@ impl<'a> Builder<'a> {
 
         let mut blocks = HashMap::new();
         let data = try_emit_array(None, |a| {
-            // The primary's extent is the one in the outer wire stream,
-            // after the `0x9F` array head: `0..primary_bytes.len()` would
-            // point one byte early, so a slice via `block.extent` would
-            // read the outer array head.
+            // The extent is in the outer wire stream, after the `0x9F` head.
             let primary_bytes = primary.emit()?;
             let extent = a.emit(&Raw(&primary_bytes));
             blocks.insert(
@@ -201,36 +176,19 @@ impl<'a> Builder<'a> {
         Ok((bundle::Bundle { primary, blocks }, data.into()))
     }
 
-    /// Builds the bundle's wire *prefix* for a payload supplied as a
-    /// stream, alongside the parsed [`Bundle`](crate::Bundle) view and the
-    /// [`PayloadTrailer`] continuation.
-    ///
-    /// The prefix runs from the outer array head through the payload
-    /// block's byte-string head; the caller emits the payload after it —
-    /// feeding each run to [`PayloadTrailer::update`], which refuses a run
-    /// past `payload_len` — and terminates the wire form with the bytes
-    /// [`PayloadTrailer::finish`] returns once all `payload_len` bytes have
-    /// passed (the payload block's CRC field, if any, then the outer
-    /// break). `prefix ++ payload ++ trailer` is byte-for-byte the
-    /// [`build`](Self::build) output for the same inputs, so the assembled
-    /// form parses canonically.
-    ///
-    /// The payload block itself is assembled here, not from resident data:
-    /// with no [`with_payload`](Self::with_payload) call the block gets
-    /// exactly the shape `with_payload` would give it (its flags recipe and
-    /// the builder-level CRC type); a template configured through
-    /// `with_payload` keeps its flags and CRC type, and only its resident
-    /// payload bytes are ignored.
-    ///
-    /// Like [`build`](Self::build), an administrative record or null-source
-    /// bundle is built with `report_on_failure` clear on every block.
+    /// For a payload supplied as a stream: the prefix ends at the payload
+    /// block's byte-string head, and the caller emits the payload through
+    /// [`PayloadTrailer::update`] and ends the wire form with the bytes
+    /// [`PayloadTrailer::finish`] returns. `prefix ++ payload ++ trailer` is
+    /// byte for byte the [`build`](Self::build) output for the same inputs. A
+    /// payload block configured through [`with_payload`](Self::with_payload)
+    /// keeps its flags and CRC type; its resident bytes are ignored.
     ///
     /// # Errors
     ///
     /// [`PayloadLengthOverflow`](Error::PayloadLengthOverflow) if the wire
-    /// form `payload_len` declares would end past `u64::MAX`, and
-    /// [`InternalError`](Error::InternalError) for an unrecognised CRC type,
-    /// the bundle's or a block's.
+    /// form would end past `u64::MAX`, and
+    /// [`InternalError`](Error::InternalError) for an unrecognised CRC type.
     pub fn build_stream(
         mut self,
         payload_len: u64,
@@ -270,8 +228,6 @@ impl<'a> Builder<'a> {
             received: 0,
         };
         let mut data = try_emit_array(None, |a| {
-            // Emit primary block — extent captured in the outer wire
-            // stream, exactly as `build` does.
             let primary_bytes = primary.emit()?;
             let extent = a.emit(&Raw(&primary_bytes));
             blocks.insert(
@@ -284,9 +240,8 @@ impl<'a> Builder<'a> {
                 blocks.insert(block_number, block.build(block_number, a)?);
             }
 
-            // The payload block header, hand-assembled to stop at the
-            // byte-string head: the payload bytes and the CRC value are
-            // supplied by the stream and the trailer.
+            // Hand-assembled to stop at the byte-string head; the stream and
+            // the trailer supply the rest.
             let mut header = alloc::vec![if matches!(payload_crc_type, crc::CrcType::None) {
                 0x85
             } else {
@@ -299,10 +254,8 @@ impl<'a> Builder<'a> {
             header.extend(emit(&BytesHeader(payload_len)).0);
             let data_start = header.len() as u64;
 
-            // The trailer digest covers the block's bytes as
-            // `crc::append_crc_value` digests them: the header now, the
-            // payload as it streams, the CRC head byte and zeroed value at
-            // finish.
+            // The digest covers what `crc::append_crc_value` digests: header,
+            // payload, CRC head and zeroed value.
             if !matches!(payload_crc_type, crc::CrcType::None) {
                 let mut digest = crc::Digest::new(payload_crc_type)
                     .map_err(|e| Error::InternalError(e.into()))?;
@@ -312,20 +265,15 @@ impl<'a> Builder<'a> {
 
             let extent = a.emit(&Raw(&header));
 
-            // The block's extents span the full future wire form (the
-            // parser's `Partial` convention), so `encoded_len` and
-            // `payload_range` are exact while the resident-slice accessors
-            // return `None` on the prefix alone.
+            // The extents span the full future wire form, the parser's
+            // `Partial` convention.
             let crc_field_len = match payload_crc_type {
                 crc::CrcType::CRC16_X25 => 3,
                 crc::CrcType::CRC32_CASTAGNOLI => 5,
                 _ => 0,
             };
-            // A caller-declared `payload_len` whose wire form would pass
-            // `u64::MAX` is refused, as the parser refuses the same
-            // extents, rather than wrapping into a short bundle. The outer
-            // break follows the extent, so `encoded_len` must be
-            // representable too.
+            // Refused as the parser refuses the same extents, rather than
+            // wrapping into a short bundle.
             let too_long = || Error::PayloadLengthOverflow(payload_len);
             let data_end = data_start.checked_add(payload_len).ok_or_else(too_long)?;
             let extent_end = (extent.start as u64)
@@ -347,9 +295,8 @@ impl<'a> Builder<'a> {
             Ok::<_, Error>(())
         })?;
 
-        // `try_emit_array(None, …)` closes the indefinite outer array; the
-        // break belongs after the streamed payload, where the trailer
-        // re-emits it.
+        // The outer break belongs after the streamed payload, where the
+        // trailer re-emits it.
         let closing_break = data.pop();
         debug_assert_eq!(closing_break, Some(0xFF));
 
@@ -365,38 +312,26 @@ impl<'a> Builder<'a> {
 /// resident wire prefix, and the payload-trailer continuation.
 #[derive(Debug)]
 pub struct StreamBuild {
-    /// The parsed bundle view. Block extents span the full future wire
-    /// form — the payload block's extent covers bytes that are not in
-    /// [`prefix`](Self::prefix) — so
-    /// [`encoded_len`](bundle::Bundle::encoded_len) and
-    /// [`payload_range`](block::Block::payload_range) are exact, while
-    /// [`Block::payload`](block::Block::payload) against the prefix alone
-    /// returns `None` for a non-empty payload block.
+    /// The payload block's extent covers bytes not in [`prefix`](Self::prefix),
+    /// so its resident accessors return `None`.
     pub bundle: bundle::Bundle,
     /// The wire bytes from the outer array head through the payload
     /// block's byte-string head.
     pub prefix: Box<[u8]>,
-    /// The emit-side continuation for the streamed payload.
     pub trailer: PayloadTrailer,
 }
 
-/// The emit-side continuation for a streamed payload: feed the payload
-/// bytes through [`update`](Self::update) as they are emitted, then
-/// [`finish`](Self::finish) yields the bytes that terminate the wire form —
-/// the payload block's CRC field (when the block carries a CRC) followed by
-/// the outer array's break.
-///
-/// The continuation holds the declared payload length the prefix framed: a
-/// run past it and a finish short of it are refused, so it never terminates
-/// a wire form whose payload disagrees with its byte-string head.
+/// The emit-side continuation for a streamed payload: [`update`](Self::update)
+/// absorbs the payload bytes and [`finish`](Self::finish) yields the bytes
+/// that end the wire form. A run past the declared length and a finish short
+/// of it are refused.
 pub struct PayloadTrailer {
     digest: Option<crc::Digest>,
     declared: u64,
     received: u64,
 }
 
-/// By hand: `crc::Digest` has no `Debug`, and its running state means
-/// nothing to a reader.
+// By hand: `crc::Digest` has no `Debug`.
 impl fmt::Debug for PayloadTrailer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PayloadTrailer")
@@ -407,13 +342,12 @@ impl fmt::Debug for PayloadTrailer {
 }
 
 impl PayloadTrailer {
-    /// Absorbs a run of streamed payload bytes into the CRC digest (a
-    /// no-op on the digest when the payload block carries no CRC).
+    /// Absorbs a run of payload bytes into the CRC digest.
     ///
     /// # Errors
     ///
-    /// [`PayloadOverrun`] if the run would carry the payload past its
-    /// declared length; the run is refused whole and absorbed nowhere.
+    /// [`PayloadOverrun`] if the run would pass the declared length; the run
+    /// is refused whole.
     pub fn update(&mut self, data: &[u8]) -> Result<(), PayloadOverrun> {
         let received = self.received.saturating_add(data.len() as u64);
         if received > self.declared {
@@ -429,19 +363,17 @@ impl PayloadTrailer {
         Ok(())
     }
 
-    /// The payload bytes absorbed so far.
     pub fn received(&self) -> u64 {
         self.received
     }
 
-    /// Terminates the wire form: the payload block's CRC field (its head
-    /// byte and big-endian value over the block's bytes), then the outer
-    /// array's break.
+    /// Ends the wire form: the payload block's CRC field, if any, then the
+    /// outer break.
     ///
     /// # Errors
     ///
-    /// [`PayloadUnderrun`] if fewer than the declared payload bytes passed
-    /// through [`update`](Self::update).
+    /// [`PayloadUnderrun`] if fewer than the declared bytes passed through
+    /// [`update`](Self::update).
     pub fn finish(self) -> Result<Vec<u8>, PayloadUnderrun> {
         if self.received < self.declared {
             return Err(PayloadUnderrun {
@@ -467,7 +399,6 @@ impl PayloadTrailer {
 #[derive(Debug, Error)]
 #[error("streamed payload of {received} bytes exceeds the declared {declared}")]
 pub struct PayloadOverrun {
-    /// The declared payload length.
     pub declared: u64,
     /// The payload bytes received, through the refused run.
     pub received: u64,
@@ -478,17 +409,12 @@ pub struct PayloadOverrun {
 #[derive(Debug, Error)]
 #[error("streamed payload of {received} bytes falls short of the declared {declared}")]
 pub struct PayloadUnderrun {
-    /// The declared payload length.
     pub declared: u64,
-    /// The payload bytes received.
     pub received: u64,
 }
 
-/// Clears the `report_on_failure` flags RFC 9171 §4.2.3-4/-5 forbids: an
-/// administrative-record or null-source bundle may not set one on any
-/// block, and the parser rejects the combination. Normalised rather than
-/// refused, like the fragment flag, and shared by `build` and
-/// `build_stream`, whose outputs agree byte for byte.
+/// RFC 9171 §4.2.3-4/-5: normalised rather than refused, like the fragment
+/// flag, so `build` and `build_stream` agree byte for byte.
 fn clear_forbidden_report_on_failure<'a>(
     primary: &primary_block::PrimaryBlock,
     extensions: &mut [BlockTemplate<'a>],
@@ -501,14 +427,12 @@ fn clear_forbidden_report_on_failure<'a>(
     }
 }
 
-/// A builder for creating a new [`block::Block`].
 pub struct BlockBuilder<'a> {
     builder: Builder<'a>,
     template: BlockTemplate<'a>,
 }
 
 impl<'a> BlockBuilder<'a> {
-    /// Creates a new [`BlockBuilder`] for creating a [`block::Block`].
     fn new(builder: Builder<'a>, block_type: block::Type) -> Self {
         Self {
             template: BlockTemplate::new(
@@ -521,22 +445,19 @@ impl<'a> BlockBuilder<'a> {
         }
     }
 
-    /// Sets the [`block::Flags`] for this [`BlockBuilder`], canonicalized so
-    /// an alias bit in `unrecognised` counts as the flag it encodes.
-    /// [`Builder::build`] clears `report_on_failure` on a bundle that
-    /// forbids it.
+    /// Canonicalized so an alias bit counts as the flag it encodes;
+    /// [`Builder::build`] clears `report_on_failure` on a bundle that forbids
+    /// it.
     pub fn with_flags(mut self, flags: block::Flags) -> Self {
         self.template.block.flags = flags.canonicalize();
         self
     }
 
-    /// Sets the [`crc::CrcType`] for this [`BlockBuilder`].
     pub fn with_crc_type(mut self, crc_type: crc::CrcType) -> Self {
         self.template.block.crc_type = crc_type;
         self
     }
 
-    /// Builds the [`block::Block`] with the given data.
     pub fn build(mut self, data: Cow<'a, [u8]>) -> Builder<'a> {
         self.template.data = Some(data);
 
@@ -549,7 +470,6 @@ impl<'a> BlockBuilder<'a> {
     }
 }
 
-/// A template for creating a new [`block::Block`].
 #[derive(Clone)]
 pub(crate) struct BlockTemplate<'a> {
     pub block: block::Block,
@@ -557,7 +477,6 @@ pub(crate) struct BlockTemplate<'a> {
 }
 
 impl<'a> BlockTemplate<'a> {
-    /// Creates a new [`BlockTemplate`] for creating a [`block::Block`].
     pub fn new(
         block_type: block::Type,
         flags: block::Flags,
@@ -567,9 +486,7 @@ impl<'a> BlockTemplate<'a> {
         Self {
             block: block::Block {
                 // Canonicalized here as the invariant every door funnels
-                // through: a stored template never holds an `Unrecognised`
-                // alias of a known code or flag, so type-keyed policy and
-                // replace-by-type matches over templates stay sound.
+                // through, so type-keyed policy over templates stays sound.
                 block_type: block_type.canonicalize(),
                 flags: flags.canonicalize(),
                 crc_type,
@@ -579,7 +496,6 @@ impl<'a> BlockTemplate<'a> {
         }
     }
 
-    /// Builds the [`block::Block`] to standalone bytes.
     pub fn build_to_vec(mut self, block_number: u64) -> Result<(block::Block, Vec<u8>), Error> {
         let data = self.data.take().ok_or(Error::NoBlockData)?;
         let bytes = crc::append_crc_value(
@@ -607,7 +523,6 @@ impl<'a> BlockTemplate<'a> {
         Ok((self.block, bytes))
     }
 
-    /// Builds the [`block::Block`] with the given block number and array.
     pub fn build(mut self, block_number: u64, array: &mut Array) -> Result<block::Block, Error> {
         self.block.emit(
             block_number,
@@ -621,23 +536,15 @@ impl<'a> BlockTemplate<'a> {
     }
 }
 
-/// A template for creating a new bundle via [`Builder`].
 #[derive(Default)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize))]
 pub struct BundleTemplate {
-    /// The source of the bundle.
     pub source: eid::Eid,
-    /// The destination of the bundle.
     pub destination: eid::Eid,
-    /// The report_to of the bundle.
     pub report_to: Option<eid::Eid>,
-    /// The flags of the bundle.
     pub flags: Option<bundle::Flags>,
-    /// The crc_type of the bundle.
     pub crc_type: Option<crc::CrcType>,
-    /// The lifetime of the bundle.
     pub lifetime: Option<Duration>,
-    /// The hop_limit of the bundle.
     pub hop_limit: Option<NonZeroU8>,
 }
 
@@ -682,8 +589,7 @@ fn test_builder() {
         .unwrap();
 }
 
-// Requirement: LLR 1.1.25 — the returned `blocks` map is keyed by wire block
-// number (primary 0, payload 1, extensions 2..), matching a parsed bundle.
+// Requirement: LLR 1.1.25
 #[test]
 fn test_builder_block_map_keys() {
     let prev_node: eid::Eid = "ipn:3.0".parse().unwrap();
@@ -722,9 +628,8 @@ fn test_template() {
         .unwrap();
 }
 
-// The constructor is the backstop every door funnels through: through the
-// public API every door canonicalizes first, so only a direct construction
-// reaches it with an alias.
+// Every public door canonicalizes first, so only a direct construction
+// reaches the constructor with an alias.
 #[test]
 fn block_template_canonicalizes_its_type_and_flags() {
     let template = BlockTemplate::new(

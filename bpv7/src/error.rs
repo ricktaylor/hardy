@@ -1,7 +1,4 @@
-//! This module defines the primary error type for the `bpv7` crate.
-//!
-//! The `Error` enum covers a wide range of issues that can occur during bundle
-//! processing, from parsing errors to semantic validation failures.
+//! The crate's primary error type.
 
 use alloc::boxed::Box;
 
@@ -14,86 +11,76 @@ use crate::{block::Type, bpsec, crc, eid, status_report};
 /// The primary error type for the `bpv7` crate.
 #[derive(Error, Debug)]
 pub enum Error {
-    /// Indicates that there is additional data after the end of a CBOR array in a bundle.
+    /// Data follows the end of the bundle's CBOR array.
     #[error("bundle has additional data after end of CBOR array")]
     AdditionalData,
 
-    /// Indicates that the bundle protocol version is unsupported.
+    /// The bundle protocol version is not 7.
     #[error("unsupported bundle protocol version {0}")]
     InvalidVersion(u64),
 
-    /// Indicates that the data begins with CBOR unsigned integer 6 — the
-    /// first byte of an RFC 5050 (BPv6) primary block — rather than the
-    /// outer array of a BPv7 bundle.
+    /// The data opens with CBOR unsigned integer 6, the first byte of an RFC
+    /// 5050 primary block.
     #[error("possible BPv6 bundle")]
     PossibleBpv6,
 
-    /// Indicates that the data begins with a byte that cannot start a BPv7
-    /// bundle: the outer item is not the RFC 9171 §4.1 indefinite-length
-    /// CBOR array. Carries the offending first byte.
+    /// The first byte cannot start a BPv7 bundle, whose outer item is an
+    /// indefinite-length array (RFC 9171 §4.1).
     #[error("not a BPv7 bundle (first byte {0:#04x})")]
     NotABundle(u8),
 
-    /// Indicates that a bundle is missing the required payload block.
+    /// The bundle has no payload block.
     #[error("bundle has no payload block")]
     MissingPayload,
 
-    /// Indicates that a bundle has more than one block with the same block number.
+    /// Two blocks share a block number.
     #[error("bundle has more than one block with block number {0}")]
     DuplicateBlockNumber(u64),
 
-    /// Indicates that a block has an invalid block number for its type.
+    /// A block's number is invalid for its type.
     #[error("{1:?} block cannot be block number {0}")]
     InvalidBlockNumber(u64, Type),
 
-    /// Indicates that the fragment information is invalid (e.g., offset is greater than total length).
+    /// The fragment information is inconsistent, as an offset past the total
+    /// length.
     #[error("invalid fragment information: offset {0}, total length {1}")]
     InvalidFragmentInfo(u64, u64),
 
-    /// Indicates that a Hop Count Block has a hop limit outside the
-    /// RFC 9171 §4.4.3 range (1 through 255).
+    /// A Hop Count block's hop limit is outside 1 through 255 (RFC 9171
+    /// §4.4.3).
     #[error("hop count block has invalid hop limit {0} (must be in range 1..=255)")]
     InvalidHopLimit(u64),
 
-    /// Indicates that a bundle has multiple blocks of a type that should be unique.
+    /// Two blocks share a type that may appear once.
     #[error("bundle has multiple {0:?} blocks")]
     DuplicateBlocks(Type),
 
-    /// Indicates that the region before the payload block's data runs past
-    /// the 256 MiB implementation bound. Everything before the payload body —
-    /// the primary block, every extension block and the payload block's
-    /// header — must be resident for verification, and real header chains
-    /// are kilobytes; only the payload body itself may exceed the bound.
-    /// Detected from the declared lengths alone, before any body byte
-    /// arrives.
+    /// The region before the payload data ends past the 256 MiB
+    /// implementation bound, which everything but the payload body must fit
+    /// in to be resident for verification.
     #[error(
         "the region before the payload data ends at byte {0}, beyond the 256 MiB implementation bound"
     )]
     PrePayloadTooLarge(u64),
 
-    /// Indicates that a block has an unsupported block type or block content sub-type.
+    /// A block has an unsupported type or content sub-type.
     #[error("block {0} has an unsupported block type or block content sub-type")]
     Unsupported(u64),
 
-    /// Indicates that a bundle or block has an invalid combination of flags.
+    /// A bundle or block has an invalid combination of flags.
     #[error("invalid bundle or block flag combination")]
     InvalidFlags,
 
-    /// Indicates that a bundle has been altered since it was parsed.
+    /// The bundle has been altered since it was parsed.
     #[error("bundle has been altered since parsing")]
     Altered,
 
-    /// Indicates that the bundle bytes violate the canonical CBOR encoding
-    /// rules required by RFC 9171 (§4.1, §4.2.2, §4.3.2): non-deterministic
-    /// field encoding, definite-length outer bundle array, indefinite-length
-    /// block-type-specific data byte string, malformed CRC byte string head,
-    /// or unexpected CBOR tags (refused from the tag's first byte, without
-    /// reading the run).
+    /// The bytes break RFC 9171's canonical CBOR rules (§4.1, §4.2.2,
+    /// §4.3.2), a tag where none is permitted included.
     #[error("bundle violates RFC 9171 canonical CBOR encoding requirements")]
     NotCanonical,
 
-    /// Indicates that a bundle does not contain a block
-    /// Usually returned from an accessor function, such as decrypt_block
+    /// The bundle has no block with this number.
     #[error("bundle does not contain block {0}")]
     MissingBlock(u64),
 
@@ -117,7 +104,7 @@ pub enum Error {
     #[error(transparent)]
     InvalidCBOR(hardy_cbor::decode::Error),
 
-    /// A generic error for when parsing a specific field fails.
+    /// A field failed to parse.
     #[error("failed to parse {field}: {source}")]
     InvalidField {
         /// The name of the field that failed to parse.
@@ -127,12 +114,8 @@ pub enum Error {
     },
 }
 
-/// Manual rather than `#[from]`: `UnexpectedTag` is the cbor-level signal
-/// from an `Untagged` decode, and within bpv7 a tag where none is permitted
-/// is an RFC 9171 §4.1 canonical-encoding violation — so it surfaces as
-/// `NotCanonical` like every other framing violation, never as a raw cbor
-/// error. The other error-domain enums (`eid`, `bpsec`, `status_report`)
-/// make the same translation.
+// Manual rather than `#[from]`: an `UnexpectedTag` from an `Untagged` decode
+// is an RFC 9171 §4.1 canonical violation, so it surfaces as `NotCanonical`.
 impl From<CborError> for Error {
     fn from(e: CborError) -> Self {
         match e {
@@ -142,12 +125,7 @@ impl From<CborError> for Error {
     }
 }
 
-/// Trait for error types that can represent an invalid field error.
-///
-/// Implement this trait for error types that have an `InvalidField` variant
-/// to enable use of the [`CaptureFieldErr`] extension trait. The source is
-/// the domain's own error type, so consumers can pattern-match through the
-/// field-label chain instead of downcasting.
+/// An error type with an `InvalidField` variant, for [`CaptureFieldErr`].
 pub trait HasInvalidField: Sized {
     /// Wraps an already-domain-typed source error with a field label.
     fn invalid_field(field: &'static str, source: Self) -> Self;
@@ -162,13 +140,8 @@ impl HasInvalidField for Error {
     }
 }
 
-/// Extension trait for `Result` that maps errors to an `InvalidField` variant.
-///
-/// This is useful for providing more context when a parsing error occurs.
-/// The error type `E` is specified on the method, allowing turbofish syntax
-/// (`.map_field_err::<Error>("field")`) when type inference is insufficient.
-/// The source error is converted into the target domain at wrap time, so
-/// the resulting chain is fully typed.
+/// Labels a `Result`'s error with the field being parsed, converting it into
+/// the target domain `E` at wrap time.
 pub trait CaptureFieldErr<T, Err> {
     /// Maps the error to an `InvalidField` error with the given field name.
     fn map_field_err<E: HasInvalidField + From<Err>>(self, field: &'static str) -> Result<T, E>;
@@ -180,15 +153,9 @@ impl<T, Err> CaptureFieldErr<T, Err> for Result<T, Err> {
     }
 }
 
-/// Decode the next element of a CBOR series as `T`, rejecting any
-/// non-shortest encoding with the caller's `not_canonical` error. Generic
-/// over the error domain — each domain passes its own `NotCanonical`
-/// variant, mirroring [`parse_canonical`] — and over the series arity, so
-/// bpv7 array fields, BPSec ASB sequences, and status-report fields all
-/// share the one implementation. Decodes through [`Untagged`], so a tag
-/// run in front of the element is rejected from its first byte without
-/// being read; the rejection surfaces as `not_canonical`, never as the
-/// raw cbor `UnexpectedTag`.
+/// Decodes the next element of a CBOR series as `T`, rejecting a non-shortest
+/// encoding or a leading tag with the caller's `not_canonical`; the element
+/// counterpart of [`parse_canonical`].
 pub(crate) fn require_canonical<T, E, const D: usize>(
     seq: &mut hardy_cbor::decode::Series<D>,
     field: &'static str,
@@ -200,26 +167,17 @@ where
     E: HasInvalidField,
 {
     match seq.parse::<(Untagged<T>, bool)>() {
-        // The `Into<E>` conversion routes through the domain's
-        // `From<CborError>`, which already translates the `Untagged`
-        // rejection into the domain's own canonical error.
+        // The domain's `From<CborError>` translates the `Untagged` rejection
+        // into its canonical error.
         Err(e) => Err(E::invalid_field(field, e.into())),
         Ok((_, false)) => Err(E::invalid_field(field, not_canonical)),
         Ok((Untagged(t), true)) => Ok(t),
     }
 }
 
-/// Decode a `T` from the start of `data` in its canonical (shortest) form,
-/// returning the value and the bytes consumed. A non-canonical encoding —
-/// `T::from_cbor` reporting `shortest == false` — is rejected with
-/// `not_canonical`. The whole-slice counterpart of [`require_canonical`] (which
-/// decodes an array element), shared by leaf `FromCbor` impls whose wire form is
-/// a single bare value: block/CRC type codes, lifetimes, DTN times, BPSec
-/// context and variant ids. Generic over the caller's error so each keeps its
-/// own `NotCanonical`. Decodes through [`Untagged`], so a tag run in front
-/// of the value is rejected from its first byte without being read; the
-/// rejection flows through `E`'s `From<T::Error>` conversion, which every
-/// bpv7 error domain translates to its own `NotCanonical`.
+/// Decodes a `T` from the start of `data` in shortest form, returning the
+/// value and the bytes consumed; a non-shortest encoding or a leading tag is
+/// `not_canonical`. The whole-slice counterpart of [`require_canonical`].
 pub(crate) fn parse_canonical<T, E>(data: &[u8], not_canonical: E) -> Result<(T, usize), E>
 where
     T: hardy_cbor::decode::FromCbor,

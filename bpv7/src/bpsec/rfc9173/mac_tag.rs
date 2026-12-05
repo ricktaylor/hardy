@@ -11,12 +11,10 @@ use subtle::ConstantTimeEq;
 pub struct MacTag(Box<[u8]>);
 
 impl MacTag {
-    /// Wraps a tag read from the wire.
     pub(crate) fn from_bytes(bytes: Box<[u8]>) -> Self {
         Self(bytes)
     }
 
-    /// Finalizes a freshly computed MAC into its tag.
     pub(crate) fn from_mac<D: EagerHash>(mac: Hmac<D>) -> Self {
         Self(Box::from(mac.finalize().into_bytes().as_slice()))
     }
@@ -28,8 +26,7 @@ impl MacTag {
     }
 }
 
-/// Wire-vs-wire equality (bundle comparison). Constant-time so tag
-/// equality can never become a timing oracle.
+// Constant-time, so tag equality is never a timing oracle.
 impl PartialEq for MacTag {
     fn eq(&self, other: &Self) -> bool {
         self.0.ct_eq(&other.0).into()

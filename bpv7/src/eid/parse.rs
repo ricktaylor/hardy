@@ -136,9 +136,7 @@ impl core::str::FromStr for Eid {
     }
 }
 
-/// Parses the rest of an unknown-scheme EID's text form,
-/// `unknown(<scheme>):h'<hex>'`, the inverse of its `Display`. Schemes 1 and
-/// 2 are refused: one EID has one text form, and `dtn` and `ipn` have theirs.
+/// Schemes 1 and 2 are refused: `dtn` and `ipn` have their own text form.
 fn parse_unknown(rest: &str) -> Result<Eid, Error> {
     let malformed = || Error::ParseError(format!("not an unknown-scheme EID: unknown({rest}"));
     let (scheme, hex) = rest.split_once("):h'").ok_or_else(malformed)?;
@@ -205,16 +203,9 @@ impl TryFrom<Cow<'_, str>> for Eid {
     }
 }
 
-/// Decodes an `ipn` SSP array (2-element legacy or 3-element per RFC 9758).
-///
-/// Non-shortest individual uints are rejected as `NotCanonical` (RFC 9171
-/// §4.1: scalars MUST be deterministic; uints have no indefinite variant).
-/// `canonical` is the canonical-shortest signal for the wrapping
-/// array passed by the caller (false if the outer EID array or this SSP
-/// array used indefinite-length encoding); the returned bool combines
-/// that with the per-encoding canonical signal (3-element form with
-/// `allocator_id=0` is RFC-valid but not the recommended form per
-/// RFC 9758 §6.1.2, so returns `false` to trigger a rewrite).
+/// The returned flag is `canonical` and the form's own: a 3-element array with
+/// `allocator_id` 0 is valid but not RFC 9758 §6.1.2's recommended form, so it
+/// reads as not canonical and is rewritten.
 fn ipn_from_cbor(
     value: &mut hardy_cbor::decode::Array,
     canonical: bool,
@@ -246,8 +237,7 @@ fn ipn_from_cbor(
         (_, n, Some(_)) if n > U32_MAX => Err(Error::IpnInvalidNodeNumber(n)),
         (_, _, Some(s)) | (_, s, None) if s > U32_MAX => Err(Error::IpnInvalidServiceNumber(s)),
         (0, U32_MAX, Some(s)) | (U32_MAX, s, None) => Ok((Eid::LocalNode(s as u32), canonical)),
-        // 3-element form with allocator=0: RFC 9758 §6.1.2 RECOMMENDS
-        // the 2-element form here, so flag for rewrite.
+        // RFC 9758 §6.1.2 recommends the 2-element form here.
         (0, n, Some(s)) => Ok((
             Eid::Ipn {
                 fqnn: IpnNodeId {
@@ -294,39 +284,19 @@ fn ipn_from_cbor(
 impl hardy_cbor::decode::FromCbor for Eid {
     type Error = error::Error;
 
-    /// Strict-canonical decode with the RFC 9171 §4.1 indefinite-length
-    /// carveout.
-    ///
-    /// Rejected as `NotCanonical`:
-    ///   * non-shortest outer array head, non-shortest scheme uint,
-    ///     non-shortest SSP scalars (uints, text head)
-    ///   * unexpected tags on any item (a tag on a scalar sub-field is
-    ///     refused from its first byte, without reading the run)
-    ///
-    /// Accepted but flagged `shortest == false` (caller may re-emit
-    /// canonical):
-    ///   * indefinite-length outer EID array
-    ///   * indefinite-length `ipn` SSP array
-    ///   * indefinite-length dtn text (CBOR text stream)
-    ///   * dtn null encoded as `Text("none")` (RFC 9171 §4.2.5.1.1
-    ///     mandates `uint 0`; the text form is unambiguous on the wire
-    ///     because any real dtn URI's SSP starts with "//", so we
-    ///     accept and queue a rewrite to uint 0)
-    ///   * 3-element ipn EID with `allocator_id == 0` (RFC 9758
-    ///     §6.1.2 recommends the 2-element form)
+    /// RFC 9171 §4.1 with its indefinite-length carve-out: a non-shortest
+    /// head or scalar and any tag are `NotCanonical`; an indefinite-length
+    /// array or text, a `dtn` null spelt `Text("none")` and a 3-element `ipn`
+    /// with `allocator_id` 0 are accepted and reported as not shortest.
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
         hardy_cbor::decode::parse_array(data, |a, s, tags| {
             if !s || !tags.is_empty() {
                 return Err(Error::NotCanonical);
             }
-            // Indefinite-length outer EID array: RFC-permitted but not
-            // canonical-shortest. The carry-through bool below picks
-            // this up so the returned `shortest` flag reflects it.
             let canonical = a.is_definite();
 
-            // `Error::from` first, so a tag refused by `Untagged` is
-            // labelled as this domain's `NotCanonical`, not the raw cbor
-            // error.
+            // `Error::from` first, so a refused tag is this domain's
+            // `NotCanonical`.
             let (Untagged(scheme), s): (Untagged<u64>, bool) =
                 a.parse()
                     .map_err(Error::from)
@@ -353,7 +323,7 @@ impl hardy_cbor::decode::FromCbor for Eid {
                                 if !s {
                                     return Err(Error::NotCanonical);
                                 }
-                                // Non-canonical: §4.2.5.1.1 says uint 0.
+                                // §4.2.5.1.1 mandates uint 0.
                                 Ok((Eid::Null, false))
                             }
                             hardy_cbor::decode::Value::Text(text) => {
@@ -366,8 +336,6 @@ impl hardy_cbor::decode::FromCbor for Eid {
                                     .map_err(|e| Error::ParseError(e.to_string()))
                             }
                             hardy_cbor::decode::Value::TextStream(parts) => {
-                                // Indefinite-length text: RFC-permitted,
-                                // non-canonical.
                                 let combined = parts.concat();
                                 parse_dtn
                                     .parse(&combined)
@@ -401,17 +369,15 @@ impl hardy_cbor::decode::FromCbor for Eid {
                     r => r,
                 },
                 scheme => {
-                    // Unknown scheme: the content cannot be validated,
-                    // so the raw bytes are stashed for round-trip and
-                    // the canonical flag reflects only the outer-array
-                    // shape.
+                    // The content cannot be validated, so the raw bytes are
+                    // kept for the round trip.
                     let start = a.offset();
                     a.skip_value(16)?;
                     Ok((
                         Eid::Unknown {
                             scheme,
-                            // Infallible in practice: `skip_value` just
-                            // consumed exactly this extent.
+                            // Infallible: `skip_value` consumed exactly this
+                            // extent.
                             ssp: UnknownSsp::new(data[start..a.offset()].into())?,
                         },
                         canonical,

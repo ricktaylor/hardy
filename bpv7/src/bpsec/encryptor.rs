@@ -17,7 +17,8 @@ use crate::{
 /// Errors that can occur during bundle encryption.
 #[derive(Debug, Error)]
 pub enum Error {
-    /// The target block number is not a valid encryption target (e.g., it is a BPSec block).
+    /// The target is not a valid encryption target, as a security block is
+    /// not.
     #[error("invalid block target {0}, BCB block")]
     InvalidTarget(u64),
 
@@ -57,11 +58,11 @@ impl From<bpsec::Error> for Error {
 #[allow(non_camel_case_types)]
 #[derive(Clone, Hash, Eq, PartialEq)]
 pub enum Context {
-    /// BCB-AES-GCM context with the specified IPPT scope flags (RFC 9173 Section 4).
+    /// BCB-AES-GCM with the given AAD scope flags (RFC 9173 §4).
     #[cfg(feature = "rfc9173")]
     AES_GCM(rfc9173::ScopeFlags),
 
-    /// Placeholder for future context types
+    /// A placeholder for future contexts.
     #[doc(hidden)]
     __Reserved,
 }
@@ -72,7 +73,8 @@ struct BlockTemplate<'a> {
     key: &'a key::Key,
 }
 
-/// Accumulates BCB encryption operations and rebuilds the bundle with encrypted blocks.
+/// Queues BCB encryption operations and rebuilds the bundle with the BCBs
+/// added.
 pub struct Encryptor<'a> {
     original: &'a bundle::Bundle,
     source_data: &'a [u8],
@@ -80,7 +82,6 @@ pub struct Encryptor<'a> {
 }
 
 impl<'a> Encryptor<'a> {
-    /// Creates a new encryptor for the given parsed bundle and its raw wire bytes.
     pub fn new(original: &'a bundle::Bundle, source_data: &'a [u8]) -> Self {
         Self {
             original,
@@ -89,24 +90,16 @@ impl<'a> Encryptor<'a> {
         }
     }
 
-    /// Encrypt a block in the bundle.
-    ///
-    /// A BIB over the target is encrypted with it, as RFC 9172 §3.9
-    /// requires, together with every other block that BIB covers, each under
-    /// its own BCB: the BIB is never split, since a split would make this
-    /// node the security source of the moved results.
-    ///
-    /// BCB-AES-GCM gives every target its own BCB, for its own IV. Under a
+    /// A BIB over the target is encrypted with it and every other block it
+    /// covers (RFC 9172 §3.9), never split, as a
+    /// split would make this node the source of the moved results. Under a
     /// context that lets targets share a BCB, targets queued with the same
-    /// source, context and key reference (the same `&Key`, not merely an
-    /// equal one) share one.
+    /// source, context and key reference share one.
     ///
     /// # Errors
     ///
-    /// Among the target checks, [`Error::BibCoversPrimary`] when the BIB
-    /// over the target also covers the primary block, which no BCB can
-    /// target. On error, returns the encryptor along with the error so it
-    /// can be reused for recovery.
+    /// Among the target checks, [`Error::BibCoversPrimary`] when the BIB over
+    /// the target also covers the primary block, which no BCB can target.
     #[allow(clippy::result_large_err)]
     pub fn encrypt_block(
         mut self,
@@ -135,10 +128,8 @@ impl<'a> Encryptor<'a> {
             return Err((self, Error::InvalidTarget(block_number)));
         }
 
-        // RFC 9172 §3.9 requires a BCB that targets a block with a BIB to
-        // target that BIB as well. All or nothing: every target of the BIB
-        // is encrypted, rather than splitting the BIB, which would need
-        // integrity keys.
+        // RFC 9172 §3.9: a BCB over a block with a BIB targets that BIB too;
+        // all of the BIB's targets go, as a split would need integrity keys.
         match block.bib {
             block::BibCoverage::Maybe => {
                 return Err((self, bpsec::Error::MaybeHasBib(block_number).into()));
@@ -205,7 +196,6 @@ impl<'a> Encryptor<'a> {
         Ok(self)
     }
 
-    /// Applies all queued encryption operations and rebuilds the bundle as raw bytes.
     pub fn rebuild(self) -> Result<Box<[u8]>, Error> {
         let source_data = self.source_data;
         self.rebuild_editor()?
@@ -214,8 +204,6 @@ impl<'a> Encryptor<'a> {
             .map_err(Error::from)
     }
 
-    /// Applies all queued encryption operations and rebuilds the bundle,
-    /// returning both the updated `Bundle` and the serialized data.
     pub fn rebuild_bundle(self) -> Result<(bundle::Bundle, Box<[u8]>), Error> {
         let source_data = self.source_data;
         self.rebuild_editor()?
@@ -231,14 +219,12 @@ impl<'a> Encryptor<'a> {
 
         type TargetVec<'b> = SmallVec<[(u64, &'b key::Key); 4]>;
         let mut bcbs: SmallVec<[(eid::Eid, Context, TargetVec<'a>); 4]> = SmallVec::new();
-        // Shared BCBs group per source, context and key: the key stands for
-        // the security acceptors, which must not differ within a block (RFC
-        // 9172 §3.3).
+        // The key stands for the security acceptors, which cannot differ
+        // within a block (RFC 9172 §3.3).
         let mut shared_bcbs = HashMap::<(eid::Eid, Context, *const key::Key), TargetVec<'a>>::new();
         for (block_number, template) in self.templates {
-            // AES_GCM needs a unique IV per target and carries it in the
-            // context parameters, so each target gets a BCB of its own.
-            //
+            // AES-GCM carries its IV in the context parameters, so each target
+            // gets a BCB of its own.
             // TODO(docs/TODO.md, "The encryptor repeats `can_share` in a
             // match"): dispatch on the context's own rule instead.
             match &template.context {
@@ -268,10 +254,7 @@ impl<'a> Encryptor<'a> {
         let mut editor = Editor::new(self.original, self.source_data);
 
         for (bpsec_source, context, targets) in bcbs {
-            // RFC 9173 §4.8.1 states:
-            //
-            //     Prior to encryption, if a CRC value is present for the
-            //     target block, then that CRC value MUST be removed.
+            // RFC 9173 §4.8.1: a target's CRC is removed before encryption.
             for (target, _) in &targets {
                 let target_block = self
                     .original
@@ -360,9 +343,8 @@ fn build_bcb_data(
         return Ok((bcb::Operation::AES_GCM(op), data));
     }
 
-    // Reachable with no security context feature enabled, or from a
-    // caller's `Context::__Reserved`: a typed error rather than a panic, so
-    // an unsupported context is a signature-level failure.
+    // Reachable with no context feature or from `Context::__Reserved`: a
+    // typed error, not a panic.
     let _ = (context, args, key);
     Err(bpsec::Error::UnsupportedOperation)
 }
