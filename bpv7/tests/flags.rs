@@ -1,9 +1,3 @@
-//! Integration tests for the RFC 9171 codes bpv7 names — `block::Flags`
-//! and `bundle::Flags` against the bit assignments of §4.2.4 and §4.2.3,
-//! and `block::Type` against §4.2.1's type codes — and for their equality,
-//! hashing, and serde, which all go by the encoding. The BPSec scope flags'
-//! walk lives with their codec in `tests/rfc9173.rs`.
-
 use core::cmp::Ordering;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,10 +12,7 @@ fn hash_of<T: Hash>(value: &T) -> u64 {
     hasher.finish()
 }
 
-// The block processing control flags bpv7 names are exactly RFC 9171
-// §4.2.4's, each decoding to the field the RFC names it: every other bit
-// round-trips as unrecognised, and a named bit carried in `unrecognised`
-// encodes as its bit and canonicalizes to its field.
+// RFC 9171 §4.2.4.
 #[test]
 fn block_flags_name_exactly_the_rfc_bits() {
     let named = [
@@ -104,8 +95,7 @@ fn block_flags_name_exactly_the_rfc_bits() {
     }
 }
 
-// The bundle processing control flags bpv7 names are exactly RFC 9171
-// §4.2.3's, with the same field, round-trip and alias rules.
+// RFC 9171 §4.2.3.
 #[test]
 fn bundle_flags_name_exactly_the_rfc_bits() {
     let named = [
@@ -223,9 +213,7 @@ fn bundle_flags_name_exactly_the_rfc_bits() {
     }
 }
 
-// Block types compare, order, and hash by their RFC 9171 §4.2.1 code: an
-// `Unrecognised` alias of a known code equals the variant it encodes as,
-// and the order is the code order.
+// RFC 9171 §4.2.1.
 #[test]
 fn block_types_compare_by_code() {
     for (alias, named) in [
@@ -243,8 +231,6 @@ fn block_types_compare_by_code() {
     assert!(block::Type::HopCount < block::Type::BlockIntegrity);
     assert!(block::Type::BlockSecurity < block::Type::Unrecognised(13));
 
-    // In ordered containers an alias and its named variant are one key, and
-    // iteration runs in code order.
     assert_eq!(
         BTreeSet::from([block::Type::Unrecognised(1), block::Type::Payload]).len(),
         1
@@ -268,9 +254,6 @@ fn block_types_compare_by_code() {
     );
 }
 
-// Serde canonicalizes in both directions: an alias in a stored record loads
-// as the flag it encodes, and a non-canonical value stores canonically, in
-// the plain field-list shape.
 #[test]
 fn flags_serde_canonicalizes_both_ways() {
     let loaded: block::Flags = serde_json::from_str(r#"{"unrecognised":2}"#).unwrap();

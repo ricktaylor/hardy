@@ -1,9 +1,3 @@
-//! Integration tests for `hardy_bpv7::builder`: the flags a built bundle
-//! carries on the wire, read back through the parser, and
-//! [`Builder::build_stream`], which must be byte-for-byte the
-//! [`Builder::build`] wire form, with a bundle view whose extents span the
-//! full future wire form.
-
 use core::num::NonZeroU8;
 
 use bytes::Bytes;
@@ -18,10 +12,7 @@ use hardy_bpv7::{
     parse,
 };
 
-// A bundle that forbids `report_on_failure` (RFC 9171 §4.2.3-4/-5) is built
-// with the flag clear on every block — the Hop Count block's default and
-// caller-set flags on an extension block and on the payload alike — so it
-// parses; an ordinary bundle keeps all three.
+// RFC 9171 §4.2.3-4/-5.
 #[test]
 fn builder_clears_report_on_failure_on_a_forbidding_bundle() {
     let hop_info = hop_info::HopInfo {
@@ -87,12 +78,6 @@ fn builder_clears_report_on_failure_on_a_forbidding_bundle() {
     }
 }
 
-// The builder canonicalizes the flags it is handed, at both flag levels: a
-// named bit carried in `unrecognised` is the flag it encodes — the
-// admin-record alias makes an administrative record, whose normalisation
-// then clears the Hop Count's `report_on_failure`, and `report_on_failure`'s
-// alias reports on an ordinary bundle's block — while genuinely unrecognised
-// bits pass through. The returned `Bundle` holds what the bytes hold.
 #[test]
 fn builder_canonicalizes_unrecognised_aliases_of_named_flags() {
     let (built, data) =
@@ -180,8 +165,6 @@ fn destination() -> Eid {
     "ipn:2.1".parse().unwrap()
 }
 
-// Assemble the streamed form: prefix, then the payload (fed to the trailer
-// digest in `chunk`-sized runs, or whole), then the trailer bytes.
 fn assemble(sb: StreamBuild, payload: &[u8], chunk: Option<usize>) -> Vec<u8> {
     let StreamBuild {
         prefix,
@@ -202,10 +185,6 @@ fn assemble(sb: StreamBuild, payload: &[u8], chunk: Option<usize>) -> Vec<u8> {
     out
 }
 
-// The pinning matrix: for the same inputs and timestamp,
-// `prefix ++ payload ++ trailer` equals `build()` byte-for-byte, and the
-// two bundle views are equal (extents included), across CRC types, payload
-// sizes (empty / small / multi-chunk), and an extension block.
 #[test]
 fn build_stream_matches_build() {
     let large = vec![0xAB_u8; 4000];
@@ -256,8 +235,6 @@ fn build_stream_matches_build() {
     }
 }
 
-// A payload template configured through `with_payload` keeps its flags and
-// per-block CRC type; only its resident bytes are ignored.
 #[test]
 fn build_stream_honours_a_configured_payload_template() {
     let payload = b"configured";
@@ -278,8 +255,7 @@ fn build_stream_honours_a_configured_payload_template() {
         .build(payload.as_slice().into())
         .build(timestamp.clone())
         .unwrap();
-    // The streamed twin supplies the template's data too — it is ignored,
-    // the declared length governs.
+    // The template's data is ignored; the declared length governs.
     let sb = make()
         .build(payload.as_slice().into())
         .build_stream(payload.len() as u64, timestamp)
@@ -289,8 +265,6 @@ fn build_stream_honours_a_configured_payload_template() {
     assert_eq!(assemble(sb, payload, None), data.as_ref());
 }
 
-// Chunked trailer feeding is equivalent to one-shot: the digest is
-// incremental.
 #[test]
 fn build_stream_trailer_is_chunking_independent() {
     let payload = vec![0x5A_u8; 1000];
@@ -306,9 +280,6 @@ fn build_stream_trailer_is_chunking_independent() {
     assert_eq!(whole, chunked);
 }
 
-// The assembled streamed form round-trips the canonical parser, and the
-// parsed view agrees with the build-time view — extents, data ranges, and
-// the payload bytes themselves.
 #[test]
 fn build_stream_output_parses_canonically() {
     let payload = b"round trip";
@@ -327,9 +298,7 @@ fn build_stream_output_parses_canonically() {
     );
 }
 
-// A bundle that forbids `report_on_failure` (RFC 9171 §4.2.3-4/-5) streams
-// exactly as it builds: the flag is cleared on every block — the Hop Count
-// default and a caller-set flag alike — and the assembled form parses.
+// RFC 9171 §4.2.3-4/-5.
 #[test]
 fn build_stream_clears_report_on_failure_like_build() {
     for (source, flags) in [
@@ -392,11 +361,8 @@ fn build_stream_clears_report_on_failure_like_build() {
     }
 }
 
-// A declared payload length whose wire form would pass `u64::MAX` is
-// refused rather than wrapping the extents into a short bundle: the
-// payload's data range overflows first, the block's extent a little later.
-// At the boundary, the largest accepted declaration still has a
-// representable `encoded_len`, since the outer break follows the extent.
+// The data range overflows first, the extent a little later; the largest
+// accepted declaration still has a representable `encoded_len`.
 #[test]
 fn build_stream_refuses_a_length_past_the_wire_form() {
     let timestamp = CreationTimestamp::now();
@@ -415,8 +381,8 @@ fn build_stream_refuses_a_length_past_the_wire_form() {
         );
     }
 
-    // Every declaration from 2^32 up takes the same 9-byte byte-string head,
-    // so the wire form's length past the payload is one constant.
+    // Every declaration from 2^32 up takes the same 9-byte head, so the
+    // length past the payload is one constant.
     let probe = 1u64 << 32;
     let overhead = streamed(probe).unwrap().bundle.encoded_len() - probe;
     let largest = u64::MAX - overhead;
@@ -427,10 +393,7 @@ fn build_stream_refuses_a_length_past_the_wire_form() {
     ));
 }
 
-// A run that would carry the payload past its declaration is refused whole,
-// before it reaches the count or the CRC digest: the declared payload still
-// completes into the `build()` wire form. At a zero-length declaration any
-// byte is past it.
+// At a zero-length declaration any byte is past it.
 #[test]
 fn trailer_refuses_a_run_past_the_declaration() {
     let timestamp = CreationTimestamp::now();
@@ -491,8 +454,6 @@ fn trailer_refuses_a_run_past_the_declaration() {
     assert_eq!(wire, built(b"").as_ref());
 }
 
-// A payload that ends short of its declaration cannot be terminated: the
-// trailer refuses to finish, reporting the bytes that did pass.
 #[test]
 fn trailer_refuses_to_finish_short_of_the_declaration() {
     let StreamBuild { mut trailer, .. } = Builder::new(source(), destination())
