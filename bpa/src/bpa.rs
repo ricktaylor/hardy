@@ -278,20 +278,24 @@ impl Bpa {
         // 1. Routing agents - Remove dynamic routes (prevents new forwarding decisions)
         // 2. CLAs - Stop external bundle sources (network I/O)
         // 3. Services - Stop internal bundle sources (applications calling sink.send())
-        // 4. Dispatcher - Drain remaining in-flight bundles (all sources now closed)
-        // 5. RIB - No more routing lookups needed
+        // 4. RIB - Stop the poll task that re-dispatches Waiting bundles
+        // 5. Dispatcher - Drain remaining in-flight bundles (all sources now closed)
         // 6. Store - No more data access needed
         //
         // Routing agents shut down first so their routes are removed before CLAs
         // drain. CLAs and Services must shut down BEFORE dispatcher because they
-        // are bundle sources. The dispatcher's processing pool may have tasks
-        // blocked on CLA forwarding or waiting for service responses.
+        // are bundle sources. The RIB's poll task is one too: the route removals
+        // above wake it, and it spawns into the dispatcher's processing pool, so
+        // it stops before the dispatcher joins that pool. Routing lookups read the
+        // RIB's snapshot and need no RIB task. The dispatcher's processing pool
+        // may have tasks blocked on CLA forwarding or waiting for service
+        // responses.
 
         self.rib.shutdown_agents().await;
         self.cla_registry.shutdown().await;
         self.service_registry.shutdown(&self.rib).await;
-        self.dispatcher.shutdown().await;
         self.rib.shutdown().await;
+        self.dispatcher.shutdown().await;
         self.store.shutdown().await;
     }
 }
