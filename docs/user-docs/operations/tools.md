@@ -13,6 +13,7 @@ All tools support `--help` for detailed usage information:
 ```bash
 bp --help             # List bp subcommands
 bp ping --help        # Full bp ping options
+bp send --help        # Full bp send options
 
 bundle --help         # List bundle subcommands
 bundle create --help  # Full create options
@@ -40,7 +41,7 @@ bp ping [OPTIONS] DESTINATION [PEER]
 | Argument | Description |
 |----------|-------------|
 | `DESTINATION` | Destination EID of the echo service, e.g. `ipn:2.7` |
-| `PEER` | TCPCLv4 peer address as `HOST:PORT`, e.g. `192.168.1.1:4556` |
+| `PEER` | TCPCLv4 peer address as `IP:PORT`, e.g. `192.168.1.1:4556`. Required with a built-in CLA, and refused with an external one, which dials peers of its own |
 
 ### Core Options
 
@@ -63,7 +64,11 @@ bp ping [OPTIONS] DESTINATION [PEER]
 | `-t`, `--ttl` *N* | Hop count limit (like IP TTL). | No limit |
 | `--lifetime` *DUR* | Bundle lifetime (time-based expiry). | Auto-calculated |
 | `--no-payload-crc` | Disable CRC on the payload block only. Use for DTNME compatibility. | CRC enabled |
-| `-S`, `--source` *EID* | Source endpoint identifier. | Random IPN EID |
+| `--lax-rfc9171` | Relax the RFC 9171 ingress validity checks on received bundles: accept a bundle whose primary block has no CRC or BIB, and one with an unclocked creation timestamp and no Bundle Age block. | Off |
+| `--via` *NODE* | Node ID of the next hop to route the destination through. Needed whenever the peer is not the destination's own node. | The destination's own node |
+| `-S`, `--source` *EID* | Source EID. It must name a service: its node ID is the embedded BPA's node ID, and its service is the endpoint the pings are sent from. | A random ipn endpoint |
+
+Beyond the first hop, a reply has to find its way back to the node ID `bp ping` runs as, which is the network's business: give `-S` a node ID the network already routes back through the peer.
 
 ### CLA Options
 
@@ -74,7 +79,7 @@ are available:
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `--cla` *NAME_OR_PATH* | CLA to use: `tcpclv4` (built-in) or path to an external CLA binary. | `tcpclv4` |
+| `--cla` *NAME_OR_PATH* | CLA to use: `tcpclv4` (built-in) or the path to an external CLA binary. Any other value is refused when the command line is parsed. | `tcpclv4` |
 | `--cla-args` *ARGS* | Arguments to pass to the external CLA binary. | *(none)* |
 | `--grpc-listen` *ADDR* | gRPC listen address for external CLA registration. | `[::1]:50051` |
 
@@ -172,6 +177,131 @@ bp ping -q -w 30s ipn:2.7 192.168.1.1:4556
 |------|---------|
 | `0` | At least one response received. |
 | `1` | No responses received, or an error occurred. |
+
+## bp send
+
+Send one bundle to a destination endpoint and print the status reports that
+come back. Like `bp ping`, `bp send` embeds a minimal BPA and attaches a CLA
+to a peer node: it sends the payload, then waits until the bundle is
+reported delivered or deleted, a bundle is delivered in reply, the wait
+expires, or Ctrl+C.
+
+A node generates a status report only when it has status reporting enabled
+and the bundle requested that kind with `--report`. BPv7 has no "forwarding
+failed" report: a node that declares forwarding failed for want of a route
+deletes the bundle (RFC 9171 §5.4.2) and reports the deletion with reason 6,
+"No known route to destination from here", so `--report deleted` is what
+shows an unroutable destination.
+
+The embedded BPA has no store to hold a bundle in until a route appears, so
+a destination it cannot route is dropped at the door rather than queued.
+Give `--via` the next hop whenever the peer is not the destination's own
+node; without it the bundle is routed to the destination's node, which only
+the peer itself can be.
+
+Only the way out is arranged that way. Beyond the first hop, a reply or a status report has to find its way back to the node ID the command runs as, which is the network's business: give `-S` a node ID the network already routes back through the peer.
+
+### Usage
+
+```
+bp send [OPTIONS] DESTINATION [PEER]
+```
+
+| Argument | Description |
+|----------|-------------|
+| `DESTINATION` | Destination EID, e.g. `ipn:2.7` |
+| `PEER` | Peer address, `ip:port`, for built-in CLAs. Required with a built-in CLA, and refused with an external one, which dials peers of its own. |
+
+### Options
+
+*DUR* is as for `bp ping`: a number and a unit from nanoseconds to weeks.
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `-S`, `--source` *EID* | Source EID. It must name a service: its node ID is the embedded BPA's node ID, and its service is the endpoint the bundle is sent from and the reports come back to. A node's administrative endpoint, such as `ipn:1.0`, is refused. | A random ipn endpoint |
+| `--via` *NODE* | Node ID of the next hop to route the destination through. | The destination's own node |
+| `-l`, `--lifetime` *DUR* | Bundle lifetime. | `1h` |
+| `-r`, `--report` *KIND* | Status report kind to request: `received`, `forwarded`, `delivered`, `deleted` or `all`. Repeatable. | None |
+| `-W`, `--wait` *DUR* | Wait for reports or a reply after sending. | `10s` with `--report`, otherwise none |
+| `--do-not-fragment` | Set the "do not fragment" bundle processing control flag. | Off |
+| `-p`, `--payload` *TEXT* | Payload text. | An empty payload |
+| `-f`, `--file` *PATH* | Read the payload from a file; `-` reads stdin. Conflicts with `--payload`. | -- |
+| `--lax-rfc9171` | Relax the RFC 9171 ingress validity checks on received bundles, as for `bp ping`. | Off |
+| `-v`, `--verbose`[=*LEVEL*] | Enable verbose output (`trace`, `debug`, `info`, `warn`, `error`). | Off |
+| `--cla` *NAME\|PATH* | CLA to use: the built-in `tcpclv4`, or the path to an external CLA binary. Any other value is refused when the command line is parsed. | `tcpclv4` |
+| `--cla-args` *ARGS* | Arguments for the external CLA binary. | -- |
+| `--grpc-listen` *ADDR* | gRPC listen address for an external CLA's registration. | `[::1]:50051` |
+| `--tls-insecure` | Accept self-signed TLS certificates (TCPCLv4 only). | Off |
+| `--tls-ca` *DIR* | CA certificate directory for TLS (TCPCLv4 only). | -- |
+
+### Output
+
+The send line names the bundle, then each report as it arrives, timed from
+the send:
+
+```
+Sent [ipn:1.5 @ 2026-12-04 17:07:44.857 +00:00:00 seq 600498]: 5 bytes from ipn:1.5 to ipn:3.0, lifetime 1h
+Waiting up to 10s for status reports...
+Received at ipn:2.0 after 3ms (2026-12-04 17:07:44.860 +00:00:00)
+Deleted at ipn:2.0 after 4ms (2026-12-04 17:07:44.861 +00:00:00): NoKnownRouteToDestinationFromHere
+```
+
+The time in brackets is the elapsed time at this end, from the send to the
+report arriving.
+The time in parentheses is the reporting node's own status time, by its own
+clock, which it includes when the bundle asks for a report; the gap between
+two of a node's own times is the delay at that node, where the elapsed times
+also carry the round trip.
+A reason code is shown against the deletion alone: RFC 9171 Section 6.1.1
+carries one reason code for the whole report, and Table 1 lists reasons a
+bundle was deleted, so a reception asserted in the same report has not
+itself failed.
+
+A wait that expires says so and leaves the exit status at `0`, since the
+bundle was accepted and its fate is simply not yet known:
+
+```
+No report of delivery or deletion within 10s
+```
+
+A bundle delivered to the command, such as an echo service's reply, is
+printed with its payload when it is valid UTF-8:
+
+```
+Reply from ipn:2.7: 5 bytes [ipn:2.7 @ 2026-12-04 17:07:44.893 +00:00:00 seq 100858]
+  hello
+```
+
+### Examples
+
+Ask a peer what it does with a bundle it has no route for:
+
+```bash
+bp send --via ipn:2.0 -r all -W 30s -p hello ipn:3.0 192.168.1.10:4556
+```
+
+Send to an echo service on the peer and print the reply:
+
+```bash
+bp send -W 5s -p hello ipn:2.7 192.168.1.10:4556
+```
+
+Send a file from a fixed source EID with a two-day lifetime:
+
+```bash
+bp send -S ipn:1.5 -l 2d -f payload.bin ipn:2.1 192.168.1.10:4556
+```
+
+### Exit Status
+
+| Code | Meaning |
+|------|---------|
+| `0` | The bundle was sent and no other node reported deleting it. A wait that expires lands here too. |
+| `1` | Another node reported deleting the bundle. |
+| `2` | The bundle never left this node, or the peer could not be reached. |
+| `130` | Ctrl+C arrived before the bundle's fate was known. |
+
+A bundle the embedded BPA drops at the door, or deletes and reports to itself, exits `2` and not `1`: it was never offered to the peer, so it says nothing about what the peer would have done with it. The line on standard error says the bundle never left this node, and names `--via` when no next hop was given.
 
 ## bundle
 

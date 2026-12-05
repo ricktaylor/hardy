@@ -1,50 +1,17 @@
 use std::{num::NonZeroU8, time::Duration};
 
-use hardy_bpv7::eid::{Eid, NodeId};
-use rand::RngExt;
+use clap::Parser;
 
-use self::duration::{format_duration, parse_duration};
-use super::*;
+use crate::{
+    duration::parse_duration,
+    exit::{self, Code as _},
+    node::{self, Endpoint, Source},
+    verbosity::Verbosity,
+};
 
-mod duration;
 mod exec;
 mod payload;
 mod service;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum Verbosity {
-    /// Most verbose, all internal details
-    #[value(name = "trace")]
-    Trace,
-
-    /// Debug information
-    #[value(name = "debug")]
-    Debug,
-
-    /// Informational messages
-    #[value(name = "info")]
-    Info,
-
-    /// Warnings only
-    #[value(name = "warn")]
-    Warn,
-
-    /// Errors only
-    #[value(name = "error")]
-    Error,
-}
-
-impl From<Verbosity> for tracing::Level {
-    fn from(value: Verbosity) -> Self {
-        match value {
-            Verbosity::Trace => tracing::Level::TRACE,
-            Verbosity::Debug => tracing::Level::DEBUG,
-            Verbosity::Info => tracing::Level::INFO,
-            Verbosity::Warn => tracing::Level::WARN,
-            Verbosity::Error => tracing::Level::ERROR,
-        }
-    }
-}
 
 /// Send ping bundles to a destination endpoint and measure round-trip times.
 ///
@@ -102,44 +69,15 @@ pub struct Command {
     #[arg(long)]
     no_payload_crc: bool,
 
-    /// Relax RFC9171 ingress validity checks on received bundles.
-    ///
-    /// Accepts echoes whose primary block has no CRC/BIB, and bundles with an
-    /// unclocked creation timestamp and no Bundle Age block. Some peers (e.g.
-    /// dtn7-rs's dtnecho2) reflect bundles without a primary-block CRC. The
-    /// reflected payload is still verified by the byte-for-byte comparison.
-    #[arg(long)]
-    lax_rfc9171: bool,
-
-    /// Source EID
-    #[arg(short = 'S', long)]
-    source: Option<Eid>,
+    /// Source EID, naming a service [default: a random ipn endpoint]
+    #[arg(short = 'S', long, default_value_t = Source::random(), hide_default_value = true)]
+    source: Source,
 
     /// Destination EID to ping
-    destination: Eid,
+    destination: Endpoint,
 
-    /// Peer address (host:port) for built-in CLAs
-    peer: Option<String>,
-
-    /// CLA to use: built-in name (tcpclv4) or path to an external CLA binary
-    #[arg(long, default_value = "tcpclv4")]
-    cla: String,
-
-    /// Arguments to pass to the external CLA binary (use with --cla /path/to/binary)
-    #[arg(long = "cla-args", allow_hyphen_values = true)]
-    cla_args: Option<String>,
-
-    /// gRPC listen address for external CLA registration (use with --cla /path/to/binary)
-    #[arg(long = "grpc-listen", default_value = "[::1]:50051")]
-    grpc_listen: std::net::SocketAddr,
-
-    /// Accept self-signed TLS certificates (TCPCLv4 only)
-    #[arg(long = "tls-insecure", conflicts_with = "tls_ca")]
-    tls_insecure: bool,
-
-    /// CA certificate directory for TLS (TCPCLv4 only)
-    #[arg(long = "tls-ca")]
-    tls_ca: Option<std::path::PathBuf>,
+    #[command(flatten)]
+    node: node::Options,
 }
 
 impl Command {
@@ -160,39 +98,11 @@ impl Command {
         })
     }
 
-    pub fn node_id(&self) -> anyhow::Result<NodeId> {
-        self.source.clone().unwrap().try_to_node_id().map_err(|_| {
-            anyhow::anyhow!(
-                "Invalid source EID '{}' for ping service",
-                self.source.as_ref().unwrap()
-            )
-        })
-    }
+    pub fn exec(self) -> ! {
+        // Settled before anything is built: arguments that name no reachable
+        // peer are an argument error, not a connection failure.
+        let transport = exec::ExitCode::or_fail(self.node.transport());
 
-    pub fn exec(mut self) -> ! {
-        if let Some(level) = self.verbose.map(tracing::Level::from) {
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(level)
-                .with_target(level > tracing::Level::INFO)
-                .finish();
-            if let Err(e) = tracing::subscriber::set_global_default(subscriber) {
-                eprintln!("Failed to set global default subscriber: {e}");
-                std::process::exit(exec::ExitCode::Error as i32);
-            }
-        }
-
-        if self.source.is_none() {
-            // Create a random EID
-            let mut rng = rand::rng();
-            self.source = Some(Eid::Ipn {
-                fqnn: hardy_bpv7::eid::IpnNodeId {
-                    allocator_id: 0,
-                    node_number: rng.random_range(1..=16383),
-                },
-                service_number: rng.random_range(1..=127),
-            })
-        }
-
-        exec::exec(self)
+        exit::run(self.verbose, exec::exec_async(&self, &transport))
     }
 }

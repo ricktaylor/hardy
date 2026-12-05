@@ -18,7 +18,8 @@ use hardy_bpv7::{
 use hardy_cbor::decode::parse_exact;
 use trace_err::*;
 
-use super::{Command, format_duration, payload};
+use super::{Command, payload};
+use crate::duration::format_duration;
 // Statistics for ping session, following IP ping conventions.
 #[derive(Default, Clone)]
 pub struct Statistics {
@@ -134,8 +135,8 @@ impl Service {
     pub fn new(args: &Command) -> Self {
         Self {
             sink: OnceLock::new(),
-            local_node: args.node_id().unwrap(),
-            destination: args.destination.clone(),
+            local_node: args.source.node().clone(),
+            destination: args.destination.eid().clone(),
             lifetime: args.lifetime(),
             quiet: args.quiet,
             count: args.count,
