@@ -67,10 +67,12 @@ pub struct Classification {
     pub report_unsupported_security: bool,
 }
 
-/// §A: classifies the blocks this node cannot process into
-/// [`Classification`] facts; a block that sets `delete_bundle_on_failure`
-/// returns `Err` instead, `Error::Unsupported` for an unrecognised block and
-/// the security block's own error otherwise.
+/// §A: classifies the blocks this node cannot process into [`Classification`]
+/// facts.
+///
+/// A block that sets `delete_bundle_on_failure` returns `Err` instead,
+/// `Error::Unsupported` for an unrecognised block and the security block's own
+/// error otherwise.
 ///
 /// A `Type::Unrecognised(t)` block with `t` in `supported` counts as
 /// recognised. BCB-encrypted BIBs surface in §B, after decryption.
@@ -166,10 +168,12 @@ pub fn classify_unsupported_and_verdict(
 }
 
 /// §B: decrypts every BCB-encrypted BIB, checks it, stamps its coverage and
-/// adds its operation set to `bib_ops`; returns the BIBs whose ciphertext did
-/// not authenticate (RFC 9172 §5.1.1), for the caller's failure policy.
+/// adds its operation set to `bib_ops`.
 ///
-/// `NoKey` on a BIB is a skip that leaves its `Maybe` markers in place; any
+/// Returns the BIBs whose ciphertext did not authenticate (RFC 9172 §5.1.1),
+/// for the caller's failure policy.
+///
+/// `NoKey` on a BIB is a skip that leaves its `Maybe` markers in place. Any
 /// other BPSec error fails the call. With every covered BIB decrypted and
 /// none failed, the residual `Maybe` markers collapse to `None`.
 pub fn decrypt_and_validate_covered_bibs(
@@ -288,8 +292,9 @@ pub fn decrypt_and_validate_covered_bibs(
     Ok(failed)
 }
 
-/// The BIBs whose payload (block 1) target is still unchecked; `#[must_use]`,
-/// as dropping it skips a verification.
+/// The BIBs whose payload (block 1) target is still unchecked.
+///
+/// `#[must_use]`, as dropping it skips a verification.
 #[must_use = "an unchecked payload target is an unverified integrity statement — defer to begin_payload_verification or assert empty"]
 #[derive(Debug, Default)]
 pub struct DeferredBibs(SmallVec<[u64; 4]>);
@@ -307,10 +312,11 @@ impl DeferredBibs {
 
 /// §C7: verifies every BIB operation set against its targets, returning the
 /// [`DeferredBibs`] whose payload target was not resident, as on the
-/// headers-only buffer of the streaming ingress gate;
+/// headers-only buffer of the streaming ingress gate.
+///
 /// [`begin_payload_verification`] re-checks those as the payload streams.
 ///
-/// `bib_ops` is borrowed, not drained. `NoKey` is a skip; a BCB-encrypted
+/// `bib_ops` is borrowed, not drained. `NoKey` is a skip, and a BCB-encrypted
 /// target absent from `decrypted_data` is skipped and not deferred, as it is
 /// re-verified at delivery.
 pub fn verify_all_bibs(
@@ -369,7 +375,9 @@ pub fn verify_all_bibs(
 
 /// The streaming companion to [`verify_all_bibs`]: starts a verifier for the
 /// payload target of every BIB in `bib_ops`, paired with the BIB's block
-/// number; the caller feeds it the payload as it streams and settles it with
+/// number.
+///
+/// The caller feeds it the payload as it streams and settles it with
 /// [`bpsec::bib::Verifier::finish`]. A BCB-encrypted payload is left for
 /// delivery, and `NoKey` is a skip.
 pub fn begin_payload_verification(
@@ -428,7 +436,8 @@ pub struct VerifyFacts {
 
 /// The composed keyed pass: §B [`decrypt_and_validate_covered_bibs`], §C8
 /// decrypts of BCB-protected per-hop blocks, then §C7 [`verify_all_bibs`].
-/// Decrypts land in `decrypted` and BIB coverage on `blocks`; the
+///
+/// Decrypts land in `decrypted` and BIB coverage on `blocks`. The
 /// [`VerifyFacts`] carry what still needs policy. Any other BPSec error, or a
 /// BIB that fails to verify, is an `Err`.
 pub fn verify(

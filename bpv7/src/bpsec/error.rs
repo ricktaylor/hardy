@@ -125,7 +125,7 @@ pub enum Error {
     #[error("invalid context {0:?}")]
     InvalidContext(Context),
 
-    /// Decryption failed; opaque, so a side channel learns nothing.
+    /// Opaque, so a side channel learns nothing.
     #[error("decryption failed")]
     DecryptionFailed,
 
@@ -137,7 +137,7 @@ pub enum Error {
     #[error("integrity check failed")]
     IntegrityCheckFailed,
 
-    /// Encryption failed; opaque, so a side channel learns nothing.
+    /// Opaque, so a side channel learns nothing.
     #[error("encryption failed")]
     EncryptionFailed,
 

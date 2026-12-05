@@ -154,8 +154,9 @@ impl<T, Err> CaptureFieldErr<T, Err> for Result<T, Err> {
 }
 
 /// Decodes the next element of a CBOR series as `T`, rejecting a non-shortest
-/// encoding or a leading tag with the caller's `not_canonical`; the element
-/// counterpart of [`parse_canonical`].
+/// encoding or a leading tag with the caller's `not_canonical`.
+///
+/// The element counterpart of [`parse_canonical`].
 pub(crate) fn require_canonical<T, E, const D: usize>(
     seq: &mut hardy_cbor::decode::Series<D>,
     field: &'static str,
@@ -175,9 +176,11 @@ where
     }
 }
 
-/// Decodes a `T` from the start of `data` in shortest form, returning the
-/// value and the bytes consumed; a non-shortest encoding or a leading tag is
-/// `not_canonical`. The whole-slice counterpart of [`require_canonical`].
+/// Decodes a `T` from the start of `data` in shortest form, returning the value
+/// and the bytes consumed.
+///
+/// A non-shortest encoding or a leading tag is `not_canonical`. The whole-slice
+/// counterpart of [`require_canonical`].
 pub(crate) fn parse_canonical<T, E>(data: &[u8], not_canonical: E) -> Result<(T, usize), E>
 where
     T: hardy_cbor::decode::FromCbor,

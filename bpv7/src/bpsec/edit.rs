@@ -17,12 +17,13 @@ use crate::{
 /// BPSec-aware operations on an [`Editor`], implemented on [`Editor<'_>`] here.
 pub trait BPSecEditor: Sized {
     /// The primary block, the payload block and a BCB without all its targets
-    /// are refused. A target is kept, and left out of the returned set, when
-    /// removing it would shrink an encrypted BIB no Encrypt key can rewrite,
-    /// would leave an undecryptable BIB listing it, or would restore the
-    /// primary's CRC under another operation's scope. No CRC is restored on
-    /// an uncovered target, except the primary, which RFC 9171 §4.3.1 wants
-    /// one on.
+    /// are refused.
+    ///
+    /// A target is kept, and left out of the returned set, when removing it
+    /// would shrink an encrypted BIB no Encrypt key can rewrite, would leave an
+    /// undecryptable BIB listing it, or would restore the primary's CRC under
+    /// another operation's scope. No CRC is restored on an uncovered target,
+    /// except the primary, which RFC 9171 §4.3.1 wants one on.
     #[allow(clippy::result_large_err)]
     fn remove_blocks<K>(
         self,
@@ -417,9 +418,10 @@ where
     }
 }
 
-/// Re-encrypts a BCB-covered BIB whose plaintext the cascade shrank; the AAD
-/// inputs are unchanged, so the original scope flags, source and key carry
-/// over. The editor must already hold the new plaintext.
+/// Re-encrypts a BCB-covered BIB whose plaintext the cascade shrank.
+///
+/// The AAD inputs are unchanged, so the original scope flags, source and key
+/// carry over. The editor must already hold the new plaintext.
 #[allow(clippy::result_large_err)]
 fn reencrypt_covered_bib<'a, K>(
     editor: Editor<'a>,

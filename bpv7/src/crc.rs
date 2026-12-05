@@ -103,9 +103,10 @@ pub(super) fn append_crc_value(crc_type: CrcType, mut data: Vec<u8>) -> Result<V
     Ok(data)
 }
 
-/// An incremental CRC over a block's bytes; [`push_zeros`](Self::push_zeros)
-/// stands in for the CRC value's own bytes, and [`verify`](Self::verify) or
-/// [`finalize`](Self::finalize) consumes it.
+/// An incremental CRC over a block's bytes.
+///
+/// [`push_zeros`](Self::push_zeros) stands in for the CRC value's own bytes,
+/// and [`verify`](Self::verify) or [`finalize`](Self::finalize) consumes it.
 pub struct Digest {
     state: DigestState,
 }
@@ -144,7 +145,9 @@ impl Digest {
     }
 
     /// Pushes the CRC value's width in zero bytes, as the value is hashed in
-    /// the wire form; returns the count.
+    /// the wire form.
+    ///
+    /// Returns the count.
     pub fn push_zeros(&mut self) -> usize {
         match self.state {
             DigestState::Crc16(_) => {

@@ -10,8 +10,9 @@ use zeroize::Zeroizing;
 
 use crate::bpsec::key::KeyAlgorithm;
 
-/// An AES key-wrap (RFC 3394) cipher, selected from a JWK `alg`; it owns the
-/// per-cipher dispatch so the contexts never name the cipher types.
+/// An AES key-wrap (RFC 3394) cipher, selected from a JWK `alg`.
+///
+/// It owns the per-cipher dispatch so the contexts never name the cipher types.
 #[derive(Clone, Copy)]
 pub enum KeyWrap {
     Aes128,
@@ -20,8 +21,10 @@ pub enum KeyWrap {
 }
 
 impl KeyWrap {
-    /// The cipher a bare `A*KW` names; a compound `HS*+A*KW` names a MAC too
-    /// and belongs to a context that performs one.
+    /// The cipher a bare `A*KW` names.
+    ///
+    /// A compound `HS*+A*KW` names a MAC too and belongs to a context that
+    /// performs one.
     pub fn from_bare_alg(alg: KeyAlgorithm) -> Option<Self> {
         match alg {
             KeyAlgorithm::A128KW => Some(Self::Aes128),

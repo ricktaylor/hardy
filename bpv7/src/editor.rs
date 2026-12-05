@@ -31,7 +31,7 @@ pub enum Error {
     #[error("no more available block numbers")]
     OutOfBlockNumbers,
 
-    /// The primary block is not edited as a block; its fields have setters.
+    /// The primary block is not edited as a block, as its fields have setters.
     #[error("cannot edit the primary block")]
     PrimaryBlock,
 
@@ -400,8 +400,9 @@ impl<'a> Editor<'a> {
     }
 
     /// The lowest security block outside `removed` whose operation scope
-    /// includes the primary block; an undecodable body counts, as an encrypted
-    /// BIB's does.
+    /// includes the primary block.
+    ///
+    /// An undecodable body counts, as an encrypted BIB's does.
     pub(crate) fn primary_scoped_operation(&self, removed: &HashSet<u64>) -> Option<u64> {
         let live = |target: &u64| *target != 0 && !removed.contains(target);
         self.blocks
@@ -433,9 +434,10 @@ impl<'a> Editor<'a> {
             .min()
     }
 
-    /// Canonicalized so an alias bit counts as the flag it encodes; refuses
-    /// while the primary block is under a BIB or an operation's scope (see
-    /// [`Editor`]).
+    /// Canonicalized so an alias bit counts as the flag it encodes.
+    ///
+    /// Refuses while the primary block is under a BIB or an operation's scope
+    /// (see [`Editor`]).
     #[allow(clippy::result_large_err)]
     pub fn with_bundle_flags(mut self, flags: BundleFlags) -> Result<Self, (Self, Error)> {
         match self.primary_block() {
@@ -584,9 +586,11 @@ impl<'a> Editor<'a> {
         Ok(BlockBuilder::new(self, block_number, block_type))
     }
 
-    /// Replaces any block of the same type; replacing a security target
-    /// behaves like [`update_block`](Self::update_block): the block leaves its
-    /// BIB and BCB target lists, and a BCB-covered one comes back with no data.
+    /// Replaces any block of the same type.
+    ///
+    /// Replacing a security target behaves like
+    /// [`update_block`](Self::update_block): the block leaves its BIB and BCB
+    /// target lists, and a BCB-covered one comes back with no data.
     #[allow(clippy::result_large_err)]
     pub fn insert_block(self, block_type: Type) -> Result<BlockBuilder<'a>, (Self, Error)> {
         let block_type = block_type.canonicalize();
@@ -630,9 +634,10 @@ impl<'a> Editor<'a> {
         self.alloc_block(block_type)
     }
 
-    /// Strips the block from any BIB or BCB target list; a BCB-covered block
-    /// comes back with no data, so the caller supplies it with
-    /// [`with_data`](BlockBuilder::with_data).
+    /// Strips the block from any BIB or BCB target list.
+    ///
+    /// A BCB-covered block comes back with no data, so the caller supplies it
+    /// with [`with_data`](BlockBuilder::with_data).
     #[allow(clippy::result_large_err)]
     pub fn update_block(mut self, block_number: u64) -> Result<BlockBuilder<'a>, (Self, Error)> {
         let Some(block_type) = self.block(block_number).map(|(block, _)| block.block_type) else {
@@ -687,8 +692,9 @@ impl<'a> Editor<'a> {
     }
 
     /// Replaces the primary with the CRC-stripped form RFC 9173 §3.8.1 signs
-    /// over, served by `block(0)` too; bypasses the BIB check, as the caller
-    /// is adding that BIB.
+    /// over, served by `block(0)` too.
+    ///
+    /// Bypasses the BIB check, as the caller is adding that BIB.
     #[cfg(feature = "bpsec")]
     pub(crate) fn set_canonical_primary(&mut self, primary: PrimaryBlock, data: Cow<'a, [u8]>) {
         self.blocks.insert(
@@ -835,7 +841,9 @@ impl<'a> Editor<'a> {
         Ok(self)
     }
 
-    /// Removes the BIB when it empties; the BIB body must already be plaintext.
+    /// Removes the BIB when it empties.
+    ///
+    /// The BIB body must already be plaintext.
     #[allow(clippy::result_large_err)]
     pub(crate) fn remove_from_bib_targets(
         mut self,
@@ -1063,9 +1071,10 @@ impl<'a> Editor<'a> {
         ))
     }
 
-    /// Checked at rebuild, not at the setters, as the primary can change
-    /// after a block flag is set; the lowest flagged block is named for a
-    /// stable error.
+    /// Checked at rebuild, not at the setters, as the primary can change after
+    /// a block flag is set.
+    ///
+    /// The lowest flagged block is named for a stable error.
     fn check_report_on_failure(&self) -> Result<(), Error> {
         let primary = self.primary.as_ref().unwrap_or(&self.original.primary);
         if !primary.forbids_report_on_failure() {

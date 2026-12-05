@@ -54,8 +54,9 @@ impl Operation {
     }
 
     /// Returns `true` if a change to the primary block's bytes invalidates this
-    /// operation, as under RFC 9173's default scope; an unrecognised context
-    /// counts as including it.
+    /// operation, as under RFC 9173's default scope.
+    ///
+    /// An unrecognised context counts as including it.
     pub fn scope_includes_primary(&self) -> bool {
         match self {
             #[cfg(feature = "rfc9173")]
@@ -65,8 +66,9 @@ impl Operation {
     }
 
     /// Returns `true` if several targets can share this operation's context
-    /// parameters, and so one BCB; false for BCB-AES-GCM, whose IV lives in
-    /// the parameters.
+    /// parameters, and so one BCB.
+    ///
+    /// False for BCB-AES-GCM, whose IV lives in the parameters.
     pub fn can_share(&self) -> bool {
         match self {
             #[cfg(feature = "rfc9173")]
@@ -99,8 +101,10 @@ impl Operation {
         }
     }
 
-    /// The key is looked up by the source EID; the returned operation carries
-    /// fresh per-context state, such as a new IV, beside the ciphertext.
+    /// The returned operation carries fresh per-context state, such as a new
+    /// IV, beside the ciphertext.
+    ///
+    /// The key is looked up by the source EID.
     #[allow(unused_variables)]
     pub fn encrypt<K>(
         &self,
@@ -151,8 +155,10 @@ impl Operation {
     }
 }
 
-/// The BCB operations sharing a security source; never empty, which
-/// `to_cbor` relies on, so only the parser and `Encryptor` build one.
+/// The BCB operations sharing a security source.
+///
+/// Never empty, which `to_cbor` relies on, so only the parser and `Encryptor`
+/// build one.
 #[derive(Debug)]
 pub struct OperationSet {
     pub(crate) source: eid::Eid,
@@ -195,8 +201,9 @@ impl OperationSet {
     /// Checks this BCB against the bundle's blocks (RFC 9172 §3.6, §3.7): no
     /// delete-block-on-failure flag, every target exists, none is the primary
     /// or a security block, a payload target has must-replicate, and none is
-    /// under another BCB. Inspection only: the caller stamps coverage on
-    /// success.
+    /// under another BCB.
+    ///
+    /// Inspection only: the caller stamps coverage on success.
     ///
     /// # Panics
     ///

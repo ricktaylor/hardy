@@ -30,7 +30,9 @@ impl FromCbor for HopInfo {
 
     /// RFC 9171 §4.1: a non-shortest head or scalar and any tag are
     /// `NotCanonical`, an indefinite-length array is accepted and reported as
-    /// not shortest; a `limit` outside `1..=255` is `InvalidHopLimit` (§4.4.3).
+    /// not shortest.
+    ///
+    /// A `limit` outside `1..=255` is `InvalidHopLimit` (§4.4.3).
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
         parse_array(data, |a, shortest, tags| {
             if !shortest || !tags.is_empty() {

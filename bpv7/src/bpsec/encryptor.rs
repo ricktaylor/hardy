@@ -27,8 +27,9 @@ pub enum Error {
     AlreadyEncrypted(u64),
 
     /// The BIB over the target, named here, also signs the primary block.
-    /// Encrypting the target encrypts that BIB and every block it covers
-    /// (RFC 9172 §3.9), and a BCB cannot target the primary block.
+    ///
+    /// Encrypting the target encrypts that BIB and every block it covers (RFC
+    /// 9172 §3.9), and a BCB cannot target the primary block.
     #[error("the BIB {0} over the target also covers the primary block, which a BCB cannot target")]
     BibCoversPrimary(u64),
 
@@ -91,10 +92,11 @@ impl<'a> Encryptor<'a> {
     }
 
     /// A BIB over the target is encrypted with it and every other block it
-    /// covers (RFC 9172 §3.9), never split, as a
-    /// split would make this node the source of the moved results. Under a
-    /// context that lets targets share a BCB, targets queued with the same
-    /// source, context and key reference share one.
+    /// covers (RFC 9172 §3.9), never split, as a split would make this node the
+    /// source of the moved results.
+    ///
+    /// Under a context that lets targets share a BCB, targets queued with the
+    /// same source, context and key reference share one.
     ///
     /// # Errors
     ///

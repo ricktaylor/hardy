@@ -20,7 +20,7 @@ use crate::{
     hop_info::HopInfo,
 };
 
-/// Errors from scoped editing; each refusal names its reason.
+/// Errors from scoped editing, each naming the reason for its refusal.
 #[derive(Debug, Error)]
 pub enum Error {
     /// The type is outside the extension scope: primary, payload, BIB or BCB.
@@ -39,7 +39,7 @@ pub enum Error {
     #[error("block {0} is under BPSec coverage and cannot be edited")]
     Covered(u64),
 
-    /// The edit would make a bundle the parser rejects; carries the parser's
+    /// The edit would make a bundle the parser rejects, carrying the parser's
     /// error.
     #[error(transparent)]
     Invalid(#[from] Bpv7Error),

@@ -27,7 +27,9 @@ pub enum Error {
     #[error("block target {0} is already signed, or queued for signing")]
     AlreadySigned(u64),
 
-    /// The target block is encrypted by a BCB; sign before encrypting.
+    /// The target block is encrypted by a BCB.
+    ///
+    /// Sign before encrypting.
     #[error("block target {0} is already the target of a BCB")]
     EncryptedTarget(u64),
 
@@ -63,7 +65,8 @@ pub enum Context {
 }
 
 impl Context {
-    /// Returns `true` if operations under this context can share one BIB;
+    /// Returns `true` if operations under this context can share one BIB.
+    ///
     /// BIB-HMAC-SHA2 does only under a scope that leaves the security header
     /// out (RFC 9172 erratum 8723).
     pub fn can_share(&self) -> bool {

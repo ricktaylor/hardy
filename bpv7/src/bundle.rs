@@ -32,9 +32,10 @@ use crate::{
     primary_block::PrimaryBlock,
 };
 
-/// The derived `==` is offset-sensitive, as block extents are buffer-relative;
-/// [`semantic_eq`](Self::semantic_eq) compares re-encodings of the same
-/// bundle equal.
+/// The derived `==` is offset-sensitive, as block extents are buffer-relative.
+///
+/// [`semantic_eq`](Self::semantic_eq) compares re-encodings of the same bundle
+/// equal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Bundle {
@@ -62,9 +63,11 @@ impl Bundle {
 
     /// Compares two parsed bundles tolerating the encoding freedoms of RFC
     /// 9171, 9172 and 9173: block order and numbering, non-canonical
-    /// re-encodings of known extension blocks, BPSec target order, and the
-    /// CRC choice. `self_data` and `other_data` are the buffers the block
-    /// offsets index into.
+    /// re-encodings of known extension blocks, BPSec target order, and the CRC
+    /// choice.
+    ///
+    /// `self_data` and `other_data` are the buffers the block offsets index
+    /// into.
     ///
     /// An operation with an unrecognised security context, every one when the
     /// `rfc9173` feature is off, compares as not equal: without the context a
@@ -484,8 +487,9 @@ pub struct Flags {
 
     pub delete_report_requested: bool,
 
-    /// The flag bits this implementation does not name; a parsed value never
-    /// holds a named bit here.
+    /// The flag bits this implementation does not name.
+    ///
+    /// A parsed value never holds a named bit here.
     pub unrecognised: u64,
 }
 
@@ -569,8 +573,10 @@ impl From<Flags> for FlagsRepr {
 
 impl Flags {
     /// Folds every alias bit of [`unrecognised`](Self::unrecognised) into its
-    /// named field; policy that reads the named fields without it misreads
-    /// the flags the bytes carry.
+    /// named field.
+    ///
+    /// Policy that reads the named fields without it misreads the flags the
+    /// bytes carry.
     #[must_use]
     pub fn canonicalize(self) -> Self {
         Self::from(u64::from(&self))

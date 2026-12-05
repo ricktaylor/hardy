@@ -279,8 +279,9 @@ impl ToCbor for BundleStatusReport {
 impl FromCbor for BundleStatusReport {
     type Error = Error;
 
-    /// RFC 9171 §4.1: non-shortest scalars and tags are rejected; an
-    /// indefinite-length array is allowed and reported as not shortest.
+    /// RFC 9171 §4.1: non-shortest scalars and tags are rejected.
+    ///
+    /// An indefinite-length array is allowed and reported as not shortest.
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
         parse_array(data, |a, s, tags| {
             if !s || !tags.is_empty() {
@@ -341,8 +342,9 @@ impl FromCbor for BundleStatusReport {
     }
 }
 
-/// An administrative record (RFC 9171 §6); only the status report is
-/// supported.
+/// An administrative record (RFC 9171 §6).
+///
+/// Only the status report is supported.
 #[derive(Debug)]
 pub enum AdministrativeRecord {
     BundleStatusReport(BundleStatusReport),
@@ -361,8 +363,9 @@ impl ToCbor for AdministrativeRecord {
 impl FromCbor for AdministrativeRecord {
     type Error = Error;
 
-    /// RFC 9171 §4.1: non-shortest scalars and tags are rejected; an
-    /// indefinite-length array is allowed and reported as not shortest.
+    /// RFC 9171 §4.1: non-shortest scalars and tags are rejected.
+    ///
+    /// An indefinite-length array is allowed and reported as not shortest.
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
         parse_array(data, |a, s, tags| {
             if !s || !tags.is_empty() {

@@ -61,8 +61,9 @@ pub struct ScopeFlags {
 }
 
 impl ScopeFlags {
-    /// The empty scope: every flag clear, no unrecognised bits. The
-    /// [`Default`] scope is RFC 9173's, all three flags set.
+    /// The empty scope: every flag clear, no unrecognised bits.
+    ///
+    /// The [`Default`] scope is RFC 9173's, all three flags set.
     pub const NONE: Self = Self {
         include_primary_block: false,
         include_target_header: false,
@@ -71,8 +72,10 @@ impl ScopeFlags {
     };
 
     /// Folds every alias bit of [`unrecognised`](Self::unrecognised) into its
-    /// named field; code that reads the named fields without it misreads the
-    /// scope the bytes carry.
+    /// named field.
+    ///
+    /// Code that reads the named fields without it misreads the scope the bytes
+    /// carry.
     #[must_use]
     pub fn canonicalize(self) -> Self {
         Self::from(u64::from(&self))

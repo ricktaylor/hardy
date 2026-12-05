@@ -35,8 +35,9 @@ pub struct Flags {
     pub delete_bundle_on_failure: bool,
     pub delete_block_on_failure: bool,
 
-    /// The flag bits this implementation does not name; a parsed value never
-    /// holds a named bit here.
+    /// The flag bits this implementation does not name.
+    ///
+    /// A parsed value never holds a named bit here.
     pub unrecognised: u64,
 }
 
@@ -106,8 +107,10 @@ pub(crate) const fn is_zero(bits: &u64) -> bool {
 
 impl Flags {
     /// Folds every alias bit of [`unrecognised`](Self::unrecognised) into its
-    /// named field; policy that reads the named fields without it misreads
-    /// the flags the bytes carry.
+    /// named field.
+    ///
+    /// Policy that reads the named fields without it misreads the flags the
+    /// bytes carry.
     #[must_use]
     pub fn canonicalize(self) -> Self {
         Self::from(u64::from(&self))
@@ -231,8 +234,10 @@ pub enum Type {
 
 impl Type {
     /// Folds an [`Unrecognised`](Type::Unrecognised) alias of a known code back
-    /// to its named variant; policy that matches on named variants without it
-    /// misreads the type the bytes carry.
+    /// to its named variant.
+    ///
+    /// Policy that matches on named variants without it misreads the type the
+    /// bytes carry.
     #[must_use]
     pub fn canonicalize(self) -> Self {
         Self::from(u64::from(self))
@@ -420,8 +425,9 @@ pub enum BibCoverage {
     None,
     /// A BIB at the given block number targets this block.
     Some(u64),
-    /// An encrypted BIB could not be decrypted, so it may target this block;
-    /// the parser marks only BCB-covered blocks, as RFC 9172 §3.9 lets an
+    /// An encrypted BIB could not be decrypted, so it may target this block.
+    ///
+    /// The parser marks only BCB-covered blocks, as RFC 9172 §3.9 lets an
     /// encrypted BIB target only those.
     Maybe,
 }
@@ -447,8 +453,9 @@ pub struct Block {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub bcb: Option<u64>,
-    /// The bytes the block occupies in the bundle, CBOR array wrapper
-    /// included; `u64`, as a streamed bundle need not fit in `usize`.
+    /// The bytes the block occupies in the bundle, CBOR array wrapper included.
+    ///
+    /// `u64`, as a streamed bundle need not fit in `usize`.
     pub extent: Range<u64>,
     /// The block-type-specific data bytes within [`extent`](Self::extent).
     pub data: Range<u64>,
@@ -469,16 +476,19 @@ impl Default for Block {
 }
 
 impl Block {
-    /// The bundle-absolute range of the block's payload; only the payload
-    /// block's `end` can exceed `usize`, as the parser bounds every
-    /// pre-payload offset ([`Error::PrePayloadTooLarge`]).
+    /// The bundle-absolute range of the block's payload.
+    ///
+    /// Only the payload block's `end` can exceed `usize`, as the parser bounds
+    /// every pre-payload offset ([`Error::PrePayloadTooLarge`]).
     pub fn payload_range(&self) -> Range<u64> {
         self.extent.start + self.data.start..self.extent.start + self.data.end
     }
 
     /// The block's payload bytes sliced from `source`, the complete bundle
     /// buffer the offsets were parsed against, or `None` if they fall outside
-    /// it; a bundle not held whole in memory is read through
+    /// it.
+    ///
+    /// A bundle not held whole in memory is read through
     /// [`payload_range`](Self::payload_range) instead.
     pub fn payload<'a>(&self, source: &'a [u8]) -> Option<&'a [u8]> {
         let r = self.payload_range();
@@ -489,8 +499,10 @@ impl Block {
     }
 
     /// Decodes the payload in `source` as a single CBOR `T` with no trailing
-    /// bytes; `Ok(None)` when no plaintext is resident, as under a BCB or in
-    /// a headers-only buffer.
+    /// bytes.
+    ///
+    /// `Ok(None)` when no plaintext is resident, as under a BCB or in a
+    /// headers-only buffer.
     pub fn extract<T>(&self, source: &[u8]) -> Result<Option<T>, Error>
     where
         T: FromCbor,

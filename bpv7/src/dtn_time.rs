@@ -54,7 +54,9 @@ impl FromCbor for DtnTime {
     type Error = Error;
 
     /// A bare uint has no indefinite-length form, so any non-shortest encoding
-    /// or tag is `NotCanonical`; the flag is always `true`.
+    /// or tag is `NotCanonical`.
+    ///
+    /// The flag is always `true`.
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
         let (millisecs, len) = crate::error::parse_canonical::<u64, _>(data, Error::NotCanonical)?;
         Ok((Self(millisecs), true, len))

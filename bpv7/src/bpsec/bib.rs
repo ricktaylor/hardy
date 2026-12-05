@@ -35,11 +35,12 @@ pub struct OperationArgs<'a> {
     pub blocks: &'a dyn Reader<'a>,
 }
 
-/// An incremental verifier for one BIB operation; [`Operation::verify`] is
-/// the resident-target wrapper over it, and the streaming ingress drain feeds
-/// it the payload segment by segment.
+/// An incremental verifier for one BIB operation.
 ///
-/// It owns its state, so it is `Send`; a context carries only the derived
+/// [`Operation::verify`] is the resident-target wrapper over it, and the
+/// streaming ingress drain feeds it the payload segment by segment.
+///
+/// It owns its state, so it is `Send`. A context carries only the derived
 /// state, never a raw key, and resolves key material inside `begin_verify`.
 #[allow(clippy::upper_case_acronyms)]
 #[allow(non_camel_case_types)]
@@ -88,8 +89,9 @@ impl Operation {
     }
 
     /// Returns `true` if a change to the primary block's bytes invalidates this
-    /// operation, as under RFC 9173's default scope; an unrecognised context
-    /// counts as including it.
+    /// operation, as under RFC 9173's default scope.
+    ///
+    /// An unrecognised context counts as including it.
     pub fn scope_includes_primary(&self) -> bool {
         match self {
             #[cfg(feature = "rfc9173")]
@@ -98,8 +100,10 @@ impl Operation {
         }
     }
 
-    /// For a target streamed through [`Verifier::update`]; crate-internal, as
-    /// the streamed IPPT frames raw data, which is wrong for the primary block.
+    /// For a target streamed through [`Verifier::update`].
+    ///
+    /// Crate-internal, as the streamed IPPT frames raw data, which is wrong for
+    /// the primary block.
     #[cfg_attr(not(feature = "rfc9173"), allow(unused_variables))]
     pub(crate) fn begin_verify<K>(
         &self,
@@ -124,8 +128,9 @@ impl Operation {
         }
     }
 
-    /// Requires a resident target; [`Error::NoKey`] is the caller's policy
-    /// skip.
+    /// Requires a resident target.
+    ///
+    /// [`Error::NoKey`] is the caller's policy skip.
     #[cfg_attr(not(feature = "rfc9173"), allow(unused_variables))]
     pub fn verify<K>(&self, key_source: &K, args: OperationArgs) -> Result<(), Error>
     where
@@ -163,8 +168,10 @@ impl Operation {
     }
 }
 
-/// The BIB operations sharing a security source; never empty, which
-/// `to_cbor` relies on, so only the parser and `Signer` build one.
+/// The BIB operations sharing a security source.
+///
+/// Never empty, which `to_cbor` relies on, so only the parser and `Signer`
+/// build one.
 #[derive(Debug)]
 pub struct OperationSet {
     pub(crate) source: eid::Eid,
@@ -196,9 +203,10 @@ impl OperationSet {
     }
 
     /// Checks this BIB against the bundle's blocks: every target exists (RFC
-    /// 9172 §3.6) and is not a security block (§3.9), none is under another
-    /// BIB (§2.6), and a BCB-encrypted target needs this BIB encrypted too
-    /// (§3.9). Inspection only: the caller stamps coverage on success.
+    /// 9172 §3.6) and is not a security block (§3.9), none is under another BIB
+    /// (§2.6), and a BCB-encrypted target needs this BIB encrypted too (§3.9).
+    ///
+    /// Inspection only: the caller stamps coverage on success.
     ///
     /// # Panics
     ///

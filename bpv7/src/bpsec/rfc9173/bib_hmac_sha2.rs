@@ -14,8 +14,9 @@ use crate::{
     eid,
 };
 
-/// The RFC 9173 §3.3.1 variant parameter; a foreign wire value is carried as
-/// `Unrecognised`.
+/// The RFC 9173 §3.3.1 variant parameter.
+///
+/// A foreign wire value is carried as `Unrecognised`.
 #[allow(clippy::upper_case_acronyms)]
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -232,8 +233,9 @@ fn absorb_resident_target(mac: &mut MacInner, args: &bib::OperationArgs) -> Resu
     Ok(())
 }
 
-/// The IPPT parts before the target's byte string; RFC 9173 §3.7 omits the
-/// header parts for a primary-block target.
+/// The IPPT parts before the target's byte string.
+///
+/// RFC 9173 §3.7 omits the header parts for a primary-block target.
 fn ippt_prefix(
     mac: &mut MacInner,
     flags: &ScopeFlags,
@@ -323,7 +325,9 @@ pub fn can_share(flags: &ScopeFlags) -> bool {
 }
 
 /// The keying one BIB's operations share: one wrapped CEK or one direct key
-/// (RFC 9173 §3.8.2). No `Debug`: it holds key material.
+/// (RFC 9173 §3.8.2).
+///
+/// No `Debug`: it holds key material.
 pub struct Keying<'k> {
     variant: ShaVariant,
     key: &'k [u8],
@@ -426,8 +430,9 @@ impl Operation {
     }
 
     /// For a target whose data is not resident: the header-resident IPPT parts
-    /// are absorbed here and the [`Verifier`] is fed the rest. [`Error::NoKey`]
-    /// is the caller's policy skip.
+    /// are absorbed here and the [`Verifier`] is fed the rest.
+    ///
+    /// [`Error::NoKey`] is the caller's policy skip.
     pub(crate) fn begin_verify<K>(
         &self,
         key_source: &K,
@@ -453,9 +458,10 @@ impl Operation {
         })
     }
 
-    /// For a resident target; it cannot ride `begin_verify`, whose streamed
-    /// head is wrong for the primary block's canonical form and the editor's
-    /// placeholder extent.
+    /// For a resident target.
+    ///
+    /// It cannot ride `begin_verify`, whose streamed head is wrong for the
+    /// primary block's canonical form and the editor's placeholder extent.
     pub fn verify<K>(&self, key_source: &K, args: &bib::OperationArgs) -> Result<(), Error>
     where
         K: key::KeySource + ?Sized,

@@ -200,10 +200,12 @@ impl PrimaryBlock {
         }
     }
 
-    /// Returns `true` if the bundle forbids the `report_on_failure` block
-    /// flag: RFC 9171 §4.2.3-4/-5 require it clear on an administrative-record
-    /// or null-source bundle. The parser, the builder and both editors apply
-    /// this one statement of the rule.
+    /// Returns `true` if the bundle forbids the `report_on_failure` block flag:
+    /// RFC 9171 §4.2.3-4/-5 require it clear on an administrative-record or
+    /// null-source bundle.
+    ///
+    /// The parser, the builder and both editors apply this one statement of the
+    /// rule.
     #[must_use]
     pub fn forbids_report_on_failure(&self) -> bool {
         self.flags.is_admin_record || self.id.source.is_null()

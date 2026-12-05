@@ -16,8 +16,9 @@ use crate::{
     bpsec::{Context, Error, bcb, key, parse},
     eid,
 };
-/// The RFC 9173 §4.3.2 variant parameter; a foreign wire value is carried as
-/// `Unrecognised`.
+/// The RFC 9173 §4.3.2 variant parameter.
+///
+/// A foreign wire value is carried as `Unrecognised`.
 #[allow(clippy::upper_case_acronyms)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AesVariant {

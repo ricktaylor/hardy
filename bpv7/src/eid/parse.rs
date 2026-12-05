@@ -284,10 +284,12 @@ fn ipn_from_cbor(
 impl hardy_cbor::decode::FromCbor for Eid {
     type Error = error::Error;
 
-    /// RFC 9171 §4.1 with its indefinite-length carve-out: a non-shortest
-    /// head or scalar and any tag are `NotCanonical`; an indefinite-length
-    /// array or text, a `dtn` null spelt `Text("none")` and a 3-element `ipn`
-    /// with `allocator_id` 0 are accepted and reported as not shortest.
+    /// RFC 9171 §4.1 with its indefinite-length carve-out: a non-shortest head
+    /// or scalar and any tag are `NotCanonical`.
+    ///
+    /// An indefinite-length array or text, a `dtn` null spelt `Text("none")`
+    /// and a 3-element `ipn` with `allocator_id` 0 are accepted and reported as
+    /// not shortest.
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
         hardy_cbor::decode::parse_array(data, |a, s, tags| {
             if !s || !tags.is_empty() {

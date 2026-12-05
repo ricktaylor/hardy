@@ -147,16 +147,20 @@ enum State {
 /// A push answers [`NeedMore`](Self::NeedMore) through the header region, and
 /// is terminal once the payload block's header has parsed.
 pub enum ParserProgress {
-    /// The header region is incomplete; carries a lower-bound hint of the
-    /// bytes to feed next.
+    /// The header region is incomplete.
+    ///
+    /// Carries a lower-bound hint of the bytes to feed next.
     NeedMore(usize),
-    /// The bundle is complete and its payload trailer verified; carries every
-    /// byte pushed, contiguous.
+    /// The bundle is complete and its payload trailer verified.
+    ///
+    /// Carries every byte pushed, contiguous.
     Ready(Bytes),
-    /// The headers and every BPSec block are parsed; the rest of the payload
-    /// block is the tail's. Pass `consumed` to [`BundleParser::finish`] for
-    /// the header-only [`Parsed`], and feed each later run of bytes to
-    /// [`PayloadTail::push`]. Do not `push` the parser after it.
+    /// The headers and every BPSec block are parsed, and the rest of the
+    /// payload block is the tail's.
+    ///
+    /// Pass `consumed` to [`BundleParser::finish`] for the header-only
+    /// [`Parsed`], and feed each later run of bytes to [`PayloadTail::push`].
+    /// Do not `push` the parser after it.
     Partial { consumed: Bytes, tail: PayloadTail },
 }
 
@@ -268,7 +272,7 @@ impl PayloadTail {
     /// Feeds the next run of streamed bytes and returns `true` once the bundle
     /// is complete.
     ///
-    /// A tail handed back already failed reports that failure here; after an
+    /// A tail handed back already failed reports that failure here. After an
     /// `Err` the tail must not be pushed again.
     pub fn push(&mut self, mut bytes: &[u8]) -> Result<bool, Error> {
         if let Some(failure) = self.failure.take() {
@@ -408,7 +412,9 @@ impl Default for BundleParser {
 }
 
 impl BundleParser {
-    /// The buffer grows in `chunk_size`-byte increments; [`Default`] uses 4096.
+    /// The buffer grows in `chunk_size`-byte increments.
+    ///
+    /// [`Default`] uses 4096.
     pub fn new(chunk_size: usize) -> Self {
         Self {
             chunk_size,
@@ -486,10 +492,12 @@ impl BundleParser {
         }
     }
 
-    /// `data` is the buffer [`push`](Self::push) handed back; it is returned
-    /// in the [`Parsed`] so the offsets have one authoritative source. After
-    /// a [`ParserProgress::Partial`] the result is header-only: `data` holds
-    /// just `consumed` and the payload block's `extent` over-claims.
+    /// `data` is the buffer [`push`](Self::push) handed back.
+    ///
+    /// It is returned in the [`Parsed`] so the offsets have one authoritative
+    /// source. After a [`ParserProgress::Partial`] the result is header-only:
+    /// `data` holds just `consumed` and the payload block's `extent`
+    /// over-claims.
     ///
     /// # Panics
     ///
@@ -868,8 +876,10 @@ impl BundleParser {
 }
 
 /// The innermost `NeedMoreData` shortfall in `e`, seen through the
-/// `InvalidField` wrappers; a newly wrapped domain needs an arm here, or its
-/// truncation reads as malformed input.
+/// `InvalidField` wrappers.
+///
+/// A newly wrapped domain needs an arm here, or its truncation reads as
+/// malformed input.
 fn need_more(e: &Error) -> Option<usize> {
     match e {
         Error::InvalidCBOR(e) => cbor_need_more(e),
@@ -962,8 +972,9 @@ fn consume_crc(
     Ok(value_start)
 }
 
-/// Decodes through [`Untagged`], so a tag run is refused from its first byte;
-/// the one legal tag, `#6.24` on block data, has its own guard in
+/// Decodes through [`Untagged`], so a tag run is refused from its first byte.
+///
+/// The one legal tag, `#6.24` on block data, has its own guard in
 /// `BlockHeader::from_cbor`.
 fn parse_canonical<T>(data: &[u8], offset: &mut usize, field: &'static str) -> Result<T, Error>
 where
@@ -986,9 +997,10 @@ where
     Ok(v)
 }
 
-/// Decodes an array element that RFC 9171 §4.1 lets be non-canonical,
-/// returning its canonical flag; the strict counterpart is
-/// [`crate::error::require_canonical`].
+/// Decodes an array element that RFC 9171 §4.1 lets be non-canonical, returning
+/// its canonical flag.
+///
+/// The strict counterpart is [`crate::error::require_canonical`].
 pub(super) fn parse_item<T>(block: &mut Array<'_>, field: &'static str) -> Result<(T, bool), Error>
 where
     T: FromCbor,
@@ -1017,8 +1029,9 @@ fn slow_block_array_error(data: &[u8]) -> Error {
     }
 }
 
-/// A truncated input is `InvalidCBOR(NeedMoreData)`; for input arriving in
-/// pieces, drive a [`BundleParser`] directly.
+/// A truncated input is `InvalidCBOR(NeedMoreData)`.
+///
+/// For input arriving in pieces, drive a [`BundleParser`] directly.
 pub fn parse(data: Bytes) -> Result<Parsed, Error> {
     let mut parser = BundleParser::default();
     let data = match parser.push(data)? {

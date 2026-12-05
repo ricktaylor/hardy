@@ -179,10 +179,12 @@ impl<'a> Builder<'a> {
     /// For a payload supplied as a stream: the prefix ends at the payload
     /// block's byte-string head, and the caller emits the payload through
     /// [`PayloadTrailer::update`] and ends the wire form with the bytes
-    /// [`PayloadTrailer::finish`] returns. `prefix ++ payload ++ trailer` is
-    /// byte for byte the [`build`](Self::build) output for the same inputs. A
-    /// payload block configured through [`with_payload`](Self::with_payload)
-    /// keeps its flags and CRC type; its resident bytes are ignored.
+    /// [`PayloadTrailer::finish`] returns.
+    ///
+    /// `prefix ++ payload ++ trailer` is byte for byte the
+    /// [`build`](Self::build) output for the same inputs. A payload block
+    /// configured through [`with_payload`](Self::with_payload) keeps its flags
+    /// and CRC type, and only its resident bytes are ignored.
     ///
     /// # Errors
     ///
@@ -322,9 +324,10 @@ pub struct StreamBuild {
 }
 
 /// The emit-side continuation for a streamed payload: [`update`](Self::update)
-/// absorbs the payload bytes and [`finish`](Self::finish) yields the bytes
-/// that end the wire form. A run past the declared length and a finish short
-/// of it are refused.
+/// absorbs the payload bytes and [`finish`](Self::finish) yields the bytes that
+/// end the wire form.
+///
+/// A run past the declared length and a finish short of it are refused.
 pub struct PayloadTrailer {
     digest: Option<crc::Digest>,
     declared: u64,
@@ -445,7 +448,8 @@ impl<'a> BlockBuilder<'a> {
         }
     }
 
-    /// Canonicalized so an alias bit counts as the flag it encodes;
+    /// Canonicalized so an alias bit counts as the flag it encodes.
+    ///
     /// [`Builder::build`] clears `report_on_failure` on a bundle that forbids
     /// it.
     pub fn with_flags(mut self, flags: block::Flags) -> Self {

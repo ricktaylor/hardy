@@ -24,7 +24,9 @@ static GLOBAL_COUNTER: AtomicU64 = AtomicU64::new(1);
 static LAST_ISSUED: AtomicU64 = AtomicU64::new(0);
 
 /// 2^20 sequences per millisecond leaves 44 bits of milliseconds, good until
-/// 2557; a surplus rolls into the next millisecond's pairs.
+/// 2557.
+///
+/// A surplus rolls into the next millisecond's pairs.
 #[cfg(feature = "std")]
 const SEQ_BITS: u32 = 20;
 
@@ -33,7 +35,7 @@ const SEQ_BITS: u32 = 20;
 #[derive(Default, Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CreationTimestamp {
-    /// The creation time; `None` if the source has no accurate clock.
+    /// The creation time, `None` if the source has no accurate clock.
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Option::is_none")
@@ -44,11 +46,12 @@ pub struct CreationTimestamp {
 }
 
 impl CreationTimestamp {
-    /// Creates a timestamp from the system clock, with every pair strictly
-    /// greater than any this process issued: after a backward clock step the
-    /// pairs keep climbing from the last issued value until the clock catches
-    /// up. Across restarts uniqueness rests on the clock moving forward (RFC
-    /// 9171 §4.2.7). Requires the `std` feature.
+    /// Every pair is strictly greater than any this process issued: after a
+    /// backward clock step the pairs keep climbing from the last issued value
+    /// until the clock catches up.
+    ///
+    /// Across restarts uniqueness rests on the clock moving forward (RFC 9171
+    /// §4.2.7). Requires the `std` feature.
     #[cfg(feature = "std")]
     pub fn now() -> Self {
         let now = OffsetDateTime::now_utc();
@@ -76,7 +79,7 @@ impl CreationTimestamp {
         }
     }
 
-    /// The sequence number comes from a global counter; for builds without the
+    /// The sequence number comes from a global counter, for builds without the
     /// `std` feature.
     pub fn new_sequential() -> Self {
         Self {
@@ -116,8 +119,9 @@ impl CreationTimestamp {
 
     /// The creation time as an [`OffsetDateTime`], nudged forward by the
     /// sequence number for ordering but clamped within the creation
-    /// millisecond, as a wire sequence number is any `u64`; `None` without a
-    /// time.
+    /// millisecond, as a wire sequence number is any `u64`.
+    ///
+    /// `None` without a time.
     pub fn as_datetime(&self) -> Option<OffsetDateTime> {
         let t: OffsetDateTime = self.creation_time?.into();
         Some(t.saturating_add(Duration::nanoseconds(
@@ -150,8 +154,9 @@ impl ToCbor for CreationTimestamp {
 impl FromCbor for CreationTimestamp {
     type Error = Error;
 
-    /// RFC 9171 §4.1: non-shortest or tagged content is `NotCanonical`; an
-    /// indefinite-length array is accepted and reported as not shortest.
+    /// RFC 9171 §4.1: non-shortest or tagged content is `NotCanonical`.
+    ///
+    /// An indefinite-length array is accepted and reported as not shortest.
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
         parse_array(data, |a, shortest, tags| {
             if !shortest || !tags.is_empty() {

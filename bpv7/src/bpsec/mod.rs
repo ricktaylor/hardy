@@ -25,8 +25,10 @@ mod parse;
 #[cfg(feature = "rfc9173")]
 pub mod rfc9173;
 
-/// The BCB-adding API; always compiled, with no usable context unless a
-/// security context feature is on.
+/// The BCB-adding API.
+///
+/// Always compiled, with no usable context unless a security context feature is
+/// on.
 #[cfg(feature = "bpsec")]
 pub mod encryptor;
 /// The BIB-adding API, on the same terms as [`encryptor`].
@@ -194,9 +196,11 @@ impl<'a> DecryptingReader<'a> {
     }
 
     /// Block `block_number`'s plaintext, owned, so it can outlive the reader's
-    /// borrows; `Ok(None)` for a block whose extents lie beyond the resident
-    /// bytes. A cached failure re-runs the decrypt, so the error carries the
-    /// exact cause.
+    /// borrows.
+    ///
+    /// `Ok(None)` for a block whose extents lie beyond the resident bytes. A
+    /// cached failure re-runs the decrypt, so the error carries the exact
+    /// cause.
     ///
     /// # Errors
     ///

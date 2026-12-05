@@ -55,11 +55,11 @@ pub struct Key {
     #[cfg_attr(feature = "serde", serde(rename = "key_ops"))]
     pub operations: Option<HashSet<Operation>>,
 
-    /// The JWK `kid`; unused by the crate.
+    /// The JWK `kid`, unused by the crate.
     #[cfg_attr(feature = "serde", serde(rename = "kid"))]
     pub id: Option<String>,
 
-    /// The JWK `use`; unused by the crate.
+    /// The JWK `use`, unused by the crate.
     #[cfg_attr(
         feature = "serde",
         serde(rename = "use", skip_serializing_if = "Option::is_none")
@@ -127,8 +127,9 @@ impl<'de> serde::Deserialize<'de> for SecretBytes {
     }
 }
 
-/// The JWK key type (`kty`, RFC 7517); `Debug` is safe, as `SecretBytes`
-/// redacts itself.
+/// The JWK key type (`kty`, RFC 7517).
+///
+/// `Debug` is safe, as `SecretBytes` redacts itself.
 #[derive(Default, Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(tag = "kty"))]

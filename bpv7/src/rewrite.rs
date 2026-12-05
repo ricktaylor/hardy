@@ -8,8 +8,9 @@ use crate::{
     editor::{Chunk, Editor},
 };
 /// Applies the queued rewrites: removals through
-/// [`BPSecEditor::remove_blocks`], then the non-canonical re-emits. `None`
-/// when nothing changed, as when the cascade pulled every target back.
+/// [`BPSecEditor::remove_blocks`], then the non-canonical re-emits.
+///
+/// `None` when nothing changed, as when the cascade pulled every target back.
 ///
 /// The bundle's operation sets must already be validated, as by
 /// [`crate::checks::verify`]: the editor re-parses and re-decrypts only what

@@ -239,8 +239,9 @@ impl hardy_cbor::decode::FromCbor for AbstractSyntaxBlock {
     }
 }
 
-/// Decodes a definite-length untagged byte string from `data[range]`; RFC
-/// 9172 §4 allows no other form.
+/// Decodes a definite-length untagged byte string from `data[range]`.
+///
+/// RFC 9172 §4 allows no other form.
 #[cfg(feature = "rfc9173")]
 pub fn decode_box(range: Range<usize>, data: &[u8]) -> Result<Box<[u8]>, Error> {
     let data = bounded_slice(data, range)?;

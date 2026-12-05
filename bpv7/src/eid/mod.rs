@@ -24,11 +24,12 @@ mod parse;
 
 pub use self::error::Error;
 
-/// A fully qualified node number in the `ipn` scheme (RFC 9171 §4.2.5.1.2); a
-/// zero `allocator_id` is omitted from the display form.
+/// A fully qualified node number in the `ipn` scheme (RFC 9171 §4.2.5.1.2).
+///
+/// A zero `allocator_id` is omitted from the display form.
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct IpnNodeId {
-    /// The allocator identifier; zero is the default allocator.
+    /// The allocator identifier, zero being the default allocator.
     pub allocator_id: u32,
     /// The node number within the allocator's namespace.
     pub node_number: u32,
@@ -211,8 +212,9 @@ pub enum Eid {
         node_name: DtnNodeId,
         service_name: DtnServiceName,
     },
-    /// An EID with an unrecognised scheme code, kept as raw CBOR; its text
-    /// form `unknown(<scheme>):h'<hex>'` is lossless.
+    /// An EID with an unrecognised scheme code, kept as raw CBOR.
+    ///
+    /// Its text form `unknown(<scheme>):h'<hex>'` is lossless.
     Unknown {
         scheme: u64,
         /// The scheme-specific content: one well-formed CBOR data item.

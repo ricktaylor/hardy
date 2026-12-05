@@ -9,8 +9,9 @@ use hardy_cbor::{
 
 use crate::{Error, error::parse_canonical};
 
-/// The bundle lifetime in milliseconds (RFC 9171 §4.2.1); `From<Duration>`
-/// saturates at `u64::MAX`.
+/// The bundle lifetime in milliseconds (RFC 9171 §4.2.1).
+///
+/// `From<Duration>` saturates at `u64::MAX`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Lifetime(u64);
@@ -50,9 +51,10 @@ impl ToCbor for Lifetime {
 impl FromCbor for Lifetime {
     type Error = Error;
 
-    /// A bare uint has no indefinite-length form, so RFC 9171 §4.1's
-    /// carve-out does not apply and any non-shortest encoding or tag is
-    /// `NotCanonical`; the flag is always `true`.
+    /// A bare uint has no indefinite-length form, so RFC 9171 §4.1's carve-out
+    /// does not apply and any non-shortest encoding or tag is `NotCanonical`.
+    ///
+    /// The flag is always `true`.
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
         let (v, len) = parse_canonical::<u64, _>(data, Error::NotCanonical)?;
         Ok((Self(v), true, len))

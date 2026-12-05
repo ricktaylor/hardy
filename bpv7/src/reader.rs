@@ -8,8 +8,10 @@ use crate::{
     block::{Block, Payload},
 };
 
-/// The outcome of asking a [`Reader`] for a block's payload; the unavailable
-/// states are kept apart, as a caller's correct response differs for each.
+/// The outcome of asking a [`Reader`] for a block's payload.
+///
+/// The unavailable states are kept apart, as a caller's correct response
+/// differs for each.
 #[derive(Debug)]
 pub enum Availability<'a> {
     Available(Payload<'a>),
@@ -17,8 +19,10 @@ pub enum Availability<'a> {
     NotResident,
     /// The block is BCB-covered and no usable key is held.
     NoKey,
-    /// The block is BCB-covered and its ciphertext did not authenticate, or
-    /// its context is unsupported; not by itself evidence of tampering.
+    /// The block is BCB-covered and its ciphertext did not authenticate, or its
+    /// context is unsupported.
+    ///
+    /// Not by itself evidence of tampering.
     NotDecryptable,
 }
 
@@ -44,12 +48,15 @@ pub trait Reader<'a> {
     }
 }
 
-/// Decoding conveniences over any [`Reader`], blanket-implemented; separate
-/// so [`Reader`] stays object-safe.
+/// Decoding conveniences over any [`Reader`], blanket-implemented.
+///
+/// Separate so [`Reader`] stays object-safe.
 pub trait ReaderExt<'a>: Reader<'a> {
     /// Decodes a block's whole payload into `T`, the [`Reader`] analogue of
-    /// [`Block::extract`]; `Ok(None)` when the block is absent or its payload
-    /// unavailable in any way.
+    /// [`Block::extract`].
+    ///
+    /// `Ok(None)` when the block is absent or its payload unavailable in any
+    /// way.
     fn extract<T>(&'a self, block_number: u64) -> Result<Option<T>, Error>
     where
         T: FromCbor,
