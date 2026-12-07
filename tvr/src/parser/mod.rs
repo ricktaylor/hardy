@@ -591,6 +591,14 @@ mod test {
     }
 
     #[test]
+    fn oneshot_end_equal_to_start() {
+        let (message, _) = only_error(
+            "ipn:2.*.* via ipn:2.1.0 start 2026-03-27T08:00:00Z end 2026-03-27T08:00:00Z",
+        );
+        assert_eq!(message, "'end' must be after 'start'");
+    }
+
+    #[test]
     fn oneshot_with_bps() {
         let c = parse_ok(
             "ipn:2.*.* via ipn:2.1.0 start 2026-03-27T08:00:00Z end 2026-03-27T09:30:00Z bandwidth 256K",
@@ -896,6 +904,17 @@ ipn:3.*.* via ipn:3.1.0 priority 10
             ]
         );
 
+        let input = "ipn:2.*.* via ipn:2.1.0 priority 99999999999 priority 10";
+        let errors = parse_contacts(input).unwrap_err();
+        let firsts: Vec<_> = errors.iter().map(|e| e.lines().next().unwrap()).collect();
+        assert_eq!(
+            firsts,
+            [
+                "line 1: invalid priority: number too large to fit in target type",
+                "line 1: duplicate 'priority' field",
+            ]
+        );
+
         let (message, _) = only_error("ipn:2.*.* via ipn:2.1.0 priority 1 priority 2 priority 3");
         assert_eq!(message, "duplicate 'priority' field");
     }
@@ -1022,6 +1041,36 @@ ipn:3.*.* via ipn:3.1.0 priority 10
         );
     }
 
+    // Without the guard, the schedule rules would also report the refused
+    // field as missing.
+    #[test]
+    fn a_refused_schedule_value_skips_the_schedule_rules() {
+        for input in [
+            "ipn:2.*.* via ipn:2.1.0 start notatime end 2026-03-27T09:30:00Z cron \"0 8 * * *\" duration 1h",
+            "ipn:2.*.* via ipn:2.1.0 start notatime until 2026-06-30T00:00:00Z",
+        ] {
+            let (message, _) = only_error(input);
+            assert_eq!(
+                message, "invalid RFC 3339 timestamp: the 'year' component could not be parsed",
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_the_grammar_refuses_is_named() {
+        let (message, _) = only_error("ipn:2.*.* via ipn:2.1.0 priority x");
+        assert_eq!(
+            message,
+            "found 'x' expected inline whitespace, or priority value"
+        );
+        let (message, _) = only_error("ipn:2.*.* via ipn:2.1.0 cron 0 8 * * * duration 1h");
+        assert_eq!(
+            message,
+            "found '0' expected inline whitespace, or cron expression"
+        );
+    }
+
     #[test]
     fn a_refused_reason_code_refuses_the_action() {
         assert_eq!(drop_action().parse("drop 255").into_output(), Some(None));
@@ -1129,13 +1178,43 @@ ipn:3.*.* via ipn:3.1.0 priority 10
     #[test]
     fn a_cr_only_plan_reports_the_right_line() {
         let input = "ipn:1.*.* via ipn:2.1.0\ripn:3.*.* via ipn:3.1.0 bandwidth 10X\r";
-        let errors = parse_contacts(input).unwrap_err();
-        let lines: Vec<_> = errors[0].lines().collect();
         assert_eq!(
-            lines[0],
-            "line 2: invalid bandwidth: not a number with an optional SI suffix"
+            parse_contacts(input).unwrap_err(),
+            [concat!(
+                "line 2: invalid bandwidth: not a number with an optional SI suffix\n",
+                "  ipn:3.*.* via ipn:3.1.0 bandwidth 10X\n",
+                "                                    ^",
+            )]
         );
-        assert_eq!(lines[1], "  ipn:3.*.* via ipn:3.1.0 bandwidth 10X");
+    }
+
+    #[test]
+    fn a_cr_lf_plan_counts_each_line_once() {
+        let input = "ipn:1.*.* via ipn:1.1.0\r\nipn:2.*.* via ipn:2.1.0\r\nipn:3.*.* via ipn:3.1.0 bandwidth 10X\r\n";
+        assert_eq!(
+            parse_contacts(input).unwrap_err(),
+            [concat!(
+                "line 3: invalid bandwidth: not a number with an optional SI suffix\n",
+                "  ipn:3.*.* via ipn:3.1.0 bandwidth 10X\n",
+                "                                    ^",
+            )]
+        );
+    }
+
+    #[test]
+    fn line_starts_splits_on_each_terminator() {
+        for terminator in [
+            "\n", "\r", "\r\n", "\x0B", "\x0C", "\u{85}", "\u{2028}", "\u{2029}",
+        ] {
+            let input = format!("a{terminator}b");
+            assert_eq!(
+                line_starts(&input),
+                [0, 1 + terminator.len()],
+                "{terminator:?}"
+            );
+        }
+        assert_eq!(line_starts("a\n\rb"), [0, 2, 3]);
+        assert_eq!(line_starts("a\r\r\nb"), [0, 2, 4]);
     }
 
     #[test]
@@ -1169,10 +1248,14 @@ ipn:3.*.* via ipn:3.1.0 priority 10
 
     #[test]
     fn diagnostics_are_capped() {
-        let input = "ipn:2.*.* via ipn:2.1.0 bandwidth 10X\n".repeat(MAX_DIAGNOSTICS + 5);
-        let errors = parse_contacts(&input).unwrap_err();
-        assert_eq!(errors.len(), MAX_DIAGNOSTICS + 1);
-        assert_eq!(errors[MAX_DIAGNOSTICS], "... and 5 more");
+        let line = "ipn:2.*.* via ipn:2.1.0 bandwidth 10X\n";
+        let errors = parse_contacts(&line.repeat(20)).unwrap_err();
+        assert_eq!(errors.len(), 20);
+        assert!(errors[19].starts_with("line 20: "), "{}", errors[19]);
+
+        let errors = parse_contacts(&line.repeat(21)).unwrap_err();
+        assert_eq!(errors.len(), 21);
+        assert_eq!(errors[20], "... and 1 more");
     }
 
     #[test]

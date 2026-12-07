@@ -213,6 +213,71 @@ mod tests {
     }
 
     #[test]
+    fn each_message_as_text() {
+        let cases = [
+            (
+                pattern("notapattern").unwrap_err(),
+                "invalid EID pattern: Parse error: notapattern",
+            ),
+            (
+                next_hop("notaneid").unwrap_err(),
+                "invalid next-hop EID: Parse error: notaneid",
+            ),
+            (
+                reason_code("99999999999999999999").unwrap_err(),
+                "invalid reason code: number too large to fit in target type",
+            ),
+            (
+                reason_code("255").unwrap_err(),
+                "invalid reason code: Reserved Status Report Reason Code (255)",
+            ),
+            (
+                priority("99999999999").unwrap_err(),
+                "invalid priority: number too large to fit in target type",
+            ),
+            (
+                timestamp("yesterday").unwrap_err(),
+                "invalid RFC 3339 timestamp: the 'year' component could not be parsed",
+            ),
+            (
+                timestamp("9999-12-31T23:00:00-05:00").unwrap_err(),
+                "invalid RFC 3339 timestamp: past year 9999 in UTC",
+            ),
+            (
+                cron("0 8 *").unwrap_err(),
+                "invalid cron expression: expected 5 or 6 fields (or @shortcut), got 3",
+            ),
+            (
+                duration("1month").unwrap_err(),
+                "invalid duration: months and years have no fixed length; use a unit from nanoseconds to weeks (e.g. `500ms`, `90m`, `4h30m`, `2d`)",
+            ),
+            (
+                duration("0m").unwrap_err(),
+                "duration must be greater than zero",
+            ),
+            (
+                bandwidth("10X").unwrap_err(),
+                "invalid bandwidth: not a number with an optional SI suffix",
+            ),
+            (
+                bandwidth("18446744073709551615K").unwrap_err(),
+                "invalid bandwidth: overflows u64",
+            ),
+            (
+                delay("1month").unwrap_err(),
+                "invalid delay: months and years have no fixed length; use a unit from nanoseconds to weeks (e.g. `500ms`, `90m`, `4h30m`, `2d`)",
+            ),
+            (
+                delay("2h").unwrap_err(),
+                "delay too large: 7200000000us exceeds u32 range",
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[test]
     fn timestamps_convert_to_utc() {
         let dt = timestamp("2026-03-27T10:00:00+02:00").unwrap();
         assert_eq!(dt, timestamp("2026-03-27T08:00:00Z").unwrap());
