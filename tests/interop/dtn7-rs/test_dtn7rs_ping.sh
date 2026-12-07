@@ -269,6 +269,11 @@ for _ in 1; do
     fi
 done
 
+if [ "$TEST1_RESULT" = "FAIL" ] && [ -n "$DTN7_CONTAINER" ]; then
+    log_info "Last 80 lines of the dtnd log:"
+    docker logs "$DTN7_CONTAINER" 2>&1 | tail -n 80 || true
+fi
+
 # Stop dtn7-rs for test 2
 log_info "Stopping dtn7-rs..."
 docker stop "$DTN7_CONTAINER" 2>/dev/null || true

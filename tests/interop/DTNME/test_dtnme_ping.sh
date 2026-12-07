@@ -272,7 +272,7 @@ echo "============================================================"
 
 # Create Hardy config for server mode
 cat > "$TEST_DIR/hardy_config.toml" << EOF
-log-level = "info"
+log-level = "${HARDY_LOG_LEVEL:-info}"
 status-reports = true
 node-ids = "ipn:$HARDY_NODE_NUM.0"
 
@@ -374,7 +374,7 @@ else
     echo ""
 
     # Count responses - look for "time=" which indicates a successful reply
-    RESPONSE_COUNT=$(echo "$PING_OUTPUT" | grep -c "time=" || echo "0")
+    RESPONSE_COUNT=$(echo "$PING_OUTPUT" | grep -c "time=" || true)
 
     if [ "$RESPONSE_COUNT" = "$PING_COUNT" ]; then
         log_info "TEST 2 PASSED: DTNME received $RESPONSE_COUNT/$PING_COUNT responses from Hardy"
@@ -385,6 +385,10 @@ else
     else
         log_error "TEST 2 FAILED: No echo responses received"
         TEST2_RESULT="FAIL"
+    fi
+    if [ "$TEST2_RESULT" = "FAIL" ]; then
+        log_info "Last 60 lines of the DTNME daemon log:"
+        docker exec "$DTNME_CONTAINER" tail -n 60 /dtn/data/dtn.log 2>&1 || true
     fi
 fi
 
