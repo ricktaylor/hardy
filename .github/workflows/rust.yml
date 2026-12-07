@@ -49,6 +49,45 @@ jobs:
       - name: Check linting
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
+  # A workspace doc build resolves a link to an item behind a feature
+  # that the linking crate's default features do not enable: Cargo
+  # unifies features across the workspace, and --all-features enables
+  # every feature outright. Only that crate documented alone reports the
+  # broken link, so cargo-hack runs one cargo doc per crate; a single
+  # cargo doc with several -p flags unifies their features again. One job
+  # covers every crate, rather than a matrix job per crate, so the crates
+  # share one toolchain setup and one dependency cache.
+  rustdoc:
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+
+      - name: Use cached dependencies and artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rustdoc
+
+      - name: Setup protoc
+        uses: ./.github/actions/setup-protoc
+        with:
+          version: ${{ env.PROTOC_VERSION }}
+
+      - name: Install cargo-hack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-hack
+
+      - name: Document the workspace (all features)
+        run: cargo doc --locked --no-deps --keep-going --workspace --all-features
+
+      - name: Document each crate (default features)
+        run: cargo hack doc --locked --no-deps --keep-going --workspace
+
   tests:
     runs-on: ubuntu-latest
     steps:
