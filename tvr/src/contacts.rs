@@ -101,8 +101,8 @@ impl TryFrom<ScheduleFields> for Schedule {
             }),
             (None, None, Some(_), None, _) => Err(ScheduleError::CronWithoutDuration),
             (None, None, None, Some(_), _) => Err(ScheduleError::DurationWithoutCron),
-            // Before the one-shot arms, so `start` with `until` names the
-            // rule it breaks rather than a mix the user never wrote.
+            // Before the catch-all, so `start` or `end` with `until` names
+            // the rule it breaks rather than a mix the user never wrote.
             (_, _, None, None, Some(_)) => Err(ScheduleError::UntilWithoutCron),
             (Some(start), Some(end), None, None, None) if end <= start => {
                 Err(ScheduleError::EndBeforeStart)

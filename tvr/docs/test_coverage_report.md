@@ -266,7 +266,7 @@ cargo llvm-cov test --package hardy-tvr --lcov --output-path lcov.info --html
 | `src/scheduler.rs` | 691 / 865 | 79.9% |
 | `src/server.rs` | 249 / 448 | 55.6% |
 | `src/config.rs` | — | Covered by 13 config unit tests |
-| `src/contacts.rs` | 0 / 27 | 0.0% |
+| `src/contacts.rs` | — | Not yet measured since it gained the schedule rules and their unit tests |
 | `src/main.rs` | 0 / 82 | 0.0% |
 | **Total** | **2206 / 2856** | **77.2%** |
 
@@ -274,14 +274,14 @@ _Per-file figures are from a previous detailed run; regenerate with `cargo llvm-
 
 Of the three core unit-tested modules, `cron.rs` (89.6%) is above its 80% target. The parser was at 91.1% as one file and has not been measured since it split into `parser/mod.rs` and `parser/value.rs`. `scheduler.rs` (79.9%) is marginally below due to the async `run()` function and metrics code which are only exercised by system tests. `server.rs` (55.6%) reflects that the gRPC session handling (`run_session`, `handle_message`) is only tested at the system level via `test_tvr.sh`, while the conversion functions are fully covered by unit tests. `config.rs` is now covered by 13 config loading unit tests (defaults, multi-format, env override, validation).
 
-The 0% files (`contacts.rs`, `main.rs`) are application wiring, trait impl delegation and `main()` orchestration, which are exercised by the system integration tests but not by `cargo test`.
+`main.rs` (0%) is `main()` orchestration, and `contacts.rs` outside the schedule rules is application wiring and trait impl delegation; both are exercised by the system integration tests but not by `cargo test`. The schedule rules in `contacts.rs` have two unit tests of their own.
 
 ## 5. Key Gaps
 
 | Area | Gap | Severity | Notes |
 | :--- | :--- | :--- | :--- |
 | gRPC session lifecycle | 3 deferred scenarios (TVR-04, TVR-07, TVR-08) | Low | Straightforward request/response handling with no complex state |
-| `contacts.rs`, `main.rs` | 0% line coverage (unit tests only) | Low | Application wiring exercised by system integration tests |
+| `main.rs`, and `contacts.rs` outside the schedule rules | No unit tests | Low | Application wiring exercised by system integration tests |
 
 Six of twelve gRPC session scenarios are tested via `grpcurl` in `test_tvr.sh`. TVR-06 is covered by unit tests. TVR-10 is implicit in test teardown. TVR-11 is not testable from a well-behaved gRPC client.
 

@@ -46,7 +46,7 @@ fn keyword<'a>(word: &'static str) -> impl Parser<'a, &'a str, (), Extra<'a>> {
 /// A token the conversion refuses still counts as parsed: the error is
 /// emitted at the token with the field's own message, and the rest of the
 /// line is still parsed. The value is then `None`, and the emitted error
-/// refuses the plan. Every `None` field value below means this.
+/// refuses the plan.
 fn converted<'a, P, T>(
     parser: P,
     convert: impl Fn(&str) -> Result<T, ValueError>,
@@ -106,7 +106,7 @@ fn action<'a>() -> impl Parser<'a, &'a str, Option<RouteAction>, Extra<'a>> {
 /// Parses a keyword-value field.
 ///
 /// Its keyword is the field's one spelling: matched here, and naming the
-/// field in a diagnostic.
+/// field in a duplicate-field diagnostic.
 fn named_field<'a, T>(
     name: &'static str,
     value: impl Parser<'a, &'a str, Option<T>, Extra<'a>>,

@@ -147,8 +147,8 @@ pub fn delay(token: &str) -> Result<u32, ValueError> {
     u32::try_from(us).map_err(|_| ValueError::DelayTooLarge(us))
 }
 
-/// The SI multiplier for each unit suffix, longest first so `KBPS` is tried
-/// before `K`.
+/// The SI multiplier for each unit suffix, each prefixed `bps` unit before
+/// `BPS`, which would match `256KBPS` and leave `256K`.
 const BANDWIDTH_UNITS: [(&str, u64); 9] = [
     ("TBPS", 1_000_000_000_000),
     ("GBPS", 1_000_000_000),
