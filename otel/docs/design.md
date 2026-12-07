@@ -41,7 +41,7 @@ All providers use OTLP export over gRPC (via tonic) to a collector at `localhost
 
 Rather than requiring applications to configure each provider separately, `init()` sets up all three signal types with sensible defaults. It returns an `OtelGuard` that the caller must keep alive; dropping the guard triggers provider shutdown with proper flushing.
 
-This trades flexibility for simplicity - most Hardy applications need identical telemetry configuration. The `level` parameter (a `LogLevel`) sets the default log level, which can be overridden at runtime via the `RUST_LOG` environment variable (e.g. `RUST_LOG=debug` or `RUST_LOG=hardy_bpa=trace`).
+This trades flexibility for simplicity - most Hardy applications need identical telemetry configuration. The `level` parameter (a `LogLevel`) sets the default level of logs and exported spans, which can be overridden at runtime via the `RUST_LOG` environment variable (e.g. `RUST_LOG=debug` or `RUST_LOG=hardy_bpa=trace`).
 
 ### tracing as the Instrumentation Framework
 
@@ -71,13 +71,13 @@ The OpenTelemetry bridge layer's `EnvFilter` turns off the crates the exporters 
 
 The console layer cannot loop, so it keeps these crates. An `=off` directive replaces a `RUST_LOG` directive for the same target, so turning them off there would discard a user's `RUST_LOG=tonic=debug`. The console turns off only `opentelemetry`, which matches every `opentelemetry*` target, so the exporters' own failures stay off the console.
 
-### Unfiltered Span Export
+### Span Export Filtering
 
-The `OpenTelemetryLayer` (span → trace export) has no level filter, unlike the log and console layers. This is intentional because span instrumentation is gated behind the opt-in `instrument` cargo feature — when disabled (the default), `#[cfg_attr(feature = "instrument", instrument(...))]` compiles away and no spans are created.
+The `OpenTelemetryLayer` (span → trace export) has the same filter as the log bridge: the configured level, or `RUST_LOG` when set, with the exporters' crates off. A layer without a filter reports no maximum level, which raises the subscriber's to `TRACE`: every `trace!` and `debug!` call site in the binary and its dependencies would be enabled, and every span built and exported, including the spans the gRPC crates create for each export.
 
-When `instrument` is enabled for debugging or profiling, all ~115 instrumented functions export spans to the collector. On a busy node this can generate significant trace volume. Trace volume should be controlled at the collector (via sampling or filtering pipelines) rather than at the application, since users enabling `instrument` typically want full visibility. The `SdkTracerProvider` also supports application-side sampling, through its builder's `with_sampler`, if needed.
+Hardy's own spans come from `#[cfg_attr(feature = "instrument", instrument(...))]` on over a hundred functions, at the default `info` level of `instrument`. Without the opt-in `instrument` cargo feature they compile away. With it, they are exported at level `info` or finer; at `warn` or `error` they are not. Trace volume beyond that is controlled at the collector (via sampling or filtering pipelines), or in the application through the `SdkTracerProvider` builder's `with_sampler`.
 
-The longer-term intent is to support programmatic per-bundle tracing, where a filter inspects bundle content and sets metadata to mark individual bundles for tracing. Only marked bundles generate trace spans as they flow through the processing pipeline. This selective approach avoids the overhead of blanket instrumentation while providing full end-to-end visibility for bundles of interest. The unfiltered span export layer supports this model — every span for a traced bundle must reach the collector without being sampled away.
+The longer-term intent is to support programmatic per-bundle tracing, where a filter inspects bundle content and sets metadata to mark individual bundles for tracing. Only marked bundles generate trace spans as they flow through the processing pipeline. This selective approach avoids the overhead of blanket instrumentation while providing full end-to-end visibility for bundles of interest. Every span of a marked bundle must reach the collector without being sampled away, so the span layer then needs a filter of its own that passes them, in place of the log bridge's.
 
 ### Batch vs Periodic Export
 
