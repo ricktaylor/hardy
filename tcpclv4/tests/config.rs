@@ -191,7 +191,8 @@ mod schema {
             listeners: Some(vec!["127.0.0.1:4556".parse().unwrap()]),
             segment_mru: NonZeroU64::new(8192),
             transfer_mru: NonZeroU64::new(65536),
-            max_idle_connections: Some(2),
+            max_idle_sessions: Some(2),
+            max_sessions: NonZeroUsize::new(32),
             max_outstanding_transfers: NonZeroUsize::new(4),
             connection_rate_limit: NonZeroU32::new(8),
             contact_timeout: ContactTimeout::new(30),
@@ -218,7 +219,8 @@ mod schema {
             "listeners": ["127.0.0.1:4556"],
             "segment-mru": 8192,
             "transfer-mru": 65536,
-            "max-idle-connections": 2,
+            "max-idle-sessions": 2,
+            "max-sessions": 32,
             "max-outstanding-transfers": 4,
             "connection-rate-limit": 8,
             "contact-timeout": 30,
@@ -258,6 +260,14 @@ mod schema {
         assert_eq!(parse(json!({})).unwrap().keepalive_interval, None);
     }
 
+    // The former spelling of the key is still accepted, so a deployed
+    // configuration file does not have to change.
+    #[test]
+    fn the_former_max_idle_connections_key_is_accepted() {
+        let config = parse(json!({ "max-idle-connections": 2 })).unwrap();
+        assert_eq!(config.max_idle_sessions, Some(2));
+    }
+
     // An identity is a pair: a lone certificate or key is refused.
     #[test]
     fn a_lone_identity_half_is_refused() {
@@ -278,6 +288,7 @@ mod schema {
             ("segment-mru", json!(0)),
             ("transfer-mru", json!(0)),
             ("max-outstanding-transfers", json!(0)),
+            ("max-sessions", json!(0)),
             ("connection-rate-limit", json!(0)),
             ("contact-timeout", json!(0)),
             ("contact-timeout", json!(61)),

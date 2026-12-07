@@ -134,7 +134,12 @@ clas:
     # but only to an address this node has dialled before; a session that
     # finishes a transfer above it is closed. 0 closes every session after one
     # transfer and dials without limit.
-    # max-idle-connections: 6
+    # max-idle-sessions: 6
+
+    # A hard cap on the sessions this node holds at once, across every
+    # listener. At the limit a listener stops accepting, so further peers
+    # wait in the kernel backlog (zero is rejected).
+    # max-sessions: 256
 
     # The maximum number of transfers accepted but not yet resolved with an outcome, per peer (zero is rejected).
     # max-outstanding-transfers: 16

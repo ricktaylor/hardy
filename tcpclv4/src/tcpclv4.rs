@@ -17,6 +17,7 @@ use hardy_bpa::{
     stream::{Receiver, buffer_stream},
 };
 use hardy_bpv7::{bundle::Id, eid::NodeId};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use trace_err::*;
 #[cfg(feature = "instrument")]
@@ -60,7 +61,10 @@ pub struct Tcpclv4 {
     connection_rate_limit: NonZeroU32,
     segment_mru: NonZeroU64,
     transfer_mru: NonZeroU64,
-    max_idle_connections: usize,
+    max_idle_sessions: usize,
+    max_sessions: NonZeroUsize,
+    /// One permit per accepted session, across every listener.
+    session_permits: Arc<Semaphore>,
     max_outstanding_transfers: NonZeroUsize,
     /// The listeners' bound addresses, read when the entity is built: the
     /// sockets themselves move to their accept tasks at registration.
@@ -89,7 +93,8 @@ impl Tcpclv4 {
         connection_rate_limit: NonZeroU32,
         segment_mru: NonZeroU64,
         transfer_mru: NonZeroU64,
-        max_idle_connections: usize,
+        max_idle_sessions: usize,
+        max_sessions: NonZeroUsize,
         max_outstanding_transfers: NonZeroUsize,
         tls: Option<Arc<Tls>>,
     ) -> Self {
@@ -108,12 +113,14 @@ impl Tcpclv4 {
             connection_rate_limit,
             segment_mru,
             transfer_mru,
-            max_idle_connections,
+            max_idle_sessions,
+            max_sessions,
+            session_permits: Arc::new(Semaphore::new(max_sessions.get())),
             max_outstanding_transfers,
             listen_addresses,
             tls,
             registry: Arc::new(ConnectionRegistry::new(
-                max_idle_connections,
+                max_idle_sessions,
                 max_outstanding_transfers,
             )),
             session_cancel_token: CancellationToken::new(),
@@ -216,17 +223,18 @@ impl Tcpclv4 {
                 .lock()
                 .trace_expect("listener mutex poisoned"),
         );
-        for listener in listeners {
+        for socket in listeners {
             let context = self
                 .connection_context()
                 .trace_expect("start_listeners called before registration");
 
-            let acceptor = Listener {
+            let listener = Listener {
                 connection_rate_limit: self.connection_rate_limit,
+                session_permits: self.session_permits.clone(),
                 context,
             };
             self.tasks
-                .spawn(acceptor.listen(self.tasks.clone(), listener));
+                .spawn(listener.listen(self.tasks.clone(), socket));
         }
     }
 }
@@ -240,7 +248,8 @@ impl Debug for Tcpclv4 {
             .field("listen_addresses", &self.listen_addresses)
             .field("segment_mru", &self.segment_mru)
             .field("transfer_mru", &self.transfer_mru)
-            .field("max_idle_connections", &self.max_idle_connections)
+            .field("max_idle_sessions", &self.max_idle_sessions)
+            .field("max_sessions", &self.max_sessions)
             .field("max_outstanding_transfers", &self.max_outstanding_transfers)
             .field("connection_rate_limit", &self.connection_rate_limit)
             .field("contact_timeout", &self.contact_timeout)
@@ -465,6 +474,8 @@ mod tests {
     };
     use hardy_bpv7::eid::IpnNodeId;
     use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpStream,
         sync::{
             mpsc::{self, UnboundedReceiver, UnboundedSender, unbounded_channel},
             oneshot,
@@ -1058,6 +1069,52 @@ mod tests {
 
         listener.set_nonblocking(true).unwrap();
         assert_eq!(from_fn(|| listener.accept().ok()).count(), 5);
+    }
+
+    // The plaintext contact header of RFC 9174 Section 4.2: version 4, no
+    // CAN_TLS.
+    const CONTACT_HEADER: [u8; 6] = [b'd', b't', b'n', b'!', 4, 0];
+
+    async fn read_contact_header(stream: &mut TcpStream) -> [u8; 6] {
+        let mut header = [0u8; 6];
+        // The timeout only bounds a regression; the reply follows at once.
+        timeout(Duration::from_secs(10), stream.read_exact(&mut header))
+            .await
+            .expect("no contact header")
+            .expect("connection closed");
+        header
+    }
+
+    // A permit is held for the length of a session, so at a cap of one the
+    // second peer is left in the backlog until the first session ends.
+    #[tokio::test]
+    async fn max_sessions_bounds_the_peers_a_listener_answers() {
+        let cla = Tcpclv4::builder()
+            .listen("127.0.0.1:0".parse().unwrap())
+            .max_sessions(NonZeroUsize::new(1).unwrap())
+            .build()
+            .unwrap();
+        let listen = cla.listen_addresses()[0];
+        cla.on_register(Box::new(MockSink), &[ipn(1)], None).await;
+
+        let mut first = TcpStream::connect(listen).await.unwrap();
+        first.write_all(&CONTACT_HEADER).await.unwrap();
+        assert_eq!(read_contact_header(&mut first).await, CONTACT_HEADER);
+
+        let mut second = TcpStream::connect(listen).await.unwrap();
+        second.write_all(&CONTACT_HEADER).await.unwrap();
+        // Nothing accepts this connection, so nothing reads its header or
+        // answers it. The bound is generous: the first answer came back as
+        // soon as it was written.
+        let mut header = [0u8; 6];
+        assert!(
+            timeout(Duration::from_secs(1), second.read_exact(&mut header))
+                .await
+                .is_err()
+        );
+
+        drop(first);
+        assert_eq!(read_contact_header(&mut second).await, CONTACT_HEADER);
     }
 
     // The shipped default listens on `[::]`. Skipped on a host without IPv6
