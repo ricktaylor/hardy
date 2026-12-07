@@ -78,13 +78,15 @@ fn init_logs(resource: &Resource) -> SdkLoggerProvider {
 // These crates' logs reach the bridge without OpenTelemetry context and
 // would loop through the exporter
 // (https://github.com/open-telemetry/opentelemetry-rust/issues/2877).
+// Each entry is the target the crate logs under: `opentelemetry-otlp`
+// logs under its package name.
 const SUPPRESSED_CRATES: &[&str] = &[
     "reqwest",
     "tonic",
     "tower",
     "h2",
     "hyper_util",
-    "opentelemetry_otlp",
+    "opentelemetry-otlp",
     "opentelemetry_sdk",
 ];
 
@@ -248,12 +250,13 @@ mod tests {
 
         assert_eq!(
             filter.to_string(),
-            "opentelemetry_otlp=off,opentelemetry_sdk=off,hyper_util=off,reqwest=off,tower=off,tonic=off,h2=off,info"
+            "opentelemetry-otlp=off,opentelemetry_sdk=off,hyper_util=off,reqwest=off,tower=off,tonic=off,h2=off,info"
         );
         with_default(registry().with(filter), || {
             assert!(enabled!(target: "hardy_bpa", Level::INFO));
             assert!(!enabled!(target: "hardy_bpa", Level::DEBUG));
             assert!(!enabled!(target: "tonic", Level::ERROR));
+            assert!(!enabled!(target: "opentelemetry-otlp", Level::ERROR));
         });
     }
 

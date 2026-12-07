@@ -63,7 +63,7 @@ Each filter is built from `RUST_LOG=info,tonic=debug` and checked as a directive
 
 | Test Scenario | Test Function | Operation | Expected Value |
 | ----- | ----- | ----- | ----- |
-| **Bridge** | `the_bridge_turns_the_exporters_crates_off` | `bridge_filter` | Each suppressed crate `=off`, replacing `tonic=debug`; `info` kept |
+| **Bridge** | `the_bridge_turns_the_exporters_crates_off` | `bridge_filter` | Each suppressed crate `=off` by the target it logs under (`opentelemetry-otlp` hyphenated), replacing `tonic=debug`; `info` kept |
 | **Console** | `the_console_keeps_rust_log_and_turns_opentelemetry_off` | `console_filter` | `tonic=debug` kept; every `opentelemetry*` target off |
 
 ### 3.1 Gauge State Tracking (InnerGauge)

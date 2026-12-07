@@ -67,7 +67,7 @@ metrics::histogram!("dispatch.latency").record(0.042);
 // With `otlp`, OtelGuard flushes pending telemetry on drop.
 ```
 
-`RUST_LOG`, when set, replaces the configured level rather than adding to it: `RUST_LOG=info,tonic=debug` logs at `info` plus `tonic` at `debug`, while `RUST_LOG=tonic=debug` logs `tonic` alone. With `otlp`, the crates the exporters use (`tonic`, `h2`, `hyper_util`, `tower`, `reqwest`) log to the console only, never to the collector.
+`RUST_LOG`, when set, replaces the configured level rather than adding to it: `RUST_LOG=info,tonic=debug` logs at `info` plus `tonic` at `debug`, while `RUST_LOG=tonic=debug` logs `tonic` alone. With `otlp`, the crates the exporters use (`tonic`, `h2`, `hyper_util`, `tower`, `reqwest`) log to the console only, never to the collector. The exporters report their own failures under the `opentelemetry_sdk` and `opentelemetry-otlp` targets, which the console shows only when `RUST_LOG` names them, as in `RUST_LOG=info,opentelemetry_sdk=debug,opentelemetry-otlp=debug`.
 
 ## Documentation
 
