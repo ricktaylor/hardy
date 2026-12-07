@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - `LogLevel`, the `log-level` setting every Hardy server binary reads: wraps `tracing::Level`, converting to and from it and comparing equal to it, defaults to `info`, parses `error`/`warn`/`info`/`debug`/`trace` in any case or `1`-`5` (`ParseLogLevelError` otherwise), and displays as the lowercase name. The new `serde` feature adds `Serialize`/`Deserialize`, so a config struct needs only `#[serde(default)]`.
+- With `otlp`, `init` logs at `info` the endpoint each signal's exporter dials, once the subscriber is installed.
 - `init` and `OtelGuard` exist without the OpenTelemetry stack: built without `otlp`, `init` installs a console `tracing` subscriber at the given level (`RUST_LOG` overriding it), with `reqwest`, `tonic`, `tower`, `h2` and `hyper_util` off unless `RUST_LOG` names them, and the guard holds nothing. A binary calls `init` the same way in both builds.
 
 ### Changed
@@ -21,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - With `otlp`, spans pass the OpenTelemetry log bridge's filter: the configured level, or `RUST_LOG` when set, with the exporters' crates off. The span layer used to have no filter, so every `trace!` and `debug!` call site was enabled whatever the level, and every span was built and exported, including the gRPC crates' spans for each export.
 - With `otlp`, the OpenTelemetry bridge turns off the logs of `opentelemetry-otlp`. Its filter named the crate `opentelemetry_otlp`, but the crate logs under its package name, so the exporter's own warnings were exported as log records.
 - Dropping the `OtelGuard` exports pending telemetry once. It used to flush each provider and then shut it down, and the metrics reader exported on both, so exit took about twice as long when no collector answers.
+- With `otlp`, an empty `OTEL_EXPORTER_OTLP_ENDPOINT` or signal endpoint variable no longer counts as a configured endpoint. The exporters treat it as unset and dial the default, so with no other endpoint variable set the `OtelGuard` no longer reports failed flushes and shutdowns.
 
 ## [0.2.0]
 

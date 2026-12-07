@@ -100,6 +100,19 @@ The `hardy-otel` crate has no formal LLRs — it is internal infrastructure. The
 | `displays_the_lowercase_signal_name` | 3 | Each `Signal` displays as its lowercase name |
 | `a_malformed_metrics_endpoint_installs_nothing` | 4 | A malformed metrics endpoint alone is `InitError::Exporter` for `Signal::Metrics`, after which no subscriber is set, a `metrics` recorder can still be installed, and the global tracer is a no-op |
 
+### Logged Endpoint Tests (`otlp.rs`, `otlp` feature)
+
+| Test Function | Assertions | Scope |
+| :--- | :--- | :--- |
+| `each_signal_reads_its_own_endpoint_first` | 3 | Each signal's own endpoint variable wins over the shared one |
+| `the_shared_endpoint_stands_in_for_a_signal_endpoint` | 1 | `OTEL_EXPORTER_OTLP_ENDPOINT` when the signal's variable is unset |
+| `without_a_variable_the_endpoint_is_the_grpc_default` | 1 | `http://localhost:4317` when neither is set |
+| `an_empty_variable_counts_as_unset` | 1 | An empty signal variable falls through to `OTEL_EXPORTER_OTLP_ENDPOINT` |
+| `an_endpoint_without_a_scheme_is_https_unless_insecure` | 3 | A schemeless endpoint gets `https://`, or `http://` when `OTEL_EXPORTER_OTLP_INSECURE` is `true` in any case |
+| `a_signal_insecure_variable_overrides_the_shared_one` | 2 | The signal's `INSECURE` variable, even empty, overrides the shared one |
+| `an_endpoint_with_a_scheme_is_dialled_as_given` | 2 | `unix:` and `https://` endpoints are unchanged whatever `INSECURE` says |
+| `an_empty_endpoint_variable_is_not_configured` | 2 | An empty `OTEL_EXPORTER_OTLP_ENDPOINT` is not a configured endpoint, so failed flushes and shutdowns are not reported; a set signal variable is |
+
 ### Integration Tests (`tests/test_otel_export.sh`)
 
 | Test | Scope |
@@ -119,8 +132,9 @@ Uses a minimal OpenTelemetry Collector (contrib image) with file exporters. Test
 | UTP-OTEL-01 §3.0.1 | Console `init` tests | 2 | 2 | Complete |
 | UTP-OTEL-01 §3.0.2 | Layer filter tests | 3 | 3 | Complete |
 | UTP-OTEL-01 §3.0.3 | `init` error and `Signal` tests | 3 | 3 | Complete |
+| UTP-OTEL-01 §3.0.4 | Logged endpoint tests | 8 | 8 | Complete |
 | OTEL-01..03 | OTLP export integration (traces, metrics, logs) | 3 | 3 | Complete (`test_otel_export.sh`) |
-| | **Total** | **47** | **47** | **100%** |
+| | **Total** | **55** | **55** | **100%** |
 
 ## 4. Line Coverage
 

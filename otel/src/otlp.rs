@@ -1,12 +1,17 @@
 //! The OpenTelemetry export stack: OTLP/gRPC providers for traces,
 //! metrics, and logs, bridged into `tracing` and the `metrics` facade.
 
-use std::{env::var_os, error::Error};
+use std::{env::var, error::Error};
 
 use metrics::set_global_recorder;
 use opentelemetry::{KeyValue, global, metrics::MeterProvider as _, trace::TracerProvider as _};
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
-use opentelemetry_otlp::{LogExporter, MetricExporter, SpanExporter};
+use opentelemetry_otlp::{
+    LogExporter, MetricExporter, OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_INSECURE,
+    OTEL_EXPORTER_OTLP_LOGS_ENDPOINT, OTEL_EXPORTER_OTLP_LOGS_INSECURE,
+    OTEL_EXPORTER_OTLP_METRICS_ENDPOINT, OTEL_EXPORTER_OTLP_METRICS_INSECURE,
+    OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, OTEL_EXPORTER_OTLP_TRACES_INSECURE, SpanExporter,
+};
 use opentelemetry_sdk::{
     Resource,
     error::{OTelSdkError, OTelSdkResult},
@@ -15,7 +20,7 @@ use opentelemetry_sdk::{
     trace::SdkTracerProvider,
 };
 use opentelemetry_semantic_conventions::{SCHEMA_URL, resource::SERVICE_VERSION};
-use tracing::warn;
+use tracing::{info, warn};
 use tracing_opentelemetry::OpenTelemetryLayer;
 use tracing_subscriber::{
     EnvFilter, Layer as _, fmt, layer::SubscriberExt as _, registry, util::SubscriberInitExt as _,
@@ -23,11 +28,68 @@ use tracing_subscriber::{
 
 use crate::{InitError, LogLevel, SUPPRESSED_CRATES, Signal, metrics_otel::OpenTelemetryRecorder};
 
-fn endpoint_configured() -> bool {
-    var_os("OTEL_EXPORTER_OTLP_ENDPOINT").is_some()
-        || var_os("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT").is_some()
-        || var_os("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT").is_some()
-        || var_os("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT").is_some()
+/// Returns whether `lookup` finds an endpoint variable, an empty one
+/// counting as unset, as opentelemetry-otlp reads it.
+fn endpoint_configured(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    [
+        OTEL_EXPORTER_OTLP_ENDPOINT,
+        OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
+        OTEL_EXPORTER_OTLP_METRICS_ENDPOINT,
+        OTEL_EXPORTER_OTLP_LOGS_ENDPOINT,
+    ]
+    .into_iter()
+    .any(|name| lookup(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// The endpoint a gRPC exporter dials when no variable names one.
+///
+/// opentelemetry-otlp does not export its own constant for it.
+const DEFAULT_ENDPOINT: &str = "http://localhost:4317";
+
+/// Returns the endpoint `signal`'s exporter dials, resolved from the
+/// variables `lookup` reads as opentelemetry-otlp resolves it.
+///
+/// The endpoint is the signal's own variable, else
+/// `OTEL_EXPORTER_OTLP_ENDPOINT`, else the gRPC default, and an empty
+/// variable counts as unset. An endpoint without a scheme gets `http://`
+/// if the signal's `INSECURE` variable, or `OTEL_EXPORTER_OTLP_INSECURE`
+/// when that is unset, is `true`, and `https://` otherwise.
+fn endpoint(signal: Signal, lookup: impl Fn(&str) -> Option<String>) -> String {
+    let (endpoint_var, insecure_var) = match signal {
+        Signal::Traces => (
+            OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
+            OTEL_EXPORTER_OTLP_TRACES_INSECURE,
+        ),
+        Signal::Metrics => (
+            OTEL_EXPORTER_OTLP_METRICS_ENDPOINT,
+            OTEL_EXPORTER_OTLP_METRICS_INSECURE,
+        ),
+        Signal::Logs => (
+            OTEL_EXPORTER_OTLP_LOGS_ENDPOINT,
+            OTEL_EXPORTER_OTLP_LOGS_INSECURE,
+        ),
+    };
+    let endpoint = [endpoint_var, OTEL_EXPORTER_OTLP_ENDPOINT]
+        .into_iter()
+        .find_map(|name| lookup(name).filter(|value| !value.is_empty()))
+        .unwrap_or_else(|| DEFAULT_ENDPOINT.to_owned());
+    // opentelemetry-otlp's test: a scheme ends at a `://` that no `/`, `?`
+    // or `#` precedes.
+    if endpoint
+        .split_once("://")
+        .is_some_and(|(scheme, _)| !scheme.contains(['/', '?', '#']))
+    {
+        return endpoint;
+    }
+    let insecure = lookup(insecure_var)
+        .or_else(|| lookup(OTEL_EXPORTER_OTLP_INSECURE))
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    let scheme = if insecure { "http" } else { "https" };
+    format!("{scheme}://{endpoint}")
+}
+
+fn env_value(name: &str) -> Option<String> {
+    var(name).ok()
 }
 
 fn build_tracer_provider(resource: &Resource) -> Result<SdkTracerProvider, InitError> {
@@ -142,11 +204,18 @@ pub fn init(
         .with(trace_layer)
         .init();
 
+    info!(
+        otlp.traces.endpoint = %endpoint(Signal::Traces, env_value),
+        otlp.metrics.endpoint = %endpoint(Signal::Metrics, env_value),
+        otlp.logs.endpoint = %endpoint(Signal::Logs, env_value),
+        "exporting telemetry over OTLP/gRPC"
+    );
+
     Ok(OtelGuard {
         tracer_provider,
         meter_provider,
         logger_provider,
-        endpoint_configured: endpoint_configured(),
+        endpoint_configured: endpoint_configured(env_value),
     })
 }
 
@@ -246,5 +315,108 @@ mod tests {
             assert!(!enabled!(target: "tonic", Level::ERROR));
             assert!(!enabled!(target: "opentelemetry-otlp", Level::ERROR));
         });
+    }
+
+    #[test]
+    fn each_signal_reads_its_own_endpoint_first() {
+        let lookup = |name: &str| Some(format!("http://{name}"));
+
+        assert_eq!(
+            endpoint(Signal::Traces, lookup),
+            "http://OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
+        );
+        assert_eq!(
+            endpoint(Signal::Metrics, lookup),
+            "http://OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"
+        );
+        assert_eq!(
+            endpoint(Signal::Logs, lookup),
+            "http://OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"
+        );
+    }
+
+    #[test]
+    fn the_shared_endpoint_stands_in_for_a_signal_endpoint() {
+        let lookup = |name: &str| {
+            (name == "OTEL_EXPORTER_OTLP_ENDPOINT").then(|| "http://collector:4317".to_owned())
+        };
+
+        assert_eq!(endpoint(Signal::Metrics, lookup), "http://collector:4317");
+    }
+
+    #[test]
+    fn without_a_variable_the_endpoint_is_the_grpc_default() {
+        assert_eq!(endpoint(Signal::Logs, |_| None), "http://localhost:4317");
+    }
+
+    #[test]
+    fn an_empty_variable_counts_as_unset() {
+        let lookup = |name: &str| match name {
+            OTEL_EXPORTER_OTLP_TRACES_ENDPOINT => Some(String::new()),
+            OTEL_EXPORTER_OTLP_ENDPOINT => Some("http://collector:4317".to_owned()),
+            _ => None,
+        };
+
+        assert_eq!(endpoint(Signal::Traces, lookup), "http://collector:4317");
+    }
+
+    #[test]
+    fn an_endpoint_without_a_scheme_is_https_unless_insecure() {
+        let lookup = |insecure: Option<&'static str>| {
+            move |name: &str| match name {
+                OTEL_EXPORTER_OTLP_ENDPOINT => Some("collector:4317".to_owned()),
+                OTEL_EXPORTER_OTLP_INSECURE => insecure.map(str::to_owned),
+                _ => None,
+            }
+        };
+
+        assert_eq!(
+            endpoint(Signal::Logs, lookup(None)),
+            "https://collector:4317"
+        );
+        assert_eq!(
+            endpoint(Signal::Logs, lookup(Some("false"))),
+            "https://collector:4317"
+        );
+        assert_eq!(
+            endpoint(Signal::Logs, lookup(Some("TRUE"))),
+            "http://collector:4317"
+        );
+    }
+
+    #[test]
+    fn a_signal_insecure_variable_overrides_the_shared_one() {
+        let lookup = |name: &str| match name {
+            OTEL_EXPORTER_OTLP_ENDPOINT => Some("collector:4317".to_owned()),
+            OTEL_EXPORTER_OTLP_INSECURE => Some("true".to_owned()),
+            OTEL_EXPORTER_OTLP_METRICS_INSECURE => Some(String::new()),
+            _ => None,
+        };
+
+        assert_eq!(endpoint(Signal::Metrics, lookup), "https://collector:4317");
+        assert_eq!(endpoint(Signal::Traces, lookup), "http://collector:4317");
+    }
+
+    #[test]
+    fn an_endpoint_with_a_scheme_is_dialled_as_given() {
+        let lookup = |name: &str| match name {
+            OTEL_EXPORTER_OTLP_TRACES_ENDPOINT => Some("unix:///run/otel.sock".to_owned()),
+            OTEL_EXPORTER_OTLP_LOGS_ENDPOINT => Some("https://collector:4317".to_owned()),
+            _ => Some("true".to_owned()),
+        };
+
+        assert_eq!(endpoint(Signal::Traces, lookup), "unix:///run/otel.sock");
+        assert_eq!(endpoint(Signal::Logs, lookup), "https://collector:4317");
+    }
+
+    #[test]
+    fn an_empty_endpoint_variable_is_not_configured() {
+        let empty = |name: &str| (name == OTEL_EXPORTER_OTLP_ENDPOINT).then(String::new);
+        let logs = |name: &str| {
+            (name == OTEL_EXPORTER_OTLP_LOGS_ENDPOINT).then(|| "collector:4317".to_owned())
+        };
+
+        assert!(!endpoint_configured(empty));
+        assert!(endpoint_configured(logs));
     }
 }
