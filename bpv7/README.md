@@ -56,7 +56,7 @@ Enabled by default via the `rfc9173` feature flag:
 | Flag | Default | Description |
 |------|---------|-------------|
 | `rfc9173` | yes | RFC 9173 security contexts (BIB-HMAC-SHA2, BCB-AES-GCM, key wrap). Enables `hmac`, `sha2`, `aes-gcm`, `aes-kw`, `rand` |
-| `std` | no | Enables system clock access (`CreationTimestamp::now()`) and propagates `std` to dependencies |
+| `std` | no | Enables system clock access (`CreationTimestamp::now()`), computes CRC-32C with the CPU's CRC instructions on x86-64 and aarch64, and propagates `std` to dependencies |
 | `serde` | no | Enables `Serialize`/`Deserialize` on bundle types. Requires `std` |
 | `critical-section` | no | Atomic fallback via `portable-atomic` for targets without native CAS (e.g. Cortex-M0) |
 

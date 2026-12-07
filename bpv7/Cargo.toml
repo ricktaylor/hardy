@@ -26,6 +26,7 @@ std = [
     "zeroize/std",
     "portable-atomic/std",
     "rand?/std",
+    "dep:crc32c",
 ]
 # Enable this feature on targets without native CAS instructions (e.g., thumbv6m / Cortex-M0).
 # Requires a critical-section implementation - see https://docs.rs/portable-atomic
@@ -43,7 +44,7 @@ time = { version = "0.3", default-features = false, features = ["macros"] }
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 percent-encoding = { version = "2", default-features = false, features = ["alloc"] }
 bytes = { version = "1", default-features = false }
-crc = "3"
+crc = "3.2"
 sha2 = { version = "0.11", default-features = false, optional = true }
 rand = { version = "0.10", default-features = false, features = ["alloc","sys_rng"], optional = true }
 portable-atomic = { version = "1", default-features = false, features = ["fallback"] }
@@ -57,8 +58,15 @@ aes-kw = { version = "0.3", default-features = false, optional = true }
 subtle = { version = "2", default-features = false, optional = true }
 serde = { version = "1", default-features = false, features = ["alloc","derive"], optional = true }
 
+# crc32c has CRC instruction kernels for these two architectures only. Its
+# software fallback is slower than the crc crate's slice-by-16 table, which
+# every other build uses.
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+crc32c = { version = "0.6", optional = true }
+
 [dev-dependencies]
 hex-literal = "1"
+criterion = "0.8"
 serde_json = "1"
 rand = { version = "0.10", default-features = false, features = ["alloc", "sys_rng"] }
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
@@ -69,3 +77,7 @@ hardy-bpv7 = { path = ".", features = ["serde", "std"] }
 # an abandoned dependency.
 [lints.cargo]
 unused_dependencies = "allow"
+
+[[bench]]
+name = "crc"
+harness = false

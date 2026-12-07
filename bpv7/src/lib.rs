@@ -75,7 +75,7 @@ assert_eq!(parsed.bundle.primary.destination, original_bundle.primary.destinatio
 This crate is `no_std` compatible with only a heap allocator required. Feature flags control
 optional functionality:
 
-- **`std`**: Enables system clock access and propagates `std` to dependencies.
+- **`std`**: Enables system clock access, computes CRC-32C with the CPU's CRC instructions on x86-64 and aarch64, and propagates `std` to dependencies.
 - **`rfc9173`** (default): Enables RFC 9173 security contexts, which require random number generation.
 - **`serde`**: Enables serialization support. Requires `std`.
 - **`critical-section`**: Enables atomic fallback via `critical-section` for targets without native CAS (e.g., Cortex-M0).
