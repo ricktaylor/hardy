@@ -535,7 +535,7 @@ where
         data: Bytes,
     ) -> Result<Option<TransferRefuseReasonCode>, Error> {
         self.acks.push_back(XferAck {
-            flags: flags.clone(),
+            flags,
             transfer_id,
             acknowledged_length: cumulative_acknowledged_length,
         });

@@ -279,7 +279,7 @@ impl Connector {
             .get();
 
         for i in &peer_init.session_extensions {
-            if i.flags.critical {
+            if i.item_flags.critical {
                 // No extension is supported, so a critical one ends the
                 // session.
                 terminate(
