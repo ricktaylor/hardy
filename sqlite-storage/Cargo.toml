@@ -24,7 +24,7 @@ hardy-bpa = { version = "0.2", path = "../bpa", features = ["serde"] }
 hardy-bpv7 = { version = "0.6", path = "../bpv7", features = ["std","serde"] }
 # `bundled` also enables `modern_sqlite`, which the checkpointer's
 # `CheckpointMode::NOOP` needs (SQLite 3.51 or later).
-rusqlite = { version = "0.41", features = ["array", "bundled", "time", "wal"] }
+rusqlite = { version = "0.43", features = ["array", "bundled", "time", "wal"] }
 tokio = { version = "1", features = ["rt", "sync"] }
 thiserror = "2"
 directories = "6"
