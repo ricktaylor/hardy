@@ -105,7 +105,7 @@ async fn run_iteration(
     let cla = cla.clone();
     let addr = *local_addr;
     connect_task.spawn(async move {
-        let _ = cla.connect(&addr).await;
+        let _ = cla.connect(addr).await;
     });
 
     // Serve every connection the connector opens, so no attempt waits out its

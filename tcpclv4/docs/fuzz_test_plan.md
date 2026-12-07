@@ -122,9 +122,9 @@ lcov --summary ./fuzz/coverage/active/lcov.info
 ## 6. Shared Infrastructure
 
 * **Location:** `tcpclv4/fuzz/src/lib.rs`
-* **Provides:** `MockSink`, `MockBpa`, `setup_listener()`, `setup_connector()`, `FUZZ_ADDR`
-* **Session config:** 2s contact timeout, no keepalive, no TLS (tuned for fuzz throughput)
-* **Per-iteration timeouts:** 5s passive, 15s active (prevents libfuzzer slow-unit reports)
+* **Provides:** `MockSink`, `MockBpa`, `setup_listener()` (which returns the address the kernel assigned the listener), `setup_connector()`
+* **Session config:** 1s contact timeout (the builder's floor), no keepalive, no TLS (tuned for fuzz throughput)
+* **Per-iteration timeouts:** 3s passive, 10s active (prevents libfuzzer slow-unit reports)
 
 ## 7. Corpus Management
 

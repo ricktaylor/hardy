@@ -20,16 +20,16 @@ use crate::{
 /// Every setting starts at the default documented on its method, so only deviations need to be chained before [`build()`](Self::build).
 #[must_use = "a Tcpclv4Builder does nothing unless `build()` is called"]
 pub struct Tcpclv4Builder {
-    listeners: Vec<SocketAddr>,
-    segment_mru: NonZeroU64,
-    transfer_mru: NonZeroU64,
-    max_idle_sessions: usize,
-    max_sessions: NonZeroUsize,
-    max_outstanding_transfers: NonZeroUsize,
-    connection_rate_limit: NonZeroU32,
-    contact_timeout: ContactTimeout,
-    keepalive_interval: KeepaliveInterval,
-    tls: Option<TlsBuilder>,
+    pub(crate) listeners: Vec<SocketAddr>,
+    pub(crate) segment_mru: NonZeroU64,
+    pub(crate) transfer_mru: NonZeroU64,
+    pub(crate) max_idle_sessions: usize,
+    pub(crate) max_sessions: NonZeroUsize,
+    pub(crate) max_outstanding_transfers: NonZeroUsize,
+    pub(crate) connection_rate_limit: NonZeroU32,
+    pub(crate) contact_timeout: ContactTimeout,
+    pub(crate) keepalive_interval: KeepaliveInterval,
+    pub(crate) tls: Option<TlsBuilder>,
 }
 
 impl Tcpclv4Builder {
@@ -158,7 +158,7 @@ impl Tcpclv4Builder {
     /// # Errors
     ///
     /// Returns an [`enum@Error`] when the TLS material fails to load, when a listener socket cannot be bound, or when listeners are combined with an identity-less required-TLS policy; a dial-only plaintext build cannot fail.
-    pub fn build(self) -> Result<Tcpclv4> {
+    pub fn build(mut self) -> Result<Tcpclv4> {
         otel_metrics::init();
 
         if self.keepalive_interval.is_disabled() {
@@ -171,7 +171,12 @@ impl Tcpclv4Builder {
             warn!("RFC9174 specifies keepalive SHOULD be a maximum of 600 seconds");
         }
 
-        let tls = self.tls.map(TlsBuilder::build).transpose()?.map(Arc::new);
+        let tls = self
+            .tls
+            .take()
+            .map(TlsBuilder::build)
+            .transpose()?
+            .map(Arc::new);
         if tls.is_none() {
             warn!(
                 "No TLS configuration provided - connections will be unencrypted and TLS-requiring peers will refuse connection"
@@ -190,7 +195,7 @@ impl Tcpclv4Builder {
         // (port in use, missing privileges) surface here rather than in a
         // background task; accepting starts at BPA registration
         let mut listeners = Vec::with_capacity(self.listeners.len());
-        for address in self.listeners {
+        for &address in &self.listeners {
             let listener = TcpListener::bind(address)
                 .and_then(|listener| {
                     // The runtime's reactor requires non-blocking sockets
@@ -200,18 +205,7 @@ impl Tcpclv4Builder {
             listeners.push(listener);
         }
 
-        Ok(Tcpclv4::new(
-            self.contact_timeout,
-            self.keepalive_interval,
-            listeners,
-            self.connection_rate_limit,
-            self.segment_mru,
-            self.transfer_mru,
-            self.max_idle_sessions,
-            self.max_sessions,
-            self.max_outstanding_transfers,
-            tls,
-        ))
+        Ok(Tcpclv4::new(self, listeners, tls))
     }
 }
 
@@ -219,31 +213,21 @@ impl Tcpclv4Builder {
 mod tests {
     use super::*;
 
-    // Every default matches its defining const, no listener exists
-    // until one is added, and a plaintext build cannot fail.
+    // The values are spelled out rather than compared to the consts that
+    // set them: comparing a field to its own initialiser passes whatever
+    // the initialiser becomes.
     #[test]
     fn defaults_are_applied() {
         let builder = Tcpclv4::builder();
         assert!(builder.listeners.is_empty());
-        assert_eq!(builder.segment_mru, Tcpclv4Builder::DEFAULT_SEGMENT_MRU);
-        assert_eq!(builder.transfer_mru, Tcpclv4Builder::DEFAULT_TRANSFER_MRU);
-        assert_eq!(
-            builder.max_idle_sessions,
-            Tcpclv4Builder::DEFAULT_MAX_IDLE_SESSIONS
-        );
-        assert_eq!(builder.max_sessions, Tcpclv4Builder::DEFAULT_MAX_SESSIONS);
-        assert_eq!(
-            builder.connection_rate_limit,
-            Tcpclv4Builder::DEFAULT_CONNECTION_RATE_LIMIT
-        );
-        assert_eq!(
-            builder.contact_timeout,
-            Tcpclv4Builder::DEFAULT_CONTACT_TIMEOUT
-        );
-        assert_eq!(
-            builder.keepalive_interval,
-            Tcpclv4Builder::DEFAULT_KEEPALIVE_INTERVAL
-        );
+        assert_eq!(builder.segment_mru.get(), 16384);
+        assert_eq!(builder.transfer_mru.get(), 0x4000_0000);
+        assert_eq!(builder.max_idle_sessions, 6);
+        assert_eq!(builder.max_sessions.get(), 256);
+        assert_eq!(builder.max_outstanding_transfers.get(), 16);
+        assert_eq!(builder.connection_rate_limit.get(), 64);
+        assert_eq!(builder.contact_timeout.get(), 15);
+        assert_eq!(builder.keepalive_interval.get(), 60);
 
         builder
             .build()

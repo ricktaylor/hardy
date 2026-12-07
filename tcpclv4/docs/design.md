@@ -19,13 +19,13 @@ The implementation follows the RFC's conceptual separation between TCPCL entitie
 ```mermaid
 graph TD
     entity["TCPCL Entity (Tcpclv4 struct)"]
-    entity --> listener["Passive Listener (connection/listen.rs)"]
+    entity --> listener["Passive Listener (connection/listener.rs)"]
     listener --> accepts["Accepts incoming TCP connections"]
-    entity --> connector["Active Connector (connection/connect.rs)"]
+    entity --> connector["Active Connector (connection/connector.rs)"]
     connector --> initiates["Initiates outbound TCP connections"]
-    entity --> registry["Connection Registry (connection/mod.rs)"]
-    registry --> pool["Connection Pool (per peer address)"]
-    pool --> sessions["Session Tasks (session.rs)"]
+    entity --> registry["Session Registry (registry/mod.rs)"]
+    registry --> pool["Session Pool (registry/pool.rs, per peer address)"]
+    pool --> sessions["Session Tasks (session/mod.rs)"]
     sessions --> transfers["Transfer Streams (bidirectional)"]
 ```
 
@@ -33,11 +33,11 @@ graph TD
 
 The code separates concerns across four layers:
 
-**CLA Interface Layer** (`lib.rs`, `tcpclv4.rs`): Implements the `hardy_bpa::cla::Cla` trait. Receives forwarding requests from the BPA and manages the overall CLA lifecycle.
+**CLA Interface Layer** (`lib.rs`, `cla.rs`): Implements the `hardy_bpa::cla::Cla` trait. Receives forwarding requests from the BPA and manages the overall CLA lifecycle.
 
-**Connection Management Layer** (`connection/mod.rs`): Maps peer addresses to connection pools. Handles connection reuse decisions and peer registration with the BPA.
+**Session Management Layer** (`registry/mod.rs`, `registry/pool.rs`): Maps peer addresses to session pools. Handles session reuse decisions and peer registration with the BPA.
 
-**Session Layer** (`session.rs`, `connection/{context,connect,listen}.rs`, `transport.rs`): Manages the TCPCLv4 session lifecycle from contact exchange through termination. Each session runs as an isolated async task.
+**Session Layer** (`session/`, `context.rs`, `connection/{connector,listener}.rs`, `transport.rs`): Manages the TCPCLv4 session lifecycle from contact exchange through termination. Each session runs as an isolated async task.
 
 **Codec Layer** (`codec.rs`): Encodes and decodes TCPCLv4 messages using tokio-util's framed I/O.
 
@@ -47,13 +47,13 @@ The code separates concerns across four layers:
 
 RFC 9174 Section 3.1 defines session states: Connecting, Contact Negotiating, Session Negotiating, Established, Ending, Terminated, and Failed. Rather than implementing an explicit state enum, the implementation represents states implicitly through code flow.
 
-The contact exchange and session initialization occur in `Connector::connect()` and `ConnectionContext::new_contact()`. Once complete, control transfers to `Session::run()` which handles the Established state. Termination is handled by `Session::shutdown()` and `Session::on_terminate()`.
+The contact exchange occurs in `Connector::connect()` (active) and `ConnectionContext::accept_contact()` (passive); both then run the one SESS_INIT exchange, `session::establish::establish()`, which differs between the roles only in which entity sends first. It yields an `Established` value whose `run()` registers the session, drives the Established state through `Session::run()` and unregisters it. Termination is handled by `Session::terminate()` and `Session::on_terminate()`.
 
 This approach was chosen because the state transitions are linear during setup, and the Established state requires different handling (bidirectional transfer loop) that maps naturally to a separate function.
 
-### Connection Pooling Strategy
+### Session Pooling Strategy
 
-Each `ConnectionPool` maintains separate sets of idle and active connections. When forwarding a bundle:
+Each `SessionPool` maintains separate sets of idle and active sessions. When forwarding a bundle:
 
 1. Try an idle connection first, moving it to the active set
 2. If no idle connections exist, the pool's address can be dialled and the pool isn't at capacity, signal the caller to dial the pool's address (a pool of inbound sessions is never dialled: see [Peer identity](#peer-identity))
@@ -134,7 +134,7 @@ graph TD
     writer["Writer task (owns write half)"]
     ingest["Ingest task"]
     bpa["BPA Sink"]
-    pool["Connection pool"]
+    pool["Session pool"]
     pool -->|"(bundle, result) channel"| reader
     reader -->|"reserve()/Feed: XFER_SEGMENT<br/>Send: SESS_TERM, MSG_REJECT"| writer
     reader -->|"Ack / Dispatch items (bounded FIFO)"| ingest
@@ -144,7 +144,7 @@ graph TD
 
 **Session loop** (`Session::run`): reads and decodes frames, reassembles inbound transfers, matches inbound XFER_ACK/XFER_REFUSE against outstanding segment expectations, and drives outbound transfers accepted from the connection pool.
 
-**Writer task** (`writer.rs`): owns the write half of the transport and sends keepalives when idle, so a stalled BPA or a long transfer can never cause a keepalive timeout. Commands come in two flavours with deliberately different contracts:
+**Writer task** (`session/writer.rs`): owns the write half of the transport and sends keepalives when idle, so a stalled BPA or a long transfer can never cause a keepalive timeout. Commands come in two flavours with deliberately different contracts:
 
 - `Send` carries a oneshot result and flushes — used for control messages (SESS_TERM, MSG_REJECT) where the caller needs a synchronous outcome.
 - `Feed` is fire-and-forget — used for the data path (segments, acks). Per-message completion would cost an allocation and two task wake-ups per segment, fully serialized, and the completion await could not be safely raced against the reader in a select. Backpressure is the bounded command channel; write errors close the writer, which producers observe as a closed channel on their next command.
@@ -153,7 +153,7 @@ The writer flushes when its command queue runs dry, so consecutive segments stre
 
 `WriterHandle::reserve()` returns a `FeedPermit`: a cancel-safe, two-phase send. Reservation can be raced in a select (dropping it leaves the channel untouched), and committing the permit is synchronous. This is how the session loop writes segments while still polling the reader.
 
-**Ingest task** (`run_ingest`): the ordered handoff to the BPA. Every XFER_ACK the session emits flows through its FIFO queue — not just final ones. The final segment of a transfer is queued as a `Dispatch` item carrying the reassembled bundle; its ack is only emitted after `sink.dispatch()` returns. Two bounds apply backpressure to the reader: a queue depth for small items, and a semaphore capping how many completed bundles may await dispatch. When either bound is hit the session loop stops draining the socket and backpressure reaches the peer through TCP — through the bounds, never by stalling the protocol loop.
+**Ingest task** (`SessionIngest`): the ordered handoff to the BPA. Every XFER_ACK the session emits flows through its FIFO queue — not just final ones. The final segment of a transfer is queued as a `Dispatch` item carrying the reassembled bundle; its ack is only emitted after `sink.dispatch()` returns. Two bounds apply backpressure to the reader: a queue depth for small items, and a semaphore capping how many completed bundles may await dispatch. When either bound is hit the session loop stops draining the socket and backpressure reaches the peer through TCP — through the bounds, never by stalling the protocol loop.
 
 ### Why the session loop must not block
 

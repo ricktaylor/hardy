@@ -373,6 +373,22 @@ pub enum SessionTermReasonCode {
     Private(u8),
 }
 
+impl SessionTermReasonCode {
+    /// The `reason` label of the `tcpclv4.session.terminated` metric.
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::IdleTimeout => "idle_timeout",
+            Self::VersionMismatch => "version_mismatch",
+            Self::Busy => "busy",
+            Self::ContactFailure => "contact_failure",
+            Self::ResourceExhaustion => "resource_exhaustion",
+            Self::Unassigned(_) => "unassigned",
+            Self::Private(_) => "private",
+        }
+    }
+}
+
 impl From<u8> for SessionTermReasonCode {
     fn from(value: u8) -> Self {
         match value {
