@@ -157,6 +157,7 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 | **Start Only** | Open-ended start. | `src/parser/mod.rs` | `... start <t1>` | `Schedule::OneShot { start, end: None }`. |
 | **End Only** | Open-ended end. | `src/parser/mod.rs` | `... end <t2>` | `Schedule::OneShot { start: None, end }`. |
 | **End Before Start** | Invalid window. | `src/parser/mod.rs` | `... start <t2> end <t1>` | `'end' must be after 'start'`. |
+| **End Equal to Start** | Empty window. | `src/parser/mod.rs` | `... start <t> end <t>` | `'end' must be after 'start'`. |
 | **With Bandwidth** | One-shot with link properties. | `src/parser/mod.rs` | `... start <t> end <t> bandwidth 256K` | Parsed bandwidth. |
 | **Scheduled Drop** | Drop action with time window. | `src/parser/mod.rs` | `... drop start <t1> end <t2>` | `Action::Drop` + `Schedule::OneShot`. |
 | **Drop with Reason and Schedule** | Full drop specification. | `src/parser/mod.rs` | `... drop 6 start <t1> end <t2>` | Both reason and schedule. |
@@ -216,30 +217,39 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 | **Duplicate Priority** | Repeated field. | `src/parser/mod.rs` | `... priority 10 priority 20` | `duplicate 'priority' field`, caret on the second. |
 | **Duplicate Start** | Repeated field. | `src/parser/mod.rs` | `... start <t1> start <t2>` | `duplicate 'start' field`, caret on the second. |
 | **Duplicate Bandwidth** | Repeated field named by its keyword. | `src/parser/mod.rs` | `... bandwidth 1M bandwidth 2M` | `duplicate 'bandwidth' field`. |
-| **Repeat Reported Once** | Repeats with a refused value, and three repeats. | `src/parser/mod.rs` | `priority 10 priority 99999999999`; `priority 1 priority 2 priority 3` | The refusal and one duplicate; one duplicate. |
+| **Repeat Reported Once** | Repeats with a refused value, either first, and three repeats. | `src/parser/mod.rs` | `priority 10 priority 99999999999`; `priority 99999999999 priority 10`; `priority 1 priority 2 priority 3` | The refusal and one duplicate, each time; one duplicate. |
 | **Invalid Inputs** | Various malformed lines. | `src/parser/mod.rs` | Empty pattern, bad EID, etc. | Error. |
 | **Useful Error Messages** | Error includes line:column. | `src/parser/mod.rs` | Various invalid inputs | Caret-annotated error. |
 | **Multiline Error Location** | Error on line > 1. | `src/parser/mod.rs` | Error on second line | Correct line number. |
-| **Field Value Diagnostics** | Each refused value names its field. | `src/parser/mod.rs` | Bad pattern, next hop, reason code, priority, timestamp, cron, duration, bandwidth, delay | The field's own message, caret on the value. |
+| **Field Value Diagnostics** | Each refused value names its field. | `src/parser/mod.rs` | Bad pattern, next hop, reason code, priority, timestamp, timestamp past year 9999 in UTC, cron, duration, bandwidth, delay | The field's own message, caret on the value. |
 | **Every Refusal Reported** | Several bad values in one plan. | `src/parser/mod.rs` | Two bad fields on line 1, one on line 2 | One error per value, in order. |
 | **Schedule Rule Diagnostics** | Rules broken by valid values. | `src/parser/mod.rs` | `cron` without `duration`; `end` before `start` | The rule's own message. |
 | **Link Refusal Keeps Schedule Rules** | A refused bandwidth beside a broken schedule. | `src/parser/mod.rs` | `bandwidth 10X cron "…"` | The refusal and the schedule rule. |
+| **Refused Schedule Value** | A refused schedule field beside fields the schedule rules would refuse without it. | `src/parser/mod.rs` | `start notatime` with `end`, `cron` and `duration`; `start notatime` with `until` | The refusal alone. |
+| **Value Labels** | A value the grammar cannot read. | `src/parser/mod.rs` | `priority x`; an unquoted cron expression | `expected inline whitespace, or priority value`; `… or cron expression`. |
 | **Refused Reason Code** | The drop action with a refused reason. | `src/parser/mod.rs` | `drop 255`; `drop` | No action; `Drop(None)`. |
 | **Message Texts** | The field messages as literals. | `src/parser/mod.rs` | One bad value for six fields | Each message names its field. |
 | **Long Line** | An error past column 65,535. | `src/parser/mod.rs` | A 70,000-character line with a bad bandwidth | One diagnostic, the line cut to a window, the caret on the value. |
 | **Caret in Characters** | A multibyte character before the error. | `src/parser/mod.rs` | `bandwidth é10 delay 1X` | The caret under the delay's value. |
-| **CR-Only Plan** | Lines ended by CR alone. | `src/parser/mod.rs` | Two CR-ended lines, the second bad | `line 2`, showing that line alone. |
-| **Diagnostics Capped** | More refusals than the cap. | `src/parser/mod.rs` | 25 bad lines | 20 diagnostics and `... and 5 more`. |
+| **CR-Only Plan** | Lines ended by CR alone. | `src/parser/mod.rs` | Two CR-ended lines, the second bad | The whole diagnostic: `line 2`, that line alone, the caret. |
+| **CR LF Plan** | Lines ended by CR LF. | `src/parser/mod.rs` | Three CR LF-ended lines, the third bad | The whole diagnostic, `line 3`. |
+| **Line Terminators** | Each terminator the grammar ends a line on. | `src/parser/mod.rs` | `line_starts` on LF, CR, CR LF, VT, FF, NEL, LS and PS; LF CR; CR CR LF | One line break each, CR LF counted once. |
+| **Message Cut** | A message at and past the cut. | `src/parser/mod.rs` | 200 and 201 characters; 201 two-byte characters | Whole; the first 200 characters and `...`. |
+| **Long Token** | A cron, duration and delay token of 5,000 characters. | `src/parser/mod.rs` | `cron "@x…"`; `duration 1hx…`; `delay 1hx…` | The message cut to 200 characters and `...`. |
+| **Diagnostics Capped** | Refusals at and past the cap. | `src/parser/mod.rs` | 20 bad lines; 21 bad lines | 20 diagnostics; 20 diagnostics and `... and 1 more`. |
 | **Schedule Rules** | Each broken combination of schedule fields, without a parser. | `src/contacts.rs` | None; cron alone; duration alone; until alone, with start, with end; end before start; start with cron | `Permanent`, then each rule's `ScheduleError`. |
 | **Schedules Within the Rules** | Fields that form a schedule, without a parser. | `src/contacts.rs` | start and end; cron and duration | `OneShot`; `Recurring`. |
 | **Whole Keyword** | A word that starts with a keyword. | `src/parser/mod.rs` | `ipn:1.*.* dropped`; `DROP` | The caret on the word's start; the keyword in any case. |
 | **One Caret per EID Diagnostic** | A bad EID pattern. | `src/parser/mod.rs` | `notapattern via ipn:2.1.0` | Three lines, one caret. |
-| **Value Variants** | Typed refusal per field. | `src/parser/value.rs` | One bad value per field | The field's `ValueError` variant. |
+| **Value Variants** | Typed refusal per field. | `src/parser/value.rs` | One bad value per field, and a timestamp past year 9999 in UTC | The field's `ValueError` variant. |
+| **Value Message Texts** | Every `ValueError` text. | `src/parser/value.rs` | One refusal per variant, both `BandwidthError`s | Each text as a literal. |
 | **UTC Timestamps** | A timestamp with an offset. | `src/parser/value.rs` | `2026-03-27T10:00:00+02:00` | The same instant, in UTC. |
-| **Long EID Message** | An EID parser's message that quotes a long token. | `src/parser/value.rs` | A next hop of 1,000 digits | The message cut to 80 characters and `...`. |
 | **Bandwidth Message** | A bandwidth refusal. | `src/parser/value.rs` | `10X`; a value that overflows | `Invalid` and `Overflow`, without the token. |
 | **Unlabelled Keyword** | A keyword parser with no label. | `src/parser/mod.rs` | `xyz` for `drop` | `found end of input expected 'drop'`. |
-| **Quoted String Line End** | A cron string with a CR inside it. | `src/parser/mod.rs` | `cron "0 8\r* * *"` | A parse error at the CR, not a cron error. |
+| **Quoted String Line End** | A cron string with a CR inside it. | `src/parser/mod.rs` | `cron "0 8\r* * *"` | The whole diagnostic: a parse error at the CR, shown as `\r`, not a cron error. |
+| **Escaped Line Terminator** | A found line terminator. | `src/parser/mod.rs` | `via` then LF; LS inside a quoted cron expression | `found '\n'` in three lines; `found '\u{2028}'`. |
+| **Escaped Control Character** | ESC in a next hop. | `src/parser/mod.rs` | `via ipn:2.1.0<ESC> bandwidth 10X` | `\u{1b}` in the message and on the line; the next caret on its character. |
+| **Tab on the Line** | Tabs before the caret. | `src/parser/mod.rs` | Fields separated by tabs | Each tab shown as a space, the caret under the value. |
 | **Rendered Diagnostic** | The whole rendering of one diagnostic. | `src/parser/mod.rs` | A line whose bad value is past the window | Three lines: the message, the line cut on the left with `...`, the caret. |
 
 ### 3.15 Scheduler — Permanent Contacts (REQ-6.1)
