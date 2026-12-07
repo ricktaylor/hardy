@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- With the `otel` feature, startup logs at `info` the OTLP endpoint each signal is exported to.
+
 ### Changed
 - `--upgrade-store` (`-u`) runs recovery too, as `--recover-store` does: an upgrade can remove records for recovery to rebuild from the bundle data, so an upgrade on its own would strand that data until the next recovery. Its help says the upgrade runs in place and cannot be undone, and `--recover-store`'s says it reconciles the metadata store with the bundle store, where it claimed to recover damaged records.
 - Logging is set up by `hardy-otel` in every build: `log-level` is parsed by its `LogLevel`, and the console-only subscriber used without the `otel` feature is its `init`. Configuration files are unchanged. A refused `log-level` is reported as `invalid log level '<value>'` followed by the accepted values, and a serialized `log-level` is the lowercase name (`info` where it was `INFO`).

@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - `LogLevel`, the `log-level` setting every Hardy server binary reads: wraps `tracing::Level`, converting to and from it and comparing equal to it, defaults to `info`, parses `error`/`warn`/`info`/`debug`/`trace` in any case or `1`-`5` (`ParseLogLevelError` otherwise), and displays as the lowercase name. The new `serde` feature adds `Serialize`/`Deserialize`, so a config struct needs only `#[serde(default)]`.
+- With `otlp`, `init` logs at `info` the endpoint each signal's exporter dials, once the subscriber is installed.
 - `init` and `OtelGuard` exist without the OpenTelemetry stack: built without `otlp`, `init` installs a console `tracing` subscriber at the given level (`RUST_LOG` overriding it), and the guard holds nothing. A binary calls `init` the same way in both builds.
 
 ### Changed

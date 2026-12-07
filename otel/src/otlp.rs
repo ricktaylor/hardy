@@ -1,18 +1,21 @@
 //! The OpenTelemetry export stack: OTLP/gRPC providers for traces,
 //! metrics, and logs, bridged into `tracing` and the `metrics` facade.
 
-use std::env::var_os;
+use std::env::{var, var_os};
 
 use metrics::set_global_recorder;
 use opentelemetry::{KeyValue, global, metrics::MeterProvider as _, trace::TracerProvider as _};
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
-use opentelemetry_otlp::{LogExporter, MetricExporter, SpanExporter};
+use opentelemetry_otlp::{
+    LogExporter, MetricExporter, OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_LOGS_ENDPOINT,
+    OTEL_EXPORTER_OTLP_METRICS_ENDPOINT, OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, SpanExporter,
+};
 use opentelemetry_sdk::{
     Resource, error::OTelSdkResult, logs::SdkLoggerProvider, metrics::SdkMeterProvider,
     trace::SdkTracerProvider,
 };
 use opentelemetry_semantic_conventions::{SCHEMA_URL, resource::SERVICE_VERSION};
-use tracing::warn;
+use tracing::{info, warn};
 use tracing_opentelemetry::OpenTelemetryLayer;
 use tracing_subscriber::{
     EnvFilter, Layer as _, fmt, layer::SubscriberExt as _, registry, util::SubscriberInitExt as _,
@@ -25,6 +28,30 @@ fn endpoint_configured() -> bool {
         || var_os("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT").is_some()
         || var_os("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT").is_some()
         || var_os("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT").is_some()
+}
+
+// The endpoint a gRPC exporter dials when no variable names one;
+// opentelemetry-otlp does not export its own constant for it.
+const DEFAULT_ENDPOINT: &str = "http://localhost:4317";
+
+/// Returns the endpoint `signal`'s exporter dials: the value `lookup` gives
+/// for the signal's own variable, else for `OTEL_EXPORTER_OTLP_ENDPOINT`,
+/// else the gRPC default.
+fn endpoint(signal: Signal, lookup: impl Fn(&str) -> Option<String>) -> String {
+    let signal_var = match signal {
+        Signal::Traces => OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
+        Signal::Metrics => OTEL_EXPORTER_OTLP_METRICS_ENDPOINT,
+        Signal::Logs => OTEL_EXPORTER_OTLP_LOGS_ENDPOINT,
+    };
+    lookup(signal_var)
+        .or_else(|| lookup(OTEL_EXPORTER_OTLP_ENDPOINT))
+        .unwrap_or_else(|| DEFAULT_ENDPOINT.to_owned())
+}
+
+/// Returns the variable's value, as the exporters read it: unset and empty
+/// are alike.
+fn env_value(name: &str) -> Option<String> {
+    var(name).ok().filter(|value| !value.is_empty())
 }
 
 fn build_tracer_provider(resource: &Resource) -> Result<SdkTracerProvider, InitError> {
@@ -167,6 +194,13 @@ pub fn init(
         .with(trace_layer)
         .init();
 
+    info!(
+        traces = %endpoint(Signal::Traces, env_value),
+        metrics = %endpoint(Signal::Metrics, env_value),
+        logs = %endpoint(Signal::Logs, env_value),
+        "exporting telemetry over OTLP/gRPC"
+    );
+
     Ok(OtelGuard {
         tracer_provider,
         meter_provider,
@@ -285,5 +319,37 @@ mod tests {
             assert!(!enabled!(target: "opentelemetry_sdk", Level::ERROR));
             assert!(!enabled!(target: "opentelemetry-otlp", Level::ERROR));
         });
+    }
+
+    #[test]
+    fn each_signal_reads_its_own_endpoint_first() {
+        let lookup = |name: &str| Some(format!("http://{name}"));
+
+        assert_eq!(
+            endpoint(Signal::Traces, lookup),
+            "http://OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
+        );
+        assert_eq!(
+            endpoint(Signal::Metrics, lookup),
+            "http://OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"
+        );
+        assert_eq!(
+            endpoint(Signal::Logs, lookup),
+            "http://OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"
+        );
+    }
+
+    #[test]
+    fn the_shared_endpoint_stands_in_for_a_signal_endpoint() {
+        let lookup = |name: &str| {
+            (name == "OTEL_EXPORTER_OTLP_ENDPOINT").then(|| "http://collector:4317".to_owned())
+        };
+
+        assert_eq!(endpoint(Signal::Metrics, lookup), "http://collector:4317");
+    }
+
+    #[test]
+    fn without_a_variable_the_endpoint_is_the_grpc_default() {
+        assert_eq!(endpoint(Signal::Logs, |_| None), "http://localhost:4317");
     }
 }

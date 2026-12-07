@@ -33,7 +33,7 @@ Each signal type has its own SDK provider:
 - **SdkMeterProvider** - Metrics aggregation and export
 - **SdkLoggerProvider** - Log record export
 
-All providers use OTLP export over gRPC (via tonic) to a collector at `localhost:4317` by default, configurable via `OTEL_EXPORTER_OTLP_ENDPOINT`.
+All providers use OTLP export over gRPC (via tonic) to a collector at `localhost:4317` by default, configurable via `OTEL_EXPORTER_OTLP_ENDPOINT`. Once the subscriber is installed, `init()` logs at `info` the endpoint each signal's exporter dials, so an operator can see where telemetry is going.
 
 ## Key Design Decisions
 

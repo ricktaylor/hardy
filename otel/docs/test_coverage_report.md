@@ -99,6 +99,14 @@ The `hardy-otel` crate has no formal LLRs — it is internal infrastructure. The
 | `displays_the_lowercase_signal_name` | 3 | Each `Signal` displays as its lowercase name |
 | `a_malformed_metrics_endpoint_installs_nothing` | 4 | A malformed metrics endpoint alone is `InitError::Exporter` for `Signal::Metrics`, after which no subscriber is set, a `metrics` recorder can still be installed, and the global tracer is a no-op |
 
+### Logged Endpoint Tests (`otlp.rs`, `otlp` feature)
+
+| Test Function | Assertions | Scope |
+| :--- | :--- | :--- |
+| `each_signal_reads_its_own_endpoint_first` | 3 | Each signal's own endpoint variable wins over the shared one |
+| `the_shared_endpoint_stands_in_for_a_signal_endpoint` | 1 | `OTEL_EXPORTER_OTLP_ENDPOINT` when the signal's variable is unset |
+| `without_a_variable_the_endpoint_is_the_grpc_default` | 1 | `http://localhost:4317` when neither is set |
+
 ### Integration Tests (`tests/test_otel_export.sh`)
 
 | Test | Scope |
@@ -118,8 +126,9 @@ Uses a minimal OpenTelemetry Collector (contrib image) with file exporters. Test
 | UTP-OTEL-01 §3.0.1 | Console `init` tests | 2 | 2 | Complete |
 | UTP-OTEL-01 §3.0.2 | Layer filter tests | 2 | 2 | Complete |
 | UTP-OTEL-01 §3.0.3 | `init` error and `Signal` tests | 3 | 3 | Complete |
+| UTP-OTEL-01 §3.0.4 | Logged endpoint tests | 3 | 3 | Complete |
 | OTEL-01..03 | OTLP export integration (traces, metrics, logs) | 3 | 3 | Complete (`test_otel_export.sh`) |
-| | **Total** | **46** | **46** | **100%** |
+| | **Total** | **49** | **49** | **100%** |
 
 ## 4. Line Coverage
 
