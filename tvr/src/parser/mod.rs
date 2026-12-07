@@ -358,6 +358,10 @@ const MAX_DIAGNOSTICS: usize = 20;
 /// The characters of the source line shown either side of the caret.
 const CONTEXT_CHARS: usize = 60;
 
+/// The most characters of a message a diagnostic shows: a message can quote
+/// its token, and a token can be any length.
+const MESSAGE_CHARS: usize = 200;
+
 /// Returns `true` if `c` is a character `text::newline()` ends a line on.
 fn is_line_terminator(c: char) -> bool {
     matches!(
@@ -385,6 +389,14 @@ fn line_starts(input: &str) -> Vec<usize> {
     starts
 }
 
+/// Returns `message` cut to `MESSAGE_CHARS`, with `...` after a cut.
+fn cut_message(message: String) -> String {
+    match message.char_indices().nth(MESSAGE_CHARS) {
+        Some((end, _)) => format!("{}...", &message[..end]),
+        None => message,
+    }
+}
+
 fn format_error(input: &str, starts: &[usize], error: &Rich<'_, char, Span>) -> String {
     let offset = error.span().start;
     let line = starts.partition_point(|&start| start <= offset);
@@ -404,7 +416,8 @@ fn format_error(input: &str, starts: &[usize], error: &Rich<'_, char, Span>) -> 
     let lead = if skip > 0 { "..." } else { "" };
     let caret = " ".repeat(lead.len() + before.len() - skip);
 
-    format!("line {line}: {error}\n  {lead}{shown_before}{shown_after}\n  {caret}^")
+    let message = cut_message(error.to_string());
+    format!("line {line}: {message}\n  {lead}{shown_before}{shown_after}\n  {caret}^")
 }
 
 /// Parses a contact plan.
@@ -1099,6 +1112,35 @@ ipn:3.*.* via ipn:3.1.0 priority 10
             "line 2: invalid bandwidth: not a number with an optional SI suffix"
         );
         assert_eq!(lines[1], "  ipn:3.*.* via ipn:3.1.0 bandwidth 10X");
+    }
+
+    #[test]
+    fn a_message_is_cut_after_200_characters() {
+        assert_eq!(cut_message("x".repeat(200)), "x".repeat(200));
+        assert_eq!(
+            cut_message("x".repeat(201)),
+            format!("{}...", "x".repeat(200))
+        );
+        assert_eq!(
+            cut_message("é".repeat(201)),
+            format!("{}...", "é".repeat(200))
+        );
+    }
+
+    // Each of these messages quotes the token whole.
+    #[test]
+    fn a_long_token_is_not_repeated_whole() {
+        let junk = "x".repeat(5_000);
+        for input in [
+            format!("ipn:2.*.* via ipn:2.1.0 cron \"@{junk}\" duration 1h"),
+            format!("ipn:2.*.* via ipn:2.1.0 cron \"0 8 * * *\" duration 1h{junk}"),
+            format!("ipn:2.*.* via ipn:2.1.0 delay 1h{junk}"),
+        ] {
+            let errors = parse_contacts(&input).unwrap_err();
+            let first = errors[0].lines().next().unwrap();
+            assert_eq!(first.chars().count(), "line 1: ".len() + 200 + 3, "{first}");
+            assert!(first.ends_with("xxx..."), "{first}");
+        }
     }
 
     #[test]

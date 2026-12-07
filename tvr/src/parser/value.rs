@@ -1,4 +1,4 @@
-use core::{num::ParseIntError, time::Duration};
+use core::{fmt::Display, num::ParseIntError, time::Duration};
 
 use hardy_bpv7::{
     eid::{self, Eid},
@@ -16,8 +16,8 @@ use crate::{
 /// The reason a contact-plan field value was refused.
 ///
 /// Each message names the field, so the diagnostic says which value on the
-/// line is wrong. None repeats the token: the caret already points at it, and
-/// a token can be any length.
+/// line is wrong. Some messages quote the token, which can be any length, so
+/// the diagnostic cuts every message to a fixed number of characters.
 #[derive(Debug, Error)]
 pub enum ValueError {
     /// The EID pattern does not parse.
@@ -73,21 +73,17 @@ pub enum ValueError {
     DelayTooLarge(u128),
 }
 
-/// The most characters of an EID parser's message a diagnostic keeps: the
-/// message can quote the token, and the token can be any length.
-const EID_MESSAGE_CHARS: usize = 80;
-
-/// Returns the first line of an error's text, cut to `EID_MESSAGE_CHARS`.
+/// Returns the first line of an error's text.
 ///
 /// An EID parser's error renders its own caret under the token on the lines
 /// after the first, and the diagnostic draws its own.
-fn first_line(e: &impl ToString) -> String {
+fn first_line(e: &impl Display) -> String {
     let text = e.to_string();
-    let line = text.lines().next().unwrap_or_default().trim_end();
-    match line.char_indices().nth(EID_MESSAGE_CHARS) {
-        Some((cut, _)) => format!("{}...", &line[..cut]),
-        None => line.to_owned(),
-    }
+    text.lines()
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_owned()
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -221,16 +217,6 @@ mod tests {
         let dt = timestamp("2026-03-27T10:00:00+02:00").unwrap();
         assert_eq!(dt, timestamp("2026-03-27T08:00:00Z").unwrap());
         assert_eq!(dt.offset(), UtcOffset::UTC);
-    }
-
-    #[test]
-    fn a_long_eid_message_is_cut() {
-        let token = format!("ipn:{}", "9".repeat(1000));
-        let message = next_hop(&token).unwrap_err().to_string();
-        assert!(
-            message.chars().count() <= "invalid next-hop EID: ".len() + EID_MESSAGE_CHARS + 3,
-            "{message}"
-        );
     }
 
     #[test]
