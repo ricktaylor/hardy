@@ -67,7 +67,7 @@ The `metrics` crate's `GaugeFn` trait requires `increment(f64)` and `decrement(f
 
 A common problem with OpenTelemetry integration is telemetry-induced-telemetry: the OTLP exporter uses HTTP/gRPC, which generates its own logs and traces, which get exported, creating an infinite loop.
 
-The OpenTelemetry bridge layer's `EnvFilter` turns off the crates the exporters use: `reqwest`, `tonic`, `tower`, `h2` and `hyper_util` (the HTTP/gRPC stack), and `opentelemetry_otlp` and `opentelemetry_sdk`. The trade-off is that a binary's own gRPC logs are not exported either.
+The OpenTelemetry bridge layer's `EnvFilter` turns off the crates the exporters use: `reqwest`, `tonic`, `tower`, `h2` and `hyper_util` (the HTTP/gRPC stack), and `opentelemetry-otlp` and `opentelemetry_sdk`, the targets those two log under. The trade-off is that a binary's own gRPC logs are not exported either.
 
 The console layer turns the same crates off, and `opentelemetry`, which matches every `opentelemetry*` target, so that the HTTP/gRPC stack and the exporters' own failures stay off the console at `debug`. The console cannot loop, so a `RUST_LOG` directive that names one of these targets keeps its level there: an `EnvFilter` keeps the directive added last for a target, and the console filter adds `RUST_LOG`'s directives again after the `=off` directives. The console-only build applies the same filter, so a binary's own gRPC server logs the same way with or without `otlp`.
 

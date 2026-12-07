@@ -88,7 +88,7 @@ The `hardy-otel` crate has no formal LLRs — it is internal infrastructure. The
 
 | Test Function | Assertions | Scope |
 | :--- | :--- | :--- |
-| `the_bridge_turns_the_exporters_crates_off` | 4 | The bridge's directives; the exporters' crates off even where `RUST_LOG` names them |
+| `the_bridge_turns_the_exporters_crates_off` | 5 | The bridge's directives; the exporters' crates off even where `RUST_LOG` names them |
 | `the_console_turns_the_exporters_crates_off` | 4 | The console's directives with `RUST_LOG` unset; the exporters' crates and `opentelemetry*` off |
 | `a_crate_that_rust_log_names_keeps_its_level_on_the_console` | 4 | The console's directives with `RUST_LOG=info,tonic=debug`; `tonic=debug` kept, the rest off |
 

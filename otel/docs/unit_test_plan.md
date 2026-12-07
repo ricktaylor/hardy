@@ -63,7 +63,7 @@ Each filter is checked as a directive string and through `tracing::enabled!` und
 
 | Test Scenario | Test Function | Operation | Expected Value |
 | ----- | ----- | ----- | ----- |
-| **Bridge** | `the_bridge_turns_the_exporters_crates_off` | `bridge_filter`, `RUST_LOG=info,tonic=debug` | Each suppressed crate `=off`, replacing `tonic=debug`; `info` kept |
+| **Bridge** | `the_bridge_turns_the_exporters_crates_off` | `bridge_filter`, `RUST_LOG=info,tonic=debug` | Each suppressed crate `=off` by the target it logs under (`opentelemetry-otlp` hyphenated), replacing `tonic=debug`; `info` kept |
 | **Console** | `the_console_turns_the_exporters_crates_off` | `console_filter` at `debug`, `RUST_LOG` unset | Each suppressed crate and every `opentelemetry*` target off; `debug` kept |
 | **Console, `RUST_LOG`** | `a_crate_that_rust_log_names_keeps_its_level_on_the_console` | `console_filter`, `RUST_LOG=info,tonic=debug` | `tonic=debug` kept; the other suppressed crates and every `opentelemetry*` target off |
 
