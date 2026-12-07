@@ -16,13 +16,15 @@
 //!
 //! - [`LogLevel`] — the `log-level` setting, `info` unless configured.
 //! - [`init`] / [`OtelGuard`] — the subscriber, and the guard to hold.
-//! - [`InitError`] — an OTLP exporter refusing its configuration.
+//! - [`InitError`] — an OTLP exporter refusing its configuration, or a
+//!   trusted certificate file it cannot load.
 //!
 //! # Feature flags
 //!
 //! - `serde` — adds `Serialize`/`Deserialize` impls to [`LogLevel`].
 //! - `otlp` — adds the OTLP/gRPC exporters for traces, metrics, and logs,
-//!   and the `metrics` facade recorder, to what [`init`] installs.
+//!   with TLS to an `https` endpoint, and the `metrics` facade recorder, to
+//!   what [`init`] installs.
 
 #[cfg(not(feature = "otlp"))]
 mod console;
@@ -30,11 +32,15 @@ mod console;
 mod metrics_otel;
 #[cfg(feature = "otlp")]
 mod otlp;
+#[cfg(feature = "otlp")]
+mod tls;
 
 use core::{
     fmt::{self, Display, Formatter},
     str::FromStr,
 };
+#[cfg(feature = "otlp")]
+use std::{io, path::PathBuf};
 
 #[cfg(feature = "otlp")]
 pub use opentelemetry_otlp::ExporterBuildError;
@@ -123,6 +129,25 @@ pub enum InitError {
         signal: Signal,
         /// The exporter's error, naming the setting.
         source: ExporterBuildError,
+    },
+    /// An OTLP exporter with an `https` endpoint cannot load the trusted
+    /// certificate file its `OTEL_EXPORTER_OTLP_*CERTIFICATE` variable
+    /// names.
+    #[cfg(feature = "otlp")]
+    #[error(
+        "the OTLP {signal} exporter cannot load the trusted certificate file '{}' named by {var}",
+        path.display()
+    )]
+    Certificate {
+        /// The signal whose exporter failed.
+        signal: Signal,
+        /// The variable that names the file.
+        var: &'static str,
+        /// The file.
+        path: PathBuf,
+        /// The read error, or an [`InvalidData`](io::ErrorKind::InvalidData)
+        /// error for a file that holds no PEM certificate or a malformed one.
+        source: io::Error,
     },
 }
 

@@ -9,7 +9,7 @@
 
 ## 1. LLR Coverage Summary (Requirements Verification Matrix)
 
-The `hardy-otel` crate has no formal LLRs — it is internal infrastructure. The table below maps functional requirements to their verification status. All functional requirements verified (11 pass). OTEL export (traces, metrics, logs) is verified by the integration test (`tests/test_otel_export.sh`).
+The `hardy-otel` crate has no formal LLRs — it is internal infrastructure. The table below maps functional requirements to their verification status. All functional requirements verified (16 pass). OTEL export (traces, metrics, logs) is verified by the integration test (`tests/test_otel_export.sh`).
 
 | LLR | Feature | Result | Test | Part 4 Ref |
 | :--- | :--- | :--- | :--- | :--- |
@@ -26,6 +26,9 @@ The `hardy-otel` crate has no formal LLRs — it is internal infrastructure. The
 | **—** | Instrument caching | Pass | `metrics_otel.rs::recorder_register_gauge_and_use` (two registrations share state), `metrics_otel.rs::recorder_caches_counters_and_histograms` | 19.1 |
 | **—** | Description propagation | Pass | `metrics_otel.rs::recorder_describe_then_register`, `metrics_otel.rs::macro_describe_then_use`, `metrics_otel.rs::describe_after_register_does_not_retroactively_apply` | 19.1 |
 | **—** | Label value isolation | Pass | `metrics_otel.rs::macro_multiple_label_values_are_distinct` (same name, different labels → separate instruments) | 19.1 |
+| **—** | TLS to an `https` endpoint | Pass | `tls_certificate.rs::an_https_exporter_trusts_the_certificate_file_named_for_it`, `tls_platform_roots.rs::an_https_exporter_trusts_the_platform_roots` | 19.1 |
+| **—** | TLS only for an `https` endpoint | Pass | `tls.rs::an_https_scheme_is_tls_in_any_case_and_whatever_insecure_says`, `tls.rs::http_and_unix_schemes_are_not_tls`, `tls.rs::an_endpoint_without_a_scheme_is_tls_unless_insecure`, `tls.rs::the_default_endpoint_is_not_tls`, `init_error.rs::a_unix_endpoint_reads_no_certificate_file` | 19.1 |
+| **—** | Trusted certificate file errors | Pass | `init_error.rs::a_missing_certificate_file_is_a_certificate_error`, `init_error.rs::a_signal_certificate_variable_overrides_the_general_one`, `tls.rs::a_file_without_a_pem_certificate_is_invalid_data`, `tls.rs::a_pem_certificate_file_loads_as_written` | 19.1 |
 
 ## 2. Test Inventory
 
@@ -98,6 +101,9 @@ The `hardy-otel` crate has no formal LLRs — it is internal infrastructure. The
 | `a_malformed_endpoint_is_an_exporter_error` | 2 | A malformed `OTEL_EXPORTER_OTLP_ENDPOINT` is `InitError::Exporter` for `Signal::Traces`, with its message, even outside a Tokio runtime |
 | `displays_the_lowercase_signal_name` | 3 | Each `Signal` displays as its lowercase name |
 | `a_malformed_metrics_endpoint_installs_nothing` | 4 | A malformed metrics endpoint alone is `InitError::Exporter` for `Signal::Metrics`, after which no subscriber is set, a `metrics` recorder can still be installed, and the global tracer is a no-op |
+| `a_missing_certificate_file_is_a_certificate_error` | 2 | A missing `OTEL_EXPORTER_OTLP_CERTIFICATE` file is `InitError::Certificate` for `Signal::Traces` with its variable, path and `NotFound` source, and its message |
+| `a_signal_certificate_variable_overrides_the_general_one` | 1 | `OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE` is read before `OTEL_EXPORTER_OTLP_CERTIFICATE` |
+| `a_unix_endpoint_reads_no_certificate_file` | 1 | A `unix:` endpoint gets no TLS configuration, so the metrics exporter is the first to fail |
 
 ### Logged Endpoint Tests (`otlp.rs`, `otlp` feature)
 
@@ -106,6 +112,27 @@ The `hardy-otel` crate has no formal LLRs — it is internal infrastructure. The
 | `each_signal_reads_its_own_endpoint_first` | 3 | Each signal's own endpoint variable wins over the shared one |
 | `the_shared_endpoint_stands_in_for_a_signal_endpoint` | 1 | `OTEL_EXPORTER_OTLP_ENDPOINT` when the signal's variable is unset |
 | `without_a_variable_the_endpoint_is_the_grpc_default` | 1 | `http://localhost:4317` when neither is set |
+
+### TLS Unit Tests (`tls.rs`, `otlp` feature)
+
+| Test Function | Assertions | Scope |
+| :--- | :--- | :--- |
+| `an_https_scheme_is_tls_in_any_case_and_whatever_insecure_says` | 3 | `https` in either case is TLS, insecure or not |
+| `http_and_unix_schemes_are_not_tls` | 2 | `http` and `unix` endpoints are not TLS |
+| `an_endpoint_without_a_scheme_is_tls_unless_insecure` | 3 | A schemeless endpoint is TLS unless insecure; `://` after a path delimiter is not a scheme |
+| `a_file_without_a_pem_certificate_is_invalid_data` | 1 | `ErrorKind::InvalidData` for a file with no certificate |
+| `a_pem_certificate_file_loads_as_written` | 1 | A certificate file loads its PEM bytes |
+
+**Total: 5 tests.**
+
+### TLS Handshake Tests (`tests/tls_certificate.rs`, `tests/tls_platform_roots.rs`, `otlp` feature)
+
+| Test Function | Assertions | Scope |
+| :--- | :--- | :--- |
+| `tls_certificate.rs::an_https_exporter_trusts_the_certificate_file_named_for_it` | 1 | `init` with an `https` endpoint; the exporter completes a handshake with a loopback listener whose CA `OTEL_EXPORTER_OTLP_CERTIFICATE` names |
+| `tls_platform_roots.rs::an_https_exporter_trusts_the_platform_roots` | 1 | As above, with the CA in `SSL_CERT_FILE`, read as the platform's root certificates |
+
+**Total: 2 tests, one per binary: each calls `init`, which installs global state.**
 
 ### Integration Tests (`tests/test_otel_export.sh`)
 
@@ -125,10 +152,11 @@ Uses a minimal OpenTelemetry Collector (contrib image) with file exporters. Test
 | UTP-OTEL-01 §3.0 | `LogLevel` tests | 8 | 8 | Complete |
 | UTP-OTEL-01 §3.0.1 | Console `init` tests | 2 | 2 | Complete |
 | UTP-OTEL-01 §3.0.2 | Layer filter tests | 2 | 2 | Complete |
-| UTP-OTEL-01 §3.0.3 | `init` error and `Signal` tests | 3 | 3 | Complete |
+| UTP-OTEL-01 §3.0.3 | `init` error and `Signal` tests | 6 | 6 | Complete |
 | UTP-OTEL-01 §3.0.4 | Logged endpoint tests | 3 | 3 | Complete |
+| UTP-OTEL-01 §3.0.5 | OTLP TLS tests | 7 | 7 | Complete |
 | OTEL-01..03 | OTLP export integration (traces, metrics, logs) | 3 | 3 | Complete (`test_otel_export.sh`) |
-| | **Total** | **49** | **49** | **100%** |
+| | **Total** | **59** | **59** | **100%** |
 
 ## 4. Line Coverage
 
@@ -140,8 +168,8 @@ lcov --summary lcov.info
 ```
 
 ```
-  lines......: 87.6% (799 of 912 lines)
-  functions..: 91.7% (121 of 132 functions)
+  lines......: 96.7% (977 of 1010 lines)
+  functions..: 97.3% (145 of 149 functions)
 ```
 
 Per-file breakdown, with `--all-features` except `console.rs`, which compiles only without `otlp` (`--no-default-features`). The figures count the inline test modules' lines too:
@@ -149,11 +177,12 @@ Per-file breakdown, with `--all-features` except `console.rs`, which compiles on
 | File | Lines | Functions | Notes |
 | :--- | :--- | :--- | :--- |
 | `metrics_otel.rs` | 97.17% (653/672) | 98.86% (87/88) | 8 uncovered lines outside the test module (see below); the other 11 are tests' failure `panic!` arms |
-| `lib.rs` | 89.13% (41/46) | 92.86% (13/14) | `LogLevel::env_filter`, which only a successful `init` calls under `otlp`; 100.00% (32/32) without `otlp` |
-| `otlp.rs` | 54.12% (105/194) | 70.00% (21/30) | `init`'s success path and the guard (see below) |
+| `lib.rs` | 100.00% (46/46) | 100.00% (14/14) | Also 100.00% (33/33) without `otlp` |
+| `otlp.rs` | 94.50% (189/200) | 96.67% (29/30) | `endpoint_configured`'s per-signal checks, the logs exporter's configuration error, and `report`'s warning for a failed shutdown |
+| `tls.rs` | 96.74% (89/92) | 88.24% (15/17) | An `OTEL_EXPORTER_OTLP_*INSECURE` value, and a malformed PEM certificate |
 | `console.rs` | 91.67% (11/12) | 50.00% (1/2) | The no-op `force_flush` |
 
-The provider initialisation in `otlp.rs` is not unit-testable in isolation — it sets global state and requires an OTLP endpoint — and is verified by the OTEL export integration test (`tests/test_otel_export.sh`). `console.rs` sets global state too, so each of its tests is the only one in its binary. `LogLevel`, in `lib.rs`, is unit-tested by `tests/log_level.rs`.
+The provider initialisation in `otlp.rs` is not unit-testable in isolation — it sets global state and requires an OTLP endpoint — and is verified by the OTEL export integration test (`tests/test_otel_export.sh`). The two TLS handshake tests run it against a loopback listener, from `init` to the guard's drop, which is where the `otlp.rs` figures come from. `console.rs` sets global state too, so each of its tests is the only one in its binary. `LogLevel`, in `lib.rs`, is unit-tested by `tests/log_level.rs`.
 
 ### Uncovered Lines
 
@@ -172,8 +201,8 @@ The 8 uncovered lines outside the test module of `metrics_otel.rs`:
 | :--- | :--- | :--- | :--- |
 | Counter/histogram | No readable state for assertions | Low | OTEL SDK owns aggregation; verified via no-panic + registration cache presence |
 
-Note: `otlp.rs`'s success path is not unit-tested but is fully covered by the OTEL export integration test ([`COMP-OTEL-01`](component_test_plan.md)). This is by design — it requires an OTLP endpoint and sets global state. Its error path, which installs nothing, is tested by `tests/init_error.rs` and `tests/init_error_metrics.rs`.
+Note: `otlp.rs`'s success path is not unit-tested but is fully covered by the OTEL export integration test ([`COMP-OTEL-01`](component_test_plan.md)). This is by design — it requires an OTLP endpoint and sets global state. Its error path, which installs nothing, is tested by `tests/init_error.rs` and `tests/init_error_metrics.rs`, and its success path with an `https` endpoint by the two TLS handshake tests, one binary each.
 
 ## 6. Conclusion
 
-28 unit tests verify the `metrics_otel.rs` recorder bridge across all three instrument types at three levels: direct trait calls, `Recorder` API, and `metrics::*!()` macros, with the values, attributes, units and descriptions read back through an in-memory exporter. The gauge state tracking (AtomicU64 CAS loop) has 7 dedicated unit tests plus 5 macro-level tests. The `otlp.rs` initialisation and OTLP export path is verified by the OTEL export integration test (`tests/test_otel_export.sh`), which confirms traces (spans), metrics (counters, gauges, histograms), and structured logs reach an OTLP collector. This integration test covers all server binaries — bpa-server, tcpclv4-server, and tvr all use the same `hardy_otel::init()` call.
+28 unit tests verify the `metrics_otel.rs` recorder bridge across all three instrument types at three levels: direct trait calls, `Recorder` API, and `metrics::*!()` macros, with the values, attributes, units and descriptions read back through an in-memory exporter. The gauge state tracking (AtomicU64 CAS loop) has 7 dedicated unit tests plus 5 macro-level tests. The `otlp.rs` initialisation and OTLP export path is verified by the OTEL export integration test (`tests/test_otel_export.sh`), which confirms traces (spans), metrics (counters, gauges, histograms), and structured logs reach an OTLP collector. This integration test covers all server binaries — bpa-server, tcpclv4-server, and tvr all use the same `hardy_otel::init()` call. TLS to an `https` endpoint is verified by a handshake with a loopback listener for each source of trust anchors, and the choice of endpoints that get TLS by unit tests and `init` error tests.
