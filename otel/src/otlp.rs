@@ -144,7 +144,7 @@ pub fn init(pkg_name: &'static str, pkg_ver: &'static str, level: LogLevel) -> O
     let log_layer = OpenTelemetryTracingBridge::new(&logger_provider)
         .with_filter(bridge_filter(level.env_filter()));
     let console_layer = fmt::layer().with_filter(console_filter(level.env_filter()));
-    let trace_layer = OpenTelemetryLayer::new(tracer_provider.tracer("tracing-otel-subscriber"))
+    let trace_layer = OpenTelemetryLayer::new(tracer_provider.tracer(pkg_name))
         .with_filter(bridge_filter(level.env_filter()));
 
     registry()
