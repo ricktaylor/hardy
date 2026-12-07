@@ -226,12 +226,50 @@ fn routes<'a>(default_priority: u32) -> impl Parser<'a, &'a str, Vec<StaticRoute
 /// The characters of the source line shown either side of the caret.
 const CONTEXT_CHARS: usize = 60;
 
+/// The most characters of a message a diagnostic shows: a message can quote
+/// its token, and a token can be any length.
+const MESSAGE_CHARS: usize = 200;
+
 /// Returns `true` if `c` is a character `text::newline()` ends a line on.
 fn is_line_terminator(c: char) -> bool {
     matches!(
         c,
         '\n' | '\r' | '\x0B' | '\x0C' | '\u{85}' | '\u{2028}' | '\u{2029}'
     )
+}
+
+/// Returns `true` if a diagnostic shows `c` escaped: printed as itself, a
+/// control character or line terminator would break the diagnostic's lines.
+fn is_escaped(c: char) -> bool {
+    c.is_control() || is_line_terminator(c)
+}
+
+/// Returns `chars` with each character `is_escaped` selects escaped.
+fn escaped(chars: impl Iterator<Item = char>) -> String {
+    let mut text = String::new();
+    for c in chars {
+        if is_escaped(c) {
+            text.extend(c.escape_debug());
+        } else {
+            text.push(c);
+        }
+    }
+    text
+}
+
+/// Returns part of a source line as a diagnostic shows it, escaped.
+///
+/// A tab is a space, so the caret stays under its character.
+fn shown(chars: impl Iterator<Item = char>) -> String {
+    escaped(chars.map(|c| if c == '\t' { ' ' } else { c }))
+}
+
+/// Returns `message` cut to `MESSAGE_CHARS`, with `...` after a cut.
+fn cut_message(message: String) -> String {
+    match message.char_indices().nth(MESSAGE_CHARS) {
+        Some((end, _)) => format!("{}...", &message[..end]),
+        None => message,
+    }
 }
 
 /// Returns the byte offset each line of `input` starts at, splitting on the
@@ -267,12 +305,13 @@ fn format_error(input: &str, starts: &[usize], error: &Rich<'_, char, Span>) -> 
 
     let before: Vec<char> = source_line[..column].chars().collect();
     let skip = before.len().saturating_sub(CONTEXT_CHARS);
-    let shown_before: String = before[skip..].iter().collect();
-    let shown_after: String = source_line[column..].chars().take(CONTEXT_CHARS).collect();
+    let shown_before = shown(before[skip..].iter().copied());
+    let shown_after = shown(source_line[column..].chars().take(CONTEXT_CHARS));
     let lead = if skip > 0 { "..." } else { "" };
-    let caret = " ".repeat(lead.len() + before.len() - skip);
+    let caret = " ".repeat(lead.len() + shown_before.chars().count());
 
-    format!("line {line}: {error}\n  {lead}{shown_before}{shown_after}\n  {caret}^")
+    let message = cut_message(escaped(error.to_string().chars()));
+    format!("line {line}: {message}\n  {lead}{shown_before}{shown_after}\n  {caret}^")
 }
 
 #[derive(Debug, Error)]
@@ -617,6 +656,70 @@ mod test {
         let diagnostics = diagnostics("notapattern via ipn:0.1.0");
         assert_eq!(diagnostics[0].matches('^').count(), 1, "{}", diagnostics[0]);
         assert_eq!(diagnostics[0].lines().count(), 3, "{}", diagnostics[0]);
+    }
+
+    #[test]
+    fn a_message_is_cut_after_200_characters() {
+        assert_eq!(cut_message("x".repeat(200)), "x".repeat(200));
+        assert_eq!(
+            cut_message("x".repeat(201)),
+            format!("{}...", "x".repeat(200))
+        );
+        assert_eq!(
+            cut_message("é".repeat(201)),
+            format!("{}...", "é".repeat(200))
+        );
+    }
+
+    // The EID parser's message quotes the token whole.
+    #[test]
+    fn a_long_token_is_not_repeated_whole() {
+        let input = format!("ipn:{} via ipn:0.1.0", "x".repeat(5_000));
+        let diagnostics = diagnostics(&input);
+        let first = diagnostics[0].lines().next().unwrap();
+        assert_eq!(first.chars().count(), "line 1: ".len() + 200 + 3, "{first}");
+        assert!(first.ends_with("xxx..."), "{first}");
+    }
+
+    #[test]
+    fn a_line_terminator_in_a_message_is_escaped() {
+        assert_eq!(
+            diagnostics("ipn:1.*.* via\nipn:2.*.* drop"),
+            [concat!(
+                "line 1: found '\\n' expected something else, or inline whitespace\n",
+                "  ipn:1.*.* via\n",
+                "               ^",
+            )]
+        );
+    }
+
+    // The EID parser's message quotes the token, ESC included.
+    #[test]
+    fn a_control_character_is_shown_escaped() {
+        let diagnostics = diagnostics("ipn:*.*.* via ipn:0.1.0\u{1b} priority 99999999999");
+        assert_eq!(
+            diagnostics[0],
+            concat!(
+                "line 1: invalid next-hop EID: Parse error: ipn:0.1.0\\u{1b}\n",
+                "  ipn:*.*.* via ipn:0.1.0\\u{1b} priority 99999999999\n",
+                "                ^",
+            )
+        );
+        let lines: Vec<_> = diagnostics[1].lines().collect();
+        let caret = lines[2].chars().count() - 1;
+        assert_eq!(lines[1].chars().nth(caret), Some('9'), "{}", diagnostics[1]);
+    }
+
+    #[test]
+    fn a_tab_is_shown_as_a_space() {
+        assert_eq!(
+            diagnostics("ipn:*.*.*\tvia ipn:0.1.0\tpriority 99999999999"),
+            [concat!(
+                "line 1: invalid priority: number too large to fit in target type\n",
+                "  ipn:*.*.* via ipn:0.1.0 priority 99999999999\n",
+                "                                   ^",
+            )]
+        );
     }
 
     // A word that starts with `drop` is reported where it starts, not as
