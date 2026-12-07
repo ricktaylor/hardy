@@ -312,6 +312,51 @@ impl cla::Cla for IngressCla {
     }
 }
 
+// The replacement peer's CLA: reports each bundle it is offered.
+struct CapturingCla {
+    sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
+    forwarded_tx: flume::Sender<Id>,
+}
+
+impl CapturingCla {
+    fn new() -> (Arc<Self>, flume::Receiver<Id>) {
+        let (forwarded_tx, forwarded_rx) = flume::unbounded();
+        (
+            Arc::new(Self {
+                sink: hardy_async::sync::spin::Once::new(),
+                forwarded_tx,
+            }),
+            forwarded_rx,
+        )
+    }
+}
+
+#[async_trait]
+impl cla::Cla for CapturingCla {
+    async fn on_register(
+        &self,
+        sink: Box<dyn cla::Sink>,
+        _node_ids: &[NodeId],
+        _max_bundle_size: Option<NonZeroU64>,
+    ) {
+        self.sink.call_once(|| sink);
+    }
+
+    async fn on_unregister(&self) {}
+
+    async fn forward(
+        &self,
+        _lane: Option<u32>,
+        _cla_addr: &cla::ClaAddress,
+        bundle_id: &Id,
+        _total_len: u64,
+        _stream: &mut dyn Receiver<Segment>,
+    ) -> cla::Result<cla::ForwardBundleResult> {
+        let _ = self.forwarded_tx.send(bundle_id.clone());
+        Ok(cla::ForwardBundleResult::Sent)
+    }
+}
+
 // ---------------------------------------------------------------------------
 
 /// Event-driven wait; the timeout only bounds a regression.
@@ -330,10 +375,10 @@ fn build_bundle(source: &str, destination: &str) -> (Id, Bytes) {
     (bundle.primary.id, Bytes::from(data))
 }
 
-/// A forward that raced `unregister_cla` — its RIB snapshot taken before
-/// the withdrawal, its queue entry committed after the peer sweep ran —
-/// must not strand the bundle in `ForwardPending` on the dead peer: it
-/// ends in `Waiting`, recoverable by the next route event.
+// A forward that raced `unregister_cla` — its RIB snapshot taken before
+// the withdrawal, its queue entry committed after the peer sweep ran —
+// must not strand the bundle in `ForwardPending` on the dead peer: the
+// next route event recovers it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn racing_forward_is_not_stranded_by_unregister() {
     let node_ids = NodeIds::try_from(
@@ -475,32 +520,41 @@ async fn racing_forward_is_not_stranded_by_unregister() {
     gates.ack_release_tx.send(()).unwrap();
     unregister.await.unwrap();
 
-    // Release the stalled transfer and drain everything: shutdown joins
-    // the pools, so every park below has committed by the time it returns.
     forward_release_tx.send(()).unwrap();
     a_dispatch.await.unwrap();
     b_dispatch.await.unwrap();
     c_dispatch.await.unwrap();
-    bpa.shutdown().await;
 
-    let b = metadata_store
-        .get(&b_id)
-        .await
+    // A replacement peer for the same node is the next route event: it is
+    // offered both the racing bundle and the one the sweep reset. A bundle
+    // stranded in ForwardPending on the dead peer is never offered again.
+    let (replacement, forwarded_rx) = CapturingCla::new();
+    bpa.register_cla(
+        "replacement".to_string(),
+        replacement.clone(),
+        None,
+        cla::ClaInit::default(),
+    )
+    .await
+    .unwrap();
+    replacement
+        .sink
+        .get()
         .unwrap()
-        .expect("racing bundle lost");
-    assert_eq!(
-        b.status,
-        BundleStatus::Waiting,
-        "a forward racing unregister must end recoverable in Waiting, not stranded on the dead peer"
-    );
-    let c = metadata_store
-        .get(&c_id)
+        .add_peer(
+            cla::ClaAddress::Private("replacement".as_bytes().into()),
+            &[NodeId::Ipn(IpnNodeId {
+                allocator_id: 0,
+                node_number: 3,
+            })],
+        )
         .await
-        .unwrap()
-        .expect("queued bundle lost");
-    assert_eq!(
-        c.status,
-        BundleStatus::Waiting,
-        "a bundle queued before unregister is swept to Waiting"
-    );
+        .unwrap();
+    let mut awaited_ids = vec![b_id, c_id];
+    while !awaited_ids.is_empty() {
+        let id = recv(&forwarded_rx, "the replacement peer to be offered B and C").await;
+        awaited_ids.retain(|awaited| *awaited != id);
+    }
+
+    bpa.shutdown().await;
 }
