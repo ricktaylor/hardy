@@ -32,8 +32,8 @@ tracing = { version = "0.1", default-features = false }
 spin = "0.12"
 futures = { version = "0.3", default-features = false, features = ["alloc", "async-await"], optional = true }
 trace-err = "1"
-notify = { version = "8", optional = true, default-features = false, features = ["macos_kqueue"] }
-notify-debouncer-full = { version = "0.7", optional = true }
+notify = { version = "9", optional = true, default-features = false, features = ["macos_kqueue"] }
+notify-debouncer-full = { version = "0.8", optional = true }
 flume = { version = "0.12", optional = true }
 
 # Future runtime support

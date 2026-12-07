@@ -20,8 +20,7 @@ RUN apt-get update && \
 ENV PROTOC=/usr/local/bin/protoc
 
 # OSS-Fuzz convention: project sources live under $SRC/<project>, the build
-# script at $SRC/build.sh. Copying the whole tree brings patches/ along, which
-# the workspace's [patch.crates-io] = patches/sqlx-sqlite needs to resolve.
+# script at $SRC/build.sh.
 COPY . $SRC/hardy
 WORKDIR $SRC/hardy
 COPY .clusterfuzzlite/build.sh $SRC/

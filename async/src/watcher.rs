@@ -58,17 +58,16 @@ where
         }
     };
 
-    let debounce_timeout = Duration::from_secs(1);
+    let debounce_config =
+        notify_debouncer_full::Config::default().with_timeout(Duration::from_secs(1));
 
     match mode {
         WatchMode::Native => {
             let mut debouncer =
                 new_debouncer_opt::<_, notify::RecommendedWatcher, RecommendedCache>(
-                    debounce_timeout,
-                    None,
+                    debounce_config,
                     callback,
                     RecommendedCache::new(),
-                    notify::Config::default(),
                 )
                 .trace_expect("Failed to create file watcher");
 
@@ -81,11 +80,9 @@ where
         WatchMode::Poll => {
             let poll_config = notify::Config::default().with_poll_interval(Duration::from_secs(2));
             let mut debouncer = new_debouncer_opt::<_, PollWatcher, RecommendedCache>(
-                debounce_timeout,
-                None,
+                debounce_config.with_notify_config(poll_config),
                 callback,
                 RecommendedCache::new(),
-                poll_config,
             )
             .trace_expect("Failed to create file watcher");
 
