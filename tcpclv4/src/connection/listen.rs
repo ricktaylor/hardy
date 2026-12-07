@@ -3,18 +3,12 @@ use core::{
     num::NonZeroU32,
     time::Duration,
 };
-use std::{
-    io,
-    net::{SocketAddr, TcpListener as StdTcpListener},
-    pin::Pin,
-    sync::Arc,
-    task::{Context, Poll},
-};
+use std::{net::TcpListener as StdTcpListener, sync::Arc};
 
 use hardy_async::TaskPool;
-// Aliased beside tokio's `TcpListener`, which the service wraps.
-use tokio::net::{TcpListener, TcpStream};
-use tower::{Service, ServiceBuilder, ServiceExt as _};
+// Aliased beside tokio's `TcpListener`, which the service accepts from.
+use tokio::{net::TcpListener, sync::Semaphore};
+use tower::{Service as _, ServiceBuilder, ServiceExt as _, service_fn};
 use trace_err::*;
 #[cfg(feature = "instrument")]
 use tracing::instrument;
@@ -22,39 +16,9 @@ use tracing::{debug, error, info, warn};
 
 use crate::connection::context::ConnectionContext;
 
-struct ListenerService {
-    listener: TcpListener,
-    ready: Option<(TcpStream, SocketAddr)>,
-}
-
-impl ListenerService {
-    fn new(listener: TcpListener) -> Self {
-        Self {
-            listener,
-            ready: None,
-        }
-    }
-}
-
-impl Service<()> for ListenerService {
-    type Response = (TcpStream, SocketAddr);
-    type Error = io::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.listener.poll_accept(cx).map_ok(|(s, a)| {
-            self.ready = Some((s, a));
-        })
-    }
-
-    fn call(&mut self, _: ()) -> Self::Future {
-        let (s, a) = self.ready.take().trace_expect("poll_ready not called");
-        Box::pin(async move { Ok((s, a)) })
-    }
-}
-
 pub struct Listener {
     pub connection_rate_limit: NonZeroU32,
+    pub session_permits: Arc<Semaphore>,
     pub context: ConnectionContext,
 }
 
@@ -70,50 +34,61 @@ impl Debug for Listener {
 impl Listener {
     // The socket arrives already bound (and non-blocking) from the
     // builder; this task registers it with the runtime and accepts.
-    #[cfg_attr(feature = "instrument", instrument(skip(tasks, listener)))]
-    pub async fn listen(self, tasks: Arc<TaskPool>, listener: StdTcpListener) {
-        let Ok(listener) = TcpListener::from_std(listener)
+    #[cfg_attr(feature = "instrument", instrument(skip(tasks, socket)))]
+    pub async fn listen(self, tasks: Arc<TaskPool>, socket: StdTcpListener) {
+        let Ok(socket) = TcpListener::from_std(socket)
             .inspect_err(|e| error!("Failed to register the TCP listener with the runtime: {e:?}"))
         else {
             return;
         };
 
-        match listener.local_addr() {
+        match socket.local_addr() {
             Ok(address) => info!("TCP server listening on {address}"),
             Err(_) => info!("TCP server listening"),
         }
 
-        let mut svc = ServiceBuilder::new()
+        let socket = Arc::new(socket);
+        let mut accept = ServiceBuilder::new()
             .rate_limit(
                 u64::from(self.connection_rate_limit.get()),
                 Duration::from_secs(1),
             )
-            .service(ListenerService::new(listener));
+            .service(service_fn(move |()| {
+                let socket = socket.clone();
+                async move { socket.accept().await }
+            }));
 
+        let cancel_token = tasks.cancel_token();
         loop {
-            tokio::select! {
-                r = svc.ready() => match r {
-                    Ok(_) => {
-                        match svc.call(()).await {
-                            Ok((stream,remote_addr)) => {
-                                debug!(%remote_addr, "New TCP connection");
-                                // Spawn immediately to prevent head-of-line blocking
-                                let context = self.context.clone();
-                                hardy_async::spawn!(tasks, "passive_session_task", async move {
-                                    context.new_contact(stream, remote_addr).await
-                                });
-                            }
-                            Err(e) => warn!("Failed to accept connection: {e}")
-                        }
-                    }
-                    Err(e) => {
-                        warn!("Listener closed: {e}");
-                        break;
-                    }
-                },
-                _ = tasks.cancel_token().cancelled() => {
-                    break;
+            // Held until the session ends. At the limit nothing is accepted,
+            // so further peers wait in the kernel's backlog instead of each
+            // holding a task, a socket and a reassembly buffer.
+            let permit = tokio::select! {
+                permit = self.session_permits.clone().acquire_owned() => {
+                    permit.trace_expect("Session permit semaphore closed")
                 }
+                _ = cancel_token.cancelled() => break,
+            };
+
+            let accepted = tokio::select! {
+                r = async { accept.ready().await?.call(()).await } => r,
+                _ = cancel_token.cancelled() => break,
+            };
+
+            match accepted {
+                Ok((stream, remote_addr)) => {
+                    debug!(%remote_addr, "New TCP connection");
+                    // Spawned at once, so one slow contact does not block the
+                    // accept loop.
+                    let context = self.context.clone();
+                    hardy_async::spawn!(tasks, "passive_session_task", async move {
+                        let _permit = permit;
+                        context.new_contact(stream, remote_addr).await
+                    });
+                }
+                // EMFILE, ENFILE and ECONNABORTED are per-connection: the
+                // listening socket remains usable, so the next accept is tried.
+                Err(e) => warn!("Failed to accept connection: {e}"),
             }
         }
     }

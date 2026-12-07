@@ -60,7 +60,7 @@ Each `ConnectionPool` maintains separate sets of idle and active connections. Wh
 3. Otherwise, queue to a random active connection
 4. If establishing a new connection fails while sessions remain open, queue to a busy session anyway — a peer with asymmetric reachability (RFC 9174 Section 3.3) can hold a session open without being able to accept another
 
-This balances connection reuse against parallelism. The `max_idle_connections` configuration (default: 6) is a soft cap on a pool's sessions, active plus idle: a busy pool under it dials, and a session that finishes a transfer over it is closed rather than returned to the idle set. Concurrent forwards may each signal a dial before the first new session registers, briefly overshooting the bound; excess connections are shed after use when they fail the idle-return check.
+This balances connection reuse against parallelism. The `max_idle_sessions` configuration (default: 6) is a soft cap on a pool's sessions, active plus idle: a busy pool under it dials, and a session that finishes a transfer over it is closed rather than returned to the idle set. Concurrent forwards may each signal a dial before the first new session registers, briefly overshooting the bound; excess connections are shed after use when they fail the idle-return check.
 
 ### Peer identity
 
@@ -74,7 +74,7 @@ This balances connection reuse against parallelism. The `max_idle_connections` c
 
 **An inbound pool is never dialled.** An inbound pool's address is the peer's source address, normally an ephemeral port that accepts no connections. A pool records whether its address can be dialled: it can once a session this entity dialled has joined it. A busy inbound pool queues on one of its sessions (step 3 of the pooling strategy) rather than waiting out a dial against an address that accepts nothing, and a forward whose pool has gone redials only an address a dialled session has reached, so the registry's dial-lock map holds dialled addresses only.
 
-**A dialled pool is preferred to an inbound one.** An inbound pool cannot grow, since its address is never dialled, so it carries one transfer at a time, while a dialled pool grows to `max_idle_connections` sessions. Were every pool advertised, two nodes that dial each other would each hold one dialled and one inbound adjacency for the other in one ECMP group, and since the BPA hashes all of a flow's bundles to one member with a per-process seed, every restart would re-draw whether the traffic ran at the single inbound session's rate or the dialled pool's (measured on a 4-core bench: 95 MB/s against 215 MB/s). The registry therefore decides which of a node's pools the BPA sees, per node, under the membership lock:
+**A dialled pool is preferred to an inbound one.** An inbound pool cannot grow, since its address is never dialled, so it carries one transfer at a time, while a dialled pool grows to `max_idle_sessions` sessions. Were every pool advertised, two nodes that dial each other would each hold one dialled and one inbound adjacency for the other in one ECMP group, and since the BPA hashes all of a flow's bundles to one member with a per-process seed, every restart would re-draw whether the traffic ran at the single inbound session's rate or the dialled pool's (measured on a 4-core bench: 95 MB/s against 215 MB/s). The registry therefore decides which of a node's pools the BPA sees, per node, under the membership lock:
 
 - An inbound pool for node N withholds its adjacency while a dialled pool holds one for N.
 - A dialled pool that registers N adds its adjacency, then withdraws any advertised inbound pool for N. The BPA sweeps bundles queued for the withdrawn adjacency back to Waiting and routes them again; an outcome reported for a transfer the withdrawn pool already carried is dropped, and a bundle the peer received anyway is absorbed by its duplicate detection.
@@ -97,10 +97,15 @@ The TCP listener wraps connection acceptance as a Tower `Service`, enabling midd
 ```rust
 tower::ServiceBuilder::new()
     .rate_limit(u64::from(connection_rate_limit.get()), Duration::from_secs(1))
-    .service(ListenerService::new(listener))
+    .service(service_fn(move |()| {
+        let listener = listener.clone();
+        async move { listener.accept().await }
+    }))
 ```
 
-This limits the rate at which connections are accepted (`connection_rate_limit`, default 64 per second) without modifying the core acceptance logic. Future security layers (IP blocking, authentication gates) can be composed as additional middleware.
+This limits the rate at which connections are accepted (`connection_rate_limit`, default 64 per second) without modifying the core acceptance logic. Future security layers (IP blocking, authentication gates) can be composed as additional middleware. An accept error (`EMFILE`, `ECONNABORTED`) is per connection and leaves the listener running.
+
+Accepted sessions are also capped in number (`max_sessions`, default 256): the listener takes a semaphore permit before each accept and the permit lives as long as the session task, so at the limit further peers wait in the kernel's backlog instead of each holding a task, a socket and a reassembly buffer.
 
 ### TLS Integration
 
@@ -203,13 +208,14 @@ Peers may refuse transfers (XFER_REFUSE) for reasons including: already received
 | `listen(SocketAddr)` / `listen_default()` | no listeners | Adds a passive listening element, zero or more per RFC 9174 Section 2.1, bound eagerly by `build()`; `listen_default()` is the IANA-registered `[::]:4556` (Section 8.1) |
 | `segment_mru(NonZeroU64)` | 16384 | Maximum segment payload size to receive, advertised in SESS_INIT; an inbound XFER_SEGMENT declaring more is rejected as it is decoded and ends the session, as is a SESS_INIT or START segment whose extension list is declared longer |
 | `transfer_mru(NonZeroU64)` | 1 GiB | Maximum total bundle size to receive (assembled in memory) |
-| `max_idle_connections(usize)` | 6 | Soft cap on a pool's sessions, active plus idle, per remote socket address: a busy dialable pool under it dials another session; 0 closes every session after one transfer and dials without limit |
+| `max_idle_sessions(usize)` | 6 | Soft cap on a pool's sessions, active plus idle, per remote socket address: a busy dialable pool under it dials another session; 0 closes every session after one transfer and dials without limit |
+| `max_sessions(NonZeroUsize)` | 256 | Hard cap on the sessions held at once across every listener; at the limit a listener stops accepting and further peers wait in the kernel backlog |
 | `connection_rate_limit(NonZeroU32)` | 64 | Maximum incoming connections per second |
 | `contact_timeout(ContactTimeout)` | 15 s | Wait for the contact header; the type bounds it to 1..=60 seconds (Section 4.2) |
 | `keepalive_interval(KeepaliveInterval)` / `no_keepalive()` | 60 s | Keepalive proposal; disabled is the wire zero (Section 4.7) |
 | `tls(TlsBuilder)` | plaintext | TLS inputs from `tls::Tls::builder()`, loaded by `build()`; `required(true)` on the TLS builder refuses sessions that do not negotiate TLS |
 
-The keepalive SHOULD range of 30 to 600 seconds (Section 5.1.1) is advisory, so out-of-range intervals are accepted with a warning at the setter.
+The keepalive SHOULD range of 30 to 600 seconds (Section 5.1.1) is advisory, so out-of-range intervals are accepted, and `build()` warns once for the interval it builds with.
 
 ## Integration
 

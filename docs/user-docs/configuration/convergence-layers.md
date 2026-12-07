@@ -42,8 +42,9 @@ The schema is strict: an unknown key in a TCPCLv4 section (including its `tls` b
 | `listeners` | List of IP:port strings | `["[::]:4556"]` | The listening addresses, one entry per listener. Use `["[::]:4556"]` for all interfaces or `["127.0.0.1:4556"]` for localhost only; absent defaults to the IANA-registered `[::]:4556`, and an empty list (`[]`) disables listening for a dial-only node. |
 | `segment-mru` | Positive integer (bytes) | `16384` | Maximum Receive Unit for a single TCP segment payload. Increase to `65536` for high-bandwidth links. Zero is a startup error. |
 | `transfer-mru` | Positive integer (bytes) | `1073741824` (1 GiB) | Maximum bundle size that can be received. Zero is a startup error. |
-| `max-idle-connections` | Non-negative integer | `6` | Soft cap on the sessions pooled per peer socket address (IP address and port), active plus idle. A busy pool below it dials another session, but only to an address this node has dialled; a session that finishes a transfer above it is closed. `0` closes every session after one transfer and dials without limit. |
+| `max-idle-sessions` | Non-negative integer | `6` | Soft cap on the sessions pooled per peer socket address (IP address and port), active plus idle. A busy pool below it dials another session, but only to an address this node has dialled; a session that finishes a transfer above it is closed. `0` closes every session after one transfer and dials without limit. |
 | `max-outstanding-transfers` | Positive integer | `16` | Maximum transfers accepted but not yet resolved with an outcome, per peer. Bounds the bundles held in memory by in-flight and queued transfers to each peer; when reached, further forwards to that peer are held unanswered, which is the flow control back to the BPA. Zero is a configuration error. |
+| `max-sessions` | Positive integer | `256` | Hard cap on the sessions this node holds at once, across every listener. At the limit a listener stops accepting, so further peers wait in the kernel backlog rather than each holding a task, a socket and a reassembly buffer. Zero is a startup error. |
 | `connection-rate-limit` | Positive integer (per second) | `64` | Maximum incoming connections accepted per second; the listener delays accepts beyond this rate. Zero is a startup error. |
 
 ### Session Parameters
@@ -57,7 +58,7 @@ The schema is strict: an unknown key in a TCPCLv4 section (including its `tls` b
 
 A TCPCLv4 entity forwards to a peer node over the sessions it dialled whenever it holds one. A session the peer opened then carries no outbound bundles, although it still delivers everything the peer sends. This is expected, not a fault: the BPA is shown only the dialled sessions for that node, and the peer's session takes over if the dialled ones go.
 
-Throughput can differ by direction. A pool of sessions this node dialled grows to `max-idle-connections`, while a session the peer opened carries one transfer at a time. A node that cannot dial its peer, through configuration or a firewall, sends to it only over the peer's sessions, so it sends more slowly than a peer that dials.
+Throughput can differ by direction. A pool of sessions this node dialled grows to `max-idle-sessions`, while a session the peer opened carries one transfer at a time. A node that cannot dial its peer, through configuration or a firewall, sends to it only over the peer's sessions, so it sends more slowly than a peer that dials.
 
 The TCPCLv4 CLA embedded in `bpa-server` never dials, so it sends only over the sessions its peers open. The standalone `tcpclv4-server` redials each of its `peers` whenever no session to it remains, at most once every 5 seconds, with no backoff.
 

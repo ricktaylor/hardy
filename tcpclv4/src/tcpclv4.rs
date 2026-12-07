@@ -17,6 +17,7 @@ use hardy_bpa::{
     stream::{Receiver, buffer_stream},
 };
 use hardy_bpv7::{bundle::Id, eid::NodeId};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use trace_err::*;
 #[cfg(feature = "instrument")]
@@ -60,8 +61,11 @@ pub struct Tcpclv4 {
     connection_rate_limit: NonZeroU32,
     segment_mru: NonZeroU64,
     transfer_mru: NonZeroU64,
-    max_idle_connections: usize,
+    max_idle_sessions: usize,
     max_outstanding_transfers: NonZeroUsize,
+    max_sessions: NonZeroUsize,
+    /// Permits for the sessions accepted at once, across every listener.
+    session_permits: Arc<Semaphore>,
     /// The listeners' bound addresses, read when the entity is built: the
     /// sockets themselves move to their accept tasks at registration.
     listen_addresses: Vec<SocketAddr>,
@@ -89,7 +93,8 @@ impl Tcpclv4 {
         connection_rate_limit: NonZeroU32,
         segment_mru: NonZeroU64,
         transfer_mru: NonZeroU64,
-        max_idle_connections: usize,
+        max_idle_sessions: usize,
+        max_sessions: NonZeroUsize,
         max_outstanding_transfers: NonZeroUsize,
         tls: Option<Arc<Tls>>,
     ) -> Self {
@@ -108,12 +113,14 @@ impl Tcpclv4 {
             connection_rate_limit,
             segment_mru,
             transfer_mru,
-            max_idle_connections,
+            max_idle_sessions,
             max_outstanding_transfers,
+            max_sessions,
+            session_permits: Arc::new(Semaphore::new(max_sessions.get())),
             listen_addresses,
             tls,
             registry: Arc::new(ConnectionRegistry::new(
-                max_idle_connections,
+                max_idle_sessions,
                 max_outstanding_transfers,
             )),
             session_cancel_token: CancellationToken::new(),
@@ -216,17 +223,18 @@ impl Tcpclv4 {
                 .lock()
                 .trace_expect("listener mutex poisoned"),
         );
-        for listener in listeners {
+        for socket in listeners {
             let context = self
                 .connection_context()
                 .trace_expect("start_listeners called before registration");
 
-            let acceptor = Listener {
+            let listener = Listener {
                 connection_rate_limit: self.connection_rate_limit,
+                session_permits: self.session_permits.clone(),
                 context,
             };
             self.tasks
-                .spawn(acceptor.listen(self.tasks.clone(), listener));
+                .spawn(listener.listen(self.tasks.clone(), socket));
         }
     }
 }
@@ -240,7 +248,8 @@ impl Debug for Tcpclv4 {
             .field("listen_addresses", &self.listen_addresses)
             .field("segment_mru", &self.segment_mru)
             .field("transfer_mru", &self.transfer_mru)
-            .field("max_idle_connections", &self.max_idle_connections)
+            .field("max_idle_sessions", &self.max_idle_sessions)
+            .field("max_sessions", &self.max_sessions)
             .field("max_outstanding_transfers", &self.max_outstanding_transfers)
             .field("connection_rate_limit", &self.connection_rate_limit)
             .field("contact_timeout", &self.contact_timeout)

@@ -23,7 +23,8 @@ pub struct Tcpclv4Builder {
     listeners: Vec<SocketAddr>,
     segment_mru: NonZeroU64,
     transfer_mru: NonZeroU64,
-    max_idle_connections: usize,
+    max_idle_sessions: usize,
+    max_sessions: NonZeroUsize,
     max_outstanding_transfers: NonZeroUsize,
     connection_rate_limit: NonZeroU32,
     contact_timeout: ContactTimeout,
@@ -40,7 +41,8 @@ impl Tcpclv4Builder {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 4556);
     const DEFAULT_SEGMENT_MRU: NonZeroU64 = NonZeroU64::new(16384).unwrap();
     const DEFAULT_TRANSFER_MRU: NonZeroU64 = NonZeroU64::new(0x4000_0000).unwrap();
-    const DEFAULT_MAX_IDLE_CONNECTIONS: usize = 6;
+    const DEFAULT_MAX_IDLE_SESSIONS: usize = 6;
+    const DEFAULT_MAX_SESSIONS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
     const DEFAULT_MAX_OUTSTANDING_TRANSFERS: NonZeroUsize = NonZeroUsize::new(16).unwrap();
     const DEFAULT_CONNECTION_RATE_LIMIT: NonZeroU32 = NonZeroU32::new(64).unwrap();
     const DEFAULT_CONTACT_TIMEOUT: ContactTimeout = ContactTimeout::new(15).unwrap();
@@ -51,7 +53,8 @@ impl Tcpclv4Builder {
             listeners: Vec::new(),
             segment_mru: Self::DEFAULT_SEGMENT_MRU,
             transfer_mru: Self::DEFAULT_TRANSFER_MRU,
-            max_idle_connections: Self::DEFAULT_MAX_IDLE_CONNECTIONS,
+            max_idle_sessions: Self::DEFAULT_MAX_IDLE_SESSIONS,
+            max_sessions: Self::DEFAULT_MAX_SESSIONS,
             max_outstanding_transfers: Self::DEFAULT_MAX_OUTSTANDING_TRANSFERS,
             connection_rate_limit: Self::DEFAULT_CONNECTION_RATE_LIMIT,
             contact_timeout: Self::DEFAULT_CONTACT_TIMEOUT,
@@ -92,8 +95,16 @@ impl Tcpclv4Builder {
     /// Soft cap on the sessions pooled per remote address, active plus idle; zero closes every session after one transfer and dials without limit.
     ///
     /// A busy pool under the cap dials another session, if its address was reached by dialling; a session that finishes a transfer over the cap is closed rather than kept idle. Default: 6.
-    pub fn max_idle_connections(mut self, limit: usize) -> Self {
-        self.max_idle_connections = limit;
+    pub fn max_idle_sessions(mut self, limit: usize) -> Self {
+        self.max_idle_sessions = limit;
+        self
+    }
+
+    /// Sessions accepted from peers at once, across every listener.
+    ///
+    /// At the limit the listeners stop accepting, leaving further peers in the kernel's backlog, rather than holding a task, a socket and a reassembly buffer each. Dialled sessions are not counted: they are bounded by [`max_idle_sessions`](Self::max_idle_sessions). Default: 256.
+    pub fn max_sessions(mut self, limit: NonZeroUsize) -> Self {
+        self.max_sessions = limit;
         self
     }
 
@@ -123,17 +134,8 @@ impl Tcpclv4Builder {
 
     /// Keepalive interval proposed during session negotiation (RFC 9174 Section 5.1.1).
     ///
-    /// The negotiated value is the minimum of both peers' proposals. RFC 9174 recommends 30 to 600 seconds on shared networks, and values outside that range are accepted with a warning; zero ([`KeepaliveInterval::DISABLED`]) disables keepalives. Default: 60 seconds.
+    /// The negotiated value is the minimum of both peers' proposals. RFC 9174 recommends 30 to 600 seconds on shared networks, and [`build()`](Self::build) warns for a value outside that range; zero ([`KeepaliveInterval::DISABLED`]) disables keepalives. Default: 60 seconds.
     pub fn keepalive_interval(mut self, interval: KeepaliveInterval) -> Self {
-        if interval.is_disabled() {
-            debug!("Session keepalive disabled");
-        } else if interval.get() < 30 {
-            warn!(
-                "RFC9174 Section 5.1.1 specifies keepalive SHOULD be a minimum of 30 seconds for shared networks"
-            );
-        } else if interval.get() > 600 {
-            warn!("RFC9174 specifies keepalive SHOULD be a maximum of 600 seconds");
-        }
         self.keepalive_interval = interval;
         self
     }
@@ -158,6 +160,16 @@ impl Tcpclv4Builder {
     /// Returns an [`enum@Error`] when the TLS material fails to load, when a listener socket cannot be bound, or when listeners are combined with an identity-less required-TLS policy; a dial-only plaintext build cannot fail.
     pub fn build(self) -> Result<Tcpclv4> {
         otel_metrics::init();
+
+        if self.keepalive_interval.is_disabled() {
+            debug!("Session keepalive disabled");
+        } else if self.keepalive_interval.get() < 30 {
+            warn!(
+                "RFC9174 Section 5.1.1 specifies keepalive SHOULD be a minimum of 30 seconds for shared networks"
+            );
+        } else if self.keepalive_interval.get() > 600 {
+            warn!("RFC9174 specifies keepalive SHOULD be a maximum of 600 seconds");
+        }
 
         let tls = self.tls.map(TlsBuilder::build).transpose()?.map(Arc::new);
         if tls.is_none() {
@@ -195,7 +207,8 @@ impl Tcpclv4Builder {
             self.connection_rate_limit,
             self.segment_mru,
             self.transfer_mru,
-            self.max_idle_connections,
+            self.max_idle_sessions,
+            self.max_sessions,
             self.max_outstanding_transfers,
             tls,
         ))
@@ -215,9 +228,10 @@ mod tests {
         assert_eq!(builder.segment_mru, Tcpclv4Builder::DEFAULT_SEGMENT_MRU);
         assert_eq!(builder.transfer_mru, Tcpclv4Builder::DEFAULT_TRANSFER_MRU);
         assert_eq!(
-            builder.max_idle_connections,
-            Tcpclv4Builder::DEFAULT_MAX_IDLE_CONNECTIONS
+            builder.max_idle_sessions,
+            Tcpclv4Builder::DEFAULT_MAX_IDLE_SESSIONS
         );
+        assert_eq!(builder.max_sessions, Tcpclv4Builder::DEFAULT_MAX_SESSIONS);
         assert_eq!(
             builder.connection_rate_limit,
             Tcpclv4Builder::DEFAULT_CONNECTION_RATE_LIMIT
