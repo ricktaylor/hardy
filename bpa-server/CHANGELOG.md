@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 - `--upgrade-store` (`-u`) runs recovery too, as `--recover-store` does: an upgrade can remove records for recovery to rebuild from the bundle data, so an upgrade on its own would strand that data until the next recovery. Its help says the upgrade runs in place and cannot be undone, and `--recover-store`'s says it reconciles the metadata store with the bundle store, where it claimed to recover damaged records.
+- Configured CLAs, the echo service and static routes register through `BpaBuilder` as component factories. A duplicate CLA name, or an echo endpoint on a taken service id, is a startup error naming the entry instead of a panic.
 - Logging is set up by `hardy-otel` in every build: `log-level` is parsed by its `LogLevel`, and the console-only subscriber used without the `otel` feature is its `init`. Configuration files are unchanged. A refused `log-level` is reported as `invalid log level '<value>'` followed by the accepted values, and a serialized `log-level` is the lowercase name (`info` where it was `INFO`).
 - A malformed `OTEL_EXPORTER_OTLP_*` variable, such as an endpoint that is not a URI, is a startup error naming the setting instead of a panic.
 - With the `otel` feature, exported spans carry `hardy-bpa-server` as their instrumentation scope, as its metrics do, instead of `tracing-otel-subscriber`.
