@@ -329,7 +329,7 @@ impl ClaRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bpa::{Bpa, BpaRegistration};
+    use crate::{bpa::Bpa, registration::BpaRegistration};
     use hardy_async::sync::spin::Once;
 
     struct TestCla {

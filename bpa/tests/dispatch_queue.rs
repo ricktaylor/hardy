@@ -16,9 +16,10 @@ use std::{
 
 use hardy_bpa::{
     Bytes, async_trait,
-    bpa::{Bpa, BpaRegistration},
+    bpa::Bpa,
     bundle::{Bundle, BundleMetadata, BundleStatus},
     node_ids::NodeIds,
+    registration::BpaRegistration,
     services,
     storage::{self, MetadataMemStorage, MetadataStorage},
     stream::{Receiver, Segment, SendError, Sender},
@@ -239,10 +240,11 @@ impl services::Service for CountingHoldService {
         self.sink.call_once(|| sink);
     }
 
-    async fn on_unregister(&self) {}
+    async fn on_unregister(&self, _endpoint: &Eid) {}
 
     async fn on_deliver(
         &self,
+        _endpoint: &Eid,
         _bundle_id: &Id,
         _expiry: time::OffsetDateTime,
         _total_len: u64,

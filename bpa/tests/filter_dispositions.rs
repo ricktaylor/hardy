@@ -24,7 +24,7 @@ use std::{
 
 use hardy_bpa::{
     Bytes, async_trait,
-    bpa::{Bpa, BpaRegistration},
+    bpa::Bpa,
     builder::BpaBuilder,
     bundle::{Bundle, BundleMetadata, BundleStatus},
     cla,
@@ -33,6 +33,7 @@ use hardy_bpa::{
         pack::FilterPack, slots::MetadataDelta,
     },
     node_ids::NodeIds,
+    registration::BpaRegistration,
     services,
     storage::{
         BundleMemStorage, BundleStorage, MetadataMemStorage, MetadataStorage, RecoveryResponse,
@@ -306,10 +307,11 @@ impl services::Application for SendingApp {
         self.sink.call_once(|| sink);
     }
 
-    async fn on_unregister(&self) {}
+    async fn on_unregister(&self, _endpoint: &Eid) {}
 
     async fn on_deliver(
         &self,
+        _endpoint: &Eid,
         _bundle_id: &Id,
         _expiry: time::OffsetDateTime,
         _ack_requested: bool,
@@ -376,10 +378,11 @@ impl services::Service for CapturingService {
         self.sink.call_once(|| sink);
     }
 
-    async fn on_unregister(&self) {}
+    async fn on_unregister(&self, _endpoint: &Eid) {}
 
     async fn on_deliver(
         &self,
+        _endpoint: &Eid,
         _bundle_id: &Id,
         _expiry: time::OffsetDateTime,
         total_len: u64,

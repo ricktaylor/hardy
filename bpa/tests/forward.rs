@@ -14,8 +14,9 @@ use std::sync::{
 use hardy_bpa::keys::KeyProvider;
 use hardy_bpa::{
     Bytes, async_trait,
-    bpa::{Bpa, BpaRegistration},
+    bpa::Bpa,
     cla::{self, Cla, ClaInit},
+    registration::BpaRegistration,
     services,
     stream::{Receiver, Segment},
 };
@@ -199,10 +200,11 @@ impl services::Application for SendOnlyApp {
         self.sink.call_once(|| sink);
     }
 
-    async fn on_unregister(&self) {}
+    async fn on_unregister(&self, _endpoint: &Eid) {}
 
     async fn on_deliver(
         &self,
+        _endpoint: &Eid,
         _bundle_id: &hardy_bpv7::bundle::Id,
         _expiry: time::OffsetDateTime,
         _ack_requested: bool,

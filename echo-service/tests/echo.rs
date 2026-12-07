@@ -58,16 +58,15 @@ fn request(source: Eid, flags: Flags) -> Box<[u8]> {
 // Returns the bytes of every response the service sends for `data`.
 async fn deliver(data: &[u8]) -> Vec<Vec<u8>> {
     let service = EchoService::new();
+    let endpoint: Eid = ENDPOINT.parse().unwrap();
     let responses = Arc::new(Mutex::new(Vec::new()));
     service
-        .on_register(
-            &ENDPOINT.parse().unwrap(),
-            Box::new(RecordingSink(responses.clone())),
-        )
+        .on_register(&endpoint, Box::new(RecordingSink(responses.clone())))
         .await;
 
     service
         .on_deliver(
+            &endpoint,
             &Id::default(),
             OffsetDateTime::UNIX_EPOCH,
             data.len() as u64,
