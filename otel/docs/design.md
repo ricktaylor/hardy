@@ -41,7 +41,7 @@ All providers use OTLP export over gRPC (via tonic) to a collector at `localhost
 
 Rather than requiring applications to configure each provider separately, `init()` sets up all three signal types with sensible defaults. It returns an `OtelGuard` that the caller must keep alive; dropping the guard triggers provider shutdown with proper flushing.
 
-This trades flexibility for simplicity - most Hardy applications need identical telemetry configuration. The `level` parameter (a `LogLevel`) sets the default log level, which can be overridden at runtime via the `RUST_LOG` environment variable (e.g. `RUST_LOG=debug` or `RUST_LOG=hardy_bpa=trace`).
+This trades flexibility for simplicity - most Hardy applications need identical telemetry configuration. The `level` parameter (a `LogLevel`) sets the default level of logs and exported spans, which can be overridden at runtime via the `RUST_LOG` environment variable (e.g. `RUST_LOG=debug` or `RUST_LOG=hardy_bpa=trace`).
 
 ### tracing as the Instrumentation Framework
 
@@ -71,13 +71,13 @@ The OpenTelemetry bridge layer's `EnvFilter` turns off the crates the exporters 
 
 The console layer turns the same crates off, and `opentelemetry`, which matches every `opentelemetry*` target, so that the HTTP/gRPC stack and the exporters' own failures stay off the console at `debug`. The console cannot loop, so a `RUST_LOG` directive that names one of these targets keeps its level there: an `EnvFilter` keeps the directive added last for a target, and the console filter adds `RUST_LOG`'s directives again after the `=off` directives. The console-only build applies the same filter, so a binary's own gRPC server logs the same way with or without `otlp`.
 
-### Unfiltered Span Export
+### Span Export Filtering
 
-The `OpenTelemetryLayer` (span → trace export) has no level filter, unlike the log and console layers. This is intentional because span instrumentation is gated behind the opt-in `instrument` cargo feature — when disabled (the default), `#[cfg_attr(feature = "instrument", instrument(...))]` compiles away and no spans are created.
+The `OpenTelemetryLayer` (span → trace export) has the same filter as the log bridge: the configured level, or `RUST_LOG` when set, with the exporters' crates off. A layer without a filter reports no maximum level, which raises the subscriber's to `TRACE`: every `trace!` and `debug!` call site in the binary and its dependencies would be enabled, and every span built and exported, including the spans the gRPC crates create for each export.
 
-When `instrument` is enabled for debugging or profiling, all ~115 instrumented functions export spans to the collector. On a busy node this can generate significant trace volume. Trace volume should be controlled at the collector (via sampling or filtering pipelines) rather than at the application, since users enabling `instrument` typically want full visibility. The `SdkTracerProvider` also supports application-side sampling, through its builder's `with_sampler`, if needed.
+Hardy's own spans exist only with the opt-in `instrument` cargo feature, and all of them are at `info`. They are the spans of `#[cfg_attr(feature = "instrument", instrument(...))]` on over a hundred functions, at the attribute's default level, and the span `hardy_async::spawn!` and TCPCLv4's session tasks open around each task, which begins a trace linked by `follows_from` to the span that spawned it. A span the filter drops is not exported, and neither are its links, so a task span below the `#[instrument]` spans' level would leave each task's spans in a trace with no link to its spawner. At level `info` or finer all of Hardy's spans are exported; at `warn` or `error` none are. Trace volume beyond that is controlled at the collector (via sampling or filtering pipelines), or in the application through the `SdkTracerProvider` builder's `with_sampler`.
 
-The longer-term intent is to support programmatic per-bundle tracing, where a filter inspects bundle content and sets metadata to mark individual bundles for tracing. Only marked bundles generate trace spans as they flow through the processing pipeline. This selective approach avoids the overhead of blanket instrumentation while providing full end-to-end visibility for bundles of interest. The unfiltered span export layer supports this model — every span for a traced bundle must reach the collector without being sampled away.
+The longer-term intent is to support programmatic per-bundle tracing, where a filter inspects bundle content and sets metadata to mark individual bundles for tracing. Only marked bundles generate trace spans as they flow through the processing pipeline. This selective approach avoids the overhead of blanket instrumentation while providing full end-to-end visibility for bundles of interest. Every span of a marked bundle must reach the collector without being sampled away, so the span layer then needs a filter of its own that passes them, in place of the log bridge's.
 
 ### Batch vs Periodic Export
 

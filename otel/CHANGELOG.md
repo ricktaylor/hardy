@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - With `otlp`, a `RUST_LOG` directive for `reqwest`, `tonic`, `tower`, `h2`, or `hyper_util` reaches the console. The console's `=off` directive for each of these crates used to replace it, so `RUST_LOG=tonic=debug` logged nothing; `RUST_LOG`'s directives are now added after them. These crates stay off in the OpenTelemetry bridge, where their logs would loop through the exporter.
+- With `otlp`, spans pass the OpenTelemetry log bridge's filter: the configured level, or `RUST_LOG` when set, with the exporters' crates off. The span layer used to have no filter, so every `trace!` and `debug!` call site was enabled whatever the level, and every span was built and exported, including the gRPC crates' spans for each export.
 
 ## [0.2.0]
 
