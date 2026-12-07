@@ -3,7 +3,7 @@
 | Document Info | Details |
 | :--- | :--- |
 | **Module** | `hardy-otel` |
-| **Crate version** | `0.2.0` |
+| **Crate version** | `0.3.0` |
 | **Standard** | OpenTelemetry Specification v1.x |
 | **Test Plans** | [`UTP-OTEL-01`](unit_test_plan.md), [`COMP-OTEL-01`](component_test_plan.md) |
 
@@ -135,32 +135,36 @@ Uses a minimal OpenTelemetry Collector (contrib image) with file exporters. Test
 > Current figures are generated — see the [coverage summary](../../docs/coverage_summary.md) (refreshed by `scripts/run_lcov.sh`) and the live coverage dashboards (CFLite fuzz coverage on gh-pages; CI-published coverage planned). The snapshot below is from the crate version in the header.
 
 ```
-cargo llvm-cov test --package hardy-otel --lcov --output-path lcov.info --html
+cargo llvm-cov test --package hardy-otel --all-features --lcov --output-path lcov.info --html
 lcov --summary lcov.info
 ```
 
 ```
-  lines......: 78.7% (439 of 558 lines)
-  functions..: 53.3% (64 of 120 functions)
+  lines......: 87.6% (799 of 912 lines)
+  functions..: 91.7% (121 of 132 functions)
 ```
 
-Per-file breakdown (from HTML report):
+Per-file breakdown, with `--all-features` except `console.rs`, which compiles only without `otlp` (`--no-default-features`). The figures count the inline test modules' lines too:
 
 | File | Lines | Functions | Notes |
 | :--- | :--- | :--- | :--- |
-| `metrics_otel.rs` | 99.57% (458/460) | 100.00% (63/63) | 2 uncovered lines (see §4) |
-| `lib.rs` | 0.00% (0/92) | 0.00% (0/11) | Integration-only code (see below) |
+| `metrics_otel.rs` | 97.17% (653/672) | 98.86% (87/88) | 8 uncovered lines outside the test module (see below); the other 11 are tests' failure `panic!` arms |
+| `lib.rs` | 89.13% (41/46) | 92.86% (13/14) | `LogLevel::env_filter`, which only a successful `init` calls under `otlp`; 100.00% (32/32) without `otlp` |
+| `otlp.rs` | 54.12% (105/194) | 70.00% (21/30) | `init`'s success path and the guard (see below) |
+| `console.rs` | 91.67% (11/12) | 50.00% (1/2) | The no-op `force_flush` |
 
 The provider initialisation in `otlp.rs` is not unit-testable in isolation — it sets global state and requires an OTLP endpoint — and is verified by the OTEL export integration test (`tests/test_otel_export.sh`). `console.rs` sets global state too, so each of its tests is the only one in its binary. `LogLevel`, in `lib.rs`, is unit-tested by `tests/log_level.rs`.
 
 ### Uncovered Lines
 
-The 2 uncovered lines in `metrics_otel.rs`:
+The 8 uncovered lines outside the test module of `metrics_otel.rs`:
 
 | Line | Code | Reason |
 | :--- | :--- | :--- |
-| 70 | `otel_unit` passthrough (`other => other.into()`) | `metrics::Unit` is an enum — all variants are mapped explicitly. This branch exists as a forward-compatibility fallback if the `metrics` crate adds new variants. |
-| 220 | CAS retry loop body (`compare_exchange_weak` failure path) | Only triggered under concurrent contention. The CAS pattern is well-established; correctness of the transform function is verified by single-threaded tests. |
+| 71 | `otel_unit` passthrough (`other => other.into()`) | `metrics::Unit` is an enum — all variants are mapped explicitly. This branch exists as a forward-compatibility fallback if the `metrics` crate adds new variants. |
+| 98, 128, 159 | A described counter, gauge, or histogram with no unit | Every test that describes an instrument gives it a unit. |
+| 101, 131, 162 | A described counter, gauge, or histogram with an empty description | Every test that describes an instrument gives it a description. |
+| 224 | CAS retry loop body (`compare_exchange_weak` failure path) | Only triggered under concurrent contention. The CAS pattern is well-established; correctness of the transform function is verified by single-threaded tests. |
 
 ## 5. Key Gaps
 
