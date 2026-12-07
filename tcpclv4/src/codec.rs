@@ -1,4 +1,4 @@
-use std::{io, string::FromUtf8Error};
+use std::{io, str::Utf8Error};
 
 use hardy_bpv7::eid::{self, NodeId};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -25,7 +25,7 @@ pub enum Error {
 
     /// A SESS_INIT node ID is not valid UTF-8.
     #[error("invalid Node Id string: {0}")]
-    InvalidNodeIdUtf8(#[from] FromUtf8Error),
+    InvalidNodeIdUtf8(#[from] Utf8Error),
 
     /// A SESS_INIT node ID does not parse as a BPv7 EID.
     #[error("invalid Node Id: {0}")]
@@ -47,6 +47,12 @@ pub enum Error {
     /// 9174 sets none).
     #[error("extension list length {list_length} exceeds the segment MRU {segment_mru}")]
     ExtensionListTooLong { list_length: u64, segment_mru: u64 },
+
+    /// A value to be encoded exceeds the width RFC 9174 gives its length
+    /// field: a node ID or an extension item beyond `u16`, or an extension
+    /// list beyond `u32`.
+    #[error("{field} of {length} octets exceeds the width of its length field")]
+    FieldTooLong { field: &'static str, length: usize },
 }
 
 #[repr(u8)]
@@ -55,7 +61,7 @@ pub enum Error {
     non_camel_case_types,
     reason = "the variants are RFC 9174's message type names"
 )]
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageType {
     XFER_SEGMENT = 1,
     XFER_ACK = 2,
@@ -85,13 +91,13 @@ impl TryFrom<u8> for MessageType {
 
 // RFC 9174 Section 4.6: the SESS_INIT layout.
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct SessionInitMessage {
     pub keepalive_interval: u16,
     pub segment_mru: u64,
     pub transfer_mru: u64,
     pub node_id: Option<NodeId>,
-    pub session_extensions: Vec<SessionInitExtension>,
+    pub session_extensions: Vec<ExtensionItem>,
 }
 
 impl SessionInitMessage {
@@ -102,25 +108,17 @@ impl SessionInitMessage {
         dst.put_u64(self.transfer_mru);
         if let Some(node_id) = &self.node_id {
             let node_id = node_id.to_string();
-            dst.put_u16(node_id.len() as u16);
+            dst.put_u16(
+                u16::try_from(node_id.len()).map_err(|_| Error::FieldTooLong {
+                    field: "a node ID",
+                    length: node_id.len(),
+                })?,
+            );
             dst.put(node_id.as_bytes());
         } else {
             dst.put_u16(0);
         }
-        // RFC 9174 Section 4.6: the length counts the octets of the items list.
-        let ext_byte_length: u32 = self
-            .session_extensions
-            .iter()
-            .map(|e| 1 + 2 + 2 + e.item_value.len() as u32) // flags(1) + type(2) + length(2) + value
-            .sum();
-        dst.put_u32(ext_byte_length);
-        for extension in self.session_extensions {
-            dst.put_u8(extension.flags.into());
-            dst.put_u16(extension.item_type);
-            dst.put_u16(extension.item_length); // RFC 9174 Section 4.8: U16
-            dst.put(extension.item_value);
-        }
-        Ok(())
+        ExtensionItem::encode_list(self.session_extensions, dst)
     }
 
     fn decode(src: &mut BytesMut, local_segment_mru: u64) -> Result<Option<Message>, Error> {
@@ -130,20 +128,22 @@ impl SessionInitMessage {
             return Ok(None);
         }
 
-        // The clone parses past the header byte, which still counts as
-        // consumed.
-        let mut cursor = src.clone();
+        // A `&[u8]` is the cursor: it reslices as it is read and commits
+        // nothing to `src` until the whole message has arrived.
+        let mut cursor = &src[..];
         cursor.advance(1);
 
         let keepalive_interval = cursor.get_u16();
         let segment_mru = cursor.get_u64();
         let transfer_mru = cursor.get_u64();
-        let node_id_length = cursor.get_u16();
+        let node_id_length = usize::from(cursor.get_u16());
         let node_id = if node_id_length > 0 {
-            if cursor.len() < node_id_length as usize {
+            if cursor.len() < node_id_length {
                 return Ok(None);
             }
-            Some(String::from_utf8(cursor.split_to(node_id_length as usize).into())?.parse()?)
+            let node_id = str::from_utf8(&cursor[..node_id_length])?.parse()?;
+            cursor.advance(node_id_length);
+            Some(node_id)
         } else {
             None
         };
@@ -151,50 +151,15 @@ impl SessionInitMessage {
         if cursor.len() < 4 {
             return Ok(None);
         }
-        let session_extensions_byte_length = cursor.get_u32();
-        // Local policy, not RFC 9174: the list is buffered whole before the
-        // message can complete, so it is bounded like the segment data a
-        // START segment's list precedes.
-        if u64::from(session_extensions_byte_length) > local_segment_mru {
-            return Err(Error::ExtensionListTooLong {
-                list_length: session_extensions_byte_length.into(),
-                segment_mru: local_segment_mru,
-            });
-        }
-        let session_extensions_byte_length = session_extensions_byte_length as usize;
-        let mut msg_len = 1 + 2 + 8 + 8 + 2 + node_id_length as usize + 4;
-        let mut session_extensions = Vec::new();
-        // RFC 9174 Section 4.6: the list is parsed by remaining octets, not by
-        // count.
-        let mut ext_remaining = session_extensions_byte_length;
-        while ext_remaining > 0 {
-            // A residue shorter than an item header (5 octets) would be parsed
-            // as the next message.
-            if ext_remaining < 5 {
-                return Err(Error::InvalidExtensionLength);
-            }
-            if cursor.len() < 5 {
-                return Ok(None);
-            }
-            let flags = cursor.get_u8().into();
-            let item_type = cursor.get_u16();
-            let item_length = cursor.get_u16(); // RFC 9174 Section 4.8: U16
-            if cursor.len() < item_length as usize {
-                return Ok(None);
-            }
-            let ext_size = 5 + item_length as usize;
-            session_extensions.push(SessionInitExtension {
-                flags,
-                item_type,
-                item_length,
-                item_value: cursor.split_to(item_length as usize).into(),
-            });
-            msg_len += ext_size;
-            ext_remaining = ext_remaining
-                .checked_sub(ext_size)
-                .ok_or(Error::InvalidExtensionLength)?;
-        }
-        src.advance(msg_len);
+        let list_length = cursor.get_u32();
+        let Some(session_extensions) =
+            ExtensionItem::decode_list(&mut cursor, list_length, local_segment_mru)?
+        else {
+            return Ok(None);
+        };
+
+        let message_length = src.len() - cursor.len();
+        src.advance(message_length);
         Ok(Some(Message::SessionInit(SessionInitMessage {
             keepalive_interval,
             segment_mru,
@@ -205,47 +170,127 @@ impl SessionInitMessage {
     }
 }
 
-// RFC 9174 Section 4.8: the session extension item layout.
+// RFC 9174 Sections 4.8 and 5.2.5: session and transfer extension items share
+// one layout.
 
-#[derive(Debug)]
-pub struct SessionInitExtension {
-    pub flags: SessionInitExtensionFlags,
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExtensionItem {
+    pub flags: ExtensionFlags,
     pub item_type: u16,
-    pub item_length: u16,
     pub item_value: Bytes,
 }
 
-#[derive(Debug, Default)]
-pub struct SessionInitExtensionFlags {
+impl ExtensionItem {
+    // RFC 9174 Sections 4.6 and 5.2.2: the length prefix counts the octets of
+    // the items list, each item being flags(1) + type(2) + length(2) + value.
+    // Deriving both lengths from `item_value` is what keeps them in step.
+    fn encode_list(items: Vec<Self>, dst: &mut BytesMut) -> Result<(), Error> {
+        let item_lengths = items
+            .iter()
+            .map(|item| {
+                u16::try_from(item.item_value.len()).map_err(|_| Error::FieldTooLong {
+                    field: "an extension item",
+                    length: item.item_value.len(),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let list_length = item_lengths
+            .iter()
+            .try_fold(0u32, |total, &item_length| {
+                total.checked_add(5 + u32::from(item_length))
+            })
+            .ok_or(Error::FieldTooLong {
+                field: "an extension list",
+                length: items.len(),
+            })?;
+
+        dst.put_u32(list_length);
+        for (item, item_length) in items.into_iter().zip(item_lengths) {
+            dst.put_u8(item.flags.into());
+            dst.put_u16(item.item_type);
+            dst.put_u16(item_length);
+            dst.put(item.item_value);
+        }
+        Ok(())
+    }
+
+    // RFC 9174 Sections 4.6 and 5.2.2: the list is parsed by remaining octets,
+    // not by count. `None` means the list is still arriving.
+    fn decode_list(
+        cursor: &mut &[u8],
+        list_length: u32,
+        segment_mru: u64,
+    ) -> Result<Option<Vec<Self>>, Error> {
+        // Local policy, not RFC 9174: the list is buffered whole before the
+        // message can complete, so it is bounded like the segment data it
+        // precedes.
+        if u64::from(list_length) > segment_mru {
+            return Err(Error::ExtensionListTooLong {
+                list_length: list_length.into(),
+                segment_mru,
+            });
+        }
+
+        let mut items = Vec::new();
+        let mut remaining = list_length;
+        while remaining > 0 {
+            // A residue shorter than an item header (5 octets) would be parsed
+            // as the next message.
+            if remaining < 5 {
+                return Err(Error::InvalidExtensionLength);
+            }
+            if cursor.len() < 5 {
+                return Ok(None);
+            }
+            let flags = cursor.get_u8().into();
+            let item_type = cursor.get_u16();
+            let item_length = cursor.get_u16();
+            // The item is measured against the list before its value is
+            // awaited, so an overrunning length fails here instead of stalling
+            // the decoder on octets the list cannot hold.
+            remaining = remaining
+                .checked_sub(5 + u32::from(item_length))
+                .ok_or(Error::InvalidExtensionLength)?;
+
+            let item_length = usize::from(item_length);
+            if cursor.len() < item_length {
+                return Ok(None);
+            }
+            items.push(Self {
+                flags,
+                item_type,
+                item_value: Bytes::copy_from_slice(&cursor[..item_length]),
+            });
+            cursor.advance(item_length);
+        }
+        Ok(Some(items))
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ExtensionFlags {
     pub critical: bool,
     pub reserved: u8,
 }
 
-impl From<u8> for SessionInitExtensionFlags {
+impl From<u8> for ExtensionFlags {
     fn from(value: u8) -> Self {
-        let mut flags = Self::default();
-        if value & 1 != 0 {
-            flags.critical = true;
+        let reserved = value & 0xFE;
+        if reserved != 0 {
+            debug!("Parsing an extension item with reserved flag bits set: {reserved:#x}");
         }
-
-        flags.reserved = value & 0xFE;
-        if flags.reserved != 0 {
-            debug!(
-                "Parsing session initialization extension with reserved flag bits set: {:#x}",
-                flags.reserved
-            );
+        Self {
+            critical: value & 1 != 0,
+            reserved,
         }
-        flags
     }
 }
 
-impl From<SessionInitExtensionFlags> for u8 {
-    fn from(value: SessionInitExtensionFlags) -> u8 {
-        let mut flags = 0;
-        if value.critical {
-            flags |= 1;
-        }
-        flags
+impl From<ExtensionFlags> for u8 {
+    fn from(value: ExtensionFlags) -> u8 {
+        // Reserved bits are received information; a sender transmits them as 0
+        // (RFC 9174 Sections 4.8 and 5.2.5).
+        u8::from(value.critical)
     }
 }
 
@@ -279,7 +324,7 @@ impl SessionTermMessage {
     }
 }
 
-#[derive(Debug, Default, Clone, Eq, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq)]
 pub struct SessionTermMessageFlags {
     pub reply: bool,
     pub reserved: u8,
@@ -315,7 +360,7 @@ impl From<SessionTermMessageFlags> for u8 {
     }
 }
 
-#[derive(Debug, Default, Clone, Eq, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq)]
 pub enum SessionTermReasonCode {
     #[default]
     Unknown,
@@ -365,7 +410,7 @@ impl From<SessionTermReasonCode> for u8 {
 
 // RFC 9174 Section 6.2: the MSG_REJECT layout.
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct MessageRejectMessage {
     pub reason_code: MessageRejectionReasonCode,
     pub rejected_message: u8,
@@ -395,7 +440,7 @@ impl MessageRejectMessage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageRejectionReasonCode {
     UnknownType,
     Unsupported,
@@ -435,7 +480,7 @@ impl From<MessageRejectionReasonCode> for u8 {
 
 // RFC 9174 Section 5.2.4: the XFER_REFUSE layout.
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct TransferRefuseMessage {
     pub reason_code: TransferRefuseReasonCode,
     pub transfer_id: u64,
@@ -463,7 +508,7 @@ impl TransferRefuseMessage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferRefuseReasonCode {
     Unknown,
     Completed,
@@ -515,7 +560,7 @@ impl From<TransferRefuseReasonCode> for u8 {
 
 // RFC 9174 Section 5.2.3: the XFER_ACK layout.
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct TransferAckMessage {
     pub message_flags: TransferSegmentMessageFlags,
     pub transfer_id: u64,
@@ -549,7 +594,7 @@ impl TransferAckMessage {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Message {
     SessionInit(SessionInitMessage),
     SessionTerm(SessionTermMessage),
@@ -576,34 +621,21 @@ impl Message {
 
 // RFC 9174 Section 5.2.2: the XFER_SEGMENT layout.
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct TransferSegmentMessage {
     pub message_flags: TransferSegmentMessageFlags,
     pub transfer_id: u64,
-    pub transfer_extensions: Vec<TransferSegmentExtension>,
+    pub transfer_extensions: Vec<ExtensionItem>,
     pub data: Bytes,
 }
 
 impl TransferSegmentMessage {
     fn encode(self, dst: &mut BytesMut) -> Result<(), Error> {
         dst.put_u8(MessageType::XFER_SEGMENT as u8);
-        dst.put_u8(self.message_flags.clone().into());
+        dst.put_u8(self.message_flags.into());
         dst.put_u64(self.transfer_id);
         if self.message_flags.start {
-            // RFC 9174 Section 5.2.2: the length counts the octets of the items
-            // list.
-            let ext_byte_length: u32 = self
-                .transfer_extensions
-                .iter()
-                .map(|e| 1 + 2 + 2 + e.item_value.len() as u32) // flags(1) + type(2) + length(2) + value
-                .sum();
-            dst.put_u32(ext_byte_length);
-            for extension in self.transfer_extensions {
-                dst.put_u8(extension.flags.into());
-                dst.put_u16(extension.item_type);
-                dst.put_u16(extension.item_length); // RFC 9174 Section 5.2.5: U16
-                dst.put(extension.item_value);
-            }
+            ExtensionItem::encode_list(self.transfer_extensions, dst)?;
         }
         dst.put_u64(self.data.len() as u64);
         dst.put(self.data);
@@ -615,59 +647,25 @@ impl TransferSegmentMessage {
         if src.len() < 10 {
             return Ok(None);
         }
-        let mut cursor = src.clone();
+        let mut cursor = &src[..];
         cursor.advance(1);
         let message_flags: TransferSegmentMessageFlags = cursor.get_u8().into();
         let transfer_id = cursor.get_u64();
 
-        let mut header_len: usize = 10;
         let mut transfer_extensions = Vec::new();
         if message_flags.start {
             if cursor.len() < 4 {
                 return Ok(None);
             }
-            let transfer_extensions_byte_length = cursor.get_u32();
-            // Local policy, not RFC 9174: the list is buffered whole before the
-            // data length can be read, so it is bounded like the data.
-            if u64::from(transfer_extensions_byte_length) > segment_mru {
-                return Err(Error::ExtensionListTooLong {
-                    list_length: transfer_extensions_byte_length.into(),
-                    segment_mru,
-                });
-            }
-            let transfer_extensions_byte_length = transfer_extensions_byte_length as usize;
-            header_len += 4;
-            // RFC 9174 Section 5.2.2: the list is parsed by remaining octets,
-            // not by count.
-            let mut ext_remaining = transfer_extensions_byte_length;
-            while ext_remaining > 0 {
-                // A residue shorter than an item header (5 octets) would be
-                // parsed as the next message.
-                if ext_remaining < 5 {
-                    return Err(Error::InvalidExtensionLength);
-                }
-                if cursor.len() < 5 {
-                    return Ok(None);
-                }
-                let flags = cursor.get_u8().into();
-                let item_type = cursor.get_u16();
-                let item_length = cursor.get_u16(); // RFC 9174 Section 5.2.5: U16
-                let ext_size = 5 + item_length as usize;
-                if cursor.len() < item_length as usize {
-                    return Ok(None);
-                }
-                transfer_extensions.push(TransferSegmentExtension {
-                    flags,
-                    item_type,
-                    item_length,
-                    item_value: cursor.split_to(item_length as usize).into(),
-                });
-                header_len += ext_size;
-                ext_remaining = ext_remaining
-                    .checked_sub(ext_size)
-                    .ok_or(Error::InvalidExtensionLength)?;
-            }
+            let list_length = cursor.get_u32();
+            let Some(extensions) =
+                ExtensionItem::decode_list(&mut cursor, list_length, segment_mru)?
+            else {
+                return Ok(None);
+            };
+            transfer_extensions = extensions;
         }
+
         if cursor.len() < 8 {
             return Ok(None);
         }
@@ -688,17 +686,20 @@ impl TransferSegmentMessage {
         if cursor.len() < data_length {
             return Ok(None);
         }
-        let _ = src.split_to(header_len + 8);
+
+        // The data is split off `src` rather than copied out of the cursor.
+        let header_length = src.len() - cursor.len();
+        src.advance(header_length);
         Ok(Some(Message::TransferSegment(TransferSegmentMessage {
             message_flags,
             transfer_id,
             transfer_extensions,
-            data: src.split_to(data_length).into(),
+            data: src.split_to(data_length).freeze(),
         })))
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TransferSegmentMessageFlags {
     pub start: bool,
     pub end: bool,
@@ -736,52 +737,6 @@ impl From<TransferSegmentMessageFlags> for u8 {
         }
         if value.start {
             flags |= 2;
-        }
-        flags
-    }
-}
-
-// RFC 9174 Section 5.2.5: the transfer extension item layout.
-
-#[derive(Debug)]
-pub struct TransferSegmentExtension {
-    pub flags: TransferSegmentExtensionFlags,
-    pub item_type: u16,
-    pub item_length: u16,
-    pub item_value: Bytes,
-}
-
-#[derive(Debug, Default)]
-pub struct TransferSegmentExtensionFlags {
-    pub critical: bool,
-    pub reserved: u8,
-}
-
-impl From<u8> for TransferSegmentExtensionFlags {
-    fn from(value: u8) -> Self {
-        let mut flags = Self::default();
-        if value & 1 != 0 {
-            flags.critical = true;
-        }
-
-        flags.reserved = value & 0xFE;
-        if flags.reserved != 0 {
-            debug!(
-                "Parsing transfer segment extension with reserved flag bits set: {:#x}",
-                flags.reserved
-            );
-        }
-        flags
-    }
-}
-
-impl From<TransferSegmentExtensionFlags> for u8 {
-    fn from(value: TransferSegmentExtensionFlags) -> u8 {
-        // Reserved bits are received information; a sender transmits them
-        // as 0 (RFC 9174 Section 5.2.5).
-        let mut flags = 0;
-        if value.critical {
-            flags |= 1;
         }
         flags
     }
@@ -981,13 +936,12 @@ mod tests {
             segment_mru: 8192,
             transfer_mru: 65536,
             node_id: Some("ipn:2.0".parse().unwrap()),
-            session_extensions: vec![SessionInitExtension {
-                flags: SessionInitExtensionFlags {
+            session_extensions: vec![ExtensionItem {
+                flags: ExtensionFlags {
                     critical: true,
                     reserved: 0,
                 },
                 item_type: 0x00FF,
-                item_length: 4,
                 item_value: ext_data.clone(),
             }],
         };
@@ -1000,7 +954,7 @@ mod tests {
         let ext = &msg.session_extensions[0];
         assert!(ext.flags.critical);
         assert_eq!(ext.item_type, 0x00FF);
-        assert_eq!(ext.item_length, 4);
+        assert_eq!(ext.item_value.len(), 4);
         assert_eq!(&ext.item_value[..], &ext_data[..]);
     }
 
@@ -1091,10 +1045,9 @@ mod tests {
                     segment_mru: 4096,
                     transfer_mru: 8192,
                     node_id: Some("ipn:3.0".parse().unwrap()),
-                    session_extensions: vec![SessionInitExtension {
-                        flags: SessionInitExtensionFlags::default(),
+                    session_extensions: vec![ExtensionItem {
+                        flags: ExtensionFlags::default(),
                         item_type: 0x0001,
-                        item_length: 2,
                         item_value: Bytes::from_static(b"\xAA\xBB"),
                     }],
                 }),
@@ -1152,10 +1105,9 @@ mod tests {
                 segment_mru: 4096,
                 transfer_mru: 8192,
                 node_id: Some("ipn:3.0".parse().unwrap()),
-                session_extensions: vec![SessionInitExtension {
-                    flags: SessionInitExtensionFlags::default(),
+                session_extensions: vec![ExtensionItem {
+                    flags: ExtensionFlags::default(),
                     item_type: 0x0001,
-                    item_length: 2,
                     item_value: Bytes::from_static(b"\xAA\xBB"),
                 }],
             }),
@@ -1167,10 +1119,9 @@ mod tests {
                     reserved: 0,
                 },
                 transfer_id: 11,
-                transfer_extensions: vec![TransferSegmentExtension {
-                    flags: TransferSegmentExtensionFlags::default(),
+                transfer_extensions: vec![ExtensionItem {
+                    flags: ExtensionFlags::default(),
                     item_type: 0x0001,
-                    item_length: 8,
                     item_value: Bytes::from_static(&[0; 8]),
                 }],
                 data: Bytes::from_static(b"payload"),
@@ -1219,6 +1170,23 @@ mod tests {
         buf.put_u64(1024); // transfer MRU
         buf.put_u16(0); // node ID length
         buf
+    }
+
+    // UT-TCP-01: the overrun follows from the two lengths alone, so the
+    // decoder must not wait for octets the declared list cannot hold.
+    #[test]
+    fn sess_init_extension_overrunning_declared_length_errors_before_its_value_arrives() {
+        let mut buf = sess_init_prelude();
+        buf.put_u32(5); // declared list length: one header-only item
+        buf.put_u8(0); // item flags
+        buf.put_u16(0x00FF); // item type
+        buf.put_u16(200); // item length overruns the declared list
+        buf.put_bytes(0, 10); // only 10 of the 200 octets have arrived
+
+        assert!(matches!(
+            test_codec().decode(&mut buf),
+            Err(Error::InvalidExtensionLength)
+        ));
     }
 
     // UT-TCP-01, RFC 9174 Section 4.6.
@@ -1279,10 +1247,9 @@ mod tests {
             segment_mru: 1024,
             transfer_mru: 1024,
             node_id: None,
-            session_extensions: vec![SessionInitExtension {
-                flags: SessionInitExtensionFlags::default(),
+            session_extensions: vec![ExtensionItem {
+                flags: ExtensionFlags::default(),
                 item_type: 0x00AB,
-                item_length: 0,
                 item_value: Bytes::new(),
             }],
         }));
@@ -1292,7 +1259,7 @@ mod tests {
         };
         assert_eq!(msg.session_extensions.len(), 1);
         assert_eq!(msg.session_extensions[0].item_type, 0x00AB);
-        assert_eq!(msg.session_extensions[0].item_length, 0);
+        assert_eq!(msg.session_extensions[0].item_value.len(), 0);
         assert!(msg.session_extensions[0].item_value.is_empty());
     }
 
@@ -1326,13 +1293,12 @@ mod tests {
                     reserved: 0,
                 },
                 transfer_id: 42,
-                transfer_extensions: vec![TransferSegmentExtension {
-                    flags: TransferSegmentExtensionFlags {
+                transfer_extensions: vec![ExtensionItem {
+                    flags: ExtensionFlags {
                         critical: false,
                         reserved: 0,
                     },
                     item_type: 0x0001,
-                    item_length: 8,
                     item_value: Bytes::from_static(&EXT_VALUE),
                 }],
                 data: Bytes::from_static(b"hello bundle"),
@@ -1349,7 +1315,7 @@ mod tests {
         let ext = &msg.transfer_extensions[0];
         assert!(!ext.flags.critical);
         assert_eq!(ext.item_type, 0x0001);
-        assert_eq!(ext.item_length, 8);
+        assert_eq!(ext.item_value.len(), 8);
         assert_eq!(&ext.item_value[..], &EXT_VALUE);
 
         let mut codec = test_codec();
@@ -1420,11 +1386,7 @@ mod tests {
         for (byte, expected) in cases {
             let code: MessageRejectionReasonCode = byte.into();
             assert_eq!(code, expected, "wrong variant for byte {byte}");
-            assert_eq!(
-                u8::from(code.clone()),
-                byte,
-                "round-trip failed for {expected:?}"
-            );
+            assert_eq!(u8::from(code), byte, "round-trip failed for {expected:?}");
 
             let buf = encode_msg(Message::Reject(MessageRejectMessage {
                 reason_code: code,
@@ -1449,7 +1411,7 @@ mod tests {
     // RFC 9174 Sections 4.8, 5.2.2, 5.2.5 and 6.1.
     #[test]
     fn flags_capture_reserved_bits_and_encode_them_as_zero() {
-        let flags = SessionInitExtensionFlags::from(0xFF);
+        let flags = ExtensionFlags::from(0xFF);
         assert!(flags.critical);
         assert_eq!(flags.reserved, 0xFE);
         assert_eq!(u8::from(flags), 0x01);
@@ -1465,7 +1427,7 @@ mod tests {
         assert_eq!(flags.reserved, 0xFC);
         assert_eq!(u8::from(flags), 0x03);
 
-        let flags = TransferSegmentExtensionFlags::from(0xFF);
+        let flags = ExtensionFlags::from(0xFF);
         assert!(flags.critical);
         assert_eq!(flags.reserved, 0xFE);
         assert_eq!(u8::from(flags), 0x01);
@@ -1571,6 +1533,65 @@ mod tests {
                 list_length: got,
                 segment_mru: TEST_SEGMENT_MRU,
             }) if got == list_length
+        ));
+    }
+
+    // The list length and each item length are both derived from
+    // `item_value`, so a mutation to either loses this.
+    #[test]
+    fn an_encoded_extension_list_length_counts_the_items_it_precedes() {
+        let buf = encode_msg(Message::SessionInit(SessionInitMessage {
+            keepalive_interval: 60,
+            segment_mru: TEST_SEGMENT_MRU,
+            transfer_mru: TEST_SEGMENT_MRU,
+            node_id: None,
+            session_extensions: vec![
+                ExtensionItem {
+                    flags: ExtensionFlags::default(),
+                    item_type: 0x0001,
+                    item_value: Bytes::from_static(&[1, 2, 3]),
+                },
+                ExtensionItem {
+                    flags: ExtensionFlags::default(),
+                    item_type: 0x0002,
+                    item_value: Bytes::from_static(&[9]),
+                },
+            ],
+        }));
+
+        // header 1, keepalive 2, segment MRU 8, transfer MRU 8, node ID
+        // length 2.
+        let list_length = u32::from_be_bytes(buf[21..25].try_into().unwrap());
+        assert_eq!(list_length, (5 + 3) + (5 + 1));
+        assert_eq!(buf.len(), 25 + list_length as usize);
+        // The second item's own length field agrees with its value.
+        assert_eq!(u16::from_be_bytes(buf[36..38].try_into().unwrap()), 1);
+    }
+
+    #[test]
+    fn an_extension_item_beyond_a_u16_length_is_refused_by_the_encoder() {
+        let mut dst = BytesMut::new();
+        let err = test_codec()
+            .encode(
+                Message::SessionInit(SessionInitMessage {
+                    node_id: None,
+                    session_extensions: vec![ExtensionItem {
+                        flags: ExtensionFlags::default(),
+                        item_type: 0x0001,
+                        item_value: Bytes::from(vec![0; usize::from(u16::MAX) + 1]),
+                    }],
+                    ..Default::default()
+                }),
+                &mut dst,
+            )
+            .expect_err("an item longer than its length field must not be encoded");
+
+        assert!(matches!(
+            err,
+            Error::FieldTooLong {
+                field: "an extension item",
+                length: 65536
+            }
         ));
     }
 }
