@@ -30,7 +30,7 @@ The `hardy-async` crate has no formal LLRs -- it is internal infrastructure. The
 | **Notify** | Stored and lost notifications, registered waiter | Pass | `tests/notify.rs::notify_one_before_waiter_stores_permit`, `notify_waiters_before_waiter_is_lost`, `notify_waiters_wakes_registered_waiter` |
 | **time::sleep** | Early return, exact deadline | Pass | `tests/time.rs::sleep_zero_and_negative_return_without_sleeping`, `sleep_positive_sleeps_for_the_requested_duration` |
 | **signal** | Shutdown does not wait for a signal | Pass | `tests/signal.rs::shutdown_unblocks_signal_handler` |
-| **watcher** | Event filter and loop exits | Pass | `watcher.rs::watch_loop_filters_kind_and_path`, `watch_loop_ends_when_sender_dropped`, `watch_loop_ends_on_cancel_with_live_sender` |
+| **watcher** | Change filter, rescan, one callback per batch, cancel exit | Pass | `watcher.rs::create_and_remove_of_any_kind_are_changes`, `rescan_is_a_change`, `one_batch_triggers_one_reload`, `watch_loop_ends_on_cancel_with_live_sender` |
 
 ## 2. Test Inventory
 
@@ -51,7 +51,7 @@ The `hardy-async` crate has no formal LLRs -- it is internal infrastructure. The
 
 ### Unit Tests
 
-3 test functions, inline in `watcher.rs` because `watch_loop` is private: `watch_loop_filters_kind_and_path`, `watch_loop_ends_when_sender_dropped`, `watch_loop_ends_on_cancel_with_live_sender`.
+4 test functions, inline in `watcher.rs` because `is_change_to` and `watch_loop` are private: `create_and_remove_of_any_kind_are_changes`, `rescan_is_a_change`, `one_batch_triggers_one_reload`, `watch_loop_ends_on_cancel_with_live_sender`.
 
 ### Modules Without Tests
 
@@ -79,9 +79,9 @@ Cross-reference against [`UTP-ASYNC-01`](unit_test_plan.md):
 | Notify | 3 | Complete |
 | time::sleep | 2 | Complete |
 | Signal handling | 1 | Complete |
-| File watcher | 3 | Complete |
+| File watcher | 4 | Complete |
 | spawn! macro | 0 | Indirect (via consumers) |
-| **Total** | **57** | |
+| **Total** | **58** | |
 
 ## 4. Line Coverage
 
@@ -113,13 +113,13 @@ Per-file breakdown:
 | `notify.rs` | 0 | 12 | 0% | Tests in `tests/notify.rs` postdate this run |
 | `signal.rs` | 0 | 19 | 0% | `tests/signal.rs` postdates this run; signal delivery itself needs a process |
 | `time.rs` | 0 | 8 | 0% | Tests in `tests/time.rs` postdate this run |
-| `watcher.rs` | 0 | 71 | 0% | The `watch_loop` tests postdate this run |
+| `watcher.rs` | 0 | 71 | 0% | The watcher tests postdate this run |
 
-The figures predate the tests under `tests/` and the `watch_loop` tests; rerun the command block above to refresh them.
+The figures predate the tests under `tests/` and the watcher tests; rerun the command block above to refresh them.
 
 ## 5. Test Infrastructure
 
-The public API tests live under `tests/`, one binary per module, and see the crate as a consumer does; `watch_loop`'s tests are inline because it is private. No external test helpers, fixtures, or mock types are used.
+The public API tests live under `tests/`, one binary per module, and see the crate as a consumer does; the watcher's tests are inline because `is_change_to` and `watch_loop` are private. No external test helpers, fixtures, or mock types are used.
 
 - The task pool, channel, Notify and sleep binaries are gated on the `tokio` feature; `tests/signal.rs` on `signal`; the general locks in `tests/sync.rs` on `std`. The spin locks and `Once` are `no_std` compatible.
 - Every wait synchronises on the event itself: pool tests rendezvous on a barrier and await cancellation; channel, Notify and sleep tests poll pinned futures; the sleep tests run on the paused clock.
@@ -135,4 +135,4 @@ The public API tests live under `tests/`, one binary per module, and see the cra
 
 ## 7. Conclusion
 
-The `hardy-async` crate has 57 tests: 54 under `tests/` through the public API and 3 inline for the private `watch_loop`. Every module with logic of its own is covered: the task pools' shutdown and concurrency bound, both channel flavours' close and disconnection contracts, the locks and `Once`, `Notify`'s stored and lost notifications, `sleep`'s early return and exact deadline, shutdown with the signal handler installed, and the watcher's event filter. The last measured line coverage, 76.1% (534/702 lines), predates the channel, Notify, sleep, signal and watcher tests.
+The `hardy-async` crate has 58 tests: 54 under `tests/` through the public API and 4 inline for the watcher's private `is_change_to` and `watch_loop`. Every module with logic of its own is covered: the task pools' shutdown and concurrency bound, both channel flavours' close and disconnection contracts, the locks and `Once`, `Notify`'s stored and lost notifications, `sleep`'s early return and exact deadline, shutdown with the signal handler installed, and the watcher's change filter, its treatment of a rescan and its one callback per batch. The last measured line coverage, 76.1% (534/702 lines), predates the channel, Notify, sleep, signal and watcher tests.

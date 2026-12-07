@@ -135,13 +135,14 @@ This document details the unit test cases for the `hardy-async` module. This cra
 
 ### 2.11 File Watcher
 
-*Objective: Verify `watch_loop`'s event filter and its two exits, without a filesystem.*
+*Objective: Verify the watcher's change filter and its treatment of a rescan, its one callback per debounced batch, and the loop's cancel exit, without a filesystem.*
 
 | Test Scenario | Description | Source File | Input | Expected Output |
 | ----- | ----- | ----- | ----- | ----- |
-| **Kind and Path Filter** | Seven pre-loaded events, token pre-cancelled. | `watcher.rs` | file create, any modify, file remove of the watched path; a sibling path; access, folder create, folder remove | The callback runs 3 times. |
-| **Ends When the Sender Drops** | The receive error arm. | `watcher.rs` | one event, drop `tx` | The callback runs once; the loop returns. |
-| **Ends on Cancel** | The cancel arm with a live sender. | `watcher.rs` | token pre-cancelled | The callback never runs; the loop returns. |
+| **Change Filter** | `is_change_to` on single events. | `watcher.rs` | create and remove of the `Any` and `File` kinds, a data modify, a rename naming the file second, a rename naming it first; an access open; another file's removal | The first seven are changes; the last two are not. |
+| **Rescan** | `is_change_to` on a rescan. | `watcher.rs` | an `Other` event flagged `Rescan`, naming no path; an `Other` event without the flag | The first is a change; the second is not. |
+| **One Reload per Batch** | Batches through `watch_loop`, then `tx` dropped, which ends the loop. | `watcher.rs` | a deletion; a removal with its re-creation; a directory write-time change beside the file's creation and another file's; a directory write-time change, another file's creation and an access to the file | The callback runs once for each of the first three batches and never for the last. |
+| **Ends on Cancel** | The cancel arm with a live sender. | `watcher.rs` | token pre-cancelled | The loop returns. |
 
 ### 2.12 Modules Tested Indirectly
 
@@ -157,6 +158,6 @@ These modules are type aliases or a macro with no independent logic to unit-test
 
 * **Command:** `cargo test -p hardy-async --all-features`
 
-* **Pass Criteria:** All 57 tests must return `ok`.
+* **Pass Criteria:** All 58 tests must return `ok`.
 
-* **Feature Requirements:** The public API tests live under `tests/`, one binary per module. The task pool, channel, Notify and sleep binaries are gated on `tokio`; the general locks in `tests/sync.rs` on `std`; `tests/signal.rs` on `signal`. The spin locks and `Once` are `no_std` compatible. The `watch_loop` tests are inline in `watcher.rs`, since it is private, and need `watcher` and `tokio`.
+* **Feature Requirements:** The public API tests live under `tests/`, one binary per module. The task pool, channel, Notify and sleep binaries are gated on `tokio`; the general locks in `tests/sync.rs` on `std`; `tests/signal.rs` on `signal`. The spin locks and `Once` are `no_std` compatible. The watcher tests are inline in `watcher.rs`, since `is_change_to` and `watch_loop` are private, and need `watcher` and `tokio`.
