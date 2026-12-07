@@ -17,7 +17,6 @@ RUN cargo chef prepare --recipe-path recipe.json
 FROM chef AS builder
 ARG CARGO_ARGS=""
 COPY --from=planner /build/recipe.json recipe.json
-COPY patches/ patches/
 RUN cargo chef cook --release --recipe-path recipe.json -p hardy-tvr $CARGO_ARGS
 COPY . .
 RUN cargo build --release -p hardy-tvr --bin hardy-tvr $CARGO_ARGS
