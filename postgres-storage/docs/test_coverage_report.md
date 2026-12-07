@@ -26,7 +26,9 @@ Each test creates an isolated database with a random name (`hardy_test_{uuid}`) 
 
 ### Backend-specific tests
 
-Three unit tests cover the decoding, which needs no database: `every_status_round_trips` (PG-01); `a_status_that_does_not_decode_names_the_record_and_the_column` (PG-02), which decodes four statuses that don't and expects each error to name the record and the column; and `a_stored_bundle_that_does_not_decode_names_its_record` (PG-03). Other backend-specific scenarios would test `sqlx`/PostgreSQL behaviour rather than Hardy code; see [`PLAN-PG-01` §4](test_plan.md).
+Three unit tests cover the decoding, which needs no database: `every_status_round_trips` (PG-01); `a_status_that_does_not_decode_names_the_record_and_the_column` (PG-02), which decodes four statuses that don't and expects each error to name the record and the column; and `a_stored_bundle_that_does_not_decode_names_its_record` (PG-03). Other backend-specific scenarios would test `sqlx`/PostgreSQL behaviour rather than Hardy code, with the exception of the URL handoff to `sqlx` below; see [`PLAN-PG-01` §4](test_plan.md).
+
+4 integration tests (PG-ENV-01..04, [`PLAN-PG-01` §4.1](test_plan.md)) in `tests/storage/tests/postgres_libpq_env.rs` pin the documented connection configuration from libpq environment variables, the URL's precedence over them, and the percent-decoding of a URL password. All 4 pass.
 
 ## 3. Coverage vs Plan
 
@@ -38,7 +40,8 @@ Coverage is measured against [`PLAN-PG-01`](test_plan.md) and [`PLAN-STORE-01`](
 | `PLAN-STORE-01` Suite B (META-06..10, 14) | Polling & ordering | 6 | 6 | Complete |
 | `PLAN-STORE-01` Suite C (META-05, 11..13, 16) | State transitions & bulk ops | 5 | 5 | Complete |
 | `PLAN-PG-01` §4 (PG-01..03) | Status codec and record decoder | 3 | 3 | Complete (3 tests) |
-| **Total** | | **20** | **20** | **100%** |
+| `PLAN-PG-01` §4.1 (PG-ENV-01..04) | Connection configuration from libpq environment variables | 4 | 4 | Complete |
+| **Total** | | **24** | **24** | **100%** |
 
 ## 4. Line Coverage
 
@@ -46,4 +49,4 @@ Line coverage is not measured for this crate. Apart from the three decoding unit
 
 ## 5. Conclusion
 
-17 integration tests verify the full `MetadataStorage` trait contract through the shared storage harness (100% of planned scenarios). All CRUD, polling, recovery, and state transition operations pass against a real PostgreSQL instance with per-test database isolation. Three unit tests cover the status codec and the record decoder (PG-01..03); other backend-specific scenarios would test `sqlx` and PostgreSQL rather than Hardy code (see [`PLAN-PG-01` §4](test_plan.md)).
+17 integration tests verify the full `MetadataStorage` trait contract through the shared storage harness (100% of planned scenarios). All CRUD, polling, recovery, and state transition operations pass against a real PostgreSQL instance with per-test database isolation. Three unit tests cover the status codec and the record decoder (PG-01..03), and 4 further integration tests (PG-ENV-01..04) verify connection configuration from libpq environment variables; other backend-specific scenarios would test `sqlx` and PostgreSQL rather than Hardy code (see [`PLAN-PG-01` §4](test_plan.md)).

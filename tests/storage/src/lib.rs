@@ -1,3 +1,5 @@
+#[cfg(feature = "postgres")]
+use std::num::NonZeroU32;
 use std::sync::Arc;
 #[cfg(any(feature = "postgres", feature = "s3"))]
 use std::{env::var, thread::spawn, time::Duration};
@@ -9,11 +11,16 @@ use hardy_bpa::{
     stream::{SendError, Sender},
 };
 use hardy_bpv7::creation_timestamp::CreationTimestamp;
+#[cfg(feature = "postgres")]
+use hardy_postgres_storage::PostgresStorage;
 #[cfg(feature = "s3")]
 use hardy_s3_storage::{Error, S3Storage};
 use hardy_sqlite_storage::SqliteStorage;
 #[cfg(feature = "postgres")]
-use sqlx::{Connection as _, postgres::PgConnectOptions};
+use sqlx::{
+    AssertSqlSafe, Connection as _,
+    postgres::{PgConnectOptions, PgConnection},
+};
 #[cfg(any(feature = "postgres", feature = "s3"))]
 use tokio::runtime::Builder;
 #[cfg(feature = "s3")]
@@ -114,44 +121,119 @@ pub fn localdisk_blob_setup() -> (tempfile::TempDir, Arc<dyn BundleStorage>) {
     (dir, store)
 }
 
-/// Drops its test database when dropped, even when the test panics.
+/// The default for `TEST_POSTGRES_URL`.
+#[cfg(feature = "postgres")]
+const DEFAULT_TEST_POSTGRES_URL: &str = "postgresql://hardy:hardy@localhost:5432";
+
+/// Reads `TEST_POSTGRES_URL` (default: `postgresql://hardy:hardy@localhost:5432`),
+/// the base URL of the test server **without** a database name.
+#[cfg(feature = "postgres")]
+pub fn test_postgres_url() -> String {
+    var("TEST_POSTGRES_URL").unwrap_or_else(|_| DEFAULT_TEST_POSTGRES_URL.to_string())
+}
+
+/// Options for the maintenance database (`postgres`) of the server named by
+/// `TEST_POSTGRES_URL`, used to create and drop per-test objects.
+#[cfg(feature = "postgres")]
+pub fn postgres_maintenance_options() -> PgConnectOptions {
+    test_postgres_url()
+        .parse::<PgConnectOptions>()
+        .expect("invalid TEST_POSTGRES_URL")
+        .database("postgres")
+}
+
+/// Drops its test database, and its test role if it has one, when dropped,
+/// even when the test panics.
+///
+/// Construct it before creating the objects it names: `DROP ... IF EXISTS`
+/// makes cleanup correct whether or not creation got that far.
 #[cfg(feature = "postgres")]
 pub struct PostgresTestGuard {
-    maintenance_url: String,
-    db_name: String,
+    maintenance: PgConnectOptions,
+    database: String,
+    role: Option<String>,
+}
+
+#[cfg(feature = "postgres")]
+impl PostgresTestGuard {
+    /// A guard for `database`, and for `role` if given, on the server
+    /// reached through `maintenance`.
+    pub fn new(maintenance: PgConnectOptions, database: String, role: Option<String>) -> Self {
+        Self {
+            maintenance,
+            database,
+            role,
+        }
+    }
+
+    /// Options for the maintenance database the guard cleans up through.
+    pub fn maintenance(&self) -> &PgConnectOptions {
+        &self.maintenance
+    }
+
+    /// Name of the guarded database.
+    pub fn database(&self) -> &str {
+        &self.database
+    }
+
+    /// Name of the guarded role, if any.
+    pub fn role(&self) -> Option<&str> {
+        self.role.as_deref()
+    }
+
+    /// Opens a connection to the maintenance database, panicking with the
+    /// server location (never its credentials) on failure.
+    pub async fn connect_maintenance(&self) -> PgConnection {
+        PgConnection::connect_with(&self.maintenance)
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "connect to postgres ({}:{}/postgres): {e}",
+                    self.maintenance.get_host(),
+                    self.maintenance.get_port()
+                )
+            })
+    }
 }
 
 #[cfg(feature = "postgres")]
 impl Drop for PostgresTestGuard {
     fn drop(&mut self) {
-        let url = self.maintenance_url.clone();
-        let db_name = self.db_name.clone();
+        let maintenance = self.maintenance.clone();
+        let mut statements = vec![format!(
+            "DROP DATABASE IF EXISTS \"{}\" (FORCE)",
+            self.database
+        )];
+        if let Some(role) = &self.role {
+            statements.push(format!("DROP ROLE IF EXISTS \"{role}\""));
+        }
+        let database = self.database.clone();
         // `drop` is synchronous and may run inside a tokio runtime, so the
         // cleanup runs on a thread and runtime of its own. A failure is
-        // reported, not raised, and a leaked database stays visible.
+        // reported, not raised, and a leaked database or role stays visible.
         let result = spawn(move || {
             let runtime = match Builder::new_current_thread().enable_all().build() {
                 Ok(runtime) => runtime,
                 Err(e) => {
-                    eprintln!("warning: no cleanup runtime for test database {db_name}: {e}");
+                    eprintln!("warning: no cleanup runtime for test database {database}: {e}");
                     return;
                 }
             };
             runtime.block_on(async move {
-                let mut conn = match sqlx::postgres::PgConnection::connect(&url).await {
+                let mut conn = match PgConnection::connect_with(&maintenance).await {
                     Ok(conn) => conn,
                     Err(e) => {
-                        eprintln!("warning: cannot connect to drop test database {db_name}: {e}");
+                        eprintln!("warning: cannot connect to drop test database {database}: {e}");
                         return;
                     }
                 };
-                if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "DROP DATABASE IF EXISTS \"{db_name}\" (FORCE)"
-                )))
-                .execute(&mut conn)
-                .await
-                {
-                    eprintln!("warning: failed to drop test database {db_name}: {e}");
+                for statement in statements {
+                    if let Err(e) = sqlx::query(AssertSqlSafe(statement.as_str()))
+                        .execute(&mut conn)
+                        .await
+                    {
+                        eprintln!("warning: test cleanup `{statement}` failed: {e}");
+                    }
                 }
                 let _ = conn.close().await;
             });
@@ -160,7 +242,7 @@ impl Drop for PostgresTestGuard {
         if result.is_err() {
             eprintln!(
                 "warning: the cleanup thread for test database {} panicked",
-                self.db_name
+                self.database
             );
         }
     }
@@ -168,52 +250,40 @@ impl Drop for PostgresTestGuard {
 
 /// Creates a fresh PostgreSQL database for one test.
 ///
-/// Reads `TEST_POSTGRES_URL` (default: `postgresql://hardy:hardy@localhost:5432`)
-/// — this should be the base URL **without** a database name. A unique database
-/// is created for each call and dropped when the returned guard is dropped.
+/// Uses the server named by `TEST_POSTGRES_URL` (see [`test_postgres_url`]).
+/// A unique database is created for each call and dropped when the returned
+/// guard is dropped.
 #[cfg(feature = "postgres")]
 pub async fn postgres_meta_setup() -> (PostgresTestGuard, Arc<dyn MetadataStorage>) {
-    let base_url = var("TEST_POSTGRES_URL")
-        .unwrap_or_else(|_| "postgresql://hardy:hardy@localhost:5432".to_string());
-
-    let base_opts: PgConnectOptions = base_url.parse().expect("invalid TEST_POSTGRES_URL");
-
-    let db_name = format!("hardy_test_{}", Uuid::new_v4().simple());
+    let base_url = test_postgres_url();
+    let guard = PostgresTestGuard::new(
+        postgres_maintenance_options(),
+        format!("hardy_test_{}", Uuid::new_v4().simple()),
+        None,
+    );
+    let db_name = guard.database();
 
     // Create the test database via a single connection (not a pool) to avoid
     // exhausting connection slots when many tests run in parallel.
-    {
-        let mut conn =
-            sqlx::postgres::PgConnection::connect_with(&base_opts.clone().database("postgres"))
-                .await
-                .unwrap_or_else(|e| panic!("connect to postgres ({base_url}/postgres): {e}"));
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "CREATE DATABASE \"{db_name}\""
-        )))
+    let mut conn = guard.connect_maintenance().await;
+    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE \"{db_name}\"")))
         .execute(&mut conn)
         .await
         .expect("create test database");
-        conn.close().await.expect("close maintenance connection");
-    }
+    conn.close().await.expect("close maintenance connection");
 
     let store = Arc::new(
-        hardy_postgres_storage::PostgresStorage::builder()
+        PostgresStorage::builder()
             .database_url(format!("{base_url}/{db_name}"))
-            .max_connections(core::num::NonZeroU32::new(5).unwrap())
+            .max_connections(NonZeroU32::new(5).unwrap())
             .min_connections(1)
             .connect_timeout(Duration::from_secs(10))
             .build(true)
             .await
-            .unwrap_or_else(|e| panic!("open test database ({base_url}/{db_name}): {e}")),
+            .unwrap_or_else(|e| panic!("open test database {db_name}: {e}")),
     );
 
-    (
-        PostgresTestGuard {
-            maintenance_url: format!("{base_url}/postgres"),
-            db_name,
-        },
-        store,
-    )
+    (guard, store)
 }
 
 /// The S3 tests' bucket, per-test prefix and endpoint.

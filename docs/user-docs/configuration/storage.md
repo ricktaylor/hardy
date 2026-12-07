@@ -72,6 +72,8 @@ Recommended for production and multi-container deployments where the
 BPA container needs to be stateless. The database and tables are created
 automatically on first connection.
 
+Connection parameters are provided via the connection URL or the PostgreSQL (libpq) environment variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, …), and the password alone may also come from a password file; see [Environment variables](#postgresql-environment-variables).
+
 A duration string is a number and a unit, from nanoseconds to hours (`30s`, `10m`, `1h 30m`), or an ISO 8601 duration (`PT30S`). Days, weeks, months and years are refused.
 
 | Key | Valid Values | Default | Description |
@@ -93,6 +95,64 @@ storage:
     type: postgres
     database-url: "postgresql://hardy:secret@db.internal/hardy"
 ```
+
+#### PostgreSQL environment variables
+
+The connection URL is passed unchanged to the PostgreSQL driver (`sqlx`), which takes any connection parameter the URL omits from the PostgreSQL environment variables below, so credentials can be kept out of the configuration file and the URL. Values are used verbatim: unlike in a URL, a password containing `@`, `:`, `/` or `%` needs no percent-encoding.
+
+Precedence, from highest to lowest:
+
+1. A parameter given in the connection URL.
+2. Its environment variable.
+3. For the password only, the password file.
+
+| Variable | Description |
+|----------|-------------|
+| `PGHOST` | Server host name, or the directory of a Unix socket. |
+| `PGHOSTADDR` | Server address; takes precedence over `PGHOST`. |
+| `PGPORT` | Server port. |
+| `PGUSER` | User name. |
+| `PGPASSWORD` | Password. |
+| `PGPASSFILE` | Path of the password file. |
+| `PGDATABASE` | Database name. |
+| `PGSSLMODE` | TLS mode. See the note below. |
+| `PGSSLROOTCERT` | Path of the CA certificate used to verify the server. See the note below. |
+| `PGSSLCERT` | Path of the client certificate. See the note below. |
+| `PGSSLKEY` | Path of the client private key. See the note below. |
+| `PGAPPNAME` | `application_name` reported to the server. |
+| `PGOPTIONS` | Extra options sent to the server at connection start (e.g. `-c search_path=hardy`). |
+
+These thirteen are the only variables read. Other libpq variables, such as `PGCONNECT_TIMEOUT`, `PGSERVICE`, `PGTARGETSESSIONATTRS` and `PGSSLPASSWORD`, have no effect. Defaults for unset variables, and the handling of invalid values, are those of `sqlx`; see the [`PgConnectOptions` documentation](https://docs.rs/sqlx/0.9/sqlx/postgres/struct.PgConnectOptions.html).
+
+!!! warning
+    Always name the user, in the URL or in `PGUSER`. When neither is set the driver does not fall back to the operating system user name: it connects as the literal user `anonymous`, and the database name, when also unset, defaults to the same. Peer authentication over a local Unix socket therefore does not work without an explicit user.
+
+The password file uses the libpq format (`host:port:database:user:password`, one entry per line). It is read from `PGPASSFILE`, or `~/.pgpass` when `PGPASSFILE` is unset, and is consulted only when neither the URL nor `PGPASSWORD` supplies a password. Two differences from libpq: a password file whose permissions are not `0600` is ignored, and when `PGPASSFILE` has no matching entry `~/.pgpass` is tried as well.
+
+A connection URL is still required. It comes from `database-url` or, when that is absent, from the `DATABASE_URL` environment variable; `database-url: "postgresql://"` (or `DATABASE_URL=postgresql://`) is the shortest way to take every parameter from the `PG*` variables. For example, to keep the server location in the configuration file and supply the credentials from a Kubernetes Secret mounted as a password file:
+
+```yaml
+storage:
+  metadata:
+    type: postgres
+    database-url: "postgresql://db.internal:5432/hardy"
+```
+
+```sh
+PGUSER=hardy
+PGPASSFILE=/var/run/secrets/hardy/pgpass
+```
+
+where the Secret is mounted with `defaultMode: 0600` and contains:
+
+```text
+db.internal:5432:hardy:hardy:secret
+```
+
+Prefer a password file to `PGPASSWORD`: a process environment can be read by other local users through `/proc/<pid>/environ`.
+
+!!! note
+    The server is currently built without TLS support for PostgreSQL connections: `sslmode` values `require`, `verify-ca` and `verify-full` fail to connect, `prefer` (the default) connects without TLS, and `PGSSLROOTCERT`, `PGSSLCERT` and `PGSSLKEY` have no effect.
 
 ## `storage.bundle` — Bundle Data Backend
 

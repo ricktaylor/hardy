@@ -33,7 +33,7 @@ Start PostgreSQL:
 docker compose -f tests/storage/compose.storage-tests.yml up -d postgres
 ```
 
-`TEST_POSTGRES_URL` must point to the server without a database name. Each test creates and drops its own isolated database automatically.
+`TEST_POSTGRES_URL` must point to the server without a database name, over TCP rather than a Unix socket. Each test creates and drops its own isolated database automatically. The libpq environment variable tests (`tests/postgres_libpq_env.rs`) also create and drop their own role, so this role must be allowed to create roles, and the server must use password authentication.
 
 ```sh
 TEST_POSTGRES_URL=postgresql://hardy:hardy@localhost:5432 \
