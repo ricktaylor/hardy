@@ -1,11 +1,16 @@
 use std::{
-    fmt::{self, Debug, Formatter},
+    fmt::{self, Debug, Display, Formatter},
     io::{self, ErrorKind},
+    num::ParseIntError,
     path::{Path, PathBuf},
 };
 
 use chumsky::prelude::*;
 use hardy_bpa::routing::RouteAction;
+use hardy_bpv7::{
+    eid::{self, Eid},
+    status_report::{self, ReasonCode},
+};
 use hardy_eid_patterns::EidPattern;
 use thiserror::Error;
 use tokio::fs::read_to_string;
@@ -15,17 +20,79 @@ use super::agent::StaticRoute;
 type Span = SimpleSpan<usize>;
 type Extra<'a> = extra::Err<Rich<'a, char, Span>>;
 
-fn pattern<'a>() -> impl Parser<'a, &'a str, EidPattern, Extra<'a>> {
+/// The reason a static-routes value was refused.
+///
+/// Each message names the value, so the diagnostic says which value on the
+/// line is wrong.
+#[derive(Debug, Error)]
+enum ValueError {
+    /// The EID pattern does not parse.
+    #[error("invalid EID pattern: {}", first_line(.0))]
+    Pattern(#[source] hardy_eid_patterns::Error),
+
+    /// The next hop is not an EID.
+    #[error("invalid next-hop EID: {}", first_line(.0))]
+    NextHop(#[source] eid::Error),
+
+    /// The reason code is not a number.
+    #[error("invalid reason code: {0}")]
+    ReasonCodeNumber(#[source] ParseIntError),
+
+    /// The number is not a status report reason code.
+    #[error("invalid reason code: {0}")]
+    ReasonCode(#[source] status_report::Error),
+
+    /// The priority is not a `u32`.
+    #[error("invalid priority: {0}")]
+    Priority(#[source] ParseIntError),
+}
+
+/// Returns the first line of an error's text.
+///
+/// An EID parser's error renders its own caret under the token on the lines
+/// after the first, and the diagnostic draws its own.
+fn first_line(e: &impl Display) -> String {
+    let text = e.to_string();
+    text.lines()
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_owned()
+}
+
+/// Converts a parsed token into a value.
+///
+/// A token the conversion refuses still counts as parsed: the error is
+/// emitted at the token with the value's own message, and the rest of the
+/// line is still parsed. The value is then `None`, and the emitted error
+/// refuses the file.
+fn converted<'a, P, T>(
+    parser: P,
+    convert: impl Fn(&str) -> Result<T, ValueError>,
+) -> impl Parser<'a, &'a str, Option<T>, Extra<'a>>
+where
+    P: Parser<'a, &'a str, &'a str, Extra<'a>>,
+{
+    parser.validate(move |token, extra, emitter| {
+        convert(token)
+            .inspect_err(|e| emitter.emit(Rich::custom(extra.span(), e.to_string())))
+            .ok()
+    })
+}
+
+fn non_ws_token<'a>() -> impl Parser<'a, &'a str, &'a str, Extra<'a>> {
     any()
         .filter(|c: &char| !c.is_whitespace())
         .repeated()
         .at_least(1)
         .to_slice()
-        .try_map(|s: &str, span| {
-            s.parse()
-                .map_err(|e| Rich::custom(span, format!("invalid EID pattern: {e}")))
-        })
-        .labelled("EID pattern")
+}
+
+fn pattern<'a>() -> impl Parser<'a, &'a str, Option<EidPattern>, Extra<'a>> {
+    converted(non_ws_token(), |token| {
+        token.parse().map_err(ValueError::Pattern)
+    })
+    .labelled("EID pattern")
 }
 
 /// A keyword that matches a word whatever its ASCII case.
@@ -51,69 +118,66 @@ fn keyword<'a>(word: &'static str) -> impl Parser<'a, &'a str, (), Extra<'a>> {
     text::ascii::keyword(AnyCase(word)).ignored()
 }
 
-fn drop_action<'a>() -> impl Parser<'a, &'a str, RouteAction, Extra<'a>> {
+fn reason_code(token: &str) -> Result<ReasonCode, ValueError> {
+    let code: u64 = token.parse().map_err(ValueError::ReasonCodeNumber)?;
+    code.try_into().map_err(ValueError::ReasonCode)
+}
+
+/// Parses a drop action.
+///
+/// `Drop(None)` is a drop with no reason given, not a refused one.
+fn drop_action<'a>() -> impl Parser<'a, &'a str, Option<RouteAction>, Extra<'a>> {
     keyword("drop")
-        .then(
+        .ignore_then(
             text::inline_whitespace()
                 .at_least(1)
-                .ignore_then(text::int(10))
-                .try_map(|s: &str, span| {
-                    let code: u64 = s
-                        .parse()
-                        .map_err(|e| Rich::custom(span, format!("invalid reason code: {e}")))?;
-                    code.try_into()
-                        .map_err(|e| Rich::custom(span, format!("invalid reason code: {e}")))
-                })
+                .ignore_then(converted(text::int(10), reason_code))
                 .or_not(),
         )
-        .map(|(_, reason)| RouteAction::Drop(reason))
+        .map(|reason| match reason {
+            None => Some(RouteAction::Drop(None)),
+            Some(code) => code.map(|code| RouteAction::Drop(Some(code))),
+        })
         .labelled("drop action")
 }
 
-fn via_action<'a>() -> impl Parser<'a, &'a str, RouteAction, Extra<'a>> {
+fn via_action<'a>() -> impl Parser<'a, &'a str, Option<RouteAction>, Extra<'a>> {
     keyword("via")
         .then(text::inline_whitespace().at_least(1))
         .ignore_then(
-            any()
-                .filter(|c: &char| !c.is_whitespace())
-                .repeated()
-                .at_least(1)
-                .to_slice()
-                .try_map(|s: &str, span| {
-                    s.parse()
-                        .map_err(|e| Rich::custom(span, format!("invalid next-hop EID: {e}")))
-                })
-                .labelled("next-hop EID"),
+            converted(non_ws_token(), |token| {
+                token.parse::<Eid>().map_err(ValueError::NextHop)
+            })
+            .labelled("next-hop EID"),
         )
-        .map(RouteAction::Via)
+        .map(|eid| eid.map(RouteAction::Via))
         .labelled("via action")
 }
 
-fn reflect_action<'a>() -> impl Parser<'a, &'a str, RouteAction, Extra<'a>> {
+fn reflect_action<'a>() -> impl Parser<'a, &'a str, Option<RouteAction>, Extra<'a>> {
     keyword("reflect")
-        .to(RouteAction::Reflect)
+        .to(Some(RouteAction::Reflect))
         .labelled("reflect action")
 }
 
-fn action<'a>() -> impl Parser<'a, &'a str, RouteAction, Extra<'a>> {
+fn action<'a>() -> impl Parser<'a, &'a str, Option<RouteAction>, Extra<'a>> {
     choice((drop_action(), via_action(), reflect_action())).labelled("action")
 }
 
-fn priority<'a>() -> impl Parser<'a, &'a str, u32, Extra<'a>> {
+fn priority<'a>() -> impl Parser<'a, &'a str, Option<u32>, Extra<'a>> {
     keyword("priority")
         .then(text::inline_whitespace().at_least(1))
         .ignore_then(
-            text::int(10)
-                .try_map(|s: &str, span| {
-                    s.parse()
-                        .map_err(|e| Rich::custom(span, format!("invalid priority: {e}")))
-                })
-                .labelled("priority value"),
+            converted(text::int(10), |token| {
+                token.parse().map_err(ValueError::Priority)
+            })
+            .labelled("priority value"),
         )
         .labelled("priority")
 }
 
-fn route<'a>(default_priority: u32) -> impl Parser<'a, &'a str, StaticRoute, Extra<'a>> {
+/// Parses a route, or `None` when one of its values was refused.
+fn route<'a>(default_priority: u32) -> impl Parser<'a, &'a str, Option<StaticRoute>, Extra<'a>> {
     pattern()
         .then(
             text::inline_whitespace()
@@ -127,10 +191,12 @@ fn route<'a>(default_priority: u32) -> impl Parser<'a, &'a str, StaticRoute, Ext
                 .ignore_then(priority())
                 .or_not(),
         )
-        .map(move |((pattern, action), priority)| StaticRoute {
-            pattern,
-            action,
-            priority: priority.unwrap_or(default_priority),
+        .map(move |((pattern, action), priority)| {
+            Some(StaticRoute {
+                pattern: pattern?,
+                action: action?,
+                priority: priority.unwrap_or(Some(default_priority))?,
+            })
         })
         .labelled("route")
 }
@@ -142,7 +208,7 @@ fn line<'a>(default_priority: u32) -> impl Parser<'a, &'a str, Option<StaticRout
                 .then(any().and_is(text::newline().not()).repeated())
                 .ignored()
                 .to(None),
-            route(default_priority).map(Some),
+            route(default_priority),
             empty().to(None),
         )))
         .then_ignore(text::inline_whitespace())
@@ -282,6 +348,19 @@ mod test {
                     errors.iter().map(|e| format!("{e}")).collect::<Vec<_>>()
                 )
             })
+    }
+
+    // Every diagnostic for `input`, rendered.
+    fn diagnostics(input: &str) -> Vec<String> {
+        let errors = routes(DEFAULT_PRIORITY)
+            .parse(input)
+            .into_result()
+            .unwrap_err();
+        let starts = line_starts(input);
+        errors
+            .iter()
+            .map(|e| format_error(input, &starts, e))
+            .collect()
     }
 
     fn parse_err(input: &str) {
@@ -476,6 +555,68 @@ mod test {
         let lines: Vec<_> = diagnostic.lines().collect();
         assert_eq!(lines[1], "  ipn:*.*.* Broken", "{diagnostic}");
         assert!(lines[0].starts_with("line 2: "), "{diagnostic}");
+    }
+
+    // The caret is on the value, not at the start of the line.
+    #[test]
+    fn refused_values_report_their_own_message() {
+        let cases = [
+            (
+                "notapattern via ipn:0.1.0",
+                "notapattern",
+                "invalid EID pattern: Parse error: notapattern",
+            ),
+            (
+                "ipn:*.*.* via notaneid",
+                "notaneid",
+                "invalid next-hop EID: Parse error: notaneid",
+            ),
+            (
+                "ipn:99.*.* drop 255",
+                "255",
+                "invalid reason code: Reserved Status Report Reason Code (255)",
+            ),
+            (
+                "ipn:99.*.* drop 99999999999999999999",
+                "99999999999999999999",
+                "invalid reason code: number too large to fit in target type",
+            ),
+            (
+                "ipn:*.*.* via ipn:0.1.0 priority 99999999999",
+                "99999999999",
+                "invalid priority: number too large to fit in target type",
+            ),
+        ];
+        for (input, token, message) in cases {
+            let caret = " ".repeat(input.find(token).unwrap());
+            assert_eq!(
+                diagnostics(input),
+                [format!("line 1: {message}\n  {input}\n  {caret}^")],
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_refused_value_is_reported() {
+        let firsts: Vec<_> = diagnostics("ipn:*.*.* via notaneid priority 99999999999")
+            .iter()
+            .map(|d| d.lines().next().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            firsts,
+            [
+                "line 1: invalid next-hop EID: Parse error: notaneid",
+                "line 1: invalid priority: number too large to fit in target type",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_eid_diagnostic_has_one_caret() {
+        let diagnostics = diagnostics("notapattern via ipn:0.1.0");
+        assert_eq!(diagnostics[0].matches('^').count(), 1, "{}", diagnostics[0]);
+        assert_eq!(diagnostics[0].lines().count(), 3, "{}", diagnostics[0]);
     }
 
     // A word that starts with `drop` is reported where it starts, not as

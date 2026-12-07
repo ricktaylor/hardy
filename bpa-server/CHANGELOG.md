@@ -25,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 - A static-routes parse error shows its line cut to a window around the caret, counted in characters. An error past column 65,535 used to panic while its caret was built, and a file whose lines end in a carriage return alone reports the right line number.
 - A word in the static-routes file that starts with a keyword, such as `dropped`, is reported where the word starts, not as `drop` followed by `ped`.
+- A refused static-routes value is reported at the value with its own message, such as `invalid priority: number too large to fit in target type`. The messages for a bad EID pattern, next hop, reason code and priority were never shown: the parser's generic `found … expected …` text replaced each of them, so `drop 255` read `found '2' expected inline whitespace, priority, newline, or end of input`. Every refused value in the file is reported, until the parser meets a line it cannot read at all.
 - A watched static-routes file that fails to read or parse on reload keeps the installed routes. Previously the error became an empty route list, so one bad edit withdrew every static route, operator `drop` routes included.
 - An edit that only names the default priority on a static route, or drops it, no longer withdraws and re-adds the route.
 
