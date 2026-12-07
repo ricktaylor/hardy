@@ -1,9 +1,4 @@
-/*!
-This module provides functionality for handling Cyclic Redundancy Checks (CRCs)
-for bundles, as specified in RFC 9171. It supports different CRC types and
-provides functions for parsing and validating CRCs from incoming bundles, as
-well as appending CRCs to outgoing bundles.
-*/
+//! Block CRCs (RFC 9171 §4.2.2).
 
 use alloc::vec::Vec;
 
@@ -18,28 +13,28 @@ const CASTAGNOLI: ::crc::Crc<u32> = ::crc::Crc::<u32>::new(&::crc::CRC_32_ISCSI)
 /// Errors that can occur during CRC processing.
 #[derive(Error, Debug)]
 pub enum Error {
-    /// Indicates that an invalid or unsupported CRC type was specified.
-    #[error("Invalid CRC Type {0}")]
+    /// The CRC type code is unrecognised.
+    #[error("invalid CRC type {0}")]
     InvalidType(u64),
 
-    /// Indicates that a block has a CRC value but no CRC type was specified.
-    #[error("Block has a CRC value with no CRC type specified")]
+    /// The block carries a CRC value but declares no CRC type.
+    #[error("block has a CRC value with no CRC type specified")]
     UnexpectedCrcValue,
 
-    /// Indicates that the calculated CRC value does not match the one in the block.
-    #[error("Incorrect CRC value")]
+    /// The computed CRC does not match the block's.
+    #[error("incorrect CRC value")]
     IncorrectCrc,
 
-    /// Indicates that a CRC value was expected but not found.
-    #[error("Missing CRC value")]
+    /// The block declares a CRC type but carries no value.
+    #[error("missing CRC value")]
     MissingCrc,
 
-    /// An error occurred during CBOR decoding.
+    /// The CBOR does not decode.
     #[error(transparent)]
     InvalidCBOR(#[from] hardy_cbor::decode::Error),
 }
 
-/// Represents the type of CRC used in a bundle block.
+/// The CRC type of a block (RFC 9171 §4.2.2).
 #[allow(non_camel_case_types)]
 #[derive(Default, Debug, Copy, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -95,18 +90,7 @@ impl FromCbor for CrcType {
     }
 }
 
-/// Appends a CRC value to a block's data.
-///
-/// This function is intended for internal use when creating a bundle.
-/// It calculates the CRC of the provided data and appends the CRC value
-/// in the correct format.
-///
-/// # Arguments
-/// * `crc_type` - The type of CRC to append.
-/// * `data` - The data to which the CRC will be appended.
-///
-/// # Returns
-/// A `Result` containing the data with the appended CRC, or an `Error` if the CRC type is invalid.
+/// Appends the CRC of `data` to it in wire form.
 pub(super) fn append_crc_value(crc_type: CrcType, mut data: Vec<u8>) -> Result<Vec<u8>, Error> {
     if matches!(crc_type, CrcType::None) {
         return Ok(data);
@@ -119,18 +103,10 @@ pub(super) fn append_crc_value(crc_type: CrcType, mut data: Vec<u8>) -> Result<V
     Ok(data)
 }
 
-/// Incremental CRC builder/verifier.
+/// An incremental CRC over a block's bytes.
 ///
-/// Owns the per-CRC-type facts ({algorithm, value length, big-endian
-/// finalisation}) so the rest of the crate doesn't duplicate them.
-/// Construct with [`Digest::new`] (errors for [`CrcType::None`] and
-/// unrecognised types), then push the block bytes through
-/// [`push`](Self::push) — substituting [`push_zeros`](Self::push_zeros)
-/// where the CRC value's own bytes live in the wire form. The parse path
-/// checks the result against the wire-form value with
-/// [`verify`](Self::verify) (no allocation); the emit path retrieves the
-/// computed bytes with [`finalize`](Self::finalize) and appends them.
-/// Both consume the digest, so each instance is used exactly once.
+/// [`push_zeros`](Self::push_zeros) stands in for the CRC value's own bytes,
+/// and [`verify`](Self::verify) or [`finalize`](Self::finalize) consumes it.
 pub struct Digest {
     state: DigestState,
 }
@@ -141,9 +117,7 @@ enum DigestState {
 }
 
 impl Digest {
-    /// Constructs a new digest for the given CRC type. Errors for
-    /// [`CrcType::None`] (no CRC is expected — don't create a digest)
-    /// and [`CrcType::Unrecognised`] (unknown wire-form code).
+    /// Errors for [`CrcType::None`] and [`CrcType::Unrecognised`].
     pub fn new(crc_type: CrcType) -> Result<Self, Error> {
         let state = match crc_type {
             CrcType::CRC16_X25 => DigestState::Crc16(X25.digest()),
@@ -154,10 +128,8 @@ impl Digest {
         Ok(Self { state })
     }
 
-    /// CBOR byte-string head byte for the wire-form CRC value
-    /// (`0x42` for CRC-16, `0x44` for CRC-32). Per RFC 9171 §4.2.2 the
-    /// CRC is always encoded as a definite-length byte string of the
-    /// type-specific width.
+    /// The byte-string head of the wire-form CRC value (RFC 9171 §4.2.2):
+    /// `0x42` for CRC-16, `0x44` for CRC-32.
     pub fn cbor_head(&self) -> u8 {
         match self.state {
             DigestState::Crc16(_) => 0x42,
@@ -165,7 +137,6 @@ impl Digest {
         }
     }
 
-    /// Pushes bytes into the running digest.
     pub fn push(&mut self, data: &[u8]) {
         match &mut self.state {
             DigestState::Crc16(d) => d.update(data),
@@ -173,12 +144,10 @@ impl Digest {
         }
     }
 
-    /// Pushes the CRC value's width in zero bytes (2 for CRC-16, 4 for
-    /// CRC-32) into the running digest. Used at the position where the
-    /// wire-form CRC value lives — the parse path then compares its
-    /// actual bytes via [`verify`](Self::verify); the emit path retrieves
-    /// the computed bytes via [`finalize`](Self::finalize). Returns the
-    /// number of zero bytes pushed for offset arithmetic.
+    /// Pushes the CRC value's width in zero bytes, as the value is hashed in
+    /// the wire form.
+    ///
+    /// Returns the count.
     pub fn push_zeros(&mut self) -> usize {
         match self.state {
             DigestState::Crc16(_) => {
@@ -192,11 +161,8 @@ impl Digest {
         }
     }
 
-    /// Finalises the digest and checks the computed CRC value against an
-    /// `expected` wire-form value bytestring, returning `true` on a match.
-    /// This is the parse path: the comparison is made against the
-    /// big-endian bytes on the stack, so — unlike [`finalize`](Self::finalize)
-    /// — nothing is allocated. A length mismatch compares as unequal.
+    /// Returns `true` if the computed CRC equals `expected`, compared on the
+    /// stack without allocating.
     pub fn verify(self, expected: &[u8]) -> bool {
         match self.state {
             DigestState::Crc16(d) => expected == d.finalize().to_be_bytes(),
@@ -204,10 +170,7 @@ impl Digest {
         }
     }
 
-    /// Finalises the digest and returns the computed CRC value as
-    /// big-endian bytes (2 for CRC-16, 4 for CRC-32). This is the emit
-    /// path; the parse path checks against the wire-form value with
-    /// [`verify`](Self::verify) instead, which avoids the allocation.
+    /// The computed CRC as big-endian bytes.
     pub fn finalize(self) -> Vec<u8> {
         match self.state {
             DigestState::Crc16(d) => d.finalize().to_be_bytes().to_vec(),

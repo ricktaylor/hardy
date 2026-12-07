@@ -1,13 +1,4 @@
-/*!
-Applies queued rewrites (block removals and non-canonical re-emits) to a
-structurally-parsed bundle, returning a fresh [`Bundle`]
-and the chunk plan describing the new wire bytes.
-
-This is the apply step that consumers reach for after composing the
-classification / decrypt / verify primitives in [`crate::checks`] to decide
-*what* to rewrite. The heavy lifting (the BPSec cascade through
-BCB-encrypted BIBs) lives in [`crate::editor`] / `bpsec::edit`.
-*/
+//! Applies queued block removals and re-emits to a parsed bundle.
 
 use alloc::vec::Vec;
 
@@ -16,28 +7,14 @@ use crate::{
     bpsec::{self, edit::BPSecEditor},
     editor::{Chunk, Editor},
 };
-/// Apply queued rewrites. Bulk-removes via
-/// [`BPSecEditor::remove_blocks`] (which handles cascading
-/// through BCB-encrypted BIBs internally), then applies non-canonical
-/// re-emits.
+/// Applies the queued rewrites: removals through
+/// [`BPSecEditor::remove_blocks`], then the non-canonical re-emits.
 ///
-/// Returns `Some((new_bundle, chunks))` when at least one block was
-/// removed or re-emitted; returns `None` when the cascade silently
-/// pulled all requested targets back (no Encrypt key) and there were
-/// no re-emits — caller can return `Valid` instead of `Rewritten`.
+/// `None` when nothing changed, as when the cascade pulled every target back.
 ///
-/// Caller is responsible for the "nothing to do" short-circuit on
-/// empty `to_update` + empty `to_remove`: don't call this in that case.
-///
-/// **Precondition:** the bundle's BCB/BIB OperationSets must already have
-/// been validated — every in-tree caller runs [`crate::checks::verify`]
-/// first, which parses and accepts those OperationSets and decrypts every
-/// covered BIB. The editor operations below only re-parse those same
-/// (already-accepted) OperationSets and re-decrypt those same BIBs with the
-/// same `key_source`, so on a validated bundle they cannot fail; an editor
-/// error here is an unreachable invariant violation (a logic bug), and is
-/// surfaced as a panic carrying the underlying error rather than a
-/// recoverable `Err`.
+/// The bundle's operation sets must already be validated, as by
+/// [`crate::checks::verify`]: the editor re-parses and re-decrypts only what
+/// that accepted, so an editor error here is a logic bug and panics.
 #[allow(clippy::result_large_err)]
 pub fn apply_rewrites<'a>(
     data: &'a [u8],
@@ -48,15 +25,11 @@ pub fn apply_rewrites<'a>(
 ) -> Result<Option<(Bundle, Vec<Chunk>)>, Error> {
     let mut editor = Editor::new(bundle, data);
 
-    // Bulk-remove with full BPSec cascade. Lenient: any covered BIB that
-    // would be partially shrunk without an available Encrypt key has its
-    // targets silently retained.
     let removed_any = if to_remove.is_empty() {
         false
     } else {
-        // Unreachable on a validated bundle (see precondition): the cascade
-        // only re-parses already-accepted OperationSets and re-decrypts BIBs
-        // `checks::verify` already decrypted, so an error is a logic bug.
+        // Unreachable on a validated bundle: the cascade re-parses only
+        // accepted operation sets.
         let (ed, removed) = editor
             .remove_blocks(to_remove, key_source)
             .unwrap_or_else(|(_, e)| {
@@ -70,8 +43,7 @@ pub fn apply_rewrites<'a>(
         return Ok(None);
     }
 
-    // Non-canonical re-emits. `block_number` comes from `to_update`, which
-    // only names existing blocks, so `update_block` cannot fail here.
+    // `to_update` names only existing blocks, so `update_block` cannot fail.
     for (block_number, payload) in to_update {
         editor = editor
             .update_block_inner(block_number)

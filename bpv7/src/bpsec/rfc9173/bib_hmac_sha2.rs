@@ -14,9 +14,9 @@ use crate::{
     eid,
 };
 
-/// The RFC 9173 §3.3.1 variant parameter. A foreign wire value is a
-/// legitimate RFC 9172 pass-through state, carried as `Unrecognised`;
-/// `as_variant` never produces it, so it cannot reach the sign dispatch.
+/// The RFC 9173 §3.3.1 variant parameter.
+///
+/// A foreign wire value is carried as `Unrecognised`.
 #[allow(clippy::upper_case_acronyms)]
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -139,22 +139,12 @@ impl ToCbor for Results {
     }
 }
 
-/// Incremental verifier for one HMAC-SHA2 payload-target operation.
+/// An incremental verifier for one HMAC-SHA2 payload-target operation,
+/// created by `begin_verify` with the header parts absorbed.
 ///
-/// Created by the crate's streaming `begin_verify` with every
-/// header-resident IPPT part already absorbed; the caller feeds the target's
-/// block-type-specific data through [`update`](Self::update) as it streams
-/// past, then settles the operation with [`finish`](Self::finish).
-///
-/// The verifier owns everything it needs — the MAC state keyed with the
-/// resolved content-encryption key — so it is deliberately `Send` and may
-/// cross `await` points and task boundaries: the streamed target's bytes
-/// are not resident, so the keyed state must live for the duration of the
-/// drain. This is a recorded exception to the header pass's
-/// no-key-material-across-awaits rule. The CEK copy `begin_verify` resolves
-/// is zeroized once the MAC is keyed, but the MAC state itself — the `hmac`
-/// crate's inner and outer pads, derived from the key — is not zeroized
-/// when the verifier drops: the crate's zeroize support is not enabled.
+/// It owns the keyed MAC state so it can cross `await` points during the
+/// drain; the `hmac` pads are not zeroized on drop, as the crate's zeroize
+/// support is off.
 #[must_use = "an unfinished verifier is an unchecked integrity statement — call finish()"]
 pub struct Verifier {
     mac: MacInner,
@@ -191,7 +181,7 @@ impl MacInner {
         }
     }
 
-    // Constant-time comparison against an expected tag.
+    /// Compared in constant time.
     fn verify_tag(self, expected: &MacTag) -> bool {
         match self {
             Self::S256(mac) => expected.verify(mac),
@@ -200,7 +190,6 @@ impl MacInner {
         }
     }
 
-    // The finished tag, for signing.
     fn finalize_tag(self) -> MacTag {
         match self {
             Self::S256(mac) => MacTag::from_mac(mac),
@@ -211,14 +200,12 @@ impl MacInner {
 }
 
 impl Verifier {
-    /// Absorb the next run of the target's block-type-specific data.
+    /// Absorbs the next run of the target's block-type-specific data.
     pub fn update(&mut self, bytes: &[u8]) {
         self.mac.update(bytes);
     }
 
-    /// Settle the operation: every byte of the target's data has been
-    /// absorbed. Fails with [`Error::IntegrityCheckFailed`] on tag mismatch
-    /// (constant-time comparison).
+    /// Fails with [`Error::IntegrityCheckFailed`] on a tag mismatch.
     pub fn finish(self) -> Result<(), Error> {
         if self.mac.verify_tag(&self.expected) {
             Ok(())
@@ -228,12 +215,8 @@ impl Verifier {
     }
 }
 
-// Absorb a fully-resident target's byte-string head and body: the target's
-// canonical form for a primary-block target (RFC 9172 §4), its
-// block-type-specific data otherwise. The head is sized from the resident
-// payload's own length, not the block's parsed extent — the editor's
-// in-flight template carries a placeholder `Block.data` range. Shared by
-// `sign` and the resident path of `Operation::verify`.
+/// The head is sized from the resident payload, not the parsed extent, as the
+/// editor's in-flight template carries a placeholder `data` range.
 fn absorb_resident_target(mac: &mut MacInner, args: &bib::OperationArgs) -> Result<(), Error> {
     let (target_block, payload) = args
         .blocks
@@ -250,20 +233,15 @@ fn absorb_resident_target(mac: &mut MacInner, args: &bib::OperationArgs) -> Resu
     Ok(())
 }
 
-// Absorb the IPPT parts that precede the target's byte-string: the scope
-// flags and the optional header parts (which RFC 9173 §3.7 omits for a
-// primary-block target). The single source of the IPPT header rules; each
-// caller then emits the target's byte-string head + body — the resident
-// path in one step (`absorb_resident_target`), the streaming `begin_verify`
-// path by emitting the head then feeding the body through `Verifier::update`.
+/// The IPPT parts before the target's byte string.
+///
+/// RFC 9173 §3.7 omits the header parts for a primary-block target.
 fn ippt_prefix(
     mac: &mut MacInner,
     flags: &ScopeFlags,
     args: &bib::OperationArgs,
 ) -> Result<(), Error> {
-    // RFC 9173 §3.7 step 1: the IPPT starts with the scope flags with
-    // reserved and unassigned bits set to 0, so only the named flags are
-    // carried over.
+    // RFC 9173 §3.7 step 1: reserved and unassigned scope bits are 0.
     mac.update(
         &emit(&ScopeFlags {
             include_primary_block: flags.include_primary_block,
@@ -339,20 +317,17 @@ fn as_variant(alg: Option<key::KeyAlgorithm>) -> Option<ShaVariant> {
     }
 }
 
-// Whether operations under `flags` can share one BIB. A BIB carries one
-// parameter set, its wrapped key included, for every target (RFC 9173
-// §3.3.2, §3.8.2), so sharing costs nothing in keying; but a scope that
-// includes the security header binds each result to the BIB's own block
-// number, which an RFC 9172 §3.9 split at a waypoint changes, breaking the
-// moved results (RFC 9172 erratum 8723).
+/// Returns `true` if operations under `flags` can share one BIB: a scope that
+/// includes the security header binds each result to the BIB's block number,
+/// which an RFC 9172 §3.9 split changes (erratum 8723).
 pub fn can_share(flags: &ScopeFlags) -> bool {
     !flags.clone().canonicalize().include_security_header
 }
 
-// The keying one BIB's operations share. The BIB carries one parameter
-// set, so under key wrap one CEK, wrapped once into those parameters, keys
-// every target's HMAC (RFC 9173 §3.8.2); a direct key keys them all
-// itself. No `Debug`: it holds key material.
+/// The keying one BIB's operations share: one wrapped CEK or one direct key
+/// (RFC 9173 §3.8.2).
+///
+/// No `Debug`: it holds key material.
 pub struct Keying<'k> {
     variant: ShaVariant,
     key: &'k [u8],
@@ -420,8 +395,8 @@ impl Operation {
         matches!(self.parameters.variant, ShaVariant::Unrecognised(_))
     }
 
-    // Whether the integrity scope puts the primary block in this
-    // operation's IPPT (RFC 9173 §3.7 step 2).
+    /// Returns `true` if the scope puts the primary block in the IPPT (RFC
+    /// 9173 §3.7 step 2).
     pub fn scope_includes_primary(&self) -> bool {
         self.parameters
             .flags
@@ -430,8 +405,7 @@ impl Operation {
             .include_primary_block
     }
 
-    // One target's operation under `keying`, the keying its BIB's
-    // operations share.
+    /// Signs one target under the keying its BIB's operations share.
     pub fn sign(
         keying: &Keying,
         scope_flags: ScopeFlags,
@@ -455,15 +429,10 @@ impl Operation {
         })
     }
 
-    /// Begin incremental verification of this operation against a target
-    /// whose block-type-specific data is not resident (the streaming
-    /// ingress drain). Absorbs every header-resident IPPT part — the
-    /// target's data length comes from its parsed extent — and returns the
-    /// [`Verifier`] the caller feeds as the data streams past.
+    /// For a target whose data is not resident: the header-resident IPPT parts
+    /// are absorbed here and the [`Verifier`] is fed the rest.
     ///
-    /// The resolved key material is *copied* into the returned MAC state
-    /// (see [`Verifier`] for the recorded key-handling exception).
-    /// [`Error::NoKey`] means no usable key: the caller's policy skip.
+    /// [`Error::NoKey`] is the caller's policy skip.
     pub(crate) fn begin_verify<K>(
         &self,
         key_source: &K,
@@ -474,12 +443,8 @@ impl Operation {
     {
         let mut mac = self.prepared_mac(key_source, args)?;
 
-        // The streamed target's bytes are not resident, so the byte-string
-        // head sizes from the parsed extent — the drain feeds exactly that
-        // many bytes through `Verifier::update`. (The resident `verify` path
-        // sizes its head from the payload's own length in
-        // `absorb_resident_target`, because the editor's in-flight template
-        // carries a placeholder `Block.data` range.)
+        // The head is sized from the parsed extent, as the bytes are not
+        // resident; the drain feeds exactly that many.
         let target_block = args
             .blocks
             .block_header(args.target)
@@ -493,14 +458,10 @@ impl Operation {
         })
     }
 
-    /// Verify a fully-resident target block. The all-in-one counterpart to
-    /// the crate's streaming `begin_verify`: it can't reuse that path
-    /// (which sizes the byte-string head from the parsed extent and streams
-    /// raw bytes — wrong for a primary-block target's canonical form, and
-    /// for the editor's placeholder extent during signing), but it shares
-    /// every other primitive — [`prepared_mac`](Self::prepared_mac) for the
-    /// IPPT header, `absorb_resident_target` for the resident head + body,
-    /// and [`Verifier::finish`] for the constant-time settle.
+    /// For a resident target.
+    ///
+    /// It cannot ride `begin_verify`, whose streamed head is wrong for the
+    /// primary block's canonical form and the editor's placeholder extent.
     pub fn verify<K>(&self, key_source: &K, args: &bib::OperationArgs) -> Result<(), Error>
     where
         K: key::KeySource + ?Sized,
@@ -513,10 +474,7 @@ impl Operation {
         verifier.finish()
     }
 
-    // The setup both verification paths share: resolve the key, build the
-    // MAC, and absorb the IPPT header parts (`ippt_prefix`). Each path then
-    // emits the target's byte-string head + body its own way — the one step
-    // that legitimately differs (resident length vs streamed extent).
+    /// The MAC both paths share, with the IPPT header absorbed.
     fn prepared_mac<K>(&self, key_source: &K, args: &bib::OperationArgs) -> Result<MacInner, Error>
     where
         K: key::KeySource + ?Sized,
@@ -527,11 +485,7 @@ impl Operation {
         Ok(mac)
     }
 
-    // The single verification-key resolver, shared by `verify` and
-    // `begin_verify`: the unwrapped CEK in key-wrap mode, a copy of the
-    // KeySource's key in direct mode — owned, because a streaming verifier
-    // outlives the KeySource borrow (the resident path pays one small key
-    // copy for the shared code path).
+    /// Owned, as a streaming verifier outlives the `KeySource` borrow.
     fn resolve_cek_owned<K>(
         &self,
         key_source: &K,

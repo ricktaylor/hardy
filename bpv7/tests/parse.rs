@@ -1,8 +1,3 @@
-//! Integration tests for the structural parser — `hardy_bpv7::parse`'s
-//! public-API acceptance and rejection decisions on wire bytes. Keyed
-//! BPSec pipeline composition lives in `tests/checks.rs`; the streaming
-//! push-parser in `tests/streaming.rs`.
-
 use core::{iter::repeat_n, num::NonZeroU8};
 
 use bytes::Bytes;
@@ -14,7 +9,6 @@ use hex_literal::hex;
 mod common;
 use self::common::{insert_after_primary, make_block};
 
-// Build a minimal valid bundle and return its serialised bytes.
 fn build_minimal_bundle() -> Box<[u8]> {
     builder::Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
         .with_payload("Hello".as_bytes().into())
@@ -23,24 +17,18 @@ fn build_minimal_bundle() -> Box<[u8]> {
         .1
 }
 
-// RFC 9171 §4.3.2 is categorical for block-type-specific data: "a single
-// definite-length CBOR byte string, i.e., a CBOR byte string that is not of
-// indefinite length" — a specific override of §4.1's general
-// "indefinite-length items are not prohibited" carve-out. The parser rejects
-// an indefinite-length data field by design and deliberately does not
-// exercise §4.1's "MAY accept ... and transform it into conformant BP
-// structure" robustness clause.
+// RFC 9171 §4.3.2: block data is a single definite-length byte string,
+// overriding §4.1's carve-out.
 #[test]
 fn indefinite_length_block_data_is_rejected() {
-    // Primary (ipn EIDs, no CRC) + payload block [1, 1, flags 0, crc 0, data]
-    // + outer break.
+    // Primary with ipn EIDs and no CRC, a payload block, the outer break.
     let definite = hex!(
         "9f88070000820282010282028202018202820201820018281a000f4240"
         "85010100004548454c4c4f" // data = definite-length bstr "HELLO"
         "ff"
     );
-    // Byte-identical except the payload data is an indefinite-length byte
-    // string of two chunks, "HEL" + "LO".
+    // Identical except the payload data is an indefinite-length string of
+    // two chunks.
     let indefinite = hex!(
         "9f88070000820282010282028202018202820201820018281a000f4240"
         "85010100005f4348454c424c4fff" // data = 0x5f, "HEL", "LO", break
@@ -64,13 +52,8 @@ fn indefinite_length_block_data_is_rejected() {
 // Requirement: LLR 1.1.15
 #[test]
 fn invalid_flags() {
-    // From Stephan Havermans testing. The bundle's primary block has a
-    // null source EID and one of its extension blocks has
-    // `report_on_failure` set — forbidden by RFC 9171 §4.2.3.
-    //
-    // `parse` catches this during structural parsing and bails before a
-    // `Bundle` is constructed, so the error propagates as a bare
-    // `Err(Error::InvalidFlags)`.
+    // A null-source bundle with `report_on_failure` on an extension block
+    // (RFC 9171 §4.2.3).
     const BUNDLE: &[u8] = &hex!(
         "9f89071844018202820301820100820100821b000000b5998c982b011a000493e042c9f6850602182700458202820200850704010042183485010101004454455354ff"
     );
@@ -80,11 +63,8 @@ fn invalid_flags() {
     ));
 }
 
-// RFC 9171 §4.2.3-4/-5 at the parser: a block requesting a report on
-// failure is rejected in a null-source bundle and in an administrative
-// record, and accepted in an ordinary bundle. The block is spliced into the
-// wire bytes, since the builder never emits the forbidden combination; the
-// same splice without the flag parses, so a rejection is the flag's alone.
+// RFC 9171 §4.2.3-4/-5 at the parser; the block is spliced, as the builder
+// never emits the combination, and the same splice without the flag parses.
 #[test]
 fn parser_rejects_report_on_failure_where_the_bundle_forbids_it() {
     for (label, source, flags, rejected) in [
@@ -142,10 +122,6 @@ fn parser_rejects_report_on_failure_where_the_bundle_forbids_it() {
     }
 }
 
-// NOTE: LLR 1.1.33 (Bundle Age required when Creation Time is zero) is enforced
-// by the BPA rfc9171-filter, not the parser. The parser accepts such bundles for
-// compatibility with RFC 9173 test vectors.
-
 // Requirement: LLR 1.1.34
 #[test]
 fn hop_count_extraction() {
@@ -160,7 +136,6 @@ fn hop_count_extraction() {
         .unwrap();
 
     let parsed = parse::parse(Bytes::copy_from_slice(&data)).unwrap();
-    // Decode the HopCount block body directly via its bpv7 CBOR type.
     let hc_block = parsed
         .bundle
         .blocks
@@ -178,7 +153,6 @@ fn hop_count_extraction() {
 // Requirement: LLR 1.1.19
 #[test]
 fn extension_block_parsing() {
-    // Build a bundle with hop count — verifies HopCount extension is parsed
     let hop = hop_info::HopInfo {
         limit: NonZeroU8::new(10).unwrap(),
         count: 3,
@@ -191,8 +165,6 @@ fn extension_block_parsing() {
 
     let parsed = parse::parse(Bytes::copy_from_slice(&data)).unwrap();
 
-    // HopCount block present (interpretation into a typed field is a
-    // hardy-bpa concern — here we just confirm the block parsed).
     assert!(
         parsed
             .bundle
@@ -201,7 +173,6 @@ fn extension_block_parsing() {
             .any(|b| matches!(b.block_type, block::Type::HopCount))
     );
 
-    // Payload block exists
     assert!(parsed.bundle.blocks.contains_key(&1));
 }
 
@@ -210,10 +181,6 @@ fn extension_block_parsing() {
 fn truncated_bundle() {
     let data = build_minimal_bundle();
 
-    // Truncation detection lives at the CBOR layer — test it directly via
-    // `parse` rather than the canonicalize/Parsed orchestrators (whose
-    // truncation behaviour is just whatever the parser returns). Every
-    // truncation point surfaces as a CBOR shortfall.
     for len in [0, 1, 2, 5, data.len() / 2, data.len() - 1] {
         assert!(
             matches!(
@@ -225,26 +192,23 @@ fn truncated_bundle() {
     }
 }
 
-// A truncated payload must not parse as complete. On a short buffer
-// parse_blocks leaves the payload block to an unfinished tail and returns Ok;
-// parse() must detect and reject it.
+// On a short buffer the payload block is left to an unfinished tail; `parse`
+// must still reject.
 #[test]
 fn truncated_large_payload() {
-    // The payload's tail is unfinished whenever the buffer is truncated.
     let (_, full_data) =
         builder::Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
             .with_payload(vec![0xAB_u8; 50_000].as_slice().into())
             .build(creation_timestamp::CreationTimestamp::now())
             .unwrap();
 
-    // Confirm the complete bundle parses successfully.
     assert!(
         parse::parse(Bytes::copy_from_slice(&full_data)).is_ok(),
         "complete large-payload bundle should parse"
     );
 
-    // Truncate to just the primary block + payload block header (well before
-    // the payload body ends). parse() must report the shortfall, not Ok.
+    // 200 bytes: the primary block and the payload header, well before the
+    // body ends.
     let truncated = &full_data[..200];
     assert!(
         matches!(
@@ -255,10 +219,8 @@ fn truncated_large_payload() {
     );
 }
 
-// A payload byte-string whose declared length pushes the payload block's
-// `extent.end` to exactly `u64::MAX`, leaving no room for the outer break:
-// the bundle's length is unrepresentable, so the declaration is refused as
-// too big rather than parsed into a bundle whose `encoded_len` overflows.
+// An extent ending exactly at `u64::MAX` leaves no room for the outer break,
+// so the declaration is too big.
 #[test]
 fn crafted_max_extent_payload() {
     let (_, good) = builder::Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
@@ -266,13 +228,10 @@ fn crafted_max_extent_payload() {
         .build(creation_timestamp::CreationTimestamp::now())
         .unwrap();
 
-    // Locate the payload block start by parsing — the primary block's size
-    // varies with the creation-timestamp encoding, so it can't be hardcoded.
-    // Then graft a fresh CRC-32 payload block header (`86 01 01 04 02 5b` + an
-    // 8-byte length) declaring a byte string whose length pushes the block's
-    // extent.end to exactly u64::MAX:
-    //   extent.end = block_start + header(14) + len + crc_trailer(5)
-    // so len = u64::MAX - block_start - 19.
+    // The primary's size varies with the timestamp encoding, so the payload
+    // start is parsed; the grafted CRC-32 header declares
+    // `len = u64::MAX - block_start - 19`, as the extent ends at
+    // `start + 14 + len + 5`.
     let block_start = parse::parse(Bytes::copy_from_slice(&good))
         .unwrap()
         .bundle
@@ -296,11 +255,8 @@ fn crafted_max_extent_payload() {
     );
 }
 
-// An extension block whose declared body pushes its extent past the 256 MiB
-// pre-payload bound must be rejected from the declaration alone — a typed
-// `PrePayloadTooLarge`, not a `NeedMoreData` invitation to spool a
-// quarter-gigabyte the parser must reject anyway. Only a handful of real
-// bytes are ever fed.
+// A typed `PrePayloadTooLarge` from the declaration alone, not a
+// `NeedMoreData` to spool a quarter gigabyte.
 #[test]
 fn oversized_extension_block_rejected_from_declaration() {
     let (_, good) = builder::Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
@@ -308,12 +264,9 @@ fn oversized_extension_block_rejected_from_declaration() {
         .build(creation_timestamp::CreationTimestamp::now())
         .unwrap();
 
-    // Keep the outer array head + primary block, then graft an extension
-    // block — array(5)[type=7, num=2, flags=0, crc=none, data=bstr(len)] with
-    // the canonical 4-byte length head (256 MiB fits u32): 5 array/field
-    // bytes + a 5-byte byte-string head, so the body starts 10 bytes after
-    // the block and the extent ends right where the body does (no CRC
-    // trailer).
+    // The grafted block: array(5)[7, 2, 0, none, bstr(len)] with a 4-byte
+    // length head, so the body starts 10 bytes in and the extent ends with
+    // the body.
     let prim_end = parse::parse(Bytes::copy_from_slice(&good))
         .unwrap()
         .bundle
@@ -337,9 +290,6 @@ fn oversized_extension_block_rejected_from_declaration() {
     );
 }
 
-// The bound's edge: an extension block whose extent ends exactly at 256 MiB
-// is within it (the parse only waits for the missing body), and one byte
-// more is refused from the declaration.
 #[test]
 fn pre_payload_bound_edge() {
     let (_, good) = builder::Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
@@ -356,8 +306,7 @@ fn pre_payload_bound_edge() {
         .end;
     let bound: u64 = 256 * 1024 * 1024;
 
-    // The same graft as above: the body starts 10 bytes after the block and
-    // the extent ends where the body does.
+    // The same graft as above.
     let graft = |len: u64| {
         let mut evil = good[..usize::try_from(prim_end).unwrap()].to_vec();
         evil.extend_from_slice(&[0x85, 0x07, 0x02, 0x00, 0x00, 0x5A]);
@@ -381,9 +330,7 @@ fn pre_payload_bound_edge() {
     );
 }
 
-// The primary block is bounded like the blocks after it: a source EID whose
-// text declares 256 MiB is refused from the declaration alone, not met with
-// a `NeedMoreData` invitation to buffer it.
+// The primary is bounded like the blocks after it.
 #[test]
 fn oversized_primary_eid_rejected_from_declaration() {
     let (_, good) = builder::Builder::new(
@@ -394,8 +341,8 @@ fn oversized_primary_eid_rejected_from_declaration() {
     .build(creation_timestamp::CreationTimestamp::now())
     .unwrap();
 
-    // Replace the source EID's text head (`//node/svc`, 10 bytes) with a
-    // 256 MiB declaration and send nothing past it.
+    // The source EID's text head (`//node/svc`, 10 bytes) becomes a 256 MiB
+    // declaration with nothing past it.
     let text = b"\x6a//node/svc";
     let at = good
         .windows(text.len())
@@ -423,10 +370,6 @@ fn trailing_data() {
     let mut with_trailing = data.to_vec();
     with_trailing.push(0xFF);
 
-    // Trailing data is detected by `parse::finish` (payload extent doesn't
-    // reach the end of `data`). The check lives at the structural-parse
-    // layer; every higher orchestrator just propagates the resulting
-    // `Err(AdditionalData)`.
     assert!(
         matches!(
             parse::parse(Bytes::copy_from_slice(&with_trailing)),
@@ -438,12 +381,8 @@ fn trailing_data() {
 
 // Requirement: LLR 1.1.14
 //
-// RFC 9171 §4.1 (normative) requires the bundle to be a CBOR
-// indefinite-length array — the only legal outer-array head byte is 0x9F.
-// Appendix B's CDDL `bpv7_start = bundle / #6.55799(bundle)` permits a
-// self-describing tag wrapper but is explicitly informational and
-// subordinate to the textual spec; the parser therefore rejects the tag
-// form outright rather than treating it as a non-canonical encoding.
+// RFC 9171 §4.1: the only legal outer head is 0x9F; Appendix B's #6.55799
+// wrapper is informational.
 #[test]
 fn non_canonical_rewriting_rejects_outer_tag() {
     let data = build_minimal_bundle();
@@ -456,19 +395,14 @@ fn non_canonical_rewriting_rejects_outer_tag() {
     tagged.extend_from_slice(&[0xD9, 0xD9, 0xF7]); // Tag 55799
     tagged.extend_from_slice(&data);
 
-    // The tag-wrapped form is rejected at the parse layer's first-byte
-    // gate (the first byte isn't 0x9F), and the error reports the byte.
     assert!(matches!(
         parse::parse(Bytes::copy_from_slice(&tagged)),
         Err(Error::NotABundle(0xD9))
     ));
 }
 
-// RFC 9171 §4.1: the only legal outer-array head byte is 0x9F. The
-// first-byte gate classifies everything else from that single byte, with
-// error variants that carry no owned data — adversarial garbage is rejected
-// without a heap allocation. Only the head byte is stamped below; the gate
-// never reads further.
+// RFC 9171 §4.1: the gate classifies from the head byte alone, with no
+// allocation.
 #[test]
 fn first_byte_gate_classifies_non_bundles() {
     let mut data = build_minimal_bundle().into_vec();
@@ -487,8 +421,7 @@ fn first_byte_gate_classifies_non_bundles() {
         Err(Error::PossibleBpv6)
     ));
 
-    // A CBOR map head cannot start a bundle at all; the error reports the
-    // offending byte.
+    // A map head cannot start a bundle.
     data[0] = 0xA1;
     assert!(matches!(
         parse::parse(Bytes::copy_from_slice(&data)),
@@ -496,14 +429,9 @@ fn first_byte_gate_classifies_non_bundles() {
     ));
 }
 
-// RFC 9171 §4.1 permits no CBOR tags on a block array, so a tag head at a
-// block position can never become valid input. The block gate refuses a
-// tag run from its first byte without reading it — adversarial garbage at
-// the BPA's core ingress must not buy per-tag work or a per-tag
-// allocation on the reject path (the one constant field-label box
-// aside) — and classifies it as the §4.1 violation it is.
-// (The bounded-work property itself is not observable from here; this
-// pins the classification that provides it.)
+// RFC 9171 §4.1 permits no tag on a block array, so the gate refuses a tag
+// run from its first byte; this pins the classification that keeps the
+// reject path bounded.
 #[test]
 fn block_gate_rejects_tag_head_as_not_canonical() {
     let data = build_minimal_bundle();
@@ -516,8 +444,7 @@ fn block_gate_rejects_tag_head_as_not_canonical() {
         .extent
         .start as usize;
 
-    // A single tag and a long run classify identically: the gate never
-    // reads past the first byte of the run.
+    // A single tag and a long run classify identically.
     for run in [1, 65_536] {
         let mut evil = data[..block_start].to_vec();
         evil.extend(repeat_n(0xC0, run));
@@ -537,9 +464,8 @@ fn block_gate_rejects_tag_head_as_not_canonical() {
     }
 }
 
-// The same enforcement covers every scalar field: the canonical field
-// helpers refuse a tag run from its first byte, classified as
-// `NotCanonical` and labelled with the field it preceded.
+// Every scalar field helper refuses a tag run the same way, labelled with
+// the field.
 #[test]
 fn tagged_block_field_is_rejected_as_not_canonical() {
     let data = build_minimal_bundle();
@@ -552,14 +478,13 @@ fn tagged_block_field_is_rejected_as_not_canonical() {
         .extent
         .start as usize;
 
-    // The payload block opens [type, number, ...]: 0x86 (6 items, with
-    // CRC) 0x01 0x01. Tag the block number.
+    // The payload block opens 0x86 0x01 0x01; the block number is tagged.
     assert_eq!(&data[block_start..block_start + 3], &[0x86, 0x01, 0x01]);
     let mut evil = data.to_vec();
     evil.insert(block_start + 2, 0xC0);
 
-    // Field errors inside a block header carry two labels: the failing
-    // field, wrapped again as the failing block.
+    // Field errors inside a block header carry two labels: the field, then
+    // the block.
     let Err(Error::InvalidField {
         field: "block",
         source,
@@ -580,16 +505,12 @@ fn tagged_block_field_is_rejected_as_not_canonical() {
     );
 }
 
-// RFC 9171 Appendix B permits an optional `#6.24` tag (CBOR-embedded
-// content) on block-type-specific data — the one grammar position where a
-// tag is legal at all. `D8 18` is the only shortest-form head for tag 24,
-// so a legally tagged block body must parse, with the data extent
-// covering the byte-string contents alone.
+// RFC 9171 Appendix B: `#6.24` on block data is the one legal tag, and
+// `D8 18` its only shortest head.
 #[test]
 fn tag24_block_data_is_accepted() {
-    // The same primary block as `indefinite_length_block_data_is_rejected`
-    // (ipn EIDs, no CRC anywhere, so the payload block can be crafted
-    // without recomputing a CRC), with the payload data tagged `#6.24`.
+    // The same primary as `indefinite_length_block_data_is_rejected`, no CRC
+    // anywhere, so the payload block is crafted without recomputing one.
     let tagged = hex!(
         "9f88070000820282010282028202018202820201820018281a000f4240"
         "8501010000d8184548454c4c4f" // data = #6.24(bstr "HELLO")
@@ -606,10 +527,8 @@ fn tag24_block_data_is_accepted() {
     );
 }
 
-// Appendix B permits `#6.24` and nothing else on block data: any other
-// tag head — including tag 24 in a non-shortest form — and any second
-// consecutive tag is a §4.1 canonical violation, classified from at most
-// three bytes without reading a tag run.
+// Appendix B permits `#6.24` and nothing else: any other tag head, a
+// non-shortest tag 24 and a second tag are §4.1 violations.
 #[test]
 fn non_tag24_block_data_head_is_rejected() {
     for (bad_head, why) in [
@@ -641,10 +560,8 @@ fn non_tag24_block_data_head_is_rejected() {
     }
 }
 
-// A buffer ending exactly on the lone `0xD8` of a possible `D8 18`
-// (#6.24) block-data head is a truncation, not a canonicality verdict:
-// the byte that decides between the two has not arrived yet, so the
-// classification must be `NeedMoreData` for a streamed caller to resume.
+// A buffer ending on the lone `0xD8` of a possible `D8 18` head is a
+// truncation: the deciding byte has not arrived.
 #[test]
 fn truncated_tag24_block_data_head_needs_more() {
     let truncated = hex!(
@@ -669,7 +586,6 @@ fn crc16_bundle() {
         .build(creation_timestamp::CreationTimestamp::now())
         .unwrap();
 
-    // Parse and verify CRC type via parse (primary block field).
     let parsed = parse::parse(Bytes::copy_from_slice(&data)).unwrap();
     assert!(
         matches!(parsed.bundle.primary.crc_type, crc::CrcType::CRC16_X25),
@@ -680,24 +596,17 @@ fn crc16_bundle() {
 // Requirement: LLR 1.1.1
 #[test]
 fn ccsds_compliance() {
-    // CCSDS 734.20-O-1 requires BPv7 per RFC 9171:
-    // - Indefinite-length outer array
-    // - Version 7 in primary block
-    // - Valid CRC on primary block
-    // - Payload block present
+    // CCSDS 734.20-O-1 requires BPv7 per RFC 9171.
     let data = build_minimal_bundle();
 
-    // Indefinite-length array marker
     assert_eq!(data[0], 0x9F, "Bundle must use indefinite-length array");
 
-    // Break code at end
     assert_eq!(
         data[data.len() - 1],
         0xFF,
         "Bundle must end with break code"
     );
 
-    // Parse and verify structural compliance via primitives.
     let parsed = parse::parse(Bytes::copy_from_slice(&data)).unwrap();
     assert!(
         parsed.bundle.blocks.contains_key(&1),
@@ -709,9 +618,7 @@ fn ccsds_compliance() {
     );
 }
 
-// Requirement: RFC 9171 §4.1 — the payload block is the last block and one
-// break byte closes the bundle, so the encoded length is a pure function
-// of the block index, for built and parsed bundles alike.
+// RFC 9171 §4.1: the payload block is last and one break closes the bundle.
 #[test]
 fn encoded_len_is_the_wire_length() {
     let (bundle, data) =
@@ -725,10 +632,8 @@ fn encoded_len_is_the_wire_length() {
     assert_eq!(parsed.bundle.encoded_len(), parsed.data.len() as u64);
 }
 
-// Wire-input structural block rules (RFC 9171 §4.1): duplicate, misnumbered,
-// misplaced, and missing blocks. On this API an invalid bundle surfaces as
-// `Err(Error::…)` from `parse::parse`; emitting the corresponding
-// status-report reason code is the BPA's concern, not the parser's.
+// RFC 9171 §4.1 block rules on wire input; the status-report reason is the
+// BPA's concern.
 mod block_rules {
     use bytes::Bytes;
     use hardy_bpv7::{Error, block, parse};
@@ -737,9 +642,8 @@ mod block_rules {
     use super::build_minimal_bundle;
     use super::common::{end_of_primary, insert_after_primary, make_block};
 
-    // RFC 9171 §4.1: at most one payload block, and it must be last. A
-    // second payload (block number 1) necessarily leaves a block-number-1
-    // block that is not last, which the canonical-form check rejects first.
+    // RFC 9171 §4.1: at most one payload block, and it is last; the second
+    // one is a block-number-1 block that is not last.
     #[test]
     fn duplicate_payload_block_rejected() {
         let data = build_minimal_bundle();
@@ -754,8 +658,7 @@ mod block_rules {
         );
     }
 
-    // RFC 9171 §4.4.1, §4.4.2, and §4.4.3: PreviousNode, BundleAge, and
-    // HopCount blocks must not occur more than once.
+    // RFC 9171 §4.4.1–§4.4.3: at most one of each.
     #[test]
     fn duplicate_bundle_age_block_rejected() {
         let data = build_minimal_bundle();
@@ -822,7 +725,7 @@ mod block_rules {
     }
 }
 
-// CRC framing (RFC 9171 §4.2.1 and §4.2.2) through parse::parse.
+// RFC 9171 §4.2.1 and §4.2.2.
 mod crc_rules {
     use bytes::Bytes;
     use hardy_bpv7::{Error, crc, parse};
@@ -836,14 +739,12 @@ mod crc_rules {
     use super::build_minimal_bundle;
     use super::common::insert_after_primary;
 
-    // A block whose element count contradicts its declared CRC type is a
-    // malformed block. On this parser the CRC value's presence is framed by
-    // the block array's arity, so a mismatch surfaces at the CBOR layer as
-    // an arity mismatch, wrapped as the block field error.
+    // The CRC value's presence is framed by the block array's arity, so a
+    // mismatch is a CBOR arity error wrapped as the block field.
     #[test]
     fn missing_crc_value_rejected() {
         let data = build_minimal_bundle();
-        // Declares CRC-16 (crc_type=1) but carries no sixth CRC element.
+        // CRC-16 declared, no sixth element.
         let block = emit_array(Some(5), |a| {
             a.emit(&999u64);
             a.emit(&2u64);
@@ -920,7 +821,7 @@ mod crc_rules {
     }
 }
 
-// BPSec target rules (RFC 9172 §3.8) through parse::parse.
+// RFC 9172 §3.8.
 mod bpsec_rules {
     use bytes::Bytes;
     use hardy_bpv7::{Error, bpsec, parse};

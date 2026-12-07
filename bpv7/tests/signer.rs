@@ -1,9 +1,3 @@
-//! Integration tests for the BPSec signing/integrity API.
-//!
-//! These exercise the public `Signer` + `Editor` surface, so they require a
-//! security context (`rfc9173`, which enables `bpsec`) and `serde` for the JWK
-//! key literals. The whole file is gated so `--no-default-features` builds do
-//! not attempt to reference the feature-gated modules.
 #![cfg(all(feature = "rfc9173", feature = "serde"))]
 
 use hardy_bpv7::{
@@ -19,8 +13,6 @@ use std::collections::HashMap;
 
 mod common;
 use self::common::rand_k;
-// Signer works on a parse-shaped `Bundle`; re-parse the builder output to
-// get one with real wire extents.
 fn reparse(
     bytes: &[u8],
 ) -> (
@@ -34,10 +26,8 @@ fn reparse(
     (data, bundle, bibs)
 }
 
-// Signing the primary block must remove its CRC before generating the IPPT
-// (RFC 9173 §3.8.1 — the target's CRC MUST be removed; no primary exemption),
-// and the resulting signature must verify (sign and verify compute the IPPT over
-// the same CRC-removed canonical primary).
+// RFC 9173 §3.8.1: the target's CRC is removed before the IPPT, with no
+// primary exemption.
 #[test]
 fn sign_primary_removes_crc_and_verifies() {
     let (_bundle, bundle_bytes) =
@@ -74,7 +64,6 @@ fn sign_primary_removes_crc_and_verifies() {
         .rebuild()
         .expect("Failed to rebuild");
 
-    // Round-trip: the signature must verify.
     let (data, signed, bibs) = reparse(&signed_bytes);
     let deferred = checks::verify_all_bibs(
         &data,
@@ -87,7 +76,6 @@ fn sign_primary_removes_crc_and_verifies() {
     .expect("signed primary bundle must verify");
     assert!(deferred.is_empty(), "a complete buffer defers nothing");
 
-    // §3.8.1: the primary's CRC must have been removed before signing.
     assert_eq!(
         signed.blocks[&0].crc_type,
         crc::CrcType::None,
@@ -96,8 +84,6 @@ fn sign_primary_removes_crc_and_verifies() {
     assert!(matches!(signed.blocks[&0].bib, block::BibCoverage::Some(_)));
 }
 
-// remove_integrity must clear the target's BIB coverage in the rebuilt Bundle,
-// not leave a dangling reference to the removed BIB.
 #[test]
 fn remove_integrity_clears_target_coverage() {
     let (_bundle, bundle_bytes) =
@@ -117,7 +103,6 @@ fn remove_integrity_clears_target_coverage() {
     .unwrap();
     let keys = key::KeySet::new(vec![key.clone()]);
 
-    // Sign the payload block, then re-parse and verify the signature.
     let signed_bytes = signer::Signer::new(&raw, &bundle_bytes)
         .sign_block(
             1,
@@ -145,16 +130,15 @@ fn remove_integrity_clears_target_coverage() {
         matches!(signed.blocks[&1].bib, block::BibCoverage::Some(_)),
         "payload block should report BIB coverage after signing"
     );
-    // Default scope flags include the primary block in the IPPT, but the primary
-    // is not the BIB target here — RFC 9173 §3.8.1 removes only the *target's*
-    // CRC, so the primary retains its CRC (included as-is per §3.7 step 2).
+    // RFC 9173 §3.8.1 removes only the target's CRC; the primary is not the
+    // target here.
     assert_ne!(
         signed.blocks[&0].crc_type,
         crc::CrcType::None,
         "primary is IPPT scope context, not a target, so its CRC is retained"
     );
 
-    // remove_integrity() takes the *target* block number, not the BIB's.
+    // `remove_integrity` takes the target block number, not the BIB's.
     let (rebuilt, _chunks) = Editor::new(&signed, &data)
         .remove_integrity(1)
         .map_err(|(_, e)| e)

@@ -1,8 +1,4 @@
-/*!
-This module defines the structure and components of a BPv7 block, which is the
-fundamental unit of a bundle. It includes definitions for block headers, flags,
-and the generic `Block` struct that represents all extension blocks.
-*/
+//! The block data model: [`Block`], its [`Type`], [`Flags`] and [`Payload`].
 
 use alloc::boxed::Box;
 use core::{
@@ -18,22 +14,13 @@ use hardy_cbor::{
 };
 
 use crate::{Error, crc};
-/// Represents the processing control flags for a BPv7 block.
+/// The block processing control flags (RFC 9171 §4.2.4).
 ///
-/// These flags, defined in RFC 9171 Section 4.2.4, control how a node should
-/// process the block, especially in cases of failure or fragmentation.
-///
-/// A bit carried in [`unrecognised`](Self::unrecognised) that names a flag
-/// is an alias of that flag: it encodes as the flag's bit, so the next
-/// parser reads the flag set. Equality and hashing compare what the value
-/// encodes, so an alias equals its named flag; code that reads the named
-/// fields must [`canonicalize`](Self::canonicalize) first. Parsed values
-/// are canonical, serde canonicalizes in both directions, and the methods
-/// that take block flags canonicalize them:
-/// [`builder::BlockBuilder::with_flags`](crate::builder::BlockBuilder::with_flags),
-/// [`editor::BlockBuilder::with_flags`](crate::editor::BlockBuilder::with_flags),
-/// and [`ExtensionEditor::insert`](crate::extension_editor::ExtensionEditor::insert).
-/// Direct field writes are not canonicalized.
+/// A bit in [`unrecognised`](Self::unrecognised) that names a flag is an
+/// alias of it: it encodes as the flag's bit, and equality compares what the
+/// value encodes. Code that reads the named fields must
+/// [`canonicalize`](Self::canonicalize) first; parsed values, serde and the
+/// flag setters already are. Direct field writes are not canonicalized.
 #[derive(Default, Debug, Clone)]
 #[cfg_attr(
     feature = "serde",
@@ -41,20 +28,16 @@ use crate::{Error, crc};
     serde(from = "FlagsRepr", into = "FlagsRepr")
 )]
 pub struct Flags {
-    /// If set, the block must be replicated in every fragment of the bundle.
+    /// The block is replicated in every fragment of the bundle.
     pub must_replicate: bool,
-    /// If set, a status report should be generated if block processing fails.
+    /// A status report is requested if processing the block fails.
     pub report_on_failure: bool,
-    /// If set, the entire bundle should be deleted if block processing fails.
     pub delete_bundle_on_failure: bool,
-    /// If set, this block should be deleted if its processing fails.
     pub delete_block_on_failure: bool,
 
-    /// A bitmask of the flag bits this implementation does not name; zero
-    /// when there are none.
+    /// The flag bits this implementation does not name.
     ///
-    /// Encoding carries every bit set here; a parsed `Flags` never holds a
-    /// named bit in it.
+    /// A parsed value never holds a named bit here.
     pub unrecognised: u64,
 }
 
@@ -72,8 +55,7 @@ impl Hash for Flags {
     }
 }
 
-// The serde form: the same fields as `Flags`, so the stored shape is the
-// plain field list; `Flags` converts through it, canonicalizing both ways.
+/// The serde form: the plain field list, canonicalized both ways.
 #[cfg(feature = "serde")]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct FlagsRepr {
@@ -117,28 +99,25 @@ impl From<Flags> for FlagsRepr {
     }
 }
 
-// serde's `skip_serializing_if` predicate for the `unrecognised` fields.
+/// serde's `skip_serializing_if` predicate for the `unrecognised` fields.
 #[cfg(feature = "serde")]
 pub(crate) const fn is_zero(bits: &u64) -> bool {
     *bits == 0
 }
 
 impl Flags {
-    /// Folds every bit of [`unrecognised`](Self::unrecognised) that names a
-    /// flag into its named field; genuinely unrecognised bits are kept.
+    /// Folds every alias bit of [`unrecognised`](Self::unrecognised) into its
+    /// named field.
     ///
-    /// A hand-built `unrecognised` encodes bit for bit, so `1 << 1`
-    /// *is* `report_on_failure` to the next parser. Policy that reads the
-    /// named fields must canonicalize first, or it misreads the flags the
+    /// Policy that reads the named fields without it misreads the flags the
     /// bytes carry.
     #[must_use]
     pub fn canonicalize(self) -> Self {
         Self::from(u64::from(&self))
     }
 
-    /// Whether no bit of [`unrecognised`](Self::unrecognised) names a flag —
-    /// the form [`canonicalize`](Self::canonicalize) returns. Equality
-    /// cannot tell an alias from its canonical form; this can.
+    /// Returns `true` if no bit of [`unrecognised`](Self::unrecognised) names
+    /// a flag, which `==` cannot tell.
     #[must_use]
     pub fn is_canonical(&self) -> bool {
         Self::from(self.unrecognised).unrecognised == self.unrecognised
@@ -209,14 +188,8 @@ impl FromCbor for Flags {
 }
 
 impl Flags {
-    /// The processing-control flags for a primary block (RFC 9171 §4.2.3):
-    /// must-replicate, report-on-failure, and delete-bundle-on-failure set.
-    ///
-    /// Nominal: the primary block has no flags field on the wire, so these
-    /// describe block 0's entry in a bundle's block map and are never
-    /// encoded — a bundle that forbids `report_on_failure` on its blocks
-    /// (see [`PrimaryBlock::forbids_report_on_failure`](crate::primary_block::PrimaryBlock::forbids_report_on_failure))
-    /// still shows it here.
+    /// The nominal flags of block 0: the primary block has no flags field on
+    /// the wire, so these are never encoded.
     pub fn primary() -> Self {
         Self {
             must_replicate: true,
@@ -228,14 +201,12 @@ impl Flags {
     }
 }
 
-/// The type of a BPv7 block, as defined in RFC 9171 Section 4.2.1.
+/// The type of a block (RFC 9171 §4.2.1).
 ///
-/// An [`Unrecognised`](Type::Unrecognised) code that names a known type is
-/// an alias of that type: it encodes as the type's code. Equality, ordering
-/// and hashing compare the code, so an alias equals its named variant;
-/// pattern matching does not, so code that matches on named variants must
-/// [`canonicalize`](Type::canonicalize) first. Serde canonicalizes in both
-/// directions.
+/// An [`Unrecognised`](Type::Unrecognised) code that names a known type is an
+/// alias of it: equality compares the code, pattern matching does not, so code
+/// that matches on named variants must [`canonicalize`](Type::canonicalize)
+/// first. Serde canonicalizes both ways.
 #[derive(Debug, Copy, Clone)]
 #[cfg_attr(
     feature = "serde",
@@ -262,22 +233,18 @@ pub enum Type {
 }
 
 impl Type {
-    /// Folds an [`Unrecognised`](Type::Unrecognised) alias of a known type
-    /// code back to its named variant; named variants and genuinely
-    /// unrecognised codes are returned unchanged.
+    /// Folds an [`Unrecognised`](Type::Unrecognised) alias of a known code back
+    /// to its named variant.
     ///
-    /// A hand-built `Unrecognised(v)` encodes as the raw code `v` on the
-    /// wire, so `Unrecognised(11)` *is* a Block Integrity Block to the next
-    /// parser. Policy that matches on named variants must canonicalize
-    /// first, or it misreads the type the bytes carry.
+    /// Policy that matches on named variants without it misreads the type the
+    /// bytes carry.
     #[must_use]
     pub fn canonicalize(self) -> Self {
         Self::from(u64::from(self))
     }
 
-    /// Whether this is not an [`Unrecognised`](Type::Unrecognised) alias of
-    /// a known code — the form [`canonicalize`](Type::canonicalize) returns.
-    /// Equality cannot tell an alias from its named variant; this can.
+    /// Returns `true` if this is not an [`Unrecognised`](Type::Unrecognised)
+    /// alias of a known code, which `==` cannot tell.
     #[must_use]
     pub fn is_canonical(&self) -> bool {
         match self {
@@ -313,8 +280,7 @@ impl Hash for Type {
     }
 }
 
-// The serde form: the same variants as `Type`, so the stored shape is
-// unchanged; `Type` converts through it, canonicalizing both ways.
+/// The serde form, canonicalized both ways.
 #[cfg(feature = "serde")]
 #[derive(serde::Serialize, serde::Deserialize)]
 enum TypeRepr {
@@ -408,18 +374,10 @@ impl FromCbor for Type {
     }
 }
 
-/// Represents the payload of a block.
-///
-/// The payload can either be a direct slice (`Borrowed`) into the original bundle's
-/// byte array, or an `Decrypted` byte slice. The `Decrypted` variant is used when the
-/// payload has been decrypted from a Block Confidentiality Block (BCB) and
-/// therefore does not correspond to a contiguous region of the original data.
+/// A block's payload: a slice of the bundle's bytes, or a decrypted copy.
 pub enum Payload<'a> {
-    /// A borrowed slice: the block's wire bytes within the original bundle
-    /// data, or — when lent by a caching reader such as
-    /// [`DecryptingReader`](crate::bpsec::DecryptingReader) — a decrypted
-    /// payload owned by the reader for its lifetime. Only take it as a
-    /// sub-slice of the bundle buffer where the lender guarantees that.
+    /// A borrowed slice: the block's wire bytes, or a decrypted payload lent
+    /// by a caching reader, so not always a sub-slice of the bundle buffer.
     Borrowed(&'a [u8]),
     /// An owned byte slice, typically holding a decrypted payload.
     Decrypted(zeroize::Zeroizing<Box<[u8]>>),
@@ -443,7 +401,6 @@ impl Payload<'_> {
 
 impl fmt::Debug for Payload<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Just delegate to the underlying slice formatter
         self.as_ref().fmt(f)
     }
 }
@@ -457,11 +414,8 @@ impl AsRef<[u8]> for Payload<'_> {
     }
 }
 
-/// Represents the integrity block (BIB) coverage state for a block.
-///
-/// This enum tracks whether a block is protected by a Block Integrity Block (BIB)
-/// and handles the case where encrypted BIBs couldn't be decrypted during parsing,
-/// meaning their targets are unknown.
+/// A block's BIB coverage, including the case where an encrypted BIB's
+/// targets are unknown.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(tag = "state", content = "block_number"))]
@@ -471,12 +425,10 @@ pub enum BibCoverage {
     None,
     /// A BIB at the given block number targets this block.
     Some(u64),
-    /// There are encrypted BIBs that couldn't be decrypted during parsing;
-    /// it's unknown whether any of them target this block. The parser
-    /// marks only BCB-covered blocks `Maybe`: as built under RFC 9172 §3.9,
-    /// an encrypted BIB targets only blocks a BCB also covers. A partial
-    /// acceptor that decrypts a target but not the BIB over it leaves a
-    /// block no BCB covers under an encrypted BIB; that block reads `None`.
+    /// An encrypted BIB could not be decrypted, so it may target this block.
+    ///
+    /// The parser marks only BCB-covered blocks, as RFC 9172 §3.9 lets an
+    /// encrypted BIB target only those.
     Maybe,
 }
 
@@ -485,39 +437,27 @@ fn bib_is_none(bib: &BibCoverage) -> bool {
     matches!(bib, BibCoverage::None)
 }
 
-/// Represents a generic BPv7 extension block within a bundle.
-///
-/// This struct holds the common metadata for all blocks, such as the type, flags,
-/// and CRC information. The actual data of the block is not stored directly but
-/// is referenced by the `extent` and `data` ranges, which point to slices
-/// within the full bundle's byte representation.
+/// A block's header fields and the ranges its bytes occupy in the bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Block {
-    /// The type of the block.
     #[cfg_attr(feature = "serde", serde(rename = "type"))]
     pub block_type: Type,
-    /// The block-specific processing control flags.
     pub flags: Flags,
-    /// The type of CRC used for this block's integrity check.
     pub crc_type: crc::CrcType,
-    /// The BIB coverage state for this block.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "bib_is_none"))]
     pub bib: BibCoverage,
-    /// The block number of the Block Confidentiality Block (BCB) that protects this block, if any.
+    /// The block number of the BCB that protects this block, if any.
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub bcb: Option<u64>,
-    /// The range of bytes in the source data that this block occupies,
-    /// including the CBOR array wrapper. `u64` to match the wire-stream
-    /// offset domain (CBOR offsets are `u64`, streamed bundles need not
-    /// fit in `usize`). Callers with the bundle in memory cast to
-    /// `usize` at the slice point.
+    /// The bytes the block occupies in the bundle, CBOR array wrapper included.
+    ///
+    /// `u64`, as a streamed bundle need not fit in `usize`.
     pub extent: Range<u64>,
-    /// The range of bytes within the `extent` that represents the
-    /// block-specific data. `u64`, see [`Block::extent`].
+    /// The block-type-specific data bytes within [`extent`](Self::extent).
     pub data: Range<u64>,
 }
 
@@ -536,30 +476,20 @@ impl Default for Block {
 }
 
 impl Block {
-    /// Bundle-absolute byte offsets of the block's payload within the
-    /// wire stream. Honest `Range<u64>` — callers that have the bundle
-    /// in memory cast to `usize` at the slice point. For a parsed bundle
-    /// only the payload block's `end` can run large: the parser bounds every
-    /// pre-payload offset to 256 MiB
-    /// ([`Error::PrePayloadTooLarge`]),
-    /// so any other range — and the payload's `start` — converts to `usize`
-    /// infallibly.
+    /// The bundle-absolute range of the block's payload.
+    ///
+    /// Only the payload block's `end` can exceed `usize`, as the parser bounds
+    /// every pre-payload offset ([`Error::PrePayloadTooLarge`]).
     pub fn payload_range(&self) -> Range<u64> {
         self.extent.start + self.data.start..self.extent.start + self.data.end
     }
 
-    /// Returns the block's payload bytes, sliced from `source`.
+    /// The block's payload bytes sliced from `source`, the complete bundle
+    /// buffer the offsets were parsed against, or `None` if they fall outside
+    /// it.
     ///
-    /// `source` MUST be the complete, contiguous bundle byte stream the
-    /// block's offsets were parsed against (the `Bytes` returned by
-    /// [`parse::parse`](crate::parse::parse), or the
-    /// buffer a `Builder`/`Editor` produced) — the offsets are
-    /// bundle-absolute. Returns `None` if they fall outside `source`.
-    ///
-    /// This is the in-memory convenience over [`Self::payload_range`]: it
-    /// assumes the whole bundle is resident. When the bundle body may not
-    /// be held in RAM (e.g. range-reading a large bundle from storage),
-    /// use [`Self::payload_range`] and fetch the range directly instead.
+    /// A bundle not held whole in memory is read through
+    /// [`payload_range`](Self::payload_range) instead.
     pub fn payload<'a>(&self, source: &'a [u8]) -> Option<&'a [u8]> {
         let r = self.payload_range();
         let (Ok(start), Ok(end)) = (usize::try_from(r.start), usize::try_from(r.end)) else {
@@ -568,16 +498,11 @@ impl Block {
         source.get(start..end)
     }
 
-    /// Decode this block's payload (from `source`) as a single CBOR `T`, with a
-    /// smuggling check — no trailing bytes after the item (see
-    /// [`hardy_cbor::decode::parse_exact`]). `Ok(None)` if there is no plaintext
-    /// to decode in place: the payload's bytes aren't resident in `source` (an
-    /// over-claiming extent in a headers-only buffer), or the block is
-    /// BCB-covered so its wire bytes are ciphertext — decode the decrypted
-    /// plaintext with [`hardy_cbor::decode::parse_exact`] instead.
+    /// Decodes the payload in `source` as a single CBOR `T` with no trailing
+    /// bytes.
     ///
-    /// A decode failure surfaces as `T`'s own error via [`Error`]'s `From`
-    /// conversions; the decode is canonical iff `T`'s `FromCbor` is.
+    /// `Ok(None)` when no plaintext is resident, as under a BCB or in a
+    /// headers-only buffer.
     pub fn extract<T>(&self, source: &[u8]) -> Result<Option<T>, Error>
     where
         T: FromCbor,
@@ -593,8 +518,6 @@ impl Block {
             .map_err(Error::from)
     }
 
-    /// Emits the block as a CBOR-encoded byte array.
-    /// This is an internal function used during bundle creation.
     pub(crate) fn emit(
         &mut self,
         block_number: u64,
@@ -618,7 +541,6 @@ impl Block {
                     let data_range = a.emit(&hardy_cbor::encode::Bytes(data));
                     self.data = data_range.start as u64..data_range.end as u64;
 
-                    // CRC
                     if !matches!(self.crc_type, crc::CrcType::None) {
                         a.skip_value();
                     }

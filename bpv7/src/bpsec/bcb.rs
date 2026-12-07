@@ -28,26 +28,21 @@ pub enum Operation {
 
 /// Arguments passed to a BCB decryption operation.
 pub struct OperationArgs<'a> {
-    /// The EID of the security source that created this BCB.
     pub bpsec_source: &'a eid::Eid,
     /// The block number of the block being decrypted.
     pub target: u64,
     /// The block number of the BCB itself.
     pub source: u64,
-    /// A view of the bundle's blocks for accessing related data during decryption.
+    /// The bundle's blocks, for the AAD lookups.
     pub blocks: &'a dyn Reader<'a>,
 }
 
 impl Operation {
-    /// Returns `true` if this operation uses an unrecognised security context.
     pub fn is_unsupported(&self) -> bool {
         self.unsupported_error().is_some()
     }
 
-    /// The error describing why this operation is unsupported:
-    /// [`Error::UnrecognisedContext`] for an unrecognised security context
-    /// id, [`Error::UnsupportedOperation`] for a recognised context with
-    /// unrecognised parameters. `None` when the operation is supported.
+    /// The reason this operation is unsupported, or `None` when it is.
     pub fn unsupported_error(&self) -> Option<Error> {
         match self {
             #[cfg(feature = "rfc9173")]
@@ -58,14 +53,10 @@ impl Operation {
         }
     }
 
-    /// Returns `true` if this operation's input includes the primary block
-    /// through its scope, so any change to the primary block's bytes
-    /// invalidates it, as under RFC 9173's default scope. An unrecognised
-    /// context's parameters cannot be read, so it is taken to include the
-    /// primary.
+    /// Returns `true` if a change to the primary block's bytes invalidates this
+    /// operation, as under RFC 9173's default scope.
     ///
-    /// The answer is about the primary as part of another target's input:
-    /// an operation whose target is the primary block covers it regardless.
+    /// An unrecognised context counts as including it.
     pub fn scope_includes_primary(&self) -> bool {
         match self {
             #[cfg(feature = "rfc9173")]
@@ -74,25 +65,18 @@ impl Operation {
         }
     }
 
-    /// Returns true if multiple security operations can share the same security
-    /// context parameters (and thus be in the same BCB).
+    /// Returns `true` if several targets can share this operation's context
+    /// parameters, and so one BCB.
     ///
-    /// BCB-AES-GCM (RFC 9173) returns false because each encryption requires a
-    /// unique IV, which is stored in the context parameters.
-    ///
-    /// Future contexts (e.g., COSE-based) may return true if they store per-target
-    /// IVs in the results rather than shared parameters. The operation instance
-    /// can inspect its parameters to determine this.
+    /// False for BCB-AES-GCM, whose IV lives in the parameters.
     pub fn can_share(&self) -> bool {
         match self {
             #[cfg(feature = "rfc9173")]
-            Self::AES_GCM(_) => false, // IV in context parameters requires separate blocks
-            // Unknown contexts: assume they cannot share (conservative default)
+            Self::AES_GCM(_) => false,
             Self::Unrecognised(..) => false,
         }
     }
 
-    /// Decrypts the target block using the provided key source.
     #[allow(unused_variables)]
     pub fn decrypt<K>(
         &self,
@@ -102,8 +86,8 @@ impl Operation {
     where
         K: key::KeySource + ?Sized,
     {
-        // RFC 9172 Section 3.9: CRC must be removed from BCB targets.
-        // Note: BCBs cannot target the primary block, so no block 0 exemption needed.
+        // RFC 9172 §3.9 removes the CRC from every BCB target, and a BCB
+        // cannot target the primary.
         if let Some((target_block, _)) = args.blocks.block(args.target)
             && !matches!(target_block.crc_type, crc::CrcType::None)
         {
@@ -117,18 +101,10 @@ impl Operation {
         }
     }
 
-    /// Encrypts the target block using this operation's context parameters
-    /// (e.g. AES-GCM scope flags), looking up the key on the bpsec source
-    /// EID via `key_source`. The target's plaintext is read from
-    /// `args.blocks.block(args.target)`. Returns a fresh operation carrying
-    /// the newly generated per-context state (e.g. a new AES-GCM IV) along
-    /// with the ciphertext; `self` is left untouched so the caller can
-    /// decide whether to replace the original entry.
+    /// The returned operation carries fresh per-context state, such as a new
+    /// IV, beside the ciphertext.
     ///
-    /// Works equally on an operation just constructed in memory (with
-    /// caller-chosen context parameters) and on one parsed from a wire
-    /// BCB — the method only inspects this operation's parameters and
-    /// the bytes in `args.blocks`.
+    /// The key is looked up by the source EID.
     #[allow(unused_variables)]
     pub fn encrypt<K>(
         &self,
@@ -138,7 +114,7 @@ impl Operation {
     where
         K: key::KeySource + ?Sized,
     {
-        // RFC 9172 Section 3.9: CRC must be removed from BCB targets.
+        // RFC 9172 §3.9 removes the CRC from every BCB target.
         if let Some((target_block, _)) = args.blocks.block(args.target)
             && !matches!(target_block.crc_type, crc::CrcType::None)
         {
@@ -179,22 +155,17 @@ impl Operation {
     }
 }
 
-/// A set of BCB operations sharing a common security source.
+/// The BCB operations sharing a security source.
 ///
-/// Fields are crate-private: an `OperationSet` is only ever produced by the
-/// parser or by `Encryptor`, both of which guarantee it is non-empty (`to_cbor`
-/// relies on that invariant). External code builds BCBs via `Encryptor` and reads
-/// via the [`source`](Self::source)/[`operations`](Self::operations) accessors.
+/// Never empty, which `to_cbor` relies on, so only the parser and `Encryptor`
+/// build one.
 #[derive(Debug)]
 pub struct OperationSet {
-    // The EID of the security source.
     pub(crate) source: eid::Eid,
-    // Operations keyed by target block number.
     pub(crate) operations: HashMap<u64, Operation>,
 }
 
 impl OperationSet {
-    /// The EID of the security source.
     #[inline]
     pub fn source(&self) -> &eid::Eid {
         &self.source
@@ -206,48 +177,37 @@ impl OperationSet {
         &self.operations
     }
 
-    /// Returns `true` if any operation in this set uses an unrecognised context.
     pub fn is_unsupported(&self) -> bool {
         self.operations.values().any(|op| op.is_unsupported())
     }
 
-    /// The error describing why this set is unsupported (the first
-    /// unsupported operation's [`Operation::unsupported_error`]), or `None`
-    /// when every operation is supported.
+    /// The first unsupported operation's [`Operation::unsupported_error`], or
+    /// `None`.
     pub fn unsupported_error(&self) -> Option<Error> {
         self.operations
             .values()
             .find_map(|op| op.unsupported_error())
     }
 
-    /// Returns true if this BCB's context allows multiple targets to share
-    /// security context parameters.
+    /// Returns `true` if this BCB's context lets targets share its parameters.
     pub fn can_share(&self) -> bool {
-        // All operations in a set share the same context, so check any one
+        // Every operation in a set shares the context, so any one answers.
         self.operations
             .values()
             .next()
             .is_some_and(|op| op.can_share())
     }
 
-    /// Per-OperationSet structural validation of this BCB against the
-    /// bundle's blocks (RFC 9172 §3.6 / §3.7): the BCB MUST NOT set
-    /// delete-block-on-failure, every target must exist, no target may be
-    /// the primary block or another security block, a payload target
-    /// requires must-replicate, and no target may already be covered by a
-    /// different BCB. Pure inspection — stamps no coverage; the caller
-    /// stamps after a successful return. Cross-BCB uniqueness (§2.6) is
-    /// not checked here (it needs every operation in view at once).
+    /// Checks this BCB against the bundle's blocks (RFC 9172 §3.6, §3.7): no
+    /// delete-block-on-failure flag, every target exists, none is the primary
+    /// or a security block, a payload target has must-replicate, and none is
+    /// under another BCB.
     ///
-    /// Shared by the structural parser ([`crate::parse`]) and the keyed
-    /// [`crate::checks::verify`] pass as the single source of truth for
-    /// the per-OperationSet BCB rules.
+    /// Inspection only: the caller stamps coverage on success.
     ///
     /// # Panics
     ///
-    /// Panics if `bcb_block_number` is not in `blocks`. The caller looked
-    /// the BCB up in `blocks` to obtain this OperationSet; passing a
-    /// different block set is a caller error, not a recoverable state.
+    /// Panics if `bcb_block_number` is not in `blocks`.
     pub fn check<'a, B>(&self, bcb_block_number: u64, blocks: &'a B) -> Result<(), Error>
     where
         B: Reader<'a> + ?Sized,
@@ -285,21 +245,17 @@ impl ToCbor for OperationSet {
     type Result = ();
 
     fn to_cbor(&self, encoder: &mut Encoder) -> Self::Result {
-        // Ensure we process operations in the same order
+        // Unzipped in one pass, so the targets and the results keep one order.
         let (targets, operations): (SmallVec<[&u64; 4]>, SmallVec<[&Operation; 4]>) =
             self.operations.iter().unzip();
 
-        // Targets
         encoder.emit(targets.as_slice());
 
-        // Context
         operations
             .first()
-            // SAFETY: An OperationSet is non-empty by construction
             .expect("OperationSet must contain at least one operation")
             .emit_context(encoder, &self.source);
 
-        // Results
         encoder.emit_array(Some(operations.len()), |a| {
             for op in operations {
                 op.emit_result(a);
@@ -312,12 +268,10 @@ impl FromCbor for OperationSet {
     type Error = Error;
 
     fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
-        // ASB parsing is strict-canonical (errors on non-shortest, indefinite,
-        // or tagged content) and likewise the rfc9173 context parsers below,
-        // so any value returned here is canonical by construction.
+        // The ASB and context parsers are strict-canonical, so the value is
+        // canonical by construction.
         let (asb, len) = parse::<(parse::AbstractSyntaxBlock, usize)>(data)?;
 
-        // Unpack into strong types
         #[allow(unreachable_patterns)]
         match asb.context {
             #[cfg(feature = "rfc9173")]

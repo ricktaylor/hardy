@@ -1,37 +1,7 @@
-//! Scoped extension-block editing: insert/replace/remove of *extension*
-//! blocks only, with every owner privilege either absent or refused.
-//!
-//! [`ExtensionEditor`] wraps an [`Editor`] it never exposes. Some owner
-//! privileges are absent by construction — there are no primary-field
-//! setters and no way to add or manage a BIB or BCB — and the target gates
-//! refuse the rest at call time with a typed [`Error`](enum@Error): the
-//! primary and payload blocks, the reserved block types, and security
-//! blocks as targets. A caller's no-match path is an `Err`, never a review
-//! convention. Editing a block under existing BPSec coverage is
-//! refused outright (the full [`Editor`] instead strips the target from
-//! its coverage — an owner decision this handle deliberately cannot make),
-//! and unprovable coverage (undecryptable BIBs) refuses conservatively.
-//!
-//! Blocks inserted through this editor are valid targets for its own
-//! `replace`/`remove`: a fresh insert is by definition an uncovered
-//! extension block, so every gate above still holds.
-//!
-//! An edit that would make a malformed bundle is refused at call time
-//! instead of failing at [`finish`](ExtensionEditor::finish) or at the
-//! receiver's decoders. What the structural parser rejects — a
-//! `report_on_failure` flag the bundle forbids, an unrecognised CRC type —
-//! is refused with the parser's own error. Previous Node, Bundle Age, or
-//! Hop Count data that does not decode as its type is refused as
-//! [`UndecodableBody`](Error::UndecodableBody): the parser never decodes
-//! those bodies, but a receiving BPA does, with the same decoders.
-//!
-//! Receiver policy over a well-formed bundle is the caller's to decide, not
-//! refused here: RFC 9171 §4.4.2's Bundle Age requirement on a bundle
-//! without a clock, hop limits, and how a receiver treats blocks it does
-//! not support.
-//!
-//! Edits accumulate in memory; nothing is materialised until
-//! [`finish`](ExtensionEditor::finish).
+//! Scoped extension-block editing: [`ExtensionEditor`] inserts, replaces and
+//! removes extension blocks only, refusing the primary and payload blocks,
+//! security blocks and any block under BPSec coverage; an edit the parser
+//! or a receiver's decoders would reject is refused at call time.
 
 use alloc::{borrow::Cow, boxed::Box, vec::Vec};
 
@@ -50,39 +20,32 @@ use crate::{
     hop_info::HopInfo,
 };
 
-/// Errors from scoped editing — each refused operation names its reason,
-/// so a caller can treat a refusal as its no-match path.
+/// Errors from scoped editing, each naming the reason for its refusal.
 #[derive(Debug, Error)]
 pub enum Error {
-    /// The operation names a block kind outside the extension scope: the
-    /// payload and primary blocks are never editable here, and BIB/BCB
-    /// are the BPSec seams' monopoly.
-    #[error("An ExtensionEditor cannot edit {0:?} blocks")]
+    /// The type is outside the extension scope: primary, payload, BIB or BCB.
+    #[error("an ExtensionEditor cannot edit {0:?} blocks")]
     ReservedType(Type),
 
     /// The operation targets the primary (0) or payload (1) block.
-    #[error("An ExtensionEditor cannot edit block {0}")]
+    #[error("an ExtensionEditor cannot edit block {0}")]
     ReservedBlock(u64),
 
     /// The target is not one of the bundle's blocks.
-    #[error("No such block number {0}")]
+    #[error("no such block number {0}")]
     NoSuchBlock(u64),
 
-    /// The target block is under existing BPSec coverage — or may be,
-    /// when undecryptable BIBs leave coverage unprovable.
-    #[error("Block {0} is under BPSec coverage and cannot be edited")]
+    /// The target is, or may be, under BPSec coverage.
+    #[error("block {0} is under BPSec coverage and cannot be edited")]
     Covered(u64),
 
-    /// The edit would produce a bundle the structural parser rejects,
-    /// refused at call time with the parser's own error: `InvalidFlags` for
-    /// a `report_on_failure` flag the bundle forbids (RFC 9171
-    /// §4.2.3-4/-5) and `InvalidCrc` for an unrecognised CRC type.
+    /// The edit would make a bundle the parser rejects, carrying the parser's
+    /// error.
     #[error(transparent)]
     Invalid(#[from] Bpv7Error),
 
-    /// Previous Node, Bundle Age, or Hop Count data that does not decode as
-    /// its type. The structural parser never decodes these bodies; a
-    /// receiving BPA does, with the same decoders.
+    /// Previous Node, Bundle Age or Hop Count data that does not decode as
+    /// its type.
     #[error("{block_type:?} block data does not decode")]
     UndecodableBody {
         /// The well-known type the data was checked as.
@@ -92,31 +55,23 @@ pub enum Error {
         source: Box<Bpv7Error>,
     },
 
-    /// A structural editing failure reported by the underlying editor
-    /// (illegal duplicate of a singleton type, block numbers exhausted, …).
+    /// A structural failure from the underlying editor.
     #[error(transparent)]
     Editor(#[from] EditorError),
 }
 
 pub type Result<T> = core::result::Result<T, Error>;
 
-/// An extension-block editor over a parsed bundle and its wire bytes.
-///
-/// See the [module docs](self) for the scope contract. Constructed
-/// directly from the parse products; edits are in-memory until
-/// [`finish`](Self::finish) materialises them.
+/// Edits are in memory until [`finish`](Self::finish).
 pub struct ExtensionEditor<'a> {
-    // Consuming-builder inner editor: taken and replaced around each
-    // operation. `None` only transiently inside an operation.
+    /// `None` only transiently inside an operation.
     editor: Option<Editor<'a>>,
     edited: bool,
-    // The primary block is out of scope, so its verdict is fixed at
-    // construction.
+    /// Fixed at construction, as the primary block is out of scope.
     report_on_failure_forbidden: bool,
 }
 
 impl<'a> ExtensionEditor<'a> {
-    /// Builds an editor over the bundle and its resident wire bytes.
     pub fn new(original: &'a Bundle, source_data: &'a [u8]) -> Self {
         Self {
             editor: Some(Editor::new(original, source_data)),
@@ -125,24 +80,15 @@ impl<'a> ExtensionEditor<'a> {
         }
     }
 
-    /// Inserts a new extension block, returning its assigned block number.
-    ///
-    /// Inserting a second instance of a singleton type (Previous Node,
-    /// Bundle Age, Hop Count) is refused by the underlying editor; multiple
-    /// instances of an [`Unrecognised`](Type::Unrecognised) type are legal.
-    /// A `report_on_failure` flag the bundle forbids, an unrecognised CRC
-    /// type, and a well-known type's undecodable data are refused.
+    /// Inserts a new extension block, returning its block number.
     ///
     /// # Errors
     ///
-    /// - [`ReservedType`](Error::ReservedType) for the primary, payload,
-    ///   BIB, and BCB types.
-    /// - [`Invalid`](Error::Invalid) for a `report_on_failure` flag the
-    ///   bundle forbids or an unrecognised CRC type.
-    /// - [`UndecodableBody`](Error::UndecodableBody) for well-known data
-    ///   that does not decode as its type.
-    /// - [`Editor`](Error::Editor) for a second instance of a singleton type
-    ///   or exhausted block numbers.
+    /// [`Error::ReservedType`] for a primary, payload, BIB or BCB type;
+    /// [`Error::Invalid`] for a `report_on_failure` flag the bundle forbids
+    /// or an unrecognised CRC type; [`Error::UndecodableBody`] for well-known
+    /// data that does not decode; [`Error::Editor`] for a second instance of
+    /// a singleton type or exhausted block numbers.
     pub fn insert(
         &mut self,
         block_type: Type,
@@ -150,9 +96,8 @@ impl<'a> ExtensionEditor<'a> {
         crc_type: CrcType,
         data: Box<[u8]>,
     ) -> Result<u64> {
-        // Canonicalized so an `Unrecognised` alias of a reserved code is
-        // refused here as the reserved type it encodes, not further down, and
-        // an alias of the forbidden flag as the flag it encodes.
+        // Canonicalized so an alias of a reserved code or of the forbidden flag
+        // is refused as what it encodes.
         let block_type = block_type.canonicalize();
         let flags = flags.canonicalize();
         if matches!(
@@ -193,17 +138,14 @@ impl<'a> ExtensionEditor<'a> {
         }
     }
 
-    /// Replaces an extension block's block-specific data, keeping its flags
-    /// and CRC type. A well-known type's undecodable data is refused.
+    /// Replaces an extension block's data, keeping its flags and CRC type.
     ///
     /// # Errors
     ///
-    /// - [`ReservedBlock`](Error::ReservedBlock),
-    ///   [`NoSuchBlock`](Error::NoSuchBlock),
-    ///   [`ReservedType`](Error::ReservedType), or
-    ///   [`Covered`](Error::Covered) for a target outside the scope.
-    /// - [`UndecodableBody`](Error::UndecodableBody) for well-known data
-    ///   that does not decode as its type.
+    /// [`Error::ReservedBlock`], [`Error::NoSuchBlock`],
+    /// [`Error::ReservedType`] or [`Error::Covered`] for a target outside the
+    /// scope; [`Error::UndecodableBody`] for well-known data that does not
+    /// decode.
     pub fn replace(&mut self, block_number: u64, data: Box<[u8]>) -> Result<()> {
         let block_type = self.check_target(block_number)?;
         check_body(block_type, &data)?;
@@ -225,14 +167,11 @@ impl<'a> ExtensionEditor<'a> {
         }
     }
 
-    /// Removes an extension block.
-    ///
     /// # Errors
     ///
-    /// [`ReservedBlock`](Error::ReservedBlock),
-    /// [`NoSuchBlock`](Error::NoSuchBlock),
-    /// [`ReservedType`](Error::ReservedType), or [`Covered`](Error::Covered)
-    /// for a target outside the scope.
+    /// [`Error::ReservedBlock`], [`Error::NoSuchBlock`],
+    /// [`Error::ReservedType`] or [`Error::Covered`] for a target outside the
+    /// scope.
     pub fn remove(&mut self, block_number: u64) -> Result<()> {
         self.check_target(block_number)?;
 
@@ -253,9 +192,8 @@ impl<'a> ExtensionEditor<'a> {
         }
     }
 
-    // The scoped refusals for an edit target, checked against the editor's
-    // current view — so a block inserted by this editor is a valid target,
-    // and a block already removed is not. Returns the target's type.
+    /// Judged against the editor's current view, so an inserted block is a
+    /// valid target and a removed one is not.
     fn check_target(&self, block_number: u64) -> Result<Type> {
         if block_number <= 1 {
             return Err(Error::ReservedBlock(block_number));
@@ -270,22 +208,20 @@ impl<'a> ExtensionEditor<'a> {
         if matches!(block.block_type, Type::BlockIntegrity | Type::BlockSecurity) {
             return Err(Error::ReservedType(block.block_type));
         }
-        // `Maybe` (undecryptable BIBs of unknown coverage) refuses
-        // conservatively: coverage cannot be proven absent.
+        // `Maybe` refuses: coverage cannot be proven absent.
         if !matches!(block.bib, BibCoverage::None) || block.bcb.is_some() {
             return Err(Error::Covered(block_number));
         }
         Ok(block.block_type)
     }
 
-    /// Whether any operation has been applied since construction.
+    /// Returns `true` if an operation has been applied since construction.
     pub fn is_modified(&self) -> bool {
         self.edited
     }
 
-    /// Materialises the accumulated edits: `None` when nothing was edited,
-    /// otherwise the rebuilt structural bundle and the chunks that assemble
-    /// the rewritten wire form.
+    /// Materialises the edits: `None` when nothing was edited, else the
+    /// rebuilt bundle and the chunks of its wire form.
     pub fn finish(self) -> Result<Option<(Bundle, Vec<Chunk>)>> {
         if !self.edited {
             return Ok(None);
@@ -298,10 +234,8 @@ impl<'a> ExtensionEditor<'a> {
     }
 }
 
-// A well-known extension block's data must decode as its type, exactly as
-// the receive path decodes it: the structural parser never looks inside
-// these bodies, so a malformed one would otherwise ship. Other types are
-// opaque here.
+/// The parser never looks inside these bodies, so a malformed one would
+/// otherwise ship.
 fn check_body(block_type: Type, data: &[u8]) -> Result<()> {
     let decoded = match block_type {
         Type::PreviousNode => parse_exact::<Eid>(data).map(drop).map_err(Bpv7Error::from),

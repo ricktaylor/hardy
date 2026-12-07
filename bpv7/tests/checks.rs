@@ -1,7 +1,3 @@
-//! Integration tests for the BPSec validation/rewrite pipeline — composing
-//! the public `hardy_bpv7::{parse, checks, rewrite}` primitives the way a
-//! consumer would (mirrors the reference pipeline in `bpa::bundle::parse`).
-
 use bytes::Bytes;
 use hardy_bpv7::parse::Parsed;
 use hardy_bpv7::{
@@ -12,8 +8,6 @@ use std::collections::{HashMap, HashSet};
 mod common;
 use self::common::{insert_after_primary, make_block, make_unknown_context_asb, rand_k};
 
-/// Adapter: drive the public `parse::parse` and expose the legacy 4-tuple
-/// shape the pipeline tests are written against.
 #[allow(clippy::type_complexity)]
 fn raw_parse_tuple(
     data: Bytes,
@@ -32,9 +26,7 @@ fn raw_parse_tuple(
         bcbs,
         bibs,
     } = parse::parse(data)?;
-    // Every parsed vector doubles as an `encoded_len` conformance check:
-    // the derivation must equal the wire length (RFC 9171 §4.1 —
-    // payload block last, one closing break byte).
+    // Every parsed vector doubles as an `encoded_len` check (RFC 9171 §4.1).
     assert_eq!(
         bundle.encoded_len(),
         data.len() as u64,
@@ -47,10 +39,7 @@ fn empty_keys() -> bpsec::key::KeySet {
     bpsec::key::KeySet::new(vec![])
 }
 
-// Full-mode pipeline: composes the per-section helpers exactly as
-// `bpa::bundle::parse` does, so the cascade tests exercise the real
-// composition. Returns the (possibly rewritten) bundle plus the chunk
-// plan when rewrites were applied.
+// Composes the helpers as `bpa::bundle::parse` does.
 #[allow(clippy::result_large_err)]
 fn parse_full_for_test(
     data: &[u8],
@@ -78,25 +67,14 @@ fn parse_full_for_test(
         &mut decrypted,
         &to_update,
     )?;
-    // RFC 9172 §5.1.1: corrupt payload → discard bundle; corrupt
-    // non-payload → remove the target only. The editor cascade strips it
-    // from its covering BCB and drops the BCB once it empties; naming the
-    // BCB here would strand a surviving co-target's ciphertext.
+    // RFC 9172 §5.1.1: a corrupt payload discards the bundle, a corrupt
+    // extension block loses only itself; the cascade drops an emptied BCB.
     for &target in &facts.failed {
         if target == 1 {
             return Err(bpsec::Error::DecryptionFailed.into());
         }
         to_remove.insert(target);
     }
-    // The NoKey liveness policy (fatal for encrypted HopCount / unclocked
-    // BundleAge) is exercised where it lives — the bpa ingress path — not
-    // mirrored here; the test style guide forbids re-implementing the
-    // algorithm under test, and no fixture in this file produces a
-    // non-empty `facts.nokey_ext`.
-
-    // §D (extension-field extraction / canonical re-emit) is a BPA concern
-    // and now lives in `hardy-bpa`; the cascade-test bundles carry no
-    // PreviousNode/HopCount, so there are no canonical re-emits to queue here.
 
     let chunks = if to_update.is_empty() && to_remove.is_empty() {
         None
@@ -112,7 +90,6 @@ fn parse_full_for_test(
     Ok((raw, chunks))
 }
 
-// Build a minimal valid bundle and return its serialised bytes.
 fn build_minimal_bundle() -> Box<[u8]> {
     builder::Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
         .with_payload("Hello".as_bytes().into())
@@ -121,7 +98,7 @@ fn build_minimal_bundle() -> Box<[u8]> {
         .1
 }
 
-// Requirement: LLR 1.1.25 — roundtrip: build → serialise → parse → verify
+// Requirement: LLR 1.1.25
 #[test]
 fn build_parse_roundtrip() {
     let src: eid::Eid = "ipn:1.0".parse().unwrap();
@@ -131,9 +108,6 @@ fn build_parse_roundtrip() {
         .build(creation_timestamp::CreationTimestamp::now())
         .unwrap();
 
-    // Verify canonicalization-mode invariants by composing primitives
-    // directly: callers run `parse::parse` plus the per-section helpers they
-    // actually care about.
     let (_data, raw_bundle, bcb_ops, bib_ops) =
         raw_parse_tuple(Bytes::copy_from_slice(&data)).unwrap();
     assert_eq!(raw_bundle.primary.id.source, original.primary.id.source);
@@ -142,8 +116,6 @@ fn build_parse_roundtrip() {
     assert_eq!(raw_bundle.primary.lifetime, original.primary.lifetime);
     assert!(bcb_ops.is_empty(), "Builder output has no BCBs");
     assert!(bib_ops.is_empty(), "Builder output has no BIBs");
-    // Full mode would additionally classify unrecognised/unsupported
-    // blocks. Builder output has none, so no deletables either.
     let classification =
         checks::classify_unsupported(&raw_bundle.blocks, &bcb_ops, &bib_ops, &[]).unwrap();
     assert!(
@@ -165,14 +137,10 @@ fn build_parse_roundtrip() {
 fn unknown_block_discard() {
     let data = build_minimal_bundle();
 
-    // Insert an unknown extension block (type 999) with delete_block_on_failure flag
-    // between the primary block and the payload block.
+    // Block 999 flagged delete_block_on_failure (0x10).
     let unknown_block = make_block(999, 2, 0x10, &[0xDE, 0xAD, 0xBE, 0xEF]);
     let modified = insert_after_primary(&data, &[&unknown_block]);
 
-    // Preserve-mode semantics demonstrated via primitives: parse keeps every
-    // block, classify_unsupported identifies block 2 as deletable,
-    // and a Preserve-mode caller ignores the deletable list (block 2 stays).
     let (modified, raw_bundle, bcb_ops, bib_ops) =
         raw_parse_tuple(Bytes::copy_from_slice(&modified))
             .expect("parse accepts the unknown block");
@@ -188,9 +156,6 @@ fn unknown_block_discard() {
          Preserve-mode callers ignore this list"
     );
 
-    // Full-mode end-to-end smoke check via composed primitives — verifies
-    // that the deletable list produced by classify_* actually flows through
-    // apply_rewrites and the block is gone.
     let (bundle, _chunks) = parse_full_for_test(&modified, &empty_keys())
         .unwrap_or_else(|error| panic!("Bundle with unknown block should parse: {error}"));
     assert!(
@@ -203,13 +168,10 @@ fn unknown_block_discard() {
     );
 }
 
-// Splice a BCB carrying an unrecognised security context (id 99) targeting
-// the payload (block 1) into `data` as block number 2, with the given block
-// processing `flags`. `flags` must include must-replicate (0x01) — required
-// for a payload-targeting BCB.
+// A payload-targeting BCB needs must-replicate (0x01) in `flags`.
 fn splice_unrecognised_bcb(data: &[u8], flags: u64) -> Vec<u8> {
-    // ASB CBOR sequence: targets [1], context id 99, context flags 0 (no
-    // parameters), source EID, then one result list per target.
+    // The ASB: targets [1], context 99, no parameters, source EID, one result
+    // list.
     let result_val = [0x41u8, 0xAA]; // result value: bytes(0xAA)
     let mut asb = hardy_cbor::encode::emit(&[1u64]).0;
     asb.extend(hardy_cbor::encode::emit(&99u64).0);
@@ -231,13 +193,10 @@ fn splice_unrecognised_bcb(data: &[u8], flags: u64) -> Vec<u8> {
     insert_after_primary(data, &[&bcb_block])
 }
 
-// Requirement: RFC 9172 §7.1 — the §A facts distinguish an unsupported
-// security operation from an unrecognised plain block, so the caller can
-// select between the RFC 9172 and RFC 9171 report reasons.
+// RFC 9172 §7.1: the report reason differs for a security block.
 #[test]
 fn classify_distinguishes_security_kind() {
-    // Unrecognised-context BCB: must_replicate (payload target) +
-    // report_on_failure (0x03) → only the security fact fires.
+    // 0x03: must_replicate + report_on_failure.
     let modified = splice_unrecognised_bcb(&build_minimal_bundle(), 0x03);
     let (_, raw_bundle, bcb_ops, bib_ops) = raw_parse_tuple(Bytes::copy_from_slice(&modified))
         .expect("parse accepts an unrecognised-context BCB");
@@ -246,8 +205,7 @@ fn classify_distinguishes_security_kind() {
     assert!(classification.report_unsupported_security);
     assert!(!classification.report_unsupported_block);
 
-    // Control: an unknown (non-security) block with report_on_failure (0x02)
-    // → only the block fact fires.
+    // 0x02: report_on_failure.
     let unknown_block = make_block(999, 2, 0x02, &[0xDE, 0xAD]);
     let modified = insert_after_primary(&build_minimal_bundle(), &[&unknown_block]);
     let (_, raw_bundle, bcb_ops, bib_ops) =
@@ -258,13 +216,11 @@ fn classify_distinguishes_security_kind() {
     assert!(!classification.report_unsupported_security);
 }
 
-// Requirement: RFC 9172 §7.1 — a delete-bundle-on-failure block carrying an
-// unsupported security operation surfaces the security block's own error
-// (here `UnrecognisedContext`), not the plain-block `Unsupported`, so the
-// caller can report `UnknownSecurityOperation` instead of `BlockUnsupported`.
+// RFC 9172 §7.1: the security block's own error, so the caller can report
+// `UnknownSecurityOperation`.
 #[test]
 fn unsupported_security_delete_bundle_errors() {
-    // must_replicate + delete_bundle_on_failure (0x05).
+    // 0x05: must_replicate + delete_bundle_on_failure.
     let modified = splice_unrecognised_bcb(&build_minimal_bundle(), 0x05);
     let (_, raw_bundle, bcb_ops, bib_ops) =
         raw_parse_tuple(Bytes::copy_from_slice(&modified)).unwrap();
@@ -274,15 +230,12 @@ fn unsupported_security_delete_bundle_errors() {
     ));
 }
 
-// Requirement: RFC 9172 §7.1 — an unsupported security operation flagged
-// report_on_failure and delete_bundle_on_failure raises its
-// `UnknownSecurityOperation` report fact alongside the deletion verdict, for
-// a BCB (A2) and for a plaintext BIB (A3) alike.
+// RFC 9172 §7.1, for a BCB (A2) and a plaintext BIB (A3) alike.
 #[test]
 fn classify_reports_the_security_facts_with_the_delete_verdict() {
-    // BCB: must_replicate (payload target) + report + delete bundle (0x07).
+    // 0x07: must_replicate + report + delete bundle.
     let bcb = splice_unrecognised_bcb(&build_minimal_bundle(), 0x07);
-    // BIB: report + delete bundle (0x06).
+    // 0x06: report + delete bundle.
     let bib = insert_after_primary(
         &build_minimal_bundle(),
         &[&make_block(11, 2, 0x06, &make_unknown_context_asb(1))],
@@ -306,18 +259,11 @@ fn classify_reports_the_security_facts_with_the_delete_verdict() {
     }
 }
 
-// Requirement: RFC 9171 §5.6 Step 4 reports, then deletes — the facts and
-// the delete-bundle verdict come back together, so a block's
-// `report_on_failure` demand survives the deletion its
-// `delete_bundle_on_failure` orders. `classify_unsupported` returns the same
-// verdict as its error.
+// RFC 9171 §5.6 Step 4 reports, then deletes.
 #[test]
 fn classify_reports_the_facts_with_the_delete_verdict() {
-    // An unknown (non-security) block flagged report_on_failure and
-    // delete_bundle_on_failure (0x06), beside an unrecognised-context BIB and
-    // another unknown block, both flagged delete_block_on_failure (0x10): the
-    // deletion verdict leaves the classification of every other block
-    // complete. The BIB's arm (A3) runs after the verdict's (A1).
+    // 0x06: report + delete bundle; 0x10: delete block. The BIB's arm (A3)
+    // runs after the verdict's (A1).
     let unknown_block = make_block(999, 2, 0x06, &[0xDE, 0xAD]);
     let deletable_bib = make_block(11, 3, 0x10, &make_unknown_context_asb(1));
     let deletable_block = make_block(998, 4, 0x10, &[0xBE, 0xEF]);
@@ -340,17 +286,11 @@ fn classify_reports_the_facts_with_the_delete_verdict() {
     ));
 }
 
-// End-to-end tests for the BCB-covered BIB re-encryption cascade through
-// `parse_full_for_test` → `rewrite::apply_rewrites` →
-// `bpsec::edit::BPSecEditor::remove_blocks` (which internally calls the
-// private `reencrypt_covered_bib`). Requires rfc9173 (for BCB-AES-GCM +
-// BIB-HMAC-SHA2) and serde (for JWK deserialisation).
 #[cfg(all(feature = "rfc9173", feature = "serde"))]
 mod cascade_reencryption_tests {
     use super::*;
 
-    // Fresh per call: a test binds the key once and passes it to every
-    // path that must agree on it.
+    // Fresh per call, so a test binds the key once for every path.
     fn sign_key() -> bpsec::key::Key {
         serde_json::from_value(serde_json::json!({
             "kid": "ipn:2.1",
@@ -362,8 +302,7 @@ mod cascade_reencryption_tests {
         .unwrap()
     }
 
-    // Wrong-key tests bind the `k` value explicitly so distinctness from
-    // the wrong key can be asserted structurally.
+    // Binds `k` so distinctness from the wrong key can be asserted.
     fn enc_key_with_k(k: &str) -> bpsec::key::Key {
         serde_json::from_value(serde_json::json!({
             "kid": "ipn:2.1",
@@ -380,23 +319,20 @@ mod cascade_reencryption_tests {
         enc_key_with_k(&rand_k(16))
     }
 
-    // Hand-construct a bundle byte sequence with a payload plus an unknown
-    // extension block (type 999, block #2, flagged delete_block_on_failure).
-    // The unknown block is what the cascade later drops.
+    // The unknown block (999, #2, delete_block_on_failure) is what the
+    // cascade drops.
     fn build_with_unknown_block() -> Vec<u8> {
         let (_, base) =
             builder::Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
                 .with_payload(b"payload data".as_slice().into())
                 .build(creation_timestamp::CreationTimestamp::now())
                 .unwrap();
-        // delete_block_on_failure (0x10)
         let unknown = make_block(999, 2, 0x10, &[0xDE, 0xAD]);
         insert_after_primary(&base, &[&unknown])
     }
 
-    // Sign the named targets under a single BIB (HMAC-SHA2, source ipn:2.1)
-    // and return the rebuilt bytes. The scope leaves the security header
-    // out, as BIB-HMAC-SHA2 requires for targets to share a BIB.
+    // The scope leaves the security header out, as targets sharing a BIB
+    // require.
     fn sign(bundle_bytes: &[u8], targets: &[u64], key: &bpsec::key::Key) -> Box<[u8]> {
         let (bundle_bytes, raw, _, _) =
             raw_parse_tuple(Bytes::copy_from_slice(bundle_bytes)).expect("parse");
@@ -418,8 +354,8 @@ mod cascade_reencryption_tests {
         signer.rebuild().unwrap()
     }
 
-    // Encrypt `target` (the encryptor auto-encrypts its BIB and the BIB's
-    // other targets); each AES-GCM op lands in its own BCB.
+    // The encryptor also encrypts the BIB and its other targets, one BCB
+    // each.
     fn encrypt(bundle_bytes: &[u8], target: u64, enc_k: &bpsec::key::Key) -> Box<[u8]> {
         let (bundle_bytes, raw, _, _) =
             raw_parse_tuple(Bytes::copy_from_slice(bundle_bytes)).expect("parse");
@@ -439,9 +375,7 @@ mod cascade_reencryption_tests {
         encryptor.rebuild().unwrap()
     }
 
-    // Extract the AES-GCM IV from the BCB protecting `target`. Re-parses the
-    // bundle structurally (no decryption needed — the BCB OperationSet is
-    // plaintext).
+    // A structural parse suffices: the BCB operation set is plaintext.
     fn iv_protecting(bundle_bytes: &[u8], target: u64) -> Box<[u8]> {
         let (bundle_bytes, raw, _, _) =
             raw_parse_tuple(Bytes::copy_from_slice(bundle_bytes)).expect("parse");
@@ -477,21 +411,16 @@ mod cascade_reencryption_tests {
             .count()
     }
 
-    // Round-trip + fresh-IV regression + final-BIB-block-state.
     #[test]
     fn cascade_reencrypts_surviving_bib() {
         let sign_k = sign_key();
         let enc_k = enc_key();
         let keys = bpsec::key::KeySet::new(vec![sign_k.clone(), enc_k.clone()]);
 
-        // Build → sign(payload + unknown) → encrypt(payload). The encryptor
-        // auto-encrypts the BIB and the unknown block too; each AES-GCM op
-        // gets its own BCB.
         let with_unknown = build_with_unknown_block();
         let signed = sign(&with_unknown, &[1, 2], &sign_k);
         let encrypted = encrypt(&signed, 1, &enc_k);
 
-        // Sanity: BIB present, BIB itself BCB-encrypted, payload BIB-covered.
         let (parsed_bundle, _) = parse_full_for_test(&encrypted, &keys)
             .unwrap_or_else(|error| panic!("Pre-cascade inspect failed: {error}"));
         let bib_num = find_bib(&parsed_bundle).expect("BIB present");
@@ -504,11 +433,9 @@ mod cascade_reencryption_tests {
             block::BibCoverage::Some(_)
         ));
 
-        // Capture the pre-cascade IV of the BCB protecting the BIB.
         let old_iv = iv_protecting(&encrypted, bib_num);
         assert_eq!(old_iv.len(), 12, "AES-GCM IV is 12 bytes");
 
-        // Run the cascade.
         let (new_bundle, new_data_chunks) = match parse_full_for_test(&encrypted, &keys) {
             Ok((bundle, Some(chunks))) => (bundle, chunks),
             Ok((_, None)) => {
@@ -518,8 +445,6 @@ mod cascade_reencryption_tests {
         };
         let new_data = editor::Chunk::flatten(new_data_chunks, &encrypted);
 
-        // Unknown block dropped; its orphaned BCB dropped too; BIB survives
-        // with only the payload target left.
         assert!(!new_bundle.blocks.contains_key(&2), "unknown block dropped");
         assert_eq!(
             count_type(&new_bundle, block::Type::BlockSecurity),
@@ -532,9 +457,8 @@ mod cascade_reencryption_tests {
             "Re-encrypted BIB still BCB-protected"
         );
 
-        // Final BIB block state: wire bytes must be ciphertext, not the
-        // plaintext OperationSet staged into the editor during the helper's
-        // first update_block_inner pass.
+        // The wire bytes must be ciphertext, not the plaintext staged in the
+        // editor.
         let new_bib_block = &new_bundle.blocks[&new_bib_num];
         let new_bib_wire = new_bib_block
             .payload(&new_data)
@@ -545,8 +469,7 @@ mod cascade_reencryption_tests {
              staged plaintext leaked through to wire output"
         );
 
-        // Fresh IV: AES-GCM key+IV reuse is catastrophic — verify the helper
-        // produced a different IV than the original BCB.
+        // AES-GCM key and IV reuse is catastrophic.
         let new_iv = iv_protecting(&new_data, new_bib_num);
         assert_eq!(new_iv.len(), 12);
         assert_ne!(
@@ -554,17 +477,12 @@ mod cascade_reencryption_tests {
             "Re-encrypted BCB must use a fresh IV (AES-GCM safety)"
         );
 
-        // Round-trip: re-parsing the cascade output under the same keys must
-        // succeed. `parse_full_for_test` internally runs `verify_all_bibs`,
-        // so success here is the payload BIB authenticating after the cascade.
+        // `parse_full_for_test` runs `verify_all_bibs`, so success is the
+        // payload BIB authenticating.
         let _ = parse_full_for_test(&new_data, &keys)
             .unwrap_or_else(|error| panic!("Re-parse after cascade failed: {error}"));
     }
 
-    // When the dropped target leaves the BIB empty, the cascade drops the BIB
-    // entirely — the re-encrypt helper must NOT be invoked. Verified by
-    // setting up a single-target BIB and confirming the final bundle has no
-    // BIB or BCB blocks at all.
     #[test]
     fn not_called_when_bib_empties() {
         let sign_k = sign_key();
@@ -572,7 +490,6 @@ mod cascade_reencryption_tests {
         let keys = bpsec::key::KeySet::new(vec![sign_k.clone(), enc_k.clone()]);
 
         let with_unknown = build_with_unknown_block();
-        // Sign ONLY the unknown block → BIB has exactly one target.
         let signed = sign(&with_unknown, &[2], &sign_k);
         let encrypted = encrypt(&signed, 2, &enc_k);
 
@@ -596,13 +513,10 @@ mod cascade_reencryption_tests {
         assert!(new_bundle.blocks.contains_key(&1), "payload survives");
     }
 
-    // RFC 9172 §5.1.1: when the BIB protecting an extension block is itself
-    // BCB-encrypted with a wrong key (DecryptionFailed), the BIB and its BCB
-    // are failure-dropped; the payload and bundle survive.
+    // RFC 9172 §5.1.1.
     #[test]
     fn corrupt_covered_bib_is_failure_dropped() {
         let sign_k = sign_key();
-        // Bind both `k` values so the wrong-key premise is structural.
         let enc_k_val = rand_k(16);
         let wrong_k_val = rand_k(16);
         assert_ne!(
@@ -611,8 +525,6 @@ mod cascade_reencryption_tests {
         );
         let enc_k = enc_key_with_k(&enc_k_val);
 
-        // Build a bundle where the payload BIB is BCB-encrypted.
-        // sign(payload) → encrypt(payload) auto-encrypts the BIB covering it.
         let (_, base) =
             builder::Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
                 .with_payload(b"payload data".as_slice().into())
@@ -621,8 +533,6 @@ mod cascade_reencryption_tests {
         let signed = sign(&base, &[1], &sign_k);
         let encrypted = encrypt(&signed, 1, &enc_k);
 
-        // Capture which block is the BIB and which BCB protects it (using
-        // correct keys) so we can assert their removal precisely.
         let (pre, _) = parse_full_for_test(
             &encrypted,
             &bpsec::key::KeySet::new(vec![sign_k.clone(), enc_k.clone()]),
@@ -631,15 +541,10 @@ mod cascade_reencryption_tests {
         let bib_num = find_bib(&pre).expect("BIB present");
         let bib_bcb_num = pre.blocks[&bib_num].bcb.expect("BIB must be BCB-encrypted");
 
-        // A wrong enc key with the same kid → decrypt attempt produces
-        // DecryptionFailed (not NoKey) at the §B BIB-decryption stage.
+        // Same kid, wrong bytes: `DecryptionFailed`, not `NoKey`.
         let wrong_enc_k = enc_key_with_k(&wrong_k_val);
         let wrong_keys = bpsec::key::KeySet::new(vec![sign_k, wrong_enc_k]);
 
-        // parse_full_for_test applies §5.1.1 failure-drop: the corrupt BIB
-        // and the BCB that was protecting it are removed. The payload block
-        // survives (it remains BCB-encrypted under its own separate BCB,
-        // which is left intact — the payload itself is not corrupt).
         let (bundle, _chunks) = parse_full_for_test(&encrypted, &wrong_keys)
             .expect("§5.1.1 failure-drop: bundle survives a corrupt covered BIB");
 
@@ -654,18 +559,10 @@ mod cascade_reencryption_tests {
         assert!(bundle.blocks.contains_key(&1), "payload must survive");
     }
 
-    // RFC 9172 §5.1.1 with a *shared* BCB — the RFC 9173 Appendix A.4 wire
-    // vector, where one BCB (block 2) covers both the encrypted BIB (block
-    // 3) and the payload (block 1). Corrupting the BIB's ciphertext must
-    // failure-drop only the BIB: the cascade strips block 3 from the BCB's
-    // OperationSet and the BCB survives covering the payload. Queuing the
-    // shared BCB itself for removal would strand the payload ciphertext
-    // (`StrandsCiphertext`) and panic `apply_rewrites`.
+    // RFC 9172 §5.1.1 with a shared BCB (RFC 9173 Appendix A.4): only the
+    // BIB is dropped; queuing the shared BCB would strand the payload.
     #[test]
     fn multi_target_bcb_failure_drop_spares_the_shared_bcb() {
-        // `hex_literal::hex!` is path-qualified rather than imported: a later
-        // leg moves the file-level `hex!` users into tests/parse.rs and drops
-        // the top-level `use`, but this test stays.
         let mut data = hex_literal::hex!(
             "9f88070000820282010282028202018202820201820018281a000f4240850b0300
              005846438ed6208eb1c1ffb94d952175167df0902902064a2983910c4fb2340790bf
@@ -677,10 +574,8 @@ mod cascade_reencryption_tests {
         )
         .to_vec();
 
-        // The RFC 9173 Appendix A.4 conformance keys, pinned together with
-        // the wire capture above: the vector can only be regenerated with
-        // these exact keys, and the test needs keys that CAN decrypt so
-        // that the byte flip below is what breaks verification.
+        // The Appendix A.4 keys, pinned with the capture, so the byte flip is
+        // what breaks verification.
         let keys: bpsec::key::KeySet = serde_json::from_value(serde_json::json!({
             "keys": [
                 {
@@ -701,14 +596,12 @@ mod cascade_reencryption_tests {
         }))
         .unwrap();
 
-        // The pristine vector decrypts and verifies cleanly with these
-        // keys, proving the byte flip below is load-bearing.
+        // The pristine vector verifies, so the byte flip is load-bearing.
         let (pristine, _) = parse_full_for_test(&data, &keys)
             .expect("the pristine A.4 vector must parse cleanly with the pinned keys");
         assert!(pristine.blocks.contains_key(&3), "pristine BIB survives");
 
-        // Flip one byte of the BIB's ciphertext: the block-3 body is the
-        // 70-byte string right after its `58 46` bytes header.
+        // Block 3's body is the 70-byte string after its `58 46` head.
         let pos = data
             .windows(2)
             .position(|w| w == hex_literal::hex!("5846"))
@@ -727,18 +620,10 @@ mod cascade_reencryption_tests {
         assert!(bundle.blocks.contains_key(&1), "payload survives");
     }
 
-    // RFC 9172 §5.1.1: when remove_blocks is called on a target whose
-    // covering BIB is BCB-encrypted with a wrong key, the cascade
-    // leniently continues past the DecryptionFailed (instead of erroring)
-    // and removes the target and all named security blocks cleanly.
-    //
-    // This exercises the edit-level failure-drop path directly — without
-    // going through checks::verify — and confirms the DecryptFailed →
-    // continue change in bpsec::edit::remove_blocks.
+    // RFC 9172 §5.1.1 at the editor level, without `checks::verify`.
     #[test]
     fn remove_blocks_failure_drop_with_undecryptable_bib() {
         let sign_k = sign_key();
-        // Bind both `k` values so the wrong-key premise is structural.
         let enc_k_val = rand_k(16);
         let wrong_k_val = rand_k(16);
         assert_ne!(
@@ -747,31 +632,21 @@ mod cascade_reencryption_tests {
         );
         let enc_k = enc_key_with_k(&enc_k_val);
 
-        // sign([2]) → encrypt(2): the encryptor auto-encrypts the BIB
-        // covering block 2, so the resulting bundle has:
-        //   block 2 — unknown ext (BCB-encrypted, BibCoverage::Maybe)
-        //   block 3 — BIB covering block 2 (BCB-encrypted)
-        //   block 4 — BCB over block 2
-        //   block 5 — BCB over BIB(3)
+        // After sign([2]) and encrypt(2): block 2 unknown (encrypted), 3 the
+        // BIB over it (encrypted), 4 the BCB over 2, 5 the BCB over 3.
         let base = build_with_unknown_block();
         let signed = sign(&base, &[2], &sign_k);
         let encrypted = encrypt(&signed, 2, &enc_k);
 
-        // Parse structurally to find block numbers (no keys needed).
         let (enc_bytes, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&encrypted)).unwrap();
         let bib_num = find_bib(&raw).expect("BIB present");
         let bcb_over_2 = raw.blocks[&2].bcb.expect("block 2 is BCB-encrypted");
         let bcb_over_bib = raw.blocks[&bib_num].bcb.expect("BIB is BCB-encrypted");
 
-        // Wrong enc key (same kid, wrong bytes) → DecryptionFailed (not
-        // NoKey) when remove_blocks tries to stage the BIB in step 2.
+        // Same kid, wrong bytes: `DecryptionFailed`, not `NoKey`.
         let wrong_enc_k = enc_key_with_k(&wrong_k_val);
         let wrong_keys = bpsec::key::KeySet::new(vec![sign_k, wrong_enc_k]);
 
-        // §5.1.1 failure-drop at the editor level: include the corrupt
-        // block and all its associated security blocks in to_remove.
-        // remove_blocks hits DecryptFailed on BIB staging and continues
-        // (was a hard error before this fix); all four blocks are removed.
         let to_remove: HashSet<u64> = [2, bib_num, bcb_over_2, bcb_over_bib].into_iter().collect();
         let (bundle, _chunks) =
             rewrite::apply_rewrites(&enc_bytes, &raw, &wrong_keys, HashMap::new(), to_remove)
@@ -797,9 +672,6 @@ mod cascade_reencryption_tests {
     use hardy_bpv7::bpsec::edit::BPSecEditor;
     use hardy_bpv7::editor::Editor;
 
-    // Removing a plaintext BIB outright must clear its surviving targets'
-    // coverage stamps: the rebuilt Bundle must not report coverage by a
-    // block that no longer exists (parse-review finding E3).
     #[test]
     fn removing_bib_outright_clears_target_coverage() {
         let sign_k = sign_key();
@@ -829,16 +701,12 @@ mod cascade_reencryption_tests {
         );
     }
 
-    // remove_blocks screens its request: primary/payload are never
-    // removable, and a BCB may only go together with all of its targets
-    // (parse-review finding E5).
     #[test]
     fn remove_blocks_screens_request() {
         let sign_k = sign_key();
         let enc_k = enc_key();
         let base = build_with_unknown_block();
 
-        // Plain bundle: primary and payload are refused outright.
         let (bytes, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&base)).unwrap();
         let (_, err) = Editor::new(&raw, &bytes)
             .remove_blocks(HashSet::from([0u64]), &empty_keys())
@@ -851,9 +719,7 @@ mod cascade_reencryption_tests {
             .unwrap_err();
         assert!(matches!(err, editor::Error::PayloadBlock), "{err}");
 
-        // Encrypted bundle: removing the BCB alone would strand block 2's
-        // ciphertext — refused. (Together with its target it succeeds, as
-        // the failure-drop test above shows.)
+        // Alone, the BCB would strand block 2's ciphertext.
         let signed = sign(&base, &[2], &sign_k);
         let encrypted = encrypt(&signed, 2, &enc_k);
         let (bytes, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&encrypted)).unwrap();
@@ -869,9 +735,6 @@ mod cascade_reencryption_tests {
         );
     }
 
-    // A `Maybe`-covered target must not be removed while its covering
-    // encrypted BIB survives undecrypted: the request is pulled back and
-    // the bundle left untouched (parse-review finding E2 residual).
     #[test]
     fn maybe_covered_target_pulled_back_without_keys() {
         let sign_k = sign_key();
@@ -884,7 +747,6 @@ mod cascade_reencryption_tests {
         let bib_num = find_bib(&raw).expect("BIB present");
         assert!(matches!(raw.blocks[&2].bib, block::BibCoverage::Maybe));
 
-        // No keys: the BIB stays opaque, and block 2 must be retained.
         let (editor, removed) = Editor::new(&raw, &bytes)
             .remove_blocks(HashSet::from([2u64]), &empty_keys())
             .map_err(|(_, e)| e)
@@ -900,8 +762,6 @@ mod cascade_reencryption_tests {
             "encrypted BIB retained"
         );
 
-        // And apply_rewrites maps the all-pulled-back request to "no
-        // rewrite" (was: Rewritten with a byte-identical bundle).
         let result = rewrite::apply_rewrites(
             &bytes,
             &raw,
@@ -916,8 +776,6 @@ mod cascade_reencryption_tests {
         );
     }
 
-    // Phantom block numbers in the request are not reported as removals
-    // and produce no rewrite (parse-review finding E11e).
     #[test]
     fn phantom_removals_are_not_reported() {
         let base = build_with_unknown_block();
@@ -943,8 +801,6 @@ mod cascade_reencryption_tests {
         );
     }
 
-    // remove_encryption must clear the decrypted target's BCB coverage in
-    // the rebuilt Bundle (parse-review finding E4).
     #[test]
     fn remove_encryption_clears_bcb_coverage() {
         let enc_k = enc_key();
@@ -973,11 +829,6 @@ mod cascade_reencryption_tests {
         );
     }
 
-    // The producers (Signer/Encryptor) must only ever emit bundles that the
-    // validator's structural rules (`bib`/`bcb::OperationSet::check`, run inside
-    // `parse::parse`) accept. This is currently guaranteed by construction; this
-    // test makes the invariant explicit and is the place to extend when a new
-    // security context enables multi-target (shared) BCBs.
     #[test]
     fn producer_output_satisfies_structural_check() {
         let (_, base) =
@@ -986,25 +837,16 @@ mod cascade_reencryption_tests {
                 .build(creation_timestamp::CreationTimestamp::now())
                 .unwrap();
 
-        // Signer output -> bib::OperationSet::check (plaintext BIB) inside parse.
         let signed = sign(&base, &[1], &sign_key());
         parse::parse(Bytes::copy_from_slice(&signed))
             .expect("signer output must pass structural check");
 
-        // Encryptor output -> bcb::OperationSet::check inside parse. Encrypting
-        // the signed payload also encrypts its BIB (sign-before-encrypt).
         let encrypted = encrypt(&signed, 1, &enc_key());
         parse::parse(Bytes::copy_from_slice(&encrypted))
             .expect("encryptor output must pass structural check");
     }
 }
 
-// Deferred block-1 (payload) BIB verification — the streaming ingress gate path.
-// On a headers-only buffer (payload not yet drained), `verify` can't
-// check a BIB that targets the payload, so it drains that op-set out of
-// `bib_ops` and hands it over owned in `deferred_bibs`; the gate re-checks the
-// handed-over map with `begin_payload_verification`, feeding each verifier the
-// payload as it streams.
 #[cfg(all(feature = "rfc9173", feature = "serde"))]
 mod deferred_payload_bib_tests {
     use super::*;
@@ -1021,9 +863,8 @@ mod deferred_payload_bib_tests {
         .unwrap()
     }
 
-    // A bundle whose payload (block 1) is signed under a BIB and is far larger
-    // than any sane parser chunk, so the streaming parser must report `Partial`
-    // before the payload body is resident.
+    // Far larger than any parser chunk, so the parser reports `Partial`
+    // first.
     fn signed_large_payload(key: &bpsec::key::Key) -> Box<[u8]> {
         let (_, base) =
             builder::Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
@@ -1044,17 +885,13 @@ mod deferred_payload_bib_tests {
             .unwrap()
     }
 
-    // Bind the key once; the signed bundle and the verifying KeySet derive
-    // from the same binding.
     fn signed_payload_and_keys() -> (Box<[u8]>, bpsec::key::KeySet) {
         let key = sign_key();
         let full = signed_large_payload(&key);
         (full, bpsec::key::KeySet::new(vec![key]))
     }
 
-    // Drive the streaming parser in 64-byte pushes until it hands back the
-    // payload's tail, returning the parsed headers — block 1's extent
-    // over-claims, its body isn't resident in `parsed.data`.
+    // Pushed in 64-byte runs until the payload's tail comes back.
     fn parse_headers_only(full: &[u8]) -> Parsed {
         let mut parser = BundleParser::new(256);
         for c in full.chunks(64) {
@@ -1071,8 +908,6 @@ mod deferred_payload_bib_tests {
         panic!("parser never reached Partial");
     }
 
-    // Header pass defers the block-1 BIB (payload not resident), handing its
-    // op-set over owned; the map then verifies against the full bundle.
     #[test]
     fn payload_bib_deferred_then_verified() {
         let (full, keys) = signed_payload_and_keys();
@@ -1110,10 +945,6 @@ mod deferred_payload_bib_tests {
             "verify hands the deferred op-set over owned — drained out of bib_ops"
         );
 
-        // The gate feeds each deferred verifier the now-resident payload and
-        // settles it — the streaming drain does the same, segment by segment.
-        // (A tampered-payload failure is the `_incremental_tamper_fails` twin
-        // below.)
         for (_, mut verifier) in
             checks::begin_payload_verification(&full, &keys, &raw.blocks, &facts.deferred_bibs)
                 .expect("verifier construction needs only header material")
@@ -1126,9 +957,6 @@ mod deferred_payload_bib_tests {
         }
     }
 
-    // Run the header pass on the headers-only buffer and hand back the
-    // pieces the streaming-verifier tests need: the consumed prefix, the
-    // structural bundle, and the deferred op-set map.
     fn deferred_setup(
         full: &[u8],
         keys: &bpsec::key::KeySet,
@@ -1154,10 +982,6 @@ mod deferred_payload_bib_tests {
         (consumed, raw, facts)
     }
 
-    // The streamed twin of `payload_bib_deferred_then_verified`: the
-    // deferred op-set becomes an incremental verifier constructed from the
-    // headers-only buffer, fed the payload's block-type-specific data in
-    // awkward chunk sizes, and settles Ok — no resident payload anywhere.
     #[test]
     fn payload_bib_verifies_incrementally() {
         let (full, keys) = signed_payload_and_keys();
@@ -1174,9 +998,7 @@ mod deferred_payload_bib_tests {
             "failure attribution rides the BIB number"
         );
 
-        // Feed exactly the payload's block-type-specific data, as the drain
-        // would: in deliberately awkward chunk sizes. `payload_range` is the
-        // bundle-absolute window (`data` alone is extent-relative).
+        // `payload_range` is bundle-absolute; `data` alone is extent-relative.
         let data_range = raw.blocks.get(&1).unwrap().payload_range();
         let btsd = &full[data_range.start as usize..data_range.end as usize];
         for chunk in btsd.chunks(7) {
@@ -1185,8 +1007,6 @@ mod deferred_payload_bib_tests {
         verifier.finish().expect("streamed payload BIB verifies");
     }
 
-    // A tampered streamed byte fails at finish() with IntegrityCheckFailed —
-    // the streamed twin of `payload_bib_tamper_fails`.
     #[test]
     fn payload_bib_incremental_tamper_fails() {
         let (full, keys) = signed_payload_and_keys();
@@ -1213,8 +1033,6 @@ mod deferred_payload_bib_tests {
         );
     }
 
-    // No usable key is a soft policy skip: construction yields no verifiers
-    // rather than an error.
     #[test]
     fn payload_bib_incremental_nokey_skips() {
         let (full, keys) = signed_payload_and_keys();
@@ -1231,20 +1049,14 @@ mod deferred_payload_bib_tests {
         assert!(verifiers.is_empty());
     }
 
-    // The verifier must be able to cross await points and task boundaries:
-    // it deliberately owns its key material (the recorded exception to the
-    // header pass's key-handling rule).
+    // The verifier owns its key material so it can cross `await` points.
     #[test]
     fn bib_verifier_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<bpsec::bib::Verifier>();
     }
 
-    // The `DeferredBibs` accessors must report the deferred set truthfully on
-    // the non-empty side: the assert-empty discharge sites at the all-resident
-    // callers enforce nothing if `is_empty` can lie. On the headers-only
-    // buffer the standalone verifier defers exactly the block-1 BIB — the set
-    // is non-empty and `iter` names that block.
+    // The assert-empty discharge sites enforce nothing if `is_empty` can lie.
     #[test]
     fn verify_all_bibs_defers_nonempty_on_headers_only_buffer() {
         let (full, keys) = signed_payload_and_keys();
@@ -1275,8 +1087,6 @@ mod deferred_payload_bib_tests {
         assert_eq!(deferred.iter().collect::<Vec<_>>(), vec![bib_block]);
     }
 
-    // With the whole bundle resident, `verify` checks the payload BIB inline and
-    // defers nothing — the non-streaming path is unchanged.
     #[test]
     fn all_resident_verifies_inline_without_deferring() {
         let (full, keys) = signed_payload_and_keys();

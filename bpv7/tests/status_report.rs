@@ -21,7 +21,7 @@ fn roundtrip_admin(record: &AdministrativeRecord) -> AdministrativeRecord {
     decoded
 }
 
-// PICS Items 47, 48: Administrative record and status report formatting
+// PICS Items 47, 48.
 #[test]
 fn minimal_status_report_roundtrip() {
     let report = BundleStatusReport {
@@ -43,7 +43,7 @@ fn minimal_status_report_roundtrip() {
     assert!(decoded.deleted.is_none());
 }
 
-// PICS Item 43: Bundle deletion status report
+// PICS Item 43.
 #[test]
 fn deletion_report() {
     let report = BundleStatusReport {
@@ -133,8 +133,7 @@ fn administrative_record_roundtrip() {
     }
 }
 
-// RFC 9171 §6.1.1: a status assertion may carry the time of the asserted
-// event. The timestamp must survive the encode/decode round trip.
+// RFC 9171 §6.1.1.
 #[test]
 fn timestamped_assertion_roundtrip() {
     let event_time: time::OffsetDateTime = dtn_time::DtnTime::new(820_000_000_000).into();
@@ -162,11 +161,9 @@ fn timestamped_assertion_roundtrip() {
     assert!(decoded.deleted.is_none());
 }
 
-// A wire assertion of [true, 0] (status asserted, zero DTN time) decodes
-// to an assertion without a timestamp: zero means "no time available".
+// Zero DTN time means no time available.
 #[test]
 fn zero_timestamp_assertion_decodes_without_time() {
-    // The DTN epoch encodes as DTN time 0, so this emits [true, 0].
     let epoch: time::OffsetDateTime = dtn_time::DtnTime::new(0).into();
     let report = BundleStatusReport {
         bundle_id: bundle::Id {
@@ -187,9 +184,7 @@ fn zero_timestamp_assertion_decodes_without_time() {
     );
 }
 
-// Set exactly one of the four assertions per iteration and check it comes
-// back in the same position: any pairwise swap in the emit or parse order
-// (e.g. received/forwarded) fails this test.
+// Any pairwise swap in the emit or parse order fails this.
 #[test]
 fn assertion_positions_roundtrip() {
     for position in 0..4 {
@@ -228,7 +223,6 @@ fn assertion_positions_roundtrip() {
 
 #[test]
 fn reason_code_roundtrip() {
-    // Test all defined reason codes
     let codes = [
         ReasonCode::NoAdditionalInformation,
         ReasonCode::LifetimeExpired,
@@ -256,7 +250,6 @@ fn reason_code_roundtrip() {
         assert_eq!(decoded, code);
     }
 
-    // Reserved code 255 should be rejected
     assert!(matches!(
         ReasonCode::try_from(255u64),
         Err(Error::ReservedStatusReportReason)
@@ -274,7 +267,6 @@ fn reason_code_cbor_roundtrip() {
 
 #[test]
 fn unknown_admin_record_type() {
-    // Encode an admin record with type code 99 (unknown)
     let data = emit_array(Some(2), |a| {
         a.emit(&99u64);
         a.emit(&0u64);
@@ -285,10 +277,7 @@ fn unknown_admin_record_type() {
     ));
 }
 
-// The status flag routes through `require_canonical` because a bare `bool`
-// decode folds tag presence into the (discarded) canonical flag, silently
-// accepting a tagged status. Pin the rejection so it cannot silently
-// regress to the bare decode.
+// A bare `bool` decode folds a tag into the discarded canonical flag.
 #[test]
 fn tagged_status_flag_is_rejected_as_not_canonical() {
     let report = BundleStatusReport {
@@ -301,11 +290,9 @@ fn tagged_status_flag_is_rejected_as_not_canonical() {
         ..Default::default()
     };
     let encoded = emit(&report);
-    // [4-array [4-array [1-array false ... — the received-status flag is the
-    // fourth byte.
+    // The received-status flag is the fourth byte.
     assert_eq!(&encoded.0[..4], &[0x84, 0x84, 0x81, 0xF4]);
 
-    // Tag the flag: `[false]` becomes `[#6.0(false)]`.
     let mut evil = encoded.0.to_vec();
     evil.insert(3, 0xC0);
 

@@ -13,7 +13,6 @@ use std::collections::HashMap;
 
 mod common;
 use self::common::rand_k;
-// Helper function to count blocks of a specific type
 fn count_blocks_of_type(bundle: &Bundle, block_type: Type) -> usize {
     bundle
         .blocks
@@ -22,24 +21,13 @@ fn count_blocks_of_type(bundle: &Bundle, block_type: Type) -> usize {
         .count()
 }
 
-// Signer/Encryptor take a `&Bundle`; re-parse the bytes structurally to
-// get one. The bundle and bytes are produced together by Builder, so this
-// is a pure type-shape conversion.
+// The Signer and Encryptor take a `&Bundle`; a structural re-parse gives one.
 fn raw_of(bytes: &[u8]) -> Bundle {
     parse::parse(::bytes::Bytes::copy_from_slice(bytes))
         .expect("parse")
         .bundle
 }
 
-// === Local keyed-validation helpers =================================
-//
-// An explicit composition of the per-section bpv7 helpers — same shape as
-// bpv7-tools' `cmd::parse_with_keys` / `block_data` / `verify_block`, kept
-// local to this test.
-
-/// Structural parse + keyed BPSec validation (Sections A, B, C7).
-/// Returns the parser-owned `Bytes` plus the bundle and decoded
-/// BPSec OperationSets. NoKey is soft inside Section B / C7.
 #[allow(clippy::type_complexity)]
 fn validate_with_keys(
     data: &[u8],
@@ -60,11 +48,9 @@ fn validate_with_keys(
         bibs: mut bib_ops,
     } = parse::parse(::bytes::Bytes::copy_from_slice(data))?;
 
-    // §A — classify (Unsupported errors propagate)
     checks::classify_unsupported(&bundle.blocks, &bcb_ops, &bib_ops, &[])?;
 
-    // §B — decrypt + validate BCB-covered BIBs (NoKey is soft;
-    // DecryptionFailed is rejected — test helper is not a Verifier)
+    // `DecryptionFailed` is rejected: this helper is not a Verifier.
     let mut decrypted = HashMap::new();
     let no_updates = HashMap::new();
     let failed_bibs = checks::decrypt_and_validate_covered_bibs(
@@ -80,9 +66,8 @@ fn validate_with_keys(
         return Err(hardy_bpv7::bpsec::Error::DecryptionFailed.into());
     }
 
-    // §C7 — verify every BIB with the supplied keys (NoKey is soft).
-    // `verify_all_bibs` borrows the op-map, leaving `bib_ops` intact for the
-    // tests that inspect it.
+    // `verify_all_bibs` borrows, leaving `bib_ops` for the tests that inspect
+    // it.
     let deferred = checks::verify_all_bibs(
         &data,
         keys,
@@ -96,11 +81,6 @@ fn validate_with_keys(
     Ok((data, bundle, bcb_ops, bib_ops))
 }
 
-/// Per-block BIB verify. Returns `Ok(true)` when the block was
-/// BIB-covered and verified, `Ok(false)` when it had no BIB, and
-/// `Err(_)` for any verify failure (including `NoKey`). Handles
-/// BCB-encrypted targets transparently via `DecryptingReader`'s
-/// on-demand decryption — RFC 9172 §3.10 sign-before-encrypt.
 fn verify_block(
     block_number: u64,
     blocks: &HashMap<u64, Block>,
@@ -142,7 +122,6 @@ fn verify_block(
     .map_err(hardy_bpv7::Error::InvalidBPSec)
 }
 
-/// Per-block plaintext: slice when unencrypted, BCB-decrypt when not.
 fn block_data<'a>(
     block_number: u64,
     blocks: &'a HashMap<u64, Block>,
@@ -157,8 +136,7 @@ fn block_data<'a>(
 
 #[test]
 fn rfc9173_appendix_a_1() {
-    // Original RFC9173 Appendix A.1.4 test vector
-    // Note: No CRC on primary block, no Bundle Age - these checks are now in BPA filter
+    // RFC 9173 Appendix A.1.4.
     let data = hex_literal::hex!(
         "9f88070000820282010282028202018202820201820018281a000f4240850b0200
                 005856810101018202820201828201078203008181820158403bdc69b3a34a2b5d3a
@@ -183,8 +161,7 @@ fn rfc9173_appendix_a_1() {
 
 #[test]
 fn rfc9173_appendix_a_2() {
-    // Original RFC9173 Appendix A.2.4 test vector
-    // Note: No CRC on primary block, no Bundle Age - these checks are now in BPA filter
+    // RFC 9173 Appendix A.2.4.
     let data = hex_literal::hex!(
         "9f88070000820282010282028202018202820201820018281a000f4240850c0201
                 0058508101020182028202018482014c5477656c7665313231323132820201820358
@@ -208,8 +185,7 @@ fn rfc9173_appendix_a_2() {
     block_data(1, &raw.blocks, &data, &bcb_ops, &keys).expect("Failed to decrypt");
 }
 
-// The final bundle of RFC 9173 Appendix A.3: a BCB over the payload, and a
-// BIB over the primary block (0) and the Bundle Age block (2).
+// RFC 9173 Appendix A.3: a BCB over the payload, a BIB over blocks 0 and 2.
 const APPENDIX_A_3: [u8; 239] = hex_literal::hex!(
     "9f88070000820282010282028202018202820201820018281a000f4240850b0300
             00585c8200020101820282030082820105820300828182015820cac6ce8e4c5dae57
@@ -253,8 +229,7 @@ fn rfc9173_appendix_a_3() {
 
 #[test]
 fn rfc9173_appendix_a_4() {
-    // Original RFC9173 Appendix A.4.5 test vector
-    // Note: No CRC on primary block, no Bundle Age - these checks are now in BPA filter
+    // RFC 9173 Appendix A.4.5.
     let data = hex_literal::hex!(
         "9f88070000820282010282028202018202820201820018281a000f4240850b0300
                 005846438ed6208eb1c1ffb94d952175167df0902902064a2983910c4fb2340790bf
@@ -289,20 +264,15 @@ fn rfc9173_appendix_a_4() {
     verify_block(1, &raw.blocks, &data, &bcb_ops, &bib_ops, &keys).expect("Failed to verify");
 }
 
-// LLR 2.2.4, 2.2.7: Wrapped Key Unwrap
+// Requirement: LLR 2.2.4, 2.2.7
 #[test]
 fn test_wrapped_key_sign_and_verify() {
-    // Use A128KW key-wrapping with HS256 HMAC — the sign operation generates
-    // a random CEK, wraps it with the KEK, and includes the wrapped CEK in
-    // the BIB parameters. Verification unwraps the CEK and uses it to verify.
-
     let (_bundle, bundle_bytes) =
         Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
             .with_payload(b"key-wrap test".as_slice().into())
             .build(CreationTimestamp::now())
             .unwrap();
 
-    // Key with A128KW wrapping + HS256 HMAC
     let kek: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
@@ -313,7 +283,6 @@ fn test_wrapped_key_sign_and_verify() {
     .unwrap();
     let keys = key::KeySet::new(vec![kek.clone()]);
 
-    // Sign with key wrapping
     let raw = raw_of(&bundle_bytes);
     let signer = signer::Signer::new(&raw, &bundle_bytes)
         .sign_block(
@@ -326,25 +295,21 @@ fn test_wrapped_key_sign_and_verify() {
         .expect("Failed to sign with key wrapping");
     let signed_bytes = signer.rebuild().expect("Failed to rebuild");
 
-    // Verify — this unwraps the CEK from the BIB parameters
     let (signed_bytes, parsed, bcb_ops, bib_ops) =
         validate_with_keys(&signed_bytes, &keys).expect("Failed to parse signed bundle");
     verify_block(1, &parsed.blocks, &signed_bytes, &bcb_ops, &bib_ops, &keys)
         .expect("Key-wrap verification should succeed");
 }
 
-// LLR 2.2.4, 2.2.7: Wrapped Key Unwrap Failure
+// Requirement: LLR 2.2.4, 2.2.7
 #[test]
 fn test_wrapped_key_wrong_kek() {
-    // Sign with one KEK, attempt to verify with a different KEK — unwrap should fail
-
     let (_bundle, bundle_bytes) =
         Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
             .with_payload(b"key-wrap fail test".as_slice().into())
             .build(CreationTimestamp::now())
             .unwrap();
 
-    // Two distinct KEKs: signing uses one, verification the other.
     let kek_k = rand_k(16);
     let wrong_k = rand_k(16);
     assert_ne!(
@@ -361,7 +326,6 @@ fn test_wrapped_key_wrong_kek() {
     }))
     .unwrap();
 
-    // Sign with the correct KEK
     let raw = raw_of(&bundle_bytes);
     let signer = signer::Signer::new(&raw, &bundle_bytes)
         .sign_block(
@@ -374,7 +338,6 @@ fn test_wrapped_key_wrong_kek() {
         .expect("Failed to sign");
     let signed_bytes = signer.rebuild().expect("Failed to rebuild");
 
-    // Verify with a DIFFERENT KEK — unwrap should fail
     let wrong_kek: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
@@ -385,14 +348,12 @@ fn test_wrapped_key_wrong_kek() {
     .unwrap();
     let wrong_keys = key::KeySet::new(vec![wrong_kek]);
 
-    // Parsing with wrong KEK should fail during BIB verification
     let result = validate_with_keys(&signed_bytes, &wrong_keys);
     assert!(result.is_err(), "Verification with wrong KEK should fail");
 }
 
 #[test]
 fn test_sign_then_encrypt() {
-    // 1. Create a bundle
     let (_bundle, bundle_bytes) =
         Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
             .with_report_to("ipn:2.1".parse().unwrap())
@@ -401,7 +362,6 @@ fn test_sign_then_encrypt() {
             .build(CreationTimestamp::now())
             .unwrap();
 
-    // Keys
     let sign_key: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
@@ -423,7 +383,6 @@ fn test_sign_then_encrypt() {
     let enc_keys = key::KeySet::new(vec![enc_key.clone()]);
     let all_keys = key::KeySet::new(vec![sign_key.clone(), enc_key.clone()]);
 
-    // 2. Sign
     let raw = raw_of(&bundle_bytes);
     let signer = signer::Signer::new(&raw, &bundle_bytes)
         .sign_block(
@@ -435,12 +394,10 @@ fn test_sign_then_encrypt() {
         .map_err(|(_, e)| e)
         .expect("Failed to sign block");
     let signed_bytes = signer.rebuild().expect("Failed to rebuild signed bundle");
-    // println!("Bundle bytes: {:02x?}", signed_bytes);
 
     validate_with_keys(&signed_bytes, &sign_keys).expect("Failed to parse signed bundle");
 
-    // 3. Encrypt
-    // Exclude the security header from AAD to avoid mismatches due to BCB header mutation
+    // The security header stays out of the AAD: the BCB header mutates.
     let flags = ScopeFlags {
         include_security_header: false,
         ..ScopeFlags::default()
@@ -459,19 +416,14 @@ fn test_sign_then_encrypt() {
     let encrypted_bytes = encryptor
         .rebuild()
         .expect("Failed to rebuild encrypted bundle");
-    // println!("Bundle bytes: {:02x?}", encrypted_bytes);
 
-    // 4. Decrypt and Verify
     let (encrypted_bytes, parsed_enc, bcb_ops, bib_ops) =
         validate_with_keys(&encrypted_bytes, &enc_keys).expect("Failed to parse encrypted bundle");
-    // println!("{:#?}", parsed_enc);
 
-    // Attempt to decrypt the BIB first to isolate decryption issues from verification issues
     if let Some(bib_num) = parsed_enc.blocks.get(&1).and_then(|b| match b.bib {
         hardy_bpv7::block::BibCoverage::Some(n) => Some(n),
         _ => None,
     }) {
-        // println!("Found BIB at block {bib_num}");
         block_data(
             bib_num,
             &parsed_enc.blocks,
@@ -482,7 +434,6 @@ fn test_sign_then_encrypt() {
         .expect("BIB Decryption failed");
     }
 
-    // This should succeed if everything is working
     verify_block(
         1,
         &parsed_enc.blocks,
@@ -493,7 +444,6 @@ fn test_sign_then_encrypt() {
     )
     .expect("Verification failed");
 
-    // Also check decryption of payload directly
     let payload = block_data(1, &parsed_enc.blocks, &encrypted_bytes, &bcb_ops, &enc_keys)
         .expect("Decryption failed");
     assert_eq!(payload.as_ref(), b"hello");
@@ -501,20 +451,10 @@ fn test_sign_then_encrypt() {
 
 #[test]
 fn test_rfc9173_decrypt_payload_leaves_bib_encrypted() {
-    // RFC 9173 BCB-AES-GCM behavior:
-    // Due to the IV uniqueness requirement (RFC 9173 Section 4.3.1), BCB-AES-GCM
-    // cannot have multiple targets in a single BCB. Each encryption operation
-    // requires a unique IV, so the encryptor creates SEPARATE BCBs for the
-    // payload and the BIB.
-    //
-    // When decrypting the payload, only the payload's BCB is removed. The BIB
-    // remains encrypted by its own BCB. This is expected behavior for RFC 9173.
-    //
-    // Future security contexts (e.g., COSE-based per draft-ietf-dtn-bpsec-cose)
-    // may support multi-target BCBs with per-result IVs, which would allow
+    // RFC 9173 §4.3.1: AES-GCM needs a unique IV per target, so the payload
+    // and the BIB get separate BCBs; decrypting the payload leaves the BIB's.
     // decrypting the payload to also decrypt the BIB in the same operation.
 
-    // 1. Create a bundle
     let (_bundle, bundle_bytes) =
         Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
             .with_report_to("ipn:2.1".parse().unwrap())
@@ -523,7 +463,6 @@ fn test_rfc9173_decrypt_payload_leaves_bib_encrypted() {
             .build(CreationTimestamp::now())
             .unwrap();
 
-    // Keys
     let sign_key: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
@@ -543,7 +482,6 @@ fn test_rfc9173_decrypt_payload_leaves_bib_encrypted() {
     .unwrap();
     let all_keys = key::KeySet::new(vec![sign_key.clone(), enc_key.clone()]);
 
-    // 2. Sign payload (adds BIB)
     let raw = raw_of(&bundle_bytes);
     let signer = signer::Signer::new(&raw, &bundle_bytes)
         .sign_block(
@@ -558,9 +496,6 @@ fn test_rfc9173_decrypt_payload_leaves_bib_encrypted() {
 
     validate_with_keys(&signed_bytes, &all_keys).expect("Failed to parse signed bundle");
 
-    // 3. Encrypt payload with BCB-AES-GCM
-    // Due to IV uniqueness requirements, this creates 2 SEPARATE BCBs:
-    // one for the payload, one for the BIB
     let flags = ScopeFlags {
         include_security_header: false,
         ..ScopeFlags::default()
@@ -583,18 +518,15 @@ fn test_rfc9173_decrypt_payload_leaves_bib_encrypted() {
     let (encrypted_bytes, parsed_enc, _bcb_ops, _bib_ops) =
         validate_with_keys(&encrypted_bytes, &all_keys).expect("Failed to parse encrypted bundle");
 
-    // Verify we have 2 BCB blocks (separate BCBs for payload and BIB)
     let bcb_count = count_blocks_of_type(&parsed_enc, Type::BlockSecurity);
     assert_eq!(
         bcb_count, 2,
         "BCB-AES-GCM should create 2 separate BCBs (one for payload, one for BIB)"
     );
 
-    // Verify we have 1 BIB block (encrypted by its own BCB)
     let bib_count = count_blocks_of_type(&parsed_enc, Type::BlockIntegrity);
     assert_eq!(bib_count, 1, "Should have 1 BIB block");
 
-    // 4. Remove BCB from payload only
     let raw = raw_of(&encrypted_bytes);
     let editor = bpsec::edit::remove_encryption(Editor::new(&raw, &encrypted_bytes), 1, &all_keys)
         .map_err(|(_, e)| e)
@@ -607,22 +539,18 @@ fn test_rfc9173_decrypt_payload_leaves_bib_encrypted() {
     let (decrypted_bytes, parsed_decrypted, _bcb_ops, _bib_ops) =
         validate_with_keys(&decrypted_bytes, &all_keys).expect("Failed to parse decrypted bundle");
 
-    // 5. Assert: 1 BCB remains (the BIB's BCB is still present)
-    // This is expected RFC 9173 behavior - separate BCBs mean separate operations
     let bcb_count_after = count_blocks_of_type(&parsed_decrypted, Type::BlockSecurity);
     assert_eq!(
         bcb_count_after, 1,
         "BIB's BCB should remain (RFC 9173 creates separate BCBs due to IV uniqueness)"
     );
 
-    // 6. Assert: 1 BIB remains (still encrypted by its BCB)
     let bib_count_after = count_blocks_of_type(&parsed_decrypted, Type::BlockIntegrity);
     assert_eq!(
         bib_count_after, 1,
         "BIB should remain encrypted (RFC 9173 creates separate BCBs)"
     );
 
-    // 7. Verify payload is decrypted correctly
     let payload_block = parsed_decrypted
         .blocks
         .get(&1)
@@ -635,7 +563,6 @@ fn test_rfc9173_decrypt_payload_leaves_bib_encrypted() {
         "Payload should be decrypted"
     );
 
-    // 8. Verify payload does NOT have CRC (BIB provides integrity protection)
     assert!(
         matches!(payload_block.crc_type, hardy_bpv7::crc::CrcType::None),
         "Payload should not have CRC when BIB exists"
@@ -644,7 +571,6 @@ fn test_rfc9173_decrypt_payload_leaves_bib_encrypted() {
 
 #[test]
 fn test_bib_removal_and_readd() {
-    // 1. Create a bundle
     let (_bundle, bundle_bytes) =
         Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
             .with_report_to("ipn:2.1".parse().unwrap())
@@ -663,7 +589,6 @@ fn test_bib_removal_and_readd() {
     .unwrap();
     let keys = key::KeySet::new(vec![sign_key.clone()]);
 
-    // 2. Sign payload (adds BIB)
     let raw = raw_of(&bundle_bytes);
     let signer = signer::Signer::new(&raw, &bundle_bytes)
         .sign_block(
@@ -679,7 +604,6 @@ fn test_bib_removal_and_readd() {
     let (signed_bytes, parsed_signed, bcb_ops, bib_ops) =
         validate_with_keys(&signed_bytes, &keys).expect("Failed to parse signed bundle");
 
-    // 3. Verify signature succeeds
     verify_block(
         1,
         &parsed_signed.blocks,
@@ -693,7 +617,6 @@ fn test_bib_removal_and_readd() {
     let bib_count = count_blocks_of_type(&parsed_signed, Type::BlockIntegrity);
     assert_eq!(bib_count, 1, "Should have 1 BIB after signing");
 
-    // 4. Remove BIB using Editor::remove_integrity
     let raw = raw_of(&signed_bytes);
     let editor = Editor::new(&raw, &signed_bytes)
         .remove_integrity(1)
@@ -707,11 +630,9 @@ fn test_bib_removal_and_readd() {
     let (unsigned_bytes, parsed_unsigned, bcb_ops, bib_ops) =
         validate_with_keys(&unsigned_bytes, &keys).expect("Failed to parse unsigned bundle");
 
-    // 5. Assert: No BIB blocks exist
     let bib_count_after = count_blocks_of_type(&parsed_unsigned, Type::BlockIntegrity);
     assert_eq!(bib_count_after, 0, "Should have 0 BIBs after removal");
 
-    // 6. Verify signature fails (no BIB)
     let verify_result = verify_block(
         1,
         &parsed_unsigned.blocks,
@@ -726,7 +647,6 @@ fn test_bib_removal_and_readd() {
         "Signature verification should return false when BIB is removed"
     );
 
-    // 7. Re-sign payload
     let raw = raw_of(&unsigned_bytes);
     let signer = signer::Signer::new(&raw, &unsigned_bytes)
         .sign_block(
@@ -744,7 +664,6 @@ fn test_bib_removal_and_readd() {
     let (resigned_bytes, parsed_resigned, bcb_ops, bib_ops) =
         validate_with_keys(&resigned_bytes, &keys).expect("Failed to parse re-signed bundle");
 
-    // 8. Verify signature succeeds again
     verify_block(
         1,
         &parsed_resigned.blocks,
@@ -758,10 +677,8 @@ fn test_bib_removal_and_readd() {
 
 #[test]
 fn test_encrypt_then_sign_fails() {
-    // This test demonstrates that you cannot sign an encrypted block
-    // because the signer needs access to plaintext data
+    // The signer needs plaintext.
 
-    // 1. Create a bundle
     let (_bundle, bundle_bytes) =
         Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
             .with_report_to("ipn:2.1".parse().unwrap())
@@ -789,7 +706,6 @@ fn test_encrypt_then_sign_fails() {
     .unwrap();
     let all_keys = key::KeySet::new(vec![sign_key.clone(), enc_key.clone()]);
 
-    // 2. Encrypt payload (adds BCB)
     let flags = ScopeFlags {
         include_security_header: false,
         ..ScopeFlags::default()
@@ -811,7 +727,6 @@ fn test_encrypt_then_sign_fails() {
 
     validate_with_keys(&encrypted_bytes, &all_keys).expect("Failed to parse encrypted bundle");
 
-    // 3. Attempt to sign encrypted payload - this should fail
     let raw = raw_of(&encrypted_bytes);
     let sign_result = signer::Signer::new(&raw, &encrypted_bytes).sign_block(
         1,
@@ -820,7 +735,6 @@ fn test_encrypt_then_sign_fails() {
         &sign_key,
     );
 
-    // Should fail because block 1 is encrypted
     assert!(
         sign_result.is_err(),
         "Signing an encrypted block should fail"
@@ -829,7 +743,6 @@ fn test_encrypt_then_sign_fails() {
 
 #[test]
 fn test_signature_tamper_detection() {
-    // 1. Create and sign bundle
     let (_bundle, bundle_bytes) =
         Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
             .with_report_to("ipn:2.1".parse().unwrap())
@@ -863,7 +776,6 @@ fn test_signature_tamper_detection() {
     let (signed_bytes, parsed_signed, bcb_ops, bib_ops) =
         validate_with_keys(&signed_bytes, &keys).expect("Failed to parse signed bundle");
 
-    // Verify signature succeeds with untampered bundle
     verify_block(
         1,
         &parsed_signed.blocks,
@@ -874,16 +786,12 @@ fn test_signature_tamper_detection() {
     )
     .expect("Signature verification should succeed on untampered bundle");
 
-    // 2. Manually corrupt a byte in the payload DATA (not CBOR structure)
     let mut tampered_bytes = signed_bytes.to_vec();
 
-    // Get the payload range and corrupt the last byte
     let payload_block = parsed_signed.blocks.get(&1).expect("Payload block missing");
     let payload_range = payload_block.payload_range();
-    // Corrupt the last byte of the payload data
     tampered_bytes[payload_range.end as usize - 1] ^= 0xFF;
 
-    // 3. Parsing should fail with IntegrityCheckFailed since verification happens during parsing
     let parse_result = validate_with_keys(&tampered_bytes, &keys);
     assert!(
         matches!(
@@ -899,7 +807,6 @@ fn test_signature_tamper_detection() {
 
 #[test]
 fn test_bcb_without_bib_removal() {
-    // 1. Create bundle
     let (_bundle, bundle_bytes) =
         Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
             .with_report_to("ipn:2.1".parse().unwrap())
@@ -919,7 +826,6 @@ fn test_bcb_without_bib_removal() {
     .unwrap();
     let keys = key::KeySet::new(vec![enc_key.clone()]);
 
-    // 2. Encrypt payload only (no signing, just BCB)
     let flags = ScopeFlags {
         include_security_header: false,
         ..ScopeFlags::default()
@@ -942,11 +848,9 @@ fn test_bcb_without_bib_removal() {
     let (encrypted_bytes, parsed_enc, _bcb_ops, _bib_ops) =
         validate_with_keys(&encrypted_bytes, &keys).expect("Failed to parse encrypted bundle");
 
-    // Verify BCB exists
     let bcb_count = count_blocks_of_type(&parsed_enc, Type::BlockSecurity);
     assert_eq!(bcb_count, 1, "Should have 1 BCB after encryption");
 
-    // 3. Remove BCB using Editor::remove_encryption
     let raw = raw_of(&encrypted_bytes);
     let editor = bpsec::edit::remove_encryption(Editor::new(&raw, &encrypted_bytes), 1, &keys)
         .map_err(|(_, e)| e)
@@ -959,11 +863,9 @@ fn test_bcb_without_bib_removal() {
     let (decrypted_bytes, parsed_decrypted, _bcb_ops, _bib_ops) =
         validate_with_keys(&decrypted_bytes, &keys).expect("Failed to parse decrypted bundle");
 
-    // 4. Assert: 0 BCBs, payload is decrypted
     let bcb_count_after = count_blocks_of_type(&parsed_decrypted, Type::BlockSecurity);
     assert_eq!(bcb_count_after, 0, "Should have 0 BCBs after removal");
 
-    // 5. Payload content matches original
     let payload_block = parsed_decrypted
         .blocks
         .get(&1)
@@ -979,9 +881,6 @@ fn test_bcb_without_bib_removal() {
 
 #[test]
 fn test_remove_encryption_fails_on_unencrypted_block() {
-    // Test that remove_encryption returns NotEncrypted error when called on a block
-    // that is not the target of a BCB
-
     let keys: key::KeySet = serde_json::from_value(serde_json::json!({
         "keys": [{
             "kid": "ipn:2.1",
@@ -994,24 +893,21 @@ fn test_remove_encryption_fails_on_unencrypted_block() {
     }))
     .unwrap();
 
-    // Create a simple bundle with no encryption
     let (bundle, bundle_bytes) =
         Builder::new("ipn:1.1".parse().unwrap(), "ipn:2.1".parse().unwrap())
             .with_payload(b"not encrypted".as_slice().into())
             .build(CreationTimestamp::now())
             .expect("Failed to build bundle");
 
-    // Verify no BCBs exist (use the raw parse for inspection; the rich
-    // `bundle` from Builder is consumed by Editor below).
+    // The raw parse is inspected; the Builder's `bundle` is consumed by the
+    // Editor below.
     let raw = raw_of(&bundle_bytes);
     let bcb_count = count_blocks_of_type(&raw, Type::BlockSecurity);
     assert_eq!(bcb_count, 0, "Should have 0 BCBs (bundle is not encrypted)");
     let _ = bundle;
 
-    // Attempt to remove encryption from payload block (which is not encrypted)
     let result = bpsec::edit::remove_encryption(Editor::new(&raw, &bundle_bytes), 1, &keys);
 
-    // Should fail with NotEncrypted error
     let Err((_, e)) = result else {
         panic!("Expected remove_encryption to fail on unencrypted block");
     };
@@ -1024,26 +920,19 @@ fn test_remove_encryption_fails_on_unencrypted_block() {
 
 #[test]
 fn test_remove_integrity_fails_on_unsigned_block() {
-    // Test that remove_integrity returns NotSigned error when called on a block
-    // that is not the target of a BIB
-
-    // Create a simple bundle with no integrity protection (no BIB)
     let (bundle, bundle_bytes) =
         Builder::new("ipn:1.1".parse().unwrap(), "ipn:2.1".parse().unwrap())
             .with_payload(b"not signed".as_slice().into())
             .build(CreationTimestamp::now())
             .expect("Failed to build bundle");
 
-    // Verify no BIBs exist (use the raw parse for inspection).
     let raw = raw_of(&bundle_bytes);
     let bib_count = count_blocks_of_type(&raw, Type::BlockIntegrity);
     assert_eq!(bib_count, 0, "Should have 0 BIBs (bundle is not signed)");
     let _ = bundle;
 
-    // Attempt to remove integrity from payload block (which is not signed)
     let result = Editor::new(&raw, &bundle_bytes).remove_integrity(1);
 
-    // Should fail with NotSigned error
     let Err((_, e)) = result else {
         panic!("Expected remove_integrity to fail on unsigned block");
     };
@@ -1056,18 +945,15 @@ fn test_remove_integrity_fails_on_unsigned_block() {
 
 #[test]
 fn test_encrypt_bib_directly_fails() {
-    // Test that attempting to directly encrypt a BIB block fails.
-    // RFC 9172 Section 3.8: A BCB MUST NOT target a BIB unless it shares a security target.
-    // BIBs should only be encrypted as a side-effect when encrypting a block they protect.
+    // RFC 9172 §3.8: a BCB must not target a BIB unless it shares a security
+    // target.
 
-    // 1. Create a bundle
     let (_bundle, bundle_bytes) =
         Builder::new("ipn:1.1".parse().unwrap(), "ipn:2.1".parse().unwrap())
             .with_payload(b"test payload".as_slice().into())
             .build(CreationTimestamp::now())
             .expect("Failed to build bundle");
 
-    // 2. Sign the payload (creates a BIB)
     let sign_key: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
@@ -1093,7 +979,6 @@ fn test_encrypt_bib_directly_fails() {
     let (signed_bytes, parsed_signed, _bcb_ops, _bib_ops) =
         validate_with_keys(&signed_bytes, &sign_keys).expect("Failed to parse signed bundle");
 
-    // 3. Find the BIB block number
     let bib_block_num = parsed_signed
         .blocks
         .get(&1)
@@ -1103,7 +988,6 @@ fn test_encrypt_bib_directly_fails() {
         })
         .expect("BIB not found on payload block");
 
-    // 4. Attempt to directly encrypt the BIB - this should fail
     let enc_key: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
@@ -1122,38 +1006,28 @@ fn test_encrypt_bib_directly_fails() {
         &enc_key,
     );
 
-    // Should fail with InvalidTarget error
-    let Err((_, e)) = result else {
-        panic!("Expected encrypt_block to fail when directly targeting a BIB");
-    };
-    assert!(
-        e.to_string().contains("Invalid block target"),
-        "Expected InvalidTarget error, got: {}",
-        e
-    );
+    assert!(matches!(
+        result,
+        Err((_, encryptor::Error::InvalidTarget(n))) if n == bib_block_num
+    ));
 }
 
 #[test]
 fn test_sign_primary_block_with_crc() {
-    // Test that signing the primary block (block 0) works even when
-    // the primary block has a CRC. RFC 9171 Section 4.3.1 allows
-    // both CRC and BIB on the primary block.
+    // RFC 9171 §4.3.1 allows both a CRC and a BIB on the primary block.
 
-    // 1. Create a bundle (primary block will have a CRC by default)
     let (bundle, bundle_bytes) =
         Builder::new("ipn:1.1".parse().unwrap(), "ipn:2.1".parse().unwrap())
             .with_payload(b"test payload".as_slice().into())
             .build(CreationTimestamp::now())
             .expect("Failed to build bundle");
 
-    // Verify primary block has a CRC
     let primary = bundle.blocks.get(&0).expect("Primary block missing");
     assert!(
         !matches!(primary.crc_type, hardy_bpv7::crc::CrcType::None),
         "Primary block should have a CRC"
     );
 
-    // 2. Sign the primary block (block 0)
     let sign_key: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
@@ -1178,36 +1052,30 @@ fn test_sign_primary_block_with_crc() {
         .rebuild()
         .expect("Failed to rebuild bundle after signing primary block");
 
-    // 3. Parse and verify the signed bundle
     let keys = key::KeySet::new(vec![sign_key]);
     let (signed_bytes, parsed, bcb_ops, bib_ops) =
         validate_with_keys(&signed_bytes, &keys).expect("Failed to parse signed bundle");
 
-    // 4. Verify BIB exists and targets block 0
     let bib_count = count_blocks_of_type(&parsed, Type::BlockIntegrity);
     assert_eq!(
         bib_count, 1,
         "Should have 1 BIB after signing primary block"
     );
 
-    // 5. RFC 9173 §3.8.1: signing removes the target's CRC — including the
-    // primary (RFC 9171 permits a primary with no CRC when a BIB targets it).
+    // RFC 9173 §3.8.1: signing removes the target's CRC, the primary's
+    // included.
     let signed_primary = parsed.blocks.get(&0).expect("Primary block missing");
     assert!(
         matches!(signed_primary.crc_type, hardy_bpv7::crc::CrcType::None),
         "Primary block CRC must be removed by signing (RFC 9173 §3.8.1)"
     );
 
-    // 6. Verify the signature
     verify_block(0, &parsed.blocks, &signed_bytes, &bcb_ops, &bib_ops, &keys)
         .expect("Failed to verify signature on primary block");
 }
 
 #[test]
 fn test_sign_primary_block_with_crc_no_scope_flags() {
-    // Test signing primary block with ScopeFlags::NONE to ensure
-    // CRC handling works regardless of AAD configuration.
-
     let (_bundle, bundle_bytes) =
         Builder::new("ipn:1.1".parse().unwrap(), "ipn:2.1".parse().unwrap())
             .with_payload(b"test payload".as_slice().into())
@@ -1223,7 +1091,6 @@ fn test_sign_primary_block_with_crc_no_scope_flags() {
     }))
     .unwrap();
 
-    // Use ScopeFlags::NONE - no AAD included
     let raw = raw_of(&bundle_bytes);
     let signer = signer::Signer::new(&raw, &bundle_bytes)
         .sign_block(
@@ -1243,31 +1110,24 @@ fn test_sign_primary_block_with_crc_no_scope_flags() {
     let (signed_bytes, parsed, bcb_ops, bib_ops) =
         validate_with_keys(&signed_bytes, &keys).expect("Failed to parse signed bundle");
 
-    // Verify signature works with NONE flags
     verify_block(0, &parsed.blocks, &signed_bytes, &bcb_ops, &bib_ops, &keys)
         .expect("Failed to verify signature on primary block with NONE flags");
 }
 
 #[test]
 fn test_sign_removes_crc_from_target_block() {
-    // Test that signing a block properly removes the CRC from the target block
-    // (not just setting the type to None while keeping the CRC value)
-
-    // 1. Create a bundle with CRC on payload block
     let (bundle, bundle_bytes) =
         Builder::new("ipn:1.1".parse().unwrap(), "ipn:2.1".parse().unwrap())
             .with_payload(b"test payload".as_slice().into())
             .build(CreationTimestamp::now())
             .expect("Failed to build bundle");
 
-    // Verify payload block (block 1) has a CRC before signing
     let payload_block = bundle.blocks.get(&1).expect("Payload block missing");
     assert!(
         !matches!(payload_block.crc_type, hardy_bpv7::crc::CrcType::None),
         "Payload block should have a CRC before signing"
     );
 
-    // 2. Sign the payload block
     let sign_key: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
@@ -1292,7 +1152,6 @@ fn test_sign_removes_crc_from_target_block() {
         .rebuild()
         .expect("Failed to rebuild bundle after signing");
 
-    // 3. Parse the signed bundle and verify CRC is removed from payload block
     let keys = key::KeySet::new(vec![sign_key]);
     let (signed_bytes, parsed, bcb_ops, bib_ops) =
         validate_with_keys(&signed_bytes, &keys).expect("Failed to parse signed bundle");
@@ -1304,17 +1163,13 @@ fn test_sign_removes_crc_from_target_block() {
         signed_payload.crc_type
     );
 
-    // 4. Verify the signature still works
     verify_block(1, &parsed.blocks, &signed_bytes, &bcb_ops, &bib_ops, &keys)
         .expect("Failed to verify signature on payload block");
 
-    // 5. Verify the payload block has 5 elements (no CRC) by checking raw CBOR
-    // The payload block should be a CBOR array with 5 elements when CRC type is None
-    // Find the payload block extent and check its structure
+    // 0x85: five elements, so no CRC value survives.
     let payload_extent = signed_payload.extent.start as usize..signed_payload.extent.end as usize;
     let payload_cbor = &signed_bytes[payload_extent];
 
-    // First byte should be 0x85 (array of 5 elements) not 0x86 (array of 6 elements)
     assert_eq!(
         payload_cbor[0], 0x85,
         "Payload block CBOR should be array of 5 elements (0x85), got 0x{:02x}",
@@ -1322,10 +1177,7 @@ fn test_sign_removes_crc_from_target_block() {
     );
 }
 
-// The scope flags name exactly RFC 9173 §3.3.3's three bits (shared by
-// §4.3.4's AAD scope), each decoding to the field the RFC names it: every
-// other bit round-trips as unrecognised, and a named bit carried in
-// `unrecognised` encodes as its bit and canonicalizes to its field.
+// RFC 9173 §3.3.3 and §4.3.4 name exactly three bits.
 #[test]
 fn scope_flags_name_exactly_the_rfc_bits() {
     let named = [
@@ -1396,10 +1248,8 @@ fn scope_flags_name_exactly_the_rfc_bits() {
     }
 }
 
-// The primary-block scope bit carried in `unrecognised` on an otherwise
-// empty scope: the scope these tests sign and encrypt under. It folds to a
-// primary-only scope, which is not the default, so the operation emits it
-// as its scope parameter.
+// Folds to a primary-only scope, not the default, so the operation emits it
+// as its parameter.
 fn primary_scope_alias() -> ScopeFlags {
     ScopeFlags {
         unrecognised: 1 << 0,
@@ -1407,7 +1257,6 @@ fn primary_scope_alias() -> ScopeFlags {
     }
 }
 
-// The alias folded: the scope the emitted parameter must carry.
 fn primary_scope() -> ScopeFlags {
     ScopeFlags {
         include_primary_block: true,
@@ -1415,9 +1264,6 @@ fn primary_scope() -> ScopeFlags {
     }
 }
 
-// Signing canonicalizes the scope: the parameter it emits carries the
-// folded, primary-only scope, and the IPPT the source computed agrees with
-// it, so the BIB verifies.
 #[test]
 fn signing_canonicalizes_an_alias_scope_bit() {
     let (_bundle, bundle_bytes) =
@@ -1450,7 +1296,6 @@ fn signing_canonicalizes_an_alias_scope_bit() {
 
     let (signed_bytes, parsed, bcb_ops, bib_ops) =
         validate_with_keys(&signed_bytes, &keys).expect("the signed bundle verifies at parse");
-    // `bib` and `bcb` each name an `Operation`, so both stay module-qualified.
     let bib::Operation::HMAC_SHA2(op) = &bib_ops
         .values()
         .next()
@@ -1467,9 +1312,6 @@ fn signing_canonicalizes_an_alias_scope_bit() {
     );
 }
 
-// Encryption canonicalizes the scope: the parameter it emits carries the
-// folded, primary-only scope, and the AAD the source computed agrees with
-// it, so the payload decrypts.
 #[test]
 fn encryption_canonicalizes_an_alias_scope_bit() {
     let plaintext = b"aliased scope";
@@ -1518,10 +1360,7 @@ fn encryption_canonicalizes_an_alias_scope_bit() {
     assert_eq!(decrypted.as_ref(), plaintext);
 }
 
-// Scope equality compares the encoding, so an aliased scope and its
-// canonical form are one security context: signing two blocks under them
-// yields one BIB carrying both targets, not two BIBs with identical
-// parameters.
+// Scope equality compares the encoding, so the two scopes are one context.
 #[test]
 fn aliased_and_canonical_scopes_share_one_bib() {
     let (_bundle, bundle_bytes) =
@@ -1575,7 +1414,7 @@ fn aliased_and_canonical_scopes_share_one_bib() {
     assert_eq!(bib_ops.values().next().unwrap().operations().len(), 2);
 }
 
-// A bare HS256 key with a generated value.
+// Generated, as its value is immaterial.
 fn hs256_key() -> key::Key {
     serde_json::from_value(serde_json::json!({
         "kty": "oct",
@@ -1586,11 +1425,7 @@ fn hs256_key() -> key::Key {
     .unwrap()
 }
 
-// One session, two sources: one signs the primary, which carries a CRC,
-// the other the payload under the default scope, whose IPPT includes the
-// primary. Every CRC goes before any IPPT is computed, so both verify in
-// whichever order the groups are built; the session repeats so that both
-// orders occur with near certainty (64 draws of the group order).
+// The session repeats so that both group orders occur (64 draws).
 #[test]
 fn two_groups_signing_a_crc_primary_verify_in_either_order() {
     let (_, bundle_bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
@@ -1642,10 +1477,8 @@ fn two_groups_signing_a_crc_primary_verify_in_either_order() {
     }
 }
 
-// Signing a primary that carries a CRC removes it (RFC 9173 §3.8.1), which
-// would break an operation already in the bundle whose scope includes the
-// primary: refused. Under a scope without the primary it is signed, and
-// both signatures verify.
+// RFC 9173 §3.8.1: signing a CRC primary removes the CRC, which an
+// operation scoping the primary forbids.
 #[test]
 fn signing_a_crc_primary_refused_over_a_primary_scoped_operation() {
     let (_, bundle_bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
@@ -1703,8 +1536,6 @@ fn signing_a_crc_primary_refused_over_a_primary_scoped_operation() {
     }
 }
 
-// A target already queued in a session is refused, rather than its first
-// request silently replaced.
 #[test]
 fn signing_a_target_twice_in_one_session_is_refused() {
     let (_, bundle_bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
@@ -1731,10 +1562,8 @@ fn signing_a_target_twice_in_one_session_is_refused() {
     assert!(matches!(result, Err((_, signer::Error::AlreadySigned(1)))));
 }
 
-// A BIB carries one parameter set, so under key wrap one CEK, wrapped once,
-// keys every target (RFC 9173 §3.8.2): each target of a key-wrapped
-// two-target BIB verifies. The scope leaves the security header out, so the
-// targets can share the BIB.
+// RFC 9173 §3.8.2: one wrapped CEK keys every target; the scope leaves the
+// security header out so the targets share.
 #[test]
 fn a_key_wrapped_multi_target_bib_verifies_every_target() {
     let (_, bundle_bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
@@ -1796,8 +1625,7 @@ fn a_key_wrapped_multi_target_bib_verifies_every_target() {
     }
 }
 
-// A scope under which targets can share one BIB: the default without the
-// security header (RFC 9172 erratum 8723).
+// RFC 9172 erratum 8723: no security header, so targets share.
 fn shareable_scope() -> ScopeFlags {
     ScopeFlags {
         include_security_header: false,
@@ -1805,9 +1633,6 @@ fn shareable_scope() -> ScopeFlags {
     }
 }
 
-// A bundle whose payload and extension block are signed by one source,
-// with `first` and `second` keys under `scope`: (bytes, extension block
-// number).
 fn sign_payload_and_extension(
     scope: ScopeFlags,
     first: &key::Key,
@@ -1849,9 +1674,7 @@ fn sign_payload_and_extension(
     (signed_bytes, ext)
 }
 
-// Under a scope that includes the security header, BIB-HMAC-SHA2 cannot
-// share a BIB (RFC 9172 erratum 8723): two targets from one source and key
-// get a BIB each, and each verifies.
+// RFC 9172 erratum 8723.
 #[test]
 fn a_security_header_scope_signs_each_target_alone() {
     let key = hs256_key();
@@ -1873,9 +1696,7 @@ fn a_security_header_scope_signs_each_target_alone() {
     }
 }
 
-// Operations under different keys are bound for different security
-// acceptors, so they never share a BIB, even where the context allows it;
-// each verifies under its own key.
+// Different keys mean different security acceptors (RFC 9172 §3.3).
 #[test]
 fn targets_under_different_keys_get_separate_bibs() {
     let (first, second) = (hs256_key(), hs256_key());
@@ -1901,9 +1722,8 @@ fn targets_under_different_keys_get_separate_bibs() {
     }
 }
 
-// Encrypting the Bundle Age block of the RFC 9173 A.3 bundle would encrypt
-// the BIB over it with every block that BIB covers (RFC 9172 §3.9), the
-// primary among them, which no BCB can target: refused, naming the BIB.
+// RFC 9172 §3.9: the BIB over the Bundle Age also covers the primary,
+// which no BCB can target.
 #[test]
 fn encrypting_under_a_bib_that_covers_the_primary_is_refused() {
     let raw = raw_of(&APPENDIX_A_3);

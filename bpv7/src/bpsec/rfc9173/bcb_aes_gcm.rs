@@ -16,10 +16,9 @@ use crate::{
     bpsec::{Context, Error, bcb, key, parse},
     eid,
 };
-/// The RFC 9173 §4.3.2 variant parameter. A foreign wire value is a
-/// legitimate RFC 9172 pass-through state, carried as `Unrecognised`;
-/// the encrypt key checks never produce it, so it cannot reach the
-/// cipher dispatch.
+/// The RFC 9173 §4.3.2 variant parameter.
+///
+/// A foreign wire value is carried as `Unrecognised`.
 #[allow(clippy::upper_case_acronyms)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AesVariant {
@@ -163,9 +162,7 @@ impl ToCbor for Results {
 
 fn build_data(flags: &ScopeFlags, args: &bcb::OperationArgs) -> Result<Vec<u8>, Error> {
     let mut encoder = Encoder::new();
-    // RFC 9173 §4.7.2 step 1: the AAD starts with the scope flags with
-    // reserved and unassigned bits set to 0, so only the named flags are
-    // carried over.
+    // RFC 9173 §4.7.2 step 1: reserved and unassigned scope bits are 0.
     encoder.emit(&ScopeFlags {
         include_primary_block: flags.include_primary_block,
         include_target_header: flags.include_target_header,
@@ -209,8 +206,7 @@ fn build_data(flags: &ScopeFlags, args: &bcb::OperationArgs) -> Result<Vec<u8>, 
     Ok(encoder.build())
 }
 
-// Deliberately generic over the cipher (and hence its nonce size) for the
-// 8-16 byte IV round-trip test, so the slice-to-nonce conversion stays.
+/// Generic over the cipher so the 8–16 byte IV round-trip test can drive it.
 fn encrypt_inner<C: aes_gcm::aead::Aead>(
     cipher: C,
     iv: &[u8],
@@ -235,8 +231,8 @@ impl Operation {
         matches!(self.parameters.variant, AesVariant::Unrecognised(_))
     }
 
-    // Whether the AAD scope puts the primary block in this operation's
-    // additional authenticated data (RFC 9173 §4.7.2).
+    /// Returns `true` if the scope puts the primary block in the AAD (RFC 9173
+    /// §4.7.2).
     pub fn scope_includes_primary(&self) -> bool {
         self.parameters
             .flags
@@ -267,9 +263,7 @@ impl Operation {
             return Err(Error::InvalidKey(key::Operation::Encrypt, jwk.clone()));
         }
 
-        // Bind the wrap algorithm once; the wrap step below dispatches
-        // through it instead of re-matching `jwk.key_algorithm`. `None`
-        // means direct use of the KEK.
+        // `None` means direct use of the KEK.
         let key_wrap = match &jwk.key_algorithm {
             Some(key::KeyAlgorithm::Direct) | None => None,
             Some(alg) => Some(
@@ -375,7 +369,6 @@ impl Operation {
         let aad = build_data(&self.parameters.flags, &args)?;
 
         if let Some(wrapped_cek) = &self.parameters.key {
-            // Key wrapping mode - need a KEK to unwrap
             let jwk = key_source
                 .key(
                     args.bpsec_source,
@@ -396,7 +389,6 @@ impl Operation {
 
             self.decrypt_middle(jwk.enc_algorithm, cek.as_ref(), &aad, data.as_ref())
         } else {
-            // Direct mode - need a decryption key
             let jwk = key_source
                 .key(args.bpsec_source, &[key::Operation::Decrypt])
                 .ok_or(Error::NoKey)?;
@@ -429,18 +421,15 @@ impl Operation {
             (AesVariant::A256GCM, Some(key::EncAlgorithm::A256GCM) | None) => {
                 self.decrypt_gcm::<aes_gcm::aes::Aes256>(cek, aad, data)
             }
-            // A foreign wire variant is a legitimate RFC 9172 pass-through
-            // state; this node just cannot decrypt it.
+            // A foreign variant is a legitimate pass-through state this node
+            // cannot decrypt.
             (AesVariant::Unrecognised(_), _) => Err(Error::UnsupportedOperation),
             _ => Err(Error::DecryptionFailed),
         }
     }
 
-    // AES-GCM decryption dispatched on the IV size. RFC 9173 §4.3.1 permits
-    // any IV of 8-16 bytes; aes-gcm parameterises the cipher by its nonce
-    // size, so each `Iv` arm hands its exact-size array to the corresponding
-    // `AesGcm<Aes, Un>` type. Encrypt always emits 12-byte IVs (the RFC's
-    // SHOULD); this only widens acceptance on decrypt.
+    /// Dispatches on the IV size: RFC 9173 §4.3.1 permits 8–16 bytes on
+    /// decrypt, and `aes-gcm` fixes the nonce size per cipher type.
     fn decrypt_gcm<Aes>(
         &self,
         cek: &[u8],
@@ -546,9 +535,7 @@ mod tests {
     use crate::bpsec::Error;
     use crate::bpsec::rfc9173::ScopeFlags;
 
-    // RFC 9173 §4.3.1: decrypt must accept any IV of 8-16 bytes, not only 12.
-    // Encrypt with a given nonce size via the crate's own encrypt_inner, then
-    // decrypt through the size-dispatching decrypt_gcm and check the round trip.
+    // RFC 9173 §4.3.1: decrypt accepts any IV of 8–16 bytes, not only 12.
     #[test]
     fn decrypt_accepts_8_to_16_byte_iv() {
         let key = rand_bytes::<32>().unwrap();
@@ -589,11 +576,10 @@ mod tests {
         roundtrip!(aes_gcm::aes::cipher::consts::U16, 16);
     }
 
-    // RFC 9173 §4.3.1: an IV outside the 8-16 byte range is rejected at
-    // parse, the one remaining runtime check (`Iv::from_bytes`).
+    // RFC 9173 §4.3.1: the range is enforced at parse, in `Iv::from_bytes`.
     #[test]
     fn parameters_reject_out_of_range_iv() {
-        // Parameter 1 (IV) as a 20-byte CBOR byte string: 0x54 head + 20 bytes.
+        // 0x54: a 20-byte byte string.
         let mut data = alloc::vec![0x54u8];
         data.extend_from_slice(&[0u8; 20]);
         let params: HashMap<u64, Range<usize>> = [(1, 0..data.len())].into_iter().collect();
@@ -602,7 +588,7 @@ mod tests {
             Err(Error::InvalidIvLength(20))
         ));
 
-        // A 7-byte IV (0x47 head + 7 bytes) pins the lower boundary.
+        // 0x47: a 7-byte byte string, the lower boundary.
         let mut data = alloc::vec![0x47u8];
         data.extend_from_slice(&[0u8; 7]);
         let params: HashMap<u64, Range<usize>> = [(1, 0..data.len())].into_iter().collect();
@@ -611,7 +597,7 @@ mod tests {
             Err(Error::InvalidIvLength(7))
         ));
 
-        // A 12-byte IV (0x4C head + 12 bytes) is accepted.
+        // 0x4C: a 12-byte byte string.
         let mut data = alloc::vec![0x4Cu8];
         data.extend_from_slice(&[0u8; 12]);
         let params: HashMap<u64, Range<usize>> = [(1, 0..data.len())].into_iter().collect();

@@ -1,7 +1,3 @@
-//! Integration tests for `hardy_bpv7::editor::Editor` and
-//! `hardy_bpv7::extension_editor::ExtensionEditor` — building, mutating,
-//! and rebuilding bundles through the public API.
-
 use core::{num::NonZeroU8, time::Duration};
 use std::collections::{HashMap, HashSet};
 
@@ -23,7 +19,6 @@ use hardy_cbor::{decode::Error as CborError, encode::emit};
 mod common;
 use self::common::{insert_after_primary, make_block, make_unknown_context_asb, rand_k};
 
-// Build a bundle, parse it, return (bundle, data) ready for editing.
 fn make_bundle() -> (Bundle, Box<[u8]>) {
     let (_, data) = builder::Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
         .with_report_to("ipn:3.0".parse().unwrap())
@@ -34,8 +29,6 @@ fn make_bundle() -> (Bundle, Box<[u8]>) {
     (bundle, data)
 }
 
-// Build a bundle with a hop count block, then re-parse to get a fully-parsed
-// Bundle with real wire extents.
 fn make_bundle_with_hop_count() -> (Bundle, Box<[u8]>) {
     let (_, data) = builder::Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
         .with_hop_count(&hop_info::HopInfo {
@@ -49,12 +42,10 @@ fn make_bundle_with_hop_count() -> (Bundle, Box<[u8]>) {
     (bundle, data)
 }
 
-// Unwrap a Result<T, (Editor, Error)> — panics with the error on failure.
 fn ok<T>(result: Result<T, (Editor, Error)>) -> T {
     result.unwrap_or_else(|(_, e)| panic!("Editor operation failed: {e}"))
 }
 
-// Edit a bundle, rebuild, re-parse, and return the parsed Bundle.
 fn reparse(data: &[u8]) -> Bundle {
     parse::parse(Bytes::copy_from_slice(data))
         .unwrap_or_else(|e| panic!("the rebuilt bundle must re-parse: {e:?}"))
@@ -161,8 +152,6 @@ fn remove_extension_block() {
         .map(|c| Chunk::flatten(c, &data))
         .unwrap();
     let reparsed = reparse(&new_data);
-    // Verify the HopCount block was removed (extension-field
-    // interpretation is a hardy-bpa concern now — check block types).
     assert!(
         !reparsed
             .blocks
@@ -211,7 +200,6 @@ fn multiple_primary_changes() {
 #[test]
 fn insert_new_block_type() {
     let (bundle, data) = make_bundle();
-    // insert_block with a new type should add it
     let new_data = ok(Editor::new(&bundle, &data).insert_block(block::Type::Unrecognised(200)))
         .with_data((&[0x01, 0x02][..]).into())
         .rebuild()
@@ -222,13 +210,9 @@ fn insert_new_block_type() {
     assert!(reparsed.blocks.contains_key(&2));
 }
 
-/// Asserts that the Bundle returned by `rebuild_bundle()` matches a fresh
-/// parse of the same data — same block set, same extents, same primary
-/// block fields.
 fn assert_rebuild_matches_parse(bundle: &Bundle, data: &[u8]) {
     let reparsed = reparse(data);
 
-    // Primary block fields
     assert_eq!(bundle.primary.id.source, reparsed.primary.id.source);
     assert_eq!(bundle.primary.id.timestamp, reparsed.primary.id.timestamp);
     assert_eq!(
@@ -250,22 +234,20 @@ fn assert_rebuild_matches_parse(bundle: &Bundle, data: &[u8]) {
         ),
         "CRC type mismatch"
     );
-    // Equality compares the encoding, so canonical form is checked apart:
-    // the rebuilt view holds what the bytes hold, not an alias of it.
+    // Equality counts an alias as its canonical form, so canonicity is
+    // checked apart.
     assert!(
         bundle.primary.flags.is_canonical(),
         "primary flags not canonical"
     );
     assert_eq!(bundle.primary.flags, reparsed.primary.flags);
 
-    // Same set of block numbers
     assert_eq!(
         bundle.blocks.keys().collect::<HashSet<_>>(),
         reparsed.blocks.keys().collect::<HashSet<_>>(),
         "Block sets differ"
     );
 
-    // Block fields match and ranges index validly into the data
     for (block_number, block) in &bundle.blocks {
         let reparsed_block = reparsed.blocks.get(block_number).unwrap();
         assert!(
@@ -342,11 +324,6 @@ fn rebuild_bundle_change_destination() {
     assert_rebuild_matches_parse(&new_bundle, &new_data);
 }
 
-// The owner editor canonicalizes the flags it is handed, so the `Bundle`
-// `rebuild_bundle()` returns holds what the bytes hold: the admin-record
-// bit carried in `unrecognised` makes an administrative record while a
-// genuinely unrecognised bit passes through, and `report_on_failure`'s bit
-// makes an inserted block report.
 #[test]
 fn rebuild_bundle_canonicalizes_flag_aliases() {
     let (bundle, data) = make_bundle();
@@ -541,11 +518,8 @@ fn flatten_inplace_mixed_shift() {
     assert_eq!(&*flattened, &*inplace);
 }
 
-// R-3: Editor::remove_block must reject a security block (BIB/BCB). Removing a
-// BCB directly would leave its targets holding ciphertext with no covering BCB
-// (ciphertext surfaced as plaintext on reparse); removing a BIB would silently
-// strip integrity. Security blocks are managed only via Signer/Encryptor
-// (remove_integrity/remove_encryption), as push/insert/update_block also enforce.
+// R-3: removing a BCB would strand ciphertext; removing a BIB would strip
+// integrity silently.
 #[test]
 fn remove_block_rejects_security_block() {
     let (_, bundle_bytes) =
@@ -591,9 +565,7 @@ fn remove_block_rejects_security_block() {
     );
 }
 
-// A primary edit is refused while a BIB covers the primary block, including
-// after another target was stripped from that BIB: the strip rewrites the
-// BIB, but the primary stays under it, and the edit would break the result.
+// The strip rewrites the BIB, but the primary stays under it.
 #[test]
 fn primary_edit_refused_while_a_bib_covers_it() {
     let (bundle, data, hop_count, _, _) = make_signed_hop_count(true, shared(false));
@@ -620,9 +592,7 @@ fn primary_edit_refused_while_a_bib_covers_it() {
     ));
 }
 
-// `remove_integrity(0)` releases the primary block for editing. The BIB
-// keeps the Hop Count's operation, whose scope leaves the primary block
-// out, so it still verifies after the edit.
+// The Hop Count's operation leaves the primary out, so it still verifies.
 #[test]
 fn remove_integrity_releases_the_primary() {
     let (bundle, data, hop_count, bib, key) = make_signed_hop_count(true, shared(false));
@@ -657,8 +627,6 @@ fn remove_integrity_releases_the_primary() {
     assert!(deferred.is_empty(), "every target is resident");
 }
 
-// Removing the BIB through `BPSecEditor::remove_blocks` releases the
-// primary block too, with no key: the BIB is not encrypted.
 #[test]
 fn removing_the_bib_releases_the_primary() {
     let (bundle, data, _, bib, _) = make_signed_hop_count(true, shared(false));
@@ -684,9 +652,7 @@ fn removing_the_bib_releases_the_primary() {
     assert_eq!(edited.primary.crc_type, crc::CrcType::CRC32_CASTAGNOLI);
 }
 
-// A primary edit is refused while an operation on another target has the
-// primary block in its scope, as RFC 9173's default scope does, though no
-// BIB targets the primary; a scope without it lets the edit through.
+// RFC 9173's default scope includes the primary block.
 #[test]
 fn primary_edit_refused_under_a_bib_scope_that_includes_it() {
     let new_dest: eid::Eid = "ipn:9.0".parse().unwrap();
@@ -705,7 +671,6 @@ fn primary_edit_refused_under_a_bib_scope_that_includes_it() {
     assert_eq!(reparse(&edited).primary.destination, new_dest);
 }
 
-// A BCB's AAD scope counts the same way.
 #[test]
 fn primary_edit_refused_under_a_bcb_scope_that_includes_it() {
     let new_dest: eid::Eid = "ipn:9.0".parse().unwrap();
@@ -727,8 +692,6 @@ fn primary_edit_refused_under_a_bcb_scope_that_includes_it() {
     ok(Editor::new(&encrypted, &bytes).with_destination(new_dest));
 }
 
-// An unrecognised security context cannot say what its scope covers, so its
-// operation counts as including the primary.
 #[test]
 fn an_unrecognised_context_refuses_primary_edits() {
     let (_, data) = make_bundle();
@@ -740,8 +703,7 @@ fn an_unrecognised_context_refuses_primary_edits() {
         Err((_, Error::PrimaryInSecurityScope(2)))
     ));
 
-    // A BCB in an unrecognised context counts the same way (a payload BCB
-    // must replicate).
+    // A payload BCB must replicate.
     let bcb = make_block(12, 2, 0x01, &make_unknown_context_asb(1));
     let spliced = insert_after_primary(&data, &[&bcb]);
     let bundle = reparse(&spliced);
@@ -751,7 +713,6 @@ fn an_unrecognised_context_refuses_primary_edits() {
     ));
 }
 
-// Two security blocks scope the primary: the refusal names the lowest.
 #[test]
 fn primary_edit_refusal_names_the_lowest_scoping_block() {
     let (bundle, data) = make_bundle_with_hop_count();
@@ -798,8 +759,6 @@ fn primary_edit_refusal_names_the_lowest_scoping_block() {
     ));
 }
 
-// "Remaining" is judged after the session's removals: once the BIB whose
-// scope includes the primary is removed, the same editor edits the primary.
 #[test]
 fn primary_edit_allowed_once_the_scoping_bib_is_removed() {
     let (bundle, data) = make_bundle();
@@ -845,9 +804,8 @@ fn primary_edit_allowed_once_the_scoping_bib_is_removed() {
     assert!(!edited.blocks.contains_key(&bib), "the BIB is gone");
 }
 
-// A strip that fails returns an editor that still holds the block: here a
-// keyed parse knows the hop count sits under an encrypted BIB, and this call
-// has no key to read the BIB's ciphertext.
+// A keyed parse knows the hop count sits under an encrypted BIB; this call
+// has no key.
 #[test]
 fn a_failed_strip_leaves_the_block_in_place() {
     let (signed, signed_bytes, hop, bib, _) = make_signed_hop_count(false, ScopeFlags::default());
@@ -901,16 +859,13 @@ fn a_failed_strip_leaves_the_block_in_place() {
     );
 }
 
-// An encrypted BIB's scope cannot be read, so it counts as including the
-// primary block whatever it says.
 #[test]
 fn an_encrypted_bib_refuses_primary_edits() {
     let new_dest: eid::Eid = "ipn:9.0".parse().unwrap();
     let (signed, signed_bytes, hop, bib, _) = make_signed_hop_count(false, primary_excluded());
     ok(Editor::new(&signed, &signed_bytes).with_destination(new_dest.clone()));
 
-    // Encrypting the Hop Count encrypts the BIB over it (RFC 9172 §3.9),
-    // under an AAD scope that leaves the primary out.
+    // RFC 9172 §3.9: encrypting the Hop Count encrypts the BIB over it.
     let (encrypted, bytes) =
         encrypt_scoped(&signed, &signed_bytes, hop, &aes_key(), primary_excluded());
     assert!(
@@ -923,10 +878,6 @@ fn an_encrypted_bib_refuses_primary_edits() {
     ));
 }
 
-// `remove_integrity(0)` restores the primary's CRC, which would break the
-// Hop Count's operation under the same BIB, whose scope includes the
-// primary: refused before any edit, so the editor comes back with the
-// primary still signed.
 #[test]
 fn remove_integrity_refused_while_another_operation_scopes_the_primary() {
     let (bundle, data, _, bib, _) = make_signed_hop_count(true, shared(true));
@@ -942,8 +893,6 @@ fn remove_integrity_refused_while_another_operation_scopes_the_primary() {
     ));
 }
 
-// `remove_blocks` retains the BIB over the primary block while another
-// operation's scope includes the primary, and does not report it removed.
 #[test]
 fn remove_blocks_retains_the_primary_bib_under_another_scope() {
     let (bundle, data) = make_bundle();
@@ -954,8 +903,7 @@ fn remove_blocks_retains_the_primary_bib_under_another_scope() {
         "k": rand_k(32)
     }))
     .unwrap();
-    // One source signs the primary, another the payload under the default
-    // scope: two BIBs.
+    // Two sources, so two BIBs.
     let signed_bytes = signer::Signer::new(&bundle, &data)
         .sign_block(
             0,
@@ -995,10 +943,8 @@ fn remove_blocks_retains_the_primary_bib_under_another_scope() {
     ));
 }
 
-// Fragment info is exempt: no BIB or BCB is added to a fragment (RFC 9172
-// §5.2), so every operation covers the unfragmented primary. Fragmenting a
-// bundle a default-scope BIB protects and clearing the fragment info again
-// restores the primary the signature verifies over.
+// RFC 9172 §5.2: no BIB or BCB is added to a fragment, so every operation
+// covers the unfragmented primary.
 #[test]
 fn fragment_info_edits_are_exempt() {
     let (bundle, data, _, _, key) = make_signed_hop_count(false, ScopeFlags::default());
@@ -1043,10 +989,8 @@ fn fragment_info_edits_are_exempt() {
     assert!(deferred.is_empty(), "every target is resident");
 }
 
-// RFC 9171 §4.2.3-4/-5 against the final primary: the owner editor refuses
-// a forbidden `report_on_failure` when it rebuilds, whichever order the
-// flag and the forbidding primary were set in, and whether an edit set the
-// flag or a kept block carried it under the primary the edits replaced.
+// RFC 9171 §4.2.3-4/-5 against the final primary, whichever order the flag
+// and the primary were set in.
 #[test]
 fn owner_editor_refuses_the_forbidden_flag_at_rebuild() {
     fn with_reporting_block(editor: Editor<'_>) -> Editor<'_> {
@@ -1064,15 +1008,13 @@ fn owner_editor_refuses_the_forbidden_flag_at_rebuild() {
             "refused, naming block {block_number}"
         );
     }
-    // The pushed block takes the first free number: 2 on a bundle of a
-    // primary and a payload.
+    // The first free number on a primary-and-payload bundle.
     let pushed = 2;
     let admin = bundle::Flags {
         is_admin_record: true,
         ..Default::default()
     };
 
-    // The flag set on a bundle that already forbids it.
     let (bundle, data) = make_bundle_from(
         "dtn:none",
         bundle::Flags {
@@ -1085,7 +1027,6 @@ fn owner_editor_refuses_the_forbidden_flag_at_rebuild() {
         pushed,
     );
 
-    // The flag set first, then the primary made to forbid it.
     let (bundle, data) = make_bundle();
     let editor = with_reporting_block(Editor::new(&bundle, &data));
     refused(
@@ -1098,8 +1039,6 @@ fn owner_editor_refuses_the_forbidden_flag_at_rebuild() {
         pushed,
     );
 
-    // A kept block: the Hop Count reports on an ordinary bundle, then the
-    // bundle becomes an administrative record. Both rebuild paths refuse.
     let (bundle, data) = make_bundle_with_hop_count();
     let hop_count = *bundle
         .blocks
@@ -1116,10 +1055,8 @@ fn owner_editor_refuses_the_forbidden_flag_at_rebuild() {
         Err(Error::ReportOnFailureForbidden(n)) if n == hop_count
     ));
 
-    // Three flagged blocks, the kept Hop Count and two pushed above it: the
-    // refusal names the lowest, whatever the iteration order. Each fresh
-    // editor iterates its blocks in its own hash order, so the loop covers
-    // many orders on both rebuild paths.
+    // Each fresh editor iterates in its own hash order, so the loop covers
+    // many orders.
     assert_eq!(hop_count, 2, "precondition: the Hop Count holds block 2");
     for _ in 0..16 {
         let editor = with_reporting_block(with_reporting_block(Editor::new(&bundle, &data)));
@@ -1134,7 +1071,6 @@ fn owner_editor_refuses_the_forbidden_flag_at_rebuild() {
         ));
     }
 
-    // Control: an ordinary bundle keeps the flag.
     let (bundle, data) = make_bundle();
     let (rebuilt, chunks) = with_reporting_block(Editor::new(&bundle, &data))
         .rebuild_bundle()
@@ -1142,8 +1078,6 @@ fn owner_editor_refuses_the_forbidden_flag_at_rebuild() {
     assert_rebuild_matches_parse(&rebuilt, &Chunk::flatten(chunks, &data));
 }
 
-// `Type::canonicalize` folds an `Unrecognised` alias of a known code back
-// to the named variant it encodes as, and leaves everything else alone.
 // Matched structurally: equality already counts an alias as its variant.
 #[test]
 fn canonicalize_folds_reserved_aliases() {
@@ -1172,10 +1106,8 @@ fn canonicalize_folds_reserved_aliases() {
     assert!(block::Type::BlockIntegrity.is_canonical());
 }
 
-// Reserved wire codes must be refused whatever `Type` variant carries them:
-// `Unrecognised(v)` encodes as the raw code `v`, so a hand-built
-// `Unrecognised(11)` would otherwise emit a block the next node parses as a
-// real BIB.
+// `Unrecognised(11)` encodes as code 11, so it would emit a block the next
+// node parses as a BIB.
 #[test]
 fn push_block_rejects_reserved_wire_codes() {
     let (bundle, data) = make_bundle();
@@ -1190,9 +1122,6 @@ fn push_block_rejects_reserved_wire_codes() {
     assert!(matches!(result, Err((_, Error::SecurityBlock))));
 }
 
-// The singleton rules see the canonicalized type too: `Unrecognised(1)` is
-// a second payload block, whatever the variant says (and the refusal names
-// the canonical type).
 #[test]
 fn push_block_rejects_singleton_duplicates_by_wire_code() {
     let (bundle, data) = make_bundle();
@@ -1210,10 +1139,7 @@ fn push_block_rejects_singleton_duplicates_by_wire_code() {
     ));
 }
 
-// `insert_block` is the third caller-supplied-type door: reserved aliases
-// must be refused there too, and the replace-by-type match must compare
-// canonical types (an alias must replace the block it aliases, never
-// allocate a duplicate the receiving parser rejects).
+// An alias must replace the block it aliases, never allocate a duplicate.
 #[test]
 fn insert_block_rejects_reserved_wire_codes() {
     let (bundle, data) = make_bundle();
@@ -1228,8 +1154,6 @@ fn insert_block_rejects_reserved_wire_codes() {
     assert!(matches!(result, Err((_, Error::SecurityBlock))));
 }
 
-// `update_block` refuses the primary block and the security blocks by type,
-// whatever their coverage.
 #[test]
 fn update_block_refuses_the_primary_and_security_blocks() {
     let (signed, signed_bytes, hop, bib, _) = make_signed_hop_count(false, primary_excluded());
@@ -1273,10 +1197,8 @@ fn insert_block_replaces_via_alias_not_duplicates() {
     );
 }
 
-// The primary-block refusal at the Builder door compares canonically too:
-// `Unrecognised(0)` encodes as type code 0 and must not bypass the variant
-// it aliases. (The builder deliberately permits security blocks and
-// duplicates — it is the test-crafting door — so only code 0 is refused.)
+// The builder permits security blocks and duplicates as the test-crafting
+// door, so only code 0 is refused.
 #[test]
 fn add_extension_block_rejects_wire_code_zero() {
     let r = builder::Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
@@ -1284,10 +1206,6 @@ fn add_extension_block_rejects_wire_code_zero() {
     assert!(matches!(r, Err(builder::Error::PrimaryBlock)));
 }
 
-// === ExtensionEditor: the scoped extension-block handle =================
-
-// A bundle with one Unrecognised(200) extension block, re-parsed to wire
-// extents: (bundle, data, extension block number).
 fn make_bundle_with_extension() -> (Bundle, Box<[u8]>, u64) {
     let (bundle, data) = make_bundle();
     let new_data = ok(Editor::new(&bundle, &data).push_block(block::Type::Unrecognised(200)))
@@ -1306,8 +1224,6 @@ fn make_bundle_with_extension() -> (Bundle, Box<[u8]>, u64) {
     (bundle, new_data, ext)
 }
 
-// The extension block signed with a BIB: (bundle, data, extension block
-// number, BIB block number, the signing key).
 fn make_signed_extension() -> (Bundle, Box<[u8]>, u64, u64, key::Key) {
     let (bundle, data, ext) = make_bundle_with_extension();
     let kek: key::Key = serde_json::from_value(serde_json::json!({
@@ -1343,8 +1259,6 @@ fn make_signed_extension() -> (Bundle, Box<[u8]>, u64, u64, key::Key) {
 fn extension_editor_refuses_reserved_insert_types() {
     let (bundle, data) = make_bundle();
     let mut editor = ExtensionEditor::new(&bundle, &data);
-    // Each reserved type, named and as the `Unrecognised` alias of its wire
-    // code: the alias is refused as the reserved type it encodes.
     for (requested, reserved) in [
         (block::Type::Primary, block::Type::Primary),
         (block::Type::Payload, block::Type::Payload),
@@ -1386,7 +1300,6 @@ fn extension_editor_maps_singleton_duplicates_through() {
             block::Type::HopCount
         )))
     ));
-    // A refusal from the inner editor is not an edit either.
     assert!(!editor.is_modified());
     assert!(
         editor
@@ -1412,8 +1325,7 @@ fn extension_editor_reserves_primary_and_payload_targets() {
         ));
     }
 
-    // The type refuses, not the mechanism: the full Editor replaces the
-    // payload under its owner semantics.
+    // The type refuses, not the mechanism.
     ok(Editor::new(&bundle, &data).update_block(1));
 }
 
@@ -1432,14 +1344,12 @@ fn extension_editor_refuses_security_blocks_and_covered_targets() {
     let (signed, signed_bytes, ext, bib, _) = make_signed_extension();
     let mut editor = ExtensionEditor::new(&signed, &signed_bytes);
 
-    // The BIB itself is out of scope...
     assert!(matches!(
         editor.replace(bib, b"x".as_slice().into()),
         Err(extension_editor::Error::ReservedType(
             block::Type::BlockIntegrity
         ))
     ));
-    // ...and so is its covered target, in both directions.
     assert!(matches!(
         editor.replace(ext, b"x".as_slice().into()),
         Err(extension_editor::Error::Covered(n)) if n == ext
@@ -1449,14 +1359,12 @@ fn extension_editor_refuses_security_blocks_and_covered_targets() {
         Err(extension_editor::Error::Covered(n)) if n == ext
     ));
 
-    // The type refuses, not the mechanism: the full Editor edits the
-    // covered target by stripping it from the BIB — an owner decision.
+    // The type refuses, not the mechanism.
     ok(Editor::new(&signed, &signed_bytes).update_block(ext));
 }
 
 #[test]
 fn extension_editor_refuses_bcb_covered_targets() {
-    // BCB coverage alone (no BIB anywhere) also refuses.
     let (bundle, data, ext) = make_bundle_with_extension();
     let enc_key: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
@@ -1502,15 +1410,11 @@ fn extension_editor_refuses_bcb_covered_targets() {
 
 #[test]
 fn extension_editor_refuses_hidden_targets_not_bystanders() {
-    // Encrypting a signed block also encrypts its covering BIB (and, per
-    // the RFC 9172 cascade, the BIB's other targets). The parser then
-    // cannot read the encrypted BIB's target list, so it sweeps the
-    // BCB-covered blocks — the only ones a conformant encrypted BIB can
-    // target — to BibCoverage::Maybe, and those refuse. A bystander no BCB
-    // covers cannot be a hidden target: it stays uncovered and editable.
+    // The parser sweeps every BCB-covered block to `Maybe`, as only those
+    // can be a conformant encrypted BIB's target; an uncovered bystander
+    // stays editable.
     let (bundle, data, ext) = make_bundle_with_extension();
 
-    // The bystander: a second extension block nobody signs or encrypts.
     let bystander_data = ok(Editor::new(&bundle, &data).push_block(block::Type::Unrecognised(201)))
         .with_data(b"bystander".as_slice().into())
         .rebuild()
@@ -1572,13 +1476,11 @@ fn extension_editor_refuses_hidden_targets_not_bystanders() {
         .expect("rebuild encrypted");
     let encrypted = reparse(&encrypted_bytes);
 
-    // The actual hidden target: Maybe, with the cascade's BCB.
     let ext_block = encrypted.blocks.get(&ext).unwrap();
     assert!(
         matches!(ext_block.bib, block::BibCoverage::Maybe) && ext_block.bcb.is_some(),
         "the encrypted BIB's real target is swept to Maybe and BCB-covered"
     );
-    // The bystander: no BCB, so no conformant encrypted BIB can target it.
     let bystander_block = encrypted.blocks.get(&bystander).unwrap();
     assert!(
         matches!(bystander_block.bib, block::BibCoverage::None) && bystander_block.bcb.is_none(),
@@ -1605,7 +1507,6 @@ fn extension_editor_refuses_hidden_targets_not_bystanders() {
             .expect("resident"),
         b"x"
     );
-    // The hidden target keeps its protection through the bystander edit.
     let ext_after = reparsed.blocks.get(&ext).unwrap();
     assert!(
         matches!(ext_after.bib, block::BibCoverage::Maybe) && ext_after.bcb.is_some(),
@@ -1633,8 +1534,6 @@ fn extension_editor_targets_its_own_inserts() {
         .remove(n)
         .expect("a fresh insert is a valid remove target");
 
-    // Everything cancelled out, but edits were applied: the editor
-    // materialises, and the output holds no trace of the block.
     assert!(editor.is_modified());
     let (_, chunks) = editor
         .finish()
@@ -1681,9 +1580,6 @@ fn extension_editor_materialises_inserts_and_skips_untouched() {
     assert_eq!(new_bundle.blocks.len(), reparsed.blocks.len());
 }
 
-// === ExtensionEditor: the parser's accept-set at call time =============
-
-// A well-formed Hop Count body.
 fn hop_count_body() -> Box<[u8]> {
     emit(&hop_info::HopInfo {
         limit: NonZeroU8::new(30).unwrap(),
@@ -1693,7 +1589,6 @@ fn hop_count_body() -> Box<[u8]> {
     .into()
 }
 
-// A parsed bundle built with the given source and bundle flags.
 fn make_bundle_from(source: &str, flags: bundle::Flags) -> (Bundle, Box<[u8]>) {
     let (_, data) = builder::Builder::new(source.parse().unwrap(), "ipn:2.0".parse().unwrap())
         .with_flags(flags)
@@ -1704,7 +1599,6 @@ fn make_bundle_from(source: &str, flags: bundle::Flags) -> (Bundle, Box<[u8]>) {
     (bundle, data)
 }
 
-// Insert an Unrecognised(200) block with `report_on_failure` set.
 fn insert_reporting_block(editor: &mut ExtensionEditor) -> extension_editor::Result<u64> {
     editor.insert(
         block::Type::Unrecognised(200),
@@ -1719,8 +1613,7 @@ fn insert_reporting_block(editor: &mut ExtensionEditor) -> extension_editor::Res
 
 #[test]
 fn extension_editor_refuses_report_on_failure_the_bundle_forbids() {
-    // RFC 9171 §4.2.3-4/-5: a null-source bundle (which must also be
-    // unfragmentable) and an administrative record both forbid the flag.
+    // RFC 9171 §4.2.3-4/-5.
     let null_source = make_bundle_from(
         "dtn:none",
         bundle::Flags {
@@ -1748,8 +1641,6 @@ fn extension_editor_refuses_report_on_failure_the_bundle_forbids() {
         assert!(!editor.is_modified(), "a refusal is not an edit");
     }
 
-    // Control: an ordinary bundle takes the same insert, and the rewrite
-    // re-parses.
     let (bundle, data) = make_bundle();
     assert!(!bundle.primary.forbids_report_on_failure());
     let mut editor = ExtensionEditor::new(&bundle, &data);
@@ -1759,10 +1650,6 @@ fn extension_editor_refuses_report_on_failure_the_bundle_forbids() {
     assert!(rewritten.blocks[&inserted].flags.report_on_failure);
 }
 
-// A named bit carried in `unrecognised` is the flag it encodes: the editor
-// refuses `report_on_failure`'s alias on an administrative record as the
-// forbidden flag, and on an ordinary bundle the alias reports, with a
-// genuinely unrecognised bit passing through.
 #[test]
 fn extension_editor_canonicalizes_unrecognised_aliases_of_named_flags() {
     fn aliased() -> block::Flags {
@@ -1825,8 +1712,6 @@ fn extension_editor_refuses_an_unrecognised_crc_type() {
     ));
     assert!(!editor.is_modified());
 
-    // Control: each recognised CRC type is accepted and the inserted block
-    // carries it — the re-parse checks the CRC value too.
     for crc_type in [crc::CrcType::CRC16_X25, crc::CrcType::CRC32_CASTAGNOLI] {
         let mut editor = ExtensionEditor::new(&bundle, &data);
         let inserted = editor
@@ -1843,8 +1728,6 @@ fn extension_editor_refuses_an_unrecognised_crc_type() {
     }
 }
 
-// Insert `body` as `block_type` into a fresh bundle, expecting a refusal;
-// returns the parser error the refusal carries.
 fn refused_insert(block_type: block::Type, body: &[u8]) -> Bpv7Error {
     let (bundle, data) = make_bundle();
     let mut editor = ExtensionEditor::new(&bundle, &data);
@@ -1869,8 +1752,7 @@ fn refused_insert(block_type: block::Type, body: &[u8]) -> Bpv7Error {
 
 #[test]
 fn extension_editor_refuses_undecodable_well_known_insert_bodies() {
-    // Each type's body decoder rejects a CBOR text string ("bad") with its
-    // own error, and the refusal carries exactly that error.
+    // A CBOR text string fails each type's decoder with its own error.
     let bad = b"\x63bad".as_slice();
     assert!(matches!(
         refused_insert(block::Type::PreviousNode, bad),
@@ -1884,14 +1766,12 @@ fn extension_editor_refuses_undecodable_well_known_insert_bodies() {
         refused_insert(block::Type::HopCount, bad),
         Bpv7Error::InvalidCBOR(CborError::IncorrectType(..))
     ));
-    // The `Unrecognised` alias of Hop Count's code is validated as a Hop
-    // Count: a bare integer is not the Hop Count array.
+    // A bare integer is not the Hop Count array.
     assert!(matches!(
         refused_insert(block::Type::Unrecognised(10), &[0x00]),
         Bpv7Error::InvalidCBOR(CborError::IncorrectType(..))
     ));
 
-    // Control: a valid body of each type is accepted and re-parses.
     let valid_bodies: [(block::Type, Box<[u8]>); 3] = [
         (
             block::Type::PreviousNode,
@@ -1929,8 +1809,7 @@ fn extension_editor_refuses_an_undecodable_well_known_replacement() {
         .map(|(n, _)| *n)
         .expect("the hop count is present");
     let mut editor = ExtensionEditor::new(&bundle, &data);
-    // Well-formed CBOR, but a hop limit of 0 is outside RFC 9171 §4.4.3's
-    // 1..=255: the semantic check refuses it, not just the shape check.
+    // RFC 9171 §4.4.3: a hop limit of 0 is outside 1..=255.
     let Err(extension_editor::Error::UndecodableBody {
         block_type: block::Type::HopCount,
         source,
@@ -1941,8 +1820,6 @@ fn extension_editor_refuses_an_undecodable_well_known_replacement() {
     assert!(matches!(*source, Bpv7Error::InvalidHopLimit(0)));
     assert!(!editor.is_modified());
 
-    // Control: a valid body is accepted, and the replace changes the data
-    // alone — the block keeps its flags and CRC type.
     let replacement = hop_info::HopInfo {
         limit: NonZeroU8::new(30).unwrap(),
         count: 1,
@@ -1965,10 +1842,8 @@ fn extension_editor_refuses_an_undecodable_well_known_replacement() {
     );
 }
 
-// === insert_block replace-by-type: BIB/BCB coverage parity =============
-
-// A scope under which two targets can share one BIB: no security header
-// (RFC 9172 erratum 8723), with or without the primary block.
+// No security header, so two targets can share one BIB (RFC 9172 erratum
+// 8723).
 fn shared(include_primary_block: bool) -> ScopeFlags {
     ScopeFlags {
         include_primary_block,
@@ -1977,8 +1852,6 @@ fn shared(include_primary_block: bool) -> ScopeFlags {
     }
 }
 
-// A scope that leaves the primary block out of an operation's input, so a
-// primary edit does not break it.
 fn primary_excluded() -> ScopeFlags {
     ScopeFlags {
         include_primary_block: false,
@@ -1986,10 +1859,6 @@ fn primary_excluded() -> ScopeFlags {
     }
 }
 
-// A bundle whose Hop Count block is BIB-signed under `scope`: (bundle,
-// data, Hop Count block number, BIB block number, signing key). With
-// `sign_primary` the same BIB also signs the primary block, which takes a
-// scope the two targets can share (`shared`).
 fn make_signed_hop_count(
     sign_primary: bool,
     scope: ScopeFlags,
@@ -2053,7 +1922,6 @@ fn make_signed_hop_count(
 fn insert_block_replace_strips_bib_coverage_like_update_block() {
     let (signed, signed_bytes, hop, _, _) = make_signed_hop_count(false, ScopeFlags::default());
 
-    // Replace the signed hop count via the replace-by-type door.
     let (rebuilt, chunks) =
         ok(Editor::new(&signed, &signed_bytes).insert_block(block::Type::HopCount))
             .with_data(
@@ -2068,7 +1936,6 @@ fn insert_block_replace_strips_bib_coverage_like_update_block() {
             .rebuild_bundle()
             .expect("rebuild the replaced bundle");
 
-    // In-memory and wire agree: no BIB claims the replaced block.
     assert!(
         matches!(
             rebuilt.blocks.get(&hop).unwrap().bib,
@@ -2099,7 +1966,6 @@ fn insert_block_replace_strips_bib_coverage_like_update_block() {
 fn insert_block_replace_refuses_an_encrypted_bib() {
     let (signed, signed_bytes, hop, _, _) = make_signed_hop_count(false, ScopeFlags::default());
 
-    // Encrypt the signed hop count: the cascade also encrypts its BIB.
     let enc_key: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
@@ -2126,11 +1992,8 @@ fn insert_block_replace_refuses_an_encrypted_bib() {
         .expect("rebuild encrypted");
     let encrypted = reparse(&encrypted_bytes);
 
-    // A structural (keyless) parse cannot prove what the encrypted BIB
-    // covers, and the hop count is BCB-covered, so it may be a hidden
-    // target: it reads as Maybe, and the replace refuses on unprovable
-    // coverage, exactly as update_block does. (BibIsEncrypted is the
-    // verify-stamped shape, where coverage is known to be Some.)
+    // A keyless parse reads the BCB-covered hop count as `Maybe`, so the
+    // replace refuses as `update_block` does.
     let result = Editor::new(&encrypted, &encrypted_bytes).insert_block(block::Type::HopCount);
     assert!(
         matches!(
@@ -2148,10 +2011,8 @@ fn insert_block_replace_refuses_an_encrypted_bib() {
 
 #[test]
 fn insert_block_replace_proceeds_on_a_bystander() {
-    // The forwarder's shape: the payload is signed then encrypted (so its
-    // BIB is encrypted too), and the relay must rewrite a hop count no BCB
-    // covers. A conformant encrypted BIB cannot target it, so the replace
-    // goes ahead and leaves every BPSec block exactly as it found it.
+    // The forwarder's shape: a conformant encrypted BIB cannot target a hop
+    // count no BCB covers.
     let (bundle, data) = make_bundle_with_hop_count();
     let hop = bundle
         .blocks
@@ -2234,8 +2095,6 @@ fn insert_block_replace_proceeds_on_a_bystander() {
         .expect("the hop count is resident");
     assert_eq!(hop_info.count, 1);
 
-    // Every block the encrypted BIB or a BCB protects or occupies — the
-    // payload, the BIB, the BCBs — is byte-identical after the replace.
     for (n, before) in encrypted.blocks.iter().filter(|(_, b)| {
         b.bcb.is_some()
             || matches!(
@@ -2253,8 +2112,7 @@ fn insert_block_replace_proceeds_on_a_bystander() {
     }
 }
 
-// An AES-GCM key for the encryption fixtures below; its value is
-// immaterial, so it is generated.
+// Generated, as its value is immaterial.
 fn aes_key() -> key::Key {
     serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
@@ -2267,9 +2125,6 @@ fn aes_key() -> key::Key {
     .unwrap()
 }
 
-// Encrypt block `n` of (bundle, data) with `key`, returning the reparsed
-// bundle and its bytes. The security header stays out of the AAD, as in the
-// other encryption fixtures here.
 fn encrypt(bundle: &Bundle, data: &[u8], n: u64, key: &key::Key) -> (Bundle, Box<[u8]>) {
     encrypt_scoped(
         bundle,
@@ -2283,7 +2138,6 @@ fn encrypt(bundle: &Bundle, data: &[u8], n: u64, key: &key::Key) -> (Bundle, Box
     )
 }
 
-// `encrypt` under the AAD scope `flags`.
 fn encrypt_scoped(
     bundle: &Bundle,
     data: &[u8],
@@ -2307,10 +2161,8 @@ fn encrypt_scoped(
 
 #[test]
 fn insert_block_replace_refuses_a_verified_encrypted_bib() {
-    // A keyed node resolves the encrypted BIB's targets: the signed-then-
-    // encrypted hop count is stamped as covered by a BIB that is itself
-    // BCB-encrypted, and the replace refuses with BibIsEncrypted — the
-    // target cannot be stripped from the BIB's ciphertext.
+    // A keyed node knows the BIB covers it, and the target cannot be
+    // stripped from ciphertext.
     let (signed, signed_bytes, hop, bib, _) = make_signed_hop_count(false, ScopeFlags::default());
     let enc_key = aes_key();
     let (_, encrypted_bytes) = encrypt(&signed, &signed_bytes, hop, &enc_key);
@@ -2321,9 +2173,8 @@ fn insert_block_replace_refuses_a_verified_encrypted_bib() {
         bcbs,
         mut bibs,
     } = parse::parse(Bytes::copy_from_slice(&encrypted_bytes)).expect("parse encrypted");
-    // Decrypting the BIB is all it takes to learn its targets; the signing
-    // key stays out, since KeySet serves the first key whose operations
-    // match and the HS256+A128KW key would answer the BCB's unwrap.
+    // The signing key stays out: `KeySet` serves the first key whose
+    // operations match, and the HS256+A128KW key would answer the unwrap.
     let keys = key::KeySet::new(vec![enc_key]);
     let failed = checks::decrypt_and_validate_covered_bibs(
         &data,
@@ -2352,10 +2203,8 @@ fn insert_block_replace_refuses_a_verified_encrypted_bib() {
     ));
 }
 
-// RFC 9172 §5.1.1 removal of a signed-then-encrypted block by a node that
-// holds the key: the cascade decrypts the BIB, strips the block from it,
-// and drops the emptied BIB with the BCB's operation on it, so the BIB
-// never leaves in plaintext under a BCB that still lists it.
+// RFC 9172 §5.1.1: the BIB must never leave in plaintext under a BCB that
+// still lists it.
 #[test]
 fn remove_blocks_drops_an_emptied_encrypted_bib() {
     let (signed, signed_bytes, hop, bib, _) = make_signed_hop_count(false, ScopeFlags::default());
@@ -2384,9 +2233,6 @@ fn remove_blocks_drops_an_emptied_encrypted_bib() {
     );
 }
 
-// The same with a BIB shared by the payload and the hop count: removing the
-// hop count shrinks the BIB to the payload and re-encrypts it, so a keyed
-// reader finds the payload's operation alone, and it still verifies.
 #[test]
 fn remove_blocks_shrinks_and_reencrypts_a_shared_encrypted_bib() {
     let (bundle, data) = make_bundle_with_hop_count();
@@ -2404,7 +2250,6 @@ fn remove_blocks_shrinks_and_reencrypts_a_shared_encrypted_bib() {
         "k": rand_k(16)
     }))
     .unwrap();
-    // One BIB over both targets: a scope without the security header shares.
     let context = signer::Context::HMAC_SHA2(shared(false));
     let signed_bytes = signer::Signer::new(&bundle, &data)
         .sign_block(1, context.clone(), "ipn:2.1".parse().unwrap(), &sign_key)
@@ -2483,8 +2328,6 @@ fn remove_blocks_shrinks_and_reencrypts_a_shared_encrypted_bib() {
 
 #[test]
 fn insert_block_replace_of_a_bcb_only_block_needs_fresh_data() {
-    // An encrypted hop count no BIB covers: the replace strips it from its
-    // BCB and hands back a builder with no data, its body being ciphertext.
     let (bundle, data) = make_bundle_with_hop_count();
     let hop = bundle
         .blocks
@@ -2499,7 +2342,6 @@ fn insert_block_replace_of_a_bcb_only_block_needs_fresh_data() {
         "the hop count is BCB-covered and nothing else"
     );
 
-    // Flags alone leave the builder data-less, and the rebuild refuses.
     let result = ok(Editor::new(&encrypted, &encrypted_bytes).insert_block(block::Type::HopCount))
         .with_flags(block::Flags::default())
         .rebuild()
@@ -2509,8 +2351,6 @@ fn insert_block_replace_of_a_bcb_only_block_needs_fresh_data() {
         Err(Error::Builder(builder::Error::NoBlockData))
     ));
 
-    // Fresh data rebuilds, and neither the rebuilt bundle nor the wire
-    // keeps the block under its old BCB.
     let new_body = emit(&hop_info::HopInfo {
         limit: NonZeroU8::new(30).unwrap(),
         count: 1,
@@ -2540,9 +2380,6 @@ fn insert_block_replace_of_a_bcb_only_block_needs_fresh_data() {
 
 #[test]
 fn insert_block_replace_keeps_an_uncovered_blocks_flags_and_crc() {
-    // The common forwarding case: an uncovered hop count with non-default
-    // flags and a CRC. Replacing its data keeps both, and the rebuilt
-    // bundle agrees with a reparse.
     let flags = block::Flags {
         must_replicate: true,
         report_on_failure: true,
@@ -2599,10 +2436,8 @@ fn insert_block_replace_keeps_an_uncovered_blocks_flags_and_crc() {
     assert_eq!(hop_info.count, 1);
 }
 
-// `update_block` strips an encrypted block from its BCB, which then goes
-// and frees its number; a pushed block reuses it. Removing the first block
-// reads its current coverage, not the stale stamp naming that number, so
-// the pushed block is left alone.
+// The BCB frees its number and a pushed block reuses it; the stale stamp
+// names that number.
 #[test]
 fn remove_block_after_update_reads_the_current_coverage() {
     let (bundle, data) = make_bundle_with_hop_count();
@@ -2642,13 +2477,8 @@ fn remove_block_after_update_reads_the_current_coverage() {
     );
 }
 
-// A second update of a block whose BCB the first update stripped and
-// emptied reads the block's current coverage, not its template's stale
-// stamp, though a pushed block now holds the BCB's number. The first update
-// leaves an `Update` template, so `update_block`'s read and
-// `update_block_inner`'s stamps each cover for the other, and the test fails
-// only with both stale; `a_removed_bibs_target_reads_its_current_coverage`
-// pins `update_block`'s read alone.
+// `update_block`'s read and `update_block_inner`'s stamps cover for each
+// other; the test fails only with both stale.
 #[test]
 fn update_block_after_update_reads_the_current_coverage() {
     let (bundle, data) = make_bundle_with_hop_count();
@@ -2693,10 +2523,7 @@ fn update_block_after_update_reads_the_current_coverage() {
     );
 }
 
-// A BIB removed outright leaves its target's template untouched, so once a
-// pushed block holds the BIB's number, each door that edits the target must
-// read its current coverage; the stale stamp would strip the target from the
-// pushed block's body.
+// The stale stamp would strip the target from the pushed block's body.
 #[test]
 fn a_removed_bibs_target_reads_its_current_coverage() {
     let (signed, signed_bytes, hop, bib, _) = make_signed_hop_count(false, primary_excluded());
