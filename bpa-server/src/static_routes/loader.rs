@@ -590,10 +590,65 @@ mod test {
             .parse(input)
             .into_result()
             .unwrap_err();
-        let diagnostic = format_error(input, &line_starts(input), &errors[0]);
-        let lines: Vec<_> = diagnostic.lines().collect();
-        assert_eq!(lines[1], "  ipn:*.*.* Broken", "{diagnostic}");
-        assert!(lines[0].starts_with("line 2: "), "{diagnostic}");
+        assert_eq!(
+            format_error(input, &line_starts(input), &errors[0]),
+            concat!(
+                "line 2: found 'B' expected inline whitespace, or action\n",
+                "  ipn:*.*.* Broken\n",
+                "            ^",
+            )
+        );
+    }
+
+    #[test]
+    fn a_cr_lf_file_counts_each_line_once() {
+        let input = "ipn:1.*.* via ipn:1.1.0\r\nipn:2.*.* via ipn:2.1.0\r\nipn:3.*.* via ipn:3.1.0 priority 99999999999\r\n";
+        assert_eq!(
+            diagnostics(input),
+            [concat!(
+                "line 3: invalid priority: number too large to fit in target type\n",
+                "  ipn:3.*.* via ipn:3.1.0 priority 99999999999\n",
+                "                                   ^",
+            )]
+        );
+    }
+
+    #[test]
+    fn line_starts_splits_on_each_terminator() {
+        for terminator in [
+            "\n", "\r", "\r\n", "\x0B", "\x0C", "\u{85}", "\u{2028}", "\u{2029}",
+        ] {
+            let input = format!("a{terminator}b");
+            assert_eq!(
+                line_starts(&input),
+                [0, 1 + terminator.len()],
+                "{terminator:?}"
+            );
+        }
+        assert_eq!(line_starts("a\n\rb"), [0, 2, 3]);
+        assert_eq!(line_starts("a\r\r\nb"), [0, 2, 4]);
+    }
+
+    #[test]
+    fn the_caret_counts_characters() {
+        let input = "é*.*.* via ipn:0.1.0 priority 99999999999";
+        let diagnostics = diagnostics(input);
+        let caret = diagnostics[1].lines().nth(2).unwrap().chars().count() - "  ".len();
+        let column = input[..input.find("99999999999").unwrap()].chars().count() + 1;
+        assert_eq!(caret, column, "{diagnostics:#?}");
+    }
+
+    #[test]
+    fn a_diagnostic_renders_as_three_lines() {
+        let input = "dtn://ground-station-alpha.example.org/** via dtn://relay-satellite-one.example.org/ priority 99999999999";
+        assert_eq!(
+            diagnostics(input),
+            [concat!(
+                "line 1: invalid priority: number too large to fit in target type\n",
+                "  ....org/** via dtn://relay-satellite-one.example.org/ priority 99999999999\n",
+                "                                                                 ^",
+            )]
+        );
     }
 
     // The caret is on the value, not at the start of the line.
