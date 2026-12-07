@@ -16,7 +16,6 @@ RUN cargo chef prepare --recipe-path recipe.json
 # ── Stage 3: builder ──────────────────────────────────────────────────────────
 FROM chef AS builder
 COPY --from=planner /build/recipe.json recipe.json
-COPY patches/ patches/
 RUN cargo chef cook --release --recipe-path recipe.json -p hardy-tools -p hardy-bpv7-tools -p hardy-cbor-tools
 COPY . .
 RUN cargo build --release -p hardy-tools -p hardy-bpv7-tools -p hardy-cbor-tools
