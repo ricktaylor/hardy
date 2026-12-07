@@ -11,6 +11,7 @@ cargo-fuzz = true
 [lib]
 name = "hardy_tcpclv4_fuzz"
 path = "src/lib.rs"
+doc = false
 
 [dependencies]
 libfuzzer-sys = "0.4"
