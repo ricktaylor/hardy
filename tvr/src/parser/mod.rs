@@ -370,6 +370,32 @@ fn is_line_terminator(c: char) -> bool {
     )
 }
 
+/// Returns `true` if a diagnostic shows `c` escaped: printed as itself, a
+/// control character or line terminator would break the diagnostic's lines.
+fn is_escaped(c: char) -> bool {
+    c.is_control() || is_line_terminator(c)
+}
+
+/// Returns `chars` with each character `is_escaped` selects escaped.
+fn escaped(chars: impl Iterator<Item = char>) -> String {
+    let mut text = String::new();
+    for c in chars {
+        if is_escaped(c) {
+            text.extend(c.escape_debug());
+        } else {
+            text.push(c);
+        }
+    }
+    text
+}
+
+/// Returns part of a source line as a diagnostic shows it, escaped.
+///
+/// A tab is a space, so the caret stays under its character.
+fn shown(chars: impl Iterator<Item = char>) -> String {
+    escaped(chars.map(|c| if c == '\t' { ' ' } else { c }))
+}
+
 /// Returns the byte offset each line of `input` starts at, splitting on the
 /// same terminators as the grammar's `text::newline()`, CR LF counted once.
 fn line_starts(input: &str) -> Vec<usize> {
@@ -411,12 +437,12 @@ fn format_error(input: &str, starts: &[usize], error: &Rich<'_, char, Span>) -> 
 
     let before: Vec<char> = source_line[..column].chars().collect();
     let skip = before.len().saturating_sub(CONTEXT_CHARS);
-    let shown_before: String = before[skip..].iter().collect();
-    let shown_after: String = source_line[column..].chars().take(CONTEXT_CHARS).collect();
+    let shown_before = shown(before[skip..].iter().copied());
+    let shown_after = shown(source_line[column..].chars().take(CONTEXT_CHARS));
     let lead = if skip > 0 { "..." } else { "" };
-    let caret = " ".repeat(lead.len() + before.len() - skip);
+    let caret = " ".repeat(lead.len() + shown_before.chars().count());
 
-    let message = cut_message(error.to_string());
+    let message = cut_message(escaped(error.to_string().chars()));
     format!("line {line}: {message}\n  {lead}{shown_before}{shown_after}\n  {caret}^")
 }
 
@@ -457,9 +483,7 @@ mod test {
     }
 
     // The single diagnostic for a one-line plan: its message, and the
-    // column (from 1) the caret points at. The diagnostic ends with the source
-    // line and a caret line, so those are read from the end: a message can
-    // span several lines of its own.
+    // column (from 1) the caret points at.
     fn only_error(input: &str) -> (String, usize) {
         let errors = parse_contacts(input).unwrap_err();
         assert_eq!(
@@ -1203,9 +1227,63 @@ ipn:3.*.* via ipn:3.1.0 priority 10
     #[test]
     fn a_quoted_string_ends_at_any_line_terminator() {
         let input = "ipn:2.*.* via ipn:2.1.0 cron \"0 8\r* * *\" duration 1h";
+        assert_eq!(
+            parse_contacts(input).unwrap_err(),
+            [concat!(
+                "line 1: found '\\r' expected something else, or '\"'\n",
+                "  ipn:2.*.* via ipn:2.1.0 cron \"0 8\n",
+                "                                   ^",
+            )]
+        );
+    }
+
+    #[test]
+    fn a_line_terminator_in_a_message_is_escaped() {
+        assert_eq!(
+            parse_contacts("ipn:1.*.* via\nipn:2.*.* drop").unwrap_err(),
+            [concat!(
+                "line 1: found '\\n' expected something else, or inline whitespace\n",
+                "  ipn:1.*.* via\n",
+                "               ^",
+            )]
+        );
+        let input = "ipn:2.*.* via ipn:2.1.0 cron \"0 8\u{2028}* * *\" duration 1h";
         let errors = parse_contacts(input).unwrap_err();
-        let first = errors[0].lines().next().unwrap();
-        assert_eq!(first, "line 1: found '\r' expected something else, or '\"'");
+        assert_eq!(
+            errors[0].lines().next().unwrap(),
+            "line 1: found '\\u{2028}' expected something else, or '\"'"
+        );
+    }
+
+    // The EID parser's message quotes the token, ESC included.
+    #[test]
+    fn a_control_character_is_shown_escaped() {
+        let input = "ipn:2.*.* via ipn:2.1.0\u{1b} bandwidth 10X";
+        let errors = parse_contacts(input).unwrap_err();
+        assert_eq!(
+            errors[0],
+            concat!(
+                "line 1: invalid next-hop EID: Parse error: ipn:2.1.0\\u{1b}\n",
+                "  ipn:2.*.* via ipn:2.1.0\\u{1b} bandwidth 10X\n",
+                "                ^",
+            )
+        );
+        let lines: Vec<_> = errors[1].lines().collect();
+        let caret = lines[2].chars().count() - 1;
+        assert_eq!(lines[1].chars().nth(caret), Some('1'), "{}", errors[1]);
+    }
+
+    #[test]
+    fn a_tab_is_shown_as_a_space() {
+        let input = "ipn:2.*.*\tvia ipn:2.1.0\tbandwidth 10X";
+        assert_eq!(
+            parse_contacts(input).unwrap_err(),
+            [concat!(
+                "line 1: invalid bandwidth: not a number with an optional SI suffix\n",
+                "  ipn:2.*.* via ipn:2.1.0 bandwidth 10X\n",
+                "                                    ^",
+            )]
+        );
     }
 
     #[test]
