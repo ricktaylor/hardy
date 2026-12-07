@@ -237,8 +237,7 @@ type = "memory"
 [[clas]]
 name = "cl0"
 type = "tcpclv4"
-address = "[::]:4559"
-must-use-tls = false
+listeners = ["[::]:4559"]
 EOF
 
     # Run the Hardy echo node in a container like the peers (config mounted, the

@@ -307,7 +307,7 @@ primary-block-integrity = false
 [[clas]]
 name = "cl0"
 type = "tcpclv4"
-address = "[::]:$TCPCLV4_PORT"
+listeners = ["[::]:$TCPCLV4_PORT"]
 EOF
 
 log_step "Starting Hardy BPA server..."
