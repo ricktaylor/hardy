@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 - **BREAKING:** the OpenTelemetry exporters and the `metrics` recorder are behind the new `otlp` feature, off by default; enable it for the behaviour of 0.2's `init`.
 - **BREAKING:** `init` takes its level as a `LogLevel` instead of a `tracing::Level` (`Level::INFO.into()` converts).
+- With `otlp`, exported spans carry `pkg_name` as their instrumentation scope, as metrics do, instead of `tracing-otel-subscriber`.
 
 ### Fixed
 - With `otlp`, a `RUST_LOG` directive for `reqwest`, `tonic`, `tower`, `h2`, or `hyper_util` reaches the console. The console's `=off` directive for each of these crates used to replace it, so `RUST_LOG=tonic=debug` logged nothing; `RUST_LOG`'s directives are now added after them. These crates stay off in the OpenTelemetry bridge, where their logs would loop through the exporter.
