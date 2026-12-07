@@ -44,6 +44,10 @@ pub enum ValueError {
     #[error("invalid RFC 3339 timestamp: {0}")]
     Timestamp(#[source] Parse),
 
+    /// The timestamp in UTC is past the last year `time` represents.
+    #[error("invalid RFC 3339 timestamp: past year 9999 in UTC")]
+    TimestampOutOfRange,
+
     /// The cron expression does not parse.
     #[error("invalid cron expression: {0}")]
     Cron(String),
@@ -118,8 +122,9 @@ pub fn priority(token: &str) -> Result<u32, ValueError> {
 /// uses UTC, and the conversion keeps the instant.
 pub fn timestamp(token: &str) -> Result<OffsetDateTime, ValueError> {
     OffsetDateTime::parse(token, &Rfc3339)
-        .map(|dt| dt.to_offset(UtcOffset::UTC))
-        .map_err(ValueError::Timestamp)
+        .map_err(ValueError::Timestamp)?
+        .checked_to_offset(UtcOffset::UTC)
+        .ok_or(ValueError::TimestampOutOfRange)
 }
 
 pub fn cron(token: &str) -> Result<CronExpr, ValueError> {
@@ -195,6 +200,10 @@ mod tests {
         assert!(matches!(
             timestamp("yesterday"),
             Err(ValueError::Timestamp(_))
+        ));
+        assert!(matches!(
+            timestamp("9999-12-31T23:00:00-05:00"),
+            Err(ValueError::TimestampOutOfRange)
         ));
         assert!(matches!(cron("0 8 *"), Err(ValueError::Cron(_))));
         assert!(matches!(duration("1month"), Err(ValueError::Duration(_))));

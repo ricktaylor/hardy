@@ -919,6 +919,11 @@ ipn:3.*.* via ipn:3.1.0 priority 10
                 value::timestamp("notatime").unwrap_err(),
             ),
             (
+                "ipn:2.*.* via ipn:2.1.0 start 9999-12-31T23:00:00-05:00",
+                "9999-12-31T23:00:00-05:00",
+                value::timestamp("9999-12-31T23:00:00-05:00").unwrap_err(),
+            ),
+            (
                 "ipn:2.*.* via ipn:2.1.0 cron \"bogus\" duration 1h",
                 "\"bogus\"",
                 value::cron("bogus").unwrap_err(),
