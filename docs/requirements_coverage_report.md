@@ -254,7 +254,7 @@ Implementing crates: `bpv7`, `bpa`, `bpa-server`. [bpv7 coverage report](../bpv7
 | **2.1.12** | Delivery once a missing decryption key arrives | Withdrawn |
 | **2.1.13** | Bounded memory for payload encryption and decryption; authenticated before delivery | Not implemented | — |
 | **2.1.14** | RFC 9172 security reason codes in status reports | Not implemented | — |
-| **2.1.15** | Configurable security failure and protection-required policy | Not implemented | — |
+| **2.1.15** | Security roles set by Ingress Classifiers; fixed handling of failed and missing operations | Not implemented | — |
 | **2.1.16** | BPSec COSE security contexts | Not implemented | — |
 
 ### RFC 9173 Security Contexts (2.2)
@@ -571,4 +571,4 @@ Verified by: the CI `no-std` job in `.github/workflows/rust.yml`
 
 ## 5. Conclusion
 
-Core protocol compliance for RFC 9171 and RFC 9174 is satisfied; RFC 9172/9173 compliance (REQ-2) is Partial, because the BPA does not yet act as a BPSec security source at egress (LLR 2.1.11) and several RFC 9172 policy features are not implemented. REQ-5 (experimental convergence layers) is Partial: the BTP-U protocol engine is complete and traced to its draft, but there is no BTP-U convergence layer adaptor yet, and QUIC is not started. REQ-6 is Partial because contact bandwidth is recorded but not applied to forwarding. REQ-23 (framework APIs) is Partial: the extension points are public, versioned and published, but code examples and a developer guide are still to come. Of 168 LLRs, 125 are Done, 2 are implemented but not yet traced to a test, 6 are withdrawn, and 35 are not implemented. REQ-20 (interoperability) is Partial: 7 of the 8 listed implementations are verified, and Unibo-BP has no interop harness yet.
+Core protocol compliance for RFC 9171 and RFC 9174 is satisfied; RFC 9172/9173 compliance (REQ-2) is Partial, because the BPA does not yet act as a BPSec security source at egress (LLR 2.1.11) and several RFC 9172 policy features are not implemented. REQ-5 (experimental convergence layers) is Partial: the BTP-U protocol engine is complete and traced to its draft, but there is no BTP-U convergence layer adaptor yet, and QUIC is not started. REQ-6 is Partial because contact bandwidth is recorded but not applied to forwarding. REQ-23 (framework APIs) is Partial: the extension points are public, versioned and published, but code examples and a developer guide are still to come. Of 169 LLRs, 126 are Done, 3 are implemented but not yet traced to a test, 7 are withdrawn, and 33 are not implemented. REQ-20 (interoperability) is Partial: 7 of the 8 listed implementations are verified, and Unibo-BP has no interop harness yet.
