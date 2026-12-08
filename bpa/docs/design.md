@@ -18,11 +18,15 @@ Core bundle processing agent library implementing RFC 9171.
 
 ## Architecture Overview
 
-The BPA processes bundles through a pipeline with several stages. Each bundle flows from ingress through routing decisions to either local delivery or forwarding.
+The BPA processes bundles through a pipeline with several stages. Each bundle flows from reception through routing decisions to either local delivery or forwarding; [`streaming_pipeline_design.md`](streaming_pipeline_design.md) §2.6 draws each stage.
 
 ```mermaid
 graph LR
-    Ingress --> Validation --> Filtering --> Routing --> Storage/Dispatch --> Egress
+    Reception --> Admission["Admission checks"] --> Validation["Payload validation"] --> Storage --> Dispatch
+    Dispatch --> Forwarding
+    Dispatch --> Delivery
+    Dispatch --> Reassembly
+    Reassembly -.-> Reception
 ```
 
 The `Bpa` struct coordinates the major subsystems:
@@ -62,15 +66,15 @@ This centralised design ensures consistent bundle handling across all paths (CLA
 
 A bundle entering from a CLA follows this path:
 
-1. **Ingress**: CLA calls `Sink::dispatch()` with raw bytes and peer information
-2. **Validation**: `process_received_bundle()` parses the header chain off the stream with keyed BPSec verification before the payload drains. Invalid bundles are dropped internally with status reports — errors are never returned to the CLA
-3. **Filtering**: the Ingress chain (Verifiers, then Classifiers) runs in the admission checks on the resident prefix (the headers and whatever of the payload has arrived, at least the declared peek), and may drop or annotate the bundle
-4. **Routing**: the RIB lookup in the admission checks is the routing decision of record — local delivery, admin endpoint, forwarding, or a drop that rejects the bundle before anything is stored
-5. **Storage**: the payload drains through `Store::save` with its CRC and deferred payload BIBs verified as it flows, the bundle data is stored exactly as received, and the finished record is written once to metadata storage with `Dispatching` status
-6. **Dispatch**: the admission checks' routing decision executes on the arriving task, made again if the routing table changed during the drain — fresh arrivals do not transit the dispatch queue, except the admin-endpoint and fragment arms, which queue for the processing pool
-7. **Egress**: Bundle queued to CLA for transmission, egress filters applied
+1. **Reception**: CLA calls `Sink::dispatch()` with the bundle as a segment stream and peer information
+2. **Header pass**: `process_received_bundle()` parses the header blocks off the stream and runs the keyed BPSec check before the payload drains, accepting the per-hop blocks' security operations. Invalid bundles are dropped internally with status reports — errors are never returned to the CLA
+3. **Admission checks**: the built-in checks, then the Ingress chain (Verifiers, then Classifiers) on the resident prefix (the headers and whatever of the payload has arrived, at least the declared peek), which may drop or annotate the bundle, then the RIB lookup, the routing decision of record — local delivery, admin endpoint, forwarding, or a drop that rejects the bundle before anything is stored. Last come the security operations the Classifiers name this node the acceptor of, and at the bundle's destination every operation
+4. **Payload validation and storage**: the accepted operations and the scheduled removals leave the headers, the payload drains through `Store::save` with its CRC and deferred payload BIBs verified as it flows (and, at the destination, decrypted), and the finished record is written once to metadata storage with `Dispatching` status. The bundle is stored once: as received, less the operations this node accepted and the scheduled removals
+5. **Dispatch**: the admission checks' routing decision executes on the arriving task, made again if the routing table changed during the drain — fresh arrivals do not transit the dispatch queue, except the admin-endpoint and fragment arms, which queue for the processing pool
+6. **Forwarding**: the bundle waits in its peer's queue. Each attempt loads the stored bundle until its headers are resident, the Egress Rewriters and the per-hop writes edit them through one editor, and the rebuilt header region and the stored payload stream to the CLA; a CLA that declares lanes takes several forwards at once
+7. **Delivery**: after the Deliver chain, a local service receives the bundle, or an Application its payload, streamed from the store; a service that declares lanes takes several deliveries at once
 
-Locally-originated bundles (from services) run the Originate chain pre-store, store with `Dispatching` status, and skip the Ingress chain. Fragment reassembly shares the same `process_received_bundle()` path as CLA ingress, ensuring reassembled bundles get full-mode parsing and validation.
+Locally-originated bundles (from services) run the Originate chain pre-store, store as their service built them with `Dispatching` status, and skip the Ingress chain. Fragment reassembly shares the same `process_received_bundle()` path as CLA ingress, so a reassembled bundle passes the same header pass and admission checks, where its destination accepts the security operations over the whole.
 
 Failed bundles generate status reports where requested and permitted.
 
