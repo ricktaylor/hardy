@@ -35,6 +35,9 @@ Results are saved to `interop_results.md`: an RTT table for the Hardy-pings-peer
 
 `run_all.sh` exits 1 if any result is unexpected: a failure not listed in `KNOWN_FAILURES` in [`lib/gate.sh`](lib/gate.sh), a listed failure that now passes, or a peer script that fails before printing its summary. Each entry in `KNOWN_FAILURES` carries its reason; remove it when the failure is fixed. Peers without an image (with `--skip-build` or `--no-peer-build`) or without source (ESA-BP) are reported but do not fail the run.
 
+### In CI
+
+[`.github/workflows/interop.yml`](../../.github/workflows/interop.yml) runs the suite nightly and on manual dispatch. It builds the peer images with a registry cache on `ghcr.io/ricktaylor/hardy/interop-cache`, runs `run_all.sh --no-peer-build`, and publishes `interop_results.md` to the job summary and, with the peer logs, as the `interop-results` artifact. ESA-BP is not built in CI. On failure the workflow opens an issue labelled `interop`, or comments on the one already open; the next passing run closes it.
 
 ### Individual tests
 
