@@ -4,10 +4,10 @@
 | --- | --- |
 | **Component** | BPA — Bundle data I/O, spool-based streaming |
 | **Scope** | Streaming ingress and egress, spool commit model, sequential-only storage |
-| **Status** | Living doc — partially implemented (streaming parser, CLA segment delivery, unified ingress pipeline with the admission checks + `ValidatingReceiver` payload validation landed; storage / egress pending) |
+| **Status** | Living doc — partially implemented (streaming parser, CLA segment delivery, unified ingress pipeline with the admission checks + `ValidatingReceiver` payload validation, acceptance at ingress, streamed forwarding and delivery landed; streaming storage and the egress cryptographic stages pending) |
 | **Related** | `queue_architecture.md`, `storage_subsystem_design.md`, Editor (`bpv7/src/editor.rs`) |
 
-## Implementation status (2026-09-03)
+## Implementation status (2026-12-08)
 
 This is a living document: the sections below mix shipped behaviour with design targets.
 
@@ -25,16 +25,18 @@ This is a living document: the sections below mix shipped behaviour with design 
 - Decoded per-hop blocks — the parse's `PerHopFields`, recorded at ingress in `BundleMetadata` (§2.3's open choice is resolved; the filter redesign partitions them as the **wire cache** group). The rich `bpa::Bpv7Bundle` view is replaced by structural `hardy_bpv7::Bundle` + metadata.
 - `RewrittenBundle` and the `Checked` / `Rewritten` / `Parsed` taxonomy removed from `bpv7`.
 - Streamed egress without cryptographic stages (§6.3) — `forward_bundle` opens the stored bundle with `Store::load`, the streaming read seam, and holds it only until the bytes held reach the payload's data (`dispatcher::output::pull_headers`): every header the output stages edit or read is then resident. One editor over those bytes serves the attempt — the Egress Rewriters and the per-hop writes — and rebuilds once, and the rebuild reaches `Cla::forward` as segments (`rebuilt_headers::RebuiltHeaders` over the `dispatcher::output::LoadedBundle` stream): the rebuilt header region, then the stored payload block as it stands, the resident part and the rest of the load stream. The rebuild is `Editor::rebuild`'s chunk plan, with no block index built, and `total_len` is the rebuilt header region's length plus the stored bundle's length from its payload block on. Nothing on the egress path parses or flattens the whole bundle.
+- Streamed delivery (§6.6) — `deliver_bundle` holds the stored bundle until its headers and any declared Deliver peek are resident; one editor serves the Deliver Rewriters and the Deliver Verifiers; a raw service receives the rebuilt header region, or the stored bundle when nothing edited, with the payload streaming on from the load, and an Application receives the payload's data as it streams. Delivery does no keyed work.
+- Lanes — a CLA or a service declares `lanes::Lanes` (`Serial`, `Limited(n)` or `Unlimited`): a peer keeps up to its egress lanes of forwards in flight, shared by its policy queues and bounded by `egress-lane-cap`, and a service up to its delivery lanes of deliveries, bounded by `delivery-lane-cap`. Both claim a queued bundle before loading it.
 
 **Interim (works, not yet the target shape)**
 
 - The spool's destination is still RAM: `Store::save` accumulates its segment stream (bounded by `max_bundle_size`) and commits via `BundleStorage::save(Bytes)` on the final segment. The seam now lives *inside the store wrapper*, behind the target signature — one `Receiver<Segment>` in, storage name out — so the storage-spool tranche swaps `Store::save`'s body (and the backend trait) for the streamed write (§3) without touching pipeline code: every stage upstream already sees a plain `Receiver<Segment>`, and a bundle whose validation fails already fails the drain before its `Final`, so it is never committed (the abort half of the contract).
 - The drain follows the admission decisions: reception drains its decorated stream through one `Store::save` call only once the chain and the route lookup have settled, and a rejected arrival spools nothing (§5.7's ordering, landed); a Classifier-set storage QoS that the spool must honour is a policy-tranche target. What remains interim is only the spool's RAM destination above.
-- The load's source is RAM too: `Store::load` loads the whole buffer through `BundleStorage::load` and yields it as one `Final`, so the resident bytes are the whole stored bundle and an Egress Rewriter reads the payload. The per-attempt header rewrite already pulls only through the header region, so the storage-spool tranche swaps `Store::load`'s body without touching pipeline code.
+- The load's source is RAM too: `Store::load` loads the whole buffer through `BundleStorage::load` and yields it as one `Final`, so the resident bytes are the whole stored bundle and an Egress Rewriter reads the payload. Forwarding and delivery already pull only through the header region and any declared Deliver peek, so the storage-spool tranche swaps `Store::load`'s body without touching pipeline code.
 
 **Pending**
 
-- Streaming storage (§3 — `BundleStorage` still exposes `save(Bytes)` / `load -> Result<Option<Bytes>>`; swapping `Store::save`'s RAM accumulator for the backend's streamed `store()`, and `Store::load`'s whole-buffer body for the backend's streamed load, are the remaining prerequisites for the payload-never-in-RAM property §2.5), the egress cryptographic stages (§6.1.1), delivery's streamed output, the §10 phases.
+- Streaming storage (§3 — `BundleStorage` still exposes `save(Bytes)` / `load -> Result<Option<Bytes>>`; swapping `Store::save`'s RAM accumulator for the backend's streamed `store()`, and `Store::load`'s whole-buffer body for the backend's streamed load, are the remaining prerequisites for the payload-never-in-RAM property §2.5), the egress cryptographic stages (§6.1.1), the §10 phases.
 
 Where a section below still describes the pre-implementation shape, the API names in this block are authoritative.
 
@@ -117,6 +119,32 @@ The 1GB memory ceiling (§1.2) is the most concrete demonstration of the archite
 | 6 | CLA forward | Chunks via channel, no contiguous buffer | Bounded |
 
 **Peak memory for 1GB bundle: kilobytes** (header blocks in the parser's accumulation buffer or cache). The payload spools sequentially from CLA to disk at ingress and from disk to CLA at egress.
+
+### 2.6. Pipeline Stages
+
+```mermaid
+flowchart TD
+    CLA["CLA: Sink::dispatch"] --> HP
+    SVC["Service or Application: send"] -->|source pass| HP
+    RE["Reassembled bundle"] -->|second arrival| HP
+    subgraph Reception
+        HP["Header pass<br/>parse, keyed header check,<br/>per-hop acceptance"] --> AC["Admission checks<br/>built-in checks, Ingress chain,<br/>route lookup, announced roles"]
+        AC --> RW["Ingress rewrite, CLA ingress only<br/>accepted operations and<br/>scheduled removals leave"]
+        RW --> PV["Payload validation<br/>CRC, deferred BIBs,<br/>the destination's decryption"]
+        PV --> SV["Store::save, insert_metadata<br/>one stored generation"]
+    end
+    AC -->|reject or Drop route| DROP["Reported drop<br/>nothing stored"]
+    PV -->|failed verdict| DROP
+    SV --> D["Dispatch"]
+    D -->|forward| FWD["Per-attempt header rewrite<br/>up to the peer's egress lanes"]
+    FWD --> OUT["Cla::forward<br/>rebuilt headers, payload<br/>streamed from the store"]
+    D -->|local delivery| DLV["Delivery<br/>up to the service's delivery lanes"]
+    DLV --> SOUT["Service or Application<br/>payload streamed from the store"]
+    D -->|fragment| RA["Reassembly"]
+    RA -.-> RE
+```
+
+Reception parses and checks the headers, settles the admission decisions and accepts what this node must accept before any payload byte is stored (§5.2–§5.5), then drains the payload through payload validation into one save (§5.7). The bundle is stored once, in its accepted form (§5.6). Forwarding and delivery each load the stored bundle only until its headers are resident, edit them with one editor and stream the payload on from the store (§6.3, §6.6); a CLA or service that declares lanes takes several bundles at once. An origination is checked in the source role and stored as its service built it (§5.3), and a reassembled bundle re-enters reception as a second arrival ([`fixing_fragmentation.md`](fixing_fragmentation.md) item 6).
 
 ## 3. BundleStorage Trait
 
@@ -438,6 +466,14 @@ With a registered payload peek (`filter_subsystem_design.md`: P > 0), the hook r
 
 The node's BPSec roles (RFC 9172 §1.4) are settled at ingress: it is the **verifier** of every plaintext BIB it holds a key for and of the operations an Ingress Classifier names it the verifier of, and the **acceptor** of the per-hop blocks' operations, of the operations a Classifier names it the acceptor of, and, at the bundle's destination, of every operation (`MetadataDelta::roles`, per block and per service); where it adds security of its own, it is a security **source** on egress. A bundle is stored as received but for that acceptance and the scheduled removals (§5.6): a BCB-protected payload spools as ciphertext everywhere but at its destination, or where a Classifier names this node the acceptor of its confidentiality.
 
+| Stage | BPSec work |
+| --- | --- |
+| Header pass | Verifies every BIB over a header block it can read; accepts the per-hop blocks' operations |
+| Admission checks | Fills the verifier and acceptor roles the Ingress Classifiers name, and at the destination accepts every operation; begins the payload's decrypt and verify stages where this node accepts the payload |
+| Ingress rewrite | Removes the accepted operations and the scheduled removals before the bundle is first stored |
+| Payload validation | Verifies the deferred payload BIBs as the payload streams; where this node accepts the payload, decrypts it and checks its BIBs over the plaintext |
+| Per-attempt header rewrite, delivery | None: both read the stored, accepted form and hold no key. Outbound BPSec, as a security source (§6.1.1), and a gateway's per-attempt acceptance (Phase D) are pending |
+
 - **Ingress and originate — verifier, and the per-hop blocks' acceptor.** The node decrypts, in memory, the BCB-protected extension blocks it needs to process the bundle. These sit in the resident header region and are handled in the admission checks by the KeyProvider-driven machinery (§5.2.1). It is the acceptor of every operation on a Previous Node or Bundle Age block, which it must replace (RFC 9171 §5.4), and on a Hop Count it can read and check: CLA ingress writes each in plaintext without those operations before the bundle is first stored, so a local Service reads the Previous Node (RFC 9171 §4.4.1) and the forwarder's per-hop writes meet no protection. A Hop Count under a BIB it holds no key for is not its to accept, nor one with an operation in a security context it does not support, nor one whose acceptance takes BCB operations it does not accept with it (RFC 9172 §3.9): those on an encrypted BIB it cannot read, or on one that also covers another block, unless it accepts every block that BIB covers. A block an Ingress Classifier names this node the acceptor of (`MetadataDelta::roles`) is accepted the same way in the admission checks, service by service, after the chain and the route, in one pass over every block the chain announced (`bundle::arrival::fate::check_announced`): its BCB operation where confidentiality is accepted, with the BCB operations coupled to it (RFC 9172 §3.9), each on a block accepted for confidentiality too or the acceptance fails, and its BIB operation where integrity is accepted, the BIB over a block accepted for confidentiality alone staying in plaintext, checked where the key is held; a block encrypted here cannot be accepted for integrity alone, its BIB being encrypted with it. So is every block an operation targets where the admission checks deliver the bundle here, now or once its service registers, since the destination is the acceptor of every operation (RFC 9172 §1.4); a fragment's wait for reassembly. A block a Classifier names this node the verifier of is checked and left as received: for integrity, it must carry an integrity operation this arrival checked and found good, the header pass's or the drain's for a streaming payload; for confidentiality, its ciphertext is authenticated by decrypting it, the plaintext dropped, in the admission checks for an extension block and in the drain for the payload, whose bytes pass through as received. A verification this node cannot make, for lack of a key, in a security context it does not support, or of the integrity of a block encrypted here, since nothing is decrypted to reach a BIB, is a failed verification meeting the same fate as a failed acceptance, and a block that carries no operation of a service announced for it is discarded, or deletes the bundle where it is the payload or its flags say so ("Missing security operation"). The per-hop blocks are outside the announcements, and the destination's acceptance of every operation outranks any verification announced. One this node cannot accept meets the same fate, the payload deleting the bundle whatever its flags, and a BIB on the primary block is verified and removed, the primary stored as received (RFC 9171 §4.3.1). The payload's operations are its destination's, and a Classifier may announce them too, as a node that is not the destination processes a BCB where its security policy directs it (RFC 9172 §5.1.1); a fragment's are ignored, for acceptance after reassembly. The acceptor of the payload accepts them as the payload streams: the admission checks resolve the keys and begin the stages, a missing key deleting the bundle there (Block unsupported) before anything is stored; the drain's decrypt stage decrypts the payload, its Verify stage checks each BIB over it against the plaintext (RFC 9172 §3.9: the BCB first, the BIB second), or against the data of a payload received in plaintext, and the payload is stored in plaintext, its BCB and BIB removed, its CRC type as received and the CRC computed over the plaintext. The plaintext streams into the save as the decrypt stage produces it, and a tag or BIB that fails at the stream's end fails the drain before its `Final`, so nothing is stored, and deletes the bundle (Failed security operation). A block whose encrypted BIB also covers the payload is accepted with it: its BCB operation goes with the payload's (§3.9), and its BIB operation is checked over its plaintext in the admission checks. An operation in a security context this node does not support is its acceptor's: where this node accepts it, its target is a failed acceptance and its security block one this node cannot process (RFC 9171 §5.6 Step 4, "Unknown security operation"), whose flags decide; elsewhere it travels untouched and unreported. Every other block keeps its ciphertext and its BCB. It treats a Previous Node or Bundle Age block it holds no key for as a failed acceptance: the block is one it cannot process (RFC 9171 §5.6 Step 4, "Block unsupported"), discarded with its operations unless its flags delete the bundle, and a clocked bundle that loses its Bundle Age so, or to a failed operation, is marked for egress to write a fresh one from the clock; an encrypted Hop Count it holds no key for travels unchanged. The decoded per-hop values (`previous_node`, `age`, `hop_count`) are cached in the metadata in plaintext, deliberately: they are low-sensitivity, and the node needs them to forward the bundle (expiry, the hop limit). A relay's drain carries only the `ValidatingReceiver`'s checks into the spool, its payload as received.
 - **Egress and deliver — acceptor.** Where this node is the security acceptor of a block it did not accept at ingress, as a security gateway whose policy decides per attempt, the forward or delivery attempt decrypts it as a streamed cryptographic stage (§6.1) and removes the BCB from the outgoing header region, per attempt. At the bundle's destination there is none left: ingress accepted every operation, the payload's included.
 - **Egress — source.** Where this node adds a BIB or BCB by policy, it stores the bundle as received — plaintext included — and applies the operation in outbound BPSec, per attempt (§6.1.1). The service begins at the source, and the source's own storage is inside its trust boundary: BPSec protects data travelling over the DTN, not the computing resources of the nodes at its ends (RFC 9172 §1). Storage outside the node's trust boundary (an object store or database on another host, removable media) needs encryption at rest for every bundle — plaintext ones this node merely forwards included — which is a property of the storage backend, not a BPSec role.
@@ -650,6 +686,10 @@ This means:
 
 If CLA transmission fails, `Cla::write()` returns `Err`; the BPA cancels the producer task feeding its `Receiver`. The original bundle data is still on disk. The bundle stays in its queue for retry. The next attempt re-applies the egress edits and cryptographic stages from scratch over a fresh channel.
 
+### 6.6. Delivery: Storage to Service
+
+Delivery follows the forward path's shape (§6.3). It claims the bundle, opens it with `Store::load` and holds it until its header region and any declared Deliver peek are resident (`dispatcher::output::pull_headers`). One editor over the record's block index serves the Deliver Rewriters, and the Deliver Verifiers read that editor as the Rewriters left it. A raw service receives the rebuilt header region, or the stored bundle when nothing edited, with the payload streaming on from the load; an Application receives its payload's data as it streams (`dispatcher::output::PayloadReceiver`), and the load is never read past the data's end. Delivery makes no per-hop writes and does no keyed work: the destination accepted every operation at ingress (§5.5), so the stored payload is plaintext, and a record still under a BCB is dropped as Block unsupported. A service that declares lanes (`lanes::Lanes`) takes up to that many deliveries at once, bounded by the `delivery-lane-cap` setting; a serial one takes them in queue order.
+
 ## 7. Bundle Struct Reference
 
 ### 7.1. Bundle and BundleMetadata
@@ -857,7 +897,7 @@ RAII falls out naturally from `closeable::Sender<Segment>` (§3.2): an uncommitt
 
 For bundle data and metadata themselves, RAII does not apply: both live in storage backends, the pipeline passes keys (not handles), and `Drop` is synchronous while storage operations are async. An orphaned bundle is bounded by its lifetime field; the reaper expires it, recovery reconciles it.
 
-Typestate within processing blocks (ensuring a bundle passes through required gates before enqueue) is valid in the durable queue model but deferred — each processing block is compact and the machinery cost exceeds the safety benefit at the current codebase size.
+Typestate within processing blocks (ensuring a bundle passes through required stages before enqueue) is valid in the durable queue model but deferred — each processing block is compact and the machinery cost exceeds the safety benefit at the current codebase size.
 
 ## 12. What This Does Not Change
 

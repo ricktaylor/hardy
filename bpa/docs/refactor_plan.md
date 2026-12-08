@@ -43,14 +43,14 @@ Both originate receptions stream: `ApplicationSink::send_streamed` builds around
 
 ### Egress (#759, `refactor/egress-streaming`)
 
-The leg's planned work is on the branch, where the forward attempt streams. It opens the stored bundle with `Store::load` and holds it only until its headers are resident. One editor, over the record's block index and the resident bytes, serves the attempt: the scheduled removals, the Egress Rewriters and the per-hop writes with the legacy re-encode all edit through it, and the one rebuild's chunks reach `Cla::forward` as segments, the payload streaming on from the store untouched. Nothing on the path parses or flattens the bundle: the record's index is the parse ingress verified, and the per-hop writes act on its keyed coverage stamps.
+The leg's planned work is on the branch, where the forward attempt streams. It opens the stored bundle with `Store::load` and holds it only until its headers are resident. One editor, over the record's block index and the resident bytes, serves the attempt: the Egress Rewriters and the per-hop writes with the legacy re-encode both edit through it, and the one rebuild's chunks reach `Cla::forward` as segments, the payload streaming on from the store untouched. Nothing on the path parses or flattens the bundle: the record's index is the parse ingress verified, and the per-hop writes act on its keyed coverage stamps.
 
 | Status | Task |
 |---|---|
 | ✅ | `Peer::forward` composes its own assignment record: the forward path no longer re-derives the peer identity from the channel's target status (on the branch) |
 | ✅ | An originated bundle leaves with its built Hop Count: origination is not a hop, so the next node makes the first increment (on the branch) |
 | ✅ | `Store::load`, the per-attempt header rewrite's source, at its target signature (a pulled `Receiver<Segment>`): its interim body loads the whole bundle as one segment until the storage leg swaps in the backends' streamed load (on the branch) |
-| ✅ | The scheduled removals, the Egress Rewriters and the per-hop writes (with the legacy re-encode) run on one editor over the resident bytes, and the rebuild's chunks travel as segments, the payload passing through from the streamed load untouched (on the branch) |
+| ✅ | The Egress Rewriters and the per-hop writes (with the legacy re-encode) run on one editor over the resident bytes, and the rebuild's chunks travel as segments, the payload passing through from the streamed load untouched (on the branch) |
 | ✅ | A cancelled transfer re-enters dispatch at once: `offer_to_cla` answers `cla::Error::StreamCancelled` with `OfferOutcome::Redispatch`, and `resolve_offer`'s one Redispatch arm re-claims the bundle and dispatches the record it holds, which both producers hand in still indexing the stored bytes; `transfer_outcome`'s `Failed` arm shares it. Every other `Cla::forward` error parks in `Waiting` (on the branch) |
 | ✅ | One editor per attempt: the Rewriters edit through scoped `ExtensionEditor` handles on it, each reading a snapshot of its predecessors' edits that is re-taken only after a link that edited, and the per-hop writes run on the same editor, so nothing is handed off or materialised between stages (on the branch) |
 
