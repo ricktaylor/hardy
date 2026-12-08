@@ -474,10 +474,10 @@ The implementation and verification status of each requirement is recorded in th
 | **2.1.9** | A decrypted payload shall not be exposed to any bundle filter |
 | **2.1.10** | Key material shall not appear in logs, error messages or diagnostic output, and shall not remain in memory after use |
 | **2.1.11** | The Bundle Protocol Agent shall add BIBs and BCBs, according to a configured security policy, to the bundles it originates and forwards, acting as security source; and shall act as a security acceptor at a waypoint when its policy names it one |
-| **2.1.12** | A bundle at its destination that cannot yet be decrypted for want of a key shall be delivered once the key becomes available, rather than dropped |
+| **2.1.12** | *Withdrawn in 1.3.* Key material is supplied by the integrator (LLR 2.1.6), so nothing waits for a key to arrive: the destination accepts every security operation on reception (RFC 9172 section 1.4), and a bundle whose payload it holds no key to decrypt is deleted, reported as Block unsupported |
 | **2.1.13** | The memory used to encrypt or decrypt a payload shall be bounded independently of the payload's size, and decrypted output shall not be delivered as complete until its authenticity has been verified |
 | **2.1.14** | Status reports for bundles discarded by security processing shall carry the BPSec reason codes defined in section 11.2 of RFC 9172 rather than a generic reason |
-| **2.1.15** | The security policy shall be configurable for the handling of security operation failures and for requiring protection on specified blocks, as described in section 5.1 of RFC 9172 |
+| **2.1.15** | The security policy that section 5.1 of RFC 9172 refers to shall be set by Ingress Classifier filters (LLR 1.3.3), which name, per block and per security service, whether this node is a security verifier or a security acceptor of the block's operations; a block for which a Classifier names a role shall be required to carry an operation of that service. A failed or missing security operation shall be handled by a fixed rule, not a configurable one: the target is discarded, and the bundle is deleted where the target's block processing control flags require it or the target is the payload or the primary block |
 | **2.1.16** | The implementation shall support the BPSec COSE security contexts once their IETF specification is stable |
 
 ## RFC 9173 Security Contexts (2.2)
@@ -561,6 +561,7 @@ The implementation and verification status of each requirement is recorded in th
 | **6.1.19** | Static routes read from a configuration file shall be reloaded when the file changes, without a restart |
 | **6.1.20** | A static routes file that fails to parse on reload shall leave the existing static routes in force and log the error |
 | **6.1.21** | The implementation shall support multiple routing tables, with the table used for each bundle chosen per bundle, and a lookup that misses in the chosen table shall wait rather than fall through to another table |
+| **6.1.22** | When a routing agent unregisters, or its gRPC session ends, every route it installed shall be withdrawn, and bundles waiting on those routes shall be routed again, waiting where no other route matches (LLR 6.1.17) |
 
 ## Local Disk Storage (7.1)
 
@@ -838,14 +839,15 @@ This annex lists every requirement that differs from the version 1.2 baseline. I
 | 1.3.1–1.3.7 | New section: bundle filters. |
 | 2.1, 2.2 headings | No longer marked optional. |
 | 2.1.3 | Restated as a constraint on adding BPSec blocks to a fragment (RFC 9172 section 5.2), not a parser check. |
-| 2.1.4–2.1.16 | New: signing, encryption, integrator-supplied keys, keyless forwarding, verification on reception, payload confidentiality from filters, key hygiene, and further BPSec features. |
+| 2.1.4–2.1.11, 2.1.13–2.1.16 | New: signing, encryption, integrator-supplied keys, keyless forwarding, verification on reception, payload confidentiality from filters, key hygiene, and further BPSec features. |
+| 2.1.12 | Withdrawn within this revision: nothing waits for a decryption key, so a bundle its destination cannot decrypt is deleted on reception. |
 | 2.2.1–2.2.7 | "May validate" becomes "shall create and validate". |
 | 2.2.8 | New: RFC 9173 erratum 9192 primary-block IPPT. |
 | 3.1.3 | Withdrawn: connection reuse is a means of meeting REQ-13, not a requirement. |
 | 3.1.11, 3.1.12 | New: Node ID authentication, retransmittable refusal. |
 | 4.5.1–4.5.3 | New section: Bundle-in-Bundle Encapsulation. |
 | 5.6.1–5.6.3 | New section: BTP-U. |
-| 6.1.11–6.1.21 | New: 'dtn' EID patterns, CLA peer reporting, transfer outcomes, acceptance reporting, adjacencies on demand, unresolved transfers, default-to-wait, routing agent API, static route reload, multiple routing tables. |
+| 6.1.11–6.1.22 | New: 'dtn' EID patterns, CLA peer reporting, transfer outcomes, acceptance reporting, adjacencies on demand, unresolved transfers, default-to-wait, routing agent API, static route reload, multiple routing tables, route withdrawal when a routing agent leaves. |
 | 7.1.2, 7.1.3, 9.1.2, 9.1.3 | Withdrawn: capacity and discard move to the Bundle Protocol Agent (7.3.6, 7.3.7). |
 | 7.3.1–7.3.10 | New section: storage and recovery. |
 | 13.1.1–13.1.6 | New section: egress scheduling. |

@@ -15,11 +15,11 @@ This report maps every requirement from [requirements.md](requirements.md) to im
   * 10 Done
   * 9 Partial
   * 1 Not started
-* 168 LLRs
+* 169 LLRs
   * 126 Done
-  * 2 Implemented, not yet traced to a test
-  * 6 Withdrawn
-  * 34 Not implemented
+  * 3 Implemented, not yet traced to a test
+  * 7 Withdrawn
+  * 33 Not implemented
 * Gaps and implementation status detailed in [§4](#4-gaps)
 
 ## 2. Requirements Traceability Matrix
@@ -251,10 +251,10 @@ Implementing crates: `bpv7`, `bpa`, `bpa-server`. [bpv7 coverage report](../bpv7
 | **2.1.9** | Decrypted payload never exposed to filters | Done | `bpa/tests/filter_dispositions.rs::an_encrypted_payload_has_no_peek` |
 | **2.1.10** | Key material kept out of logs and diagnostics, not retained after use | Not Tested | `SecretBytes` self-redacts and zeroizes (`bpv7/src/bpsec/key.rs`); no test asserts its `Debug` output |
 | **2.1.11** | BPA as security source and waypoint acceptor by policy | Not implemented | — |
-| **2.1.12** | Delivery once a missing decryption key arrives | Not implemented | — |
+| **2.1.12** | Delivery once a missing decryption key arrives | Withdrawn |
 | **2.1.13** | Bounded memory for payload encryption and decryption; authenticated before delivery | Not implemented | — |
 | **2.1.14** | RFC 9172 security reason codes in status reports | Not implemented | — |
-| **2.1.15** | Configurable security failure and protection-required policy | Not implemented | — |
+| **2.1.15** | Security roles set by Ingress Classifiers; fixed handling of failed and missing operations | Not implemented | — |
 | **2.1.16** | BPSec COSE security contexts | Not implemented | — |
 
 ### RFC 9173 Security Contexts (2.2)
@@ -352,6 +352,7 @@ Implementing crates: `bpa`, `bpa-server`. [bpa coverage report](../bpa/docs/test
 | **6.1.19** | Static routes reloaded on file change | Done | `bpa-server/tests/test_static_routes.sh` TEST 2, TEST 6 |
 | **6.1.20** | Malformed routes file keeps existing routes | Done | `bpa-server/src/static_routes/agent.rs::a_reload_that_fails_to_parse_keeps_the_routes`; `bpa-server/tests/test_static_routes.sh` TEST 4 |
 | **6.1.21** | Multiple routing tables | Not implemented | — |
+| **6.1.22** | Routes withdrawn when a routing agent leaves | Not Tested | Implemented in `src/routing/rib.rs` (`unregister_agent` removes the agent's routes and re-polls affected queues); no test asserts the withdrawal |
 
 ### Local Disk Storage (7.1)
 
@@ -513,14 +514,14 @@ Verified by: the CI `no-std` job in `.github/workflows/rust.yml`
 | **1.1** BPv7 Bundle Processing | 5 | 5 | 0 | 0 | 0 |
 | **1.2** Bundle Pipeline | 10 | 6 | 1 | 0 | 3 |
 | **1.3** Bundle Filters | 7 | 5 | 0 | 0 | 2 |
-| **2.1** BPSec | 16 | 9 | 1 | 0 | 6 |
+| **2.1** BPSec | 16 | 9 | 1 | 1 | 5 |
 | **2.2** RFC 9173 Security Contexts | 8 | 7 | 0 | 0 | 1 |
 | **3.1** TCPCLv4 | 12 | 9 | 0 | 1 | 2 |
 | **4.5** Bundle-in-Bundle Encapsulation | 3 | 1 | 0 | 0 | 2 |
 | **5.6** BTP-U | 3 | 2 | 0 | 0 | 1 |
 | **6.1** EID Patterns | 3 | 3 | 0 | 0 | 0 |
 | **6.1** CLA APIs | 7 | 4 | 0 | 0 | 3 |
-| **6.1** Routing | 11 | 9 | 0 | 0 | 2 |
+| **6.1** Routing | 12 | 10 | 1 | 0 | 1 |
 | **7.1** Local Disk Storage | 3 | 1 | 0 | 2 | 0 |
 | **7.2** SQLite Storage | 2 | 2 | 0 | 0 | 0 |
 | **7.3** Storage and Recovery | 10 | 6 | 0 | 0 | 4 |
@@ -533,7 +534,7 @@ Verified by: the CI `no-std` job in `.github/workflows/rust.yml`
 | **21.2** Documentation | 3 | 3 | 0 | 0 | 0 |
 | **21.3** Issue Reporting and Tracking | 2 | 2 | 0 | 0 | 0 |
 | **22.1** Embedded Platforms | 4 | 2 | 0 | 0 | 2 |
-| **Total** | **168** | **125** | **2** | **6** | **35** |
+| **Total** | **169** | **126** | **3** | **7** | **33** |
 
 ## 4. Gaps
 
@@ -543,6 +544,7 @@ Verified by: the CI `no-std` job in `.github/workflows/rust.yml`
 | :--- | :--- |
 | 1.2.4 | Forwarding and delivery status reports have no test asserting the report content. |
 | 2.1.10 | No test asserts that `SecretBytes` redacts its `Debug` output. |
+| 6.1.22 | No test asserts that a routing agent's routes are withdrawn when it unregisters or its gRPC session ends. |
 
 ### 4.2. Not Implemented
 
@@ -569,4 +571,4 @@ Verified by: the CI `no-std` job in `.github/workflows/rust.yml`
 
 ## 5. Conclusion
 
-Core protocol compliance for RFC 9171 and RFC 9174 is satisfied; RFC 9172/9173 compliance (REQ-2) is Partial, because the BPA does not yet act as a BPSec security source at egress (LLR 2.1.11) and several RFC 9172 policy features are not implemented. REQ-5 (experimental convergence layers) is Partial: the BTP-U protocol engine is complete and traced to its draft, but there is no BTP-U convergence layer adaptor yet, and QUIC is not started. REQ-6 is Partial because contact bandwidth is recorded but not applied to forwarding. REQ-23 (framework APIs) is Partial: the extension points are public, versioned and published, but code examples and a developer guide are still to come. Of 168 LLRs, 125 are Done, 2 are implemented but not yet traced to a test, 6 are withdrawn, and 35 are not implemented. REQ-20 (interoperability) is Partial: 7 of the 8 listed implementations are verified, and Unibo-BP has no interop harness yet.
+Core protocol compliance for RFC 9171 and RFC 9174 is satisfied; RFC 9172/9173 compliance (REQ-2) is Partial, because the BPA does not yet act as a BPSec security source at egress (LLR 2.1.11) and several RFC 9172 policy features are not implemented. REQ-5 (experimental convergence layers) is Partial: the BTP-U protocol engine is complete and traced to its draft, but there is no BTP-U convergence layer adaptor yet, and QUIC is not started. REQ-6 is Partial because contact bandwidth is recorded but not applied to forwarding. REQ-23 (framework APIs) is Partial: the extension points are public, versioned and published, but code examples and a developer guide are still to come. Of 169 LLRs, 126 are Done, 3 are implemented but not yet traced to a test, 7 are withdrawn, and 33 are not implemented. REQ-20 (interoperability) is Partial: 7 of the 8 listed implementations are verified, and Unibo-BP has no interop harness yet.
