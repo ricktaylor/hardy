@@ -1,0 +1,98 @@
+#!/bin/bash
+# Unibo-BP interop test entrypoint
+#
+# Starts a Unibo-BP node with a TCPCLv4 induct, a contact and a static route
+# to the remote node, and the echo service on ipn:NODE_ID.7, then follows the
+# node log.
+#
+# Environment variables:
+#   NODE_ID       - Node number for IPN EID (default: 2)
+#   TCPCL_PORT    - TCPCL induct port; accepts v3 and v4 (default: 4556)
+#   REMOTE_NODE   - Remote node number (default: 1)
+#   REMOTE_HOST   - Hostname/IP of the remote node; with REMOTE_PORT, adds a
+#                   TCPCLv4 outduct to it (optional)
+#   REMOTE_PORT   - TCPCLv4 port of the remote node (optional)
+#   UNIBO_BP      - Node directory (set by the image)
+
+set -e
+
+NODE_ID=${NODE_ID:-2}
+TCPCL_PORT=${TCPCL_PORT:-4556}
+REMOTE_NODE=${REMOTE_NODE:-1}
+REMOTE_HOST=${REMOTE_HOST:-}
+REMOTE_PORT=${REMOTE_PORT:-}
+
+echo "Unibo-BP Interop Testing"
+echo "  Node ID:     $NODE_ID (ipn:$NODE_ID.0)"
+echo "  Echo:        ipn:$NODE_ID.7"
+echo "  TCPCL:       induct on port $TCPCL_PORT"
+echo "  Route:       ipn:$REMOTE_NODE.0 via ipn:$REMOTE_NODE.0 (static, contact open 24h)"
+if [ -n "$REMOTE_HOST" ] && [ -n "$REMOTE_PORT" ]; then
+    echo "  Outduct:     $REMOTE_HOST:$REMOTE_PORT (TCPCLv4)"
+fi
+echo ""
+
+# retry COMMAND...
+# Runs COMMAND until it succeeds, for up to 15s. Each process that a step
+# starts with --daemon registers with the node asynchronously, so the next
+# admin command can briefly fail.
+retry() {
+    local i
+    for (( i = 0; i < 30; i++ )); do
+        if "$@"; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    echo "FAILED: $*" >&2
+    return 1
+}
+
+mkdir -p "$UNIBO_BP"
+cd "$UNIBO_BP"
+
+# The node keeps its working files relative to its working directory, which
+# must therefore be $UNIBO_BP, where the clients look for it.
+unibo-bp start \
+    --set-storage-size 16000000 \
+    --ipn-admin "ipn:$NODE_ID.0" \
+    --dtn-admin "dtn://node$NODE_ID.dtn/" \
+    --daemon
+retry unibo-bp-admin whoami --scheme ipn >/dev/null
+
+unibo-bp-tcpcl --daemon
+retry unibo-bp-admin tcpcl induct add --port "$TCPCL_PORT"
+
+# A neighbour's forwarder sends only while a contact from this node to it is
+# open (cla/src/cla/Peer.cpp sets its transmit rate from the contact, and 0
+# otherwise), so the plan holds one contact to the remote node for the day.
+# The rate, in bytes per second, is high enough not to pace the pings.
+retry unibo-bp-admin region home --register-node "ipn:$NODE_ID.0"
+retry unibo-bp-admin region home --register-node "ipn:$REMOTE_NODE.0"
+retry unibo-bp-admin contact add \
+    --start-time +0 \
+    --end-time +86400 \
+    --sender "ipn:$NODE_ID.0" \
+    --receiver "ipn:$REMOTE_NODE.0" \
+    --xmit-rate 100000000
+
+# A static rule picks the remote node as the next hop without CGR, which would
+# also need ranges. The forwarder for the gateway uses whichever TCPCL session
+# reaches it: the outduct below, or a session the remote node opened to the
+# induct.
+retry unibo-bp-admin routing static add \
+    --destination "ipn:$REMOTE_NODE.0" \
+    --gateway "ipn:$REMOTE_NODE.0"
+
+if [ -n "$REMOTE_HOST" ] && [ -n "$REMOTE_PORT" ]; then
+    retry unibo-bp-admin tcpcl outduct add \
+        --peer "ipn:$REMOTE_NODE.0" \
+        --hostname "$REMOTE_HOST" \
+        --port "$REMOTE_PORT" \
+        --tcpcl-version 4
+fi
+
+unibo-bp-echo --scheme ipn --daemon
+
+echo "Unibo-BP ready"
+exec tail -n +1 -F "$UNIBO_BP/unibo-bp.log"
