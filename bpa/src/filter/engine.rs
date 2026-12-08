@@ -9,16 +9,17 @@
 //! The output hooks' Rewriters edit through handles on the attempt's one
 //! editor; see the [filter module docs](super#reading-the-bundle).
 //!
-//! Every input runner hands its verdict back to the door that holds the
-//! arrival, and every output runner edits the door's editor, so a claimed
-//! bundle's status is always resolved by the site that claimed it: no
-//! re-fetch, no restore path. No chain has an error path. The input runners
-//! decode nothing themselves, running on the door's own header decode. The
-//! output chains decode only the BCB operation sets the record's block
-//! index locates; those bytes were validated at ingress, so a failure to
-//! decode them is a BPA bug or storage corruption, processing beyond it is
-//! undefined, and the engine panics, which aborts the process — the
-//! fail-fast rule, by analogy with a storage fault.
+//! Every input runner hands its verdict back to the reception that holds
+//! the arrival, and every output runner edits the per-attempt header
+//! rewrite's editor, so a claimed bundle's status is always resolved by the
+//! site that claimed it: no re-fetch, no restore path. No chain has an error
+//! path. The input runners decode nothing themselves, running on
+//! reception's own header decode. The output chains decode only the BCB
+//! operation sets the record's block index locates; those bytes were
+//! validated at ingress, so a failure to decode them is a BPA bug or storage
+//! corruption, processing beyond it is undefined, and the engine panics,
+//! which aborts the process — the fail-fast rule, by analogy with a storage
+//! fault.
 
 use core::{fmt::Debug, mem::take, ops::ControlFlow};
 
@@ -119,20 +120,20 @@ fn decode_bcbs<'r>(
 }
 
 impl FilterChains {
-    /// Runs the Ingress chain (Verifiers, then Classifiers) on the gate's
-    /// header pass: its parse, whose `data` is the resident prefix (the
-    /// headers and whatever of the payload has arrived, at least the peek
-    /// the gate holds) and whose plaintext cache the pass filled, the key
-    /// source it derived, and the arrival's `metadata`, which the
-    /// Classifiers write. A filter reading a payload not all resident gets
+    /// Runs the Ingress chain (Verifiers, then Classifiers) on reception's
+    /// header pass: its parse, whose `data` is the resident prefix
+    /// (the headers and whatever of the payload has arrived, at least the
+    /// peek the admission checks hold) and whose plaintext cache the pass
+    /// filled, the key source it derived, and the arrival's `metadata`, which
+    /// the Classifiers write. A filter reading a payload not all resident gets
     /// the reader's `NotResident`. The chain's reader is seeded from the
     /// parse's cache, so a block the header pass decrypted is not decrypted
     /// again, and a passing chain hands back to it what its filters
     /// decrypted. The security roles its Classifiers announce this node takes
     /// on the blocks
     /// ([`MetadataDelta::roles`](super::slots::MetadataDelta::roles)) collect
-    /// in `roles`, a union across the chain, for the gate. Breaks with a
-    /// filter's drop, carrying the reason a report would, if any.
+    /// in `roles`, a union across the chain, for the admission checks. Breaks
+    /// with a filter's drop, carrying the reason a report would, if any.
     pub(crate) fn run_ingress(
         &self,
         parsed: &mut Parsed,
@@ -156,18 +157,18 @@ impl FilterChains {
         )
     }
 
-    /// Whether the Ingress chain has any registered links. The streaming gate
-    /// checks this to skip the pre-drain header re-decode and clone entirely
-    /// when nothing would run.
+    /// Whether the Ingress chain has any registered links. The admission
+    /// checks consult this to skip the pre-drain header re-decode and clone
+    /// entirely when nothing would run.
     pub(crate) fn has_ingress(&self) -> bool {
         !self.ingress.verifiers.is_empty() || !self.ingress.classifiers.is_empty()
     }
 
     /// Runs the Originate chain (Verifiers, then Classifiers) on the
     /// resident buffer `head` and its already-decoded BCB OperationSets —
-    /// the resident prefix at the originate door's admission stage, with
+    /// the resident prefix in the originate admission checks, with
     /// the declared peek held, exactly as [`run_ingress`](Self::run_ingress)
-    /// at the CLA gate — with the record's `metadata`, which the
+    /// in the CLA admission checks — with the record's `metadata`, which the
     /// Classifiers write. Breaks with a filter's drop, carrying the reason a
     /// report would, if any.
     pub(crate) fn run_originate(
@@ -198,14 +199,15 @@ impl FilterChains {
     }
 
     /// Whether the Originate chain has any registered links, for the
-    /// originate door's short-circuit — the twin of
+    /// originate reception's short-circuit — the twin of
     /// [`has_ingress`](Self::has_ingress).
     pub(crate) fn has_originate(&self) -> bool {
         !self.originate.verifiers.is_empty() || !self.originate.classifiers.is_empty()
     }
 
     /// Runs the Egress Rewriters on the attempt's editor, before the
-    /// per-hop writes, which the output door applies to the same editor.
+    /// per-hop writes, which the per-attempt header rewrite applies to the
+    /// same editor.
     /// Nothing at Egress drops a bundle.
     pub fn rewrite_egress(
         &self,
@@ -293,7 +295,7 @@ impl FilterChains {
     }
 
     /// Runs the Verifier-then-Classifier pass over a resident buffer whose BCB
-    /// OperationSets are already decoded, from the input door's one header
+    /// OperationSets are already decoded, from reception's one header
     /// decode.
     ///
     /// `buf` is the resident prefix, and a payload not all resident reads as
@@ -427,7 +429,7 @@ mod tests {
         },
     };
 
-    // An arrival as the ingress gate holds one: the parse, and the
+    // An arrival as the admission checks hold one: the parse, and the
     // metadata the chain writes.
     fn test_arrival() -> (Parsed, BundleMetadata) {
         let (_, data) = Builder::new("ipn:1.1".parse().unwrap(), "ipn:99.1".parse().unwrap())
@@ -521,10 +523,10 @@ mod tests {
     }
 
     // The roles the Ingress chain's Classifiers announce accumulate as a
-    // union for the gate: a later link adds to an earlier one's, and on one
-    // operation the acceptor's role outranks the verifier's.
+    // union for the admission checks: a later link adds to an earlier one's,
+    // and on one operation the acceptor's role outranks the verifier's.
     #[test]
-    fn announced_roles_accumulate_for_the_gate() {
+    fn announced_roles_accumulate_for_admission() {
         let mut pack = FilterPack::new("test");
         pack.ingress_classifier(
             "two",

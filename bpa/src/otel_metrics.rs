@@ -44,7 +44,7 @@ pub fn init() {
     metrics::describe_counter!(
         "bpa.bundle.originated.dropped",
         metrics::Unit::Count,
-        "Originations refused before storage with a reason code (invalid raw bundle, admission gates, filter chain, route Drop, or payload verdict), labelled by reason code"
+        "Originations refused before storage with a reason code (invalid raw bundle, admission checks, filter chain, route Drop, or payload verdict), labelled by reason code"
     );
 
     // -- C. Bundle Status Gauges --

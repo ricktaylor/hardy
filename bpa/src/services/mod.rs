@@ -34,7 +34,7 @@ pub enum Error {
     /// The payload exceeds a size limit; `max` is the limit exceeded:
     ///
     /// * the BPA's `max_bundle_size`, against a bundle's declared wire size
-    ///   at either originate door or an ADU send's declared `total_len`,
+    ///   at either originate reception or an ADU send's declared `total_len`,
     ///   before a payload byte is pulled, or against the bytes a drain has
     ///   taken;
     /// * an ADU send's declared `total_len`, when its stream delivers more;
@@ -74,7 +74,7 @@ pub enum Error {
 
     /// The bundle is a fragment. Fragmentation is a forwarding-time action
     /// (RFC 9171 §5.8) — a source never emits fragments — so the raw
-    /// originate door rejects a service-built fragment outright.
+    /// originate reception rejects a service-built fragment outright.
     #[error("Cannot originate a bundle fragment")]
     FragmentedBundle,
 
@@ -96,7 +96,7 @@ pub enum Error {
     StreamCancelled,
 
     /// The bundle was dropped before it was stored — by an Originate filter,
-    /// an origination gate check (an expired lifetime, an exhausted hop
+    /// an originate admission check (an expired lifetime, an exhausted hop
     /// limit, or a failed RFC 9171 validity check), or an explicit Drop
     /// route — with an optional reason code.
     #[error("Bundle dropped{}", DroppedReason(.0))]
@@ -402,7 +402,7 @@ pub trait Service: Send + Sync {
     /// carry empty bytes) completes the delivery.
     ///
     /// The bundle is the one stored: the wire form as it arrived, less the
-    /// removals the ingress gate scheduled, and as any Deliver
+    /// removals the admission checks scheduled, and as any Deliver
     /// [`Rewriter`](crate::filter::Rewriter) left it. Its per-hop blocks —
     /// Previous Node, Hop Count and Bundle Age — are as they arrived: a
     /// delivery is not a hop, so the BPA neither updates nor strips them

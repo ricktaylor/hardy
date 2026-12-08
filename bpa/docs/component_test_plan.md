@@ -106,9 +106,9 @@ The unit testing strategy focuses on isolating complex logic from the async runt
 | **INT-BPA-10** | **Outcome from a CLA that does not own the transfer** | 1–2. As INT-BPA-07, with a second CLA holding its own peer.<br>3. Report an outcome for a bundle id the BPA has never seen, then the transfer's outcome from the second CLA, then `Failed` from the owning CLA. | The unknown-id and non-owner outcomes are ignored without error; the owner's outcome is honoured and the bundle is re-offered to the owner alone. |
 | **INT-BPA-11** | **Expiry mid-transfer** | 1. Forward a short-lifetime, deletion-report-requesting bundle to a CLA that answers `Accepted` and holds the transfer past expiry.<br>2. Report the outcome `Completed`, or `Failed`.<br>3. With a reaper cache of two, hold two never-resolved transfers ahead of a reapable bundle. | The reaper defers the bundle while the CLA owns the transfer, and the outcome resolves it exactly once: `Completed` reports the bundle forwarded (`NoAdditionalInformation`) with no deletion asserted, never `LifetimeExpired`; `Failed` re-enters dispatch, whose expiry checkpoint drops it as `LifetimeExpired`. Deferred transfers never starve the reaper: the reapable bundle is still reaped and reported. |
 
-### Suite G: Streamed Doors
+### Suite G: Streamed Entry Points
 
-*Objective: the streamed service and CLA doors behave as their whole-buffer forms, and a stream that ends early is cancelled or refused (`bpa/tests/pipeline.rs`).*
+*Objective: the streamed service and CLA entry points behave as their whole-buffer forms, and a stream that ends early is cancelled or refused (`bpa/tests/pipeline.rs`).*
 
 | Test ID | Scenario | Procedure | Expected Result |
 | :--- | :--- | :--- | :--- |

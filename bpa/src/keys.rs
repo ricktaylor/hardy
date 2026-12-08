@@ -21,15 +21,16 @@ pub trait KeyProvider: Send + Sync {
     /// Returns the [`KeySource`] to use for this bundle.
     ///
     /// The bundle argument is the structural [`hardy_bpv7::Bundle`]
-    /// (primary block + blocks map), and `data` its resident bytes. At an
-    /// input door `data` may be only a prefix — the header blocks and
+    /// (primary block + blocks map), and `data` its resident bytes. At
+    /// reception `data` may be only a prefix — the header blocks and
     /// whatever of the payload has arrived — so a block's extent can run
-    /// past its end. At the output doors it is a prefix of the stored bundle
-    /// that reaches the payload's data, with any declared Deliver peek, so
-    /// every block the output stages edit or read lies within it. The decoded
-    /// extension fields (`previous_node`, `age`, `hop_count`) are *not*
-    /// available here — keyed BPSec hasn't run yet — so an implementation
-    /// that needs them must decode the relevant extension blocks itself.
+    /// past its end. At the per-attempt header rewrites it is a prefix of the
+    /// stored bundle that reaches the payload's data, with any declared
+    /// Deliver peek, so every block the output stages edit or read lies
+    /// within it. The decoded extension fields (`previous_node`, `age`,
+    /// `hop_count`) are *not* available here — keyed BPSec hasn't run yet —
+    /// so an implementation that needs them must decode the relevant
+    /// extension blocks itself.
     ///
     /// [`KeySource`]: hardy_bpv7::bpsec::key::KeySource
     fn key_source(&self, bundle: &Bundle, data: &[u8]) -> Box<dyn KeySource>;
@@ -38,8 +39,8 @@ pub trait KeyProvider: Send + Sync {
 /// Returns the key source for one pass over `bundle` and its resident
 /// `data`. A bundle without a BCB never consults keys — decrypted reads
 /// exist only for blocks under a BCB, and no stage adds one — so it skips
-/// the provider round-trip. Every door derives its keys here, so the paths
-/// cannot diverge.
+/// the provider round-trip. Every reception and per-attempt header rewrite
+/// derives its keys here, so the paths cannot diverge.
 pub(crate) fn derive_keys(
     bundle: &Bundle,
     data: &[u8],

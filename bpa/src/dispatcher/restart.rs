@@ -17,8 +17,8 @@ impl Dispatcher {
             return;
         };
         // INTERIM BUFFERING: restart re-parses the whole stored bundle. Its
-        // load never fails, and the bundle was bounded at the door it entered
-        // by, so the gather neither caps nor errs.
+        // load never fails, and the bundle was bounded at the reception it
+        // entered by, so the gather neither caps nor errs.
         let mut data = concat_stream(&mut *stream, usize::MAX)
             .await
             .trace_expect("A stored bundle's load ends in its Final");

@@ -813,7 +813,7 @@ fn reception_and_deletion_requested() -> BundleFlags {
     }
 }
 
-// Ingress `Drop(Some(reason))`: disposed of at the pre-drain gate — the
+// Ingress `Drop(Some(reason))`: disposed of in the admission checks — the
 // arrival is never stored — with one combined reception + deletion report
 // carrying the filter's reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1231,7 +1231,7 @@ async fn arrive_peeked(
     found
 }
 
-// Sends `stream`, carrying `data`, through the raw originate door. Returns
+// Sends `stream`, carrying `data`, as a raw originate. Returns
 // what the witness found, once the bundle is forwarded with its payload as
 // sent.
 async fn send_peeked(
@@ -1301,8 +1301,8 @@ async fn peek_through(
 }
 
 // An Ingress Classifier reads the payload's first bytes through its declared
-// peek: the gate holds them though the payload is still arriving. With no
-// peek declared, the gate holds none of it.
+// peek: the admission checks hold them though the payload is still arriving.
+// With no peek declared, the admission checks hold none of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_ingress_classifier_reads_its_declared_peek() {
     let payload: Vec<u8> = (0..1000_u32).map(|i| i as u8).collect();
@@ -1350,7 +1350,8 @@ async fn an_ingress_classifier_reads_its_declared_peek() {
 }
 
 // Each input hook holds its own peek: an Originate registration's peek
-// leaves the Ingress gate holding nothing past the payload block's header.
+// leaves the Ingress admission checks holding nothing past the payload
+// block's header.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_originate_peek_holds_nothing_at_ingress() {
     let (_, data) = Builder::new(SOURCE.parse().unwrap(), REMOTE.parse().unwrap())
@@ -1367,7 +1368,7 @@ async fn an_originate_peek_holds_nothing_at_ingress() {
     assert_eq!(
         peek_through(&cla, &peek_rx, &forwarded_rx, &Bytes::from(data)).await,
         Some(Vec::new()),
-        "the Ingress gate holds no payload for an Originate peek"
+        "the Ingress admission checks hold no payload for an Originate peek"
     );
 
     bpa.shutdown().await;
@@ -1593,8 +1594,9 @@ async fn originate_reads_the_payload_whenever_resident() {
 }
 
 // An Originate Classifier reads the payload's first bytes through its
-// declared peek at the raw door, as at the Ingress gate: the door holds them
-// though the payload is still arriving. With no peek declared, it holds none.
+// declared peek at raw originate reception, as in the Ingress admission
+// checks: reception holds them though the payload is still arriving. With
+// no peek declared, it holds none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_originate_classifier_reads_its_declared_peek() {
     let payload: Vec<u8> = (0..1000_u32).map(|i| i as u8).collect();
@@ -1654,11 +1656,12 @@ async fn an_originate_classifier_reads_its_declared_peek() {
     }
 }
 
-// The ADU doors hold an Originate Classifier's declared peek too: the
-// streamed door before the gate, the resident door as a one-segment stream.
-// The bytes are the app's own plaintext, which the Originate chain may read.
+// The ADU originates hold an Originate Classifier's declared peek too: the
+// streamed originate before the admission checks, the resident originate as
+// a one-segment stream. The bytes are the app's own plaintext, which the
+// Originate chain may read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_adu_doors_hold_the_declared_peek() {
+async fn the_adu_originates_hold_the_declared_peek() {
     let payload: Vec<u8> = (0..1000_u32).map(|i| i as u8).collect();
 
     for peek in [PEEK, 0] {
@@ -1712,7 +1715,7 @@ async fn the_adu_doors_hold_the_declared_peek() {
         assert_eq!(
             found.as_slice(),
             &payload[..held],
-            "the streamed door's peek is the app's first {held} bytes"
+            "the streamed originate's peek is the app's first {held} bytes"
         );
         assert_forwarded(next(&forwarded_rx).await);
 
@@ -1728,7 +1731,7 @@ async fn the_adu_doors_hold_the_declared_peek() {
         assert_eq!(
             next(&peek_rx).await.as_deref(),
             Some(&payload[..held]),
-            "the resident door's payload is one segment: a declared peek holds all of it"
+            "the resident originate's payload is one segment: a declared peek holds all of it"
         );
         assert_forwarded(next(&forwarded_rx).await);
 

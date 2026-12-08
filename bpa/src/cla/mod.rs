@@ -35,7 +35,7 @@ pub enum Error {
     #[error("The bundle stream was cancelled before completion")]
     StreamCancelled,
 
-    /// The bundle exceeds a size limit. Raised at the ingress door when
+    /// The bundle exceeds a size limit. Raised at reception when
     /// a received stream grows past the BPA's `max_bundle_size`, and by
     /// transport-backed sinks (e.g. gRPC) when a pre-flight size check
     /// fails, instead of letting the oversized message break the

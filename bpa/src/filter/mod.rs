@@ -39,8 +39,8 @@
 //! [`VerifyContext::payload_peek`].
 //!
 //! The Rewriters of an output hook edit one editor, the attempt's, which
-//! the output door rebuilds once. A Rewriter reads the bundle as the links
-//! before it left it, never its own edits, through its context's
+//! the per-attempt header rewrite rebuilds once. A Rewriter reads the bundle
+//! as the links before it left it, never its own edits, through its context's
 //! [`bundle`](RewriteContext::bundle): a header-sized copy of the editor's
 //! current bundle, re-taken after a link that edits. Its
 //! [`reader`](RewriteContext::reader) is a decrypting reader over the
@@ -59,8 +59,8 @@
 //!
 //! | Hook | `Drop(Some(reason))` | `Drop(None)` | chain failure |
 //! |---|---|---|---|
-//! | Originate | the reason returns to the caller as `services::Error::Dropped` (pre-store: no report is ever sent) | same, with `None` | none — like Ingress, the chain runs on the door's own header decode |
-//! | Ingress | dropped before anything is stored, with one reception + deletion report per the bundle's request flags | the same, without the deletion assertion even when the flags request one (a requested reception report is still sent) | none — the chain decodes nothing itself: it runs on the gate's header decode, whose failures are the header pass's |
+//! | Originate | the reason returns to the caller as `services::Error::Dropped` (pre-store: no report is ever sent) | same, with `None` | none — like Ingress, the chain runs on reception's own header decode |
+//! | Ingress | dropped before anything is stored, with one reception + deletion report per the bundle's request flags | the same, without the deletion assertion even when the flags request one (a requested reception report is still sent) | none — the chain decodes nothing itself: it runs on reception's header decode, whose failures are the header pass's |
 //! | Deliver | dropped with a flag-gated deletion report | deleted silently | fatal (below) |
 //!
 //! `bpa.filter.filtered` counts every Drop and `bpa.filter.modified` every
@@ -71,10 +71,10 @@
 //! operation sets it locates; those bytes were validated at ingress and are
 //! read back from storage, so a failure to decode them is a BPA bug or
 //! storage corruption. Every edit is checked when it is staged, so the
-//! output door's one rebuild fails only on a BPA or bpv7 bug. Either leaves
-//! every subsequent processing step undefined, so the BPA panics, and the
-//! panic aborts the process — the fail-fast rule, applied by analogy with a
-//! storage fault. The bundle stays stored and
+//! per-attempt header rewrite's one rebuild fails only on a BPA or bpv7 bug.
+//! Either leaves every subsequent processing step undefined, so the BPA
+//! panics, and the panic aborts the process — the fail-fast rule, applied by
+//! analogy with a storage fault. The bundle stays stored and
 //! restart recovery re-queues it, so a deterministic failure recurs on every
 //! restart: the node crash-loops until the bundle is removed, the accepted
 //! cost of failing fast. The [`ExtensionEditor`] refuses at call time the
@@ -173,9 +173,10 @@ impl<'a> VerifyContext<'a> {
     /// that has arrived, whether or not the payload is all resident. Where
     /// the payload is resident, it is all of it.
     ///
-    /// At the input hooks and at Deliver the door holds at least the first
-    /// min(P, payload length) bytes before the chain runs, P being the
-    /// largest payload peek declared at that hook (see
+    /// Reception at the input hooks and the delivery's per-attempt header
+    /// rewrite at Deliver hold at least the first min(P, payload length)
+    /// bytes before the chain runs, P being the largest payload peek declared
+    /// at that hook (see
     /// [`FilterPack`](pack::FilterPack)); an empty slice means no payload
     /// byte has arrived, or the payload is empty, which a filter that
     /// declared a peek can tell apart. At the input hooks the bytes may
@@ -190,7 +191,7 @@ impl<'a> VerifyContext<'a> {
     /// `None` for a payload a BCB covers, as no filter reads an encrypted
     /// payload, and for a fragment past the payload's start, whose bytes are
     /// not the payload's prefix: the reassembled bundle is peeked when it
-    /// re-crosses the Ingress gate.
+    /// passes the admission checks again.
     #[must_use]
     pub fn payload_peek(&self) -> Option<&'a [u8]> {
         self.peek
@@ -292,8 +293,8 @@ impl Debug for ClassifyContext<'_> {
 ///
 /// Built by the engine for each Rewriter, over a header-sized copy of the
 /// attempt's editor's current bundle; its editor and reader are handles on
-/// that one editor, which the output door rebuilds once. The bundle,
-/// metadata and boundary getters return the lent views themselves, not
+/// that one editor, which the per-attempt header rewrite rebuilds once. The
+/// bundle, metadata and boundary getters return the lent views themselves, not
 /// borrows of the context, so a Rewriter can hold a block header it read
 /// while it edits; the reader and the editor borrow the context, so a
 /// Rewriter reads before it edits. See

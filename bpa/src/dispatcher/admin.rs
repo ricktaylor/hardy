@@ -23,13 +23,13 @@ impl Dispatcher {
             return;
         };
         // INTERIM BUFFERING: an administrative record is parsed whole. The
-        // store holds only bundles bounded and validated at a door, and its
+        // store holds only bundles bounded and validated at reception, and its
         // load never fails, so the gather neither caps nor errs.
         let data = concat_stream(&mut *stream, usize::MAX)
             .await
             .trace_expect("A stored bundle's load ends in its Final");
 
-        // The door decrypted the payload into the store or refused the bundle
+        // Reception decrypted the payload into the store or refused the bundle
         // (RFC 9172 §1.4), so a record still under a BCB is dropped. Its block
         // index and bytes were validated at ingress, so a mismatch is fatal.
         let block = bundle

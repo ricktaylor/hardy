@@ -209,7 +209,7 @@ Implementing crate: `bpa`. Tests are in `bpa/tests/pipeline.rs` unless another f
 
 | LLR | Description | Status | Evidence |
 | :--- | :--- | :--- | :--- |
-| **1.2.1** | Rejected bundles are never stored | Done | `early_route_drop_never_awaits_the_payload`, `duplicate_arrival_never_awaits_the_payload`, `gate_reports_hop_exhaustion_but_not_expiry` |
+| **1.2.1** | Rejected bundles are never stored | Done | `early_route_drop_never_awaits_the_payload`, `duplicate_arrival_never_awaits_the_payload`, `admission_reports_hop_exhaustion_but_not_expiry` |
 | **1.2.2** | Truncated or oversized bundles refused without a report | Done | `cla_streamed_ingress_truncation_is_refused`, `an_abandoned_short_transfer_is_refused_and_unreported`, `ingress_size_cap_refuses_oversized_bundle` |
 | **1.2.3** | Combined reception and deletion report on rejection | Done | `header_failure_reports_reception_then_deletion`, `drain_failure_reports_reception_then_deletion`, `step4_block_flag_alone_forces_reception_report` |
 | **1.2.4** | Forwarding and delivery reports | Not Tested | Implemented in `src/dispatcher/report.rs`; no test asserts the forwarded or delivered assertion |

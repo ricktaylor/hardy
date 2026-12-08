@@ -113,7 +113,7 @@ These config sections map onto the BPA's own configuration-gated pipeline checks
 
 ### RFC 9171 Validity Checks
 
-The server maps the `rfc9171-validity` section onto the BPA's builder toggle, enforced at the ingress gate before anything is stored:
+The server maps the `rfc9171-validity` section onto the BPA's builder toggle, enforced in the admission checks before anything is stored:
 
 ```yaml
 rfc9171-validity:

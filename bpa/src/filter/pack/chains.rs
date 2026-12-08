@@ -33,7 +33,7 @@ pub struct InputChain {
     pub verifiers: Box<[VerifierEntry]>,
     pub classifiers: Box<[ClassifierEntry]>,
     /// P: the largest payload peek this chain's registrations declare, which
-    /// the hook's door holds before the chain runs; 0 for an empty chain.
+    /// the hook's reception holds before the chain runs; 0 for an empty chain.
     pub peek: usize,
 }
 
@@ -45,7 +45,8 @@ pub struct DeliverChain {
     /// P: the largest payload peek the Deliver Verifiers declare, or 0 for
     /// none.
     ///
-    /// The delivery door holds this peek before the Verifiers run.
+    /// The delivery's per-attempt header rewrite holds this peek before the
+    /// Verifiers run.
     pub peek: usize,
 }
 

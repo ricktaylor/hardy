@@ -10,9 +10,10 @@ use crate::{
 
 impl Dispatcher {
     pub async fn reassemble(&self, mut bundle: Bundle) {
-        // The whole is materialised in memory and crosses the door again under
-        // the size cap, so an ADU the cap refuses is never rebuilt: each of its
-        // fragments is dropped on arrival, reported as `DepletedStorage`.
+        // The whole is materialised in memory and passes reception again
+        // under the size cap, so an ADU the cap refuses is never rebuilt: each
+        // of its fragments is dropped on arrival, reported as
+        // `DepletedStorage`.
         let total_adu_length = bundle
             .id()
             .fragment_info
@@ -58,10 +59,10 @@ impl Dispatcher {
 
         // Box::pin breaks the async cycle: process_received_bundle reaches
         // `execute_dispatch_action`, whose fragment arm is this function. The
-        // cycle is never taken: the input doors queue a fragment for the pool,
+        // cycle is never taken: reception queues a fragment for the pool,
         // and a reassembled whole is not a fragment. The whole's security
         // operations, fragment 0's over the restored payload among them, are
-        // processed at the door (RFC 9172 §5.2), and the pipeline's spool
+        // processed at reception (RFC 9172 §5.2), and the pipeline's spool
         // saves an admitted bundle fresh;
         // the pre-stored safety copy (which bridges the crash window between
         // fragment deletion and admission) is stranded in every outcome and

@@ -282,7 +282,7 @@ impl Dispatcher {
             return Err(Refusal::UnprotectedPrimary);
         }
 
-        // The bytes were validated at the door and every edit was checked
+        // The bytes were validated at reception and every edit was checked
         // when it was staged, so a failed rebuild is a BPA or bpv7 bug, and
         // fatal.
         Ok(editor
@@ -293,7 +293,7 @@ impl Dispatcher {
     /// Writes the per-hop blocks on the attempt's editor.
     ///
     /// Any failure but the legacy re-encode's refusal is a BPA bug or storage
-    /// corruption, and fatal: the bytes were validated at the door.
+    /// corruption, and fatal: the bytes were validated at reception.
     #[cfg_attr(feature = "instrument", instrument(skip_all,fields(bundle.id = %bundle.id())))]
     fn update_extension_blocks(
         &self,
@@ -746,9 +746,9 @@ mod tests {
         pack
     }
 
-    // For a bundle carrying a BCB, the egress door derives no key source
-    // without Egress Rewriters, as the per-hop writes read no keys, and one
-    // for the whole Egress chain with them.
+    // For a bundle carrying a BCB, the per-attempt header rewrite derives no
+    // key source without Egress Rewriters, as the per-hop writes read no
+    // keys, and one for the whole Egress chain with them.
     #[cfg(feature = "rfc9173")]
     #[tokio::test]
     async fn egress_derives_keys_only_for_a_stage_that_reads_them() {
@@ -800,9 +800,9 @@ mod tests {
         }
     }
 
-    // A bundle stored with neither a primary CRC nor a BIB is dropped at the
-    // egress door, never offered, when the node requires primary integrity,
-    // and travels as stored otherwise.
+    // A bundle stored with neither a primary CRC nor a BIB is dropped in the
+    // per-attempt header rewrite, never offered, when the node requires
+    // primary integrity, and travels as stored otherwise.
     #[tokio::test]
     async fn egress_refuses_a_primary_with_no_integrity() {
         for (primary_block_integrity, offered) in [(true, false), (false, true)] {

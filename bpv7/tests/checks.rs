@@ -1479,9 +1479,10 @@ mod cascade_reencryption_tests {
     }
 }
 
-// Deferred block-1 (payload) BIB verification — the streaming ingress gate path.
-// On a headers-only buffer `check` defers a BIB over the payload, which the
-// gate verifies as the payload streams, decrypting an encrypted one first.
+// Deferred block-1 (payload) BIB verification — payload validation's
+// streaming path. On a headers-only buffer `check` defers a BIB over the
+// payload, which payload validation verifies as the payload streams,
+// decrypting an encrypted one first.
 #[cfg(all(feature = "rfc9173", feature = "serde"))]
 mod deferred_payload_bib_tests {
     use super::*;
@@ -1634,10 +1635,10 @@ mod deferred_payload_bib_tests {
             "verify leaves the BIB operation sets whole"
         );
 
-        // The gate feeds each deferred verifier the now-resident payload and
-        // settles it — the streaming drain does the same, segment by segment.
-        // (A tampered-payload failure is the `_incremental_tamper_fails` twin
-        // below.)
+        // The admission checks feed each deferred verifier the now-resident
+        // payload and settle it — the streaming drain does the same, segment
+        // by segment. (A tampered-payload failure is the
+        // `_incremental_tamper_fails` twin below.)
         let raw = &parsed.bundle;
         for (_, mut verifier) in payload_verifiers(
             &full,

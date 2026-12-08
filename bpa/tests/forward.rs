@@ -1,4 +1,4 @@
-//! Integration tests for `Cla::forward` — the streamed egress door — and
+//! Integration tests for `Cla::forward` — the streamed entry point — and
 //! `stream::buffer_stream`, the whole-buffer convenience used by CLAs that
 //! need a contiguous bundle.
 
@@ -153,7 +153,7 @@ impl cla::Cla for StreamingCla {
 }
 
 // Buffers the stream into a contiguous bundle via `stream::buffer_stream`
-// — the shape every whole-buffer CLA takes on the streamed-only door.
+// — the shape every whole-buffer CLA takes on the streamed-only entry point.
 struct BufferedCla {
     sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
     events_tx: flume::Sender<Event>,
@@ -360,7 +360,7 @@ async fn streaming_cla_receives_the_rebuild_as_segments() {
         total_len,
     } = recv_event(&events_rx, 5).await
     else {
-        panic!("Expected the streamed door, got another event");
+        panic!("Expected the streamed forward, got another event");
     };
     let (last, init) = segments.split_last().expect("at least the Final");
     assert!(
@@ -503,7 +503,7 @@ async fn failed_streamed_forward_is_requeued_and_retried() {
         assert!(i < 20, "Timed out waiting for the retry");
     }
     let Some(Event::Streamed { segments, .. }) = retry else {
-        panic!("Expected a successful retry through the streamed door");
+        panic!("Expected a successful retry through the streamed entry point");
     };
     assert!(matches!(segments.last(), Some(Segment::Final(_))));
 

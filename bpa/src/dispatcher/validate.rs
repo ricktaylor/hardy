@@ -4,15 +4,15 @@
 //! resident prefix, a synchronous [`PayloadTail`] continuation, and —
 //! begun in its keyed pass through bpv7's
 //! [`begin_verify`](hardy_bpv7::bpsec::bib::Operation::begin_verify) — one
-//! incremental [`bib::Verifier`] per deferred payload BIB. An input
-//! door — CLA ingress, or the raw originate door — marries those to the
+//! incremental [`bib::Verifier`] per deferred payload BIB. A reception —
+//! CLA ingress, or raw originate reception — marries those to the
 //! arrival's segment stream through a [`ValidatingReceiver`], then drains it
 //! through `Store::save`: the validation is invisible downstream,
 //! surfacing only as a pull that fails when the bytes are bad. Every verdict
 //! settles before the bundle's `Final` is yielded — the payload's tags and
 //! BIBs included — so the store never commits a bundle the decorator
 //! rejects; the categorised verdict is read from `finish` once the drain
-//! returns and mapped by each door to its own surface (status reports at
+//! returns and mapped by each reception to its own surface (status reports at
 //! ingress, a `services::Error` at originate).
 
 use alloc::collections::VecDeque;

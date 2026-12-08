@@ -227,13 +227,13 @@ A `Via` whose next-hop resolves to a **terminal** action (`Drop`, `Deliver`, `Ad
 The bundle status tracks where a bundle is in the processing pipeline. See the `BundleStatus` rustdoc (`bpa/src/bundle/status.rs`) for complete state transition details and [Storage Subsystem Design](storage_subsystem_design.md#crash-recovery) for crash recovery semantics.
 
 ```
-              │ arrival: Ingress chain at the pre-drain gate (in memory)
+              │ arrival: Ingress chain in the admission checks (in memory)
               │ single insert — the first persisted status
               ▼
        ┌─────────────┐
        │ Dispatching │
        └──────┬──────┘
-              │ Rib::decide() — at the gate for fresh arrivals (again at the commit if the table changed), in process_bundle() on re-dispatch
+              │ Rib::decide() — in the admission checks for fresh arrivals (again at the commit if the table changed), in process_bundle() on re-dispatch
               │
     ┌─────────┼─────────┬──────────┐
     ▼         ▼         ▼          ▼
@@ -284,9 +284,9 @@ See also: the `BundleStatus` rustdoc (`bpa/src/bundle/status.rs`) for detailed s
 1. INGRESS
    Bundle arrives via tcpclv4
    Destination: ipn:200.42
-   Ingress chain at the pre-drain gate (in memory); the single insert persists it as Dispatching
+   Ingress chain in the admission checks (in memory); the single insert persists it as Dispatching
 
-2. ROUTE LOOKUP (at the pre-drain gate; the commit executes it, deciding
+2. ROUTE LOOKUP (in the admission checks; the commit executes it, deciding
    again if the table changed during the drain)
    Rib::decide() searches unified table:
    - priority 0: no match (admin endpoints, CLA peers)

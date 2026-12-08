@@ -57,7 +57,7 @@ pub struct Config {
     /// flight, whatever lane count it declares.
     pub delivery_lane_cap: NonZeroU32,
     pub max_bundle_size: Option<NonZeroU64>,
-    /// Pre-drain gate: require primary-block integrity protection
+    /// Admission checks: require primary-block integrity protection
     /// (RFC 9171 §4.3.1).
     pub primary_block_integrity: bool,
     /// Peers whose next hop requires legacy 2-element IPN EID encoding in
@@ -323,7 +323,7 @@ impl Dispatcher {
 
     /// Re-enters dispatch for a parked bundle the caller has just re-claimed
     /// into `Dispatching`, from its persisted record rather than the copy in
-    /// memory: parks persist status only, and the delivery door's failure exit
+    /// memory: parks persist status only, and the delivery's failure exit
     /// hands in a bundle whose block index is the attempt's rebuild (the
     /// Deliver Rewriters' edits), whose extents no longer index the stored
     /// bytes.
@@ -492,7 +492,7 @@ fn edit_received<'a>(
 ) -> Result<Editor<'a>, Bpv7Error> {
     let bundle = &parsed.bundle;
     // The editor reads the arrival's keys and the plaintext its header pass
-    // and gate decrypted, so nothing is decrypted twice.
+    // and admission checks decrypted, so nothing is decrypted twice.
     let mut editor = editor
         .with_key_source(keys)
         .with_decrypted(&parsed.decrypted);
@@ -580,8 +580,8 @@ fn refused_removal(error: &editor::Error) -> Option<u64> {
 /// Removing the BCB operation removes with it, all or none, those on the
 /// encrypted BIB over the block and on that BIB's other targets
 /// (RFC 9172 §3.9); one an earlier acceptance already removed is left as it
-/// is. Every refusal is of an operation the header pass or the gate checked,
-/// so it is a BPA bug, and fatal.
+/// is. Every refusal is of an operation checked in the header pass or the
+/// admission checks, so it is a BPA bug, and fatal.
 fn accept_operations(
     editor: &mut Editor<'_>,
     number: u64,
@@ -614,7 +614,7 @@ fn taken_already(error: &editor::Error) -> bool {
     )
 }
 
-/// Returns the storage name of a bundle an output door loads.
+/// Returns the storage name of a bundle a per-attempt header rewrite loads.
 fn stored_name(bundle: &bundle::Bundle) -> &str {
     bundle
         .metadata

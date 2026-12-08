@@ -1,4 +1,4 @@
-//! A bundle's arrival at the BPA's doors: the keyed header pass, composing
+//! A bundle's arrival at reception: the keyed header pass, composing
 //! the [`hardy_bpv7::bpsec::checks`] check over the structural parse, and
 //! returning the `Bundle` together with the per-hop fields the BPA records
 //! in metadata; the fate ([`fate`]), the reception facts
@@ -7,23 +7,24 @@
 //! §4.1), and rewriting it is a configurable mutating-filter concern (see
 //! `docs/streaming_pipeline_design.md` §5.2.2), not parser work.
 //!
-//! [`parse_headers`] is the streaming header pass of both raw-bundle doors,
-//! which the gate can early-reject on before the payload is spooled, in the
-//! [`Pass`] its door validates the bundle in. As a receiver it classifies and
-//! *schedules* the removals — the `delete_block_on_failure`-flagged unknowns
-//! and the §5.1.1 failure-drops ([`Headers::to_remove`]) — and, in the
-//! same keyed pass, begins incremental verification of the BIB targets
-//! deferred to the not-yet-resident payload
+//! [`parse_headers`] is the streaming header pass of both raw-bundle
+//! receptions, which the admission checks can early-reject on before the
+//! payload is spooled, in the [`Pass`] its reception validates the bundle in.
+//! As a receiver it classifies and *schedules* the removals — the
+//! `delete_block_on_failure`-flagged unknowns and the §5.1.1 failure-drops
+//! ([`Headers::to_remove`]) — and, in the same keyed pass, begins
+//! incremental verification of the BIB targets deferred to the
+//! not-yet-resident payload
 //! ([`Headers::deferred_verifiers`], through bpv7's
 //! [`bib::Operation::begin_verify`](hardy_bpv7::bpsec::bib::Operation::begin_verify));
 //! the dispatcher's payload drain feeds those as the payload streams. CLA ingress applies the
-//! removals to the headers once its gate admits the bundle, before the bundle
-//! is first stored, with the BPSec cascade for a BCB-covered BIB whose target
-//! list shrinks; the bundle is otherwise stored as received. As a source,
-//! for the raw service door, it schedules none: an originated bundle leaves
-//! as its service built it, or is refused. A fragment's own operations are
-//! the reassembled bundle's to process (RFC 9172 §5.2), so the pass checks
-//! none of them.
+//! removals to the headers once its admission checks admit the bundle, before
+//! the bundle is first stored, with the BPSec cascade for a BCB-covered BIB
+//! whose target list shrinks; the bundle is otherwise stored as received. As
+//! a source, for raw originate reception, it schedules none: an originated
+//! bundle leaves as its service built it, or is refused. A fragment's own
+//! operations are the reassembled bundle's to process (RFC 9172 §5.2), so
+//! the pass checks none of them.
 //! Used by `dispatcher::ingress`; on a keyed failure returns the recoverable
 //! bundle so the caller can emit a status report.
 
@@ -97,8 +98,8 @@ fn reported_drop(
     (parsed.bundle, facts, error.into())
 }
 
-/// Result of the pre-drain header pass: everything the streaming gate needs to
-/// decide whether to drain, plus the inputs the dispatcher's payload drain
+/// Result of the pre-drain header pass: everything the admission checks need
+/// to decide whether to drain, plus the inputs the dispatcher's payload drain
 /// needs to finish once the payload streams.
 pub struct Headers {
     /// The parse the pass verified: the bundle, with the BIB coverage the
@@ -111,8 +112,8 @@ pub struct Headers {
     /// operation one may carry) and the blocks whose ciphertext failed to
     /// authenticate, which the Ingress chain's reader is seeded from and
     /// hands back to, so no block is decrypted twice. Every
-    /// BIB operation set is the gate's to accept from, those over the
-    /// payload included: those over a payload not yet resident, which
+    /// BIB operation set is the admission checks' to accept from, those over
+    /// the payload included: those over a payload not yet resident, which
     /// `deferred_verifiers` check as received, and those over an encrypted
     /// payload, unchecked, since RFC 9172 §3.9 forbids checking them
     /// against ciphertext and only the payload's acceptor, which decrypts
@@ -129,10 +130,11 @@ pub struct Headers {
     pub accepted: HashMap<u64, SecurityServices>,
     /// The Hop Count the pass leaves as received, and why: it travels
     /// unchanged where this node forwards the bundle, the increment being a
-    /// SHOULD (RFC 9171 §4.4.3), and is logged there. The gate may yet accept
-    /// it: as the bundle's destination, which fails the acceptance of one it
-    /// cannot accept, and, for one that shares an encrypted BIB, with that
-    /// BIB's other targets where this node accepts them all.
+    /// SHOULD (RFC 9171 §4.4.3), and is logged there. The admission checks
+    /// may yet accept it: as the bundle's destination, which fails the
+    /// acceptance of one it cannot accept, and, for one that shares an
+    /// encrypted BIB, with that BIB's other targets where this node accepts
+    /// them all.
     pub hop_count_kept: Option<(u64, HopCountKept)>,
     /// The §5.6 reception-reporting facts (see [`reception_report_for`]).
     /// Carried on the reception assertion whether the bundle is accepted or
@@ -141,8 +143,8 @@ pub struct Headers {
     /// when both are asserted.
     pub report: ReportFacts,
     /// The targets of the BIB operations the pass checked and found good,
-    /// for the gate's verification of the blocks the Ingress chain
-    /// designates this node to verify ([`check_announced`]). The
+    /// for the admission checks' verification of the blocks the Ingress
+    /// chain designates this node to verify ([`check_announced`]). The
     /// payload's, where it was not resident, is checked by
     /// `deferred_verifiers` instead.
     pub verified: HashSet<u64>,
@@ -232,11 +234,11 @@ impl Display for HopCountKept {
 
 impl Headers {
     /// Header-only early-reject reason, if any: the bundle is past its lifetime
-    /// (the shared [`expiry`] rule, so the gate and the post-store expiry
-    /// checkpoints agree), or a Hop Count block has reached its limit. Computed
-    /// straight off the parsed primary + extracted extension fields, so the
-    /// streaming gate can run it before the payload is drained.
-    pub fn gate_reason(&self, received_at: OffsetDateTime) -> Option<ReasonCode> {
+    /// (the shared [`expiry`] rule, so the admission checks and the post-store
+    /// expiry checkpoints agree), or a Hop Count block has reached its limit.
+    /// Computed straight off the parsed primary + extracted extension fields,
+    /// so the admission checks can run it before the payload is drained.
+    pub fn admission_reason(&self, received_at: OffsetDateTime) -> Option<ReasonCode> {
         if expiry(
             &self.parsed.bundle.primary,
             self.parsed.per_hop.bundle_age,
@@ -295,10 +297,10 @@ pub enum HeaderFailure {
     /// size may exceed a 32-bit target's address space.
     TooLarge { size: u64, max: u64 },
     /// Structural or keyed-validation failure. `error` is the parse or
-    /// verification failure itself (the originate door surfaces it to the
-    /// caller); `report` carries the recoverable bundle, the reception facts
-    /// established before the failure, and the status-report reason when the
-    /// bundle id survived — the CLA ingress door reports the drop with it,
+    /// verification failure itself (raw originate reception surfaces it to
+    /// the caller); `report` carries the recoverable bundle, the reception
+    /// facts established before the failure, and the status-report reason
+    /// when the bundle id survived — CLA reception reports the drop with it,
     /// reception then deletion, the deletion citing the reason (RFC 9171
     /// §5.6/§5.10).
     Invalid {
@@ -344,17 +346,17 @@ pub enum Pass {
 
 /// Drives the structural parser off the segment stream up to the parsed header
 /// chain (*without* draining a payload still to arrive), then run the keyed header
-/// verification against the resident bytes — the streaming gate's whole
-/// pre-drain stage in one call. The header verification begins incremental
+/// verification against the resident bytes — reception's whole pre-drain
+/// stage in one call. The header verification begins incremental
 /// verification of the payload-block BIBs ([`Headers::deferred_verifiers`])
 /// for the dispatcher's streaming payload drain to feed and settle.
 ///
 /// Before verifying, the pass holds the payload peek: it pulls segments until
 /// the payload's first `peek` bytes (all of it, if shorter) are resident, each
-/// fed through the tail, so the gate's chain can read them. A `peek` of 0, or
-/// a payload with no peekable prefix ([`peekable_payload`]: one a BCB covers,
-/// or a fragment past the payload's start), pulls nothing past the payload
-/// block's header.
+/// fed through the tail, so the chain the admission checks run can read them.
+/// A `peek` of 0, or a payload with no peekable prefix ([`peekable_payload`]:
+/// one a BCB covers, or a fragment past the payload's start), pulls nothing
+/// past the payload block's header.
 ///
 /// `Ok` is the verified headers, holding the parse whole (the resident
 /// bytes among it: the whole bundle when it completed in this pass, else
@@ -705,8 +707,8 @@ async fn hold_peek(
 /// editor cascade strips it from the operation sets that name it, dropping a
 /// security block only once it empties, and a shared BCB with a surviving
 /// co-target stays, since naming the BCB itself would strand its ciphertext
-/// (`StrandsCiphertext`), which the output doors' removal cascade refuses on
-/// every attempt.
+/// (`StrandsCiphertext`), which the per-attempt header rewrites' removal
+/// cascade refuses on every attempt.
 #[allow(clippy::result_large_err)]
 fn verify_headers(
     parsed: Parsed,
@@ -952,8 +954,8 @@ fn verify_headers(
             }
         }
 
-        // The targets the pass checked, for the gate's verification of the
-        // blocks it is designated to verify.
+        // The targets the pass checked, for the admission checks'
+        // verification of the blocks it is designated to verify.
         hv.verified = facts
             .targets_of(SecurityService::Integrity, Checked::Verified)
             .collect();
@@ -982,8 +984,8 @@ fn verify_headers(
 /// covers another block, since removing the BCB operation on the Hop Count
 /// removes those on that BIB and its other targets with it, all or none (RFC
 /// 9172 §3.9), and no other block under an encrypted BIB is accepted here. The
-/// gate accepts the last with that BIB's other targets, where it accepts them
-/// all.
+/// admission checks accept the last with that BIB's other targets, where they
+/// accept them all.
 fn accepted_per_hop<V>(
     blocks: &HashMap<u64, Block>,
     to_remove: &HashSet<u64>,
