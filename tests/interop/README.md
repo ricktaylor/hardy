@@ -29,7 +29,10 @@ Hardy is tested against 7 peer implementations. Each test verifies bidirectional
 ./tests/interop/run_all.sh --skip-build      # skip Hardy cargo build
 ```
 
-Results are saved to `interop_results.md`.
+Results are saved to `interop_results.md`: an RTT table for the Hardy-pings-peer direction, and a pass/fail table for every direction of every peer.
+
+`run_all.sh` exits 1 if any result is unexpected: a failure not listed in `KNOWN_FAILURES` in [`lib/gate.sh`](lib/gate.sh), a listed failure that now passes, or a peer script that fails before printing its summary. Each entry in `KNOWN_FAILURES` carries its reason; remove it when the failure is fixed. Peers without an image (with `--skip-build` or `--no-peer-build`) or without source (ESA-BP) are reported but do not fail the run.
+
 
 ### Individual tests
 
