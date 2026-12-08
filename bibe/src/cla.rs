@@ -172,7 +172,7 @@ impl Cla for BibeCla {
         match self.dispatch(outer).await {
             Ok(Acceptance::Accepted) => Ok(ForwardBundleResult::Sent),
             // The BPA refused this bundle: a per-bundle verdict, reported as
-            // such so the dispatcher parks this bundle alone.
+            // such so the dispatcher retains this bundle alone.
             Ok(Acceptance::Refused) => Err(ClaError::Internal(Box::new(Error::Refused))),
             // The sink is genuinely gone — the one link-scoped outcome.
             Err(Error::Dispatch(ClaError::Disconnected)) => Ok(ForwardBundleResult::NoNeighbour),
@@ -316,7 +316,7 @@ mod tests {
     }
 
     /// A BPA refusal of the outer bundle is this bundle's verdict, surfaced
-    /// as an error the dispatcher parks per-bundle — never `NoNeighbour`.
+    /// as an error the dispatcher retains per-bundle — never `NoNeighbour`.
     #[tokio::test]
     async fn bpa_refusal_is_not_no_neighbour() {
         let (cla, dispatched) = registered_cla(None, Acceptance::Refused).await;

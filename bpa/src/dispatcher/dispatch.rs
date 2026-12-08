@@ -128,8 +128,8 @@ impl Dispatcher {
         bundle: bundle::Bundle,
         cla_registry: &cla::registry::ClaRegistry,
     ) {
-        // The decision carries the table it was made against: the parks
-        // re-check it to close the park-vs-poll window (see retain_bundle). A
+        // The decision carries the table it was made against: the retentions
+        // re-check it to close the retain-vs-poll window (see retain_bundle). A
         // Forward result names the peer, whose egress queue carries the
         // adjacency.
         let decision = self.rib.decide(&bundle.bpv7, &bundle.metadata);
@@ -174,7 +174,7 @@ impl Dispatcher {
     // Execute a routing decision. Shared by `process_bundle` (which routes
     // at dispatch: the re-dispatch, poll, sweep, and recovery paths) and
     // `execute_admitted` (the receptions' decision of record). A decision
-    // that proves stale at the hand-off lands in a failure arm whose park
+    // that proves stale at the hand-off lands in a failure arm whose retention
     // re-checks the table it was made against and re-enters dispatch; one
     // the hand-off accepts stands, so callers keep the window between the
     // decision and this call short.

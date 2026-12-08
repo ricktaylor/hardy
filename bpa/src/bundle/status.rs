@@ -22,7 +22,7 @@ pub enum BundleStatus {
     DispatchPending,
     /// Routing decision in flight. Transient: the dispatch consumer claims a
     /// bundle into this status, and the routing outcome immediately moves it
-    /// on (a queue, a park, reassembly, or a tombstone).
+    /// on (a queue, a retention, reassembly, or a tombstone).
     Dispatching,
     /// Queued for forwarding to a specific CLA peer.
     ForwardPending {
@@ -60,7 +60,7 @@ pub enum BundleStatus {
     /// Offered to a local service via `on_deliver` (the local analogue of
     /// [`ForwardAckPending`](Self::ForwardAckPending)). No storage poller
     /// recovers this status: every delivery exit resolves the claim, and a
-    /// restart re-parks it as
+    /// restart retains it again as
     /// [`WaitingForService`](Self::WaitingForService).
     DeliveryAckPending {
         /// Canonical registration EID of the service the bundle was offered to.
@@ -75,10 +75,10 @@ pub enum BundleStatus {
     },
     /// Waiting for a future forwarding opportunity (e.g., scheduled contact).
     Waiting,
-    /// Parked awaiting a service registration for this endpoint (the local
+    /// Retained awaiting a service registration for this endpoint (the local
     /// analogue of [`Waiting`](Self::Waiting)): set when dispatch or a
     /// delivery exit finds no registered service, and by the unregister
-    /// sweep and restart re-park. Recovered by the registration-time poll.
+    /// sweep and by restart. Recovered by the registration-time poll.
     WaitingForService {
         /// Canonical registration EID of the service the bundle awaits.
         service: Eid,

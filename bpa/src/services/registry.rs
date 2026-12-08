@@ -63,7 +63,7 @@ impl Service {
 
     /// Queue a bundle into this service's delivery channel.
     ///
-    /// `Err(bundle)` hands ownership back for parking (the mirror of
+    /// `Err(bundle)` hands ownership back for retention (the mirror of
     /// `Peer::forward`): the queue has closed (unregistration).
     // Err(bundle) deliberately hands ownership back to the caller; boxing
     // the bundle to shrink the Err variant would tax every call site.

@@ -561,8 +561,8 @@ async fn buffered_service_receives_whole_bundle() {
 // A failed streamed delivery retains the bundle as `WaitingForService`, and a
 // subsequent registration on the same EID re-delivers it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn failed_streamed_delivery_parks_and_redelivers() {
-    let (bpa, _inbound) = bpa_with_inbound(b"park me").await;
+async fn failed_streamed_delivery_retains_and_redelivers() {
+    let (bpa, _inbound) = bpa_with_inbound(b"retain me").await;
 
     let (failing_svc, failing_rx) = StreamingService::new(true);
     bpa.register_service(Service::Ipn(7), failing_svc.clone(), Lanes::Serial)
@@ -572,8 +572,8 @@ async fn failed_streamed_delivery_parks_and_redelivers() {
 
     failing_svc.sink.get().unwrap().unregister().await;
 
-    // A single fresh registration suffices: the failed delivery's park
-    // re-checks the routing snapshot, so whichever side the park lands on —
+    // A single fresh registration suffices: the failed delivery's retention
+    // re-checks the routing snapshot, so whichever side the retention lands on —
     // before this registration's WaitingForService poll, or after it (the
     // registration changed the table mid-flight) — the bundle re-enters
     // dispatch and reaches the new service. The timeout only bounds a
@@ -642,7 +642,7 @@ async fn expiry_mid_delivery_rig(
         .await
         .unwrap();
 
-    // A first delivery attempt fails, parking bundle A as
+    // A first delivery attempt fails, retaining bundle A as
     // WaitingForService — which is also what places it on the reaper's
     // expiry watch list.
     let (failing_svc, failing_rx) = StreamingService::new(true);
@@ -798,7 +798,7 @@ async fn deferred_delivery_expires_honestly() {
     let (bpa, metadata_store, reports_rx, release_tx) = expiry_mid_delivery_rig(true).await;
 
     // Release: the service defers the delivery, and the already-expired
-    // bundle is reaped from its park.
+    // bundle is reaped from its retention.
     release_tx.send(()).expect("Holding service gone");
     let Event::Streamed { segments, .. } = recv_event(&reports_rx, 10).await else {
         panic!("Expected the deferred bundle's deletion report at report_to");

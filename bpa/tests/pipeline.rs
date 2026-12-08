@@ -6287,7 +6287,7 @@ async fn a_keyed_local_destination_waits_for_its_key_route() {
     .unwrap();
 
     // A fresh arrival executes its routing decision before the CLA's
-    // dispatch returns, so the bundle has parked once it does: nothing
+    // dispatch returns, so the bundle has been retained once it does: nothing
     // routes its key yet.
     let (bundle, data) = Builder::new("ipn:0.3.1".parse().unwrap(), "ipn:0.1.77".parse().unwrap())
         .with_payload(Cow::Borrowed(b"Keyed away".as_slice()))
@@ -6442,7 +6442,7 @@ async fn dispatcher_handles_on_deliver_err() {
         received_rx.recv_async(),
     )
     .await
-    .expect("parked bundle must be re-delivered on re-registration")
+    .expect("retained bundle must be re-delivered on re-registration")
     .unwrap();
     assert_eq!(payload, Bytes::from_static(b"payload"));
 

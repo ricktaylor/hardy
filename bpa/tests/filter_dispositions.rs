@@ -170,7 +170,7 @@ impl BundleStorage for ObservedStorage {
     }
 }
 
-// Metadata storage that reports every park: each successful swap into
+// Metadata storage that reports every retention: each successful swap into
 // `Waiting` or `WaitingForService`.
 struct ObservedMetadata {
     inner: MetadataMemStorage,
@@ -945,7 +945,7 @@ async fn ingress_slot_reaches_egress_across_the_store() {
         "the slot is persisted"
     );
 
-    // A route appears: the parked record re-enters from the store.
+    // A route appears: the retained record re-enters from the store.
     cla.sink
         .get()
         .unwrap()

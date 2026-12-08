@@ -79,7 +79,7 @@ enum OfferOutcome {
     /// Terminal failure: drop with the reason (reported), or delete
     /// silently when the filter gave none.
     Dropped(bundle::Bundle, Option<ReasonCode>),
-    /// Park for a future opportunity, closing the park-vs-poll window
+    /// Retain for a future opportunity, closing the retain-vs-poll window
     /// against the routing snapshot captured when the flight began.
     Retained(bundle::Bundle, bundle::BundleStatus, routing::RibSnapshot),
     /// Deliberate detach: the CLA owns the transfer (`Accepted`) and
@@ -282,17 +282,17 @@ impl Dispatcher {
         self.delete_bundle(bundle).await
     }
 
-    /// Park a claimed bundle for a future opportunity, closing the
-    /// park-vs-poll window.
+    /// Retain a claimed bundle for a future opportunity, closing the
+    /// retain-vs-poll window.
     ///
-    /// The park is a conditional swap: the reaper or a sweep can resolve the
-    /// bundle at any await, and a park must never resurrect a tombstone. On
+    /// The retention is a conditional swap: the reaper or a sweep can resolve the
+    /// bundle at any await, and a retention must never resurrect a tombstone. On
     /// a win, if the route table changed while the bundle was in flight
     /// (`seen` is captured when the flight begins), the event's poll took
-    /// its snapshot before this park was visible and cannot have seen the
+    /// its snapshot before this retention was visible and cannot have seen the
     /// bundle — so re-enter dispatch once instead of sleeping. Re-dispatch
     /// only fires when the table actually changed, so a deterministic
-    /// failure cannot spin; and a racing poll that *did* see the park
+    /// failure cannot spin; and a racing poll that *did* see the retention
     /// arbitrates through the claim-back CAS, so exactly one side proceeds.
     ///
     /// A re-dispatch discards the in-hand copy and re-enters from the
@@ -300,10 +300,10 @@ impl Dispatcher {
     pub async fn retain_bundle(
         &self,
         mut bundle: bundle::Bundle,
-        parked: bundle::BundleStatus,
+        status: bundle::BundleStatus,
         seen: &routing::RibSnapshot,
     ) {
-        if !self.store.swap_status(&mut bundle, &parked).await {
+        if !self.store.swap_status(&mut bundle, &status).await {
             debug!("Bundle already resolved, dropping duplicate copy");
             return;
         }
@@ -314,7 +314,7 @@ impl Dispatcher {
                 .swap_status(&mut bundle, &bundle::BundleStatus::Dispatching)
                 .await
         {
-            debug!("Routing changed mid-flight, re-dispatching parked bundle");
+            debug!("Routing changed mid-flight, re-dispatching retained bundle");
             return self.reenter_dispatch(bundle.id()).await;
         }
 
@@ -354,7 +354,7 @@ impl Dispatcher {
             OfferOutcome::Completed(bundle) => {
                 // The terminal claim is a conditional tombstone: a
                 // concurrent resolver (a peer sweep mid-transfer, a restart
-                // re-park) may have got there first, and losing the claim
+                // retention) may have got there first, and losing the claim
                 // means its resolution has gone out — this one stays silent
                 // rather than contradict it.
                 if !self.store.tombstone_if(&bundle).await {
@@ -383,14 +383,14 @@ impl Dispatcher {
             }
             OfferOutcome::Dropped(bundle, Some(reason)) => self.drop_bundle(bundle, reason).await,
             OfferOutcome::Dropped(bundle, None) => self.delete_bundle(bundle).await,
-            OfferOutcome::Retained(bundle, parked, seen) => {
-                self.retain_bundle(bundle, parked, &seen).await
+            OfferOutcome::Retained(bundle, status, seen) => {
+                self.retain_bundle(bundle, status, &seen).await
             }
             OfferOutcome::Detached(bundle) => {
                 // The counterparty owns the hand-off and resolves the claim
                 // later (`transfer_outcome`). The watch stays armed even
                 // though the expiry pass defers this status: if a peer
-                // sweep parks the bundle before its expiry, the live entry
+                // sweep retains the bundle before its expiry, the live entry
                 // still reaps it promptly.
                 self.store.watch_bundle(bundle).await
             }

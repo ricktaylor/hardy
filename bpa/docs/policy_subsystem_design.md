@@ -139,7 +139,7 @@ Peer removal and CLA unregistration close the peer's channels first, so no new s
 
 ## Integration
 
-- **Routing** hands the policy a peer through `ClaRegistry::forward`, which returns the bundle if the peer has vanished, and the dispatcher parks it in `Waiting`. Peer selection, ECMP included, is complete before the policy sees the bundle.
+- **Routing** hands the policy a peer through `ClaRegistry::forward`, which returns the bundle if the peer has vanished, and the dispatcher retains it in `Waiting`. Peer selection, ECMP included, is complete before the policy sees the bundle.
 - **Filters** run the Egress chain inside `forward_bundle` on every transmission attempt, in memory only, so a re-routed bundle is re-filtered with fresh context.
 - **Storage** provides the queue channels, the peer sweeps, and restart recovery; status semantics are in the `BundleStatus` rustdoc (`bpa/src/bundle/status.rs`), recovery in [Storage Subsystem Design](storage_subsystem_design.md#crash-recovery).
 - **gRPC** carries the `lanes` declaration at registration (the shared `lanes.Lanes` message: absent is serial, and a `limited` 0 is rejected) and a lane on each forward, but no policy.

@@ -306,7 +306,7 @@ async fn stale_poller_duplicate_never_redelivers() {
     // execute directly, so the dispatch queue (and the DispatchPending
     // state this rig arms) belongs to the re-dispatch paths. The feeder
     // here is the service-registration poll: bundles originated to a
-    // not-yet-registered service park WaitingForService, and registering
+    // not-yet-registered service are retained as WaitingForService, and registering
     // the service pushes them through `dispatch_bundle` into the queue.
     let (originator, _originator_started_rx, originator_release_tx) = CountingHoldService::new();
     drop(originator_release_tx);
@@ -340,8 +340,8 @@ async fn stale_poller_duplicate_never_redelivers() {
         .expect("raw origination failed");
 
     // The service under test holds its deliveries open. Registering it
-    // recovers the parked bundle through poll_service_waiting →
-    // dispatch_bundle, which parks it in DispatchPending on the storage
+    // recovers the retained bundle through poll_service_waiting →
+    // dispatch_bundle, which retains it in DispatchPending on the storage
     // slow path — the channel's initial recovery poll is still blocked on
     // the arm signal, keeping the fast path closed. (Every timeout below
     // only bounds a regression.)
@@ -373,7 +373,7 @@ async fn stale_poller_duplicate_never_redelivers() {
     .expect("Timed out waiting for the delivery to start")
     .expect("Holding service gone");
 
-    // Register the marker service: its registration poll pushes the parked
+    // Register the marker service: its registration poll pushes the retained
     // marker bundle into the dispatch queue strictly after the injected
     // duplicate (the injection completed above), so once the marker's
     // delivery starts, the duplicate has been dequeued into its own claim
@@ -570,7 +570,7 @@ async fn slow_claim_does_not_serialize_dispatch() {
 
     // Originate and CLA arrivals route at reception, so the dispatch
     // queue belongs to the re-dispatch paths: originate to not-yet-
-    // registered services (parking WaitingForService), then register them
+    // registered services (retained as WaitingForService), then register them
     // — each registration poll pushes its bundle through dispatch_bundle
     // into the queue.
     let (originator, _originator_started_rx, originator_release_tx) = CountingHoldService::new();

@@ -67,7 +67,7 @@ impl Service for DecapService {
         let data = buffer_stream(stream, total_len).await?;
 
         // A malformed outer bundle is a permanent failure: log and accept it,
-        // so it is not parked for a retry that could never succeed.
+        // so it is not retained for a retry that could never succeed.
         let inner = match pdu::decapsulate(data) {
             Ok(inner) => inner,
             Err(e) => {
@@ -81,14 +81,14 @@ impl Service for DecapService {
             Ok(Acceptance::Accepted) => Ok(()),
             // A refusal is deterministic for these bytes (the inner cannot
             // outgrow the outer, so this is not a size race): accept the
-            // outer bundle rather than park it for a retry that could never
+            // outer bundle rather than retain it for a retry that could never
             // succeed — the same rule as a malformed outer.
             Ok(Acceptance::Refused) => {
                 warn!("Decapsulated bundle refused by the BPA, outer bundle consumed");
                 Ok(())
             }
             // A dispatch fault is transient: propagate it so the outer
-            // bundle is parked and retried rather than dropped.
+            // bundle is retained and retried rather than dropped.
             Err(e) => {
                 warn!("Failed to dispatch decapsulated bundle: {e}");
                 Err(ServiceError::Internal(e.into()))
