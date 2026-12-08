@@ -18,8 +18,8 @@ This report maps every requirement from [requirements.md](requirements.md) to im
 * 169 LLRs
   * 126 Done
   * 3 Implemented, not yet traced to a test
-  * 6 Withdrawn
-  * 34 Not implemented
+  * 7 Withdrawn
+  * 33 Not implemented
 * Gaps and implementation status detailed in [§4](#4-gaps)
 
 ## 2. Requirements Traceability Matrix
@@ -251,7 +251,7 @@ Implementing crates: `bpv7`, `bpa`, `bpa-server`. [bpv7 coverage report](../bpv7
 | **2.1.9** | Decrypted payload never exposed to filters | Done | `bpa/tests/filter_dispositions.rs::an_encrypted_payload_has_no_peek` |
 | **2.1.10** | Key material kept out of logs and diagnostics, not retained after use | Not Tested | `SecretBytes` self-redacts and zeroizes (`bpv7/src/bpsec/key.rs`); no test asserts its `Debug` output |
 | **2.1.11** | BPA as security source and waypoint acceptor by policy | Not implemented | — |
-| **2.1.12** | Delivery once a missing decryption key arrives | Not implemented | — |
+| **2.1.12** | Delivery once a missing decryption key arrives | Withdrawn |
 | **2.1.13** | Bounded memory for payload encryption and decryption; authenticated before delivery | Not implemented | — |
 | **2.1.14** | RFC 9172 security reason codes in status reports | Not implemented | — |
 | **2.1.15** | Configurable security failure and protection-required policy | Not implemented | — |
@@ -514,7 +514,7 @@ Verified by: the CI `no-std` job in `.github/workflows/rust.yml`
 | **1.1** BPv7 Bundle Processing | 5 | 5 | 0 | 0 | 0 |
 | **1.2** Bundle Pipeline | 10 | 6 | 1 | 0 | 3 |
 | **1.3** Bundle Filters | 7 | 5 | 0 | 0 | 2 |
-| **2.1** BPSec | 16 | 9 | 1 | 0 | 6 |
+| **2.1** BPSec | 16 | 9 | 1 | 1 | 5 |
 | **2.2** RFC 9173 Security Contexts | 8 | 7 | 0 | 0 | 1 |
 | **3.1** TCPCLv4 | 12 | 9 | 0 | 1 | 2 |
 | **4.5** Bundle-in-Bundle Encapsulation | 3 | 1 | 0 | 0 | 2 |
@@ -534,7 +534,7 @@ Verified by: the CI `no-std` job in `.github/workflows/rust.yml`
 | **21.2** Documentation | 3 | 3 | 0 | 0 | 0 |
 | **21.3** Issue Reporting and Tracking | 2 | 2 | 0 | 0 | 0 |
 | **22.1** Embedded Platforms | 4 | 2 | 0 | 0 | 2 |
-| **Total** | **169** | **126** | **3** | **6** | **34** |
+| **Total** | **169** | **126** | **3** | **7** | **33** |
 
 ## 4. Gaps
 
