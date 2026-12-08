@@ -27,6 +27,8 @@ Hardy is tested against 7 peer implementations. Each test verifies bidirectional
 ./tests/interop/run_all.sh
 ./tests/interop/run_all.sh --count 20        # custom ping count
 ./tests/interop/run_all.sh --skip-build      # skip Hardy cargo build
+./tests/interop/run_all.sh --no-peer-build   # build Hardy, but skip peers without an image
+./tests/interop/run_all.sh --log-dir logs    # keep each peer script's full output
 ```
 
 Results are saved to `interop_results.md`: an RTT table for the Hardy-pings-peer direction, and a pass/fail table for every direction of every peer.

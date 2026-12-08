@@ -5,15 +5,19 @@
 # to produce a markdown comparison table.
 #
 # Usage:
-#   ./tests/interop/run_all.sh [--skip-build] [--refresh] [--count N]
+#   ./tests/interop/run_all.sh [--skip-build] [--no-peer-build] [--refresh] [--count N] [--log-dir DIR]
 #
 # Options:
-#   --skip-build   Skip building Hardy binaries AND skip building any missing peer
-#                  Docker image (such peers are reported "No image"). Default: build
-#                  both, so a plain run will build absent peer images on demand.
-#   --refresh      Force a clean rebuild (docker build --no-cache) of every peer
-#                  image — picks up upstream/Dockerfile changes (passed to each script).
-#   --count N      Pings per implementation (default 20; higher = tighter averages)
+#   --skip-build     Skip building Hardy binaries AND skip building any missing peer
+#                    Docker image (such peers are reported "No image"). Default: build
+#                    both, so a plain run will build absent peer images on demand.
+#   --no-peer-build  Build Hardy as usual but never build a missing peer image; such
+#                    peers are reported "No image". CI uses this after building the
+#                    peer images itself with a registry cache.
+#   --refresh        Force a clean rebuild (docker build --no-cache) of every peer
+#                    image — picks up upstream/Dockerfile changes (passed to each script).
+#   --count N        Pings per implementation (default 20; higher = tighter averages)
+#   --log-dir DIR    Write each peer script's full output to DIR/<peer>.log
 #
 # Writes a generated results table to tests/interop/interop_results.md (git-tracked,
 # do not edit by hand) and prints it to stdout.
@@ -43,16 +47,21 @@ PING_COUNT=20
 
 # Parse options
 SKIP_BUILD_FLAG=""
-# Whether the *user* asked to skip building. When false (default), missing peer
-# Docker images are built on demand; when true, peers without an image are skipped.
-USER_SKIP_BUILD=false
+# Whether missing peer Docker images are built on demand; when false, peers
+# without an image are skipped.
+BUILD_PEERS=true
+LOG_DIR=""
 # When set, force each peer image to be rebuilt (--no-cache); passed to peer scripts.
 REFRESH_FLAG=""
 while [[ $# -gt 0 ]]; do
     case $1 in
         --skip-build)
             SKIP_BUILD_FLAG="--skip-build"
-            USER_SKIP_BUILD=true
+            BUILD_PEERS=false
+            shift
+            ;;
+        --no-peer-build)
+            BUILD_PEERS=false
             shift
             ;;
         --refresh)
@@ -63,9 +72,14 @@ while [[ $# -gt 0 ]]; do
             PING_COUNT="$2"
             shift 2
             ;;
+        --log-dir)
+            LOG_DIR="$2"
+            mkdir -p "$LOG_DIR"
+            shift 2
+            ;;
         *)
             echo "Unknown option: $1"
-            echo "Usage: $0 [--skip-build] [--count N]"
+            echo "Usage: $0 [--skip-build] [--no-peer-build] [--refresh] [--count N] [--log-dir DIR]"
             exit 1
             ;;
     esac
