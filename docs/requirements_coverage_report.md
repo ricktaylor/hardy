@@ -12,8 +12,8 @@ This report maps every requirement from [requirements.md](requirements.md) to im
 **Overall status:**
 
 * 23 top-level requirements, 3 of them withdrawn (REQ-10, 11, 12)
-  * 10 Done
-  * 9 Partial
+  * 11 Done
+  * 8 Partial
   * 1 Not started
 * 168 LLRs
   * 126 Done
@@ -102,9 +102,9 @@ This report maps every requirement from [requirements.md](requirements.md) to im
 | **19** | **Management and monitoring tools** | [otel coverage](../otel/docs/test_coverage_report.md), [tools coverage](../tools/docs/test_coverage_report.md) | **Done** |
 | 19.1 | OpenTelemetry export | [otel coverage](../otel/docs/test_coverage_report.md), [`COMP-OTEL-01`](../otel/docs/component_test_plan.md). Metrics: BPA (33), TCPCLv4 (11), TVR (7) | Done |
 | 19.2 | Network testing tools | [tools coverage](../tools/docs/test_coverage_report.md) | Done |
-| **20** | **Interoperability** | [interop coverage](../tests/interop/docs/test_coverage_report.md), [interop results](../tests/interop/interop_results.md) | **Partial** |
-| 20.1 | Interoperability verification matrix | [interop coverage](../tests/interop/docs/test_coverage_report.md) §2; 7 of 8 implementations (no Unibo-BP harness yet) | Partial |
-| 20.2 | Compliance verification matrix | [interop coverage](../tests/interop/docs/test_coverage_report.md) §2; 7 of 8 implementations | Partial |
+| **20** | **Interoperability** | [interop coverage](../tests/interop/docs/test_coverage_report.md), [interop results](../tests/interop/interop_results.md) | **Done** |
+| 20.1 | Interoperability verification matrix | [interop coverage](../tests/interop/docs/test_coverage_report.md) §2; 8 of 8 implementations | Done |
+| 20.2 | Compliance verification matrix | [interop coverage](../tests/interop/docs/test_coverage_report.md) §2; 8 of 8 implementations | Done |
 | **21** | **Permissive licence** | GitHub, Apache 2.0 | **Done** |
 | 21.1 | ESA-compatible licence | Apache 2.0 | Done |
 | 21.2 | Public documentation | GitHub Pages | Done |
@@ -569,4 +569,4 @@ Verified by: the CI `no-std` job in `.github/workflows/rust.yml`
 
 ## 5. Conclusion
 
-Core protocol compliance for RFC 9171 and RFC 9174 is satisfied; RFC 9172/9173 compliance (REQ-2) is Partial, because the BPA does not yet act as a BPSec security source at egress (LLR 2.1.11) and several RFC 9172 policy features are not implemented. REQ-5 (experimental convergence layers) is Partial: the BTP-U protocol engine is complete and traced to its draft, but there is no BTP-U convergence layer adaptor yet, and QUIC is not started. REQ-6 is Partial because contact bandwidth is recorded but not applied to forwarding. REQ-23 (framework APIs) is Partial: the extension points are public, versioned and published, but code examples and a developer guide are still to come. Of 168 LLRs, 125 are Done, 2 are implemented but not yet traced to a test, 6 are withdrawn, and 35 are not implemented. REQ-20 (interoperability) is Partial: 7 of the 8 listed implementations are verified, and Unibo-BP has no interop harness yet.
+Core protocol compliance for RFC 9171 and RFC 9174 is satisfied; RFC 9172/9173 compliance (REQ-2) is Partial, because the BPA does not yet act as a BPSec security source at egress (LLR 2.1.11) and several RFC 9172 policy features are not implemented. REQ-5 (experimental convergence layers) is Partial: the BTP-U protocol engine is complete and traced to its draft, but there is no BTP-U convergence layer adaptor yet, and QUIC is not started. REQ-6 is Partial because contact bandwidth is recorded but not applied to forwarding. REQ-23 (framework APIs) is Partial: the extension points are public, versioned and published, but code examples and a developer guide are still to come. Of 168 LLRs, 125 are Done, 2 are implemented but not yet traced to a test, 6 are withdrawn, and 35 are not implemented.
