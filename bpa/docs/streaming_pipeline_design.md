@@ -161,28 +161,28 @@ trait BundleStorage {
     /// (which may be zero-length); on `Final`, commit the spool and
     /// return the assigned storage name. A stream that ends without
     /// `Final` (the producer dropped, or a decorator stopped it) is an
-    /// abort: the staged data is discarded and `None` returned. See
+    /// abort: the staged data is discarded and `Ok(None)` returned. See
     /// §3.2 for the full Segment contract.
     async fn store(
         &self,
         stream: &dyn Receiver<Segment>,
-    ) -> Option<Arc<str>>;
+    ) -> Result<Option<Arc<str>>>;
 
     /// Open the stored bundle bytes for `storage_name` as a segment
-    /// stream, in order and ending in `Segment::Final`, or `None` if
-    /// absent. A consumer that has what it needs drops the stream, and
-    /// the backend stops reading.
+    /// stream, in order and ending in `Segment::Final`, or `Ok(None)`
+    /// if absent. A consumer that has what it needs drops the stream,
+    /// and the backend stops reading.
     async fn load(
         &self,
         storage_name: &str,
-    ) -> Option<Box<dyn Receiver<Segment>>>;
+    ) -> Result<Option<Box<dyn Receiver<Segment>>>>;
 
     /// Delete stored bundle data.
-    async fn delete(&self, storage_name: &str);
+    async fn delete(&self, storage_name: &str) -> Result<()>;
 }
 ```
 
-A storage call succeeds or the node stops ([storage_subsystem_design.md](storage_subsystem_design.md#storage-traits)): a backend recovers from a transient failure inside the call and panics on one it cannot recover from, so no call returns a `Result`. A load's stream is held to the same contract: it yields exactly the stored bytes, ending in its `Final`, and a read the backend cannot recover panics inside `recv` rather than end the stream early. The load stream a per-attempt header rewrite pulls therefore never fails. A forward attempt may still abort its own output stream to a CLA for a reason of its own; that abort is the BPA's, not the store's.
+A storage call succeeds or the node stops ([storage_subsystem_design.md](storage_subsystem_design.md#storage-traits)): a backend recovers from a transient failure inside the call and returns one it cannot recover from as an error, and the BPA stops the process on any storage error. A load's stream is held to the same contract: a read the backend cannot recover is a storage error like any other, which stops the node, so the stream `Store::load` returns yields exactly the stored bytes, ending in its `Final`. The load stream a per-attempt header rewrite pulls therefore never fails. A forward attempt may still abort its own output stream to a CLA for a reason of its own; that abort is the BPA's, not the store's.
 
 Both `store` and `load` are fully sequential: every backend (local disk, SSD, NOR flash, S3, tape) handles these primitives naturally. The stream traits (§4) decouple the byte channel from the trait surface — each backend wraps whatever transport is most convenient.
 
@@ -273,7 +273,7 @@ Byte streams use `Receiver<Segment>` directly — no specialised aliases.
 
 - A method that takes `&dyn Sender<T>` *pushes items into it*; the caller holds the receiving end. Example: `BundleStorage::recover(stream: &dyn Sender<RecoveryResponse>)` — storage pushes entries; the caller wraps a channel receiver and reads from it.
 - A method that takes `&dyn Receiver<T>` *pulls items from it*; the caller holds the producing end. Example: `BundleStorage::store(stream: &dyn Receiver<Segment>)` — storage pulls bytes; the caller wraps a channel sender and writes into it.
-- A method that returns a `Receiver<T>` hands the caller a stream to pull. Example: `BundleStorage::load(_) -> Option<Box<dyn Receiver<Segment>>>` — the caller pulls the stored bytes at its own pace and drops the stream to stop.
+- A method that returns a `Receiver<T>` hands the caller a stream to pull. Example: `BundleStorage::load(_) -> Result<Option<Box<dyn Receiver<Segment>>>>` — the caller pulls the stored bytes at its own pace and drops the stream to stop.
 
 **Method naming on symmetric trait surfaces.** When a trait surface is implemented on either side of a connection (CLA traits, filter traits), `stream_in()` / `stream_out()` are ambiguous — "in" relative to whom? These traits use `write()` for the push direction and `read()` for the pull direction, naming what the *caller of the method* is doing. A CLA that calls `sink.write(stream)` is writing bytes; the BPA that calls `cla.write(stream)` is also writing bytes. The trait surface is identical; only the direction of data flow differs by use site.
 
@@ -874,7 +874,7 @@ Result: the payload-never-in-RAM property (§2.5) on ingress.
 
 ### Phase B: Streaming Egress
 
-1. Replace `BundleStorage::load -> Bytes` with the streaming `load(&str) -> Option<Box<dyn Receiver<Segment>>>` across backends, behind `Store::load`: the per-attempt header rewrite already pulls only its header region and streams the rest
+1. Replace `BundleStorage::load -> Result<Option<Bytes>>` with the streaming `load(&str) -> Result<Option<Box<dyn Receiver<Segment>>>>` across backends, behind `Store::load`: the per-attempt header rewrite already pulls only its header region and streams the rest
 2. Retire the `INTERIM BUFFERING` sites: CLAs consume `Cla::forward`'s stream segment-at-a-time rather than calling `stream::buffer_stream` (§6.2)
 3. BPSec egress stages (integrity; confidentiality for header targets) as the hard-coded cryptographic stages, keyed through the `KeyProvider` (§6.1.1), reusing `Signer` / `Encryptor` for resident header targets
 
