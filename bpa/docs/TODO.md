@@ -66,8 +66,6 @@ Ownership does not change: the component keeps owning its Sink, and the per-call
 
 Open bpa-side items from the `refactor/bpv7-parse` deep review that no leg of the refactor train addresses. The bpv7-crate siblings live in `bpv7/docs/TODO.md` under the same heading.
 
-**No status report for structurally corrupt extension blocks (B4 residual).** The admission checks restored reports for keyed-validation failures, but a bundle whose primary parses and whose extension block is *structurally* corrupt still hard-fails `BundleParser::push/finish` with no recoverable bundle id — no §5.6 report to `report_to`, only a `received.dropped` counter. Fixing it means recovering the primary-block fields from the partial parse (the parser has them by the time the bad block fails) and threading them to the report path. Related conformance shape: the reception-then-deletion report pairing recorded in [`design.md`](design.md#ingress-status-reports).
-
 **De-flake `storage::channel::tests::test_hysteresis_recovery`.** Load-dependent timing flake (passes in isolation, fails occasionally under the full parallel run). Pre-existing hysteresis-timing sensitivity, untouched by the train; fix the test's timing assumptions rather than loosening the hysteresis.
 
 ## feat/cla-acceptance review ledger (2026-09-11)
