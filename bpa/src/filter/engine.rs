@@ -1164,7 +1164,7 @@ mod tests {
 
     // An output chain's BCB operation sets were validated at ingress, so one
     // that fails to decode is a BPA bug or storage corruption: fatal, never a
-    // park. `should_panic` catches it: the chain runs outside a pipeline task.
+    // retention. `should_panic` catches it: the chain runs outside a pipeline task.
     #[cfg(feature = "rfc9173")]
     #[test]
     #[should_panic(expected = "The egress chain's bytes do not decode")]

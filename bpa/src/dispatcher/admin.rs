@@ -127,7 +127,7 @@ impl Dispatcher {
                     // Just delete the bundle, there's no required counters or reporting
                     self.delete_bundle(bundle).await;
                 } else {
-                    // Park under the canonical registration EID — the exact
+                    // Retain under the canonical registration EID — the exact
                     // key poll_service_waiting matches on registration — with
                     // the same foreign-EID fallback shape as deliver_bundle
                     // (a report about another node's bundle never matches a
@@ -139,7 +139,7 @@ impl Dispatcher {
                     let desired = bundle::BundleStatus::WaitingForService { service };
 
                     // Conditional: the reaper can resolve the bundle at any
-                    // await, and the park must not resurrect a tombstone.
+                    // await, and the retention must not resurrect a tombstone.
                     if self.store.swap_status(&mut bundle, &desired).await {
                         self.store.watch_bundle(bundle).await;
                     }

@@ -406,7 +406,7 @@ pub trait Cla: Send + Sync {
     ///
     /// An `Err` reports a transfer that did not complete:
     /// [`Error::StreamCancelled`] re-enters the bundle into dispatch at once,
-    /// and any other error parks it until the next routing or link event.
+    /// and any other error retains it until the next routing or link event.
     async fn forward(
         &self,
         lane: Option<u32>,

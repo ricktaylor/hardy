@@ -131,8 +131,8 @@ pub struct RibSnapshot(Arc<RouteTable>);
 pub struct Decision {
     /// The lookup's result: `None` when no opportunity matched.
     pub action: Option<DispatchAction>,
-    /// The table the lookup walked. A park re-checks it to close the
-    /// park-vs-poll window.
+    /// The table the lookup walked. A retention re-checks it to close the
+    /// retain-vs-poll window.
     pub seen: RibSnapshot,
 }
 
@@ -487,10 +487,10 @@ impl Rib {
             }
             Action::Internal(InternalAction::Local(ref service)) => {
                 // The service is going: bundles queued in its delivery
-                // channel re-park to await the next registration (the local
-                // analogue of the peer sweeps above). In-flight deliveries
-                // (DeliveryAckPending) are untouched — they resolve
-                // themselves.
+                // channel are retained again to await the next registration
+                // (the local analogue of the peer sweeps above). In-flight
+                // deliveries (DeliveryAckPending) are untouched — they
+                // resolve themselves.
                 self.store.reset_service_queue(service.eid()).await;
                 self.request_poll();
             }

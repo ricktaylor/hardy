@@ -347,7 +347,7 @@ Implementing crates: `bpa`, `bpa-server`. [bpa coverage report](../bpa/docs/test
 | **6.1.8** | Reflect bundle back to previous node on per-bundle basis | Done | bpa coverage report |
 | **6.1.9** | Prioritise routing rules to avoid misconfiguration | Done | bpa coverage report |
 | **6.1.10** | Equal Cost Multi-Path (ECMP) for same-priority CLAs | Done | bpa coverage report |
-| **6.1.17** | No route means wait, not drop | Done | `tests/pipeline.rs::forward_failure_park_recheck_redispatches`, `a_keyed_local_destination_waits_for_its_key_route`; storage harness META-06, META-14 |
+| **6.1.17** | No route means wait, not drop | Done | `tests/pipeline.rs::forward_failure_retention_recheck_redispatches`, `a_keyed_local_destination_waits_for_its_key_route`; storage harness META-06, META-14 |
 | **6.1.18** | Routing agent API, in-process and gRPC | Done | `proto` `rte_cli_01..03`; [tvr coverage](../tvr/docs/test_coverage_report.md) |
 | **6.1.19** | Static routes reloaded on file change | Done | `bpa-server/tests/test_static_routes.sh` TEST 2, TEST 6 |
 | **6.1.20** | Malformed routes file keeps existing routes | Done | `bpa-server/src/static_routes/agent.rs::a_reload_that_fails_to_parse_keeps_the_routes`; `bpa-server/tests/test_static_routes.sh` TEST 4 |

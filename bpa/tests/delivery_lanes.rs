@@ -368,7 +368,7 @@ async fn unregister_lets_in_flight_deliveries_finish_and_sweeps_the_queue() {
         );
     }
 
-    // The sweep runs inside `unregister`, so the queued bundle is parked by
+    // The sweep runs inside `unregister`, so the queued bundle is retained by
     // the time it returns.
     svc.sink.get().unwrap().unregister().await;
     assert_eq!(

@@ -394,7 +394,7 @@ impl MetadataStorage for BlockingPollStorage {
 // is still parked in storage: the poll is spawned, never awaited inline —
 // a sink whose event buffer drains only after registration returns (the
 // gRPC-bridge shape) would otherwise deadlock registration against its own
-// announcements. The parked bundle still arrives once the poll runs.
+// announcements. The retained bundle still arrives once the poll runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registration_does_not_await_the_post_registration_poll() {
     let node_ids = NodeIds::try_from(
@@ -420,7 +420,7 @@ async fn registration_does_not_await_the_post_registration_poll() {
         .unwrap();
     bpa.start(false).await;
 
-    // Park a bundle as WaitingForService: destined to a local service that
+    // Retain a bundle as WaitingForService: destined to a local service that
     // is not yet registered.
     let cla = Arc::new(IngressCla {
         sink: hardy_async::sync::spin::Once::new(),
@@ -436,7 +436,7 @@ async fn registration_does_not_await_the_post_registration_poll() {
     let service_eid: Eid = "ipn:0.1.9".parse().unwrap();
     let (_, data) = Builder::new("ipn:0.2.1".parse().unwrap(), service_eid.clone())
         .with_lifetime(Duration::from_secs(3600))
-        .with_payload(Cow::Borrowed(b"parked".as_slice()))
+        .with_payload(Cow::Borrowed(b"retained".as_slice()))
         .build(CreationTimestamp::now())
         .expect("Failed to build bundle");
     let id = hardy_bpv7::parse::parse(Bytes::from(data.clone()))
@@ -481,18 +481,18 @@ async fn registration_does_not_await_the_post_registration_poll() {
         .expect("Timeout waiting for the spawned poll to reach storage")
         .expect("Storage gone");
 
-    // Release the poll; the parked bundle is claimed and delivered.
+    // Release the poll; the retained bundle is claimed and delivered.
     drop(release_tx);
     let delivered = tokio::time::timeout(
         tokio::time::Duration::from_secs(5),
         delivered_rx.recv_async(),
     )
     .await
-    .expect("Timeout waiting for the parked bundle's delivery")
+    .expect("Timeout waiting for the retained bundle's delivery")
     .expect("Service gone");
     assert_eq!(
         delivered, id,
-        "the parked bundle arrives once the poll runs"
+        "the retained bundle arrives once the poll runs"
     );
 
     bpa.shutdown().await;
@@ -530,10 +530,10 @@ impl BundleStorage for GatedLoadStorage {
 }
 
 // A service that unregisters while its claimed delivery's data loads is
-// never handed the bundle: the delivery parks it as `WaitingForService`, and
+// never handed the bundle: the delivery retains it as `WaitingForService`, and
 // the next registration on the same EID delivers it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unregister_during_the_load_parks_the_delivery() {
+async fn unregister_during_the_load_retains_the_delivery() {
     let node_ids = NodeIds::try_from(
         [NodeId::Ipn(IpnNodeId {
             allocator_id: 0,
@@ -602,7 +602,7 @@ async fn unregister_during_the_load_parks_the_delivery() {
         .unwrap();
     let delivery = timeout(Duration::from_secs(5), delivered_b_rx.recv_async())
         .await
-        .expect("Timeout waiting for the parked bundle's delivery")
+        .expect("Timeout waiting for the retained bundle's delivery")
         .expect("Service gone");
     assert_eq!(
         delivery, id,

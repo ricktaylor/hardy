@@ -210,7 +210,7 @@ fn decode_report(segments: &[Segment]) -> BundleStatusReport {
 // forwarding and deletion reports requested) is forwarded to an
 // [`AcceptingCla`] that owns the transfer across the bundle's expiry. A
 // companion bundle B (ipn:0.2.2 → ipn:0.1.6, same lifetime, created after A)
-// has no service, so it parks as WaitingForService at dispatch and is reaped
+// has no service, so it is retained as WaitingForService at dispatch and is reaped
 // normally: B's LifetimeExpired deletion report is the deterministic signal
 // that the reaper's expiry pass has run past A's (earlier) expiry — and popped
 // A's watch entry — while A's transfer was verifiably still open. Had the
@@ -314,7 +314,7 @@ async fn expiry_mid_transfer_rig() -> (
     .expect("Accepting CLA gone");
     assert_eq!(accepted_id, a_id);
 
-    // Companion B: local destination, no registered service, so it parks as
+    // Companion B: local destination, no registered service, so it is retained as
     // WaitingForService straight from dispatch.
     let (_, data) = Builder::new("ipn:0.2.2".parse().unwrap(), "ipn:0.1.6".parse().unwrap())
         .with_report_to("ipn:0.1.9".parse().unwrap())
@@ -344,7 +344,7 @@ async fn expiry_mid_transfer_rig() -> (
     assert_eq!(
         status.bundle_id.source,
         "ipn:0.2.2".parse::<Eid>().unwrap(),
-        "first report must be the parked companion's, not the open transfer's"
+        "first report must be the retained companion's, not the open transfer's"
     );
     assert!(status.deleted.is_some(), "expected a deletion assertion");
     assert_eq!(status.reason, ReasonCode::LifetimeExpired);
@@ -527,7 +527,7 @@ async fn deferred_handoffs_do_not_starve_expiry() {
         .expect("Accepting CLA gone");
     }
 
-    // The probe: a later expiry, parked with no registered service, deletion
+    // The probe: a later expiry, retained with no registered service, deletion
     // report requested. Its report arriving proves the reaper scanned past
     // the two deferred rows heading the expiry order.
     let (_, data) = Builder::new("ipn:0.2.3".parse().unwrap(), "ipn:0.1.6".parse().unwrap())

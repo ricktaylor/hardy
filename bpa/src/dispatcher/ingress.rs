@@ -719,7 +719,7 @@ impl Dispatcher {
         // Execute the admission checks' routing decision of record, made
         // again if the table changed during the drain. Fresh arrivals do not
         // transit the dispatch queue (`DispatchPending` belongs to the
-        // re-dispatch paths: parks, polls, sweeps, restart, transfer
+        // re-dispatch paths: retentions, polls, sweeps, restart, transfer
         // outcomes), except the admin-endpoint and fragment arms (see
         // `execute_admitted`). A crash between the insert above and this
         // execution recovers through restart's `Dispatching` arm, which

@@ -217,7 +217,7 @@ pub trait Application: Send + Sync {
     /// A pull returning `Err(`[`RecvError`](crate::stream::RecvError)`)`
     /// before `Final` means the producer aborted the delivery: the
     /// implementation must not act on the partial payload and must not
-    /// return `Ok`. Returning `Err` parks the bundle as
+    /// return `Ok`. Returning `Err` retains the bundle as
     /// `WaitingForService`; a subsequent registration on the same EID
     /// re-delivers it.
     ///
@@ -415,7 +415,7 @@ pub trait Service: Send + Sync {
     /// A pull returning `Err(`[`RecvError`](crate::stream::RecvError)`)`
     /// before `Final` means the producer aborted the delivery: the
     /// implementation must not act on the partial bundle and must not
-    /// return `Ok`. Returning `Err` parks the bundle as
+    /// return `Ok`. Returning `Err` retains the bundle as
     /// `WaitingForService`; a subsequent registration on the same EID
     /// re-delivers it.
     ///

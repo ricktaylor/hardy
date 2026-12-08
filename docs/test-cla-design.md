@@ -123,7 +123,7 @@ The interface gives a three-level failure taxonomy, which we adopt as doctrine:
 
 **Default: schedule-driven (TVR owns discovery).** Hardy already has the deployment-realistic division of labour: `hardy-tvr` (or the scenario runner directly) owns schedule knowledge and installs/withdraws routes; the CLA merely reflects link reality. In this mode the TestCla keeps peers registered for the scenario's duration and *enforces* contacts: transmission attempts outside a contact window are rejected with a transfer failure. Disagreement between the BPA's plan and channel truth surfaces as failures — which is the clock-skew / stale-plan test harness.
 
-Note the shape this takes in the current BPA: a rejection parks the peer's queue in `Waiting` until the next routing event (the RIB's notify machinery). In schedule-driven operation those events are exactly the contact-boundary route updates, so skew scenarios read as *stall-until-plan-correction*, not a retry storm — the exposing observable is latency, and the event stream timestamps make it measurable.
+Note the shape this takes in the current BPA: a rejection retains the peer's queued bundles in `Waiting` until the next routing event (the RIB's notify machinery). In schedule-driven operation those events are exactly the contact-boundary route updates, so skew scenarios read as *stall-until-plan-correction*, not a retry storm — the exposing observable is latency, and the event stream timestamps make it measurable.
 
 **Alternate: discovery-driven.** The TestCla registers/deregisters peers at contact open/close, acting as the contact plan's voice. This exercises the opportunistic-routing path and CLA-peer-event handling. Explicitly the non-default mode; useful, but not how a scheduled deployment runs.
 

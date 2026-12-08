@@ -170,11 +170,11 @@ impl BundleStorage for ObservedStorage {
     }
 }
 
-// Metadata storage that reports every park: each successful swap into
+// Metadata storage that reports every retention: each successful swap into
 // `Waiting` or `WaitingForService`.
 struct ObservedMetadata {
     inner: MetadataMemStorage,
-    parked_tx: flume::Sender<BundleStatus>,
+    retained_tx: flume::Sender<BundleStatus>,
 }
 
 #[async_trait]
@@ -200,7 +200,7 @@ impl MetadataStorage for ObservedMetadata {
                 BundleStatus::Waiting | BundleStatus::WaitingForService { .. }
             )
         {
-            let _ = self.parked_tx.send(status.clone());
+            let _ = self.retained_tx.send(status.clone());
         }
         Ok(swapped)
     }
@@ -911,7 +911,7 @@ async fn originate_drop_without_a_reason_returns_none_to_the_sender() {
 }
 
 // A slot an Ingress Classifier writes is persisted with the record and read
-// by an Egress filter after the store checkpoint: the bundle parks without a
+// by an Egress filter after the store checkpoint: the bundle is retained without a
 // route, so the Egress hook can only see what the store kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ingress_slot_reaches_egress_across_the_store() {
@@ -919,10 +919,10 @@ async fn ingress_slot_reaches_egress_across_the_store() {
     pack.ingress_classifier("writer", SlotWriter(7));
     let (seen_tx, seen_rx) = flume::unbounded();
     pack.egress_rewriter("reader", SlotReader { seen_tx });
-    let (parked_tx, parked_rx) = flume::unbounded();
+    let (retained_tx, retained_rx) = flume::unbounded();
     let metadata = Arc::new(ObservedMetadata {
         inner: MetadataMemStorage::new(None),
-        parked_tx,
+        retained_tx,
     });
     let (bpa, cla, forwarded_rx) = setup(
         Bpa::builder()
@@ -933,7 +933,7 @@ async fn ingress_slot_reaches_egress_across_the_store() {
 
     // No peer serves ipn:0.4 yet.
     let id = arrive(&cla, SOURCE, BundleFlags::default(), "ipn:0.4.99").await;
-    assert_eq!(next(&parked_rx).await, BundleStatus::Waiting);
+    assert_eq!(next(&retained_rx).await, BundleStatus::Waiting);
     let stored = metadata
         .get(&id)
         .await
@@ -945,7 +945,7 @@ async fn ingress_slot_reaches_egress_across_the_store() {
         "the slot is persisted"
     );
 
-    // A route appears: the parked record re-enters from the store.
+    // A route appears: the retained record re-enters from the store.
     cla.sink
         .get()
         .unwrap()

@@ -5818,7 +5818,7 @@ impl Classifier for KeyingClassifier {
 }
 
 // A Classifier-written `route_key` persists in the record's metadata and
-// drives the RIB lookup. Without it the unrouted bundle parks Waiting
+// drives the RIB lookup. Without it the unrouted bundle is retained in Waiting
 // forever, so the forward event is the proof.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn classifier_route_key_drives_the_lookup() {
@@ -5885,7 +5885,7 @@ impl Classifier for LocalKeyingClassifier {
     }
 }
 
-// A bundle parks under the inputs its lookup walked: one keyed onto a
+// A bundle is retained under the inputs its lookup walked: one keyed onto a
 // foreign EID waits for a route to its key, not for its destination's
 // service.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5919,7 +5919,7 @@ async fn a_keyed_local_destination_waits_for_its_key_route() {
     .unwrap();
 
     // A fresh arrival executes its routing decision before the CLA's
-    // dispatch returns, so the bundle has parked once it does: nothing
+    // dispatch returns, so the bundle has been retained once it does: nothing
     // routes its key yet.
     let (bundle, data) = Builder::new("ipn:0.3.1".parse().unwrap(), "ipn:0.1.77".parse().unwrap())
         .with_payload(Cow::Borrowed(b"Keyed away".as_slice()))
@@ -6059,8 +6059,8 @@ async fn dispatcher_handles_on_deliver_err() {
     .expect("dispatcher must call on_deliver")
     .unwrap();
 
-    // No quiesce is needed: the failed delivery's park re-checks the routing
-    // snapshot, so the bundle reaches the new receiver whether the park lands
+    // No quiesce is needed: the failed delivery's retention re-checks the routing
+    // snapshot, so the bundle reaches the new receiver whether the retention lands
     // before or after this registration's `WaitingForService` poll.
     failing.sink.get().unwrap().unregister().await;
     let (receiver, received_rx) = TestApp::new();
@@ -6074,7 +6074,7 @@ async fn dispatcher_handles_on_deliver_err() {
         received_rx.recv_async(),
     )
     .await
-    .expect("parked bundle must be re-delivered on re-registration")
+    .expect("retained bundle must be re-delivered on re-registration")
     .unwrap();
     assert_eq!(payload, Bytes::from_static(b"payload"));
 
@@ -6429,7 +6429,7 @@ struct BlockingCla {
     failure: fn() -> cla::Error,
 }
 
-// A synchronous failure that parks the bundle: any error but a cancellation.
+// A synchronous failure that retains the bundle: any error but a cancellation.
 fn transfer_failed() -> cla::Error {
     cla::Error::Internal("the transfer failed".into())
 }
@@ -6483,10 +6483,10 @@ impl Cla for BlockingCla {
 }
 
 // The route event's poll cannot see the bundle, claimed ForwardAckPending,
-// so the second offer can only come from the failure's park re-checking the
+// so the second offer can only come from the failure's retention re-checking the
 // routing snapshot captured when the transfer began.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn forward_failure_park_recheck_redispatches() {
+async fn forward_failure_retention_recheck_redispatches() {
     let bpa = Bpa::builder().build().await.unwrap();
     bpa.start(false).await;
 
@@ -6550,12 +6550,12 @@ async fn forward_failure_park_recheck_redispatches() {
         .await
         .unwrap();
 
-    // The synchronous failure parks the bundle, and the park detects the
+    // The synchronous failure retains the bundle, and the retention detects the
     // mid-flight routing change and re-dispatches.
     release_tx.send(()).expect("CLA gone");
     let offer = timeout(Duration::from_secs(5), offered_rx.recv_async())
         .await
-        .expect("The park's recheck must re-dispatch the bundle")
+        .expect("The retention's recheck must re-dispatch the bundle")
         .unwrap();
     assert_eq!(offer, id);
 
@@ -6563,7 +6563,7 @@ async fn forward_failure_park_recheck_redispatches() {
 }
 
 // A synchronous forward failure must not resurrect a bundle that was
-// resolved while its transfer was in flight: the failure's Waiting park is
+// resolved while its transfer was in flight: the failure's Waiting retention is
 // conditional and loses against the terminal claim.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forward_failure_never_resurrects_resolved_bundle() {
@@ -6665,7 +6665,7 @@ async fn assert_failure_never_resurrects(failure: fn() -> cla::Error) {
     // reaper's terminal claim would leave it (delete wins every race).
     metadata_store.tombstone(&id).await.unwrap();
 
-    // The failure's claim (the park, or the cancellation's re-claim) must lose
+    // The failure's claim (the retention, or the cancellation's re-claim) must lose
     // against the tombstone. `shutdown` joins the egress pollers and the
     // dispatch pool, so the resolution has fully run when it returns.
     release_tx.send(()).expect("CLA gone");
@@ -9461,31 +9461,31 @@ async fn stored_whole_from(saved_rx: &flume::Receiver<Bytes>, source: &Eid) -> P
     }
 }
 
-// Metadata storage that reports every fragment parked for reassembly: each
+// Metadata storage that reports every fragment retained for reassembly: each
 // successful swap into `AduFragment`, by bundle id.
 #[cfg(feature = "rfc9173")]
-struct FragmentParks {
+struct FragmentRetentions {
     inner: MetadataMemStorage,
-    parked_tx: flume::Sender<Id>,
+    retained_tx: flume::Sender<Id>,
 }
 
 #[cfg(feature = "rfc9173")]
-impl FragmentParks {
+impl FragmentRetentions {
     fn new() -> (Arc<Self>, flume::Receiver<Id>) {
-        let (parked_tx, parked_rx) = flume::unbounded();
+        let (retained_tx, retained_rx) = flume::unbounded();
         (
             Arc::new(Self {
                 inner: MetadataMemStorage::new(None),
-                parked_tx,
+                retained_tx,
             }),
-            parked_rx,
+            retained_rx,
         )
     }
 }
 
 #[cfg(feature = "rfc9173")]
 #[async_trait]
-impl MetadataStorage for FragmentParks {
+impl MetadataStorage for FragmentRetentions {
     async fn get(&self, bundle_id: &Id) -> StorageResult<Option<Bundle>> {
         self.inner.get(bundle_id).await
     }
@@ -9502,7 +9502,7 @@ impl MetadataStorage for FragmentParks {
     ) -> StorageResult<bool> {
         let swapped = self.inner.swap_status(bundle_id, expected, status).await?;
         if swapped && matches!(status, BundleStatus::AduFragment { .. }) {
-            let _ = self.parked_tx.send(bundle_id.clone());
+            let _ = self.retained_tx.send(bundle_id.clone());
         }
         Ok(swapped)
     }
@@ -9576,13 +9576,13 @@ impl MetadataStorage for FragmentParks {
     }
 }
 
-// The next fragment parked for reassembly.
+// The next fragment retained for reassembly.
 #[cfg(feature = "rfc9173")]
-async fn parked(parked_rx: &flume::Receiver<Id>) -> Id {
+async fn retained(retained_rx: &flume::Receiver<Id>) -> Id {
     // Event-driven wait; the timeout only bounds a regression.
-    timeout(Duration::from_secs(5), parked_rx.recv_async())
+    timeout(Duration::from_secs(5), retained_rx.recv_async())
         .await
-        .expect("timeout waiting for the park")
+        .expect("timeout waiting for the retention")
         .expect("channel closed")
 }
 
@@ -9764,15 +9764,15 @@ async fn a_relay_leaves_a_fragments_plaintext_payload_bib_unchecked() {
 
 // RFC 9172 §5.2: the reassembled bundle keeps fragment 0's BIB over the
 // restored payload and is stored without it once the check passes.
-// Fragment 1 is received once fragment 0 is parked for reassembly.
+// Fragment 1 is received once fragment 0 is retained for reassembly.
 #[cfg(feature = "rfc9173")]
 #[tokio::test]
 async fn a_destination_verifies_a_signed_payload_once_reassembled() {
     let (inbound, plaintext, keys) = with_protected_payload(LOCAL, true, false);
     let source: Eid = "ipn:0.2.1".parse().unwrap();
     let (first, second) = fragments(&inbound, 4000);
-    let (parks, parked_rx) = FragmentParks::new();
-    let (bpa, cla, saved_rx, _, _) = keyed_node(keys, None, Some(parks)).await;
+    let (retentions, retained_rx) = FragmentRetentions::new();
+    let (bpa, cla, saved_rx, _, _) = keyed_node(keys, None, Some(retentions)).await;
 
     receive_in(&cla, first.clone(), 1).await;
     assert_eq!(
@@ -9780,7 +9780,7 @@ async fn a_destination_verifies_a_signed_payload_once_reassembled() {
         first,
         "fragment 0 is stored as received"
     );
-    assert!(parked(&parked_rx).await.fragment_info.is_some());
+    assert!(retained(&retained_rx).await.fragment_info.is_some());
     receive_in(&cla, second, 3).await;
 
     let whole = stored_whole_from(&saved_rx, &source).await;
@@ -9823,11 +9823,11 @@ async fn a_tampered_fragment_fails_the_check_over_the_reassembled_payload() {
         data[last] ^= 0x01;
         Bytes::from(data)
     };
-    let (parks, parked_rx) = FragmentParks::new();
-    let (bpa, cla, saved_rx, deleted_rx, sent_rx) = keyed_node(keys, None, Some(parks)).await;
+    let (retentions, retained_rx) = FragmentRetentions::new();
+    let (bpa, cla, saved_rx, deleted_rx, sent_rx) = keyed_node(keys, None, Some(retentions)).await;
 
     receive_in(&cla, first, 1).await;
-    parked(&parked_rx).await;
+    retained(&retained_rx).await;
     receive_in(&cla, second, 1).await;
 
     assert_eq!(
@@ -9847,11 +9847,11 @@ async fn a_destination_decrypts_an_encrypted_payload_once_reassembled() {
     let (inbound, plaintext, keys) = with_protected_payload(LOCAL, true, true);
     let source: Eid = "ipn:0.2.1".parse().unwrap();
     let (first, second) = fragments(&inbound, 4000);
-    let (parks, parked_rx) = FragmentParks::new();
-    let (bpa, cla, saved_rx, _, _) = keyed_node(keys, None, Some(parks)).await;
+    let (retentions, retained_rx) = FragmentRetentions::new();
+    let (bpa, cla, saved_rx, _, _) = keyed_node(keys, None, Some(retentions)).await;
 
     receive_in(&cla, first, 1).await;
-    parked(&parked_rx).await;
+    retained(&retained_rx).await;
     receive_in(&cla, second, 3).await;
 
     let whole = stored_whole_from(&saved_rx, &source).await;
@@ -10038,11 +10038,11 @@ async fn an_unclocked_fragment_passes_admission_to_reassembly() {
     let (inbound, plaintext) = unclocked_with_bundle_age();
     let source: Eid = "ipn:0.9.1".parse().unwrap();
     let (first, second) = fragments(&inbound, 4000);
-    let (parks, parked_rx) = FragmentParks::new();
-    let (bpa, cla, saved_rx, _, _) = keyed_node(Vec::new(), None, Some(parks)).await;
+    let (retentions, retained_rx) = FragmentRetentions::new();
+    let (bpa, cla, saved_rx, _, _) = keyed_node(Vec::new(), None, Some(retentions)).await;
 
     receive_in(&cla, first, 1).await;
-    parked(&parked_rx).await;
+    retained(&retained_rx).await;
     receive_in(&cla, second, 1).await;
 
     let whole = stored_whole_from(&saved_rx, &source).await;
@@ -10098,11 +10098,12 @@ async fn a_classifier_claims_a_transit_fragment_set_for_reassembly() {
     let (inbound, plaintext, keys) = with_protected_payload(REMOTE, true, false);
     let source: Eid = "ipn:0.2.1".parse().unwrap();
     let (first, second) = fragments(&inbound, 4000);
-    let (parks, parked_rx) = FragmentParks::new();
-    let (bpa, cla, _, _, sent_rx) = keyed_node(keys, reassembling(Some(true)), Some(parks)).await;
+    let (retentions, retained_rx) = FragmentRetentions::new();
+    let (bpa, cla, _, _, sent_rx) =
+        keyed_node(keys, reassembling(Some(true)), Some(retentions)).await;
 
     receive_in(&cla, first, 1).await;
-    parked(&parked_rx).await;
+    retained(&retained_rx).await;
     receive_in(&cla, second, 1).await;
 
     let whole = forwarded_from(&sent_rx, &source).await;

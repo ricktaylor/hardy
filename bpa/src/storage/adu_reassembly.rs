@@ -70,7 +70,7 @@ impl Store {
         for (bundle_id, storage_name, _) in fragments.adus.values() {
             self.delete_data(storage_name).await;
             self.tombstone_metadata(bundle_id).await;
-            // Only the polled siblings were parked to AduFragment; the trigger
+            // Only the polled siblings were retained as AduFragment; the trigger
             // fragment (the one completing the set) is still in its own status,
             // so decrement its own gauge label, not AduFragment's.
             let state = if bundle_id == bundle.id() {

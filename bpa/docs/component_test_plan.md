@@ -91,8 +91,8 @@ The unit testing strategy focuses on isolating complex logic from the async runt
 
 | Test ID | Scenario | Procedure | Expected Result |
 | :--- | :--- | :--- | :--- |
-| **INT-BPA-05** | **`on_deliver` returns `Err`** | 1. Register an application whose `on_deliver` fails.<br>2. Originate a bundle to it from a second application.<br>3. Unregister the failing application and register a working one on the same service id. | The failed delivery parks the bundle `WaitingForService` rather than reporting it delivered and deleting it; the working receiver gets it re-delivered, payload intact. |
-| **INT-BPA-18** | **Unregistration during a delivery's load** | 1. Register a service; hold its claimed delivery's data load in storage.<br>2. Unregister the service, then release the load.<br>3. Register a service on the same id. | The departing service is never handed the bundle; it parks as `WaitingForService` and the next registration is delivered it, once (`bpa/tests/delivery_queue.rs`). |
+| **INT-BPA-05** | **`on_deliver` returns `Err`** | 1. Register an application whose `on_deliver` fails.<br>2. Originate a bundle to it from a second application.<br>3. Unregister the failing application and register a working one on the same service id. | The failed delivery retains the bundle as `WaitingForService` rather than reporting it delivered and deleting it; the working receiver gets it re-delivered, payload intact. |
+| **INT-BPA-18** | **Unregistration during a delivery's load** | 1. Register a service; hold its claimed delivery's data load in storage.<br>2. Unregister the service, then release the load.<br>3. Register a service on the same id. | The departing service is never handed the bundle; it is retained as `WaitingForService` and the next registration is delivered it, once (`bpa/tests/delivery_queue.rs`). |
 
 ### Suite F: Deferred CLA Transfer Outcomes
 

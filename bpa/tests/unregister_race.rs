@@ -2,8 +2,8 @@
 //! them: the `ForwardPending`/`ForwardAckPending` resets inside the RIB
 //! withdrawal run once no new send can re-enter the queue, so a concurrent
 //! forward holding a pre-withdrawal RIB snapshot either lands before the
-//! sweep (and is swept) or bounces off the closed queue (and is parked
-//! back to `Waiting` by its caller) — never stranded in `ForwardPending`
+//! sweep (and is swept) or bounces off the closed queue (and is retained
+//! in `Waiting` by its caller) — never stranded in `ForwardPending`
 //! on a dead peer.
 
 use core::num::{NonZeroU64, NonZeroUsize};

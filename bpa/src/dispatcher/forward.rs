@@ -29,8 +29,8 @@ impl Dispatcher {
         };
         let next_hop = next_hop.clone();
 
-        // Snapshot the routing table before the claim: the parks below
-        // re-check it to close the park-vs-poll window (see park_bundle).
+        // Snapshot the routing table before the claim: the retentions below
+        // re-check it to close the retain-vs-poll window (see retain_bundle).
         let seen = self.rib.table_snapshot();
 
         // A transfer commits at the claim, which the reaper defers, so a bundle
@@ -160,12 +160,12 @@ impl Dispatcher {
                 // bundle to Waiting, and reset the whole peer queue so its
                 // bundles await a fresh routing decision alongside it. The
                 // sweep touches only ForwardPending, never this claimed
-                // bundle, so it can run before the park.
+                // bundle, so it can run before the retention.
                 debug!(
                     "CLA indicates neighbour has gone, clearing queue assignment for peer {peer}"
                 );
                 self.store.reset_peer_queue(peer).await;
-                OfferOutcome::Parked(bundle, bundle::BundleStatus::Waiting, seen)
+                OfferOutcome::Retained(bundle, bundle::BundleStatus::Waiting, seen)
             }
             Err(cla::Error::StreamCancelled) => {
                 // A cancelled transfer is a failed acceptance, not evidence
@@ -178,14 +178,14 @@ impl Dispatcher {
                 metrics::counter!("bpa.bundle.forwarding.failed").increment(1);
                 debug!("Failed to forward bundle to peer {peer}: {e}, returning it to Waiting");
 
-                // Bundle-scoped evidence about a single transfer: park only
+                // Bundle-scoped evidence about a single transfer: retain only
                 // this bundle, leaving the rest of the peer's queue alone —
                 // resetting the queue is the response to link-scoped
                 // evidence. A synchronous failure, unlike a cancellation or
                 // the deferred `Failed` outcome, can be deterministic, so
                 // re-running dispatch inline could spin; the bundle waits in
                 // `Waiting` for the next routing or link event.
-                OfferOutcome::Parked(bundle, bundle::BundleStatus::Waiting, seen)
+                OfferOutcome::Retained(bundle, bundle::BundleStatus::Waiting, seen)
             }
         }
     }
@@ -237,9 +237,9 @@ impl Dispatcher {
             }
             cla::TransferOutcome::Failed => {
                 // Bundle-scoped evidence about a single transfer: re-run the
-                // routing decision now, rather than parking in Waiting (whose
+                // routing decision now, rather than retaining it in Waiting (whose
                 // semantic is "nowhere to go") or resetting the whole peer
-                // queue (link-scoped evidence). Dispatch parks the bundle in
+                // queue (link-scoped evidence). Dispatch retains the bundle in
                 // Waiting itself if no route remains, and its expiry
                 // checkpoint drops a bundle that expired during the deferred
                 // transfer.
@@ -305,7 +305,7 @@ impl Dispatcher {
         // `metadata.per_hop`) rebuild the wire blocks; nothing writes the
         // bumped values back: the rewrite is per-attempt and in-memory only, and
         // the cache mirrors the stored bytes, which stay as received. The cache
-        // IS observed again after this rewrite: a park's reaper expiry watch
+        // IS observed again after this rewrite: a retention's reaper expiry watch
         // reads `per_hop.bundle_age`, and needs the original, un-bumped value.
 
         let legacy = self.ipn_legacy_peers.iter().any(|p| p.matches(next_hop));

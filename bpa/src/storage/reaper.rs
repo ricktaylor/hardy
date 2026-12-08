@@ -185,7 +185,7 @@ impl Reaper {
                     // expiring either here would report a deletion that did
                     // not happen. Each hand-off resolves its own outcome — a
                     // completion tombstones truthfully, and every
-                    // non-terminal exit either parks the bundle (park_bundle
+                    // non-terminal exit either retains the bundle (retain_bundle
                     // re-arms this watch) or re-enters dispatch, whose expiry
                     // checkpoint drops it as LifetimeExpired.
                     if bundle.status.defers_expiry() {

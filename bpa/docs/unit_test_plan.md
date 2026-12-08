@@ -50,8 +50,8 @@ The following requirements are also verified by existing tests in this crate tha
 | [**2.1.9**](../../docs/requirements.md#bpsec-21) | Decrypted payload never exposed to filters. | `tests/filter_dispositions.rs::an_encrypted_payload_has_no_peek` |
 | [**6.1.13**](../../docs/requirements.md#cla-apis-61) | Failed transfer returns to routing. | `deferred_outcome_completed_resolves`, `deferred_outcome_failed_redispatches`, `deferred_outcome_peer_removal_resolves_unknown` |
 | [**6.1.14**](../../docs/requirements.md#cla-apis-61) | CLA told of acceptance or refusal. | `cla_streamed_ingress_truncation_is_refused`, `cla_segmented_without_final_is_refused` |
-| [**6.1.17**](../../docs/requirements.md#routing-61) | No route means wait, not drop. | `forward_failure_park_recheck_redispatches`, `a_keyed_local_destination_waits_for_its_key_route` |
-| [**7.3.2**](../../docs/requirements.md#storage-and-recovery-73) | Stored bundles resume after restart. | `src/dispatcher/restart.rs::restart_requeues_dispatch_pending_bundle`, `restart_reparks_delivery_statuses`, `restart_resets_ack_pending_transfer` |
+| [**6.1.17**](../../docs/requirements.md#routing-61) | No route means wait, not drop. | `forward_failure_retention_recheck_redispatches`, `a_keyed_local_destination_waits_for_its_key_route` |
+| [**7.3.2**](../../docs/requirements.md#storage-and-recovery-73) | Stored bundles resume after restart. | `src/dispatcher/restart.rs::restart_requeues_dispatch_pending_bundle`, `restart_retains_delivery_statuses`, `restart_resets_ack_pending_transfer` |
 | [**7.3.4**](../../docs/requirements.md#storage-and-recovery-73) | Storage recovery runs when the operator requests it at start-up. | The same three `restart.rs` tests start the BPA with recovery requested (`Bpa::start(true)`) and assert the recovered state |
 | [**13.1.1**](../../docs/requirements.md#egress-scheduling-131) | Selectable scheduling policy. | Custom `FlowControllerFactory` fixture in `tests/pipeline.rs` |
 | [**13.1.2**](../../docs/requirements.md#egress-scheduling-131) | FIFO per peer by default. | `src/policy/mod.rs::null_policy_is_one_total_queue` |
