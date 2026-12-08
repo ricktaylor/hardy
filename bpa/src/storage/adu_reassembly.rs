@@ -23,10 +23,10 @@ pub enum ReassemblyResult {
     NotReady,
     /// All fragments arrived and the ADU was successfully reassembled.
     /// `received_at` is the earliest arrival time across the fragment set: the
-    /// ADU has been arriving since its first fragment, and the ingress gate's
-    /// expiry estimate for no-clock sources (creation = received_at − age)
-    /// under-ages the bundle by the whole reassembly window if the reassembled
-    /// bundle carries a later fragment's arrival time.
+    /// ADU has been arriving since its first fragment, and the admission
+    /// checks' expiry estimate for no-clock sources (creation = received_at −
+    /// age) under-ages the bundle by the whole reassembly window if the
+    /// reassembled bundle carries a later fragment's arrival time.
     /// `origin` is the provenance of that earliest-arriving fragment, carried
     /// onto the reassembled bundle for the same reason.
     Done {

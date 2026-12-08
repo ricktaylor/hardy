@@ -292,7 +292,7 @@ async fn send(
         )
         .await
     {
-        // A bundle the BPA drops at the originate door — by a Drop route or
+        // A bundle the BPA drops at origination — by a Drop route or
         // an origination check — never reaches a hop that could report it.
         // That is this node's own verdict, not the peer's, so it leaves the
         // peer's handling of such a bundle untested and is an error here.

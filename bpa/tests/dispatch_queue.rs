@@ -302,7 +302,7 @@ async fn stale_poller_duplicate_never_redelivers() {
         .unwrap();
     bpa.start(false).await;
 
-    // Both originate and fresh CLA arrivals now route at their doors and
+    // Both originate and fresh CLA arrivals now route at reception and
     // execute directly, so the dispatch queue (and the DispatchPending
     // state this rig arms) belongs to the re-dispatch paths. The feeder
     // here is the service-registration poll: bundles originated to a
@@ -568,7 +568,7 @@ async fn slow_claim_does_not_serialize_dispatch() {
         .unwrap();
     bpa.start(false).await;
 
-    // Originate and CLA arrivals route at their doors, so the dispatch
+    // Originate and CLA arrivals route at reception, so the dispatch
     // queue belongs to the re-dispatch paths: originate to not-yet-
     // registered services (parking WaitingForService), then register them
     // — each registration poll pushes its bundle through dispatch_bundle

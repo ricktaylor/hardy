@@ -194,7 +194,7 @@ deletes the bundle (RFC 9171 §5.4.2) and reports the deletion with reason 6,
 shows an unroutable destination.
 
 The embedded BPA has no store to hold a bundle in until a route appears, so
-a destination it cannot route is dropped at the door rather than queued.
+a destination it cannot route is dropped at origination rather than queued.
 Give `--via` the next hop whenever the peer is not the destination's own
 node; without it the bundle is routed to the destination's node, which only
 the peer itself can be.
@@ -301,7 +301,7 @@ bp send -S ipn:1.5 -l 2d -f payload.bin ipn:2.1 192.168.1.10:4556
 | `2` | The bundle never left this node, or the peer could not be reached. |
 | `130` | Ctrl+C arrived before the bundle's fate was known. |
 
-A bundle the embedded BPA drops at the door, or deletes and reports to itself, exits `2` and not `1`: it was never offered to the peer, so it says nothing about what the peer would have done with it. The line on standard error says the bundle never left this node, and names `--via` when no next hop was given.
+A bundle the embedded BPA drops at origination, or deletes and reports to itself, exits `2` and not `1`: it was never offered to the peer, so it says nothing about what the peer would have done with it. The line on standard error says the bundle never left this node, and names `--via` when no next hop was given.
 
 ## bundle
 

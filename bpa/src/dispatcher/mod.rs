@@ -57,7 +57,7 @@ pub struct Config {
     /// flight, whatever lane count it declares.
     pub delivery_lane_cap: NonZeroU32,
     pub max_bundle_size: Option<NonZeroU64>,
-    /// Pre-drain gate: require primary-block integrity protection
+    /// Admission checks: require primary-block integrity protection
     /// (RFC 9171 §4.3.1).
     pub primary_block_integrity: bool,
     /// Peers whose next hop requires legacy 2-element IPN EID encoding in

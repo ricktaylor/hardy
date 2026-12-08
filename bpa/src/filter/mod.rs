@@ -59,8 +59,8 @@
 //!
 //! | Hook | `Drop(Some(reason))` | `Drop(None)` | chain failure |
 //! |---|---|---|---|
-//! | Originate | the reason returns to the caller as `services::Error::Dropped` (pre-store: no report is ever sent) | same, with `None` | none — like Ingress, the chain runs on the door's own header decode |
-//! | Ingress | dropped before anything is stored, with one reception + deletion report per the bundle's request flags | the same, without the deletion assertion even when the flags request one (a requested reception report is still sent) | none — the chain decodes nothing itself: it runs on the gate's header decode, whose failures are the header pass's |
+//! | Originate | the reason returns to the caller as `services::Error::Dropped` (pre-store: no report is ever sent) | same, with `None` | none — like Ingress, the chain runs on reception's own header decode |
+//! | Ingress | dropped before anything is stored, with one reception + deletion report per the bundle's request flags | the same, without the deletion assertion even when the flags request one (a requested reception report is still sent) | none — the chain decodes nothing itself: it runs on reception's header decode, whose failures are the header pass's |
 //! | Deliver | dropped with a flag-gated deletion report | deleted silently | fatal (below) |
 //!
 //! `bpa.filter.filtered` counts every Drop and `bpa.filter.modified` every
@@ -191,7 +191,7 @@ impl<'a> VerifyContext<'a> {
     /// `None` for a payload a BCB covers, as no filter reads an encrypted
     /// payload, and for a fragment past the payload's start, whose bytes are
     /// not the payload's prefix: the reassembled bundle is peeked when it
-    /// re-crosses the Ingress gate.
+    /// passes the admission checks again.
     #[must_use]
     pub fn payload_peek(&self) -> Option<&'a [u8]> {
         self.peek

@@ -225,7 +225,7 @@ impl services::ApplicationSink for Sink {
             .ok_or(services::Error::Disconnected)?;
 
         // Registration teardown wakes an in-flight send exactly as on the
-        // raw door: the token races every pull, sink-side.
+        // a raw originate: the token races every pull, sink-side.
         let mut stream = crate::stream::CancellableReceiver {
             inner: stream,
             token: service.cancel.clone(),

@@ -55,8 +55,8 @@ use crate::{
 #[derive(Debug, Error)]
 pub enum Error {
     /// The operation names a block kind outside the extension scope: the
-    /// payload and primary blocks are never editable here, and BIB/BCB
-    /// are the BPSec seams' monopoly.
+    /// payload and primary blocks are never editable here, and only BPSec
+    /// edits BIB/BCB.
     #[error("An ExtensionEditor cannot edit {0:?} blocks")]
     ReservedType(Type),
 

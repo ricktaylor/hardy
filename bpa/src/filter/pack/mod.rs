@@ -111,9 +111,9 @@ impl FilterPack {
     /// Appends a [`Verifier`] to the Ingress chain, declaring a `peek`-byte
     /// payload prefix.
     ///
-    /// The Ingress gate holds the payload's first min(P, payload length) bytes,
-    /// up to P per concurrent arrival before header verification, P being
-    /// the largest peek declared at that hook; see
+    /// The admission checks hold the payload's first min(P, payload length)
+    /// bytes, up to P per concurrent arrival before header verification, P
+    /// being the largest peek declared at that hook; see
     /// [`VerifyContext::payload_peek`](crate::filter::VerifyContext::payload_peek).
     pub fn ingress_verifier_with_peek(
         &mut self,
@@ -138,9 +138,9 @@ impl FilterPack {
     /// Appends a [`Verifier`] to the Originate chain, declaring a
     /// `peek`-byte payload prefix.
     ///
-    /// The Originate door holds the payload's first min(P, payload length) bytes,
-    /// up to P per concurrent arrival before header verification, P being
-    /// the largest peek declared at that hook; see
+    /// Originate reception holds the payload's first min(P, payload length)
+    /// bytes, up to P per concurrent arrival before header verification, P
+    /// being the largest peek declared at that hook; see
     /// [`VerifyContext::payload_peek`](crate::filter::VerifyContext::payload_peek).
     pub fn originate_verifier_with_peek(
         &mut self,
@@ -193,9 +193,9 @@ impl FilterPack {
     /// Appends a [`Classifier`] to the Ingress chain, declaring a
     /// `peek`-byte payload prefix.
     ///
-    /// The Ingress gate holds the payload's first min(P, payload length) bytes,
-    /// up to P per concurrent arrival before header verification, P being
-    /// the largest peek declared at that hook; see
+    /// The admission checks hold the payload's first min(P, payload length)
+    /// bytes, up to P per concurrent arrival before header verification, P
+    /// being the largest peek declared at that hook; see
     /// [`VerifyContext::payload_peek`](crate::filter::VerifyContext::payload_peek).
     pub fn ingress_classifier_with_peek(
         &mut self,
@@ -221,9 +221,9 @@ impl FilterPack {
     /// Appends a [`Classifier`] to the Originate chain, declaring a
     /// `peek`-byte payload prefix.
     ///
-    /// The Originate door holds the payload's first min(P, payload length) bytes,
-    /// up to P per concurrent arrival before header verification, P being
-    /// the largest peek declared at that hook; see
+    /// Originate reception holds the payload's first min(P, payload length)
+    /// bytes, up to P per concurrent arrival before header verification, P
+    /// being the largest peek declared at that hook; see
     /// [`VerifyContext::payload_peek`](crate::filter::VerifyContext::payload_peek).
     pub fn originate_classifier_with_peek(
         &mut self,

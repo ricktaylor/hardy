@@ -2710,7 +2710,7 @@ async fn scheduled_removal_is_absent_at_delivery() {
         del.blocks
             .values()
             .all(|b| b.block_type != Type::Unrecognised(999)),
-        "the deferred removal is applied at the deliver door"
+        "the deferred removal is applied at delivery"
     );
     assert!(del.blocks.contains_key(&1), "the payload survives");
 
@@ -2719,7 +2719,7 @@ async fn scheduled_removal_is_absent_at_delivery() {
 
 // Splices an unrecognised block (type 999, block 2) flagged
 // `delete_block_on_failure` between `base`'s primary and its first
-// canonical block: the ingress gate schedules it for removal.
+// canonical block: the admission checks schedule it for removal.
 fn with_deletable_unknown(base: &Bytes) -> Bytes {
     let unknown = emit_array(Some(5), |a| {
         a.emit(&999u64); // Unrecognised block type.
@@ -3256,7 +3256,7 @@ async fn originate_raw(svc: &EchoService, data: Bytes) -> services::Result<Id> {
     svc.sink.get().unwrap().send(&mut rx).await
 }
 
-// Sends `data` through the raw service door and returns the bundle the
+// Sends `data` as a raw originate and returns the bundle the
 // CLA forwards: origination admitted it.
 async fn originate_raw_and_forward(
     svc: &EchoService,
@@ -4089,7 +4089,7 @@ async fn cla_streamed_ingress_truncation_is_refused() {
     bpa.shutdown().await;
 }
 
-// A CLA-door node with an application on ipn:0.1.42, for the abandoned
+// A CLA-reception node with an application on ipn:0.1.42, for the abandoned
 // transfer tests: the BPA, the application's delivery receiver, and the CLA.
 async fn abandoned_transfer_setup() -> (
     Bpa,
@@ -4457,7 +4457,7 @@ async fn segmented_admission_drops_before_draining_payload() {
     let local_dest: Eid = "ipn:0.1.42".parse().unwrap();
     let payload = vec![0xA5_u8; 20_000];
 
-    // Expired — gated on lifetime; the payload tail must stay un-pulled.
+    // Expired — dropped on lifetime; the payload tail must stay un-pulled.
     let bundle = build_expired_bundle(&remote_source, &local_dest, &payload);
     let mut stream = SegmentReceiver::new(&bundle, 1000);
     assert_eq!(
@@ -4469,7 +4469,7 @@ async fn segmented_admission_drops_before_draining_payload() {
         "expired bundle must be dropped before the payload tail is drained"
     );
 
-    // Hop-exhausted — gated on hop count; same expectation.
+    // Hop-exhausted — dropped on hop count; same expectation.
     let bundle = build_hop_exhausted_bundle(&remote_source, &local_dest, &payload);
     let mut stream = SegmentReceiver::new(&bundle, 1000);
     assert_eq!(
@@ -4481,7 +4481,7 @@ async fn segmented_admission_drops_before_draining_payload() {
         "hop-exhausted bundle must be dropped before the payload tail is drained"
     );
 
-    // Control: a valid bundle of the same size passes the gate, drains fully,
+    // Control: a valid bundle of the same size passes the admission checks,
     // drains fully, and delivers, so the dropped bundles' un-pulled segments
     // are the admission checks at work, not a stalled stream.
     let valid = build_bundle(&remote_source, &local_dest, &payload);
@@ -4505,7 +4505,7 @@ async fn segmented_admission_drops_before_draining_payload() {
     assert_eq!(delivered.as_ref(), payload.as_slice());
     assert!(
         app_rx.is_empty(),
-        "neither gated bundle should have been delivered"
+        "neither dropped bundle should have been delivered"
     );
 
     bpa.shutdown().await;
@@ -4594,7 +4594,7 @@ async fn admission_reports_hop_exhaustion_but_not_expiry() {
     let parsed = parse(report).expect("Failed to parse forwarded bundle");
     assert!(
         parsed.bundle.primary.flags.is_admin_record,
-        "only status reports may leave the node for a gated bundle"
+        "only status reports may leave the node for a bundle the admission checks drop"
     );
     assert_eq!(parsed.bundle.primary.destination, remote_source);
     let body = parsed
@@ -5799,9 +5799,9 @@ async fn ingress_disposes_of_a_payload_declared_to_u64_max() {
     headers.extend_from_slice(&[0x86, 0x01, 0x01, 0x04, 0x02, 0x5b]);
     headers.extend_from_slice(&len.to_be_bytes());
 
-    // The headers arrive whole and the source then parks forever, so a door
-    // that admitted the declaration would wait on the payload. The timeout
-    // only bounds a regression.
+    // The headers arrive whole and the source then parks forever, so a
+    // reception that admitted the declaration would wait on the payload. The
+    // timeout only bounds a regression.
     let mut stream = ParkedReceiver::new(&headers, headers.len(), 1);
     assert_eq!(
         timeout(
@@ -7188,7 +7188,7 @@ async fn admission_rejects_unprotected_primary_block() {
     bpa.shutdown().await;
     assert!(
         app_rx.is_empty(),
-        "an unprotected primary block must be rejected at the gate"
+        "an unprotected primary block must be rejected in the admission checks"
     );
 }
 
@@ -7671,8 +7671,8 @@ async fn a_route_changed_during_the_drain_is_decided_again() {
         .await
         .unwrap();
 
-    // The gate decided on the old route; move it to the new peer while the
-    // payload is still arriving.
+    // The admission checks decided on the old route; move it to the new
+    // peer while the payload is still arriving.
     assert!(
         routes
             .add_route("ipn:0.3.*".parse().unwrap(), new_via, 1)
@@ -7887,8 +7887,8 @@ async fn originate_route_drop_never_awaits_the_payload() {
         )))
     ));
 
-    // Silent Drop: the originator still gets an error where the CLA gate
-    // drops silently.
+    // Silent Drop: the originator still gets an error where the CLA admission
+    // checks drop silently.
     let data = oversized("ipn:0.9.98");
     let mut stream = ParkedReceiver::new(&data, 1000, 3);
     let result = timeout(
@@ -7907,9 +7907,9 @@ async fn originate_route_drop_never_awaits_the_payload() {
     );
 }
 
-// The ADU doors refuse a bundle that expires at creation, as the raw door's
-// admission gate does: a zero lifetime surfaces as `Dropped(LifetimeExpired)`
-// with nothing admitted, whole-buffer or streamed.
+// ADU originate reception refuses a bundle that expires at creation, as the
+// raw originate admission checks do: a zero lifetime surfaces as
+// `Dropped(LifetimeExpired)` with nothing admitted, whole-buffer or streamed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adu_originate_refuses_a_zero_lifetime() {
     let (bpa, _svc, forwarded_rx, _) = streamed_originate_setup().await;
@@ -7934,8 +7934,9 @@ async fn adu_originate_refuses_a_zero_lifetime() {
         Err(services::Error::Dropped(Some(ReasonCode::LifetimeExpired)))
     ));
 
-    // The streamed door, the same refusal before the payload is pulled: the
-    // source pends forever if pulled. The timeout only bounds a regression.
+    // The streamed originate, the same refusal before the payload is
+    // pulled: the source pends forever if pulled. The timeout only bounds a
+    // regression.
     let mut stream = ParkedReceiver::new(b"expired", 7, 0);
     let result = timeout(
         Duration::from_secs(5),

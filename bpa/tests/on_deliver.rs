@@ -1,6 +1,6 @@
 //! Integration tests for `Service::on_deliver` — the streamed delivery
-//! door — and `stream::buffer_stream`, the whole-buffer convenience used by
-//! services that need a contiguous bundle.
+//! entry point — and `stream::buffer_stream`, the whole-buffer convenience
+//! used by services that need a contiguous bundle.
 
 use core::{num::NonZeroU64, time::Duration};
 use std::{
@@ -447,7 +447,7 @@ async fn stream_to_service(builder: BpaBuilder) -> (Id, Vec<Segment>, u64, Bytes
         total_len,
     } = recv_event(&events_rx, 5).await
     else {
-        panic!("Expected the streamed door, got another event");
+        panic!("Expected the streamed delivery, got another event");
     };
 
     // A completed shutdown is the barrier: nothing else reaches the service.
@@ -583,7 +583,7 @@ async fn failed_streamed_delivery_parks_and_redelivers() {
         .await
         .unwrap();
     let Event::Streamed { segments, .. } = recv_event(&events_rx, 10).await else {
-        panic!("Expected re-delivery through the streamed door");
+        panic!("Expected re-delivery through the streamed entry point");
     };
     assert!(matches!(segments.last(), Some(Segment::Final(_))));
 
@@ -1034,7 +1034,7 @@ async fn a_service_receives_an_accepted_payload_in_plaintext() {
     );
 
     let Event::Streamed { segments, .. } = recv_event(&events_rx, 5).await else {
-        panic!("Expected the streamed door, got another event");
+        panic!("Expected the streamed delivery, got another event");
     };
     let mut buf = Vec::new();
     for segment in segments {

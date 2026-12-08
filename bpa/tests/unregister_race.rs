@@ -434,7 +434,7 @@ async fn racing_forward_is_not_stranded_by_unregister() {
     // Bundle A occupies the egress consumer: it is claimed out of the queue
     // and parked inside the CLA's forward.
     let (a_id, mut a_data) = build_bundle("ipn:0.2.1", "ipn:0.3.1");
-    // Routing happens at the ingress gate and the forward executes on the
+    // Routing happens in the admission checks and the forward executes on the
     // dispatching task, so a dispatch whose transfer stalls must not be
     // awaited inline: spawn it, as a real CLA session task would.
     let a_dispatch = {

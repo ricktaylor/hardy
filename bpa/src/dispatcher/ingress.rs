@@ -95,10 +95,10 @@ struct PayloadStages {
 // (truncation, the size cap) and its custodian keeps responsibility.
 pub(super) enum Received {
     /// Admitted: the bundle ran the Ingress chain, was written once to the
-    /// metadata store, and had the gate's routing decision executed (or
-    /// queued for dispatch).
+    /// metadata store, and had the admission checks' routing decision
+    /// executed (or queued for dispatch).
     Dispatched,
-    /// Accepted and disposed of internally (invalid, gate-rejected,
+    /// Accepted and disposed of internally (invalid, admission-rejected,
     /// chain-dropped, duplicate) — reports emitted where possible; nothing
     /// dispatched.
     Disposed,
@@ -112,7 +112,7 @@ impl Dispatcher {
     //
     // The return value is the acceptance verdict (the `cla::Sink::dispatch`
     // contract): `Accepted` covers every internally-disposed case (invalid,
-    // gate-rejected, duplicate) too — refusing an invalid bundle would
+    // admission-rejected, duplicate) too — refusing an invalid bundle would
     // invite the previous node's custody/retransmission machinery to resend
     // identical bytes forever, so the first BPA to detect a content problem
     // accepts and terminates the bundle. `Refused` is reserved for transfers
@@ -123,12 +123,13 @@ impl Dispatcher {
     //
     // # Bundle State
     //
-    // - `process_received_bundle()` runs the Ingress filter and the gate
-    //   route lookup, writes the record once at `Dispatching`, and executes
-    //   the routing decision through `execute_admitted` — fresh arrivals do
-    //   not transit the dispatch queue (`DispatchPending` belongs to the
-    //   re-dispatch paths), except the admin-endpoint and fragment arms,
-    //   which queue for the processing pool.
+    // - `process_received_bundle()` runs the Ingress filter and the route
+    //   lookup in the admission checks, writes the record once at
+    //   `Dispatching`, and executes the routing decision through
+    //   `execute_admitted` — fresh arrivals do not transit the dispatch
+    //   queue (`DispatchPending` belongs to the re-dispatch paths), except
+    //   the admin-endpoint and fragment arms, which queue for the processing
+    //   pool.
     //
     // See [Bundle State Machine Design](../../docs/bundle_state_machine_design.md)
     // for the complete state transition diagram.
@@ -161,9 +162,10 @@ impl Dispatcher {
         }
     }
 
-    // Shared bundle processing: parse and validate the headers, gate them
-    // (the Ingress chain and the route lookup among the gate's checks), drain
-    // and store the payload, report, and execute the routing decision.
+    // Shared bundle processing: parse and validate the headers, run the
+    // admission checks on them (the Ingress chain and the route lookup among
+    // them), drain and store the payload, report, and execute the routing
+    // decision.
     //
     // Called from the CLA ingress path (`receive_bundle`), the ADU
     // reassembly path (`reassemble`), and restart orphan recovery. Handles
@@ -171,8 +173,8 @@ impl Dispatcher {
     // counted, and dropped with status reports where possible (`Disposed`);
     // only truncation and the size cap refuse (`Refused`). An admitted
     // bundle runs the Ingress chain, is written once to the metadata store
-    // (the P1 checkpoint), and has its gate routing decision executed or
-    // queued for dispatch (`Dispatched`).
+    // (the P1 checkpoint), and has the admission checks' routing decision
+    // executed or queued for dispatch (`Dispatched`).
     //
     // Every caller hands the bundle as a segment stream — a caller holding
     // whole bytes passes them directly (`Bytes` is a `Receiver<Segment>`) —
@@ -265,10 +267,10 @@ impl Dispatcher {
             );
         }
 
-        // Early-reject gate (lifetime / hop) before the payload is drained, so a
-        // dead bundle is dropped having spooled nothing. (The dispatch expiry
-        // checkpoint re-checks lifetime after the store — a cheap, harmless
-        // overlap.)
+        // Early-reject admission check (lifetime / hop) before the payload is
+        // drained, so a dead bundle is dropped having spooled nothing. (The
+        // dispatch expiry checkpoint re-checks lifetime after the store — a
+        // cheap, harmless overlap.)
         if let Some(reason) = hv.admission_reason(metadata.received_at()) {
             count_received_dropped(&reason);
             if let ReasonCode::LifetimeExpired = reason {
@@ -341,7 +343,7 @@ impl Dispatcher {
 
         // Every arrival spools through the store's streaming seam — the
         // resident head may include payload bytes, or the whole bundle, so
-        // there is one store path, not a resident/streamed fork. The door
+        // there is one store path, not a resident/streamed fork. Reception
         // owns the validation: a `ValidatingReceiver` decorates the arrival
         // and `Store::save` is the validation-blind drain. For a
         // complete-at-head arrival the decorator yields the head as the
@@ -349,9 +351,10 @@ impl Dispatcher {
         // took the arrival's `Final`, so the inner stream is not pulled again.
         debug_assert!(metadata.storage_name.is_none());
 
-        // The gate decisions settle before the payload drains, so a rejected
-        // arrival returns here having spooled nothing; the producer learns
-        // the verdict from the door's return, never from the stream.
+        // The admission decisions settle before the payload drains, so a
+        // rejected arrival returns here having spooled nothing; the producer
+        // learns the verdict from the entry point's return, never from the
+        // stream.
         let Some(Admitted { decision, roles }) = self
             .decide_admission(&mut parsed, &mut metadata, &*keys, report)
             .await
@@ -673,7 +676,7 @@ impl Dispatcher {
                 };
                 // Complete but unacceptable: the transfer was accepted,
                 // so this node owns the bundle and terminates it —
-                // reported like the sibling gate drops (RFC 9171
+                // reported like the sibling admission drops (RFC 9171
                 // §5.6/§5.10). Nothing was stored: the decorator failed
                 // the drain before its `Final`.
                 debug!("Streamed payload rejected: {failure}");
@@ -697,7 +700,7 @@ impl Dispatcher {
         // Reception happened, so report it (when requested) before the duplicate
         // check: RFC 9171 §5.6 reports on reception, so a replayed/duplicate
         // bundle is still reported as received. (The Ingress chain already ran
-        // at the pre-drain gate; a chain drop reported itself there.)
+        // in the admission checks; a chain drop reported itself there.)
         self.report_bundle_reception(
             bundle.primary(),
             bundle.metadata.received_at(),
@@ -706,10 +709,10 @@ impl Dispatcher {
         )
         .await;
 
-        // `insert_metadata` is the authoritative atomic dup check: the gate's
-        // advisory `seen_recently` probe only sees committed records, so duplicate
-        // copies racing in concurrently both spool and settle here — the
-        // loser is dropped and never dispatched.
+        // `insert_metadata` is the authoritative atomic dup check: the
+        // admission checks' advisory `seen_recently` probe only sees committed
+        // records, so duplicate copies racing in concurrently both spool and
+        // settle here — the loser is dropped and never dispatched.
         //
         // A duplicate *invalid* bundle (rejected before reaching here) isn't
         // deduplicated — a replay re-parses and may re-report. Accepted, not fixed:
@@ -731,19 +734,19 @@ impl Dispatcher {
         metrics::gauge!("bpa.bundle.status", "state" => status_label(&bundle.status))
             .increment(1.0);
 
-        // Execute the gate's routing decision of record, made again if the
-        // table changed during the drain. Fresh arrivals do not transit the
-        // dispatch queue (`DispatchPending` belongs to the re-dispatch paths:
-        // parks, polls, sweeps, restart, transfer outcomes), except the
-        // admin-endpoint and fragment arms (see `execute_admitted`). A crash
-        // between the insert above and this execution recovers through
-        // restart's `Dispatching` arm, which re-dispatches with a fresh
-        // lookup.
+        // Execute the admission checks' routing decision of record, made
+        // again if the table changed during the drain. Fresh arrivals do not
+        // transit the dispatch queue (`DispatchPending` belongs to the
+        // re-dispatch paths: parks, polls, sweeps, restart, transfer
+        // outcomes), except the admin-endpoint and fragment arms (see
+        // `execute_admitted`). A crash between the insert above and this
+        // execution recovers through restart's `Dispatching` arm, which
+        // re-dispatches with a fresh lookup.
         self.execute_admitted(bundle, decision).await;
         Received::Dispatched
     }
 
-    // The gate decisions for an admitted header chain: the Ingress filter
+    // The admission decisions for an admitted header chain: the Ingress filter
     // chain, then the route lookup — the decision of record. These settle
     // before the payload drains, so a rejection (`None`) returns with
     // nothing spooled or persisted. All rejection counting and reporting
@@ -764,7 +767,7 @@ impl Dispatcher {
         // (RFC 9171 §5.6 reports on reception; dedup is a dispatch
         // concern), exactly as the post-spool duplicate path reports it.
         if self.store.seen_recently(&parsed.bundle.primary.id) {
-            debug!("Duplicate bundle detected at the ingress gate");
+            debug!("Duplicate bundle detected in the admission checks");
             metrics::counter!("bpa.bundle.received.duplicate").increment(1);
             self.report_bundle_reception(
                 &parsed.bundle.primary,
@@ -776,7 +779,7 @@ impl Dispatcher {
             return None;
         }
 
-        // Ingress chain at the pre-drain gate, on the resident prefix: the
+        // Ingress chain in the admission checks, on the resident prefix: the
         // headers and whatever of the payload has arrived, at least the held
         // peek. It runs synchronously on the parse and writes the metadata
         // in place, so a Classifier's deltas survive. A filter reading a
@@ -798,9 +801,9 @@ impl Dispatcher {
             return None;
         }
 
-        // Route at the gate — the decision of record for this arrival,
-        // carrying the table it was made against: the commit decides again
-        // if the table changed during the drain. An explicit Drop route
+        // Route in the admission checks — the decision of record for this
+        // arrival, carrying the table it was made against: the commit decides
+        // again if the table changed during the drain. An explicit Drop route
         // rejects the bundle here — doomed traffic is never persisted, and
         // the caller's cancel stops its drain mid-stream. Placement after
         // the chain is deliberate: a filter Drop keeps precedence, and the
@@ -809,13 +812,13 @@ impl Dispatcher {
         if let Some(DispatchAction::Drop(reason)) = decision.action {
             let label = reason.unwrap_or(ReasonCode::NoAdditionalInformation);
             count_received_dropped(&label);
-            // Drop-with-reason reports like the sibling gate drops;
+            // Drop-with-reason reports like the sibling admission drops;
             // Drop-without-reason is silent — not even the reception
             // report, which a bundle dropped by dispatch's delete_bundle
             // path has already had.
             match reason {
                 Some(reason) => {
-                    debug!("Route lookup drops the bundle at the ingress gate: {reason:?}");
+                    debug!("Route lookup drops the bundle in the admission checks: {reason:?}");
                     self.report_bundle_reception(
                         &parsed.bundle.primary,
                         metadata.received_at(),
@@ -824,7 +827,7 @@ impl Dispatcher {
                     )
                     .await;
                 }
-                None => debug!("Route lookup silently drops the bundle at the ingress gate"),
+                None => debug!("Route lookup silently drops the bundle in the admission checks"),
             }
             return None;
         }

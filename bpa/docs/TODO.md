@@ -28,9 +28,9 @@ Two non-atomic await sequences in the CLA/routing registries can race and leave 
 
 **`unregister_agent` name-reuse race (`src/routing/rib.rs`, review #15).** `unregister_agent` removes the agent from the name map, `await`s `agent.on_unregister()` (arbitrary duration — e.g. a gRPC proxy drain), then calls `remove_by_source(name)`. A new agent that registers under the same name during that await (the map slot is already free) has its freshly-installed routes deleted by the stale `remove_by_source`, which matches purely on the source string. Fix needs an identity/generation token so `remove_by_source` only removes routes owned by the unregistering agent instance, not a same-named successor.
 
-## The input doors' post-drain tail is not cancellation-safe
+## Reception's post-drain tail is not cancellation-safe
 
-The input doors finish on the caller's task: after the drain, the record is inserted (`Store::insert_metadata`), then its routing decision is executed (`execute_admitted`), at CLA ingress (`dispatcher/ingress.rs`) and at both originate doors (`dispatcher/originate.rs`). A caller that drops the door's future between the two, such as an application that wraps `ApplicationSink::send` in a timeout or a task that is aborted, leaves a committed `Dispatching` record that nothing executes until restart's `Dispatching` arm recovers it or the bundle expires, and the `bpa.bundle.status` gauge, incremented after the insert, is one short. The in-tree memory backends never yield inside `insert`, so the test suite cannot observe this; the sqlite and postgres backends do. A dropped future is not a crash, so restart recovery is the wrong remedy for it. Target: run the tail (insert, then execute) on the dispatcher's processing pool, so that caller cancellation cannot land between the two, at all three doors.
+Reception finishes on the caller's task: after the drain, the record is inserted (`Store::insert_metadata`), then its routing decision is executed (`execute_admitted`), at CLA ingress (`dispatcher/ingress.rs`) and at both originate receptions (`dispatcher/originate.rs`). A caller that drops the call's future between the two, such as an application that wraps `ApplicationSink::send` in a timeout or a task that is aborted, leaves a committed `Dispatching` record that nothing executes until restart's `Dispatching` arm recovers it or the bundle expires, and the `bpa.bundle.status` gauge, incremented after the insert, is one short. The in-tree memory backends never yield inside `insert`, so the test suite cannot observe this; the sqlite and postgres backends do. A dropped future is not a crash, so restart recovery is the wrong remedy for it. Target: run the tail (insert, then execute) on the dispatcher's processing pool, so that caller cancellation cannot land between the two, at all three receptions.
 
 ## Bundle cancellation (dropped 2026-08-21, re-owned by grpc-api-v1)
 
@@ -66,7 +66,7 @@ Ownership does not change: the component keeps owning its Sink, and the per-call
 
 Open bpa-side items from the `refactor/bpv7-parse` deep review that no leg of the refactor train addresses. The bpv7-crate siblings live in `bpv7/docs/TODO.md` under the same heading.
 
-**No status report for structurally corrupt extension blocks (B4 residual).** The pre-drain gate restored reports for keyed-validation failures, but a bundle whose primary parses and whose extension block is *structurally* corrupt still hard-fails `BundleParser::push/finish` with no recoverable bundle id — no §5.6 report to `report_to`, only a `received.dropped` counter. Fixing it means recovering the primary-block fields from the partial parse (the parser has them by the time the bad block fails) and threading them to the report path. Related conformance shape: the reception-then-deletion report pairing recorded in [`design.md`](design.md#ingress-status-reports).
+**No status report for structurally corrupt extension blocks (B4 residual).** The admission checks restored reports for keyed-validation failures, but a bundle whose primary parses and whose extension block is *structurally* corrupt still hard-fails `BundleParser::push/finish` with no recoverable bundle id — no §5.6 report to `report_to`, only a `received.dropped` counter. Fixing it means recovering the primary-block fields from the partial parse (the parser has them by the time the bad block fails) and threading them to the report path. Related conformance shape: the reception-then-deletion report pairing recorded in [`design.md`](design.md#ingress-status-reports).
 
 **De-flake `storage::channel::tests::test_hysteresis_recovery`.** Load-dependent timing flake (passes in isolation, fails occasionally under the full parallel run). Pre-existing hysteresis-timing sensitivity, untouched by the train; fix the test's timing assumptions rather than loosening the hysteresis.
 
@@ -102,7 +102,7 @@ Open items from the `refactor/filters` deep review routed to this ledger rather 
 
 ## Ingress diagnostics name no peer
 
-Refusals and disposals at the CLA ingress door log at `debug!` without the bundle id, the CLA or the peer, and the ingress spans carry no fields, so an operator cannot tell which peer sends oversized, truncated or integrity-failing bundles. An operational logging pass across the doors: the CLA and peer as fields on the receive span, and `TooLarge`, `Truncated` and `IntegrityFailed` at `warn!` with the bundle id when it is known.
+Refusals and disposals at CLA reception log at `debug!` without the bundle id, the CLA or the peer, and the ingress spans carry no fields, so an operator cannot tell which peer sends oversized, truncated or integrity-failing bundles. An operational logging pass across every reception: the CLA and peer as fields on the receive span, and `TooLarge`, `Truncated` and `IntegrityFailed` at `warn!` with the bundle id when it is known.
 
 ## `no_std` support is blocked by `metrics`
 

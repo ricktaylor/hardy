@@ -5,7 +5,7 @@
 //! begun in its keyed pass through bpv7's
 //! [`begin_verify`](hardy_bpv7::bpsec::bib::Operation::begin_verify) — one
 //! incremental [`bib::Verifier`] per deferred payload BIB. A reception —
-//! door — CLA ingress, or the raw originate door — marries those to the
+//! CLA ingress, or raw originate reception — marries those to the
 //! arrival's segment stream through a [`ValidatingReceiver`], then drains it
 //! through `Store::save`: the validation is invisible downstream,
 //! surfacing only as a pull that fails when the bytes are bad. Every verdict

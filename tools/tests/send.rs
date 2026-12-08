@@ -369,12 +369,12 @@ async fn without_reports_the_send_returns_at_once() {
     );
 }
 
-// A destination with no route and no next hop is dropped at the originate
-// door by the catch-all route, before any hop can report it. That is this
-// node's own verdict rather than the peer's, so it exits 2 and not the 1 a
-// peer's deletion gives.
+// A destination with no route and no next hop is dropped at origination
+// by the catch-all route, before any hop can report it. That is this node's
+// own verdict rather than the peer's, so it exits 2 and not the 1 a peer's
+// deletion gives.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unroutable_destination_is_dropped_at_the_door() {
+async fn an_unroutable_destination_is_dropped_at_origination() {
     let peer = Peer::start().await;
     let Output {
         code,

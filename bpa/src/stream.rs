@@ -10,7 +10,7 @@
 //!   storage channel in production, or a `Vec`-collecting sink in the
 //!   conformance tests.
 //! - **Pull side** ([`Receiver<T>`]): the callee hands a source to a caller,
-//!   which pulls items by calling [`Receiver::recv`]. The input doors use it
+//!   which pulls items by calling [`Receiver::recv`]. The entry points use it
 //!   to stream bundle [`Segment`]s into the BPA — CLAs through the ingress
 //!   path, services through the originate path.
 
@@ -121,7 +121,7 @@ impl<T: Send + 'static> Receiver<T> for hardy_async::channel::Receiver<T> {
 // cancels the token, giving `unregister` one broadcast point that wakes
 // every in-flight stream of the registration at once — the consumer-side
 // twin of a producer dropping its sender, and downstream indistinguishable
-// from it (`RecvError`, surfaced by the doors as a cancelled transfer).
+// from it (`RecvError`, surfaced by reception as a cancelled transfer).
 pub(crate) struct CancellableReceiver<'a, T> {
     pub(crate) inner: &'a mut dyn Receiver<T>,
     pub(crate) token: hardy_async::CancellationToken,
@@ -139,9 +139,9 @@ impl<T: Send> Receiver<T> for CancellableReceiver<'_, T> {
 }
 
 /// A segment of a bundle's encoded bytes in transit through a streaming
-/// trait method — [`Sink::dispatch`](crate::cla::Sink::dispatch) on the CLA
-/// ingress door, [`ServiceSink::send`](crate::services::ServiceSink::send)
-/// on the service originate door.
+/// trait method — [`Sink::dispatch`](crate::cla::Sink::dispatch) for CLA
+/// reception, [`ServiceSink::send`](crate::services::ServiceSink::send)
+/// for raw originate reception.
 ///
 /// `Final` marks the last segment of the bundle. The payload may be empty
 /// (`Final(Bytes::new())`) to signal end-of-stream without additional data.
@@ -173,8 +173,8 @@ pub enum Segment {
 ///
 /// This is the caller-side convenience for the streamed-only trait
 /// surfaces: a component that has already assembled a whole bundle or
-/// payload passes `&mut data` through a streaming door, which drains it.
-/// Such call sites are interim buffering, not the end state — the full
+/// payload passes `&mut data` through a streaming entry point, which drains
+/// it. Such call sites are interim buffering, not the end state — the full
 /// end-to-end streaming pipeline (see
 /// `bpa/docs/streaming_pipeline_design.md`) replaces them with true
 /// incremental producers over time.
