@@ -532,15 +532,10 @@ Allocate inside `zeroize::Zeroizing` before any plaintext is written, so every e
 
 ## Logging
 
-### C47 MUST log through the `tracing` macros, not `println!` / `eprintln!`, in library or server code
+Levels, the events that must be logged, field names, and message shape: the [logging style guide](logging.md).
 
-Clippy's `print_stdout` and `print_stderr` name the macros to avoid. Record values as fields: `debug!(bundle_id = %id, "received")`, not `debug!("received {id}")`. The message names the event in the code's terms (C13, C67); no `successfully`, no exclamation mark, no trailing punctuation.
-
-**Check.** `git ls-files '*.rs' | xargs grep -nE '(trace|debug|info|warn|error)!\("[^"]*([Ss]uccessfully|[.!]")'` prints nothing for the files you changed.
-
-### C48 SHOULD keep log levels meaningful; don't log per-bundle at `info!` on hot paths
-
-`error!` is for faults that need attention; `debug!` and `trace!` are for diagnostics.
+<!-- C47 retired: replaced by L13, L20 and L24 -->
+<!-- C48 retired: replaced by L3 -->
 
 ### C49 MUST NOT let a secret reach `Display`, `Debug`, or a log
 
@@ -573,4 +568,5 @@ Placement, synchronisation, and assertions: the [test style guide](tests.md). Th
 - [ ] Does every comment say something the code cannot, as a sentence about the present code, with `// SAFETY:` above each `unsafe` and each `TODO` naming its tracker? (C38, C54, C55, C57, C58, C67, C70)
 - [ ] Is every word in a comment std's, the owning crate's or the RFC's, with the crate's own terms defined where they are introduced and no metaphor or idiom? (C67, C74)
 - [ ] Is every MAC check constant-time, randomness from `SysRng`, key material in `Zeroizing`, and no secret in `Display`, `Debug`, or a log? (C44, C45, C46, C49)
+- [ ] For every `tracing` event or span touched, has the [logging style guide](logging.md) checklist been run?
 - [ ] For every test touched, has the [test style guide](tests.md) checklist been run?
