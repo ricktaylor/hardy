@@ -37,13 +37,13 @@ All 9 current Low-Level Requirements 3.1.1 to 3.1.10 derived from REQ-3 are **ve
 
 Each test exercises bidirectional bundle transfer: contact header exchange, SESS_INIT negotiation, XFER_SEGMENT/XFER_ACK data transfer, and session teardown. See [`PLAN-INTEROP-01`](../../tests/interop/docs/test_plan.md) for details.
 
-### Unit Tests (109 tests)
+### Unit Tests (114 tests)
 
-The crate has 109 unit tests in `src/` and 15 integration tests in `tests/config.rs`. The table maps the tests for the planned UT-TCP scenarios. The rest cover session pooling, the connection registry and its adjacencies, the writer task, the receive-side transfer state machine and the ingest task, TLS material, the builder, and the entity's dial path, none of which the plan lists as a scenario.
+The crate has 114 unit tests in `src/` and 15 integration tests in `tests/config.rs`. The table maps the tests for the planned UT-TCP scenarios. The rest cover session pooling, the connection registry and its adjacencies, the writer task, the receive-side transfer state machine and the ingest task, TLS material, the builder, and the entity's dial path, none of which the plan lists as a scenario.
 
 | Test ID | File | Tests | Scope |
 | :--- | :--- | :--- | :--- |
-| UT-TCP-01 | `codec.rs` | 23 | Message encode/decode round-trip for all 7 message types, back-to-back framing, every proper prefix, malformed extension lists, the segment MRU bound, reserved flag bits, invalid type, incomplete data |
+| UT-TCP-01 | `codec.rs` | 28 | Message encode/decode round-trip for all 7 message types, back-to-back framing, every proper prefix, malformed extension lists, the segment MRU bound, the encoder's length derivation and its U16 item bound, an item overrunning its list before its value arrives, a failed encode leaving the send buffer as it found it, reserved flag bits, invalid type, incomplete data |
 | UT-TCP-02 | `connection/context.rs`, `connection/connect.rs` | 5 | Contact header: CAN_TLS per role, a bad magic dropped without a reply, SESS_TERM on a version mismatch and on a plaintext peer under required TLS, the TCPCLv3 SHUTDOWN courtesy |
 | UT-TCP-03 | `session.rs` | 6 | Keepalive negotiation (local/peer min), segment MRU negotiation, disabled cases |
 | UT-TCP-04 | `session.rs` | 6 | Fragment logic: single segment, exact MTU, 10-segment split, remainder, START/END flags, reserved bits in the peer's acks ignored |
@@ -63,7 +63,7 @@ The crate has 109 unit tests in `src/` and 15 integration tests in `tests/config
 | Passive (listener) | `fuzz_targets/passive.rs` | Implemented |
 | Active (connector) | `fuzz_targets/active.rs` | Implemented |
 
-**Totals:** 4 interop test suites, 109 unit tests, 15 integration tests, 2 fuzz targets.
+**Totals:** 4 interop test suites, 114 unit tests, 15 integration tests, 2 fuzz targets.
 
 ## 3. Coverage vs Plan
 
@@ -90,7 +90,7 @@ TCP-01 to TCP-10 are covered by interop testing (9) or fuzz testing (1), and TCP
 
 | Test ID | Scenario | Source | Status |
 | :--- | :--- | :--- | :--- |
-| UT-TCP-01 | Message SerDes | `src/codec.rs` | **Complete** (23 tests) |
+| UT-TCP-01 | Message SerDes | `src/codec.rs` | **Complete** (28 tests) |
 | UT-TCP-02 | Contact Header | `src/connection/context.rs`, `src/connection/connect.rs` | **Complete** (`context.rs::contact_header_flags_are_role_honest`, `context.rs::passive_rejects_bad_magic_without_a_reply`, `context.rs::passive_version_mismatch_terminates`, `context.rs::passive_required_tls_terminates_plaintext_peer`, `connect.rs::active_v3_peer_gets_tcpclv3_shutdown`) |
 | UT-TCP-03 | Parameter Negotiation | `src/session.rs` | **Complete** (6 tests) |
 | UT-TCP-04 | Fragment Logic | `src/session.rs` | **Complete** (6 tests) |
@@ -175,4 +175,4 @@ Both targets achieve similar coverage (~48%) as they now exercise the full sessi
 
 ## 7. Conclusion
 
-The TCPCLv4 crate has 109 unit tests, 15 integration tests, 4 interop test suites, and 2 fuzz targets. The component scenarios TCP-01..10 are covered: 9 by interop testing against 4 independent implementations, and TCP-08 (protocol error handling) by adversarial fuzz testing; TCP-12 and TCP-13 are covered by unit tests. All 12 unit test scenarios are implemented. All 10 LLRs (3.1.1 through 3.1.10) are verified as Pass. The only remaining gap is the scaling tests (Full Activity scope).
+The TCPCLv4 crate has 114 unit tests, 15 integration tests, 4 interop test suites, and 2 fuzz targets. The component scenarios TCP-01..10 are covered: 9 by interop testing against 4 independent implementations, and TCP-08 (protocol error handling) by adversarial fuzz testing; TCP-12 and TCP-13 are covered by unit tests. All 12 unit test scenarios are implemented. All 10 LLRs (3.1.1 through 3.1.10) are verified as Pass. The only remaining gap is the scaling tests (Full Activity scope).
