@@ -382,7 +382,12 @@ impl Service {
 
         let report = match parse_exact::<AdministrativeRecord>(payload_data) {
             Ok(AdministrativeRecord::BundleStatusReport(r)) => r,
-            _ => return,
+            Err(e) => {
+                if !self.quiet {
+                    eprintln!("Invalid status report from {report_source}: {e}");
+                }
+                return;
+            }
         };
 
         // A status report identifies its subject only by bundle-id (source +
