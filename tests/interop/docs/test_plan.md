@@ -95,9 +95,9 @@ All 8 peer implementations are merged to main and passing 100/100 at 0% loss.
 | **Hardy** | Run | Run | `status-reports = true` |
 | **dtn7-rs** | Known failure: dtn7-rs acknowledges the last segment of a transfer without the END flag, so Hardy rejects any bundle over its 64,000 B segment MRU | Run | `dtnd -g` (reports are off by default), `-j 1s` (reports wait for the janitor, every 10 s by default) |
 | **HDTN** | Run | Skip: HDTN generates no BPv7 status reports | None |
-| **DTNME** | Run | Run | `echo_me -p 2000000` (it truncates echoes to 1024 B by default); `param set api_deliver_max_memory_size 2000000` (payloads over 1,000,000 B reach API clients as a file by default) |
+| **DTNME** | Run | Known failure: DTNME encodes each status assertion's flag as an integer, not the boolean RFC 9171 §6.1.1 requires, so Hardy cannot parse its reports | `echo_me -p 2000000` (it truncates echoes to 1024 B by default); `param set api_deliver_max_memory_size 2000000` (payloads over 1,000,000 B reach API clients as a file by default) |
 | **ION** | Skip: `bpecho` truncates echoes to 1024 B | Run | `m srmode traditional` (ION 4.2.0 generates no status reports by default) |
-| **ud3tn** | Run | Run | `-r` (reports are off by default); the test's AAP2 echo agent reads and writes the whole payload |
+| **ud3tn** | Run | Known failure: ud3tn gives every status report sequence number 1 and a millisecond creation time, so a bundle's received and delivered reports share a bundle ID and Hardy discards the second as a duplicate | `-r` (reports are off by default); the test's AAP2 echo agent reads and writes the whole payload |
 | **NASA cFS** | Skip: bplib caps payloads at 16 KiB | Skip: bplib generates no status reports | None |
 | **Unibo-BP** | Skip: `unibo-bp-echo` drops payloads over 1024 B | Run | None |
 | **ESA BP** | Not run | Not run | Its capabilities have not been checked |

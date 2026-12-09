@@ -8,16 +8,21 @@
 # A listed test that starts passing is also unexpected, so the list
 # cannot go stale.
 KNOWN_FAILURES=(
-    # DTNME rejects any payload block that carries a CRC
-    # (BP7_PayloadBlockProcessor.cc), and the Hardy echo service builds its
-    # replies with CRC32C.
-    "DTNME TEST 2"
     # dtn7-rs acknowledges the last segment of a multi-segment transfer
     # without the END flag (core/dtn7/src/cla/tcp/mod.rs, XferAck in the
     # Receiving branch), so Hardy rejects the transfer and closes the session
     # for any bundle over dtn7-rs's 64,000 B segment MRU.
     "dtn7-rs TEST 3"
     "dtn7-rs TEST 4"
+    # DTNME encodes each status assertion's flag as an unsigned integer, not
+    # the boolean RFC 9171 §6.1.1 requires (BundleStatusReport.cc), so Hardy
+    # cannot parse its status reports.
+    "DTNME TEST 5"
+    # ud3tn creates every status report with sequence number 1 and a
+    # millisecond creation time (components/bundle7/reports.c), so the
+    # received and delivered reports of one bundle share a bundle ID and
+    # Hardy discards the delivered report as a duplicate.
+    "ud3tn TEST 5"
 )
 
 # One row per test: name|test|description|result|verdict.
