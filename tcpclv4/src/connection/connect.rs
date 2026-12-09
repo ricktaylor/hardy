@@ -1,7 +1,7 @@
 use core::fmt::{self, Debug, Formatter};
 use std::{net::SocketAddr, sync::Arc};
 
-use futures::{SinkExt, Stream, StreamExt};
+use futures::Stream;
 use hardy_async::TaskPool;
 use hardy_bpa::cla::ClaAddress;
 use hardy_bpv7::eid::NodeId;
@@ -32,7 +32,7 @@ use crate::{
     error::ConnectError,
     session::{Ingest, Session},
     tls::Tls,
-    transport::{MAX_UNEXPECTED_MESSAGES, next_with_deadline, terminate},
+    transport::{MAX_UNEXPECTED_MESSAGES, Transport, next_with_deadline, terminate},
     writer::create_writer,
 };
 
@@ -227,11 +227,7 @@ impl Connector {
         mut transport: T,
     ) -> Result<(), ConnectError>
     where
-        T: StreamExt<Item = Result<Message, codec::Error>>
-            + SinkExt<Message, Error = codec::Error>
-            + Unpin
-            + Send
-            + 'static,
+        T: Transport + Send + 'static,
     {
         debug!(%local_addr, %remote_addr, "Sending SESS_INIT");
 
