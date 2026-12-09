@@ -188,8 +188,19 @@ impl Connector {
             ServerName::from(remote_addr.ip())
         };
 
+        // Bounded like the contact header: a peer that stalls mid-handshake
+        // would otherwise hold the task and the socket indefinitely.
         let connector = tls_config.connector();
-        let tls_stream = connector.connect(server_name, stream).await.map_err(|e| {
+        let tls_stream = timeout(
+            self.context.contact_timeout_duration(),
+            connector.connect(server_name, stream),
+        )
+        .await
+        .map_err(|_| {
+            debug!(%local_addr, %remote_addr, "TLS handshake timed out");
+            Error::PeerTimeout
+        })?
+        .map_err(|e| {
             debug!(%local_addr, %remote_addr, "TLS session key negotiation failed: {e}");
             Error::InvalidProtocol
         })?;

@@ -345,7 +345,14 @@ impl ConnectionContext {
             .acceptor()
             .trace_expect("TLS server config not available");
 
-        match acceptor.accept(stream).await {
+        // Bounded like the contact header: a peer that stalls mid-handshake
+        // would otherwise hold the task and the socket indefinitely.
+        let Ok(handshake) = timeout(self.contact_timeout_duration(), acceptor.accept(stream)).await
+        else {
+            debug!(%local_addr, %remote_addr, "TLS handshake timed out");
+            return;
+        };
+        match handshake {
             Ok(tls_stream) => {
                 // A verified peer holds a certificate from a trusted CA, not one
                 // bound to its Node ID (RFC 9174 Section 4.4.4.3): see Peer
