@@ -136,6 +136,14 @@ path: ipn:3.0 (rcv 230ms, fwd 234ms) -> ipn:4.0 (rcv 450ms, fwd 456ms) -> ipn:2.
 
 For lost bundles (no reply received), the summary shows the last known location based on status reports received. This helps diagnose where bundles are being dropped or delayed. Note that status reporting is off by default on most BPA implementations, so this information may not always be available.
 
+The summary also counts, per status assertion, the pings that a remote node reported, each ping once however many reports repeat it:
+
+```
+pings reported by remote nodes: 5 received, 0 forwarded, 5 delivered, 0 deleted
+```
+
+A delivered count equal to the pings sent means the destination reported the delivery of every ping; the interop suite checks this (IOP-07). A report can arrive after the reply it accompanies, and with `--count` the session ends once every ping is replied to, so such a report would be missed. `--wait-for-delivery-reports` makes a ping count as answered only once both its reply and its delivery report have arrived, still bounded by `--wait`.
+
 ### Dumb Echo, Smart Client
 
 Per the Bundle Protocol ping design principles, all intelligence belongs in the client:
