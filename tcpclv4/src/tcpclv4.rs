@@ -86,15 +86,8 @@ impl Tcpclv4 {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        contact_timeout: ContactTimeout,
-        keepalive_interval: KeepaliveInterval,
+        builder: Tcpclv4Builder,
         listeners: Vec<TcpListener>,
-        connection_rate_limit: NonZeroU32,
-        segment_mru: NonZeroU64,
-        transfer_mru: NonZeroU64,
-        max_idle_sessions: usize,
-        max_sessions: NonZeroUsize,
-        max_outstanding_transfers: NonZeroUsize,
         tls: Option<Arc<Tls>>,
     ) -> Self {
         let listen_addresses = listeners
@@ -106,21 +99,21 @@ impl Tcpclv4 {
             })
             .collect();
         Self {
-            contact_timeout,
-            keepalive_interval,
+            contact_timeout: builder.contact_timeout,
+            keepalive_interval: builder.keepalive_interval,
             listeners: Mutex::new(listeners),
-            connection_rate_limit,
-            segment_mru,
-            transfer_mru,
-            max_idle_sessions,
-            max_sessions,
-            session_permits: Arc::new(Semaphore::new(max_sessions.get())),
-            max_outstanding_transfers,
+            connection_rate_limit: builder.connection_rate_limit,
+            segment_mru: builder.segment_mru,
+            transfer_mru: builder.transfer_mru,
+            max_idle_sessions: builder.max_idle_sessions,
+            max_sessions: builder.max_sessions,
+            session_permits: Arc::new(Semaphore::new(builder.max_sessions.get())),
+            max_outstanding_transfers: builder.max_outstanding_transfers,
             listen_addresses,
             tls,
             registry: Arc::new(ConnectionRegistry::new(
-                max_idle_sessions,
-                max_outstanding_transfers,
+                builder.max_idle_sessions,
+                builder.max_outstanding_transfers,
             )),
             session_cancel_token: CancellationToken::new(),
             inner: Once::new(),
