@@ -18,13 +18,14 @@ None of these facts is per-bundle, and the metadata schema has no home for any o
 
 **Placement inside the metadata store is fate-sharing, not convenience.** The salt is half of the epoch the stamps were issued under; the two must travel together. When an operator restores a metadata-store backup, the salt arrives with the stamps it governs and the comparison stays coherent: a forced sweep in progress at backup time resumes correctly, and no restore can silently cancel or spuriously repeat one. A sidecar file in a configuration directory can desync from a restored store, splitting the epoch from its stamps.
 
-**Tenants and ownership split.** The ledger has three foreseen tenants of Hardy's own, with two distinct owners, and keeps other components' facts beside them:
+**Tenants and ownership split.** The ledger has four foreseen tenants of Hardy's own, with two distinct owners, and keeps other components' facts beside them:
 
 | Fact | Owner | Crosses the storage trait? |
 | --- | --- | --- |
 | reevaluation salt (the policy epoch's operator override) | BPA (semantic state) | yes — typed accessors |
 | clean-shutdown record | the storage implementation | as an answer only: each store says at open whether it was closed in order, and keeps the record however it likes |
 | clock baseline | BPA (future) | yes, when it lands |
+| store type | the storage implementation | no — checked when the store is built, before any migration |
 | other components' facts (`extensions`) | each component, under its own key | no |
 
 The BPA-owned facts cross `MetadataStorage` as narrow typed accessors, not a generic key-value bag: the ledger holds a handful of known facts, and a stringly surface on a public extension trait invites exactly the out-of-contract coupling the metadata visibility rules exist to prevent. The clean-shutdown record itself never crosses the trait: each backend, bundle-data stores included, keeps its own, in whatever representation suits its consistency mechanism. What crosses is the answer each store gives when it opens, and the shutdown call that asks it to write the record ([Recovery on Demand](storage_subsystem_design.md#recovery-on-demand-proposal)).
@@ -34,6 +35,7 @@ The BPA-owned facts cross `MetadataStorage` as narrow typed accessors, not a gen
 ```sql
 CREATE TABLE node_ledger (
     one             BOOLEAN PRIMARY KEY DEFAULT true CHECK (one),
+    store_type      TEXT    NOT NULL DEFAULT 'hardy',
     closed_in_order BOOLEAN NOT NULL DEFAULT false,
     policy_salt     BYTEA,
     clock_baseline  TIMESTAMPTZ,
@@ -46,6 +48,8 @@ The key column `one` can only be true, so the table holds at most one row. In SQ
 - Each component keeps all its facts under one top-level key named for itself.
 - A writer merges its key in (`jsonb_set` or `||` in PostgreSQL, `json_set` in SQLite) and never rewrites the whole document.
 - A reader ignores keys it does not know.
+
+**The row names the store's type.** `store_type` supports other variations of storage that reuse Hardy's storage crates. Such a variation can keep data of its own in the same database, and a stock build must not open that database as a plain Hardy store. Each SQL backend's builder takes the type it expects, `"hardy"` by default, and refuses a database whose ledger names another before it runs any migration. A database with no ledger yet, fresh or from before the ledger's migration, is taken as Hardy's: a builder expecting `"hardy"` carries on, and the migration writes the row with `'hardy'`, while a builder expecting any other type refuses it. A migration is fixed SQL and always writes `'hardy'`, so a variation converts a database by setting the type once Hardy's migrations have run. A build from before the ledger refuses such a database anyway, because its schema history check finds a migration it does not know.
 
 **Trait additions are non-breaking, and degradation is graceful *and correct*.** The accessors get default implementations that signal "unsupported". A backend without a durable ledger loses nothing on the automatic path — the chain fingerprint needs no storage at all — and degrades only the operator override: a forced reevaluation holds only while the flag stays set (each flagged start mints a fresh in-memory salt), rather than persisting on its own until the sweep drains. Durability is an upgrade a backend opts into, never a correctness precondition, and out-of-tree backends keep compiling.
 
@@ -94,6 +98,7 @@ Bundle lifetime arithmetic trusts the local clock; a clock that moves backwards 
 
 - **The filter registration surface** gains the behaviour-version declaration for input filters (the kinds whose outputs persist — Classifiers and Verifiers; egress Rewriters persist nothing and declare nothing), defaulting to unversioned. The stock `[classes]` provider declares its rule-set hash.
 - **`MetadataStorage`** gains the typed ledger accessors for the BPA-owned facts (the salt now; the clock baseline later), with default-unsupported implementations (the graceful-degradation contract above). SQLite, PostgreSQL, and the in-memory backend implement them. Both storage traits also gain the answer at open and the shutdown call of [Recovery on Demand](storage_subsystem_design.md#recovery-on-demand-proposal), which every backend implements, bundle-data stores included.
+- **The SQLite and PostgreSQL builders** gain the store type they expect, `"hardy"` by default, and refuse a database whose ledger names another before running any migration.
 - **The Builder/config** gains the `reevaluate_policy` flag. Startup ordering is the one rule: store online → compute the chain fingerprint, read the salt (rotate-and-persist if flagged; per-boot if unsupported) → the resolved epoch reaches the engine before recovery and bundle processing begin.
 - **The filter engine** computes the composite digest at build, holds the epoch for the run, and performs the Dispatch-block check and stamp-at-classification; the re-derivation pass itself (provenance-selected input chain, bounded head read from storage per [`streaming_pipeline_design.md`](streaming_pipeline_design.md)) is the already-settled Phase 3 machinery, unchanged.
 - **Document amendments carried by this design**: the filter doc's re-admission section (restart no longer auto-bumps; the stamp is an opaque digest compared by equality, not a monotonic counter; the version-the-behaviour guidance), and the routing/policy docs' key-selection paragraphs (the persisted `route_key` cache under the epoch, in place of both the original derive-once wording and the interim lookup-time framing).
