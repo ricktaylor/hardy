@@ -20,19 +20,27 @@ use time::{Duration, OffsetDateTime};
 /// Pairs the on-the-wire BPv7 bundle with [`BundleMetadata`] (persisted facts:
 /// ingress context, decoded extension fields, filter annotations) and the
 /// bundle's current [`BundleStatus`].
-///
-/// `Bundle` itself is never (de)serialized: persistence deals in
-/// [`StoredBundle`]/[`StoredBundleRef`], whose only exit demands the status
-/// from the backend's typed columns.
+#[cfg_attr(
+    feature = "serde",
+    doc = "",
+    doc = "`Bundle` itself is never (de)serialized: persistence deals in",
+    doc = "[`StoredBundle`]/[`StoredBundleRef`], whose only exit demands the status",
+    doc = "from the backend's typed columns."
+)]
 #[derive(Debug, Clone)]
 pub struct Bundle {
     /// The parsed BPv7 bundle (primary block + blocks map).
     pub bpv7: Bpv7Bundle,
     /// BPA-local metadata: ingress info, decoded extension fields, annotations.
     pub metadata: BundleMetadata,
-    /// Current processing status within the BPA pipeline. Never persisted
-    /// in the record blob: backends re-impose it from their typed status
-    /// columns via [`StoredBundle::into_bundle`].
+    /// Current processing status within the BPA pipeline.
+    ///
+    /// Never persisted in the record blob: backends encode it in their own
+    /// typed status columns.
+    #[cfg_attr(
+        feature = "serde",
+        doc = "A backend re-imposes it through [`StoredBundle::into_bundle`]."
+    )]
     pub status: BundleStatus,
 }
 
