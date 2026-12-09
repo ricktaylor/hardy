@@ -22,7 +22,7 @@
 # Writes a generated results table to tests/interop/interop_results.md (git-tracked,
 # do not edit by hand) and prints it to stdout.
 #
-# Exits 1 if any direction's result is unexpected: a failure not listed in
+# Exits 1 if any test's result is unexpected: a failure not listed in
 # KNOWN_FAILURES (lib/gate.sh), a listed failure that now passes, or a peer
 # script that fails before printing its summary. Peers without an image are
 # reported but do not fail the run.
@@ -140,8 +140,9 @@ extract_rtt_stats() {
     local output="$1"
     local name="$2"
 
-    # Find all RTT summary lines (there may be multiple tests)
-    local rtt_lines=$(echo "$output" | grep "rtt min/avg/max/stddev" || true)
+    # Only TEST 1's RTT summary, the first in the output, goes in the table:
+    # the size sweep and the delivery report test print their own.
+    local rtt_lines=$(echo "$output" | grep -m1 "rtt min/avg/max/stddev" || true)
 
     if [ -z "$rtt_lines" ]; then
         RESULTS+=("$name|-|-|-|-|N/A|-|")
