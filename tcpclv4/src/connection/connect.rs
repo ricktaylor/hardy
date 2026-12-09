@@ -29,7 +29,8 @@ use crate::{
         Connection, Origin,
         context::{ConnectionContext, negotiate_segment_mtu},
     },
-    session::{Error, Ingest, Session},
+    error::ConnectError,
+    session::{Ingest, Session},
     tls::Tls,
     transport::{MAX_UNEXPECTED_MESSAGES, next_with_deadline, terminate},
     writer::create_writer,
@@ -50,7 +51,7 @@ impl Debug for Connector {
 
 impl Connector {
     #[cfg_attr(feature = "instrument", instrument)]
-    pub async fn connect(self, remote_addr: &SocketAddr) -> Result<(), Error> {
+    pub async fn connect(self, remote_addr: SocketAddr) -> Result<(), ConnectError> {
         // A silently dropped SYN otherwise hangs for the OS connect timeout,
         // minutes at Linux defaults, and the dial-before-queueing preference
         // turns that stall into a stalled forward.
@@ -61,7 +62,7 @@ impl Connector {
         .await
         .map_err(|_| {
             debug!("Timed out TCP connecting to {remote_addr}");
-            Error::PeerTimeout
+            ConnectError::Timeout
         })?
         .inspect_err(|e| debug!("Failed to TCP connect to {remote_addr}: {e}"))?;
 
@@ -88,13 +89,13 @@ impl Connector {
             stream.read_exact(&mut buffer),
         )
         .await
-        .map_err(|_| Error::PeerTimeout)
+        .map_err(|_| ConnectError::Timeout)
         .inspect_err(|_| debug!(%local_addr, %remote_addr, "Connection timed out"))?
         .inspect_err(|e| debug!(%local_addr, %remote_addr, "Read failed: {e}"))?;
 
         if buffer[0..4] != *b"dtn!" {
             debug!(%local_addr, %remote_addr, "Contact header isn't: 'dtn!'");
-            return Err(Error::InvalidProtocol);
+            return Err(ConnectError::InvalidProtocol);
         }
 
         debug!(%local_addr, %remote_addr, "Contact header received");
@@ -118,7 +119,7 @@ impl Connector {
                 )
                 .await;
             }
-            return Err(Error::InvalidProtocol);
+            return Err(ConnectError::InvalidProtocol);
         }
 
         if buffer[5] & 0xFE != 0 {
@@ -151,7 +152,7 @@ impl Connector {
             )
             .await;
 
-            return Err(Error::InvalidProtocol);
+            return Err(ConnectError::InvalidProtocol);
         }
 
         debug!(%local_addr, %remote_addr, "New TCP (NO-TLS) connection connected");
@@ -169,19 +170,19 @@ impl Connector {
     async fn tls_handshake(
         self: Connector,
         stream: TcpStream,
-        remote_addr: &SocketAddr,
+        remote_addr: SocketAddr,
         local_addr: SocketAddr,
         tls_config: Arc<Tls>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), ConnectError> {
         let server_name = if let Some(configured_name) = tls_config.server_name() {
             ServerName::try_from(configured_name.to_string()).map_err(|e| {
                 error!("Invalid configured server name for TLS: {e}");
-                Error::InvalidProtocol
+                ConnectError::InvalidProtocol
             })?
         } else if remote_addr.ip().is_loopback() {
             ServerName::try_from("localhost").map_err(|e| {
                 error!("Invalid server name for TLS: {e}");
-                Error::InvalidProtocol
+                ConnectError::InvalidProtocol
             })?
         } else {
             // A certificate naming a domain rejects an IP.
@@ -198,11 +199,11 @@ impl Connector {
         .await
         .map_err(|_| {
             debug!(%local_addr, %remote_addr, "TLS handshake timed out");
-            Error::PeerTimeout
+            ConnectError::Timeout
         })?
         .map_err(|e| {
             debug!(%local_addr, %remote_addr, "TLS session key negotiation failed: {e}");
-            Error::InvalidProtocol
+            ConnectError::InvalidProtocol
         })?;
 
         debug!(%local_addr, %remote_addr, "TLS session key negotiation completed");
@@ -221,10 +222,10 @@ impl Connector {
     async fn new_active<T>(
         self,
         local_addr: SocketAddr,
-        remote_addr: &SocketAddr,
+        remote_addr: SocketAddr,
         segment_mtu: Option<usize>,
         mut transport: T,
-    ) -> Result<(), Error>
+    ) -> Result<(), ConnectError>
     where
         T: StreamExt<Item = Result<Message, codec::Error>>
             + SinkExt<Message, Error = codec::Error>
@@ -274,7 +275,7 @@ impl Connector {
                 }
             }
             debug!(%local_addr, %remote_addr, "Peer sent {MAX_UNEXPECTED_MESSAGES} messages without a SESS_INIT");
-            return Err(Error::InvalidProtocol);
+            return Err(ConnectError::InvalidProtocol);
         };
 
         debug!(%local_addr, %remote_addr, "Received SESS_INIT {peer_init:?}");
@@ -297,13 +298,13 @@ impl Connector {
                     &self.context.task_cancel_token,
                 )
                 .await;
-                return Err(Error::InvalidProtocol);
+                return Err(ConnectError::InvalidProtocol);
             }
         }
 
         let (tx, rx) = mpsc::channel(1);
         let peer_node = peer_init.node_id.clone();
-        let peer_addr = Some(ClaAddress::Tcp(*remote_addr));
+        let peer_addr = Some(ClaAddress::Tcp(remote_addr));
         let cancel_token = self.context.session_cancel_token.clone();
         let keepalive_duration = keepalive_interval.duration();
 
@@ -338,7 +339,7 @@ impl Connector {
             session,
             ingest_rx,
             Connection { tx, local_addr },
-            *remote_addr,
+            remote_addr,
             peer_init.node_id,
         )
         .await
@@ -358,7 +359,7 @@ impl Connector {
         connection: Connection,
         remote_addr: SocketAddr,
         node_id: Option<NodeId>,
-    ) -> Result<(), Error>
+    ) -> Result<(), ConnectError>
     where
         R: Stream<Item = Result<Message, codec::Error>> + Unpin + Send + 'static,
     {
@@ -386,7 +387,7 @@ impl Connector {
 
         // The task signals before it runs the session, so the signal is lost
         // only with the runtime.
-        registered_rx.await.map_err(|_| Error::ShuttingDown)
+        registered_rx.await.map_err(|_| ConnectError::ShuttingDown)
     }
 }
 
@@ -421,8 +422,8 @@ mod tests {
             context: test_context(None),
         };
         assert!(matches!(
-            connector.connect(&addr).await,
-            Err(Error::InvalidProtocol)
+            connector.connect(addr).await,
+            Err(ConnectError::InvalidProtocol)
         ));
         server.await.unwrap();
     }

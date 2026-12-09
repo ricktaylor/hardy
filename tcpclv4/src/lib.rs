@@ -19,7 +19,7 @@
 //!   configuration files; converts with `Tcpclv4::try_from`.
 //! - [`enum@Error`] — the generic error for everything TCPCLv4: assembling
 //!   and registering the entity, with each sub-concept's error wrapped as a
-//!   variant (`Tls`, `Session`).
+//!   variant ([`tls::Error`], [`ConnectError`]).
 //!
 //! # Feature flags
 //!
@@ -48,7 +48,7 @@ pub mod builder;
 pub mod config;
 pub mod tls;
 
-pub use self::error::Error;
+pub use self::error::{ConnectError, Error};
 pub use self::tcpclv4::Tcpclv4;
 
 /// Seconds to wait for a peer's contact header, bounded so that a value

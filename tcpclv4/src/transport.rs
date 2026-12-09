@@ -12,7 +12,7 @@ use crate::{
         self, Message, MessageRejectMessage, MessageRejectionReasonCode, SessionTermMessage,
         SessionTermReasonCode,
     },
-    session,
+    error::ConnectError,
 };
 
 // RFC 9174 sets no limit on the messages a peer may send out of turn, and
@@ -94,8 +94,8 @@ pub async fn terminate<T>(
     })
 }
 
-/// The next message from `transport`, or [`session::Error::PeerTimeout`]
-/// once `deadline` has passed.
+/// The next message from `transport`, or [`ConnectError::Timeout`] once
+/// `deadline` has passed.
 ///
 /// The deadline spans a whole handshake phase: a timeout restarted at each
 /// read bounds only the gap between messages, which a peer defeats by
@@ -105,7 +105,7 @@ pub async fn next_with_deadline<T>(
     transport: &mut T,
     deadline: Instant,
     cancel_token: &CancellationToken,
-) -> Result<Message, session::Error>
+) -> Result<Message, ConnectError>
 where
     T: StreamExt<Item = Result<Message, codec::Error>> + Unpin,
 {
@@ -117,9 +117,9 @@ where
             Ok(Some(Err(e))) => {
                 Err(e.into())
             }
-            Ok(None) => Err(session::Error::PeerHangup),
-            Err(_) => Err(session::Error::PeerTimeout)
+            Ok(None) => Err(ConnectError::PeerHangup),
+            Err(_) => Err(ConnectError::Timeout)
         },
-        _ = cancel_token.cancelled() => Err(session::Error::ShuttingDown)
+        _ = cancel_token.cancelled() => Err(ConnectError::ShuttingDown)
     }
 }

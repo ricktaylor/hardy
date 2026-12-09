@@ -25,13 +25,12 @@ use tracing::instrument;
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    ContactTimeout, Error, KeepaliveInterval,
+    ConnectError, ContactTimeout, Error, KeepaliveInterval,
     builder::Tcpclv4Builder,
     connection::{
         ConnectionRegistry, OnBusy, connect::Connector, context::ConnectionContext,
         listen::Listener,
     },
-    session,
     tls::Tls,
 };
 
@@ -163,7 +162,7 @@ impl Tcpclv4 {
     /// Makes up to 5 attempts, trying again only after an attempt times out. A dial started before registration, or after the entity has unregistered, is refused with [`cla::Error::Disconnected`]. The check is made once, as the dial starts: a dial already under way when the entity unregisters runs on, and can return `Ok` for a session that ends as soon as it starts.
     ///
     /// Dropping the returned future abandons the dial. A session it had already negotiated stays up, registered like any other, and [`sessions_closed`](Self::sessions_closed) waits for it.
-    pub async fn connect(&self, remote_addr: &SocketAddr) -> cla::Result<()> {
+    pub async fn connect(&self, remote_addr: SocketAddr) -> cla::Result<()> {
         let context = self.connection_context().ok_or_else(|| {
             error!("connect called before on_register!");
             cla::Error::Disconnected
@@ -172,21 +171,21 @@ impl Tcpclv4 {
             return Err(cla::Error::Disconnected);
         }
 
-        for _ in 0..5 {
-            let conn = Connector {
+        for _ in 0..DIAL_ATTEMPTS {
+            let connector = Connector {
                 tasks: self.tasks.clone(),
                 context: context.clone(),
             };
-            match conn.connect(remote_addr).await {
+            match connector.connect(remote_addr).await {
                 Ok(()) => return Ok(()),
-                Err(session::Error::PeerTimeout) => {}
+                Err(ConnectError::Timeout) => {}
                 Err(e) => {
                     return Err(cla::Error::Internal(Error::from(e).into()));
                 }
             }
         }
         Err(cla::Error::Internal(
-            Error::from(session::Error::PeerTimeout).into(),
+            Error::from(ConnectError::Timeout).into(),
         ))
     }
 
@@ -427,13 +426,13 @@ async fn transmit(
             Err(bundle) => bundle,
         };
 
-        let conn = Connector {
+        let connector = Connector {
             tasks: tasks.clone(),
             context: context.clone(),
         };
-        match conn.connect(&remote_addr).await {
+        match connector.connect(remote_addr).await {
             Ok(()) => {}
-            Err(session::Error::PeerTimeout) if !context.registry.has_sessions(&remote_addr) => {
+            Err(ConnectError::Timeout) if !context.registry.has_sessions(&remote_addr) => {
                 // Nothing to fall back to: keep dialing
             }
             Err(e) => {
@@ -710,7 +709,7 @@ mod tests {
         let (a, a_sink, mut a_events, a_listen) = entity(1).await;
         let (b, _b_sink, mut b_events, b_listen) = entity(2).await;
 
-        b.connect(&a_listen).await.unwrap();
+        b.connect(a_listen).await.unwrap();
         let Event::Add(ClaAddress::Tcp(inbound)) = next_event(&mut a_events).await else {
             panic!("expected an adjacency for B's session");
         };
@@ -720,7 +719,7 @@ mod tests {
             Event::Add(ClaAddress::Tcp(a_listen))
         );
 
-        a.connect(&b_listen).await.unwrap();
+        a.connect(b_listen).await.unwrap();
         assert_eq!(
             next_event(&mut a_events).await,
             Event::Add(ClaAddress::Tcp(b_listen))
@@ -751,7 +750,7 @@ mod tests {
         let (a, a_sink, mut a_events, a_listen) = entity(1).await;
         let (b, _b_sink, mut b_events, b_listen) = entity(2).await;
 
-        a.connect(&b_listen).await.unwrap();
+        a.connect(b_listen).await.unwrap();
         assert_eq!(
             next_event(&mut a_events).await,
             Event::Add(ClaAddress::Tcp(b_listen))
@@ -761,7 +760,7 @@ mod tests {
             panic!("expected an adjacency for A's session at B");
         };
 
-        b.connect(&a_listen).await.unwrap();
+        b.connect(a_listen).await.unwrap();
         assert_eq!(
             next_event(&mut b_events).await,
             Event::Add(ClaAddress::Tcp(a_listen))
@@ -795,7 +794,7 @@ mod tests {
         let (b, _b_sink, _b_events, b_listen) = entity(2).await;
 
         let (registering, release) = a_sink.hold_next_add();
-        let mut dial = Box::pin(a.connect(&b_listen));
+        let mut dial = Box::pin(a.connect(b_listen));
         tokio::select! {
             r = &mut dial => panic!("connect returned {r:?} before its session registered"),
             // The timeout only bounds a regression; the dial follows at once.
@@ -825,7 +824,7 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let cla = Tcpclv4::builder().build().unwrap();
 
-        let r = cla.connect(&listener.local_addr().unwrap()).await;
+        let r = cla.connect(listener.local_addr().unwrap()).await;
         assert!(matches!(r, Err(cla::Error::Disconnected)), "{r:?}");
         assert_eq!(
             listener.accept().map_err(|e| e.kind()).err(),
@@ -1058,13 +1057,12 @@ mod tests {
         let cla = Tcpclv4::builder().build().unwrap();
         cla.on_register(Box::new(MockSink), &[], None).await;
 
-        let Err(cla::Error::Internal(e)) = cla.connect(&listener.local_addr().unwrap()).await
-        else {
+        let Err(cla::Error::Internal(e)) = cla.connect(listener.local_addr().unwrap()).await else {
             panic!("a dial to a peer that never answers must fail");
         };
         assert!(matches!(
             e.downcast_ref::<Error>(),
-            Some(Error::Session(session::Error::PeerTimeout))
+            Some(Error::Connect(ConnectError::Timeout))
         ));
 
         listener.set_nonblocking(true).unwrap();
@@ -1136,7 +1134,7 @@ mod tests {
             .await;
         let (a, _a_sink, mut a_events, _) = entity(1).await;
 
-        a.connect(&b_listen).await.unwrap();
+        a.connect(b_listen).await.unwrap();
         assert_eq!(
             next_event(&mut a_events).await,
             Event::Add(ClaAddress::Tcp(b_listen))
