@@ -5,9 +5,15 @@ given source node can be uniquely identified, even if created at the same time.
 */
 
 use portable_atomic::{AtomicU64, Ordering};
+#[cfg(feature = "serde")]
+use serde::{Deserialize as _, Deserializer};
+use time::OffsetDateTime;
 
 use super::*;
-use crate::error::{CaptureFieldErr, require_canonical};
+use crate::{
+    dtn_time::DtnTime,
+    error::{CaptureFieldErr, require_canonical},
+};
 
 static GLOBAL_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -42,9 +48,13 @@ pub struct CreationTimestamp {
     /// The time the bundle was created. `None` if the source node does not have an accurate clock.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
+        serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_creation_time"
+        )
     )]
-    creation_time: Option<dtn_time::DtnTime>,
+    creation_time: Option<DtnTime>,
     /// A sequence number that is unique for the source node.
     sequence_number: u64,
 }
@@ -70,14 +80,26 @@ impl CreationTimestamp {
     /// a backward clock step is overwhelmingly unlikely to re-issue a
     /// pre-restart pair.
     ///
+    /// A clock that reads within the first millisecond of the DTN epoch, or
+    /// before it, gives no creation time (RFC 9171 §4.2.6: "The DTN time
+    /// value zero indicates that the time is unknown"): the timestamp is
+    /// clockless, as [`new_sequential`](Self::new_sequential) issues it.
+    ///
     /// This function is only available when the `std` feature is enabled.
     #[cfg(feature = "std")]
     pub fn now() -> Self {
-        let now = time::OffsetDateTime::now_utc();
-        let candidate = (dtn_time::DtnTime::saturating_from(now)
-            .millisecs()
-            .min(u64::MAX >> SEQ_BITS)
-            << SEQ_BITS)
+        Self::issue_at(OffsetDateTime::now_utc())
+    }
+
+    #[cfg(feature = "std")]
+    fn issue_at(now: OffsetDateTime) -> Self {
+        let millisecs = DtnTime::saturating_from(now).millisecs();
+        if millisecs == 0 {
+            // Every clockless pair takes its sequence number from
+            // `GLOBAL_COUNTER`, so no two of them repeat.
+            return Self::new_sequential();
+        }
+        let candidate = (millisecs.min(u64::MAX >> SEQ_BITS) << SEQ_BITS)
             | u64::from(now.nanosecond() % 1_000_000);
         let mut last = LAST_ISSUED.load(Ordering::Relaxed);
         let issued = loop {
@@ -93,7 +115,7 @@ impl CreationTimestamp {
             }
         };
         Self {
-            creation_time: Some(dtn_time::DtnTime::new(issued >> SEQ_BITS)),
+            creation_time: Some(DtnTime::new(issued >> SEQ_BITS)),
             sequence_number: issued & ((1 << SEQ_BITS) - 1),
         }
     }
@@ -102,8 +124,6 @@ impl CreationTimestamp {
     ///
     /// The creation time is set to `None`, indicating the absence of an accurate clock.
     /// The sequence number is generated from a globally unique atomic counter.
-    ///
-    /// This function is only available when the `std` feature is *not* enabled.
     pub fn new_sequential() -> Self {
         Self {
             creation_time: None,
@@ -111,18 +131,19 @@ impl CreationTimestamp {
         }
     }
 
-    /// Create a new `CreationTimestamp` with the given time and sequence
-    /// number values.
-    pub fn from_parts(creation_time: Option<dtn_time::DtnTime>, sequence_number: u64) -> Self {
+    /// Creates a `CreationTimestamp` from a creation time and a sequence
+    /// number. A creation time of zero is an unknown time (RFC 9171 §4.2.6),
+    /// so the timestamp is clockless.
+    pub fn from_parts(creation_time: Option<DtnTime>, sequence_number: u64) -> Self {
         Self {
-            creation_time,
+            creation_time: creation_time.and_then(known_time),
             sequence_number,
         }
     }
 
     /// Disassembles the `CreationTimestamp` into its parts, the time value
     /// and the sequence number.
-    pub fn into_parts(self) -> (Option<dtn_time::DtnTime>, u64) {
+    pub fn into_parts(self) -> (Option<DtnTime>, u64) {
         let Self {
             creation_time,
             sequence_number,
@@ -131,7 +152,7 @@ impl CreationTimestamp {
     }
 
     /// Access the creation_time value of this timestamp.
-    pub fn creation_time(&self) -> Option<&dtn_time::DtnTime> {
+    pub fn creation_time(&self) -> Option<&DtnTime> {
         self.creation_time.as_ref()
     }
 
@@ -155,19 +176,32 @@ impl CreationTimestamp {
     ///
     /// The sequence number is an unrestricted `u64` on the wire and need not
     /// be nanoseconds, so the nudge is clamped below the millisecond
-    /// resolution of [`DtnTime`](dtn_time::DtnTime): a sender-chosen sequence
-    /// number cannot shift the result outside the creation millisecond.
+    /// resolution of [`DtnTime`]: a sender-chosen sequence number cannot
+    /// shift the result outside the creation millisecond.
     #[cfg_attr(
         feature = "std",
         doc = "",
         doc = "[`Self::now`] issues the sequence number as a per-millisecond counter."
     )]
-    pub fn as_datetime(&self) -> Option<time::OffsetDateTime> {
-        let t: time::OffsetDateTime = self.creation_time?.into();
+    pub fn as_datetime(&self) -> Option<OffsetDateTime> {
+        let t: OffsetDateTime = self.creation_time?.into();
         Some(t.saturating_add(time::Duration::nanoseconds(
             self.sequence_number.min(999_999) as i64,
         )))
     }
+}
+
+// RFC 9171 §4.2.6: "The DTN time value zero indicates that the time is
+// unknown." A creation time of zero is no creation time.
+fn known_time(creation_time: DtnTime) -> Option<DtnTime> {
+    (creation_time.millisecs() != 0).then_some(creation_time)
+}
+
+#[cfg(feature = "serde")]
+fn deserialize_creation_time<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<DtnTime>, D::Error> {
+    Ok(Option::deserialize(deserializer)?.and_then(known_time))
 }
 
 impl core::fmt::Display for CreationTimestamp {
@@ -207,17 +241,12 @@ impl hardy_cbor::decode::FromCbor for CreationTimestamp {
             }
             // `DtnTime` self-enforces canonical form, so delegate to it
             // rather than re-checking via `require_canonical`.
-            let creation_time: dtn_time::DtnTime =
+            let creation_time: DtnTime =
                 a.parse().map_field_err::<Error>("bundle creation time")?;
             let sequence_number = require_canonical(a, "sequence number", Error::NotCanonical)?;
             Ok((
                 CreationTimestamp {
-                    // A zero DTN time signals the source had no usable clock.
-                    creation_time: if creation_time.millisecs() == 0 {
-                        None
-                    } else {
-                        Some(creation_time)
-                    },
+                    creation_time: known_time(creation_time),
                     sequence_number,
                 },
                 a.is_definite(),
@@ -227,12 +256,15 @@ impl hardy_cbor::decode::FromCbor for CreationTimestamp {
     }
 }
 
-impl TryFrom<time::OffsetDateTime> for CreationTimestamp {
-    type Error = <dtn_time::DtnTime as TryFrom<time::OffsetDateTime>>::Error;
+/// Fails for a time before the DTN epoch. A time within the epoch's first
+/// millisecond is an unknown time (RFC 9171 §4.2.6), so the timestamp is
+/// clockless.
+impl TryFrom<OffsetDateTime> for CreationTimestamp {
+    type Error = <DtnTime as TryFrom<OffsetDateTime>>::Error;
 
-    fn try_from(value: time::OffsetDateTime) -> Result<Self, Self::Error> {
+    fn try_from(value: OffsetDateTime) -> Result<Self, Self::Error> {
         Ok(Self {
-            creation_time: Some(value.try_into()?),
+            creation_time: known_time(value.try_into()?),
             sequence_number: (value.nanosecond() % 1_000_000) as u64,
         })
     }
@@ -240,11 +272,16 @@ impl TryFrom<time::OffsetDateTime> for CreationTimestamp {
 
 #[cfg(test)]
 mod tests {
+    use hardy_cbor::decode::FromCbor as _;
+    use time::macros::datetime;
+
     use super::*;
+
+    const DTN_EPOCH: OffsetDateTime = datetime!(2000-01-01 00:00:00 UTC);
 
     fn clocked(sequence_number: u64) -> CreationTimestamp {
         CreationTimestamp {
-            creation_time: Some(dtn_time::DtnTime::new(820_000_000_000)),
+            creation_time: Some(DtnTime::new(820_000_000_000)),
             sequence_number,
         }
     }
@@ -271,5 +308,59 @@ mod tests {
                 "sequence {seq} produced out-of-millisecond delta {delta}"
             );
         }
+    }
+
+    // RFC 9171 §4.2.6: a DTN time of zero is an unknown time. A later clock
+    // reading is clocked whatever pairs this process issued before.
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_clock_at_or_before_the_epoch_issues_a_clockless_timestamp() {
+        for reading in [
+            datetime!(1970-01-01 00:00:00 UTC),
+            DTN_EPOCH,
+            DTN_EPOCH + time::Duration::microseconds(999),
+        ] {
+            assert_eq!(
+                CreationTimestamp::issue_at(reading).creation_time(),
+                None,
+                "{reading}"
+            );
+        }
+        assert!(
+            CreationTimestamp::issue_at(DTN_EPOCH + time::Duration::milliseconds(1)).is_clocked()
+        );
+    }
+
+    #[test]
+    fn a_creation_time_of_zero_is_clockless() {
+        assert_eq!(
+            CreationTimestamp::from_parts(Some(DtnTime::new(0)), 7),
+            CreationTimestamp::from_parts(None, 7)
+        );
+        assert!(CreationTimestamp::from_parts(Some(DtnTime::new(1)), 7).is_clocked());
+        assert_eq!(
+            CreationTimestamp::from_cbor(&[0x82, 0x00, 0x07]).unwrap().0,
+            CreationTimestamp::from_parts(None, 7)
+        );
+        assert_eq!(
+            CreationTimestamp::try_from(DTN_EPOCH)
+                .unwrap()
+                .creation_time(),
+            None
+        );
+        assert_eq!(
+            CreationTimestamp::try_from(DTN_EPOCH + time::Duration::milliseconds(1))
+                .unwrap()
+                .creation_time(),
+            Some(&DtnTime::new(1))
+        );
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_stored_creation_time_of_zero_is_clockless() {
+        let stored: CreationTimestamp =
+            serde_json::from_str(r#"{"creation_time":0,"sequence_number":7}"#).unwrap();
+        assert_eq!(stored, CreationTimestamp::from_parts(None, 7));
     }
 }
