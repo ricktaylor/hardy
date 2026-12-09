@@ -1,17 +1,16 @@
-/*!
-Bundle echo service for the Hardy BPA.
-
-Implements a simple echo (ping) service: for each received bundle it builds a
-fresh response bundle that reflects the payload back to the sender, conforming
-to the BPv7 Echo Service specification (draft-taylor-dtn-echo-service). The
-response is a freshly-sourced bundle (new creation timestamp) sourced from the
-pinged endpoint and addressed to the request's source; only the payload is
-reflected. The response is submitted to the BPA for normal forwarding.
-
-# Key types
-
-- [`EchoService`] — the service implementation, one instance per registered endpoint.
-*/
+//! Bundle echo service for the Hardy BPA.
+//!
+//! Implements a simple echo (ping) service: for each received bundle it builds a
+//! fresh response bundle that reflects the payload back to the sender, conforming
+//! to the BPv7 Echo Service specification (draft-taylor-dtn-echo-service). The
+//! response is a freshly-sourced bundle (new creation timestamp) sourced from the
+//! pinged endpoint and addressed to the request's source; only the payload is
+//! reflected, in a payload block with the request payload block's CRC type. The
+//! response is submitted to the BPA for normal forwarding.
+//!
+//! # Key types
+//!
+//! - [`EchoService`] — the service implementation, one instance per registered endpoint.
 
 use hardy_async::sync::spin::Once;
 use hardy_bpa::{
@@ -20,6 +19,8 @@ use hardy_bpa::{
     stream::{Receiver, Segment, buffer_stream},
 };
 use hardy_bpv7::{
+    // `Flags` is the bundle's; the block's flags are aliased (C20).
+    block::{Flags as BlockFlags, Type},
     builder::Builder,
     bundle::{Flags, Id},
     creation_timestamp::CreationTimestamp,
@@ -80,7 +81,11 @@ impl EchoService {
             return Ok(());
         }
 
-        let Some(payload) = bundle.blocks.get(&1).and_then(|block| block.payload(&data)) else {
+        let Some((payload, crc_type)) = bundle.blocks.get(&1).and_then(|block| {
+            block
+                .payload(&data)
+                .map(|payload| (payload, block.crc_type))
+        }) else {
             debug!("Incoming bundle has no payload block");
             return Ok(());
         };
@@ -107,11 +112,27 @@ impl EchoService {
             builder = builder.with_report_to(bundle.primary.report_to.clone());
         }
 
+        // The payload block takes the request payload block's CRC type,
+        // including no CRC, so a peer that omits the CRC it cannot verify
+        // receives a response without one. RFC 9171 §4.3.2 leaves the CRC of
+        // a canonical block optional. The primary block keeps the builder's
+        // CRC-32C: it is new content, and §4.3.1 requires its CRC type to be
+        // non-zero.
+        //
         // Building from a parsed bundle is deterministic, so a failure is
         // permanent too.
         let Ok((_, response)) = builder
-            .with_payload(payload.into())
-            .build(CreationTimestamp::now())
+            .add_extension_block(Type::Payload)
+            .map(|payload_block| {
+                payload_block
+                    .with_flags(BlockFlags {
+                        delete_bundle_on_failure: true,
+                        ..Default::default()
+                    })
+                    .with_crc_type(crc_type)
+                    .build(payload.into())
+            })
+            .and_then(|builder| builder.build(CreationTimestamp::now()))
             .inspect_err(|e| debug!("Failed to build echo response: {e:?}"))
         else {
             return Ok(());

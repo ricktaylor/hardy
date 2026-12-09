@@ -10,8 +10,11 @@ use hardy_bpa::{
     stream::{Receiver, Segment},
 };
 use hardy_bpv7::{
+    // `Flags` is the bundle's; the block's flags are aliased (C20).
+    block::{Flags as BlockFlags, Type},
     builder::Builder,
     bundle::{Flags, Id},
+    crc::CrcType,
     creation_timestamp::CreationTimestamp,
     eid::Eid,
     parse::{Parsed, parse},
@@ -50,6 +53,25 @@ fn request(source: Eid, flags: Flags) -> Box<[u8]> {
         .with_flags(flags)
         .with_lifetime(LIFETIME)
         .with_payload(b"echo-me".as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap()
+        .1
+}
+
+// A request from `ipn:1.1` whose primary block carries `primary` and whose
+// payload block carries `payload`.
+fn request_with_crc_types(primary: CrcType, payload: CrcType) -> Box<[u8]> {
+    Builder::new("ipn:1.1".parse().unwrap(), ENDPOINT.parse().unwrap())
+        .with_crc_type(primary)
+        .with_lifetime(LIFETIME)
+        .add_extension_block(Type::Payload)
+        .unwrap()
+        .with_flags(BlockFlags {
+            delete_bundle_on_failure: true,
+            ..Default::default()
+        })
+        .with_crc_type(payload)
+        .build(b"echo-me".as_slice().into())
         .build(CreationTimestamp::now())
         .unwrap()
         .1
@@ -157,4 +179,31 @@ async fn the_response_mirrors_the_report_flags_and_report_to() {
         }
     );
     assert_eq!(bundle.primary.report_to, report_to);
+}
+
+// RFC 9171 §4.3.2 leaves the CRC of a canonical block optional, so the
+// response payload block takes the request payload block's CRC type.
+#[tokio::test]
+async fn the_response_payload_block_takes_the_request_payload_crc_type() {
+    for crc_type in [CrcType::None, CrcType::CRC16_X25, CrcType::CRC32_CASTAGNOLI] {
+        let request = request_with_crc_types(CrcType::CRC32_CASTAGNOLI, crc_type);
+
+        let responses = deliver(&request).await;
+        let Parsed { data, bundle, .. } = only_response(&responses);
+        let payload_block = bundle.blocks.get(&1).unwrap();
+        assert_eq!(payload_block.crc_type, crc_type);
+        assert_eq!(payload_block.payload(&data), Some(b"echo-me".as_slice()));
+    }
+}
+
+// RFC 9171 §4.3.1 requires a non-zero CRC type on the primary block, and the
+// response's primary block is new content, so it keeps CRC-32C whatever the
+// request's blocks carried.
+#[tokio::test]
+async fn the_response_primary_block_keeps_crc32c() {
+    let request = request_with_crc_types(CrcType::CRC16_X25, CrcType::None);
+
+    let responses = deliver(&request).await;
+    let Parsed { bundle, .. } = only_response(&responses);
+    assert_eq!(bundle.primary.crc_type, CrcType::CRC32_CASTAGNOLI);
 }

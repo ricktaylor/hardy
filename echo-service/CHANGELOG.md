@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- The response payload block carries the request payload block's CRC type, including no CRC, instead of CRC-32C unconditionally, so a peer that omits the payload CRC it cannot verify receives a response without one. The primary block keeps CRC-32C.
+
 ### Fixed
 - The crate builds standalone again: the `hardy-bpa` dependency now enables `tokio` explicitly (previously only workspace feature unification made any configuration compile). Temporary until hardy-bpa's no_std build is complete.
 
