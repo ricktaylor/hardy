@@ -7,7 +7,17 @@
 # Tests that are known to fail, keyed "<peer> TEST <n>", with the reason.
 # A listed test that starts passing is also unexpected, so the list
 # cannot go stale.
-KNOWN_FAILURES=()
+KNOWN_FAILURES=(
+    # DTNME encodes each status assertion's flag as an unsigned integer, not
+    # the boolean RFC 9171 §6.1.1 requires (BundleStatusReport.cc), so Hardy
+    # cannot parse its status reports.
+    "DTNME TEST 5"
+    # ud3tn creates every status report with sequence number 1 and a
+    # millisecond creation time (components/bundle7/reports.c), so the
+    # received and delivered reports of one bundle share a bundle ID and
+    # Hardy discards the delivered report as a duplicate.
+    "ud3tn TEST 5"
+)
 
 # One row per test: name|test|description|result|verdict.
 declare -a TEST_RESULTS
