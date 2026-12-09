@@ -1,11 +1,15 @@
 use super::*;
 use alloc::{
     boxed::Box,
+    format,
     string::{String, ToString},
     vec::Vec,
 };
 
-use aes_kw::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, BlockSizeUser, KeyInit, consts::U16};
+use aes_kw::{
+    IV_LEN,
+    cipher::{BlockCipherDecrypt, BlockCipherEncrypt, BlockSizeUser, KeyInit, consts::U16},
+};
 use zeroize::Zeroizing;
 
 use crate::bpsec::key::KeyAlgorithm;
@@ -96,6 +100,15 @@ where
     C: BlockCipherDecrypt + BlockSizeUser<BlockSize = U16>,
     aes_kw::AesKw<C>: KeyInit,
 {
+    // RFC 3394 §2 requires at least two 64-bit blocks of key data; aes-kw
+    // accepts none, and unwraps the RFC 3394 IV alone to an empty key under
+    // every KEK.
+    if wrapped_key.len() < 3 * IV_LEN {
+        return Err(format!(
+            "AES-KW wrapped key of {} bytes holds fewer than two 64-bit blocks of key data (RFC 3394 Section 2)",
+            wrapped_key.len()
+        ));
+    }
     let kw = aes_kw::AesKw::<C>::new_from_slice(kek).map_err(|e| e.to_string())?;
     let mut buf: Zeroizing<Box<[u8]>> =
         Zeroizing::new(vec![0u8; wrapped_key.len().saturating_sub(8)].into_boxed_slice());

@@ -1,4 +1,7 @@
 use core::time::Duration;
+use std::collections::HashMap;
+
+use aes_kw::{IV_LEN, KeyInit, KwAes128};
 use hardy_bpv7::{
     Bundle,
     block::{BibCoverage, Block, Type},
@@ -7,12 +10,13 @@ use hardy_bpv7::{
     checks,
     creation_timestamp::CreationTimestamp,
     editor::{self, Chunk, Editor},
+    eid::Eid,
     parse,
 };
-use std::collections::HashMap;
+use hardy_cbor::encode::{Bytes, Encoder};
 
 mod common;
-use self::common::rand_k;
+use self::common::{make_block, rand_k};
 // Helper function to count blocks of a specific type
 fn count_blocks_of_type(bundle: &Bundle, block_type: Type) -> usize {
     bundle
@@ -454,6 +458,123 @@ fn test_wrapped_key_is_as_long_as_the_hmac_output() {
             .as_ref()
             .expect("the BIB carries a Wrapped Key");
         assert_eq!(wrapped_key.len(), hmac_len + 8, "{alg}");
+    }
+}
+
+fn oct_key(jwk: &key::Key) -> &[u8] {
+    let key::Type::OctetSequence { key } = &jwk.key_type else {
+        panic!("not an oct key");
+    };
+    key.expose_secret()
+}
+
+// Re-encodes block 1's BIB with `wrapped_key` as its Wrapped Key parameter
+// (RFC 9173 §3.3.2). The parameter is not in the IPPT (§3.7), so the BIB's
+// result stays the HMAC of the target.
+fn with_wrapped_key(bundle_bytes: &[u8], wrapped_key: &[u8]) -> Vec<u8> {
+    let bundle = raw_of(bundle_bytes);
+    let BibCoverage::Some(bib_number) = bundle.blocks[&1].bib else {
+        panic!("block 1 is not signed");
+    };
+    let bib = &bundle.blocks[&bib_number];
+    let signed_asb = bib.payload(bundle_bytes).unwrap();
+    // The HMAC 256/256 result is the last item of the ASB.
+    let tag = &signed_asb[signed_asb.len() - 32..];
+
+    let mut asb = Encoder::new();
+    asb.emit_array(Some(1), |a| {
+        a.emit(&1u64);
+    });
+    asb.emit(&bpsec::Context::BIB_HMAC_SHA2);
+    asb.emit(&1u64); // flags: parameters present
+    asb.emit(&"ipn:2.1".parse::<Eid>().unwrap());
+    asb.emit_array(Some(2), |a| {
+        a.emit(&(1u64, 5u64)); // SHA variant: HMAC 256/256
+        a.emit(&(2u64, Bytes(wrapped_key)));
+    });
+    asb.emit_array(Some(1), |a| {
+        a.emit_array(Some(1), |r| {
+            r.emit(&(1u64, Bytes(tag)));
+        });
+    });
+    let block = make_block(
+        u64::from(bib.block_type),
+        bib_number,
+        u64::from(&bib.flags),
+        &asb.build(),
+    );
+
+    let extent_start = usize::try_from(bib.extent.start).unwrap();
+    let extent_end = usize::try_from(bib.extent.end).unwrap();
+    [
+        &bundle_bytes[..extent_start],
+        &block,
+        &bundle_bytes[extent_end..],
+    ]
+    .concat()
+}
+
+// RFC 3394 §2: a wrapped key holds at least two 64-bit blocks of key data.
+// The wrapping of none is the RFC 3394 IV alone, which unwraps to an empty
+// HMAC key under every KEK, so a BIB forged with it needs no key at all.
+#[test]
+fn test_wrapped_key_shorter_than_two_blocks() {
+    let (_bundle, bundle_bytes) =
+        Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+            .with_payload(b"key-wrap length test".as_slice().into())
+            .build(CreationTimestamp::now())
+            .unwrap();
+
+    let kek: key::Key = serde_json::from_value(serde_json::json!({
+        "kid": "ipn:2.1",
+        "kty": "oct",
+        "alg": "HS256+A128KW",
+        "key_ops": ["verify", "unwrapKey"],
+        "k": rand_k(16)
+    }))
+    .unwrap();
+    let keys = key::KeySet::new(vec![kek.clone()]);
+
+    for hmac_k in [String::new(), rand_k(8)] {
+        // Signing directly under the short key computes the result that
+        // its wrapping verifies against.
+        let hmac_key: key::Key = serde_json::from_value(serde_json::json!({
+            "kty": "oct",
+            "alg": "HS256",
+            "key_ops": ["sign"],
+            "k": hmac_k
+        }))
+        .unwrap();
+        let signed_bytes = signer::Signer::new(&raw_of(&bundle_bytes), &bundle_bytes)
+            .sign_block(
+                1,
+                signer::Context::HMAC_SHA2(ScopeFlags::default()),
+                "ipn:2.1".parse().unwrap(),
+                &hmac_key,
+            )
+            .map_err(|(_, e)| e)
+            .expect("Failed to sign")
+            .rebuild()
+            .expect("Failed to rebuild");
+
+        let key_data = oct_key(&hmac_key);
+        let mut wrapped_key = vec![0u8; key_data.len() + IV_LEN];
+        KwAes128::new_from_slice(oct_key(&kek))
+            .unwrap()
+            .wrap_key(key_data, &mut wrapped_key)
+            .unwrap();
+
+        let forged = with_wrapped_key(&signed_bytes, &wrapped_key);
+        assert!(
+            matches!(
+                validate_with_keys(&forged, &keys),
+                Err(hardy_bpv7::Error::InvalidBPSec(
+                    bpsec::Error::IntegrityCheckFailed
+                ))
+            ),
+            "a wrapping of {} bytes of key data must not verify",
+            key_data.len()
+        );
     }
 }
 
