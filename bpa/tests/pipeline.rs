@@ -4649,12 +4649,22 @@ fn unprotected_primary_bundle() -> Bytes {
     Bytes::from(data)
 }
 
-fn clockless_ageless_bundle() -> Bytes {
-    let (_, data) = Builder::new("ipn:0.2.1".parse().unwrap(), "ipn:0.1.42".parse().unwrap())
+// The Builder gives a clockless bundle the Bundle Age block RFC 9171 §4.4.2
+// requires of it, so the block is cut out of the encoded bundle.
+fn clockless_ageless_bundle(source: Eid, destination: Eid) -> Bytes {
+    let (bundle, data) = Builder::new(source, destination)
         .with_payload(Cow::Borrowed(b"no clock".as_slice()))
         .build(CreationTimestamp::default())
         .expect("Failed to build bundle");
-    Bytes::from(data)
+    let age = &bundle
+        .blocks
+        .values()
+        .find(|block| block.block_type == Type::BundleAge)
+        .expect("the Builder adds a Bundle Age block")
+        .extent;
+    let start = usize::try_from(age.start).unwrap();
+    let end = usize::try_from(age.end).unwrap();
+    [&data[..start], &data[end..]].concat().into()
 }
 
 /// RFC 9171 §4.3.1: with the default strict config, a primary block with
@@ -4699,7 +4709,11 @@ async fn relaxed_gate_admits_unprotected_primary_block() {
 async fn gate_rejects_clockless_bundle_without_age() {
     let (bpa, cla, app_rx) = gate_fixture(|b| b).await;
 
-    dispatch_inbound(&cla, clockless_ageless_bundle()).await;
+    dispatch_inbound(
+        &cla,
+        clockless_ageless_bundle("ipn:0.2.1".parse().unwrap(), "ipn:0.1.42".parse().unwrap()),
+    )
+    .await;
 
     // Shutdown is the barrier: an admitted bundle would have completed
     // delivery before it returns.
@@ -4716,7 +4730,11 @@ async fn gate_rejects_clockless_bundle_without_age() {
 async fn relaxed_gate_admits_clockless_bundle_without_age() {
     let (bpa, cla, app_rx) = gate_fixture(|b| b.bundle_age_required(false)).await;
 
-    dispatch_inbound(&cla, clockless_ageless_bundle()).await;
+    dispatch_inbound(
+        &cla,
+        clockless_ageless_bundle("ipn:0.2.1".parse().unwrap(), "ipn:0.1.42".parse().unwrap()),
+    )
+    .await;
 
     // Event-driven wait; the timeout only bounds a regression.
     let (_, payload) =
@@ -5466,11 +5484,8 @@ async fn raw_originate_applies_the_admission_gates() {
     ));
 
     // Clockless without a Bundle Age block: RFC 9171 §4.4.2.
-    let (_, data) = Builder::new(source_eid.clone(), dest)
-        .with_payload(Cow::Borrowed(b"no clock".as_slice()))
-        .build(CreationTimestamp::default())
-        .expect("Failed to build bundle");
-    let result = svc.sink.get().unwrap().send(&mut Bytes::from(data)).await;
+    let mut data = clockless_ageless_bundle(source_eid.clone(), dest);
+    let result = svc.sink.get().unwrap().send(&mut data).await;
     assert!(matches!(
         result,
         Err(services::Error::Dropped(Some(ReasonCode::LifetimeExpired)))

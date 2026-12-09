@@ -11,12 +11,14 @@ use hardy_bpv7::{
     block,
     builder::{self, Builder, PayloadOverrun, PayloadUnderrun, StreamBuild},
     bundle,
+    bundle_age::BundleAge,
     crc::CrcType,
     creation_timestamp::{self, CreationTimestamp},
     eid::Eid,
     hop_info::{self, HopInfo},
     parse,
 };
+use hardy_cbor::encode::emit;
 
 // A bundle that forbids `report_on_failure` (RFC 9171 §4.2.3-4/-5) is built
 // with the flag clear on every block — the Hop Count block's default and
@@ -85,6 +87,73 @@ fn builder_clears_report_on_failure_on_a_forbidding_bundle() {
             );
         }
     }
+}
+
+// RFC 9171 §4.4.2: a bundle whose creation time is zero must carry a Bundle
+// Age block. The builder gives a clockless bundle without one a block of age
+// zero, which must be replicated and reports on failure where the bundle
+// allows it, and leaves a caller's block, and a clocked bundle, alone.
+#[test]
+fn builder_adds_a_bundle_age_to_a_clockless_bundle() {
+    let clockless = CreationTimestamp::from_parts(None, 1);
+    let admin_record = bundle::Flags {
+        is_admin_record: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        bundle_age_blocks(bundle::Flags::default(), clockless.clone(), None),
+        [(true, true, BundleAge::from(0))]
+    );
+    assert_eq!(
+        bundle_age_blocks(admin_record, clockless.clone(), None),
+        [(false, true, BundleAge::from(0))]
+    );
+    assert_eq!(
+        bundle_age_blocks(bundle::Flags::default(), clockless, Some(1000)),
+        [(false, false, BundleAge::from(1000))]
+    );
+    assert!(
+        bundle_age_blocks(bundle::Flags::default(), CreationTimestamp::now(), None).is_empty(),
+        "a clocked bundle gets no Bundle Age block"
+    );
+}
+
+// Builds a bundle, adding a Bundle Age block of `age` when it is given, and
+// returns the `report_on_failure` and `must_replicate` flags and the age of
+// every Bundle Age block the parsed bundle carries.
+fn bundle_age_blocks(
+    flags: bundle::Flags,
+    timestamp: CreationTimestamp,
+    age: Option<u64>,
+) -> Vec<(bool, bool, BundleAge)> {
+    let mut builder = Builder::new(source(), destination()).with_flags(flags);
+    if let Some(age) = age {
+        builder = builder
+            .add_extension_block(block::Type::BundleAge)
+            .unwrap()
+            .build(emit(&age).0.into());
+    }
+    let (_, data) = builder
+        .with_payload(b"Hello".as_slice().into())
+        .build(timestamp)
+        .unwrap();
+    let parsed = parse::parse(Bytes::from(data)).expect("the built bundle parses");
+    parsed
+        .bundle
+        .blocks
+        .values()
+        .filter(|age_block| age_block.block_type == block::Type::BundleAge)
+        .map(|age_block| {
+            (
+                age_block.flags.report_on_failure,
+                age_block.flags.must_replicate,
+                age_block
+                    .extract::<BundleAge>(&parsed.data)
+                    .unwrap()
+                    .unwrap(),
+            )
+        })
+        .collect()
 }
 
 // The builder canonicalizes the flags it is handed, at both flag levels: a
@@ -282,6 +351,24 @@ fn build_stream_honours_a_configured_payload_template() {
     // the declared length governs.
     let sb = make()
         .build(payload.as_slice().into())
+        .build_stream(payload.len() as u64, timestamp)
+        .unwrap();
+
+    assert_eq!(sb.bundle, bundle);
+    assert_eq!(assemble(sb, payload, None), data.as_ref());
+}
+
+// `build_stream` gives a clockless bundle the Bundle Age block `build` gives
+// it.
+#[test]
+fn build_stream_adds_a_bundle_age_like_build() {
+    let payload = b"Hello";
+    let timestamp = CreationTimestamp::from_parts(None, 1);
+    let (bundle, data) = Builder::new(source(), destination())
+        .with_payload(payload.as_slice().into())
+        .build(timestamp.clone())
+        .unwrap();
+    let sb = Builder::new(source(), destination())
         .build_stream(payload.len() as u64, timestamp)
         .unwrap();
 
