@@ -5,18 +5,27 @@
 # to produce a markdown comparison table.
 #
 # Usage:
-#   ./tests/interop/run_all.sh [--skip-build] [--refresh] [--count N]
+#   ./tests/interop/run_all.sh [--skip-build] [--no-peer-build] [--refresh] [--count N] [--log-dir DIR]
 #
 # Options:
-#   --skip-build   Skip building Hardy binaries AND skip building any missing peer
-#                  Docker image (such peers are reported "No image"). Default: build
-#                  both, so a plain run will build absent peer images on demand.
-#   --refresh      Force a clean rebuild (docker build --no-cache) of every peer
-#                  image — picks up upstream/Dockerfile changes (passed to each script).
-#   --count N      Pings per implementation (default 20; higher = tighter averages)
+#   --skip-build     Skip building Hardy binaries AND skip building any missing peer
+#                    Docker image (such peers are reported "No image"). Default: build
+#                    both, so a plain run will build absent peer images on demand.
+#   --no-peer-build  Build Hardy as usual but never build a missing peer image; such
+#                    peers are reported "No image". CI uses this after building the
+#                    peer images itself with a registry cache.
+#   --refresh        Force a clean rebuild (docker build --no-cache) of every peer
+#                    image — picks up upstream/Dockerfile changes (passed to each script).
+#   --count N        Pings per implementation (default 20; higher = tighter averages)
+#   --log-dir DIR    Write each peer script's full output to DIR/<peer>.log
 #
 # Writes a generated results table to tests/interop/interop_results.md (git-tracked,
 # do not edit by hand) and prints it to stdout.
+#
+# Exits 1 if any direction's result is unexpected: a failure not listed in
+# KNOWN_FAILURES (lib/gate.sh), a listed failure that now passes, or a peer
+# script that fails before printing its summary. Peers without an image are
+# reported but do not fail the run.
 
 set -e
 
@@ -25,6 +34,8 @@ WORKSPACE_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 # shellcheck source=lib/wait.sh
 source "$SCRIPT_DIR/lib/wait.sh"
+# shellcheck source=lib/gate.sh
+source "$SCRIPT_DIR/lib/gate.sh"
 # shellcheck source=../lib/docker_pins.sh
 source "$SCRIPT_DIR/../lib/docker_pins.sh"
 
@@ -36,16 +47,21 @@ PING_COUNT=20
 
 # Parse options
 SKIP_BUILD_FLAG=""
-# Whether the *user* asked to skip building. When false (default), missing peer
-# Docker images are built on demand; when true, peers without an image are skipped.
-USER_SKIP_BUILD=false
+# Whether missing peer Docker images are built on demand; when false, peers
+# without an image are skipped.
+BUILD_PEERS=true
+LOG_DIR=""
 # When set, force each peer image to be rebuilt (--no-cache); passed to peer scripts.
 REFRESH_FLAG=""
 while [[ $# -gt 0 ]]; do
     case $1 in
         --skip-build)
             SKIP_BUILD_FLAG="--skip-build"
-            USER_SKIP_BUILD=true
+            BUILD_PEERS=false
+            shift
+            ;;
+        --no-peer-build)
+            BUILD_PEERS=false
             shift
             ;;
         --refresh)
@@ -56,9 +72,14 @@ while [[ $# -gt 0 ]]; do
             PING_COUNT="$2"
             shift 2
             ;;
+        --log-dir)
+            LOG_DIR="$2"
+            mkdir -p "$LOG_DIR"
+            shift 2
+            ;;
         *)
             echo "Unknown option: $1"
-            echo "Usage: $0 [--skip-build] [--count N]"
+            echo "Usage: $0 [--skip-build] [--no-peer-build] [--refresh] [--count N] [--log-dir DIR]"
             exit 1
             ;;
     esac
@@ -296,109 +317,45 @@ else
     RESULTS+=("Hardy|-|-|-|-|Not built|-|")
 fi
 
-# dtn7-rs
-if [ -x "$SCRIPT_DIR/dtn7-rs/test_dtn7rs_ping.sh" ]; then
-    if docker image inspect dtn7-interop &>/dev/null || [ "$USER_SKIP_BUILD" = false ]; then
-        log_step "Running dtn7-rs test..."
-        OUTPUT=$("$SCRIPT_DIR/dtn7-rs/test_dtn7rs_ping.sh" $SKIP_BUILD_FLAG $REFRESH_FLAG --count "$PING_COUNT" 2>&1) || true
-        extract_rtt_stats "$OUTPUT" "dtn7-rs"
-        log_info "dtn7-rs complete"
-    else
-        log_warn "dtn7-interop Docker image not found, skipping"
-        RESULTS+=("dtn7-rs|-|-|-|-|No image|-|")
-    fi
-else
-    log_warn "dtn7-rs test script not found, skipping"
-fi
+record_baseline_result "${RESULTS[0]}"
 
-# HDTN
-if [ -x "$SCRIPT_DIR/HDTN/test_hdtn_ping.sh" ]; then
-    if docker image inspect hdtn-interop &>/dev/null || [ "$USER_SKIP_BUILD" = false ]; then
-        log_step "Running HDTN test..."
-        OUTPUT=$("$SCRIPT_DIR/HDTN/test_hdtn_ping.sh" $SKIP_BUILD_FLAG $REFRESH_FLAG --count "$PING_COUNT" 2>&1) || true
-        extract_rtt_stats "$OUTPUT" "HDTN"
-        log_info "HDTN complete"
-    else
-        log_warn "hdtn-interop Docker image not found, skipping"
-        RESULTS+=("HDTN|-|-|-|-|No image|-|")
+# run_peer NAME IMAGE SCRIPT
+# Runs one peer's test script and records its RTT row and per-direction results.
+run_peer() {
+    local name="$1" image="$2" script="$SCRIPT_DIR/$3"
+    local output exit_status=0
+    if [ ! -x "$script" ]; then
+        log_warn "$name test script not found, skipping"
+        return
     fi
-else
-    log_warn "HDTN test script not found, skipping"
-fi
+    if [ "$BUILD_PEERS" = false ] && ! docker image inspect "$image" &>/dev/null; then
+        log_warn "$image Docker image not found, skipping"
+        RESULTS+=("$name|-|-|-|-|No image|-|")
+        return
+    fi
+    log_step "Running $name test..."
+    output=$("$script" $SKIP_BUILD_FLAG $REFRESH_FLAG --count "$PING_COUNT" 2>&1) || exit_status=$?
+    if [ -n "$LOG_DIR" ]; then
+        printf '%s\n' "$output" > "$LOG_DIR/${name// /-}.log"
+    fi
+    extract_rtt_stats "$output" "$name"
+    record_peer_results "$name" "$exit_status" "$output"
+    log_info "$name complete"
+}
 
-# DTNME
-if [ -x "$SCRIPT_DIR/DTNME/test_dtnme_ping.sh" ]; then
-    if docker image inspect dtnme-interop &>/dev/null || [ "$USER_SKIP_BUILD" = false ]; then
-        log_step "Running DTNME test..."
-        OUTPUT=$("$SCRIPT_DIR/DTNME/test_dtnme_ping.sh" $SKIP_BUILD_FLAG $REFRESH_FLAG --count "$PING_COUNT" 2>&1) || true
-        extract_rtt_stats "$OUTPUT" "DTNME"
-        log_info "DTNME complete"
-    else
-        log_warn "dtnme-interop Docker image not found, skipping"
-        RESULTS+=("DTNME|-|-|-|-|No image|-|")
-    fi
+run_peer "dtn7-rs" dtn7-interop dtn7-rs/test_dtn7rs_ping.sh
+run_peer "HDTN" hdtn-interop HDTN/test_hdtn_ping.sh
+run_peer "DTNME" dtnme-interop DTNME/test_dtnme_ping.sh
+run_peer "ION" ion-interop ION/test_ion_ping.sh
+run_peer "ud3tn" ud3tn-interop ud3tn/test_ud3tn_ping.sh
+run_peer "NASA cFS" cfs-interop NASA-cFS/test_cfs_ping.sh
+# ESA-BP builds from a private source export rather than a public clone, so a
+# host without the export or an image skips it instead of failing.
+if docker image inspect esa-bp-interop &>/dev/null || [ -d "${ESA_BP_SRC:-$WORKSPACE_DIR/../esa-bp}/src" ]; then
+    run_peer "ESA-BP" esa-bp-interop ESA-BP/test_esa_bp_ping.sh
 else
-    log_warn "DTNME test script not found, skipping"
-fi
-
-# ION
-if [ -x "$SCRIPT_DIR/ION/test_ion_ping.sh" ]; then
-    if docker image inspect ion-interop &>/dev/null || [ "$USER_SKIP_BUILD" = false ]; then
-        log_step "Running ION test..."
-        OUTPUT=$("$SCRIPT_DIR/ION/test_ion_ping.sh" $SKIP_BUILD_FLAG $REFRESH_FLAG --count "$PING_COUNT" 2>&1) || true
-        extract_rtt_stats "$OUTPUT" "ION"
-        log_info "ION complete"
-    else
-        log_warn "ion-interop Docker image not found, skipping"
-        RESULTS+=("ION|-|-|-|-|No image|-|")
-    fi
-else
-    log_warn "ION test script not found, skipping"
-fi
-
-# ud3tn (MTCP)
-if [ -x "$SCRIPT_DIR/ud3tn/test_ud3tn_ping.sh" ]; then
-    if docker image inspect ud3tn-interop &>/dev/null || [ "$USER_SKIP_BUILD" = false ]; then
-        log_step "Running ud3tn test..."
-        OUTPUT=$("$SCRIPT_DIR/ud3tn/test_ud3tn_ping.sh" $SKIP_BUILD_FLAG $REFRESH_FLAG --count "$PING_COUNT" 2>&1) || true
-        extract_rtt_stats "$OUTPUT" "ud3tn"
-        log_info "ud3tn complete"
-    else
-        log_warn "ud3tn-interop Docker image not found, skipping"
-        RESULTS+=("ud3tn|-|-|-|-|No image|-|")
-    fi
-else
-    log_warn "ud3tn test script not found, skipping"
-fi
-
-# NASA cFS (STCP)
-if [ -x "$SCRIPT_DIR/NASA-cFS/test_cfs_ping.sh" ]; then
-    if docker image inspect cfs-interop &>/dev/null || [ "$USER_SKIP_BUILD" = false ]; then
-        log_step "Running NASA cFS test..."
-        OUTPUT=$("$SCRIPT_DIR/NASA-cFS/test_cfs_ping.sh" $SKIP_BUILD_FLAG $REFRESH_FLAG --count "$PING_COUNT" 2>&1) || true
-        extract_rtt_stats "$OUTPUT" "NASA cFS"
-        log_info "NASA cFS complete"
-    else
-        log_warn "cfs-interop Docker image not found, skipping"
-        RESULTS+=("NASA cFS|-|-|-|-|No image|-|")
-    fi
-else
-    log_warn "NASA cFS test script not found, skipping"
-fi
-
-# ESA-BP (STCP)
-if [ -x "$SCRIPT_DIR/ESA-BP/test_esa_bp_ping.sh" ]; then
-    if docker image inspect esa-bp-interop &>/dev/null || [ "$USER_SKIP_BUILD" = false ]; then
-        log_step "Running ESA-BP test..."
-        OUTPUT=$("$SCRIPT_DIR/ESA-BP/test_esa_bp_ping.sh" $SKIP_BUILD_FLAG $REFRESH_FLAG --count "$PING_COUNT" 2>&1) || true
-        extract_rtt_stats "$OUTPUT" "ESA-BP"
-        log_info "ESA-BP complete"
-    else
-        log_warn "esa-bp-interop Docker image not found, skipping"
-        RESULTS+=("ESA-BP|-|-|-|-|No image|-|")
-    fi
-else
-    log_warn "ESA-BP test script not found, skipping"
+    log_warn "ESA-BP source not found (set ESA_BP_SRC), skipping"
+    RESULTS+=("ESA-BP|-|-|-|-|No source|-|")
 fi
 
 # =============================================================================
@@ -481,6 +438,10 @@ done
 echo ""
 echo "_Benchmark: $PING_COUNT pings, $(date '+%Y-%m-%d %H:%M:%S')_"
 echo ""
+echo "## Results per direction"
+echo ""
+print_directions_table
+echo ""
 
 # Also save to file
 OUTPUT_FILE="$SCRIPT_DIR/interop_results.md"
@@ -498,13 +459,23 @@ OUTPUT_FILE="$SCRIPT_DIR/interop_results.md"
         echo "| $name | $ver | $min | $avg | $max | $stddev | $loss | $pings | $comparison |"
     done
     echo ""
+    echo "## Results per direction"
+    echo ""
+    print_directions_table
+    echo ""
     echo "## Notes"
     echo ""
     echo "- **Pings**: Received/Transmitted count"
     echo "- **vs Hardy**: Percentage relative to Hardy baseline (100% = same, >100% = slower)"
+    echo "- **Verdict**: Known failures are listed, with their reasons, in \`KNOWN_FAILURES\` in \`tests/interop/lib/gate.sh\`"
     echo "- Hardy, dtn7-rs, HDTN, DTNME use TCPCLv4; ud3tn uses MTCP; ION, ESA-BP, NASA cFS use STCP via client CLA"
     echo "- All implementations, including the Hardy baseline, run in Docker on the pinned trixie base, so container/bridge overhead is common to every row"
     echo "- The TCPCLv4 rows are directly comparable; MTCP/STCP rows carry an extra mtcp-cla bridge hop, so 'vs Hardy' reflects transport as well as implementation for those"
 } > "$OUTPUT_FILE"
 
 log_info "Results saved to: $OUTPUT_FILE"
+
+if [ "$UNEXPECTED_COUNT" -gt 0 ]; then
+    echo -e "${RED}[FAIL]${NC} $UNEXPECTED_COUNT unexpected result(s); see \"Results per direction\""
+    exit 1
+fi

@@ -1,0 +1,149 @@
+name: Interop
+on:
+  schedule:
+    # Nightly, off the :00 mark and clear of the ClusterFuzzLite cron.
+    - cron: "47 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: interop
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  PROTOC_VERSION: "29.3"
+
+jobs:
+  interop:
+    # Forks cannot write the GHCR build cache or the tracking issue, so
+    # scheduled and manual runs there are skipped rather than failed.
+    if: github.repository == 'ricktaylor/hardy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      issues: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      # The peer images, the build cache and the Hardy release build together
+      # exceed the free space on a stock runner.
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Setup Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+
+      - name: Use cached dependencies and artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: interop
+          workspaces: |
+            .
+            tests/interop/mtcp
+
+      - name: Setup protoc
+        uses: ./.github/actions/setup-protoc
+        with:
+          version: ${{ env.PROTOC_VERSION }}
+
+      - name: Login to the Container registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # `use: false` keeps the default docker builder for the plain
+      # `docker build` calls in run_all.sh; only the peer builds below use
+      # this one.
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@v4
+        with:
+          use: false
+
+      # ESA-BP is built from a private source export and is not available here;
+      # run_all.sh reports it as "No image".
+      - name: Build the peer images
+        env:
+          BUILDER: ${{ steps.buildx.outputs.name }}
+          CACHE: ghcr.io/${{ github.repository }}/interop-cache
+        run: |
+          failed=()
+          while read -r peer image context dockerfile; do
+            echo "::group::$peer"
+            if ! docker buildx build --builder "$BUILDER" --load \
+                --tag "$image" \
+                --file "tests/interop/$dockerfile" \
+                --cache-from "type=registry,ref=$CACHE:$peer" \
+                --cache-to "type=registry,ref=$CACHE:$peer,mode=max" \
+                "tests/interop/$context"; then
+              failed+=("$peer")
+            fi
+            echo "::endgroup::"
+          done <<'EOF'
+          dtn7-rs dtn7-interop dtn7-rs/docker dtn7-rs/docker/Dockerfile
+          hdtn hdtn-interop HDTN/docker HDTN/docker/Dockerfile
+          dtnme dtnme-interop DTNME/docker DTNME/docker/Dockerfile
+          ion ion-interop ION/docker ION/docker/Dockerfile
+          ud3tn ud3tn-interop ud3tn/docker ud3tn/docker/Dockerfile
+          cfs cfs-interop NASA-cFS NASA-cFS/docker/Dockerfile
+          EOF
+          if [ ${#failed[@]} -gt 0 ]; then
+            echo "::error::Peer image build failed: ${failed[*]}"
+            exit 1
+          fi
+
+      - name: Run the interop suite
+        if: ${{ !cancelled() }}
+        run: tests/interop/run_all.sh --no-peer-build --log-dir interop-logs
+
+      - name: Publish the results to the job summary
+        if: ${{ !cancelled() }}
+        run: cat tests/interop/interop_results.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the results and peer logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: interop-results
+          path: |
+            tests/interop/interop_results.md
+            interop-logs/
+          if-no-files-found: warn
+
+      # Watchers of the repository are notified through one open issue per
+      # outage: the first failure opens it, later failures comment on it, and
+      # the next passing run closes it.
+      - name: Report the failure
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh label create interop --color B60205 \
+            --description "Nightly interop suite failure" 2>/dev/null || true
+          body=$(printf 'The nightly interop run failed: %s\n\n' "$RUN_URL"
+                 cat tests/interop/interop_results.md 2>/dev/null)
+          issue=$(gh issue list --label interop --state open --json number --jq '.[0].number')
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body "$body"
+          else
+            gh issue create --label interop --title "Nightly interop suite is failing" --body "$body"
+          fi
+
+      - name: Close the failure issue
+        if: ${{ success() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          issue=$(gh issue list --label interop --state open --json number --jq '.[0].number')
+          if [ -n "$issue" ]; then
+            gh issue close "$issue" --comment "The nightly interop run passes again: $RUN_URL"
+          fi
