@@ -94,7 +94,7 @@ Uses Hardy's standalone `mtcp-cla` binary (`tests/interop/mtcp/`), which provide
 
 ### Base images
 
-Every peer builds and runs in Docker on a single digest-pinned base (`debian:trixie-slim`), so OS and glibc are constant across the comparison; DTNME (Debian buster) and ud3tn (`python:3.13-slim`) are the documented exceptions. The Hardy baseline runs its echo from the shipping distroless `bpa-server` image. See [README § Docker images](../README.md#docker-images).
+Every peer builds and runs in Docker on a single digest-pinned base (`debian:trixie-slim`), so OS and glibc are constant across the comparison; ud3tn (`python:3.13-slim`) is the documented exception. The Hardy baseline runs its echo from the shipping distroless `bpa-server` image. See [README § Docker images](../README.md#docker-images).
 
 ## 6. Coverage Boundary
 

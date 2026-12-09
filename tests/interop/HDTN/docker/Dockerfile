@@ -20,7 +20,7 @@
 FROM debian:trixie-slim AS builder
 
 # Optional: specify a git ref (tag, branch, or commit hash)
-ARG HDTN_REF=v2.0.0
+ARG HDTN_REF=v3.0.0
 ARG CORES=4
 
 ENV DEBIAN_FRONTEND=noninteractive

@@ -7,7 +7,7 @@
 #   docker build -t ion-interop .
 #
 # Build with specific version:
-#   docker build -t ion-interop --build-arg ION_REF=ion-open-source-4.1.4 .
+#   docker build -t ion-interop --build-arg ION_REF=ion-open-source-4.2.0 .
 #
 # Build with more cores:
 #   docker build -t ion-interop --build-arg CORES=8 .
@@ -19,7 +19,7 @@
 
 FROM debian:trixie-slim AS builder
 
-ARG ION_REF=ion-open-source-4.1.4
+ARG ION_REF=ion-open-source-4.2.0
 ARG CORES=4
 
 ENV DEBIAN_FRONTEND=noninteractive

@@ -12,20 +12,20 @@
 # Run:
 #   docker run -it --rm --network host -e NODE_ID=1 dtnme-interop
 
-FROM debian:buster AS builder
+FROM debian:trixie-slim AS builder
 
 # Optional: specify a git ref (tag, branch, or commit hash)
-ARG DTNME_REF=7d8311fb94b9
+#
+# DTNME has no release tags. Pinned to master as of 2026-10-14 (declared 1.3.3),
+# which builds with Boost >= 1.69 (no separate boost_system library) and so runs on
+# the common trixie base. Earlier refs link Boost 1.67 and OpenSSL 1.1 and need
+# Debian buster.
+ARG DTNME_REF=1cbc0817dbb0
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Buster is archived - update sources to use archive.debian.org
-RUN sed -i 's/deb.debian.org/archive.debian.org/g' /etc/apt/sources.list && \
-    sed -i 's/security.debian.org/archive.debian.org/g' /etc/apt/sources.list && \
-    sed -i '/buster-updates/d' /etc/apt/sources.list
-
 # Install build dependencies
-# Debian buster has Boost 1.67 which has Beast and compatible Asio API
+# Trixie ships Boost 1.83 (Beast/Asio), OpenSSL 3 and Tcl/Tk 8.6
 RUN apt-get update && apt-get install -y --no-install-recommends \
     apt-utils \
     git \
@@ -46,8 +46,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tk-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# Create gmake symlink (Debian uses 'make' not 'gmake')
-RUN ln -s /usr/bin/make /usr/bin/gmake
+# DTNME's build scripts call 'gmake'; trixie's make package already provides it
+RUN command -v gmake >/dev/null || ln -s /usr/bin/make /usr/bin/gmake
 
 # Clone DTNME from GitHub
 WORKDIR /build
@@ -67,28 +67,22 @@ RUN sh step_1_make_gcc_dtnme.sh && \
     sh step_2_install_dtnme.sh /dtn 1
 
 # Runtime stage
-FROM debian:buster-slim@sha256:bb3dc79fddbca7e8903248ab916bb775c96ec61014b3d02b4f06043b604726dc
+FROM debian:trixie-slim@sha256:28de0877c2189802884ccd20f15ee41c203573bd87bb6b883f5f46362d24c5c2
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Buster is archived - update sources to use archive.debian.org
-RUN sed -i 's/deb.debian.org/archive.debian.org/g' /etc/apt/sources.list && \
-    sed -i 's/security.debian.org/archive.debian.org/g' /etc/apt/sources.list && \
-    sed -i '/buster-updates/d' /etc/apt/sources.list
-
 # Install runtime dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    apt-utils \
-    libdb5.3 \
-    libboost-system1.67.0 \
-    libboost-thread1.67.0 \
-    libboost-filesystem1.67.0 \
-    libboost-program-options1.67.0 \
-    libssl1.1 \
+    libdb5.3t64 \
+    libboost-system1.83.0 \
+    libboost-thread1.83.0 \
+    libboost-filesystem1.83.0 \
+    libboost-program-options1.83.0 \
+    libssl3t64 \
     libtcl8.6 \
     libtk8.6 \
     libstdc++6 \
-    libtirpc-common \
+    libtirpc3t64 \
     && rm -rf /var/lib/apt/lists/*
 
 # Create dtn user and directories

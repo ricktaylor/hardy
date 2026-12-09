@@ -237,8 +237,7 @@ type = "memory"
 [[clas]]
 name = "cl0"
 type = "tcpclv4"
-address = "[::]:4559"
-must-use-tls = false
+listeners = ["[::]:4559"]
 EOF
 
     # Run the Hardy echo node in a container like the peers (config mounted, the
@@ -424,11 +423,7 @@ calc_comparison() {
         echo "-"
         return
     fi
-    local pct=$(echo "scale=0; ($avg_us * 100) / $BASELINE_AVG_US" | bc 2>/dev/null)
-    if [ -z "$pct" ] || ! [[ "$pct" =~ ^[0-9]+$ ]]; then
-        echo "-"
-        return
-    fi
+    local pct=$(( avg_us * 100 / BASELINE_AVG_US ))
     if [ "$pct" -eq 100 ]; then
         echo "baseline"
     elif [ "$pct" -lt 100 ]; then

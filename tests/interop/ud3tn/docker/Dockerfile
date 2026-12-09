@@ -16,7 +16,7 @@
 
 FROM python:3.13-slim AS builder
 
-ARG UD3TN_REF=v0.15.0
+ARG UD3TN_REF=v0.15.2
 ARG CORES=4
 
 ENV DEBIAN_FRONTEND=noninteractive

@@ -7,10 +7,19 @@ FROM docker.io/rust:1.86 as builder
 # "Reflect flags in the ACK"). RFC 9174 §5.2.2 requires an XFER_ACK to reflect the
 # START/END flags of the XFER_SEGMENT it acknowledges; without #78 dtn7-rs sends
 # flags=0, which Hardy correctly rejects, tearing down the TCPCLv4 session. The fix
-# is merged upstream but not yet in any tagged release (latest is v0.21.0, which
-# predates it), so we pin the commit. `git describe` resolves this to v0.21.0-20-g7e2ae44.
+# is merged upstream but not in any published release (the latest, v0.21.0, predates
+# it), so we pin the commit. `git describe` resolves this to v0.21.0-20-g7e2ae44.
+#
+# Not v0.22.0: that tag was never published (no GitHub release, not on crates.io),
+# and its dtnd rejects every bundle it builds for a local application: the
+# WebSocket data mode and /send set a CRC type without calculating the CRC, and
+# the new ingress validation then fails "CRC check failed". dtnecho2 replies are
+# dropped; upstream's own tests/local_ping_echo.sh fails at that commit.
 ARG DTN7_REF=7e2ae44
-ARG DTN7_PLUS_REF=010202e56
+#
+# dtn7-plus is not installed: its binaries (d7news, dtngpslogger, dtngpsreceiver)
+# are unused here, and it ships no Cargo.lock, so --locked cannot pin its
+# dependencies and newer ones stop building on this toolchain.
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -32,9 +41,6 @@ RUN git clone https://github.com/dtn7/dtn7-rs.git dtn7 && \
 RUN cd dtn7 && \
     cargo install --locked --bins --examples --root /usr/local --path examples && \
     cargo install --locked --bins --examples --root /usr/local --path core/dtn7
-
-RUN cargo install --locked --bins --examples --root /usr/local dtn7-plus \
-    --git https://github.com/dtn7/dtn7-plus-rs --rev ${DTN7_PLUS_REF}
 
 FROM docker.io/debian:trixie-slim@sha256:28de0877c2189802884ccd20f15ee41c203573bd87bb6b883f5f46362d24c5c2
 
