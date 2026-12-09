@@ -1,13 +1,13 @@
 # Storage Consistency Updates (DRAFT / RFC)
 
-> **Status: draft for review.** Captures the node-state-ledger and policy-epoch design settled in the design dialogues of 2026-09-04 — the epoch as a filter-declared chain fingerprint, salted by an operator break-glass flag — and harvests the storage shutdown & recovery items from the project backlog (clean-shutdown markers, clock tamper detection). It amends the restart re-admission story in [`filter_subsystem_design.md`](filter_subsystem_design.md) — the "every restart conservatively re-admits everything" rule is superseded by operator-declared reevaluation — and completes the freshness story that [`policy_subsystem_redesign.md`](policy_subsystem_redesign.md) and [`routing_table_redesign.md`](routing_table_redesign.md) lean on. Of the mechanisms described here, only the per-bundle `PolicyEpoch` stamp, the persisted `route_table` / `route_key` routing inputs, and `clear_classification` exist in code today; everything else is design.
+> **Status: draft for review.** Captures the node-state-ledger and policy-epoch design settled in the design dialogues of 2026-09-04 — the epoch as a filter-declared chain fingerprint, salted by an operator break-glass flag — and harvests the storage shutdown & recovery items from the project backlog (clean-shutdown markers, clock tamper detection). The clean-shutdown record and the recovery it decides are designed in [Recovery on Demand](storage_subsystem_design.md#recovery-on-demand-proposal); this document gives that record its home in the ledger, and owns the clock baseline and the response to a clock that has moved backwards. It amends the restart re-admission story in [`filter_subsystem_design.md`](filter_subsystem_design.md) — the "every restart conservatively re-admits everything" rule is superseded by operator-declared reevaluation — and completes the freshness story that [`policy_subsystem_redesign.md`](policy_subsystem_redesign.md) and [`routing_table_redesign.md`](routing_table_redesign.md) lean on. Of the mechanisms described here, only the per-bundle `PolicyEpoch` stamp, the persisted `route_table` / `route_key` routing inputs, and `clear_classification` exist in code today; everything else is design.
 
 ## Motivation
 
 Three otherwise-separate needs converge on the same missing object — a durable record of facts about the store *as a whole*, rather than about any one bundle:
 
 - **The policy epoch needs one durable ingredient.** The filter redesign settled lazy re-classification: every persisted classification value (annotation slots, `route_table` and `route_key`, later `class`) is a cache of a pure derivation, stamped with the policy epoch that produced it and re-derived when the stamp goes stale. The epoch itself is content-addressed — a digest of the chain's declared behaviour, recomputed at every startup and needing no storage (see below) — but its *operator override* is durable state: a forced reevaluation must survive restarts and crashes mid-sweep, or the sweep is silently half-applied, and the salt that expresses the override is the ingredient that needs a home.
-- **Clean-shutdown detection.** The backlog's "clean shutdown markers" item: a storage implementation should keep a private record of whether it was shut down in an orderly fashion, so that restart can distinguish "resume" from "recover". Today the restart walk unconditionally re-parses and re-validates every stored bundle; a clean-shutdown marker is the precondition for ever lightening that.
+- **Clean-shutdown detection.** The backlog's "clean shutdown markers" item: a record of whether each store was closed in order, so that restart can tell "resume" from "recover". [Recovery on Demand](storage_subsystem_design.md#recovery-on-demand-proposal) designs it; in the metadata store it needs a home.
 - **Clock tamper detection.** The backlog's sibling item: detecting that the clock has moved backwards across a restart (which corrupts bundle-age and lifetime arithmetic) requires a persisted last-known-time baseline to compare against.
 
 None of these facts is per-bundle, and the metadata schema has no home for any of them. This document gives them one.
@@ -18,15 +18,34 @@ None of these facts is per-bundle, and the metadata schema has no home for any o
 
 **Placement inside the metadata store is fate-sharing, not convenience.** The salt is half of the epoch the stamps were issued under; the two must travel together. When an operator restores a metadata-store backup, the salt arrives with the stamps it governs and the comparison stays coherent: a forced sweep in progress at backup time resumes correctly, and no restore can silently cancel or spuriously repeat one. A sidecar file in a configuration directory can desync from a restored store, splitting the epoch from its stamps.
 
-**Tenants and ownership split.** The ledger has three foreseen tenants with two distinct owners:
+**Tenants and ownership split.** The ledger has three foreseen tenants of Hardy's own, with two distinct owners, and keeps other components' facts beside them:
 
 | Fact | Owner | Crosses the storage trait? |
 | --- | --- | --- |
 | reevaluation salt (the policy epoch's operator override) | BPA (semantic state) | yes — typed accessors |
-| clean-shutdown marker | the storage implementation | no — private to the backend |
+| clean-shutdown record | the storage implementation | as an answer only: each store says at open whether it was closed in order, and keeps the record however it likes |
 | clock baseline | BPA (future) | yes, when it lands |
+| other components' facts (`extensions`) | each component, under its own key | no |
 
-The BPA-owned facts cross `MetadataStorage` as narrow typed accessors, not a generic key-value bag: the ledger holds a handful of known facts, and a stringly surface on a public extension trait invites exactly the out-of-contract coupling the metadata visibility rules exist to prevent. The shutdown marker never crosses the trait at all — each backend (bundle-data stores included) is free to keep its own, in whatever representation suits its consistency mechanism.
+The BPA-owned facts cross `MetadataStorage` as narrow typed accessors, not a generic key-value bag: the ledger holds a handful of known facts, and a stringly surface on a public extension trait invites exactly the out-of-contract coupling the metadata visibility rules exist to prevent. The clean-shutdown record itself never crosses the trait: each backend, bundle-data stores included, keeps its own, in whatever representation suits its consistency mechanism. What crosses is the answer each store gives when it opens, and the shutdown call that asks it to write the record ([Recovery on Demand](storage_subsystem_design.md#recovery-on-demand-proposal)).
+
+**One row: typed columns for Hardy's facts, one JSON column for everyone else's.** In SQLite and PostgreSQL the ledger is a single row. Each of Hardy's own facts is a typed column, so the typed accessors read and write columns, and a new fact arrives by migration as any schema change does. Facts kept by other software that uses the same database beside the node, such as a tool or a wrapper working at the database level, go in one JSON column, `extensions`. Hardy never interprets it, and it does not cross `MetadataStorage`. In PostgreSQL, for illustration:
+
+```sql
+CREATE TABLE node_ledger (
+    one             BOOLEAN PRIMARY KEY DEFAULT true CHECK (one),
+    closed_in_order BOOLEAN NOT NULL DEFAULT false,
+    policy_salt     BYTEA,
+    clock_baseline  TIMESTAMPTZ,
+    extensions      JSONB NOT NULL DEFAULT '{}'
+);
+```
+
+The key column `one` can only be true, so the table holds at most one row. In SQLite `extensions` is a `TEXT` column holding JSON, read and written with SQLite's JSON functions. Three rules let several components share it:
+
+- Each component keeps all its facts under one top-level key named for itself.
+- A writer merges its key in (`jsonb_set` or `||` in PostgreSQL, `json_set` in SQLite) and never rewrites the whole document.
+- A reader ignores keys it does not know.
 
 **Trait additions are non-breaking, and degradation is graceful *and correct*.** The accessors get default implementations that signal "unsupported". A backend without a durable ledger loses nothing on the automatic path — the chain fingerprint needs no storage at all — and degrades only the operator override: a forced reevaluation holds only while the flag stays set (each flagged start mints a fresh in-memory salt), rather than persisting on its own until the sweep drains. Durability is an upgrade a backend opts into, never a correctness precondition, and out-of-tree backends keep compiling.
 
@@ -61,32 +80,28 @@ The filter doc's original rule — bump on *every* restart, because behaviour-ch
 
 **What this settles for routing.** With the epoch durable and operator-declared, the routing lookup's inputs are persisted classification like everything else in the group — honest caches under the stamp, re-derived by the same lazy pass. The lookup resolves `{table, key}` entirely from the bundle's record — `route_table.unwrap_or(default)`, `route_key.unwrap_or(destination)`, both freshened by the Dispatch-block check before any consumer reads them. No separate lookup-time classification seat exists, no `ClassPolicy` property feeds the lookup, and the RIB reads no policy — the record is its only input ([`routing_table_redesign.md`](routing_table_redesign.md)).
 
-## Clean-shutdown detection — towards automated restart
+## Clean-shutdown detection
 
-**The marker is the classic dirty flag, kept privately by each store.** A backend marks its ledger dirty when it opens for writing and clean on orderly close; finding the dirty mark at open means the previous process died with work possibly in flight. This is deliberately storage-internal: each backend's consistency mechanism differs (the write-side half already exists in the localdisk store's atomic tmp-write/rename/fsync discipline; SQLite and PostgreSQL bring their own journalling), so what "dirty" implies and how to recover from it is the backend's business.
+In SQLite and PostgreSQL the clean-shutdown record of [Recovery on Demand](storage_subsystem_design.md#recovery-on-demand-proposal) is the ledger row's `closed_in_order` column. That section designs the record, when recovery runs and what it reports; this one records only how it meets the epoch.
 
-**What it enables, later: proportionate restart.** Today the restart walk assumes the worst unconditionally — every stored bundle is re-parsed and re-validated, with junk deleted, duplicates reconciled, and orphans re-admitted. That behaviour is exactly right after a crash and mostly wasted after an orderly shutdown. A clean marker is the precondition for a future fast-path restart that lightens the walk; the full walk remains the response to a dirty marker. Whether a `was_clean` signal ever crosses the trait to let the BPA modulate its own recovery is left open below — nothing in this document depends on it.
-
-**The fast path cannot break the epoch.** The staleness check lives at `process_bundle`, not inside the restart walk, so a lightened walk changes nothing about re-derivation: whatever moves, transits; whatever transits, gets checked. The two mechanisms compose without either knowing the other exists.
+**Skipping the walk cannot break the epoch.** The staleness check lives at `process_bundle`, not inside the restart walk, so a start that skips the walk changes nothing about re-derivation: whatever moves, transits; whatever transits, gets checked. The two mechanisms compose without either knowing the other exists.
 
 ## Clock tamper detection — the third tenant
 
-Bundle lifetime arithmetic trusts the local clock; a clock that moves backwards across a restart can resurrect expired bundles or extend lifetimes, and one that leaps forward can mass-expire traffic in custody. Detection requires only a persisted baseline — the ledger records a recent wall-clock high-water mark, and a start that finds `now` before the baseline knows the clock has been tampered with or lost. The *response* (refuse to start, quarantine expiry decisions, log loudly) is deliberately not designed here; this document only gives the baseline its seat in the ledger, alongside the other two tenants, so the trait surface is shaped with all three in view.
+Bundle lifetime arithmetic trusts the local clock; a clock that moves backwards across a restart can resurrect expired bundles or extend lifetimes, and one that leaps forward can mass-expire traffic in custody. Detection requires only a persisted baseline — the ledger records a recent wall-clock high-water mark, and a start that finds `now` before the baseline knows the clock has been tampered with or lost. The response is to warn and carry on. A node whose clock may be wrong at every power-up, one with no battery-backed clock, loses more by refusing to store bundles than a stale clock costs it. Detection is the BPA's alone, from the baseline in the ledger. No store checks the clock: the local-disk store's recovery walk decides by file name, not file time, so a clock that steps backwards can no longer make it report nothing ([localdisk-storage design](../../localdisk-storage/docs/design.md#recovery-independent-of-the-clock)).
 
 ## Integration
 
 - **The filter registration surface** gains the behaviour-version declaration for input filters (the kinds whose outputs persist — Classifiers and Verifiers; egress Rewriters persist nothing and declare nothing), defaulting to unversioned. The stock `[classes]` provider declares its rule-set hash.
-- **`MetadataStorage`** gains the typed ledger accessors for the BPA-owned facts (the salt now; the clock baseline later), with default-unsupported implementations (the graceful-degradation contract above). SQLite, PostgreSQL, and the in-memory backend implement them; bundle-data stores are untouched.
+- **`MetadataStorage`** gains the typed ledger accessors for the BPA-owned facts (the salt now; the clock baseline later), with default-unsupported implementations (the graceful-degradation contract above). SQLite, PostgreSQL, and the in-memory backend implement them. Both storage traits also gain the answer at open and the shutdown call of [Recovery on Demand](storage_subsystem_design.md#recovery-on-demand-proposal), which every backend implements, bundle-data stores included.
 - **The Builder/config** gains the `reevaluate_policy` flag. Startup ordering is the one rule: store online → compute the chain fingerprint, read the salt (rotate-and-persist if flagged; per-boot if unsupported) → the resolved epoch reaches the engine before recovery and bundle processing begin.
 - **The filter engine** computes the composite digest at build, holds the epoch for the run, and performs the Dispatch-block check and stamp-at-classification; the re-derivation pass itself (provenance-selected input chain, bounded head read from storage per [`streaming_pipeline_design.md`](streaming_pipeline_design.md)) is the already-settled Phase 3 machinery, unchanged.
 - **Document amendments carried by this design**: the filter doc's re-admission section (restart no longer auto-bumps; the stamp is an opaque digest compared by equality, not a monotonic counter; the version-the-behaviour guidance), and the routing/policy docs' key-selection paragraphs (the persisted `route_key` cache under the epoch, in place of both the original derive-once wording and the interim lookup-time framing).
 
 ## Open questions
 
-1. **`was_clean` visibility.** Does the clean-shutdown marker ever cross the trait so the BPA can lighten its restart walk, or does each backend only consume its own marker internally? (The fast-path restart design owns this.)
-2. **Runtime policy pushes.** When the centralized policy manager lands, a push that swaps the agent classifier's rule snapshot changes that classifier's declared version, and the engine recomputes the composite with no ledger write — lazy convergence follows automatically. Whether the engine re-reads declarations dynamically or the push drives an explicit recompute, and the push protocol's version encoding, are the policy tranche's questions.
-3. **Accessor and declaration shape.** Per-fact ledger methods versus one small node-state struct; whether the salt is opaque bytes or a bare integer at the trait surface; per-filter version method versus a registration parameter; and the fixed digest algorithm.
-4. **Ledger writes on the data stores.** Whether the bundle-data backends (localdisk, S3) want a shutdown marker of their own from day one, or only when the fast-path restart design needs it.
+1. **Runtime policy pushes.** When the centralized policy manager lands, a push that swaps the agent classifier's rule snapshot changes that classifier's declared version, and the engine recomputes the composite with no ledger write — lazy convergence follows automatically. Whether the engine re-reads declarations dynamically or the push drives an explicit recompute, and the push protocol's version encoding, are the policy tranche's questions.
+2. **Accessor and declaration shape.** Per-fact ledger methods versus one small node-state struct; whether the salt is opaque bytes or a bare integer at the trait surface; per-filter version method versus a registration parameter; and the fixed digest algorithm.
 
 ## Related documents
 
@@ -94,3 +109,5 @@ Bundle lifetime arithmetic trusts the local clock; a clock that moves backwards 
 - [`policy_subsystem_redesign.md`](policy_subsystem_redesign.md) — the `ClassPolicy` snapshot, class membership as the one persisted classification fact, the policy manager whose pushes will drive runtime bumps
 - [`routing_table_redesign.md`](routing_table_redesign.md) — the `{table, key}` lookup decomposition this document's epoch ruling completes
 - [`streaming_pipeline_design.md`](streaming_pipeline_design.md) — the sequential `load` whose early receiver drop implements the bounded head read
+- [`storage_subsystem_design.md`](storage_subsystem_design.md#recovery-on-demand-proposal) — Recovery on Demand: the clean-shutdown record, when recovery runs, and what it reports
+- [`localdisk-storage/docs/design.md`](../../localdisk-storage/docs/design.md#recovery-independent-of-the-clock) — the local-disk store's `.clean` mark and its clock-independent recovery walk

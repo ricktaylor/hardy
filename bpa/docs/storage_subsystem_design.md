@@ -335,17 +335,19 @@ Recovery runs only when the operator starts the server with `--recover-store`. A
 
 **The BPA calls shutdown once it has stopped saving.** The call is the last step of the BPA's own shutdown, metadata store first, then bundle store. It is a trait method because the record must not be written by a run that is dying: writing it when the backend is dropped is rejected, since a drop runs while a panic unwinds. A backend whose shutdown is never called never has the record, and asks for recovery at every start, which costs time and is safe.
 
+**Closed in order means nothing process-local is left in the metadata.** Some checkpoints mean something only to the process that wrote them, and the walk's resets exist to clear them: `ForwardPending` and `ForwardAckPending` name a peer by a per-process ID, `DeliverPending` and `DeliveryAckPending` a service registration, and `Dispatching` a claim. A start that skips the walk skips those resets, so it is sound only if the orderly shutdown has already cleared every such state. The shutdown order does that. CLAs stop before services, and removing a CLA's peers returns their queued and in-flight bundles to `Waiting`. Stopping a service returns its queued bundles to `WaitingForService` and lets its delivery consumer finish the bundle it holds. The dispatcher drains last, joining those consumers, so every claim resolves after every peer and service is gone, and a bundle bound for one is parked in `Waiting` or `WaitingForService`. The implementation must test this, by stopping a loaded node in order and finding none of those states in its metadata.
+
 **The record is each backend's own.** The traits fix what the answer means, not how it is kept:
 
 | Backend | How "closed in order" is kept |
 | --- | --- |
 | Local disk | An empty `.clean` file in the store directory (see the [localdisk-storage design](../../localdisk-storage/docs/design.md#recovery-independent-of-the-clock)) |
-| SQLite | A row in a one-row table, written in the shutdown transaction and deleted, in its own committed transaction, before the first write of the next run |
-| PostgreSQL | The same row. A database shared by several BPA instances needs one row per instance, keyed by an identity the instance keeps across restarts, which nothing provides today |
+| SQLite | The `closed_in_order` column of the node-state ledger row, set in the shutdown transaction and cleared, in its own committed transaction, before the first write of the next run |
+| PostgreSQL | The same column. A database holds one node's store: the schema has no node column, and two nodes using one database at once is not safe today. If sharing is ever supported, the ledger needs one row per node |
 | S3 | An object under the store's key prefix |
 | In-memory | Nothing to keep: the store is empty at every start, and answers that no recovery is needed |
 
-The SQLite and PostgreSQL row belongs with the node-state ledger of [`storage_consistency_updates.md`](storage_consistency_updates.md), which gives the metadata store a home for node-scoped facts and leaves open whether a clean-shutdown record ever crosses the trait. This proposal answers that: it does, as the answer at open.
+The ledger row is that of [`storage_consistency_updates.md`](storage_consistency_updates.md#the-node-state-ledger), the metadata store's home for facts about the store as a whole. The clean-shutdown record is one of its columns, and crosses the trait only as the answer at open.
 
 **Recovery reports what it found.** The model is `fsck`: a check that says why it ran, shows where it is, and ends with an account of what it found and what it did. Recovery logs that it has started and that it has finished, and nothing that adds up in between: the findings are separate warnings, and a metadata record whose data is gone is not logged at all. The proposal gives recovery four things to say, each at the default log level:
 
