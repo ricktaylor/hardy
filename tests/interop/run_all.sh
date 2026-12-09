@@ -36,6 +36,8 @@ WORKSPACE_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 source "$SCRIPT_DIR/lib/wait.sh"
 # shellcheck source=lib/gate.sh
 source "$SCRIPT_DIR/lib/gate.sh"
+# shellcheck source=lib/ping.sh
+source "$SCRIPT_DIR/lib/ping.sh"
 # shellcheck source=../lib/docker_pins.sh
 source "$SCRIPT_DIR/../lib/docker_pins.sh"
 
@@ -99,6 +101,7 @@ log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
 # Results array (name|min|avg|max|stddev|loss|pings|avg_us)
 declare -a RESULTS
 BASELINE_AVG_US=""
+BASELINE_SUMMARY=""
 
 # Convert duration string to microseconds for comparison
 # Handles compound formats like: "42ms 450us", "12ms 273us 726ns", "1s 500ms", etc.
@@ -243,11 +246,12 @@ if [ -z "$SKIP_BUILD_FLAG" ]; then
 fi
 
 if [ -n "$BP_BIN" ] && [ -x "$BP_BIN" ] && docker image inspect "$HARDY_IMAGE" >/dev/null 2>&1; then
-    # Config for the containerised Hardy echo node: echo service on 7, TCPCLv4 on 4559.
+    # Config for the containerised Hardy echo node: echo service on 7, TCPCLv4 on 4559,
+    # and the status reports TEST 5 checks.
     HARDY_TEST_DIR=$(mktemp -d)
     cat > "$HARDY_TEST_DIR/config.toml" << EOF
 log-level = "warn"
-status-reports = false
+status-reports = true
 node-ids = "ipn:99.0"
 [built-in-services]
 echo = [7]
@@ -294,6 +298,18 @@ EOF
 
         extract_rtt_stats "$OUTPUT" "Hardy"
 
+        # TESTS 3 to 5 against the same echo node: the Hardy-to-Hardy reference
+        # for the peers' TESTS 3 to 5.
+        BASELINE_LOG=/dev/null
+        [ -n "$LOG_DIR" ] && BASELINE_LOG="$LOG_DIR/Hardy.log"
+        {
+            size_sweep "$BP_BIN" "ipn:99.7" "127.0.0.1:4559" --source "ipn:1.1"
+            delivery_report_test "$BP_BIN" "ipn:99.7" "127.0.0.1:4559" --source "ipn:1.1"
+        } > "$BASELINE_LOG"
+        BASELINE_SUMMARY="  TEST 3 (bp pings the Hardy echo node, 64 KiB): ${SWEEP_RESULTS[0]}
+  TEST 4 (bp pings the Hardy echo node, 1 MiB): ${SWEEP_RESULTS[1]}
+  TEST 5 (Hardy reports delivery to bp): $REPORT_RESULT"
+
         # Set baseline from first result (8 fields: name|min|avg|max|stddev|loss|pings|avg_us)
         if [ ${#RESULTS[@]} -gt 0 ]; then
             IFS='|' read -r _ _ _ _ _ _ _ avg_us <<< "${RESULTS[0]}"
@@ -318,6 +334,9 @@ else
 fi
 
 record_baseline_result "${RESULTS[0]}"
+if [ -n "$BASELINE_SUMMARY" ]; then
+    record_peer_results "Hardy" 0 "$BASELINE_SUMMARY"
+fi
 
 # run_peer NAME IMAGE SCRIPT
 # Runs one peer's test script and records its RTT row and per-direction results.
@@ -440,9 +459,9 @@ done
 echo ""
 echo "_Benchmark: $PING_COUNT pings, $(date '+%Y-%m-%d %H:%M:%S')_"
 echo ""
-echo "## Results per direction"
+echo "## Results per test"
 echo ""
-print_directions_table
+print_test_results_table
 echo ""
 
 # Also save to file
@@ -461,9 +480,9 @@ OUTPUT_FILE="$SCRIPT_DIR/interop_results.md"
         echo "| $name | $ver | $min | $avg | $max | $stddev | $loss | $pings | $comparison |"
     done
     echo ""
-    echo "## Results per direction"
+    echo "## Results per test"
     echo ""
-    print_directions_table
+    print_test_results_table
     echo ""
     echo "## Notes"
     echo ""
@@ -478,6 +497,6 @@ OUTPUT_FILE="$SCRIPT_DIR/interop_results.md"
 log_info "Results saved to: $OUTPUT_FILE"
 
 if [ "$UNEXPECTED_COUNT" -gt 0 ]; then
-    echo -e "${RED}[FAIL]${NC} $UNEXPECTED_COUNT unexpected result(s); see \"Results per direction\""
+    echo -e "${RED}[FAIL]${NC} $UNEXPECTED_COUNT unexpected result(s); see \"Results per test\""
     exit 1
 fi

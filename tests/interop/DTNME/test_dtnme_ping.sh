@@ -23,6 +23,8 @@ WORKSPACE_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
 # shellcheck source=../lib/wait.sh
 source "$SCRIPT_DIR/../lib/wait.sh"
+# shellcheck source=../lib/ping.sh
+source "$SCRIPT_DIR/../lib/ping.sh"
 
 # Configuration
 HARDY_NODE_NUM=1
@@ -191,6 +193,9 @@ log_info "Started DTNME container: ${DTNME_CONTAINER:0:12}"
 # step `break` out recording FAIL, so a peer-side failure falls through to the
 # summary instead of aborting the whole script.
 TEST1_RESULT="FAIL"
+TEST3_RESULT="FAIL"
+TEST4_RESULT="FAIL"
+TEST5_RESULT="FAIL"
 for _ in 1; do
     # Wait until DTNME is accepting TCPCLv4 connections (see lib/wait.sh).
     log_info "Waiting for DTNME to accept connections on port $TCPCLV4_PORT..."
@@ -206,7 +211,9 @@ for _ in 1; do
 
     # Start echo service in the container
     log_step "Starting echo_me service in container..."
-    docker exec -d "$DTNME_CONTAINER" /dtn/bin/echo_me -B 5010 -s "ipn:$DTNME_NODE_NUM.7"
+    # -p: echo_me truncates echoes to 1024 B unless given a larger maximum
+    # payload size, and TEST 4 sends 1 MiB bundles.
+    docker exec -d "$DTNME_CONTAINER" /dtn/bin/echo_me -B 5010 -s "ipn:$DTNME_NODE_NUM.7" -p 2000000
 
     # Give echo service time to start
     sleep 2
@@ -252,6 +259,23 @@ for _ in 1; do
     else
         log_error "TEST 1 FAILED: Error during ping (exit code $EXIT_CODE)"
     fi
+
+    # TESTS 3 and 4: the same echo with 64 KiB and 1 MiB bundles.
+    size_sweep "$BP_BIN" \
+        "ipn:$DTNME_NODE_NUM.7" \
+        "127.0.0.1:$TCPCLV4_PORT" \
+        --source "ipn:$HARDY_NODE_NUM.12345" \
+        --no-payload-crc
+    TEST3_RESULT="${SWEEP_RESULTS[0]}"
+    TEST4_RESULT="${SWEEP_RESULTS[1]}"
+
+    # TEST 5 (IOP-07): bp ping requests every status report on each ping.
+    delivery_report_test "$BP_BIN" \
+        "ipn:$DTNME_NODE_NUM.7" \
+        "127.0.0.1:$TCPCLV4_PORT" \
+        --source "ipn:$HARDY_NODE_NUM.12345" \
+        --no-payload-crc
+    TEST5_RESULT="$REPORT_RESULT"
 done
 
 # Stop DTNME for test 2
@@ -402,9 +426,13 @@ echo "============================================================"
 echo ""
 echo "  TEST 1 (Hardy pings DTNME): $TEST1_RESULT"
 echo "  TEST 2 (DTNME pings Hardy): $TEST2_RESULT"
+echo "  TEST 3 (Hardy pings DTNME, 64 KiB): $TEST3_RESULT"
+echo "  TEST 4 (Hardy pings DTNME, 1 MiB): $TEST4_RESULT"
+echo "  TEST 5 (DTNME reports delivery to Hardy): $TEST5_RESULT"
 echo ""
 
-if [ "$TEST1_RESULT" = "PASS" ] && [ "$TEST2_RESULT" = "PASS" ]; then
+if [ "$TEST1_RESULT" = "PASS" ] && [ "$TEST2_RESULT" = "PASS" ] \
+    && none_failed "$TEST3_RESULT" "$TEST4_RESULT" "$TEST5_RESULT"; then
     log_info "All interoperability tests passed"
     exit 0
 else
