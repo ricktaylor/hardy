@@ -64,7 +64,7 @@ impl Debug for ConnectionContext {
 
 impl ConnectionContext {
     pub fn contact_timeout_duration(&self) -> Duration {
-        Duration::from_secs(u64::from(self.contact_timeout.get()))
+        self.contact_timeout.into()
     }
 
     // RFC 9174 Section 4.2: the accepting side can serve TLS only with an
@@ -85,15 +85,6 @@ impl ConnectionContext {
 
     pub fn first_node_id(&self) -> Option<NodeId> {
         self.node_ids.first().cloned()
-    }
-
-    /// `None` for an interval of 0, which disables keepalives.
-    pub fn keepalive_as_duration(interval_secs: u16) -> Option<Duration> {
-        if interval_secs != 0 {
-            Some(Duration::from_secs(interval_secs as u64))
-        } else {
-            None
-        }
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
@@ -265,8 +256,7 @@ impl ConnectionContext {
         // SESS_INIT values.
         let keepalive_interval = self
             .keepalive_interval
-            .negotiate(peer_init.keepalive_interval)
-            .get();
+            .negotiate(peer_init.keepalive_interval);
 
         for i in &peer_init.session_extensions {
             if i.item_flags.critical {
@@ -275,7 +265,7 @@ impl ConnectionContext {
                 return terminate(
                     transport,
                     SessionTermReasonCode::ContactFailure,
-                    Duration::from_secs(u64::from(keepalive_interval) * 2),
+                    keepalive_interval.duration().unwrap_or_default() * 2,
                     &self.task_cancel_token,
                 )
                 .await;
@@ -286,7 +276,7 @@ impl ConnectionContext {
         let peer_node = peer_init.node_id.clone();
         let peer_addr = Some(ClaAddress::Tcp(remote_addr));
         let cancel_token = self.session_cancel_token.clone();
-        let keepalive_duration = Self::keepalive_as_duration(keepalive_interval);
+        let keepalive_duration = keepalive_interval.duration();
 
         // Split so the writer task can send keepalives while `dispatch()`
         // blocks the loop.

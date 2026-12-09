@@ -1,7 +1,4 @@
-use core::{
-    fmt::{self, Debug, Formatter},
-    time::Duration,
-};
+use core::fmt::{self, Debug, Formatter};
 use std::{net::SocketAddr, sync::Arc};
 
 use futures::{SinkExt, Stream, StreamExt};
@@ -276,8 +273,7 @@ impl Connector {
         let keepalive_interval = self
             .context
             .keepalive_interval
-            .negotiate(peer_init.keepalive_interval)
-            .get();
+            .negotiate(peer_init.keepalive_interval);
 
         for i in &peer_init.session_extensions {
             if i.item_flags.critical {
@@ -286,7 +282,7 @@ impl Connector {
                 terminate(
                     transport,
                     SessionTermReasonCode::ContactFailure,
-                    Duration::from_secs(u64::from(keepalive_interval) * 2),
+                    keepalive_interval.duration().unwrap_or_default() * 2,
                     &self.context.task_cancel_token,
                 )
                 .await;
@@ -298,7 +294,7 @@ impl Connector {
         let peer_node = peer_init.node_id.clone();
         let peer_addr = Some(ClaAddress::Tcp(*remote_addr));
         let cancel_token = self.context.session_cancel_token.clone();
-        let keepalive_duration = ConnectionContext::keepalive_as_duration(keepalive_interval);
+        let keepalive_duration = keepalive_interval.duration();
 
         // Split so the writer task can send keepalives while `dispatch()`
         // blocks the loop.

@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- `ContactTimeout` and `KeepaliveInterval` convert through the standard traits: `TryFrom<u16>` with the public `ContactTimeoutError`, `From<ContactTimeout>` for `u16` and for `Duration`, and `KeepaliveInterval::duration()` (`None` when keepalives are disabled). The serde impls are derived from those conversions, so the wire form is unchanged — a bare integer, still refused when out of range — and a caller can now reach the same validation without `serde`.
 - `Tcpclv4::listen_addresses()` returns the addresses the entity's listeners are bound to, so an embedder that listens on port 0 can learn the port the system assigned.
 - `Tcpclv4::sessions_closed(SocketAddr)` waits until the entity holds no session to an address, so an embedder can keep a peer connected by dialling it again (`hardy-tcpclv4-server` does this for its static peers).
 - `Tcpclv4` implements `Debug`, showing every builder input (the listeners' bound addresses, the MRUs, the pool and transfer limits, the rate limit, the timers) and whether it is registered; of the TLS material it shows only whether TLS is required.
@@ -16,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Mutual TLS: `tls.client-auth` (`off` | `optional` | `required`) has the listener request dialers' certificates and verify them against `tls.ca-certs`; `optional` verifies a certificate when one is presented but accepts dialers without one, easing fleet migration towards `required` (the RFC 9174 Section 4.4.3 baseline). The `tls.cert-file`/`tls.key-file` pair is the node's single identity: it is now also presented as the client certificate when a dialed peer requests one, so dialing into a mutual-TLS peer needs no additional configuration.
 
 ### Changed
+- `tls::Error` is `#[non_exhaustive]`, like the crate-root `Error`, so a new way for TLS material to fail is not a breaking change.
 - **BREAKING:** `Tcpclv4Builder::max_idle_connections` and the `Config::max_idle_connections` field are renamed `max_idle_sessions`, matching the rest of the crate's vocabulary: what the pool holds is a session, of which a connection is the transport. The configuration key `max-idle-connections` is still accepted as an alias, so a deployed file parses unchanged.
 - `Tcpclv4Builder::keepalive_interval` no longer logs; `build()` emits the out-of-range warning once, for the interval actually built with. A setter called twice warned twice, and the documented-as-pure `From<Config> for Tcpclv4Builder` conversion logged.
 - Error messages start lowercase, as `std`'s do. `Error::Tls` now reads `tls error: …`, and the two CA-directory errors read `no CA certificate directory at '…'` and `the CA certificate path '…' is a file, not a directory`.
