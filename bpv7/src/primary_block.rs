@@ -235,4 +235,15 @@ impl PrimaryBlock {
     pub fn forbids_report_on_failure(&self) -> bool {
         self.flags.is_admin_record || self.id.source.is_null()
     }
+
+    /// Whether this bundle must carry a Bundle Age block.
+    ///
+    /// RFC 9171 §4.4.2 requires exactly one of a bundle whose creation time
+    /// is zero, the unknown time, since its lifetime can then be measured
+    /// only from the block. This is the crate's one statement of that rule:
+    /// [`Builder`](crate::builder::Builder) adds the block.
+    #[must_use]
+    pub fn requires_bundle_age(&self) -> bool {
+        !self.id.timestamp.is_clocked()
+    }
 }
