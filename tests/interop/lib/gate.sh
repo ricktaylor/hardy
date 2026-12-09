@@ -1,21 +1,27 @@
 # Pass/fail gate for run_all.sh.
 #
-# Each peer script ends with a summary of one line per direction, such as
+# Each peer script ends with a summary of one line per test, such as
 # "  TEST 2 (DTNME pings Hardy): FAIL". record_peer_results reads those lines
 # and run_all.sh exits non-zero if any result is unexpected.
 
-# Directions that are known to fail, keyed "<peer> TEST <n>", with the reason.
-# A listed direction that starts passing is also unexpected, so the list
+# Tests that are known to fail, keyed "<peer> TEST <n>", with the reason.
+# A listed test that starts passing is also unexpected, so the list
 # cannot go stale.
 KNOWN_FAILURES=(
     # DTNME rejects any payload block that carries a CRC
     # (BP7_PayloadBlockProcessor.cc), and the Hardy echo service builds its
     # replies with CRC32C.
     "DTNME TEST 2"
+    # dtn7-rs acknowledges the last segment of a multi-segment transfer
+    # without the END flag (core/dtn7/src/cla/tcp/mod.rs, XferAck in the
+    # Receiving branch), so Hardy rejects the transfer and closes the session
+    # for any bundle over dtn7-rs's 64,000 B segment MRU.
+    "dtn7-rs TEST 3"
+    "dtn7-rs TEST 4"
 )
 
-# One row per direction: name|test|description|result|verdict.
-declare -a DIRECTIONS
+# One row per test: name|test|description|result|verdict.
+declare -a TEST_RESULTS
 UNEXPECTED_COUNT=0
 
 is_known_failure() {
@@ -51,7 +57,7 @@ classify_result() {
 }
 
 # record_peer_results NAME EXIT_STATUS OUTPUT
-# Appends the peer's directions to DIRECTIONS. A peer that exits non-zero
+# Appends the peer's tests to TEST_RESULTS. A peer that exits non-zero
 # without a summary failed in the harness (missing binary, Hardy server did
 # not start) and is recorded as one unexpected row.
 record_peer_results() {
@@ -65,10 +71,10 @@ record_peer_results() {
         description="${BASH_REMATCH[2]}"
         result="${BASH_REMATCH[3]}"
         verdict=$(classify_result "$name" "$test" "$result") || UNEXPECTED_COUNT=$((UNEXPECTED_COUNT + 1))
-        DIRECTIONS+=("$name|$test|$description|$result|$verdict")
+        TEST_RESULTS+=("$name|$test|$description|$result|$verdict")
     done <<< "$output"
     if [ "$found" = false ]; then
-        DIRECTIONS+=("$name|-|-|ERROR|**harness error (exit $exit_status, no summary)**")
+        TEST_RESULTS+=("$name|-|-|ERROR|**harness error (exit $exit_status, no summary)**")
         UNEXPECTED_COUNT=$((UNEXPECTED_COUNT + 1))
     fi
 }
@@ -80,20 +86,20 @@ record_baseline_result() {
     IFS='|' read -r _ _ _ _ _ _ pings _ <<< "$1"
     local received="${pings%/*}" transmitted="${pings#*/}"
     if [[ "$received" =~ ^[0-9]+$ ]] && [ "$received" -gt 0 ] && [ "$received" = "$transmitted" ]; then
-        DIRECTIONS+=("Hardy|1|bp pings the Hardy echo node|PASS|pass")
+        TEST_RESULTS+=("Hardy|1|bp pings the Hardy echo node|PASS|pass")
     else
-        DIRECTIONS+=("Hardy|1|bp pings the Hardy echo node|FAIL|**unexpected failure**")
+        TEST_RESULTS+=("Hardy|1|bp pings the Hardy echo node|FAIL|**unexpected failure**")
         UNEXPECTED_COUNT=$((UNEXPECTED_COUNT + 1))
     fi
 }
 
-# print_directions_table
-# Prints DIRECTIONS as a markdown table.
-print_directions_table() {
+# print_test_results_table
+# Prints TEST_RESULTS as a markdown table.
+print_test_results_table() {
     local row name test description result verdict
-    echo "| Implementation | Test | Direction | Result | Verdict |"
-    echo "|----------------|------|-----------|--------|---------|"
-    for row in "${DIRECTIONS[@]}"; do
+    echo "| Implementation | Test | Description | Result | Verdict |"
+    echo "|----------------|------|-------------|--------|---------|"
+    for row in "${TEST_RESULTS[@]}"; do
         IFS='|' read -r name test description result verdict <<< "$row"
         echo "| $name | $test | $description | $result | $verdict |"
     done

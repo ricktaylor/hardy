@@ -22,6 +22,8 @@ WORKSPACE_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
 # shellcheck source=../lib/wait.sh
 source "$SCRIPT_DIR/../lib/wait.sh"
+# shellcheck source=../lib/ping.sh
+source "$SCRIPT_DIR/../lib/ping.sh"
 
 # Configuration
 HARDY_NODE_NUM=1
@@ -179,12 +181,14 @@ docker rm -f dtn7-interop-test 2>/dev/null || true
 # peer_timeout (default 20s) even while bundles are flowing (last_contact is only
 # refreshed by IPND beacons, not traffic), which kills the return path at ~seq 22.
 # A timeout longer than any test run holds the peer. (-p 0 would reap instantly.)
+# -g: dtnd generates no status reports by default. -j 1s: dtnd queues each
+# report and sends it on the next janitor run, every 10s by default.
 DTN7_CONTAINER=$(docker run -d \
     --name dtn7-interop-test \
     --network host \
     -e NODE_ID="$DTN7_NODE_NUM" \
     "$DTN7_IMAGE" \
-    -d -i0 -p 1h -r epidemic -W /dev/shm/dtn7 -C "tcp:port=$TCPCLV4_PORT")
+    -d -i0 -p 1h -r epidemic -g -j 1s -W /dev/shm/dtn7 -C "tcp:port=$TCPCLV4_PORT")
 
 log_info "Started dtn7-rs container: ${DTN7_CONTAINER:0:12}"
 
@@ -192,6 +196,9 @@ log_info "Started dtn7-rs container: ${DTN7_CONTAINER:0:12}"
 # step `break` out recording FAIL, so a peer-side failure falls through to the
 # summary instead of aborting the whole script.
 TEST1_RESULT="FAIL"
+TEST3_RESULT="FAIL"
+TEST4_RESULT="FAIL"
+TEST5_RESULT="FAIL"
 for _ in 1; do
     # Wait until dtnd is accepting TCPCLv4 connections (see lib/wait.sh).
     log_info "Waiting for dtnd to accept connections on port $TCPCLV4_PORT..."
@@ -267,6 +274,15 @@ for _ in 1; do
     else
         log_error "TEST 1 FAILED: Error during ping (exit code $EXIT_CODE)"
     fi
+
+    # TESTS 3 and 4: the same echo with 64 KiB and 1 MiB bundles.
+    size_sweep "$BP_BIN" "ipn:$DTN7_NODE_NUM.7" "127.0.0.1:$TCPCLV4_PORT" --lax-rfc9171
+    TEST3_RESULT="${SWEEP_RESULTS[0]}"
+    TEST4_RESULT="${SWEEP_RESULTS[1]}"
+
+    # TEST 5 (IOP-07): bp ping requests every status report on each ping.
+    delivery_report_test "$BP_BIN" "ipn:$DTN7_NODE_NUM.7" "127.0.0.1:$TCPCLV4_PORT" --lax-rfc9171
+    TEST5_RESULT="$REPORT_RESULT"
 done
 
 if [ "$TEST1_RESULT" = "FAIL" ] && [ -n "$DTN7_CONTAINER" ]; then
@@ -431,9 +447,13 @@ echo "============================================================"
 echo ""
 echo "  TEST 1 (Hardy pings dtn7-rs): $TEST1_RESULT"
 echo "  TEST 2 (dtn7-rs pings Hardy): $TEST2_RESULT"
+echo "  TEST 3 (Hardy pings dtn7-rs, 64 KiB): $TEST3_RESULT"
+echo "  TEST 4 (Hardy pings dtn7-rs, 1 MiB): $TEST4_RESULT"
+echo "  TEST 5 (dtn7-rs reports delivery to Hardy): $TEST5_RESULT"
 echo ""
 
-if [ "$TEST1_RESULT" = "PASS" ] && [ "$TEST2_RESULT" = "PASS" ]; then
+if [ "$TEST1_RESULT" = "PASS" ] && [ "$TEST2_RESULT" = "PASS" ] \
+    && none_failed "$TEST3_RESULT" "$TEST4_RESULT" "$TEST5_RESULT"; then
     log_info "All interoperability tests passed"
     exit 0
 else
