@@ -3,7 +3,8 @@
 
 use std::{collections::BTreeSet, thread};
 
-use hardy_bpv7::creation_timestamp::CreationTimestamp;
+use hardy_bpv7::{creation_timestamp::CreationTimestamp, dtn_time::DtnTime};
+use time::{error::ConversionRange, macros::datetime};
 
 // Every pair `now()` issues is strictly greater than the one before —
 // same-millisecond calls take ascending sequence numbers — so ids built from
@@ -46,4 +47,13 @@ fn now_never_issues_the_same_pair_twice_across_threads() {
     let total = issued.len();
     let unique: BTreeSet<_> = issued.into_iter().collect();
     assert_eq!(unique.len(), total, "an issued pair was duplicated");
+}
+
+// A time in the millisecond before the DTN epoch does not convert, though its
+// whole milliseconds round to zero.
+#[test]
+fn a_time_just_before_the_epoch_does_not_convert() {
+    let instant = datetime!(1999-12-31 23:59:59.999999999 UTC);
+    assert_eq!(DtnTime::try_from(instant), Err(ConversionRange));
+    assert_eq!(CreationTimestamp::try_from(instant), Err(ConversionRange));
 }
