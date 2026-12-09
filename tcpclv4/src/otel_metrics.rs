@@ -40,6 +40,11 @@ pub fn init() {
         "Transfers refused by peer (by reason)"
     );
     metrics::describe_counter!(
+        "tcpclv4.transfers.dispatch_refused",
+        Unit::Count,
+        "Transfers refused because the BPA would not accept the bundle"
+    );
+    metrics::describe_counter!(
         "tcpclv4.segments.sent",
         Unit::Count,
         "XFER_SEGMENT messages sent"
