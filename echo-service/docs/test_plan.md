@@ -8,7 +8,7 @@
 | **Standard** | [draft-taylor-dtn-echo-service](https://datatracker.ietf.org/doc/draft-taylor-dtn-echo-service/) |
 | **Requirements Ref** | None (application-level service, no LLRs) |
 | **Test Suite ID** | PLAN-ECHO-01 |
-| **Version** | 1.0 |
+| **Version** | 1.1 |
 
 ## 1. Introduction
 
@@ -36,6 +36,8 @@ The service is registered with a `ServiceSink` that records every bundle it send
 | **Administrative record** | `no_response_to_an_administrative_record` | A request with `is_admin_record` set | No response is sent. |
 | **Endpoint swap and payload** | `the_response_swaps_the_endpoints_and_reflects_the_payload` | A request from `ipn:1.1` to the service's endpoint with a 7200 s lifetime | One response from the endpoint to `ipn:1.1`, with the request's payload, lifetime, and default flags. |
 | **Report flags and report-to** | `the_response_mirrors_the_report_flags_and_report_to` | A request asking for delivery reports with status time, report-to `ipn:9.9` | The response asks for the same reports and reports to `ipn:9.9`. |
+| **Payload block CRC type** | `the_response_payload_block_takes_the_request_payload_crc_type` | One request per CRC type (none, CRC-16 X.25, CRC-32C) on the payload block | The response payload block has the request's CRC type and the request's payload. |
+| **Primary block CRC type** | `the_response_primary_block_keeps_crc32c` | A request with CRC-16 X.25 on the primary block and no CRC on the payload block | The response primary block has CRC-32C. |
 
 ### Unit Tests (`src/lib.rs`)
 
