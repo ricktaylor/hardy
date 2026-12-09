@@ -187,7 +187,7 @@ Configuration includes the database directory and name. See the [sqlite-storage 
 
 **Location:** [`postgres-storage/src/storage.rs`](../../postgres-storage/src/storage.rs)
 
-Implements `MetadataStorage` using PostgreSQL via `sqlx`, enabling shared metadata across multiple BPA instances. Uses connection pooling (`sqlx::PgPool`) and automatic schema migration. See the [postgres-storage design doc](../../postgres-storage/docs/design.md) for details.
+Implements `MetadataStorage` using PostgreSQL via `sqlx`. A database holds one node's store. Uses connection pooling (`sqlx::PgPool`) and automatic schema migration. See the [postgres-storage design doc](../../postgres-storage/docs/design.md) for details.
 
 ### S3 Storage (Bundle Data)
 
