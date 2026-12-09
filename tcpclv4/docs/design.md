@@ -19,13 +19,13 @@ The implementation follows the RFC's conceptual separation between TCPCL entitie
 ```mermaid
 graph TD
     entity["TCPCL Entity (Tcpclv4 struct)"]
-    entity --> listener["Passive Listener (connection/listen.rs)"]
+    entity --> listener["Passive Listener (connection/listener.rs)"]
     listener --> accepts["Accepts incoming TCP connections"]
-    entity --> connector["Active Connector (connection/connect.rs)"]
+    entity --> connector["Active Connector (connection/connector.rs)"]
     connector --> initiates["Initiates outbound TCP connections"]
-    entity --> registry["Connection Registry (connection/mod.rs)"]
-    registry --> pool["Connection Pool (per peer address)"]
-    pool --> sessions["Session Tasks (session.rs)"]
+    entity --> registry["Session Registry (registry/mod.rs)"]
+    registry --> pool["Session Pool (registry/pool.rs, per peer address)"]
+    pool --> sessions["Session Tasks (session/mod.rs)"]
     sessions --> transfers["Transfer Streams (bidirectional)"]
 ```
 
@@ -33,11 +33,11 @@ graph TD
 
 The code separates concerns across four layers:
 
-**CLA Interface Layer** (`lib.rs`, `tcpclv4.rs`): Implements the `hardy_bpa::cla::Cla` trait. Receives forwarding requests from the BPA and manages the overall CLA lifecycle.
+**CLA Interface Layer** (`lib.rs`, `cla.rs`): Implements the `hardy_bpa::cla::Cla` trait. Receives forwarding requests from the BPA and manages the overall CLA lifecycle.
 
-**Connection Management Layer** (`connection/mod.rs`): Maps peer addresses to connection pools. Handles connection reuse decisions and peer registration with the BPA.
+**Session Management Layer** (`registry/mod.rs`, `registry/pool.rs`): Maps peer addresses to session pools. Handles session reuse decisions and peer registration with the BPA.
 
-**Session Layer** (`session.rs`, `connection/{context,connect,listen}.rs`, `transport.rs`): Manages the TCPCLv4 session lifecycle from contact exchange through termination. Each session runs as an isolated async task.
+**Session Layer** (`session/`, `context.rs`, `connection/{connector,listener}.rs`, `transport.rs`): Manages the TCPCLv4 session lifecycle from contact exchange through termination. Each session runs as an isolated async task.
 
 **Codec Layer** (`codec.rs`): Encodes and decodes TCPCLv4 messages using tokio-util's framed I/O.
 
@@ -47,20 +47,20 @@ The code separates concerns across four layers:
 
 RFC 9174 Section 3.1 defines session states: Connecting, Contact Negotiating, Session Negotiating, Established, Ending, Terminated, and Failed. Rather than implementing an explicit state enum, the implementation represents states implicitly through code flow.
 
-The contact exchange and session initialization occur in `Connector::connect()` and `ConnectionContext::new_contact()`. Once complete, control transfers to `Session::run()` which handles the Established state. Termination is handled by `Session::shutdown()` and `Session::on_terminate()`.
+The contact exchange occurs in `Connector::connect()` (active) and `ConnectionContext::accept_contact()` (passive); both then run the one SESS_INIT exchange, `session::establish::establish()`, which differs between the roles only in which entity sends first. It yields an `Established` value whose `run()` registers the session, drives the Established state through `Session::run()` and unregisters it. Termination is handled by `Session::terminate()` and `Session::on_terminate()`.
 
 This approach was chosen because the state transitions are linear during setup, and the Established state requires different handling (bidirectional transfer loop) that maps naturally to a separate function.
 
-### Connection Pooling Strategy
+### Session Pooling Strategy
 
-Each `ConnectionPool` maintains separate sets of idle and active connections. When forwarding a bundle:
+Each `SessionPool` maintains separate sets of idle and active sessions. When forwarding a bundle:
 
 1. Try an idle connection first, moving it to the active set
 2. If no idle connections exist, the pool's address can be dialled and the pool isn't at capacity, signal the caller to dial the pool's address (a pool of inbound sessions is never dialled: see [Peer identity](#peer-identity))
 3. Otherwise, queue to a random active connection
 4. If establishing a new connection fails while sessions remain open, queue to a busy session anyway — a peer with asymmetric reachability (RFC 9174 Section 3.3) can hold a session open without being able to accept another
 
-This balances connection reuse against parallelism. The `max_idle_connections` configuration (default: 6) is a soft cap on a pool's sessions, active plus idle: a busy pool under it dials, and a session that finishes a transfer over it is closed rather than returned to the idle set. Concurrent forwards may each signal a dial before the first new session registers, briefly overshooting the bound; excess connections are shed after use when they fail the idle-return check.
+This balances connection reuse against parallelism. The `max_idle_sessions` configuration (default: 6) is a soft cap on a pool's sessions, active plus idle: a busy pool under it dials, and a session that finishes a transfer over it is closed rather than returned to the idle set. Concurrent forwards may each signal a dial before the first new session registers, briefly overshooting the bound; excess connections are shed after use when they fail the idle-return check.
 
 ### Peer identity
 
@@ -74,7 +74,7 @@ This balances connection reuse against parallelism. The `max_idle_connections` c
 
 **An inbound pool is never dialled.** An inbound pool's address is the peer's source address, normally an ephemeral port that accepts no connections. A pool records whether its address can be dialled: it can once a session this entity dialled has joined it. A busy inbound pool queues on one of its sessions (step 3 of the pooling strategy) rather than waiting out a dial against an address that accepts nothing, and a forward whose pool has gone redials only an address a dialled session has reached, so the registry's dial-lock map holds dialled addresses only.
 
-**A dialled pool is preferred to an inbound one.** An inbound pool cannot grow, since its address is never dialled, so it carries one transfer at a time, while a dialled pool grows to `max_idle_connections` sessions. Were every pool advertised, two nodes that dial each other would each hold one dialled and one inbound adjacency for the other in one ECMP group, and since the BPA hashes all of a flow's bundles to one member with a per-process seed, every restart would re-draw whether the traffic ran at the single inbound session's rate or the dialled pool's (measured on a 4-core bench: 95 MB/s against 215 MB/s). The registry therefore decides which of a node's pools the BPA sees, per node, under the membership lock:
+**A dialled pool is preferred to an inbound one.** An inbound pool cannot grow, since its address is never dialled, so it carries one transfer at a time, while a dialled pool grows to `max_idle_sessions` sessions. Were every pool advertised, two nodes that dial each other would each hold one dialled and one inbound adjacency for the other in one ECMP group, and since the BPA hashes all of a flow's bundles to one member with a per-process seed, every restart would re-draw whether the traffic ran at the single inbound session's rate or the dialled pool's (measured on a 4-core bench: 95 MB/s against 215 MB/s). The registry therefore decides which of a node's pools the BPA sees, per node, under the membership lock:
 
 - An inbound pool for node N withholds its adjacency while a dialled pool holds one for N.
 - A dialled pool that registers N adds its adjacency, then withdraws any advertised inbound pool for N. The BPA sweeps bundles queued for the withdrawn adjacency back to Waiting and routes them again; an outcome reported for a transfer the withdrawn pool already carried is dropped, and a bundle the peer received anyway is absorbed by its duplicate detection.
@@ -97,10 +97,15 @@ The TCP listener wraps connection acceptance as a Tower `Service`, enabling midd
 ```rust
 tower::ServiceBuilder::new()
     .rate_limit(u64::from(connection_rate_limit.get()), Duration::from_secs(1))
-    .service(ListenerService::new(listener))
+    .service(service_fn(move |()| {
+        let listener = listener.clone();
+        async move { listener.accept().await }
+    }))
 ```
 
-This limits the rate at which connections are accepted (`connection_rate_limit`, default 64 per second) without modifying the core acceptance logic. Future security layers (IP blocking, authentication gates) can be composed as additional middleware.
+This limits the rate at which connections are accepted (`connection_rate_limit`, default 64 per second) without modifying the core acceptance logic. Future security layers (IP blocking, authentication gates) can be composed as additional middleware. An accept error (`EMFILE`, `ECONNABORTED`) is per connection and leaves the listener running.
+
+Accepted sessions are also capped in number (`max_sessions`, default 256): the listener takes a semaphore permit before each accept and the permit lives as long as the session task, so at the limit further peers wait in the kernel's backlog instead of each holding a task, a socket and a reassembly buffer.
 
 ### TLS Integration
 
@@ -129,7 +134,7 @@ graph TD
     writer["Writer task (owns write half)"]
     ingest["Ingest task"]
     bpa["BPA Sink"]
-    pool["Connection pool"]
+    pool["Session pool"]
     pool -->|"(bundle, result) channel"| reader
     reader -->|"reserve()/Feed: XFER_SEGMENT<br/>Send: SESS_TERM, MSG_REJECT"| writer
     reader -->|"Ack / Dispatch items (bounded FIFO)"| ingest
@@ -139,7 +144,7 @@ graph TD
 
 **Session loop** (`Session::run`): reads and decodes frames, reassembles inbound transfers, matches inbound XFER_ACK/XFER_REFUSE against outstanding segment expectations, and drives outbound transfers accepted from the connection pool.
 
-**Writer task** (`writer.rs`): owns the write half of the transport and sends keepalives when idle, so a stalled BPA or a long transfer can never cause a keepalive timeout. Commands come in two flavours with deliberately different contracts:
+**Writer task** (`session/writer.rs`): owns the write half of the transport and sends keepalives when idle, so a stalled BPA or a long transfer can never cause a keepalive timeout. Commands come in two flavours with deliberately different contracts:
 
 - `Send` carries a oneshot result and flushes — used for control messages (SESS_TERM, MSG_REJECT) where the caller needs a synchronous outcome.
 - `Feed` is fire-and-forget — used for the data path (segments, acks). Per-message completion would cost an allocation and two task wake-ups per segment, fully serialized, and the completion await could not be safely raced against the reader in a select. Backpressure is the bounded command channel; write errors close the writer, which producers observe as a closed channel on their next command.
@@ -148,7 +153,7 @@ The writer flushes when its command queue runs dry, so consecutive segments stre
 
 `WriterHandle::reserve()` returns a `FeedPermit`: a cancel-safe, two-phase send. Reservation can be raced in a select (dropping it leaves the channel untouched), and committing the permit is synchronous. This is how the session loop writes segments while still polling the reader.
 
-**Ingest task** (`run_ingest`): the ordered handoff to the BPA. Every XFER_ACK the session emits flows through its FIFO queue — not just final ones. The final segment of a transfer is queued as a `Dispatch` item carrying the reassembled bundle; its ack is only emitted after `sink.dispatch()` returns. Two bounds apply backpressure to the reader: a queue depth for small items, and a semaphore capping how many completed bundles may await dispatch. When either bound is hit the session loop stops draining the socket and backpressure reaches the peer through TCP — through the bounds, never by stalling the protocol loop.
+**Ingest task** (`SessionIngest`): the ordered handoff to the BPA. Every XFER_ACK the session emits flows through its FIFO queue — not just final ones. The final segment of a transfer is queued as a `Dispatch` item carrying the reassembled bundle; its ack is only emitted after `sink.dispatch()` returns. Two bounds apply backpressure to the reader: a queue depth for small items, and a semaphore capping how many completed bundles may await dispatch. When either bound is hit the session loop stops draining the socket and backpressure reaches the peer through TCP — through the bounds, never by stalling the protocol loop.
 
 ### Why the session loop must not block
 
@@ -203,13 +208,14 @@ Peers may refuse transfers (XFER_REFUSE) for reasons including: already received
 | `listen(SocketAddr)` / `listen_default()` | no listeners | Adds a passive listening element, zero or more per RFC 9174 Section 2.1, bound eagerly by `build()`; `listen_default()` is the IANA-registered `[::]:4556` (Section 8.1) |
 | `segment_mru(NonZeroU64)` | 16384 | Maximum segment payload size to receive, advertised in SESS_INIT; an inbound XFER_SEGMENT declaring more is rejected as it is decoded and ends the session, as is a SESS_INIT or START segment whose extension list is declared longer |
 | `transfer_mru(NonZeroU64)` | 1 GiB | Maximum total bundle size to receive (assembled in memory) |
-| `max_idle_connections(usize)` | 6 | Soft cap on a pool's sessions, active plus idle, per remote socket address: a busy dialable pool under it dials another session; 0 closes every session after one transfer and dials without limit |
+| `max_idle_sessions(usize)` | 6 | Soft cap on a pool's sessions, active plus idle, per remote socket address: a busy dialable pool under it dials another session; 0 closes every session after one transfer and dials without limit |
+| `max_sessions(NonZeroUsize)` | 256 | Hard cap on the sessions held at once across every listener; at the limit a listener stops accepting and further peers wait in the kernel backlog |
 | `connection_rate_limit(NonZeroU32)` | 64 | Maximum incoming connections per second |
 | `contact_timeout(ContactTimeout)` | 15 s | Wait for the contact header; the type bounds it to 1..=60 seconds (Section 4.2) |
 | `keepalive_interval(KeepaliveInterval)` / `no_keepalive()` | 60 s | Keepalive proposal; disabled is the wire zero (Section 4.7) |
 | `tls(TlsBuilder)` | plaintext | TLS inputs from `tls::Tls::builder()`, loaded by `build()`; `required(true)` on the TLS builder refuses sessions that do not negotiate TLS |
 
-The keepalive SHOULD range of 30 to 600 seconds (Section 5.1.1) is advisory, so out-of-range intervals are accepted with a warning at the setter.
+The keepalive SHOULD range of 30 to 600 seconds (Section 5.1.1) is advisory, so out-of-range intervals are accepted, and `build()` warns once for the interval it builds with.
 
 ## Integration
 

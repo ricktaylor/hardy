@@ -52,8 +52,12 @@ pub struct Config {
 
     /// Soft cap on the sessions pooled per remote socket address, active
     /// plus idle; 0 closes every session after one transfer and dials
-    /// without limit.
-    pub max_idle_connections: Option<usize>,
+    /// without limit. `max-idle-connections` is accepted as an alias.
+    #[cfg_attr(feature = "serde", serde(alias = "max-idle-connections"))]
+    pub max_idle_sessions: Option<usize>,
+
+    /// Sessions accepted from peers at once, across every listener.
+    pub max_sessions: Option<NonZeroUsize>,
 
     /// Transfers accepted but not yet resolved with an outcome, per peer.
     /// Bounds the bundles held in memory by in-flight and queued transfers
@@ -168,8 +172,11 @@ impl From<Config> for Tcpclv4Builder {
         if let Some(mru) = config.transfer_mru {
             builder = builder.transfer_mru(mru);
         }
-        if let Some(limit) = config.max_idle_connections {
-            builder = builder.max_idle_connections(limit);
+        if let Some(limit) = config.max_idle_sessions {
+            builder = builder.max_idle_sessions(limit);
+        }
+        if let Some(limit) = config.max_sessions {
+            builder = builder.max_sessions(limit);
         }
         if let Some(limit) = config.max_outstanding_transfers {
             builder = builder.max_outstanding_transfers(limit);

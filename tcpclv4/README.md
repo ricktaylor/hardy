@@ -26,7 +26,7 @@ The `Tcpclv4` type registers with any `BpaRegistration` implementation (local or
 - **SESS_INIT negotiation**: Segment MRU, transfer MRU, and extension item exchange
 - **Keepalive**: Configurable keepalive interval with RFC-compliant range warnings
 - **Codec**: Encoder/decoder for all TCPCLv4 message types (XFER_SEGMENT, XFER_ACK, XFER_REFUSE, KEEPALIVE, SESS_TERM, MSG_REJECT, SESS_INIT)
-- **Connection registry**: Idle connection pooling per remote address
+- **Session registry**: Idle session pooling per remote address
 - **Metrics**: 11 OpenTelemetry metrics for sessions, transfers, segments, throughput, and pool utilisation
 - Feature flag: `instrument` -- enables `tracing` span instrumentation
 - Feature flag: `serde` -- `Serialize`/`Deserialize` impls on `config::Config` (the strict kebab-case config-file schema), `tls::ClientAuth`, and the invariant newtypes (`ContactTimeout`, `KeepaliveInterval`)

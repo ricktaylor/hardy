@@ -3,7 +3,10 @@
 // Provides a mock BPA and CLA setup that can be used by both the passive
 // (listener) and active (connector) fuzz targets.
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::{Ipv6Addr, SocketAddr},
+    sync::Arc,
+};
 
 use hardy_bpa::{async_trait, bpa::BpaRegistration, cla};
 use hardy_bpv7::eid::NodeId;
@@ -107,23 +110,6 @@ impl hardy_bpa::bpa::BpaRegistration for MockBpa {
     }
 }
 
-// The listen address for the passive (listener) fuzz target. The active target
-// binds its own ephemeral port, so this is the only fixed port in the harness.
-//
-// Defaults to `[::1]:4556`. Override with `FUZZ_LISTEN_ADDR` env var
-// to avoid port conflicts in CI or parallel fuzzing (e.g., `FUZZ_LISTEN_ADDR=[::1]:0`).
-pub fn fuzz_addr() -> SocketAddr {
-    std::env::var("FUZZ_LISTEN_ADDR")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(SocketAddr::V6(std::net::SocketAddrV6::new(
-            std::net::Ipv6Addr::LOCALHOST,
-            4556,
-            0,
-            0,
-        )))
-}
-
 // Builder tuned for fuzzing — the shortest timeouts the builder accepts,
 // to keep corpus replay (coverage) fast. `contact_timeout` is in whole
 // seconds, so 1 is the floor.
@@ -136,14 +122,15 @@ fn fuzz_builder() -> hardy_tcpclv4::builder::Tcpclv4Builder {
 }
 
 // Create a TCPCLv4 CLA with default settings, registered against a mock
-// BPA, listening on `fuzz_addr()`.
-pub async fn setup_listener() -> Arc<hardy_tcpclv4::Tcpclv4> {
+// BPA, listening on a port the kernel picks; the second element is where.
+pub async fn setup_listener() -> (Arc<hardy_tcpclv4::Tcpclv4>, SocketAddr) {
     let cla = Arc::new(
         fuzz_builder()
-            .listen(fuzz_addr())
+            .listen(SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 0))
             .build()
             .expect("failed to bind the fuzz listener"),
     );
+    let listen_addr = cla.listen_addresses()[0];
 
     MockBpa
         .register_cla(
@@ -155,7 +142,7 @@ pub async fn setup_listener() -> Arc<hardy_tcpclv4::Tcpclv4> {
         .await
         .expect("CLA registration should not fail");
 
-    cla
+    (cla, listen_addr)
 }
 
 // Create a TCPCLv4 CLA with no listener (for active/connect fuzzing).

@@ -13,6 +13,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Errors from loading or validating TLS material, returned by
 /// [`TlsBuilder::build`](super::TlsBuilder::build).
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// Reading or parsing the certificate PEM file failed.
     #[error("failed to load certificate from '{}': {source}", .path.display())]

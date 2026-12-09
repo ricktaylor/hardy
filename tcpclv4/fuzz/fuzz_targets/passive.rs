@@ -7,10 +7,11 @@
 
 use hardy_tcpclv4_fuzz::*;
 use libfuzzer_sys::fuzz_target;
-use std::sync::OnceLock;
+use std::{net::SocketAddr, sync::OnceLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+static LISTEN_ADDR: OnceLock<SocketAddr> = OnceLock::new();
 
 fn get_runtime() -> &'static tokio::runtime::Runtime {
     RT.get_or_init(|| {
@@ -21,7 +22,8 @@ fn get_runtime() -> &'static tokio::runtime::Runtime {
 
         // Spawn the listener — it runs for the lifetime of the process
         rt.block_on(async {
-            setup_listener().await;
+            let (_cla, listen_addr) = setup_listener().await;
+            _ = LISTEN_ADDR.set(listen_addr);
         });
 
         rt
@@ -41,7 +43,13 @@ async fn run_iteration(data: &[u8]) {
     // Connect to the listener, retrying briefly if it's not ready yet
     let mut stream = None;
     for _ in 0..10 {
-        match tokio::net::TcpStream::connect(fuzz_addr()).await {
+        match tokio::net::TcpStream::connect(
+            LISTEN_ADDR
+                .get()
+                .expect("the listener is set up with the runtime"),
+        )
+        .await
+        {
             Ok(s) => {
                 stream = Some(s);
                 break;

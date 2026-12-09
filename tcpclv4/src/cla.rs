@@ -4,7 +4,7 @@ use core::mem::take;
 use std::{
     fmt::{self, Debug, Formatter},
     net::{SocketAddr, TcpListener},
-    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
+    num::{NonZeroU32, NonZeroU64},
     sync::{Arc, Mutex},
 };
 
@@ -17,6 +17,7 @@ use hardy_bpa::{
     stream::{Receiver, buffer_stream},
 };
 use hardy_bpv7::{bundle::Id, eid::NodeId};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use trace_err::*;
 #[cfg(feature = "instrument")]
@@ -26,11 +27,10 @@ use tracing::{debug, error, info, warn};
 use crate::{
     ContactTimeout, Error, KeepaliveInterval,
     builder::Tcpclv4Builder,
-    connection::{
-        ConnectionRegistry, OnBusy, connect::Connector, context::ConnectionContext,
-        listen::Listener,
-    },
-    session,
+    connection::{connector::Connector, listener::Listener},
+    context::ConnectionContext,
+    error::ConnectError,
+    registry::{OnBusy, SessionRegistry},
     tls::Tls,
 };
 
@@ -60,14 +60,15 @@ pub struct Tcpclv4 {
     connection_rate_limit: NonZeroU32,
     segment_mru: NonZeroU64,
     transfer_mru: NonZeroU64,
-    max_idle_connections: usize,
-    max_outstanding_transfers: NonZeroUsize,
+    /// Accepted sessions at once, across every listener. The permit lives
+    /// as long as the session task.
+    session_permits: Arc<Semaphore>,
     /// The listeners' bound addresses, read when the entity is built: the
     /// sockets themselves move to their accept tasks at registration.
     listen_addresses: Vec<SocketAddr>,
 
     tls: Option<Arc<Tls>>,
-    registry: Arc<ConnectionRegistry>,
+    registry: Arc<SessionRegistry>,
     session_cancel_token: CancellationToken,
 
     inner: Once<Inner>,
@@ -81,16 +82,11 @@ impl Tcpclv4 {
         Tcpclv4Builder::new()
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// `listeners` are the sockets `builder.listeners` was bound to, and
+    /// `tls` the material it loaded.
     pub(crate) fn new(
-        contact_timeout: ContactTimeout,
-        keepalive_interval: KeepaliveInterval,
+        builder: Tcpclv4Builder,
         listeners: Vec<TcpListener>,
-        connection_rate_limit: NonZeroU32,
-        segment_mru: NonZeroU64,
-        transfer_mru: NonZeroU64,
-        max_idle_connections: usize,
-        max_outstanding_transfers: NonZeroUsize,
         tls: Option<Arc<Tls>>,
     ) -> Self {
         let listen_addresses = listeners
@@ -102,19 +98,18 @@ impl Tcpclv4 {
             })
             .collect();
         Self {
-            contact_timeout,
-            keepalive_interval,
+            contact_timeout: builder.contact_timeout,
+            keepalive_interval: builder.keepalive_interval,
             listeners: Mutex::new(listeners),
-            connection_rate_limit,
-            segment_mru,
-            transfer_mru,
-            max_idle_connections,
-            max_outstanding_transfers,
+            connection_rate_limit: builder.connection_rate_limit,
+            segment_mru: builder.segment_mru,
+            transfer_mru: builder.transfer_mru,
+            session_permits: Arc::new(Semaphore::new(builder.max_sessions.get())),
             listen_addresses,
             tls,
-            registry: Arc::new(ConnectionRegistry::new(
-                max_idle_connections,
-                max_outstanding_transfers,
+            registry: Arc::new(SessionRegistry::new(
+                builder.max_idle_sessions,
+                builder.max_outstanding_transfers,
             )),
             session_cancel_token: CancellationToken::new(),
             inner: Once::new(),
@@ -156,7 +151,7 @@ impl Tcpclv4 {
     /// Makes up to 5 attempts, trying again only after an attempt times out. A dial started before registration, or after the entity has unregistered, is refused with [`cla::Error::Disconnected`]. The check is made once, as the dial starts: a dial already under way when the entity unregisters runs on, and can return `Ok` for a session that ends as soon as it starts.
     ///
     /// Dropping the returned future abandons the dial. A session it had already negotiated stays up, registered like any other, and [`sessions_closed`](Self::sessions_closed) waits for it.
-    pub async fn connect(&self, remote_addr: &SocketAddr) -> cla::Result<()> {
+    pub async fn connect(&self, remote_addr: SocketAddr) -> cla::Result<()> {
         let context = self.connection_context().ok_or_else(|| {
             error!("connect called before on_register!");
             cla::Error::Disconnected
@@ -165,21 +160,21 @@ impl Tcpclv4 {
             return Err(cla::Error::Disconnected);
         }
 
-        for _ in 0..5 {
-            let conn = Connector {
+        for _ in 0..DIAL_ATTEMPTS {
+            let connector = Connector {
                 tasks: self.tasks.clone(),
                 context: context.clone(),
             };
-            match conn.connect(remote_addr).await {
+            match connector.connect(remote_addr).await {
                 Ok(()) => return Ok(()),
-                Err(session::Error::PeerTimeout) => {}
+                Err(ConnectError::Timeout) => {}
                 Err(e) => {
                     return Err(cla::Error::Internal(Error::from(e).into()));
                 }
             }
         }
         Err(cla::Error::Internal(
-            Error::from(session::Error::PeerTimeout).into(),
+            Error::from(ConnectError::Timeout).into(),
         ))
     }
 
@@ -189,7 +184,7 @@ impl Tcpclv4 {
     ///
     /// `remote_addr` names an address, not a peer: pass the one given to `connect`. Sessions the peer opens to this entity arrive from other addresses and are not counted.
     pub async fn sessions_closed(&self, remote_addr: SocketAddr) {
-        self.registry.sessions_closed(&remote_addr).await
+        self.registry.sessions_closed(remote_addr).await
     }
 
     fn connection_context(&self) -> Option<ConnectionContext> {
@@ -216,17 +211,18 @@ impl Tcpclv4 {
                 .lock()
                 .trace_expect("listener mutex poisoned"),
         );
-        for listener in listeners {
+        for socket in listeners {
             let context = self
                 .connection_context()
                 .trace_expect("start_listeners called before registration");
 
-            let acceptor = Listener {
+            let listener = Listener {
                 connection_rate_limit: self.connection_rate_limit,
+                session_permits: self.session_permits.clone(),
                 context,
             };
             self.tasks
-                .spawn(acceptor.listen(self.tasks.clone(), listener));
+                .spawn(listener.listen(self.tasks.clone(), socket));
         }
     }
 }
@@ -240,8 +236,7 @@ impl Debug for Tcpclv4 {
             .field("listen_addresses", &self.listen_addresses)
             .field("segment_mru", &self.segment_mru)
             .field("transfer_mru", &self.transfer_mru)
-            .field("max_idle_connections", &self.max_idle_connections)
-            .field("max_outstanding_transfers", &self.max_outstanding_transfers)
+            .field("session_permits", &self.session_permits.available_permits())
             .field("connection_rate_limit", &self.connection_rate_limit)
             .field("contact_timeout", &self.contact_timeout)
             .field("keepalive_interval", &self.keepalive_interval)
@@ -331,13 +326,9 @@ impl Cla for Tcpclv4 {
             cla::Error::Disconnected
         })?;
 
-        let ClaAddress::Tcp(remote_addr) = cla_addr else {
+        let &ClaAddress::Tcp(remote_addr) = cla_addr else {
             return Ok(ForwardBundleResult::NoNeighbour);
         };
-
-        let bundle = buffer_stream(stream, total_len).await?;
-
-        debug!("Forwarding bundle to TCPCLv4 peer at {remote_addr}");
 
         // Take ownership of the transfer and resolve it out-of-band: the
         // session-side transmit-and-acknowledge cycle costs at least one
@@ -346,15 +337,25 @@ impl Cla for Tcpclv4 {
         // permit bounds accepted-but-unresolved transfers per peer; awaiting
         // it withholds the verdict, which is the flow control back to the
         // BPA.
-        let permits = context.registry.transfer_permits(*remote_addr);
+        //
+        // Acquired before the bundle is read, so a peer at its limit holds
+        // the bundle in the BPA's store rather than in this process.
+        let permits = context.registry.transfer_permits(remote_addr);
         let permit = permits
             .acquire_owned()
             .await
             .trace_expect("Transfer permit semaphore closed");
 
+        if self.session_cancel_token.is_cancelled() {
+            return Err(cla::Error::Disconnected);
+        }
+
+        let bundle = buffer_stream(stream, total_len).await?;
+
+        debug!("Forwarding bundle to TCPCLv4 peer at {remote_addr}");
+
         let tasks = self.tasks.clone();
         let bundle_id = bundle_id.clone();
-        let remote_addr = *remote_addr;
         self.tasks.spawn(async move {
             let _permit = permit;
 
@@ -383,15 +384,15 @@ async fn transmit(
     for _ in 0..DIAL_ATTEMPTS {
         bundle = match context
             .registry
-            .forward(&remote_addr, bundle, OnBusy::Dial)
+            .forward(remote_addr, bundle, OnBusy::Dial)
             .await
         {
             Ok(r) => {
-                debug!("Bundle forwarded successfully using existing connection");
+                debug!("Bundle forwarded on an existing session");
                 return r;
             }
             Err(bundle) => {
-                debug!("No free connections, will attempt to create new one");
+                debug!("No idle session, dialling a new one");
                 bundle
             }
         };
@@ -401,7 +402,7 @@ async fn transmit(
         let Some(dial_lock) = context.registry.dial_lock(remote_addr) else {
             return context
                 .registry
-                .forward(&remote_addr, bundle, OnBusy::Queue)
+                .forward(remote_addr, bundle, OnBusy::Queue)
                 .await
                 .unwrap_or(TransferOutcome::Failed);
         };
@@ -411,20 +412,20 @@ async fn transmit(
         // registered a session this forward can use.
         bundle = match context
             .registry
-            .forward(&remote_addr, bundle, OnBusy::Dial)
+            .forward(remote_addr, bundle, OnBusy::Dial)
             .await
         {
             Ok(r) => return r,
             Err(bundle) => bundle,
         };
 
-        let conn = Connector {
+        let connector = Connector {
             tasks: tasks.clone(),
             context: context.clone(),
         };
-        match conn.connect(&remote_addr).await {
+        match connector.connect(remote_addr).await {
             Ok(()) => {}
-            Err(session::Error::PeerTimeout) if !context.registry.has_sessions(&remote_addr) => {
+            Err(ConnectError::Timeout) if !context.registry.has_sessions(remote_addr) => {
                 // Nothing to fall back to: keep dialing
             }
             Err(e) => {
@@ -437,7 +438,7 @@ async fn transmit(
                 debug!("Dial to {remote_addr} failed: {e:?}; falling back to a busy session");
                 return context
                     .registry
-                    .forward(&remote_addr, bundle, OnBusy::Queue)
+                    .forward(remote_addr, bundle, OnBusy::Queue)
                     .await
                     .unwrap_or(TransferOutcome::Failed);
             }
@@ -448,14 +449,14 @@ async fn transmit(
     // giving up on the transfer
     context
         .registry
-        .forward(&remote_addr, bundle, OnBusy::Queue)
+        .forward(remote_addr, bundle, OnBusy::Queue)
         .await
         .unwrap_or(TransferOutcome::Failed)
 }
 
 #[cfg(test)]
 mod tests {
-    use core::iter::from_fn;
+    use core::{future::pending, iter::from_fn};
     use std::{collections::HashMap, io::ErrorKind, net::Ipv6Addr};
 
     use hardy_bpa::{
@@ -465,6 +466,7 @@ mod tests {
     };
     use hardy_bpv7::eid::IpnNodeId;
     use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
         sync::{
             mpsc::{self, UnboundedReceiver, UnboundedSender, unbounded_channel},
             oneshot,
@@ -473,39 +475,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::connection::{Connection, Origin};
-
-    struct MockSink;
-
-    #[async_trait]
-    impl Sink for MockSink {
-        async fn unregister(&self) {}
-
-        async fn dispatch(
-            &self,
-            _peer_node: Option<&NodeId>,
-            _peer_addr: Option<&ClaAddress>,
-            _stream: &mut dyn Receiver<cla::Segment>,
-        ) -> cla::Result<cla::Acceptance> {
-            Ok(cla::Acceptance::Accepted)
-        }
-
-        async fn add_peer(&self, _cla_addr: ClaAddress, _node_ids: &[NodeId]) -> cla::Result<bool> {
-            Ok(true)
-        }
-
-        async fn remove_peer(&self, _cla_addr: &ClaAddress) -> cla::Result<bool> {
-            Ok(true)
-        }
-
-        async fn transfer_outcome(
-            &self,
-            _bundle_id: &Id,
-            _outcome: TransferOutcome,
-        ) -> cla::Result<()> {
-            Ok(())
-        }
-    }
+    use crate::{
+        registry::{Origin, SessionHandle},
+        session::tests::MockSink,
+    };
 
     // What a `RecordingSink` saw, in order.
     #[derive(Debug, PartialEq, Eq)]
@@ -699,7 +672,7 @@ mod tests {
         let (a, a_sink, mut a_events, a_listen) = entity(1).await;
         let (b, _b_sink, mut b_events, b_listen) = entity(2).await;
 
-        b.connect(&a_listen).await.unwrap();
+        b.connect(a_listen).await.unwrap();
         let Event::Add(ClaAddress::Tcp(inbound)) = next_event(&mut a_events).await else {
             panic!("expected an adjacency for B's session");
         };
@@ -709,7 +682,7 @@ mod tests {
             Event::Add(ClaAddress::Tcp(a_listen))
         );
 
-        a.connect(&b_listen).await.unwrap();
+        a.connect(b_listen).await.unwrap();
         assert_eq!(
             next_event(&mut a_events).await,
             Event::Add(ClaAddress::Tcp(b_listen))
@@ -740,7 +713,7 @@ mod tests {
         let (a, a_sink, mut a_events, a_listen) = entity(1).await;
         let (b, _b_sink, mut b_events, b_listen) = entity(2).await;
 
-        a.connect(&b_listen).await.unwrap();
+        a.connect(b_listen).await.unwrap();
         assert_eq!(
             next_event(&mut a_events).await,
             Event::Add(ClaAddress::Tcp(b_listen))
@@ -750,7 +723,7 @@ mod tests {
             panic!("expected an adjacency for A's session at B");
         };
 
-        b.connect(&a_listen).await.unwrap();
+        b.connect(a_listen).await.unwrap();
         assert_eq!(
             next_event(&mut b_events).await,
             Event::Add(ClaAddress::Tcp(a_listen))
@@ -784,7 +757,7 @@ mod tests {
         let (b, _b_sink, _b_events, b_listen) = entity(2).await;
 
         let (registering, release) = a_sink.hold_next_add();
-        let mut dial = Box::pin(a.connect(&b_listen));
+        let mut dial = Box::pin(a.connect(b_listen));
         tokio::select! {
             r = &mut dial => panic!("connect returned {r:?} before its session registered"),
             // The timeout only bounds a regression; the dial follows at once.
@@ -814,7 +787,7 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let cla = Tcpclv4::builder().build().unwrap();
 
-        let r = cla.connect(&listener.local_addr().unwrap()).await;
+        let r = cla.connect(listener.local_addr().unwrap()).await;
         assert!(matches!(r, Err(cla::Error::Disconnected)), "{r:?}");
         assert_eq!(
             listener.accept().map_err(|e| e.kind()).err(),
@@ -832,16 +805,18 @@ mod tests {
         let larger = NonZeroU64::new(configured.get() * 2).unwrap();
 
         let cla = Tcpclv4::builder().transfer_mru(configured).build().unwrap();
-        cla.on_register(Box::new(MockSink), &[], Some(smaller))
+        cla.on_register(Box::new(MockSink::new(false, None)), &[], Some(smaller))
             .await;
         assert_eq!(cla.inner.get().unwrap().transfer_mru, smaller);
 
         let cla = Tcpclv4::builder().transfer_mru(configured).build().unwrap();
-        cla.on_register(Box::new(MockSink), &[], Some(larger)).await;
+        cla.on_register(Box::new(MockSink::new(false, None)), &[], Some(larger))
+            .await;
         assert_eq!(cla.inner.get().unwrap().transfer_mru, configured);
 
         let cla = Tcpclv4::builder().transfer_mru(configured).build().unwrap();
-        cla.on_register(Box::new(MockSink), &[], None).await;
+        cla.on_register(Box::new(MockSink::new(false, None)), &[], None)
+            .await;
         assert_eq!(cla.inner.get().unwrap().transfer_mru, configured);
     }
 
@@ -856,8 +831,12 @@ mod tests {
             .transfer_mru(transfer)
             .build()
             .unwrap();
-        cla.on_register(Box::new(MockSink), &[], Some(below_segment))
-            .await;
+        cla.on_register(
+            Box::new(MockSink::new(false, None)),
+            &[],
+            Some(below_segment),
+        )
+        .await;
         let inner = cla.inner.get().unwrap();
         assert_eq!(inner.transfer_mru, below_segment);
         assert_eq!(inner.segment_mru, below_segment);
@@ -867,7 +846,8 @@ mod tests {
             .transfer_mru(transfer)
             .build()
             .unwrap();
-        cla.on_register(Box::new(MockSink), &[], None).await;
+        cla.on_register(Box::new(MockSink::new(false, None)), &[], None)
+            .await;
         assert_eq!(cla.inner.get().unwrap().segment_mru, segment);
     }
 
@@ -883,7 +863,8 @@ mod tests {
             .contact_timeout(ContactTimeout::new(1).unwrap())
             .build()
             .unwrap();
-        cla.on_register(Box::new(MockSink), &[], None).await;
+        cla.on_register(Box::new(MockSink::new(false, None)), &[], None)
+            .await;
         let context = cla.connection_context().unwrap();
 
         let outcome = transmit(
@@ -914,7 +895,8 @@ mod tests {
             .contact_timeout(ContactTimeout::new(1).unwrap())
             .build()
             .unwrap();
-        cla.on_register(Box::new(MockSink), &[], None).await;
+        cla.on_register(Box::new(MockSink::new(false, None)), &[], None)
+            .await;
         let context = cla.connection_context().unwrap();
 
         let (tx, _rx) = mpsc::channel(1);
@@ -922,8 +904,8 @@ mod tests {
         context
             .registry
             .register_session(
-                Arc::new(MockSink),
-                Connection { tx, local_addr },
+                Arc::new(MockSink::new(false, None)),
+                SessionHandle { tx, local_addr },
                 address,
                 Origin::Accepted,
                 None,
@@ -931,7 +913,7 @@ mod tests {
             .await;
         context
             .registry
-            .unregister_session(&local_addr, &address)
+            .unregister_session(local_addr, address)
             .await;
 
         let outcome = transmit(
@@ -1045,19 +1027,78 @@ mod tests {
     async fn connect_gives_up_after_five_attempts() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let cla = Tcpclv4::builder().build().unwrap();
-        cla.on_register(Box::new(MockSink), &[], None).await;
+        cla.on_register(Box::new(MockSink::new(false, None)), &[], None)
+            .await;
 
-        let Err(cla::Error::Internal(e)) = cla.connect(&listener.local_addr().unwrap()).await
-        else {
+        let Err(cla::Error::Internal(e)) = cla.connect(listener.local_addr().unwrap()).await else {
             panic!("a dial to a peer that never answers must fail");
         };
         assert!(matches!(
             e.downcast_ref::<Error>(),
-            Some(Error::Session(session::Error::PeerTimeout))
+            Some(Error::Connect(ConnectError::Timeout))
         ));
 
         listener.set_nonblocking(true).unwrap();
         assert_eq!(from_fn(|| listener.accept().ok()).count(), 5);
+    }
+
+    // The doc on `connect` promises `Disconnected` after `on_unregister`.
+    #[tokio::test]
+    async fn connect_after_unregister_is_refused() {
+        let (a, _a_sink, _a_events, _a_listen) = entity(1).await;
+        let (_b, _b_sink, _b_events, b_listen) = entity(2).await;
+
+        a.on_unregister().await;
+        assert!(matches!(
+            a.connect(b_listen).await,
+            Err(cla::Error::Disconnected)
+        ));
+    }
+
+    // A peer that offers TLS and never answers the ClientHello is given up on
+    // after the contact timeout, like one that never sends a contact header.
+    // The paused clock stands in for each attempt's timeout; without the bound
+    // the dial never returns.
+    #[tokio::test(start_paused = true)]
+    async fn tls_handshake_is_bounded_by_the_contact_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (hellos_tx, mut hellos) = unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let hellos_tx = hellos_tx.clone();
+                tokio::spawn(async move {
+                    stream.write_all(b"dtn!\x04\x01").await.unwrap();
+                    let mut header = [0u8; 6];
+                    stream.read_exact(&mut header).await.unwrap();
+                    // The first octet of a TLS record: handshake.
+                    let mut record_type = [0u8; 1];
+                    stream.read_exact(&mut record_type).await.unwrap();
+                    _ = hellos_tx.send(record_type[0]);
+                    pending::<()>().await;
+                });
+            }
+        });
+
+        let cla = Tcpclv4::builder()
+            .tls(Tls::builder().dangerous().insecure_skip_verify())
+            .build()
+            .unwrap();
+        cla.on_register(Box::new(MockSink::new(false, None)), &[], None)
+            .await;
+
+        let Err(cla::Error::Internal(e)) = cla.connect(address).await else {
+            panic!("a dial to a peer that stalls the handshake must fail");
+        };
+        assert!(matches!(
+            e.downcast_ref::<Error>(),
+            Some(Error::Connect(ConnectError::Timeout))
+        ));
+        assert_eq!(
+            from_fn(|| hellos.try_recv().ok()).collect::<Vec<_>>(),
+            [0x16; 5]
+        );
     }
 
     // The shipped default listens on `[::]`. Skipped on a host without IPv6
@@ -1079,7 +1120,7 @@ mod tests {
             .await;
         let (a, _a_sink, mut a_events, _) = entity(1).await;
 
-        a.connect(&b_listen).await.unwrap();
+        a.connect(b_listen).await.unwrap();
         assert_eq!(
             next_event(&mut a_events).await,
             Event::Add(ClaAddress::Tcp(b_listen))

@@ -1,6 +1,6 @@
 use std::{io, net::SocketAddr};
 
-use crate::{session, tls};
+use crate::{codec, tls};
 
 /// Convenience alias used throughout the crate so callers can write
 /// `error::Result<T>` instead of `Result<T, error::Error>`.
@@ -8,7 +8,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// The generic error for everything related to TCPCLv4: assembling and
 /// registering the entity, with each sub-concept's own error wrapped as a
-/// variant ([`tls::Error`], `session::Error`).
+/// variant ([`tls::Error`], [`ConnectError`]).
 #[derive(thiserror::Error, Debug)]
 #[non_exhaustive]
 pub enum Error {
@@ -40,9 +40,44 @@ pub enum Error {
     #[error("tls error: {0}")]
     Tls(#[from] tls::Error),
 
-    /// A session error surfaced at the crate boundary: how a session, or
-    /// the establishment of one (for example a dial from
-    /// `Tcpclv4::connect`), ended.
-    #[error("session error: {0}")]
-    Session(#[from] session::Error),
+    /// A dial from `Tcpclv4::connect` failed.
+    #[error(transparent)]
+    Connect(#[from] ConnectError),
+}
+
+/// How a dial from [`Tcpclv4::connect`](crate::Tcpclv4::connect) failed.
+#[derive(thiserror::Error, Debug)]
+#[non_exhaustive]
+pub enum ConnectError {
+    /// The TCP connection, the peer's contact header or its SESS_INIT did
+    /// not arrive within the contact timeout.
+    #[error("timed out waiting for the peer")]
+    Timeout,
+
+    /// The peer closed the connection before the session was established.
+    #[error("peer closed the connection")]
+    PeerHangup,
+
+    /// The entity is shutting down.
+    #[error("the entity is shutting down")]
+    ShuttingDown,
+
+    /// The peer did not speak TCPCLv4: a wrong contact header or protocol
+    /// version, a TLS policy the two ends cannot both satisfy, or a SESS_INIT
+    /// this entity cannot accept.
+    #[error("the peer is not a TCPCLv4 speaker")]
+    InvalidProtocol,
+
+    /// The connection's I/O failed.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+impl From<codec::Error> for ConnectError {
+    fn from(e: codec::Error) -> Self {
+        match e {
+            codec::Error::Io(e) => ConnectError::Io(e),
+            _ => ConnectError::InvalidProtocol,
+        }
+    }
 }
