@@ -6,7 +6,7 @@ Part of the [Hardy](https://github.com/ricktaylor/hardy) DTN Bundle Protocol imp
 
 ## Overview
 
-Hardy is tested against 7 peer implementations. Each test verifies bidirectional bundle exchange: Hardy pings the peer's echo service, then the peer pings Hardy's echo service. See each implementation's README for architecture, configuration, and prerequisites.
+Hardy is tested against 8 peer implementations. Each test verifies bidirectional bundle exchange: Hardy pings the peer's echo service, then the peer pings Hardy's echo service. See each implementation's README for architecture, configuration, and prerequisites.
 
 | Implementation | CLA | Echo Service | Status | Details |
 |---|---|---|---|---|
@@ -18,6 +18,7 @@ Hardy is tested against 7 peer implementations. Each test verifies bidirectional
 | [ud3tn](ud3tn/) | MTCP (via mtcp-cla) | AAP2 echo agent (service 7) | Passing | [README](ud3tn/README.md) |
 | [ESA BP](ESA-BP/) | STCP (via mtcp-cla) | STCP CLE + echo (service 7) | Passing | [README](ESA-BP/README.md) |
 | [NASA cFS](NASA-cFS/) | STCP (via mtcp-cla) | SB routing echo (service 7) | Passing | [README](NASA-cFS/README.md) |
+| [Unibo-BP](Unibo-BP/) | TCPCLv4 | unibo-bp-echo (service 7) | Passing | [README](Unibo-BP/README.md) |
 
 ## Running
 

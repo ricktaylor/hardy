@@ -93,6 +93,7 @@ jobs:
           ion ion-interop ION/docker ION/docker/Dockerfile
           ud3tn ud3tn-interop ud3tn/docker ud3tn/docker/Dockerfile
           cfs cfs-interop NASA-cFS NASA-cFS/docker/Dockerfile
+          unibo-bp unibo-bp-interop Unibo-BP/docker Unibo-BP/docker/Dockerfile
           EOF
           if [ ${#failed[@]} -gt 0 ]; then
             echo "::error::Peer image build failed: ${failed[*]}"

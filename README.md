@@ -44,7 +44,7 @@ Hardy is a modular implementation of the Bundle Protocol Version 7 (BPv7) as def
 - Configurable ingress/egress filter pipeline
 - gRPC API for application and CLA integration
 - OpenTelemetry integration for observability (traces, metrics, logs)
-- Interoperability verified against 7 independent BPv7 implementations
+- Interoperability verified against 8 independent BPv7 implementations
 - `no_std` compatible core libraries for embedded use
 
 ## Components
@@ -204,6 +204,7 @@ Hardy is tested for bidirectional bundle exchange against multiple BPv7 implemen
 | [ud3tn](https://gitlab.com/d3tn/ud3tn) | MTCP | GitLab |
 | ESA BP | STCP | ESA ESSR |
 | [NASA cFS BPNode](https://github.com/nasa/bp) | STCP | GitHub |
+| [Unibo-BP](https://gitlab.com/unibo-dtn/unibo-bp) | TCPCLv4 | GitLab |
 
 Each test verifies ping/echo in both directions. A benchmark script compares RTT across all implementations.
 
@@ -227,7 +228,7 @@ See [tests/interop/README.md](./tests/interop/README.md) for details.
 | [**Test Strategy**](./docs/test_strategy.md) | Overall testing approach including unit, integration, and fuzz testing. |
 | [**Test Coverage**](./docs/test_coverage_report.md) | Project-wide test plan inventory and coverage metrics. |
 | [**Requirements Coverage**](./docs/requirements_coverage_report.md) | Requirements traceability matrix and LLR verification status. |
-| [**Interop Tests**](./tests/interop/README.md) | Interoperability test suite for 7 BPv7 implementations. |
+| [**Interop Tests**](./tests/interop/README.md) | Interoperability test suite for 8 BPv7 implementations. |
 | [**Extensions**](./docs/extensions.md) | Registry of extensions maintained outside the workspace. |
 
 ## Contributing

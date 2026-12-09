@@ -79,14 +79,17 @@ This pattern verifies session establishment, bundle encoding/decoding, CLA frami
 | **ud3tn** | MTCP (via mtcp-cla) | A, B | Passing | `ud3tn/` |
 | **ESA BP** | STCP (via mtcp-cla) | A, B | Passing | `ESA-BP/` |
 | **NASA cFS** | STCP (via mtcp-cla) | A, B | Passing | `NASA-cFS/` |
+| **Unibo-BP** | TCPCLv4 | A, B | Passing | `Unibo-BP/` |
 
-All 7 peer implementations are merged to main and passing 100/100 at 0% loss.
+All 8 peer implementations are merged to main and passing 100/100 at 0% loss.
 
 ## 5. Test Topologies
 
-### TCPCLv4 (dtn7-rs, HDTN, DTNME)
+### TCPCLv4 (dtn7-rs, HDTN, DTNME, Unibo-BP)
 
 Uses Hardy's built-in TCPCLv4 CLA. Both nodes on Docker bridge network.
+
+Unibo-BP sends to a neighbour only while a contact to it is open in its contact plan, so its container registers both nodes in the home region, adds a contact to Hardy's node, and adds a static route to it (see [`Unibo-BP/README.md`](../Unibo-BP/README.md)).
 
 ### STCP/MTCP (ION, ud3tn, ESA BP, NASA cFS)
 

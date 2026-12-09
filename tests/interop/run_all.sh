@@ -349,6 +349,7 @@ run_peer "DTNME" dtnme-interop DTNME/test_dtnme_ping.sh
 run_peer "ION" ion-interop ION/test_ion_ping.sh
 run_peer "ud3tn" ud3tn-interop ud3tn/test_ud3tn_ping.sh
 run_peer "NASA cFS" cfs-interop NASA-cFS/test_cfs_ping.sh
+run_peer "Unibo-BP" unibo-bp-interop Unibo-BP/test_unibo_bp_ping.sh
 # ESA-BP builds from a private source export rather than a public clone, so a
 # host without the export or an image skips it instead of failing.
 if docker image inspect esa-bp-interop &>/dev/null || [ -d "${ESA_BP_SRC:-$WORKSPACE_DIR/../esa-bp}/src" ]; then
@@ -404,6 +405,7 @@ collect_versions() {
         "ION|ion-interop|ION" \
         "ud3tn|ud3tn-interop|ud3tn" \
         "NASA cFS|cfs-interop|NASA-cFS" \
+        "Unibo-BP|unibo-bp-interop|Unibo-BP" \
         "ESA-BP|esa-bp-interop|ESA-BP"; do
         IFS='|' read -r name image dir <<< "$meta"
         df="$SCRIPT_DIR/$dir/docker/Dockerfile"
@@ -468,7 +470,7 @@ OUTPUT_FILE="$SCRIPT_DIR/interop_results.md"
     echo "- **Pings**: Received/Transmitted count"
     echo "- **vs Hardy**: Percentage relative to Hardy baseline (100% = same, >100% = slower)"
     echo "- **Verdict**: Known failures are listed, with their reasons, in \`KNOWN_FAILURES\` in \`tests/interop/lib/gate.sh\`"
-    echo "- Hardy, dtn7-rs, HDTN, DTNME use TCPCLv4; ud3tn uses MTCP; ION, ESA-BP, NASA cFS use STCP via client CLA"
+    echo "- Hardy, dtn7-rs, HDTN, DTNME, Unibo-BP use TCPCLv4; ud3tn uses MTCP; ION, ESA-BP, NASA cFS use STCP via client CLA"
     echo "- All implementations, including the Hardy baseline, run in Docker on the pinned trixie base, so container/bridge overhead is common to every row"
     echo "- The TCPCLv4 rows are directly comparable; MTCP/STCP rows carry an extra mtcp-cla bridge hop, so 'vs Hardy' reflects transport as well as implementation for those"
 } > "$OUTPUT_FILE"

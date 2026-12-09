@@ -87,7 +87,7 @@ This Strategy is the parent document. Verification is executed according to the 
 * **Scope:** Full system running in Docker (`hardy-bpa-server`, `hardy-tcpclv4-server`, `hardy-tvr`) with real storage and peer implementations.
 * **Goal:** Verify component interaction and bidirectional bundle exchange with other BPv7 implementations.
 * **Methodology:** Docker Compose topologies with `bp ping` for verification. Each peer runs in its own container connected via TCPCLv4, MTCP, or STCP.
-* **Peers:** dtn7-rs, HDTN, DTNME, ud3tn, ION, ESA-BP, NASA cFS (7 implementations, all passing).
+* **Peers:** dtn7-rs, HDTN, DTNME, Unibo-BP, ud3tn, ION, ESA-BP, NASA cFS (8 implementations, all passing).
 
 ## 4. Test Environment Architecture
 
@@ -109,7 +109,7 @@ Docker Compose is used for integration and interop testing with multiple nodes a
 
 Each peer implementation runs in its own Docker container alongside a Hardy node. Tests use `bp ping` to verify bidirectional bundle exchange.
 
-* **Peers:** dtn7-rs, HDTN, DTNME, ud3tn (TCPCLv4/MTCP), ION, ESA-BP, NASA cFS (STCP via `hardy-mtcp-cla`).
+* **Peers:** dtn7-rs, HDTN, DTNME, Unibo-BP, ud3tn (TCPCLv4/MTCP), ION, ESA-BP, NASA cFS (STCP via `hardy-mtcp-cla`).
 * **Execution:** `tests/interop/run_all.sh` runs all peer tests and compares RTT.
 
 ## 5. Tools & Frameworks
@@ -132,7 +132,7 @@ Each peer implementation runs in its own Docker container alongside a Hardy node
 
 | Risk | Impact | Mitigation |
 | ----- | ----- | ----- |
-| **Protocol Non-Compliance** | Interop failure with other BPv7 implementations. | Interoperability verified against 7 implementations ([`PLAN-INTEROP-01`](../tests/interop/docs/test_plan.md)). |
+| **Protocol Non-Compliance** | Interop failure with other BPv7 implementations. | Interoperability verified against 8 implementations ([`PLAN-INTEROP-01`](../tests/interop/docs/test_plan.md)). |
 | **Parser Panics** | DoS vulnerability in production. | Continuous CI fuzz testing on all public-facing parsers (10 targets across 6 crates) via ClusterFuzzLite. |
 | **Key Wrapping Failures** | Data loss or security breach. | Unit tests for RFC 9173 Key Wrapping (AES-KW, HMAC-SHA2). |
 | **Async Deadlocks** | Router hangs under load. | BPA pipeline fuzz target exercises concurrent message processing. |
