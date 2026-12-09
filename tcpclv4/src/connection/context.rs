@@ -12,7 +12,7 @@ use tokio::{
     net::TcpStream,
     spawn,
     sync::mpsc::channel,
-    time::timeout,
+    time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
 use trace_err::*;
@@ -29,7 +29,7 @@ use crate::{
     connection::{Connection, ConnectionRegistry, Origin},
     session::Session,
     tls::Tls,
-    transport::{next_with_timeout, terminate},
+    transport::{MAX_UNEXPECTED_MESSAGES, next_with_deadline, terminate},
     writer::create_writer,
 };
 
@@ -204,34 +204,33 @@ impl ConnectionContext {
             + Send
             + 'static,
     {
-        let peer_init = loop {
-            match next_with_timeout(
-                &mut transport,
-                self.contact_timeout_duration(),
-                &self.task_cancel_token,
-            )
-            .await
-            {
-                Err(e) => {
-                    debug!(%local_addr, %remote_addr, "Failed to receive SESS_INIT message: {e:?}");
-                    return;
-                }
-                Ok(Message::SessionInit(init)) => break init,
-                Ok(msg) => {
-                    debug!(%local_addr, %remote_addr, "Unexpected message while waiting for SESS_INIT: {msg:?}");
-
-                    if let Err(e) = transport
-                        .send(Message::Reject(MessageRejectMessage {
-                            reason_code: MessageRejectionReasonCode::Unexpected,
-                            rejected_message: msg.message_type() as u8,
-                        }))
-                        .await
-                    {
-                        debug!(%local_addr, %remote_addr, "Failed to send message: {e:?}");
+        let deadline = Instant::now() + self.contact_timeout_duration();
+        let peer_init = 'peer_init: {
+            for _ in 0..MAX_UNEXPECTED_MESSAGES {
+                match next_with_deadline(&mut transport, deadline, &self.task_cancel_token).await {
+                    Err(e) => {
+                        debug!(%local_addr, %remote_addr, "Failed to receive SESS_INIT message: {e:?}");
                         return;
                     }
+                    Ok(Message::SessionInit(init)) => break 'peer_init init,
+                    Ok(msg) => {
+                        debug!(%local_addr, %remote_addr, "Unexpected message while waiting for SESS_INIT: {msg:?}");
+
+                        if let Err(e) = transport
+                            .send(Message::Reject(MessageRejectMessage {
+                                reason_code: MessageRejectionReasonCode::Unexpected,
+                                rejected_message: msg.message_type() as u8,
+                            }))
+                            .await
+                        {
+                            debug!(%local_addr, %remote_addr, "Failed to send message: {e:?}");
+                            return;
+                        }
+                    }
                 }
-            };
+            }
+            debug!(%local_addr, %remote_addr, "Peer sent {MAX_UNEXPECTED_MESSAGES} messages without a SESS_INIT");
+            return;
         };
 
         let node_id = {
@@ -506,6 +505,29 @@ pub mod tests {
         assert_eq!(term, [0x05, 0x00, 0x02]);
 
         client.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+        contact.await.unwrap();
+    }
+
+    // A peer that never sends SESS_INIT is answered MSG_REJECT a bounded
+    // number of times, then dropped.
+    #[tokio::test]
+    async fn passive_gives_up_after_a_run_of_unexpected_messages() {
+        let (mut client, server, peer_addr) = socket_pair().await;
+        let contact = spawn(test_context(None).new_contact(server, peer_addr));
+
+        client.write_all(b"dtn!\x04\x00").await.unwrap();
+        let mut reply = [0u8; 6];
+        client.read_exact(&mut reply).await.unwrap();
+
+        // KEEPALIVE is valid only once the session is established.
+        client
+            .write_all(&[0x04; MAX_UNEXPECTED_MESSAGES + 1])
+            .await
+            .unwrap();
+        let mut rejects = Vec::new();
+        client.read_to_end(&mut rejects).await.unwrap();
+        // Header, Message Unexpected, the rejected type.
+        assert_eq!(rejects, [0x06, 0x03, 0x04].repeat(MAX_UNEXPECTED_MESSAGES));
         contact.await.unwrap();
     }
 

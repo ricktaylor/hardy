@@ -1,7 +1,7 @@
 use core::{fmt::Debug, time::Duration};
 
 use futures::{Sink, SinkExt, StreamExt};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 #[cfg(feature = "instrument")]
@@ -15,6 +15,12 @@ use crate::{
     session,
 };
 
+// RFC 9174 sets no limit on the messages a peer may send out of turn, and
+// each draws a MSG_REJECT in reply, so a handshake phase bounds how many it
+// answers as well as how long it waits.
+pub const MAX_UNEXPECTED_MESSAGES: usize = 8;
+
+/// Sends SESS_TERM, waits out the peer's reply, then closes `transport`.
 #[cfg_attr(feature = "instrument", instrument(skip(transport, cancel_token)))]
 pub async fn terminate<T>(
     mut transport: T,
@@ -40,8 +46,9 @@ pub async fn terminate<T>(
         })
         .is_ok()
     {
-        loop {
-            match next_with_timeout(&mut transport, reply_timeout, cancel_token).await {
+        let deadline = Instant::now() + reply_timeout;
+        for _ in 0..MAX_UNEXPECTED_MESSAGES {
+            match next_with_deadline(&mut transport, deadline, cancel_token).await {
                 Err(e) => {
                     debug!("Failed to read next message: {e:?}");
                     break;
@@ -87,17 +94,23 @@ pub async fn terminate<T>(
     })
 }
 
+/// The next message from `transport`, or [`session::Error::PeerTimeout`]
+/// once `deadline` has passed.
+///
+/// The deadline spans a whole handshake phase: a timeout restarted at each
+/// read bounds only the gap between messages, which a peer defeats by
+/// sending one every few seconds.
 #[cfg_attr(feature = "instrument", instrument(skip(transport, cancel_token)))]
-pub async fn next_with_timeout<T>(
+pub async fn next_with_deadline<T>(
     transport: &mut T,
-    read_timeout: Duration,
+    deadline: Instant,
     cancel_token: &CancellationToken,
 ) -> Result<Message, session::Error>
 where
     T: StreamExt<Item = Result<Message, codec::Error>> + Unpin,
 {
     tokio::select! {
-        r = timeout(read_timeout, transport.next()) => match r {
+        r = timeout_at(deadline, transport.next()) => match r {
             Ok(Some(Ok(m))) => {
                 Ok(m)
             }

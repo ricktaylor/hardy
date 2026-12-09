@@ -16,7 +16,7 @@ use tokio::{
         mpsc::{self, Receiver},
         oneshot,
     },
-    time::timeout,
+    time::{Instant, timeout},
 };
 use trace_err::*;
 #[cfg(feature = "instrument")]
@@ -34,7 +34,7 @@ use crate::{
     },
     session::{Error, Ingest, Session},
     tls::Tls,
-    transport::{next_with_timeout, terminate},
+    transport::{MAX_UNEXPECTED_MESSAGES, next_with_deadline, terminate},
     writer::create_writer,
 };
 
@@ -241,31 +241,32 @@ impl Connector {
 
         debug!(%local_addr, %remote_addr, "Reading SESS_INIT");
 
-        let peer_init = loop {
-            match next_with_timeout(
-                &mut transport,
-                self.context.contact_timeout_duration(),
-                &self.context.task_cancel_token,
-            )
-            .await
-            .inspect_err(
-                |e| debug!(%local_addr, %remote_addr, "Failed to receive SESS_INIT message: {e:?}"),
-            )? {
-                Message::SessionInit(init) => break init,
-                msg => {
-                    debug!(%local_addr, %remote_addr, "Unexpected message while waiting for SESS_INIT: {msg:?}");
+        let deadline = Instant::now() + self.context.contact_timeout_duration();
+        let peer_init = 'peer_init: {
+            for _ in 0..MAX_UNEXPECTED_MESSAGES {
+                match next_with_deadline(&mut transport, deadline, &self.context.task_cancel_token)
+                    .await
+                    .inspect_err(|e| {
+                        debug!(%local_addr, %remote_addr, "Failed to receive SESS_INIT message: {e:?}")
+                    })? {
+                    Message::SessionInit(init) => break 'peer_init init,
+                    msg => {
+                        debug!(%local_addr, %remote_addr, "Unexpected message while waiting for SESS_INIT: {msg:?}");
 
-                    transport
-                        .send(Message::Reject(MessageRejectMessage {
-                            reason_code: MessageRejectionReasonCode::Unexpected,
-                            rejected_message: msg.message_type() as u8,
-                        }))
-                        .await
-                        .inspect_err(
-                            |e| debug!(%local_addr, %remote_addr, "Failed to send message: {e:?}"),
-                        )?;
+                        transport
+                            .send(Message::Reject(MessageRejectMessage {
+                                reason_code: MessageRejectionReasonCode::Unexpected,
+                                rejected_message: msg.message_type() as u8,
+                            }))
+                            .await
+                            .inspect_err(|e| {
+                                debug!(%local_addr, %remote_addr, "Failed to send message: {e:?}")
+                            })?;
+                    }
                 }
-            };
+            }
+            debug!(%local_addr, %remote_addr, "Peer sent {MAX_UNEXPECTED_MESSAGES} messages without a SESS_INIT");
+            return Err(Error::InvalidProtocol);
         };
 
         debug!(%local_addr, %remote_addr, "Received SESS_INIT {peer_init:?}");
