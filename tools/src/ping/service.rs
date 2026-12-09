@@ -18,60 +18,8 @@ use hardy_bpv7::{
 use hardy_cbor::decode::parse_exact;
 use trace_err::*;
 
-use super::{Command, payload};
+use super::{Command, payload, statistics::Statistics};
 use crate::duration::format_duration;
-// Statistics for ping session, following IP ping conventions.
-#[derive(Default, Clone)]
-pub struct Statistics {
-    pub sent: u32,
-    pub received: u32,
-    pub corrupted: u32,
-    pub min_rtt: Option<Duration>,
-    pub max_rtt: Option<Duration>,
-    sum_rtt_us: u128,         // Microseconds for precision
-    sum_rtt_squared_us: u128, // For stddev calculation
-}
-
-impl Statistics {
-    pub fn record_rtt(&mut self, rtt: Duration) {
-        self.received += 1;
-        let rtt_us = rtt.as_micros();
-        self.sum_rtt_us += rtt_us;
-        self.sum_rtt_squared_us += rtt_us * rtt_us;
-        self.min_rtt = Some(self.min_rtt.map_or(rtt, |min| min.min(rtt)));
-        self.max_rtt = Some(self.max_rtt.map_or(rtt, |max| max.max(rtt)));
-    }
-
-    pub fn avg_rtt(&self) -> Option<Duration> {
-        if self.received > 0 {
-            Some(Duration::from_micros(
-                (self.sum_rtt_us / self.received as u128) as u64,
-            ))
-        } else {
-            None
-        }
-    }
-
-    pub fn stddev_rtt(&self) -> Option<Duration> {
-        if self.received > 1 {
-            let n = self.received as u128;
-            let mean = self.sum_rtt_us / n;
-            let variance = (self.sum_rtt_squared_us / n).saturating_sub(mean * mean);
-            let stddev_us = (variance as f64).sqrt() as u64;
-            Some(Duration::from_micros(stddev_us))
-        } else {
-            None
-        }
-    }
-
-    pub fn loss_percent(&self) -> f64 {
-        if self.sent > 0 {
-            ((self.sent - self.received) as f64 / self.sent as f64) * 100.0
-        } else {
-            0.0
-        }
-    }
-}
 
 // Entry for tracking a sent request bundle, keyed by its bundle-id, so that
 // forward-leg ("Ping") status reports can be matched to a sequence number.
@@ -126,6 +74,7 @@ pub struct Service {
     destination: Eid,
     lifetime: Duration,
     quiet: bool,
+    wait_for_delivery_reports: bool,
     semaphore: Option<Arc<tokio::sync::Semaphore>>,
     count: Option<u32>,
     state: Mutex<SharedState>,
@@ -139,6 +88,7 @@ impl Service {
             destination: args.destination.eid().clone(),
             lifetime: args.lifetime(),
             quiet: args.quiet,
+            wait_for_delivery_reports: args.wait_for_delivery_reports,
             count: args.count,
             semaphore: args.count.map(|_| Arc::new(tokio::sync::Semaphore::new(0))),
             state: Mutex::new(SharedState {
@@ -266,6 +216,7 @@ impl Service {
                 format_duration(stddev),
             );
         }
+        println!("{}", stats.reported);
 
         // Last-seen info for lost bundles — those with outbound status reports
         // but no reply.
@@ -406,6 +357,20 @@ impl Service {
         }
     }
 
+    // A ping is answered by its reply, and also by a remote node's report of
+    // its delivery when --wait-for-delivery-reports is set; whichever of the
+    // two arrives last resolves it.
+    fn resolve_if_answered(&self, seqno: u32) {
+        let answered = {
+            let state = self.state.lock().trace_expect("Failed to lock state mutex");
+            state.replied.contains(&seqno)
+                && (!self.wait_for_delivery_reports || state.stats.reported.is_delivered(seqno))
+        };
+        if answered {
+            self.resolve(seqno);
+        }
+    }
+
     fn is_local_report(&self, report_source: &Eid) -> bool {
         report_source
             .to_node_id()
@@ -480,20 +445,20 @@ impl Service {
                     if !self.quiet {
                         println!("Ping {seqno} {}{location}{reason}{after}", verb(kind));
                     }
-                    if let Some(elapsed) = elapsed
-                        && !self.is_local_report(report_source)
-                    {
-                        self.state
-                            .lock()
-                            .trace_expect("Failed to lock state mutex")
-                            .path_hops
-                            .entry(*seqno)
-                            .or_default()
-                            .push(PathHop {
+                    if !self.is_local_report(report_source) {
+                        let mut state =
+                            self.state.lock().trace_expect("Failed to lock state mutex");
+                        state.stats.reported.record(kind, *seqno);
+                        if let Some(elapsed) = elapsed {
+                            state.path_hops.entry(*seqno).or_default().push(PathHop {
                                 node: report_source.clone(),
                                 elapsed,
                                 kind,
                             });
+                        }
+                    }
+                    if matches!(kind, StatusNotify::Delivered) {
+                        self.resolve_if_answered(*seqno);
                     }
                     // A deletion on the outbound leg ends this ping: a hop
                     // dropped it before the echo, so no reply is expected for
@@ -672,14 +637,14 @@ impl hardy_bpa::services::Service for Service {
                 );
             }
             self.print_path(payload.seqno);
+            self.resolve_if_answered(payload.seqno);
         } else {
             eprintln!(
                 "Failed to compute round-trip time for ping {}",
                 payload.seqno
             );
+            self.resolve(payload.seqno);
         }
-
-        self.resolve(payload.seqno);
         Ok(())
     }
 
@@ -697,76 +662,71 @@ impl hardy_bpa::services::Service for Service {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
+    use clap::Parser as _;
     use hardy_bpv7::eid::IpnNodeId;
 
     use super::*;
 
-    // min/max/avg/stddev over a known sample set, recorded out of order to
-    // catch a swapped min/max fold.
-    #[test]
-    fn test_statistics_math() {
-        let mut stats = Statistics::default();
-        stats.record_rtt(Duration::from_millis(4));
-        stats.record_rtt(Duration::from_millis(2));
-        stats.record_rtt(Duration::from_millis(6));
+    fn service(args: &[&str]) -> Service {
+        let command = Command::try_parse_from(
+            ["bp-ping", "--count", "1", "-S", "ipn:1.1"]
+                .iter()
+                .chain(args)
+                .chain(&["ipn:2.7", "127.0.0.1:4556"]),
+        )
+        .unwrap();
+        Service::new(&command)
+    }
 
-        assert_eq!(stats.received, 3);
-        assert_eq!(stats.min_rtt, Some(Duration::from_millis(2)));
-        assert_eq!(stats.max_rtt, Some(Duration::from_millis(6)));
-        assert_eq!(stats.avg_rtt(), Some(Duration::from_millis(4)));
-        // Population stddev of {2ms, 4ms, 6ms} is 1632.99us; the integer
-        // arithmetic truncates to 1632us.
-        assert_eq!(stats.stddev_rtt(), Some(Duration::from_micros(1632)));
+    fn mark_replied(service: &Service, seqno: u32) {
+        service.state.lock().unwrap().replied.insert(seqno);
+    }
+
+    fn mark_delivered(service: &Service, seqno: u32) {
+        service
+            .state
+            .lock()
+            .unwrap()
+            .stats
+            .reported
+            .record(StatusNotify::Delivered, seqno);
+    }
+
+    fn permits(service: &Service) -> usize {
+        service.semaphore.as_ref().unwrap().available_permits()
     }
 
     #[test]
-    fn test_statistics_identical_samples() {
-        let mut stats = Statistics::default();
-        for _ in 0..3 {
-            stats.record_rtt(Duration::from_millis(5));
-        }
-
-        assert_eq!(stats.min_rtt, Some(Duration::from_millis(5)));
-        assert_eq!(stats.max_rtt, Some(Duration::from_millis(5)));
-        assert_eq!(stats.avg_rtt(), Some(Duration::from_millis(5)));
-        assert_eq!(stats.stddev_rtt(), Some(Duration::ZERO));
+    fn reply_alone_resolves_a_ping_by_default() {
+        let service = service(&[]);
+        mark_replied(&service, 0);
+        service.resolve_if_answered(0);
+        assert_eq!(permits(&service), 1);
     }
 
     #[test]
-    fn test_statistics_single_sample() {
-        let mut stats = Statistics::default();
-        stats.record_rtt(Duration::from_millis(2));
-
-        assert_eq!(stats.avg_rtt(), Some(Duration::from_millis(2)));
-        assert_eq!(stats.stddev_rtt(), None);
+    fn reply_alone_leaves_a_ping_unresolved_when_waiting_for_delivery_reports() {
+        let service = service(&["--wait-for-delivery-reports"]);
+        mark_replied(&service, 0);
+        service.resolve_if_answered(0);
+        assert_eq!(permits(&service), 0);
     }
 
     #[test]
-    fn test_statistics_empty() {
-        let stats = Statistics::default();
-
-        assert_eq!(stats.avg_rtt(), None);
-        assert_eq!(stats.stddev_rtt(), None);
-        assert_eq!(stats.min_rtt, None);
-        assert_eq!(stats.max_rtt, None);
-        assert_eq!(stats.loss_percent(), 0.0);
+    fn delivery_report_alone_leaves_a_ping_unresolved() {
+        let service = service(&["--wait-for-delivery-reports"]);
+        mark_delivered(&service, 0);
+        service.resolve_if_answered(0);
+        assert_eq!(permits(&service), 0);
     }
 
     #[test]
-    fn test_loss_percent() {
-        let mut stats = Statistics {
-            sent: 4,
-            ..Default::default()
-        };
-        for _ in 0..3 {
-            stats.record_rtt(Duration::from_millis(1));
-        }
-        assert_eq!(stats.loss_percent(), 25.0);
-
-        stats.record_rtt(Duration::from_millis(1));
-        assert_eq!(stats.loss_percent(), 0.0);
+    fn reply_and_delivery_report_resolve_a_ping_when_waiting_for_delivery_reports() {
+        let service = service(&["--wait-for-delivery-reports"]);
+        mark_replied(&service, 0);
+        mark_delivered(&service, 0);
+        service.resolve_if_answered(0);
+        assert_eq!(permits(&service), 1);
     }
 
     // Text always parses to the 3-element `Eid::Ipn` form; the legacy
