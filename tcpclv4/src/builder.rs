@@ -219,31 +219,21 @@ impl Tcpclv4Builder {
 mod tests {
     use super::*;
 
-    // Every default matches its defining const, no listener exists
-    // until one is added, and a plaintext build cannot fail.
+    // The values are spelled out rather than compared to the consts that
+    // set them: comparing a field to its own initialiser passes whatever
+    // the initialiser becomes. They are the defaults the setters document.
     #[test]
     fn defaults_are_applied() {
         let builder = Tcpclv4::builder();
         assert!(builder.listeners.is_empty());
-        assert_eq!(builder.segment_mru, Tcpclv4Builder::DEFAULT_SEGMENT_MRU);
-        assert_eq!(builder.transfer_mru, Tcpclv4Builder::DEFAULT_TRANSFER_MRU);
-        assert_eq!(
-            builder.max_idle_sessions,
-            Tcpclv4Builder::DEFAULT_MAX_IDLE_SESSIONS
-        );
-        assert_eq!(builder.max_sessions, Tcpclv4Builder::DEFAULT_MAX_SESSIONS);
-        assert_eq!(
-            builder.connection_rate_limit,
-            Tcpclv4Builder::DEFAULT_CONNECTION_RATE_LIMIT
-        );
-        assert_eq!(
-            builder.contact_timeout,
-            Tcpclv4Builder::DEFAULT_CONTACT_TIMEOUT
-        );
-        assert_eq!(
-            builder.keepalive_interval,
-            Tcpclv4Builder::DEFAULT_KEEPALIVE_INTERVAL
-        );
+        assert_eq!(builder.segment_mru.get(), 16384);
+        assert_eq!(builder.transfer_mru.get(), 0x4000_0000);
+        assert_eq!(builder.max_idle_sessions, 6);
+        assert_eq!(builder.max_sessions.get(), 256);
+        assert_eq!(builder.max_outstanding_transfers.get(), 16);
+        assert_eq!(builder.connection_rate_limit.get(), 64);
+        assert_eq!(builder.contact_timeout.get(), 15);
+        assert_eq!(builder.keepalive_interval.get(), 60);
 
         builder
             .build()
