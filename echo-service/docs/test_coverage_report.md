@@ -31,7 +31,7 @@ This crate implements a simple echo service that reflects a request's payload in
 | `no_response_to_a_request_from_the_registered_echo_service_name` | A request from the registered dtn service on another node gets no response |
 | `the_response_has_its_own_creation_timestamp` | The response's creation timestamp is not the request's |
 
-### Unit Tests (`src/lib.rs`)
+### Unit Tests (`src/response.rs`)
 
 3 tests of the private flag derivation.
 

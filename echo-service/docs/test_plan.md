@@ -44,9 +44,9 @@ The service is registered with a `ServiceSink` that records every bundle it send
 | **Registered echo source, dtn** | `no_response_to_a_request_from_the_registered_echo_service_name` | A request from `dtn://other/echo` to a service registered on `dtn://node/echo` | No response is sent. |
 | **Own creation timestamp** | `the_response_has_its_own_creation_timestamp` | A request with a clocked creation timestamp | The response's creation timestamp differs from the request's. |
 
-### Unit Tests (`src/lib.rs`)
+### Unit Tests (`src/response.rs`)
 
-The flag derivation is private, so its tests are inline.
+The flag derivation is private to the `response` module, so its tests are inline.
 
 | Test Scenario | Test Function | Expected Output |
 | ----- | ----- | ----- |

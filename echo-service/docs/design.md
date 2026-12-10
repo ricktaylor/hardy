@@ -24,7 +24,7 @@ dst: ipn:1.7        (buffer)                   (fresh                      dst: 
 payload: [...]                                  bundle)                    payload: [...]
 ```
 
-Only the payload is reflected. The response is a bundle the node sources: it has its own creation timestamp, and its primary block fields and control flags are set from the request field by field rather than copied.
+The rules that derive the response from the request live in the crate's `response` module, apart from the sink plumbing in the service itself; the module's `build` function returns the response bytes or the reason there are none. Only the payload is reflected. The response is a bundle the node sources: it has its own creation timestamp, and its primary block fields and control flags are set from the request field by field rather than copied.
 
 ## Key Design Decisions
 
@@ -66,7 +66,7 @@ Section 5.1 and Section 5.3 of the draft ask that the size of the requests an ec
 
 ### Permanent and transient failures
 
-A request that does not parse, that comes from the null endpoint, that is an administrative record, that has no payload block, whose payload block is under a Block Confidentiality Block, or whose source is an echo service endpoint gets no response, and `on_deliver` returns success so that the BPA does not retry a delivery that cannot succeed. Only a failed submission of the response is returned as an error, since the BPA can retry it.
+A request gets no response for the reasons `response::Error` names: it does not parse, it comes from the null endpoint, it is an administrative record, it comes from an echo service endpoint, it has no payload block, or its payload block is under a Block Confidentiality Block. In each case `on_deliver` returns success so that the BPA does not retry a delivery that cannot succeed. Only a failed submission of the response is returned as an error, since the BPA can retry it.
 
 ## Integration
 
