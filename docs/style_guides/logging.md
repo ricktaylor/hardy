@@ -92,7 +92,7 @@ Project rule, after the OWASP entry for input validation failures. A refused tra
 
 ### L12 MUST log a fatal error once, through `error!` in `main`, with its context, and exit by returning from `main`
 
-Project rule. The site that fails adds its context to the error (`anyhow::Context::context`) and returns it; `main` logs it once with `error = %format_args!("{e:#}")`, drops the `hardy-otel` guard so the event is exported, and returns `ExitCode::FAILURE`. An error returned from `main` and printed by the runtime has no timestamp and bypasses the subscriber; `std::process::exit` at the failing site skips the guard's flush. A configuration that fails to load is the one fatal error that comes before the subscriber, whose level the configuration sets: `main` writes it to standard error once, with `eprintln!("{e:#}")`, and returns `ExitCode::FAILURE`.
+Project rule. The site that fails adds its context to the error (`anyhow::Context::context`) and returns it; `main` logs it once with its causes (L18), drops the `hardy-otel` guard so the event is exported, and returns `ExitCode::FAILURE`. An error returned from `main` and printed by the runtime has no timestamp and bypasses the subscriber; `std::process::exit` at the failing site skips the guard's flush. A configuration that fails to load is the one fatal error that comes before the subscriber, whose level the configuration sets: `main` writes it to standard error once, with `eprintln!("{e:#}")`, and returns `ExitCode::FAILURE`.
 
 **Don't.** `Error: No DTN node ID configured`, printed when a built-in service named `echo` needs a `dtn` node ID, without naming the service or the missing scheme.
 
@@ -121,15 +121,19 @@ Project rule. One name per concept, with one format per name, lets an operator f
 | `peer.host` | a configured peer as written, before name resolution (`relay.example:4556`) | `%` |
 | `local.addr` | the local socket or listener address | `%` |
 | `cla` | the CLA instance name from the configuration | `%` |
+| `agent` | the routing agent's name, which its routes carry as `route.source` | `%` |
+| `policy` | the flow control policy name from the configuration | `%` |
 | `service` | the service EID | `%` |
 | `route` | the route pattern that matched | `%` |
 | `filter` | the label of the filter that acted | `%` |
 | `reason` | the RFC 9171 status report reason code | `?` (`ReasonCode` has no `Display`, and its `Debug` names the code) |
-| `error` | the error's message | `%`, or `%format_args!("{e:#}")` for `anyhow::Error` (L18) |
+| `error` | the error's message, then its causes (L18) | `%format_args!("{e:#}")` for `anyhow::Error`, `%` with the chain formatter otherwise |
 | `path` | a file or directory path | `%` with `.display()` |
 | `line`, `column` | a position in `path`, from 1 | the integer |
+| `mode` | the Unix permission bits of `path`, in octal (`0640`) | `%format_args!("{mode:04o}")` |
+| `version` | the running software's version | `%` |
 
-A field that belongs to one concept takes that concept's prefix, and needs no row: `bundle.*`, `bundles.*` (counts), `peer.*`, `local.*`, `route.*` (`route.action`, `route.priority`, `route.source`), `storage.*`, `transfer.*`, and `grpc.*` for the gRPC transport (`grpc.addr`, `grpc.service`). A field of one convergence layer protocol takes the protocol's name: `tcpcl.reason` for a TCPCLv4 reason code, `tcpcl.keepalive`. A new prefix, or a name with no prefix, is added to this table in the same change. `reason` is the RFC 9171 code only, and `service` the service EID only.
+A field that belongs to one concept takes that concept's prefix, and needs no row: `bundle.*`, `bundles.*` (counts), `peer.*`, `local.*`, `route.*` (`route.action`, `route.priority`, `route.source`), `routes.*` (counts, as `routes.added`), `storage.*`, `transfer.*`, `cla.*` (`cla.type`), `service.*` (`service.id`, the service number), `filter.*` (`filter.hook`), `bpsec.*` (`bpsec.source`, the security source), `tls.*` (`tls.ca_certs`), and `grpc.*` for the gRPC transport (`grpc.addr`, `grpc.service`). A field of one convergence layer protocol takes the protocol's name: `tcpcl.reason` for a TCPCLv4 reason code, `tcpcl.keepalive`, `tcpcl.version` for the version in a contact header, which `version` is not. A new prefix, or a name with no prefix, is added to this table in the same change. `reason` is the RFC 9171 code only, and `service` the service EID only.
 
 A CLA crate that holds a `SocketAddr` records `peer.addr = %ClaAddress::Tcp(addr)`, so the field has one format on every node. The `remote_addr` and `local_addr` fields in `hardy-tcpclv4` become `peer.addr` and `local.addr` when their file is next changed.
 
@@ -157,7 +161,7 @@ The `tracing` docs: `%` records through `fmt::Display`, `?` through `fmt::Debug`
 
 ### L18 MUST record an error as `error = %e`, with its causes when `Display` omits them
 
-Project rule. `Debug` of a nested error prints every wrapped type's layout on one line, which no operator can read. An `anyhow::Error` displays only its outermost context with `{}` and its whole chain with `{:#}`, so it is recorded as `error = %format_args!("{e:#}")`. A `thiserror` error whose message does not include its source also records the source, as `source = %src`.
+Project rule. `Debug` of a nested error prints every wrapped type's layout on one line, which no operator can read. An error that follows C76 displays only its own message, so its causes are recorded with it, joined by `: `. An `anyhow::Error` does this with `{:#}`, so it is recorded as `error = %format_args!("{e:#}")`; any other error is recorded through a formatter that walks `source()` the same way. Until every error type in a chain follows C76, the formatter skips a cause whose message its parent already contains, so that no cause prints twice.
 
 **Don't.** `error!("gRPC connection failed: {e:?}")`, which printed `hyper::Error(Body, Error { kind: Io(Custom { kind: BrokenPipe, … }) })`.
 
