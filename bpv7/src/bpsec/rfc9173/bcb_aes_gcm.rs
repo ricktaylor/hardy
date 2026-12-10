@@ -3,7 +3,13 @@ use core::ops::Range;
 
 use aes_gcm::{
     KeyInit,
-    aes::cipher::consts::{U8, U9, U10, U11, U12, U13, U14, U15, U16},
+    aes::{
+        Aes128, Aes256,
+        cipher::{
+            KeySizeUser,
+            consts::{U8, U9, U10, U11, U12, U13, U14, U15, U16},
+        },
+    },
 };
 use hardy_cbor::{
     decode::FromCbor,
@@ -13,8 +19,12 @@ use hardy_cbor::{
 use super::{ScopeFlags, canonical_primary, iv::Iv, key_wrap::KeyWrap, rand_array, rand_bytes};
 use crate::{
     HashMap,
-    bpsec::{Context, Error, bcb, key, parse},
-    eid,
+    bpsec::{
+        Context, Error, bcb,
+        key::{self, KeySource},
+        parse,
+    },
+    eid::{self, Eid},
 };
 /// The RFC 9173 §4.3.2 variant parameter. A foreign wire value is a
 /// legitimate RFC 9172 pass-through state, carried as `Unrecognised`;
@@ -374,65 +384,86 @@ impl Operation {
 
         let aad = build_data(&self.parameters.flags, &args)?;
 
-        if let Some(wrapped_cek) = &self.parameters.key {
-            // Key wrapping mode - need a KEK to unwrap
-            let jwk = key_source
-                .key(
-                    args.bpsec_source,
-                    &[key::Operation::UnwrapKey, key::Operation::Decrypt],
-                )
-                .ok_or(Error::NoKey)?;
-
-            let key::Type::OctetSequence { key: kek } = &jwk.key_type else {
-                return Err(Error::DecryptionFailed);
-            };
-
-            let cek = jwk
-                .key_algorithm
-                .and_then(KeyWrap::from_bare_alg)
-                .ok_or(Error::DecryptionFailed)?
-                .unwrap_key(kek.expose_secret(), wrapped_cek)
-                .map_err(|_| Error::DecryptionFailed)?;
-
-            self.decrypt_middle(jwk.enc_algorithm, cek.as_ref(), &aad, data.as_ref())
-        } else {
-            // Direct mode - need a decryption key
-            let jwk = key_source
-                .key(args.bpsec_source, &[key::Operation::Decrypt])
-                .ok_or(Error::NoKey)?;
-
-            if let Some(key_algorithm) = jwk.key_algorithm
-                && !matches!(key_algorithm, key::KeyAlgorithm::Direct)
-            {
-                return Err(Error::DecryptionFailed);
+        // The content-encryption key: in key-wrap mode the key unwraps the
+        // wrapped key parameter, in direct mode it is the key itself.
+        match (
+            &self.parameters.key,
+            self.decryption_key(key_source, args.bpsec_source)?,
+        ) {
+            (Some(wrapped_cek), (kek, Some(key_wrap))) => {
+                let cek = key_wrap
+                    .unwrap_key(kek, wrapped_cek)
+                    .map_err(|_| Error::DecryptionFailed)?;
+                self.decrypt_middle(&cek, &aad, data.as_ref())
             }
-
-            let key::Type::OctetSequence { key: cek } = &jwk.key_type else {
-                return Err(Error::DecryptionFailed);
-            };
-
-            self.decrypt_middle(jwk.enc_algorithm, cek.expose_secret(), &aad, data.as_ref())
+            (None, (cek, None)) => self.decrypt_middle(cek, &aad, data.as_ref()),
+            // Dead in practice: `decryption_key` returns a key wrap exactly
+            // when the operation carries a wrapped key.
+            (Some(_), (_, None)) | (None, (_, Some(_))) => Err(Error::DecryptionFailed),
         }
+    }
+
+    /// The key decryption needs, as the security source keyed the operation,
+    /// once it fits the operation: in key-wrap mode a key-encryption key and
+    /// the AES key wrap it unwraps the wrapped key parameter with, in direct
+    /// mode the content-encryption key.
+    ///
+    /// A key held for the source that does not fit is [`Error::NoKey`], as
+    /// if it were not held: its algorithm disagrees with the variant or the
+    /// mode, it is not an octet sequence, or its length is not the one its
+    /// algorithm takes.
+    fn decryption_key<'k, K>(
+        &self,
+        key_source: &'k K,
+        source: &Eid,
+    ) -> Result<(&'k [u8], Option<KeyWrap>), Error>
+    where
+        K: KeySource + ?Sized,
+    {
+        let operations: &[key::Operation] = if self.parameters.key.is_some() {
+            &[key::Operation::UnwrapKey, key::Operation::Decrypt]
+        } else {
+            &[key::Operation::Decrypt]
+        };
+        let jwk = key_source.key(source, operations).ok_or(Error::NoKey)?;
+        let cek_size = match (self.parameters.variant, jwk.enc_algorithm) {
+            (AesVariant::A128GCM, Some(key::EncAlgorithm::A128GCM)) => Aes128::key_size(),
+            (AesVariant::A256GCM, Some(key::EncAlgorithm::A256GCM) | None) => Aes256::key_size(),
+            // A foreign wire variant is a legitimate RFC 9172 pass-through
+            // state; this node just cannot decrypt it.
+            (AesVariant::Unrecognised(_), _) => return Err(Error::UnsupportedOperation),
+            _ => return Err(Error::NoKey),
+        };
+        let key::Type::OctetSequence { key } = &jwk.key_type else {
+            return Err(Error::NoKey);
+        };
+        let (key_wrap, key_size) = match (&self.parameters.key, jwk.key_algorithm) {
+            (Some(_), key_algorithm) => {
+                let key_wrap = key_algorithm
+                    .and_then(KeyWrap::from_bare_alg)
+                    .ok_or(Error::NoKey)?;
+                (Some(key_wrap), key_wrap.key_size())
+            }
+            (None, None | Some(key::KeyAlgorithm::Direct)) => (None, cek_size),
+            (None, Some(_)) => return Err(Error::NoKey),
+        };
+        let key = key.expose_secret();
+        if key.len() != key_size {
+            return Err(Error::NoKey);
+        }
+        Ok((key, key_wrap))
     }
 
     fn decrypt_middle(
         &self,
-        enc_algorithm: Option<key::EncAlgorithm>,
         cek: &[u8],
         aad: &[u8],
         data: &[u8],
     ) -> Result<zeroize::Zeroizing<Box<[u8]>>, Error> {
-        match (self.parameters.variant, enc_algorithm) {
-            (AesVariant::A128GCM, Some(key::EncAlgorithm::A128GCM)) => {
-                self.decrypt_gcm::<aes_gcm::aes::Aes128>(cek, aad, data)
-            }
-            (AesVariant::A256GCM, Some(key::EncAlgorithm::A256GCM) | None) => {
-                self.decrypt_gcm::<aes_gcm::aes::Aes256>(cek, aad, data)
-            }
-            // A foreign wire variant is a legitimate RFC 9172 pass-through
-            // state; this node just cannot decrypt it.
-            (AesVariant::Unrecognised(_), _) => Err(Error::UnsupportedOperation),
-            _ => Err(Error::DecryptionFailed),
+        match self.parameters.variant {
+            AesVariant::A128GCM => self.decrypt_gcm::<Aes128>(cek, aad, data),
+            AesVariant::A256GCM => self.decrypt_gcm::<Aes256>(cek, aad, data),
+            AesVariant::Unrecognised(_) => Err(Error::UnsupportedOperation),
         }
     }
 
@@ -544,6 +575,7 @@ mod tests {
     use super::*;
     use crate::HashMap;
     use crate::bpsec::Error;
+    use crate::bpsec::key::{EncAlgorithm, Key, KeyAlgorithm, KeySet, Type};
     use crate::bpsec::rfc9173::ScopeFlags;
 
     // RFC 9173 §4.3.1: decrypt must accept any IV of 8-16 bytes, not only 12.
@@ -587,6 +619,37 @@ mod tests {
         roundtrip!(aes_gcm::aes::cipher::consts::U14, 14);
         roundtrip!(aes_gcm::aes::cipher::consts::U15, 15);
         roundtrip!(aes_gcm::aes::cipher::consts::U16, 16);
+    }
+
+    // A variant this node does not implement makes the operation one it
+    // cannot process, even where the key source holds a key for its source,
+    // before a wrapped key is unwrapped.
+    #[test]
+    fn an_unrecognised_variant_is_unsupported_with_a_key_held() {
+        let operation = Operation {
+            parameters: Arc::new(Parameters {
+                iv: Iv::from_bytes(&rand_bytes::<12>().unwrap()).unwrap(),
+                variant: AesVariant::Unrecognised(99),
+                key: Some(rand_bytes::<24>().unwrap()),
+                flags: ScopeFlags::default(),
+            }),
+            results: Results(None),
+        };
+        let keys = KeySet::new(alloc::vec![Key {
+            key_type: Type::octet_sequence(rand_bytes::<16>().unwrap()),
+            key_algorithm: Some(KeyAlgorithm::A128KW),
+            enc_algorithm: Some(EncAlgorithm::A128GCM),
+            operations: Some(
+                [key::Operation::UnwrapKey, key::Operation::Decrypt]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..Key::default()
+        }]);
+        assert!(matches!(
+            operation.decryption_key(&keys, &"ipn:2.1".parse().unwrap()),
+            Err(Error::UnsupportedOperation)
+        ));
     }
 
     // RFC 9173 §4.3.1: an IV outside the 8-16 byte range is rejected at

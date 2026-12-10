@@ -6,12 +6,17 @@ use hardy_cbor::{
     encode::{Array, Encoder, ToCbor, emit},
 };
 use hmac::{KeyInit, Mac};
+use zeroize::Zeroizing;
 
 use super::{ScopeFlags, canonical_primary, key_wrap::KeyWrap, mac_tag::MacTag, rand_bytes};
 use crate::{
     HashMap, block,
-    bpsec::{Context, Error, bib, key, parse},
-    eid,
+    bpsec::{
+        Context, Error, bib,
+        key::{self, KeySource},
+        parse,
+    },
+    eid::{self, Eid},
 };
 
 /// The RFC 9173 §3.3.1 variant parameter. A foreign wire value is a
@@ -521,61 +526,73 @@ impl Operation {
     where
         K: key::KeySource + ?Sized,
     {
-        let cek = self.resolve_cek_owned(key_source, args.bpsec_source)?;
+        // The MAC key, owned and wiped since a streaming verifier outlives
+        // the key source's borrow: the unwrapped CEK in key-wrap mode, else a
+        // copy of the key source's key, which the resident path pays too.
+        let (key, key_wrap) = self.verification_key(key_source, args.bpsec_source)?;
+        let cek = match (&self.parameters.key, key_wrap) {
+            (Some(wrapped_cek), Some(key_wrap)) => key_wrap
+                .unwrap_key(key, wrapped_cek)
+                .map_err(|_| Error::IntegrityCheckFailed)?,
+            (None, None) => Zeroizing::from(Box::from(key)),
+            // Dead in practice: `verification_key` returns a key wrap exactly
+            // when the operation carries a wrapped key.
+            (Some(_), None) | (None, Some(_)) => return Err(Error::IntegrityCheckFailed),
+        };
         let mut mac = MacInner::new(self.parameters.variant, &cek)?;
         ippt_prefix(&mut mac, &self.parameters.flags, args)?;
         Ok(mac)
     }
 
-    // The single verification-key resolver, shared by `verify` and
-    // `begin_verify`: the unwrapped CEK in key-wrap mode, a copy of the
-    // KeySource's key in direct mode — owned, because a streaming verifier
-    // outlives the KeySource borrow (the resident path pays one small key
-    // copy for the shared code path).
-    fn resolve_cek_owned<K>(
+    /// The key verification needs, as the security source keyed the
+    /// operation, once it fits the operation: in key-wrap mode a
+    /// key-encryption key and the AES key wrap it unwraps the wrapped key
+    /// parameter with, in direct mode the MAC key.
+    ///
+    /// A key held for the source that does not fit is [`Error::NoKey`], as
+    /// if it were not held: its algorithm disagrees with the variant or the
+    /// mode, it is not an octet sequence, or a key-encryption key's length
+    /// is not the one its key wrap takes.
+    fn verification_key<'k, K>(
         &self,
-        key_source: &K,
-        bpsec_source: &eid::Eid,
-    ) -> Result<zeroize::Zeroizing<Box<[u8]>>, Error>
+        key_source: &'k K,
+        source: &Eid,
+    ) -> Result<(&'k [u8], Option<KeyWrap>), Error>
     where
-        K: key::KeySource + ?Sized,
+        K: KeySource + ?Sized,
     {
-        if let Some(wrapped_cek) = &self.parameters.key {
-            let jwk = key_source
-                .key(
-                    bpsec_source,
-                    &[key::Operation::UnwrapKey, key::Operation::Verify],
-                )
-                .ok_or(Error::NoKey)?;
-
-            if Some(self.parameters.variant) != as_variant(jwk.key_algorithm) {
-                return Err(Error::IntegrityCheckFailed);
-            }
-
-            let key::Type::OctetSequence { key } = &jwk.key_type else {
-                return Err(Error::IntegrityCheckFailed);
-            };
-
-            jwk.key_algorithm
-                .and_then(KeyWrap::from_alg)
-                .ok_or(Error::IntegrityCheckFailed)?
-                .unwrap_key(key.expose_secret(), wrapped_cek)
-                .map_err(|_| Error::IntegrityCheckFailed)
+        let operations: &[key::Operation] = if self.parameters.key.is_some() {
+            &[key::Operation::UnwrapKey, key::Operation::Verify]
         } else {
-            let jwk = key_source
-                .key(bpsec_source, &[key::Operation::Verify])
-                .ok_or(Error::NoKey)?;
-
-            if Some(self.parameters.variant) != as_variant(jwk.key_algorithm) {
-                return Err(Error::IntegrityCheckFailed);
-            }
-
-            let key::Type::OctetSequence { key } = &jwk.key_type else {
-                return Err(Error::IntegrityCheckFailed);
-            };
-
-            Ok(zeroize::Zeroizing::from(Box::from(key.expose_secret())))
+            &[key::Operation::Verify]
+        };
+        let jwk = key_source.key(source, operations).ok_or(Error::NoKey)?;
+        // A foreign wire variant is a legitimate RFC 9172 pass-through
+        // state; this node just cannot verify it.
+        if self.is_unsupported() {
+            return Err(Error::UnsupportedOperation);
         }
+        if Some(self.parameters.variant) != as_variant(jwk.key_algorithm) {
+            return Err(Error::NoKey);
+        }
+        let key::Type::OctetSequence { key } = &jwk.key_type else {
+            return Err(Error::NoKey);
+        };
+        let key = key.expose_secret();
+        let key_wrap = match &self.parameters.key {
+            Some(_) => {
+                let key_wrap = jwk
+                    .key_algorithm
+                    .and_then(KeyWrap::from_alg)
+                    .ok_or(Error::NoKey)?;
+                if key.len() != key_wrap.key_size() {
+                    return Err(Error::NoKey);
+                }
+                Some(key_wrap)
+            }
+            None => None,
+        };
+        Ok((key, key_wrap))
     }
 
     pub fn emit_context(&self, encoder: &mut Encoder, source: &eid::Eid) {
@@ -612,4 +629,35 @@ pub fn parse(
             })
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use super::*;
+    use crate::bpsec::key::{Key, KeyAlgorithm, KeySet, Type};
+
+    // A variant this node does not implement makes the operation one it
+    // cannot process, even where the key source holds a key for its source.
+    #[test]
+    fn an_unrecognised_variant_is_unsupported_with_a_key_held() {
+        let operation = Operation {
+            parameters: Arc::new(Parameters {
+                variant: ShaVariant::Unrecognised(99),
+                ..Parameters::default()
+            }),
+            results: Results(MacTag::from_bytes(rand_bytes::<32>().unwrap())),
+        };
+        let keys = KeySet::new(vec![Key {
+            key_type: Type::octet_sequence(rand_bytes::<32>().unwrap()),
+            key_algorithm: Some(KeyAlgorithm::HS256),
+            operations: Some([key::Operation::Verify].into_iter().collect()),
+            ..Key::default()
+        }]);
+        assert!(matches!(
+            operation.verification_key(&keys, &"ipn:2.1".parse().unwrap()),
+            Err(Error::UnsupportedOperation)
+        ));
+    }
 }

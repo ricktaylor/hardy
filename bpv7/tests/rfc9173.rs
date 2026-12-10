@@ -8,6 +8,7 @@ use hardy_bpv7::{
     creation_timestamp::CreationTimestamp,
     editor::{self, Chunk, Editor},
     parse,
+    reader::PlainReader,
 };
 use std::collections::HashMap;
 
@@ -1932,4 +1933,234 @@ fn encrypting_under_a_bib_that_covers_the_primary_is_refused() {
         result,
         Err((_, encryptor::Error::BibCoversPrimary(n))) if n == bib
     ));
+}
+
+// Signs a bundle's payload under `signing_key`, then verifies its BIB with
+// `key`.
+fn verify_payload_bib(signing_key: &key::Key, key: key::Key) -> Result<(), bpsec::Error> {
+    let (_, bundle_bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+        .with_payload(b"key acceptance".as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+    let signed = signer::Signer::new(&raw_of(&bundle_bytes), &bundle_bytes)
+        .sign_block(
+            1,
+            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            "ipn:2.1".parse().unwrap(),
+            signing_key,
+        )
+        .map_err(|(_, e)| e)
+        .expect("the payload signs")
+        .rebuild()
+        .expect("the signed bundle rebuilds");
+    let parsed = parse::parse(::bytes::Bytes::copy_from_slice(&signed)).expect("parse");
+    let (&bib_number, opset) = parsed.bibs.iter().next().expect("one BIB");
+    let reader = PlainReader {
+        blocks: &parsed.bundle.blocks,
+        source_data: &parsed.data,
+    };
+    opset.operations()[&1].verify(
+        &key::KeySet::new(vec![key]),
+        bib::OperationArgs {
+            bpsec_source: opset.source(),
+            target: 1,
+            source: bib_number,
+            blocks: &reader,
+        },
+    )
+}
+
+// Encrypts a bundle's payload under `encrypting_key`, then decrypts it with
+// `key`.
+fn decrypt_payload_bcb(encrypting_key: &key::Key, key: key::Key) -> Result<(), bpsec::Error> {
+    let (_, bundle_bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+        .with_payload(b"key acceptance".as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+    let flags = ScopeFlags {
+        include_security_header: false,
+        ..ScopeFlags::default()
+    };
+    let encrypted = encryptor::Encryptor::new(&raw_of(&bundle_bytes), &bundle_bytes)
+        .encrypt_block(
+            1,
+            encryptor::Context::AES_GCM(flags),
+            "ipn:2.1".parse().unwrap(),
+            encrypting_key,
+        )
+        .map_err(|(_, e)| e)
+        .expect("the payload encrypts")
+        .rebuild()
+        .expect("the encrypted bundle rebuilds");
+    let parsed = parse::parse(::bytes::Bytes::copy_from_slice(&encrypted)).expect("parse");
+    let (&bcb_number, opset) = parsed.bcbs.iter().next().expect("one BCB");
+    let reader = PlainReader {
+        blocks: &parsed.bundle.blocks,
+        source_data: &parsed.data,
+    };
+    opset.operations()[&1]
+        .decrypt(
+            &key::KeySet::new(vec![key]),
+            bcb::OperationArgs {
+                bpsec_source: opset.source(),
+                target: 1,
+                source: bcb_number,
+                blocks: &reader,
+            },
+        )
+        .map(|_| ())
+}
+
+// A key held for the BIB's source that does not fit its operation is no
+// key: verification reports `NoKey`, as it does when none is held, never a
+// failed integrity check.
+#[test]
+fn a_bib_key_that_does_not_fit_the_operation_is_no_key() {
+    let hs256 = hs256_key();
+    let kek: key::Key = serde_json::from_value(serde_json::json!({
+        "kty": "oct",
+        "alg": "HS256+A128KW",
+        "key_ops": ["sign", "wrapKey"],
+        "k": rand_k(16)
+    }))
+    .unwrap();
+    for (case, signing_key, key) in [
+        (
+            "an HS512 key against an HMAC 256/256 operation",
+            &hs256,
+            serde_json::json!({
+                "kty": "oct",
+                "alg": "HS512",
+                "key_ops": ["verify"],
+                "k": rand_k(32)
+            }),
+        ),
+        (
+            "an elliptic-curve key",
+            &hs256,
+            serde_json::json!({ "kty": "EC", "alg": "HS256", "key_ops": ["verify"] }),
+        ),
+        (
+            "a 24-byte key-encryption key for A128KW",
+            &kek,
+            serde_json::json!({
+                "kty": "oct",
+                "alg": "HS256+A128KW",
+                "key_ops": ["verify", "unwrapKey"],
+                "k": rand_k(24)
+            }),
+        ),
+        (
+            "a key with no key wrap against a wrapped key",
+            &kek,
+            serde_json::json!({
+                "kty": "oct",
+                "alg": "HS256",
+                "key_ops": ["verify", "unwrapKey"],
+                "k": rand_k(16)
+            }),
+        ),
+    ] {
+        let verified = verify_payload_bib(signing_key, serde_json::from_value(key).unwrap());
+        assert!(
+            matches!(verified, Err(bpsec::Error::NoKey)),
+            "{case}: {verified:?}"
+        );
+    }
+}
+
+// A key held for the BCB's source that does not fit its operation is no
+// key: decryption reports `NoKey`, as it does when none is held, never a
+// failed decryption.
+#[test]
+fn a_bcb_key_that_does_not_fit_the_operation_is_no_key() {
+    let wrapping: key::Key = serde_json::from_value(serde_json::json!({
+        "kty": "oct",
+        "alg": "A128KW",
+        "enc": "A128GCM",
+        "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
+        "k": rand_k(16)
+    }))
+    .unwrap();
+    let direct: key::Key = serde_json::from_value(serde_json::json!({
+        "kty": "oct",
+        "alg": "dir",
+        "enc": "A256GCM",
+        "key_ops": ["encrypt", "decrypt"],
+        "k": rand_k(32)
+    }))
+    .unwrap();
+    for (case, encrypting_key, key) in [
+        (
+            "an A256GCM key against an A128GCM operation",
+            &wrapping,
+            serde_json::json!({
+                "kty": "oct",
+                "alg": "A128KW",
+                "enc": "A256GCM",
+                "key_ops": ["decrypt", "unwrapKey"],
+                "k": rand_k(16)
+            }),
+        ),
+        (
+            "an elliptic-curve key",
+            &wrapping,
+            serde_json::json!({
+                "kty": "EC",
+                "alg": "A128KW",
+                "enc": "A128GCM",
+                "key_ops": ["decrypt", "unwrapKey"]
+            }),
+        ),
+        (
+            "a 24-byte key-encryption key for A128KW",
+            &wrapping,
+            serde_json::json!({
+                "kty": "oct",
+                "alg": "A128KW",
+                "enc": "A128GCM",
+                "key_ops": ["decrypt", "unwrapKey"],
+                "k": rand_k(24)
+            }),
+        ),
+        (
+            "a direct key against a wrapped key",
+            &wrapping,
+            serde_json::json!({
+                "kty": "oct",
+                "alg": "dir",
+                "enc": "A128GCM",
+                "key_ops": ["decrypt", "unwrapKey"],
+                "k": rand_k(16)
+            }),
+        ),
+        (
+            "a 16-byte direct key for A256GCM",
+            &direct,
+            serde_json::json!({
+                "kty": "oct",
+                "alg": "dir",
+                "enc": "A256GCM",
+                "key_ops": ["decrypt"],
+                "k": rand_k(16)
+            }),
+        ),
+        (
+            "a key-encryption key against a direct operation",
+            &direct,
+            serde_json::json!({
+                "kty": "oct",
+                "alg": "A256KW",
+                "enc": "A256GCM",
+                "key_ops": ["decrypt"],
+                "k": rand_k(32)
+            }),
+        ),
+    ] {
+        let decrypted = decrypt_payload_bcb(encrypting_key, serde_json::from_value(key).unwrap());
+        assert!(
+            matches!(decrypted, Err(bpsec::Error::NoKey)),
+            "{case}: {decrypted:?}"
+        );
+    }
 }
