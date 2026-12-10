@@ -29,6 +29,10 @@ use hardy_bpv7::{
     status_report::ReasonCode,
 };
 use tracing::{debug, warn};
+
+// RFC 9171 §4.1: the payload block's block number is 1.
+const PAYLOAD_BLOCK_NUMBER: u64 = 1;
+
 /// A BPA service that echoes received bundles back to their source.
 ///
 /// A bundle delivered to the registered endpoint is answered with a fresh
@@ -81,11 +85,13 @@ impl EchoService {
             return Ok(());
         }
 
-        let Some((payload, crc_type)) = bundle.blocks.get(&1).and_then(|block| {
-            block
-                .payload(&data)
-                .map(|payload| (payload, block.crc_type))
-        }) else {
+        let Some((payload, crc_type)) =
+            bundle.blocks.get(&PAYLOAD_BLOCK_NUMBER).and_then(|block| {
+                block
+                    .payload(&data)
+                    .map(|payload| (payload, block.crc_type))
+            })
+        else {
             debug!("Incoming bundle has no payload block");
             return Ok(());
         };
