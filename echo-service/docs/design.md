@@ -50,6 +50,10 @@ Each field follows draft-taylor-dtn-echo-service Section 3.2.2 and Section 3.2.3
 
 A request whose payload block is the target of a Block Confidentiality Block gets no response. RFC 9172 Section 1.4 makes the bundle destination the security acceptor of every security block it receives, so the BCB is for this node to process, and the service has no keys with which to do so. The BPA decrypts the payload for the `Application` trait but hands the `Service` trait the bundle as received, so the service would otherwise reflect the ciphertext in an unprotected payload block, bytes the requester never sent. The alternative of asking the BPA for a decrypted payload is a change to the `Service` contract rather than to this crate.
 
+### Requests from echo service endpoints
+
+A request whose source is an echo service endpoint gets no response (draft Section 3.3.1). Only an echo service sources bundles from an echo service endpoint, and then only responses, so such a request is a response from another echo service, usually caused by a request whose source was forged. Answering it would start an exchange between the two echo services that nothing ends, since each response is a new bundle with its own creation timestamp and lifetime. The service recognises ipn service number 128, the first value of the Standards Action range from which the draft asks IANA to assign the echo service number, and the service of the endpoint it is registered on, since the node's configuration already names that service as echo. It does not recognise an echo service endpoint on any other service number.
+
 ### Payload block CRC type
 
 The response payload block carries the request payload block's CRC type, including no CRC when the request had none; the primary block always carries CRC-32C.
@@ -58,7 +62,7 @@ RFC 9171 Section 4.3.2 leaves the CRC of a canonical block optional, and the dra
 
 ### Permanent and transient failures
 
-A request that does not parse, that comes from the null endpoint, that is an administrative record, that has no payload block, or whose payload block is under a Block Confidentiality Block gets no response, and `on_deliver` returns success so that the BPA does not retry a delivery that cannot succeed. Only a failed submission of the response is returned as an error, since the BPA can retry it.
+A request that does not parse, that comes from the null endpoint, that is an administrative record, that has no payload block, whose payload block is under a Block Confidentiality Block, or whose source is an echo service endpoint gets no response, and `on_deliver` returns success so that the BPA does not retry a delivery that cannot succeed. Only a failed submission of the response is returned as an error, since the BPA can retry it.
 
 ## Integration
 

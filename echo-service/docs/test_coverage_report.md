@@ -9,13 +9,13 @@
 
 ## 1. Functional Coverage Summary
 
-This crate implements a simple echo service that reflects a request's payload in a fresh bundle addressed to the request's source. It has no assigned LLRs. Correctness is verified in isolation by 10 tests through the `Service` trait and the private flag derivation, and end-to-end by interop tests across all 7 DTN implementations.
+This crate implements a simple echo service that reflects a request's payload in a fresh bundle addressed to the request's source. It has no assigned LLRs. Correctness is verified in isolation by 13 tests through the `Service` trait and the private flag derivation, and end-to-end by interop tests across all 7 DTN implementations.
 
 ## 2. Test Inventory
 
 ### Integration Tests (`tests/echo.rs`)
 
-7 tests through `Service::on_deliver`, with a recording `ServiceSink`.
+10 tests through `Service::on_deliver`, with a recording `ServiceSink`.
 
 | Test Function | Scope |
 | :--- | :--- |
@@ -26,6 +26,9 @@ This crate implements a simple echo service that reflects a request's payload in
 | `the_response_payload_block_takes_the_request_payload_crc_type` | Payload block CRC type mirrored for none, CRC-16 X.25, and CRC-32C |
 | `the_response_primary_block_keeps_crc32c` | Primary block CRC-32C whatever the request's blocks carried |
 | `no_response_to_an_encrypted_payload` | A BCB-protected payload gets no response |
+| `no_response_to_a_request_from_the_well_known_echo_service_number` | A request from ipn service 128 gets no response |
+| `no_response_to_a_request_from_the_registered_echo_service_number` | A request from the registered ipn service on another node gets no response |
+| `no_response_to_a_request_from_the_registered_echo_service_name` | A request from the registered dtn service on another node gets no response |
 
 ### Unit Tests (`src/lib.rs`)
 
@@ -49,10 +52,10 @@ Coverage is measured against [`PLAN-ECHO-01`](test_plan.md).
 
 | Scope | Tests | Status |
 | :--- | :--- | :--- |
-| Echo contract through the `Service` trait | 7 | Complete |
+| Echo contract through the `Service` trait | 10 | Complete |
 | Flag derivation | 3 | Complete |
 | End-to-end reflection | 7 (interop) | Verified via `bpa-server` + interop tests |
-| **Total** | **17** | **100%** |
+| **Total** | **20** | **100%** |
 
 ## 4. Line Coverage
 
@@ -71,4 +74,4 @@ lcov --summary lcov.info
 
 ## 6. Conclusion
 
-The echo service is verified in isolation by 7 tests through the `Service` trait, which pin the three requests that get no response, what the response reflects, and the CRC type of each block, and by 3 tests of the flag derivation; and end-to-end by interop tests with all 7 DTN implementations (registered by `bpa-server`). The BPA pipeline test `echo_round_trip` uses an inline echo implementation for self-containment, not this crate.
+The echo service is verified in isolation by 10 tests through the `Service` trait, which pin the requests that get no response, what the response reflects, and the CRC type of each block, and by 3 tests of the flag derivation; and end-to-end by interop tests with all 7 DTN implementations (registered by `bpa-server`). The BPA pipeline test `echo_round_trip` uses an inline echo implementation for self-containment, not this crate.

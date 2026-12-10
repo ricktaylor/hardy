@@ -24,7 +24,7 @@ use hardy_bpv7::{
     builder::Builder,
     bundle::{Flags, Id},
     creation_timestamp::CreationTimestamp,
-    eid::Eid,
+    eid::{Eid, IpnServiceNumber, Service},
     parse::{Parsed, parse},
     status_report::ReasonCode,
 };
@@ -39,8 +39,14 @@ const PAYLOAD_BLOCK_NUMBER: u64 = 1;
 /// bundle that reflects the payload back to its source: the DTN equivalent of
 /// ICMP echo.
 pub struct EchoService {
-    /// Communication channel back to the BPA, set once during registration.
-    sink: Once<Box<dyn hardy_bpa::services::ServiceSink>>,
+    /// Set once, when the BPA registers the service.
+    registration: Once<Registration>,
+}
+
+/// The endpoint the service is registered on, and the sink the BPA handed it.
+struct Registration {
+    endpoint: Eid,
+    sink: Box<dyn hardy_bpa::services::ServiceSink>,
 }
 
 impl Default for EchoService {
@@ -52,17 +58,19 @@ impl Default for EchoService {
 impl EchoService {
     /// Creates a new `EchoService` with no BPA sink attached.
     pub fn new() -> Self {
-        EchoService { sink: Once::new() }
+        EchoService {
+            registration: Once::new(),
+        }
     }
 
     pub async fn unregister(&self) {
-        if let Some(sink) = self.sink.get() {
-            sink.unregister().await;
+        if let Some(registration) = self.registration.get() {
+            registration.sink.unregister().await;
         }
     }
 
     async fn echo(&self, data: hardy_bpa::Bytes) -> Result<(), hardy_bpa::Error> {
-        let Some(sink) = self.sink.get() else {
+        let Some(Registration { endpoint, sink }) = self.registration.get() else {
             return Ok(());
         };
 
@@ -82,6 +90,15 @@ impl EchoService {
         }
         if bundle.primary.flags.is_admin_record {
             debug!("Not echoing administrative record");
+            return Ok(());
+        }
+
+        // draft-ietf-dtn-echo-service §3.3.1: only an echo service sources a
+        // bundle from an echo service endpoint, and only a response, so this
+        // request is another echo service's response (see docs/design.md,
+        // "Requests from echo service endpoints").
+        if is_echo_service_endpoint(&bundle.primary.id.source, endpoint) {
+            debug!("Not echoing bundle from an echo service endpoint");
             return Ok(());
         }
 
@@ -171,8 +188,11 @@ impl EchoService {
 #[async_trait]
 impl hardy_bpa::services::Service for EchoService {
     /// Stores the BPA sink for later use when echoing bundles.
-    async fn on_register(&self, _source: &Eid, sink: Box<dyn hardy_bpa::services::ServiceSink>) {
-        self.sink.call_once(|| sink);
+    async fn on_register(&self, endpoint: &Eid, sink: Box<dyn hardy_bpa::services::ServiceSink>) {
+        self.registration.call_once(|| Registration {
+            endpoint: endpoint.clone(),
+            sink,
+        });
     }
 
     /// Does nothing: the sink is the only resource.
@@ -200,6 +220,21 @@ impl hardy_bpa::services::Service for EchoService {
     ) -> hardy_bpa::services::Result<()> {
         let data = buffer_stream(stream, total_len).await?;
         self.echo(data).await.map_err(Into::into)
+    }
+}
+
+// The first value of the Standards Action range from which
+// draft-ietf-dtn-echo-service §6.1 asks IANA to assign the echo service
+// number, written TBD1 in the draft.
+const ECHO_SERVICE_NUMBER: IpnServiceNumber = 128;
+
+// draft-ietf-dtn-echo-service §3.3.1: an EID with the well-known echo service
+// number, or with the service of the endpoint this service is registered on.
+fn is_echo_service_endpoint(source: &Eid, endpoint: &Eid) -> bool {
+    match source.service() {
+        Some(Service::Ipn(ECHO_SERVICE_NUMBER)) => true,
+        Some(service) => endpoint.service() == Some(service),
+        None => false,
     }
 }
 

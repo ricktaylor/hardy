@@ -39,6 +39,9 @@ The service is registered with a `ServiceSink` that records every bundle it send
 | **Payload block CRC type** | `the_response_payload_block_takes_the_request_payload_crc_type` | One request per CRC type (none, CRC-16 X.25, CRC-32C) on the payload block | The response payload block has the request's CRC type and the request's payload. |
 | **Primary block CRC type** | `the_response_primary_block_keeps_crc32c` | A request with CRC-16 X.25 on the primary block and no CRC on the payload block | The response primary block has CRC-32C. |
 | **Encrypted payload** | `no_response_to_an_encrypted_payload` | A request whose payload block is encrypted under a BCB-AES-GCM operation with a generated key | No response is sent. |
+| **Well-known echo source** | `no_response_to_a_request_from_the_well_known_echo_service_number` | A request from `ipn:1.128` | No response is sent. |
+| **Registered echo source** | `no_response_to_a_request_from_the_registered_echo_service_number` | A request from `ipn:1.7` to a service registered on `ipn:2.7` | No response is sent. |
+| **Registered echo source, dtn** | `no_response_to_a_request_from_the_registered_echo_service_name` | A request from `dtn://other/echo` to a service registered on `dtn://node/echo` | No response is sent. |
 
 ### Unit Tests (`src/lib.rs`)
 

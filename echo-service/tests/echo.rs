@@ -50,7 +50,7 @@ impl ServiceSink for RecordingSink {
     }
 }
 
-const ENDPOINT: &str = "ipn:2.1";
+const ENDPOINT: &str = "ipn:2.7";
 const LIFETIME: Duration = Duration::from_secs(7200);
 
 fn request(source: Eid, flags: Flags) -> Box<[u8]> {
@@ -82,13 +82,20 @@ fn request_with_crc_types(primary: CrcType, payload: CrcType) -> Box<[u8]> {
         .1
 }
 
-// Returns the bytes of every response the service sends for `data`.
+// Returns the bytes of every response a service registered on `ENDPOINT`
+// sends for `data`.
 async fn deliver(data: &[u8]) -> Vec<Vec<u8>> {
+    deliver_to(ENDPOINT, data).await
+}
+
+// Returns the bytes of every response a service registered on `endpoint`
+// sends for `data`.
+async fn deliver_to(endpoint: &str, data: &[u8]) -> Vec<Vec<u8>> {
     let service = EchoService::new();
     let responses = Arc::new(Mutex::new(Vec::new()));
     service
         .on_register(
-            &ENDPOINT.parse().unwrap(),
+            &endpoint.parse().unwrap(),
             Box::new(RecordingSink(responses.clone())),
         )
         .await;
@@ -244,4 +251,37 @@ async fn no_response_to_an_encrypted_payload() {
         .unwrap();
 
     assert!(deliver(&request).await.is_empty());
+}
+
+// draft-ietf-dtn-echo-service §3.3.1: a request from the well-known echo
+// service number is another echo service's response.
+#[tokio::test]
+async fn no_response_to_a_request_from_the_well_known_echo_service_number() {
+    let request = request("ipn:1.128".parse().unwrap(), Flags::default());
+    assert!(deliver(&request).await.is_empty());
+}
+
+// draft-ietf-dtn-echo-service §3.3.1: so is a request from the service number
+// this node registers its echo service on.
+#[tokio::test]
+async fn no_response_to_a_request_from_the_registered_echo_service_number() {
+    let request = request("ipn:1.7".parse().unwrap(), Flags::default());
+    assert!(deliver(&request).await.is_empty());
+}
+
+// The registered service is compared by its service, so a dtn-scheme echo
+// endpoint recognises its own service name on another node.
+#[tokio::test]
+async fn no_response_to_a_request_from_the_registered_echo_service_name() {
+    let endpoint = "dtn://node/echo";
+    let request = Builder::new(
+        "dtn://other/echo".parse().unwrap(),
+        endpoint.parse().unwrap(),
+    )
+    .with_lifetime(LIFETIME)
+    .with_payload(b"echo-me".as_slice().into())
+    .build(CreationTimestamp::now())
+    .unwrap()
+    .1;
+    assert!(deliver_to(endpoint, &request).await.is_empty());
 }
