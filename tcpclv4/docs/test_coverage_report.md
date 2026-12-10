@@ -44,7 +44,7 @@ The crate has 114 unit tests in `src/` and 15 integration tests in `tests/config
 | Test ID | File | Tests | Scope |
 | :--- | :--- | :--- | :--- |
 | UT-TCP-01 | `codec.rs` | 28 | Message encode/decode round-trip for all 7 message types, back-to-back framing, every proper prefix, malformed extension lists, the segment MRU bound, the encoder's length derivation and its U16 item bound, an item overrunning its list before its value arrives, a failed encode leaving the send buffer as it found it, reserved flag bits, invalid type, incomplete data |
-| UT-TCP-02 | `connection/context.rs`, `connection/connect.rs` | 5 | Contact header: CAN_TLS per role, a bad magic dropped without a reply, SESS_TERM on a version mismatch and on a plaintext peer under required TLS, the TCPCLv3 SHUTDOWN courtesy |
+| UT-TCP-02 | `connection/context.rs`, `connection/connect.rs` | 9 | Contact header: CAN_TLS per role, a bad magic dropped without a reply, SESS_TERM on a version mismatch and on a plaintext peer under required TLS, the TCPCLv3 SHUTDOWN courtesy, one deadline across every step of the contact, and a run of messages out of turn given up on by each side and by a SESS_TERM |
 | UT-TCP-03 | `session.rs` | 6 | Keepalive negotiation (local/peer min), segment MRU negotiation, disabled cases |
 | UT-TCP-04 | `session.rs` | 6 | Fragment logic: single segment, exact MTU, 10-segment split, remainder, START/END flags, reserved bits in the peer's acks ignored |
 | UT-TCP-05 | `codec.rs` | 3 | Reason code round-trip (SESS_TERM, XFER_REFUSE), unassigned/private ranges |
