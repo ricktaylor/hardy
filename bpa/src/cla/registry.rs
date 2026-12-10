@@ -392,14 +392,16 @@ impl ClaRegistry {
         // duplicate exits before any peer state exists.
         let reservation = self.peers.reserve();
         let peer_id = reservation.id();
+        // `unregister_cla` cancels before it takes the peer map under this
+        // lock, and nothing withdraws a claim made after the take.
         let claimed = {
             let mut peers = cla.peers.lock();
             match peers.entry(cla_addr.clone()) {
-                hash_map::Entry::Vacant(e) => {
+                hash_map::Entry::Vacant(e) if !cla.cancel.is_cancelled() => {
                     e.insert((node_ids.to_vec(), peer_id));
                     true
                 }
-                hash_map::Entry::Occupied(_) => false,
+                _ => false,
             }
         };
         if !claimed {
