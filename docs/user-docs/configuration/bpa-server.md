@@ -134,9 +134,7 @@ key entirely to disable that service.
 
 ### Echo Service
 
-The echo service reflects incoming bundles back to the sender with the
-payload unchanged. It is used for network diagnostics with `bp ping`
-and for verifying end-to-end connectivity between nodes.
+The echo service answers each request bundle with a response bundle that carries its payload back to the request's source. It is used for network diagnostics with `bp ping` and for verifying end-to-end connectivity between nodes.
 
 To enable the echo service, register it on one or more service
 endpoints:
@@ -146,10 +144,7 @@ built-in-services:
   echo: [7]
 ```
 
-This registers the echo service on IPN service number 7, which is the
-conventional endpoint for echo. A bundle sent to `ipn:<node>.7` will
-be reflected back to the source. For example, if this node is
-`ipn:1.0`, then `bp ping ipn:1.7 <peer>` will reach the echo service.
+This registers the echo service on IPN service number 7, the number legacy echo services use by convention; draft-ietf-dtn-echo-service asks IANA for a well-known number in the range 128 to 255, and the service answers at whichever numbers it is registered on. A bundle sent to `ipn:<node>.7` will be reflected back to the source. For example, if this node is `ipn:1.0`, then `bp ping ipn:1.7 <peer>` will reach the echo service. A request whose own source is an echo service endpoint gets no response, as the draft requires.
 
 To also register on a DTN service name:
 
