@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `EchoService` implements `Debug`.
 
 ### Changed
+- The `instrument` feature puts a `tracing` span on each delivery, carrying the bundle id; it enabled `tracing`'s attribute macros and nothing used them.
 - The response payload block carries the request payload block's CRC type, including no CRC, instead of CRC-32C unconditionally, so a peer that omits the payload CRC it cannot verify receives a response without one. The primary block keeps CRC-32C.
 
 ### Fixed

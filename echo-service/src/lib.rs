@@ -31,6 +31,8 @@ use hardy_bpv7::{
     status_report::ReasonCode,
 };
 use time::OffsetDateTime;
+#[cfg(feature = "instrument")]
+use tracing::instrument;
 use tracing::{debug, warn};
 
 // RFC 9171 §4.1: the payload block's block number is 1.
@@ -228,6 +230,10 @@ impl hardy_bpa::services::Service for EchoService {
 
     // Interim: the request is buffered whole before it is parsed (see
     // bpa/docs/streaming_pipeline_design.md).
+    #[cfg_attr(
+        feature = "instrument",
+        instrument(skip_all, fields(bundle.id = %bundle_id))
+    )]
     async fn on_deliver(
         &self,
         bundle_id: &Id,
