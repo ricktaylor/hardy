@@ -172,7 +172,7 @@ Uses the `Service` trait for raw bundle access: payload extraction, administrati
 
 ## Standards Compliance
 
-The echo-service draft (`draft-taylor-dtn-echo-service`) defines no payload wire format — the echo reflects the payload unchanged and never parses it. The structure below is the client's own internal format, carried only so responses can be matched to requests and to pad for MTU probing:
+The echo-service draft (`draft-ietf-dtn-echo-service`) defines no payload wire format — the echo reflects the payload unchanged and never parses it. The structure below is the client's own internal format, carried only so responses can be matched to requests and to pad for MTU probing:
 
 ```cbor
 [
