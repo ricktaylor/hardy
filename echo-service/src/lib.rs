@@ -38,6 +38,7 @@ const PAYLOAD_BLOCK_NUMBER: u64 = 1;
 /// A bundle delivered to the registered endpoint is answered with a fresh
 /// bundle that reflects the payload back to its source: the DTN equivalent of
 /// ICMP echo.
+#[derive(Default)]
 pub struct EchoService {
     /// Set once, when the BPA registers the service.
     registration: Once<Registration>,
@@ -47,12 +48,6 @@ pub struct EchoService {
 struct Registration {
     endpoint: Eid,
     sink: Box<dyn hardy_bpa::services::ServiceSink>,
-}
-
-impl Default for EchoService {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl EchoService {
