@@ -335,6 +335,17 @@ impl Cla for Tcpclv4 {
             return Ok(ForwardBundleResult::NoNeighbour);
         };
 
+        // RFC 9174 Section 4.6. A per-bundle error, never `NoNeighbour`; with no
+        // session yet, the session that carries the bundle checks instead.
+        if let Some(max) = context.registry.transfer_mtu(remote_addr)
+            && total_len > max
+        {
+            return Err(cla::Error::PayloadTooLarge {
+                size: total_len,
+                max,
+            });
+        }
+
         let bundle = buffer_stream(stream, total_len).await?;
 
         debug!("Forwarding bundle to TCPCLv4 peer at {remote_addr}");
@@ -776,6 +787,45 @@ mod tests {
         b.on_unregister().await;
     }
 
+    // RFC 9174 Section 4.6: B announces a Transfer MRU of 8 bytes in its
+    // SESS_INIT.
+    #[tokio::test]
+    async fn forward_refuses_a_bundle_over_the_peers_transfer_mru() {
+        let b = Tcpclv4::builder()
+            .listen("127.0.0.1:0".parse().unwrap())
+            .transfer_mru(NonZeroU64::new(8).unwrap())
+            .build()
+            .unwrap();
+        let b_listen = b.listen_addresses()[0];
+        let (b_sink, mut b_events) = RecordingSink::new();
+        b.on_register(Box::new(ArcSink(Arc::new(b_sink))), &[ipn(2)], None)
+            .await;
+        let (a, _a_sink, _a_events, _) = entity(1).await;
+
+        a.connect(&b_listen).await.unwrap();
+        let Event::Add(_) = next_event(&mut b_events).await else {
+            panic!("expected an adjacency for A's session");
+        };
+
+        deliver(&a, b_listen, b"12345678", &mut b_events).await;
+        let r = a
+            .forward(
+                None,
+                &ClaAddress::Tcp(b_listen),
+                &Id::default(),
+                9,
+                &mut Bytes::from_static(b"123456789"),
+            )
+            .await;
+        assert!(matches!(
+            r,
+            Err(cla::Error::PayloadTooLarge { size: 9, max: 8 })
+        ));
+
+        a.on_unregister().await;
+        b.on_unregister().await;
+    }
+
     // The sink parks the registration's `add_peer`, by which point the session
     // is already in its pool.
     #[tokio::test]
@@ -923,7 +973,11 @@ mod tests {
             .registry
             .register_session(
                 Arc::new(MockSink),
-                Connection { tx, local_addr },
+                Connection {
+                    tx,
+                    local_addr,
+                    transfer_mtu: u64::MAX,
+                },
                 address,
                 Origin::Accepted,
                 None,

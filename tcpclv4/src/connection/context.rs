@@ -318,6 +318,7 @@ impl ConnectionContext {
             keepalive_duration,
             negotiate_segment_mtu(segment_mtu, peer_init.segment_mru),
             usize::try_from(self.transfer_mru.get()).unwrap_or(usize::MAX),
+            peer_init.transfer_mru,
             rx,
             cancel_token,
         );
@@ -325,7 +326,11 @@ impl ConnectionContext {
         self.registry
             .register_session(
                 self.sink.clone(),
-                Connection { tx, local_addr },
+                Connection {
+                    tx,
+                    local_addr,
+                    transfer_mtu: peer_init.transfer_mru,
+                },
                 remote_addr,
                 Origin::Accepted,
                 peer_init.node_id,

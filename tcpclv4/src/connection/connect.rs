@@ -318,6 +318,7 @@ impl Connector {
             // guard stays satisfiable.
             usize::try_from(self.context.transfer_mru.get().min(isize::MAX as u64))
                 .expect("clamped into the addressable range"),
+            peer_init.transfer_mru,
             rx,
             cancel_token,
         );
@@ -329,7 +330,11 @@ impl Connector {
         self.spawn_session(
             session,
             ingest_rx,
-            Connection { tx, local_addr },
+            Connection {
+                tx,
+                local_addr,
+                transfer_mtu: peer_init.transfer_mru,
+            },
             *remote_addr,
             peer_init.node_id,
         )
