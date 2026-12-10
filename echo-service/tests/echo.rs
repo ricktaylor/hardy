@@ -285,3 +285,16 @@ async fn no_response_to_a_request_from_the_registered_echo_service_name() {
     .1;
     assert!(deliver_to(endpoint, &request).await.is_empty());
 }
+
+// draft-ietf-dtn-echo-service §3.3.2: the response is assigned its own
+// creation timestamp, never the request's.
+#[tokio::test]
+async fn the_response_has_its_own_creation_timestamp() {
+    let request = request("ipn:1.1".parse().unwrap(), Flags::default());
+    let Parsed { bundle, .. } = parse(Bytes::copy_from_slice(&request)).unwrap();
+    let request_timestamp = bundle.primary.id.timestamp;
+
+    let responses = deliver(&request).await;
+    let Parsed { bundle, .. } = only_response(&responses);
+    assert_ne!(bundle.primary.id.timestamp, request_timestamp);
+}
