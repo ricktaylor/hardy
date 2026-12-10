@@ -12,6 +12,8 @@
 //!
 //! - [`EchoService`] — the service implementation, one instance per registered endpoint.
 
+use core::fmt::{self, Debug, Formatter};
+
 use hardy_async::sync::spin::Once;
 use hardy_bpa::{
     async_trait,
@@ -183,6 +185,15 @@ impl EchoService {
             })?;
 
         Ok(())
+    }
+}
+
+// By hand: the sink is a trait object without `Debug`.
+impl Debug for EchoService {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EchoService")
+            .field("registered", &self.registration.is_completed())
+            .finish()
     }
 }
 
