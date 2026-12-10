@@ -25,3 +25,4 @@ serde_json = "1"
 
 [dev-dependencies]
 hex-literal = "1"
+rand = { version = "0.10", default-features = false, features = ["alloc", "sys_rng"] }

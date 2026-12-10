@@ -172,9 +172,12 @@ pub(crate) fn verify_block(
 /// removing). Composes the per-section helpers the same way the BPA
 /// pipeline does.
 ///
-/// NoKey policy mirrors Full mode: fatal for `HopCount` and unclocked
-/// `BundleAge` extension blocks under BCB; soft for `PreviousNode` and
-/// clocked `BundleAge`.
+/// NoKey policy mirrors Full mode: fatal for `HopCount` and for a
+/// `BundleAge` block the bundle must carry (RFC 9171 §4.4.2) under BCB;
+/// soft for `PreviousNode` and any other `BundleAge`. A target that fails
+/// to decrypt is removed (RFC 9172 §5.1.1), except that the payload, or a
+/// `BundleAge` block the bundle must carry, refuses the bundle with
+/// `DecryptionFailed`.
 #[allow(clippy::result_large_err)]
 pub(crate) fn full_rewrite(
     data: Bytes,
@@ -197,7 +200,7 @@ pub(crate) fn full_rewrite(
     }
 
     // §B + §C8 + §C7 — composed keyed verification (strict NoKey for
-    // HopCount + unclocked BundleAge; a §C8 decrypt failure is rejected).
+    // HopCount + a required BundleAge; a §C8 decrypt failure is rejected).
     let mut decrypted = HashMap::new();
     let mut to_update: HashMap<u64, Vec<u8>> = HashMap::new();
     let facts = checks::verify(
@@ -209,25 +212,28 @@ pub(crate) fn full_rewrite(
         &mut decrypted,
         &to_update,
     )?;
+    let is_required_bundle_age =
+        |block_type: Type| block_type == Type::BundleAge && bundle.primary.requires_bundle_age();
     // RFC 9172 §5.1.1: corrupt payload → discard bundle; corrupt
     // non-payload → remove the target only. The editor cascade strips it
     // from its covering BCB and drops the BCB once it empties; naming the
-    // BCB here would strand a surviving co-target's ciphertext.
+    // BCB here would strand a surviving co-target's ciphertext. A Bundle Age
+    // block that RFC 9171 §4.4.2 requires cannot go either, so its bundle is
+    // refused, as the BPA refuses it.
     for &target in &facts.failed {
-        if target == 1 {
+        if target == 1
+            || bundle
+                .blocks
+                .get(&target)
+                .is_some_and(|block| is_required_bundle_age(block.block_type))
+        {
             return Err(hardy_bpv7::bpsec::Error::DecryptionFailed.into());
         }
         to_remove.insert(target);
     }
-    for (_, block_type) in &facts.nokey_ext {
-        match block_type {
-            Type::HopCount => {
-                return Err(hardy_bpv7::bpsec::Error::NoKey.into());
-            }
-            Type::BundleAge if !bundle.primary.id.timestamp.is_clocked() => {
-                return Err(hardy_bpv7::bpsec::Error::NoKey.into());
-            }
-            _ => {}
+    for &(_, block_type) in &facts.nokey_ext {
+        if block_type == Type::HopCount || is_required_bundle_age(block_type) {
+            return Err(hardy_bpv7::bpsec::Error::NoKey.into());
         }
     }
 
@@ -286,3 +292,86 @@ pub mod update_block;
 pub mod update_primary;
 pub mod validate;
 pub mod verify;
+
+#[cfg(test)]
+mod tests {
+    use hardy_bpv7::{
+        bpsec::{
+            self,
+            encryptor::{Context, Encryptor},
+            key::{self, EncAlgorithm, Key, KeyAlgorithm, Operation},
+            rfc9173::ScopeFlags,
+        },
+        builder::Builder,
+        creation_timestamp::CreationTimestamp,
+    };
+    use rand::{TryRng as _, rngs::SysRng};
+
+    use super::*;
+
+    fn rand_key_bytes() -> Vec<u8> {
+        let mut bytes = vec![0u8; 16];
+        SysRng.try_fill_bytes(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn aes_kw_key(bytes: Vec<u8>) -> Key {
+        Key {
+            key_type: key::Type::octet_sequence(bytes),
+            key_algorithm: Some(KeyAlgorithm::A128KW),
+            enc_algorithm: Some(EncAlgorithm::A128GCM),
+            operations: Some(HashSet::from([
+                Operation::Encrypt,
+                Operation::Decrypt,
+                Operation::WrapKey,
+                Operation::UnwrapKey,
+            ])),
+            id: Some("ipn:2.1".into()),
+            key_use: None,
+        }
+    }
+
+    // RFC 9172 §5.1.1 removes a non-payload target that fails to decrypt, but
+    // RFC 9171 §4.4.2 requires the Bundle Age block of a bundle without a
+    // creation time, so the bundle is refused, as the BPA refuses it.
+    #[test]
+    fn rewrite_refuses_a_required_bundle_age_that_fails_to_decrypt() {
+        // Immaterial key values: generated per the no-literal-keys rule.
+        let key_bytes = rand_key_bytes();
+        let wrong_key_bytes = rand_key_bytes();
+        assert_ne!(key_bytes, wrong_key_bytes);
+        let (_, data) = Builder::new("ipn:2.1".parse().unwrap(), "ipn:3.1".parse().unwrap())
+            .with_payload(b"payload".as_slice().into())
+            .build(CreationTimestamp::new_sequential())
+            .unwrap();
+        let parsed = parse::parse(Bytes::from(data)).unwrap();
+        let age_block = *parsed
+            .bundle
+            .blocks
+            .iter()
+            .find(|(_, block)| block.block_type == Type::BundleAge)
+            .expect("the builder adds a Bundle Age block")
+            .0;
+        let encrypted = Encryptor::new(&parsed.bundle, &parsed.data)
+            .encrypt_block(
+                age_block,
+                Context::AES_GCM(ScopeFlags::default()),
+                "ipn:2.1".parse().unwrap(),
+                &aes_kw_key(key_bytes),
+            )
+            .map_err(|(_, e)| e)
+            .unwrap()
+            .rebuild()
+            .unwrap();
+
+        assert!(matches!(
+            full_rewrite(
+                Bytes::from(encrypted),
+                &KeySet::new(vec![aes_kw_key(wrong_key_bytes)])
+            ),
+            Err(hardy_bpv7::Error::InvalidBPSec(
+                bpsec::Error::DecryptionFailed
+            ))
+        ));
+    }
+}

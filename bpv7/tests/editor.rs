@@ -49,6 +49,23 @@ fn make_bundle_with_hop_count() -> (Bundle, Box<[u8]>) {
     (bundle, data)
 }
 
+// Build a bundle without a creation time, to which the builder adds a
+// Bundle Age block, and return it with that block's number.
+fn make_clockless_bundle() -> (Bundle, Box<[u8]>, u64) {
+    let (_, data) = builder::Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
+        .with_payload("Hello".as_bytes().into())
+        .build(creation_timestamp::CreationTimestamp::new_sequential())
+        .unwrap();
+    let bundle = reparse(&data);
+    let age_block = *bundle
+        .blocks
+        .iter()
+        .find(|(_, b)| b.block_type == block::Type::BundleAge)
+        .expect("the builder adds a Bundle Age block")
+        .0;
+    (bundle, data, age_block)
+}
+
 // Unwrap a Result<T, (Editor, Error)> — panics with the error on failure.
 fn ok<T>(result: Result<T, (Editor, Error)>) -> T {
     result.unwrap_or_else(|(_, e)| panic!("Editor operation failed: {e}"))
@@ -1142,6 +1159,70 @@ fn owner_editor_refuses_the_forbidden_flag_at_rebuild() {
     assert_rebuild_matches_parse(&rebuilt, &Chunk::flatten(chunks, &data));
 }
 
+// RFC 9171 §4.4.2, checked when the bundle is rebuilt: an edit that leaves
+// a bundle without a creation time and without a Bundle Age block is
+// refused, whether it removed the block or the creation time, while a
+// bundle that arrived without either is rebuilt as it came.
+#[test]
+fn owner_editor_refuses_a_missing_bundle_age_at_rebuild() {
+    let clockless = creation_timestamp::CreationTimestamp::new_sequential();
+
+    // The Bundle Age block removed: both rebuild paths refuse.
+    let (bundle, data, age_block) = make_clockless_bundle();
+    assert!(matches!(
+        ok(Editor::new(&bundle, &data).remove_block(age_block)).rebuild_bundle(),
+        Err(Error::MissingBundleAge)
+    ));
+    assert!(matches!(
+        ok(Editor::new(&bundle, &data).remove_block(age_block)).rebuild(),
+        Err(Error::MissingBundleAge)
+    ));
+
+    // The creation time removed from a bundle without a Bundle Age block.
+    let (clocked, clocked_data) = make_bundle();
+    assert!(matches!(
+        ok(Editor::new(&clocked, &clocked_data).with_timestamp(clockless.clone())).rebuild_bundle(),
+        Err(Error::MissingBundleAge)
+    ));
+
+    // A kept, a replaced, and an inserted Bundle Age block each satisfy the
+    // rule.
+    let (rebuilt, chunks) =
+        ok(Editor::new(&bundle, &data).with_destination("ipn:3.0".parse().unwrap()))
+            .rebuild_bundle()
+            .expect("a kept Bundle Age block satisfies the rule");
+    assert_rebuild_matches_parse(&rebuilt, &Chunk::flatten(chunks, &data));
+    let (rebuilt, chunks) = ok(Editor::new(&bundle, &data).update_block(age_block))
+        .with_data(emit(&5u64).0.into())
+        .rebuild()
+        .rebuild_bundle()
+        .expect("a replaced Bundle Age block satisfies the rule");
+    assert_rebuild_matches_parse(&rebuilt, &Chunk::flatten(chunks, &data));
+    let editor = ok(Editor::new(&clocked, &clocked_data).with_timestamp(clockless));
+    let (rebuilt, chunks) = ok(editor.insert_block(block::Type::BundleAge))
+        .with_data(emit(&0u64).0.into())
+        .rebuild()
+        .rebuild_bundle()
+        .expect("an inserted Bundle Age block satisfies the rule");
+    assert_rebuild_matches_parse(&rebuilt, &Chunk::flatten(chunks, &clocked_data));
+
+    // A bundle that arrived without either, as a node that does not enforce
+    // the rule admits it, rebuilds after an edit that leaves the rule alone.
+    let extent = &bundle.blocks[&age_block].extent;
+    let ageless_data: Box<[u8]> = [
+        &data[..usize::try_from(extent.start).unwrap()],
+        &data[usize::try_from(extent.end).unwrap()..],
+    ]
+    .concat()
+    .into();
+    let ageless = reparse(&ageless_data);
+    let (rebuilt, chunks) =
+        ok(Editor::new(&ageless, &ageless_data).with_destination("ipn:3.0".parse().unwrap()))
+            .rebuild_bundle()
+            .expect("a bundle that arrived without either is rebuilt");
+    assert_rebuild_matches_parse(&rebuilt, &Chunk::flatten(chunks, &ageless_data));
+}
+
 // `Type::canonicalize` folds an `Unrecognised` alias of a known code back
 // to the named variant it encodes as, and leaves everything else alone.
 // Matched structurally: equality already counts an alias as its variant.
@@ -1415,6 +1496,46 @@ fn extension_editor_reserves_primary_and_payload_targets() {
     // The type refuses, not the mechanism: the full Editor replaces the
     // payload under its owner semantics.
     ok(Editor::new(&bundle, &data).update_block(1));
+}
+
+// RFC 9171 §4.4.2: a bundle without a creation time keeps its Bundle Age
+// block, so its removal is refused with the error the owner Editor gives
+// when it rebuilds; a clocked bundle's Bundle Age may go.
+#[test]
+fn extension_editor_keeps_a_required_bundle_age() {
+    let (bundle, data, age_block) =
+        bundle_with_age(creation_timestamp::CreationTimestamp::new_sequential());
+    let mut editor = ExtensionEditor::new(&bundle, &data);
+    assert!(matches!(
+        editor.remove(age_block),
+        Err(extension_editor::Error::Editor(Error::MissingBundleAge))
+    ));
+    assert!(!editor.is_modified(), "a refusal is not an edit");
+
+    let (bundle, data, age_block) = bundle_with_age(creation_timestamp::CreationTimestamp::now());
+    ExtensionEditor::new(&bundle, &data)
+        .remove(age_block)
+        .expect("a clocked bundle's Bundle Age may be removed");
+}
+
+// Build a bundle with a Bundle Age block of its own and return it with that
+// block's number.
+fn bundle_with_age(timestamp: creation_timestamp::CreationTimestamp) -> (Bundle, Box<[u8]>, u64) {
+    let (_, data) = builder::Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
+        .add_extension_block(block::Type::BundleAge)
+        .unwrap()
+        .build(emit(&300u64).0.into())
+        .with_payload("Hello".as_bytes().into())
+        .build(timestamp)
+        .unwrap();
+    let bundle = reparse(&data);
+    let age_block = *bundle
+        .blocks
+        .iter()
+        .find(|(_, b)| b.block_type == block::Type::BundleAge)
+        .expect("the Bundle Age is present")
+        .0;
+    (bundle, data, age_block)
 }
 
 #[test]

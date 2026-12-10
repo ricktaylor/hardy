@@ -7,10 +7,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Changed
+- `rewrite` reports its errors as "Failed to rewrite bundle", where it called every error, those after the parse included, "Failed to parse bundle".
 - `create --lifetime` and `update-primary --lifetime` are parsed with `jiff`, replacing the unmaintained `humantime`. Days and weeks count as 24-hour multiples; months and years, which have no fixed length, are refused (`--lifetime 1year` is now an error; write `365d`). `inspect` prints the lifetime and bundle age as whole days plus the rest balanced up to hours (`1d`, `30d`, `2d 16m 40s`), not humantime's `1day`, `30days` or `1month`.
 
 ### Fixed
 - `create` on a host whose clock reads before the DTN epoch builds a bundle without a creation time, and gives it the Bundle Age block RFC 9171 §4.4.2 requires of one. It gave the bundle a creation time of zero that the library took as a clock, and no Bundle Age block.
+- `rewrite` refuses a bundle without a creation time whose Bundle Age block fails to decrypt, with the decryption failure, as the BPA refuses it. It removed the block, as RFC 9172 §5.1.1 has it remove any other non-payload target that fails to decrypt, and wrote a bundle without the block RFC 9171 §4.4.2 requires.
+- `remove-block` refuses to remove the Bundle Age block of a bundle without a creation time, and `update-primary --reset-timestamp` on a clock that reads before the DTN epoch refuses to make a bundle without a Bundle Age block clockless, both with "Bundle has no creation time and no Bundle Age block". They wrote a bundle without the block RFC 9171 §4.4.2 requires.
 - `inspect` lists a non-fragment bundle's primary flags: every flag after "Is a fragment", and the report-to note, sat inside the fragment check, so only a fragment's flags were printed. The note that status time is requested without reports now appears only when the bundle requests no status report at all, not whenever one of the four is unrequested.
 
 ### Removed

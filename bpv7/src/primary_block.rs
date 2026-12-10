@@ -241,7 +241,10 @@ impl PrimaryBlock {
     /// RFC 9171 §4.4.2 requires exactly one of a bundle whose creation time
     /// is zero, the unknown time, since its lifetime can then be measured
     /// only from the block. This is the crate's one statement of that rule:
-    /// [`Builder`](crate::builder::Builder) adds the block.
+    /// [`Builder`](crate::builder::Builder) adds the block,
+    /// [`ExtensionEditor`](crate::extension_editor::ExtensionEditor) refuses
+    /// to remove it, and the owner [`Editor`](crate::editor::Editor) refuses
+    /// to rebuild a bundle without it.
     #[must_use]
     pub fn requires_bundle_age(&self) -> bool {
         !self.id.timestamp.is_clocked()

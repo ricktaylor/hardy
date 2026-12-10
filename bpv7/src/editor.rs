@@ -52,6 +52,14 @@ pub enum Error {
     #[error("Block {0} requests report_on_failure, which the bundle forbids")]
     ReportOnFailureForbidden(u64),
 
+    /// The edits leave a bundle without a creation time and without a
+    /// Bundle Age block, which RFC 9171 §4.4.2 requires of it; refused when
+    /// the bundle is rebuilt, and by
+    /// [`ExtensionEditor::remove`](crate::extension_editor::ExtensionEditor::remove)
+    /// when it is called.
+    #[error("Bundle has no creation time and no Bundle Age block")]
+    MissingBundleAge,
+
     #[error(transparent)]
     Builder(#[from] builder::Error),
 }
@@ -635,8 +643,9 @@ impl<'a> Editor<'a> {
 
     /// Add a new block into the bundle.
     ///
-    /// The new block will be assigned the next available block
-    /// number.  Be very careful about adding duplicate blocks that should not be duplicated
+    /// The new block will be assigned the next available block number. A
+    /// second payload, Previous Node, Bundle Age or Hop Count block is
+    /// refused with [`IllegalDuplicate`](Error::IllegalDuplicate).
     ///
     /// On error, returns the editor along with the error so it can be reused for recovery.
     #[allow(clippy::result_large_err)]
@@ -654,20 +663,10 @@ impl<'a> Editor<'a> {
             block::Type::Payload
             | block::Type::BundleAge
             | block::Type::HopCount
-            | block::Type::PreviousNode => {
-                for template in self.blocks.values() {
-                    match template {
-                        BlockTemplate::Keep(t) if t == &block_type => {
-                            return Err((self, Error::IllegalDuplicate(block_type)));
-                        }
-                        BlockTemplate::Insert(template) | BlockTemplate::Update(template)
-                            if template.block.block_type == block_type =>
-                        {
-                            return Err((self, Error::IllegalDuplicate(block_type)));
-                        }
-                        _ => {}
-                    }
-                }
+            | block::Type::PreviousNode
+                if self.contains_block_type(block_type) =>
+            {
+                return Err((self, Error::IllegalDuplicate(block_type)));
             }
             _ => {}
         }
@@ -1178,8 +1177,15 @@ impl<'a> Editor<'a> {
     /// final primary forbids `report_on_failure` (RFC 9171 §4.2.3-4/-5) and
     /// a block carries it, whether an edit set the flag or a kept block
     /// carried it under the primary the edits replaced.
+    ///
+    /// [`MissingBundleAge`](Error::MissingBundleAge) when the edits leave a
+    /// bundle without a creation time and without a Bundle Age block (RFC
+    /// 9171 §4.4.2), by removing the block or by setting a timestamp without
+    /// a creation time. A bundle that lacked both before the edits is
+    /// rebuilt.
     pub fn rebuild_bundle(mut self) -> Result<(bundle::Bundle, Vec<Chunk>), Error> {
         self.check_report_on_failure()?;
+        self.check_bundle_age()?;
         let mut blocks_out: HashMap<u64, block::Block> = HashMap::new();
 
         let primary_block = self.blocks.remove(&0).expect("No primary block!");
@@ -1283,10 +1289,12 @@ impl<'a> Editor<'a> {
     ///
     /// # Errors
     ///
-    /// [`ReportOnFailureForbidden`](Error::ReportOnFailureForbidden), as
-    /// [`rebuild_bundle`](Self::rebuild_bundle) refuses it.
+    /// [`ReportOnFailureForbidden`](Error::ReportOnFailureForbidden) and
+    /// [`MissingBundleAge`](Error::MissingBundleAge), as
+    /// [`rebuild_bundle`](Self::rebuild_bundle) refuses them.
     pub fn rebuild(mut self) -> Result<Vec<Chunk>, Error> {
         self.check_report_on_failure()?;
+        self.check_bundle_age()?;
         let primary_block = self.blocks.remove(&0).expect("No primary block!");
 
         // Build primary chunk
@@ -1363,6 +1371,36 @@ impl<'a> Editor<'a> {
             Some(block_number) => Err(Error::ReportOnFailureForbidden(block_number)),
             None => Ok(()),
         }
+    }
+
+    // RFC 9171 §4.4.2 against the final bundle, checked when it is rebuilt
+    // for the reason `check_report_on_failure` gives. A bundle that arrived
+    // without either passes, since a node that does not enforce the rule
+    // admits one and must still edit it.
+    fn check_bundle_age(&self) -> Result<(), Error> {
+        let primary = self.primary.as_ref().unwrap_or(&self.original.primary);
+        if !primary.requires_bundle_age() || self.contains_block_type(block::Type::BundleAge) {
+            return Ok(());
+        }
+        if self.original.primary.requires_bundle_age()
+            && !self
+                .original
+                .blocks
+                .values()
+                .any(|block| block.block_type == block::Type::BundleAge)
+        {
+            return Ok(());
+        }
+        Err(Error::MissingBundleAge)
+    }
+
+    fn contains_block_type(&self, block_type: block::Type) -> bool {
+        self.blocks.values().any(|template| match template {
+            BlockTemplate::Keep(kept) => *kept == block_type,
+            BlockTemplate::Update(template) | BlockTemplate::Insert(template) => {
+                template.block.block_type == block_type
+            }
+        })
     }
 
     fn build_chunk(

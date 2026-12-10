@@ -30,7 +30,7 @@ impl Command {
             Ok(None) => data,
             Ok(Some(chunks)) => Chunk::flatten_bytes(chunks, data),
             Err(error) => {
-                return Err(anyhow::anyhow!("Failed to parse bundle: {error}"));
+                return Err(anyhow::anyhow!("Failed to rewrite bundle: {error}"));
             }
         };
 
