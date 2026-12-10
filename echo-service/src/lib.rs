@@ -135,9 +135,7 @@ impl EchoService {
             "Received bundle, building echo response"
         );
 
-        // The response is a fresh bundle from the pinged endpoint back to the
-        // request's source, with the request's lifetime, which the BPA bounds
-        // as for any bundle.
+        // The BPA has no bundle lifetime policy to bound the request's lifetime.
         let mut builder = Builder::new(
             bundle.primary.destination.clone(),
             bundle.primary.id.source.clone(),

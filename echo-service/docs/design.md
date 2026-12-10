@@ -41,7 +41,7 @@ The response is built with the `hardy_bpv7` `Builder` from the request's fields,
 Each field follows draft-ietf-dtn-echo-service Section 3.3.2 and Section 3.3.2.1:
 
 - Destination and source are the request's source and the endpoint the request was addressed to.
-- The lifetime is the request's, which the draft permits and the BPA bounds by its local policy like any bundle the node sources.
+- The lifetime is the request's, the first option the draft names. The BPA has no local bundle lifetime policy, so the response lives as long as the request asked to.
 - The report-to EID and the four status-report-request flags, with the status-time flag, are taken from the request only when the request asked for a status report, so that an observer follows both legs of the exchange; otherwise they take the node-sourced defaults.
 - The "bundle must not be fragmented" flag is copied.
 - Every other flag takes its default; in particular the administrative record and application acknowledgement flags are never set.
