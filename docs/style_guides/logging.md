@@ -1,6 +1,6 @@
 # Logging Style Guide
 
-**Scope.** What Hardy logs, at which level, and in what shape; read before adding or changing a `tracing` event or span in library or server code. A log has two readers: an operator running a node at the default `info` level, who needs to tell what the node did and why without reading the source, and a developer at `debug`, who needs to follow one bundle or one session through the node. A rule names its source or says "project rule"; a `**Check.**` line is its mechanical check, and a rule without one is verified by reading. A check runs over the Rust files the change adds or modifies, committed or not, listed, from the repository root, by `CHANGED=$(git diff --name-only --diff-filter=d "$(git merge-base origin/HEAD HEAD)" -- '*.rs'; git ls-files --others --exclude-standard -- '*.rs')`. Apply the rules to the events you are adding or changing; never sweep a crate's logging. Secrets are covered by C49 in the [code style guide](code.md).
+**Scope.** What Hardy logs, at which level, and in what shape; read before adding or changing a `tracing` event or span in library or server code. A log has two readers: an operator running a node at the default `info` level, who needs to tell what the node did and why without reading the source, and a developer at `debug`, who needs to follow one bundle or one session through the node. A rule names its source or says "project rule"; a `**Check.**` line is its mechanical check, and a rule without one is verified by reading. A check runs over the Rust files the change adds or modifies, committed or not, listed, from the repository root, by `CHANGED=$(git diff --name-only --diff-filter=d "$(git merge-base origin/HEAD HEAD)" -- '*.rs'; git ls-files --others --exclude-standard -- '*.rs')`; run `git remote set-head origin -a` first if `origin/HEAD` is not set. Apply the rules to the events you are adding or changing; never sweep a crate's logging. Secrets are covered by C49 in the [code style guide](code.md).
 
 ## Levels
 
@@ -36,7 +36,7 @@ Project rule. A per-bundle event is something that happened to a bundle (receive
 
 **Don't.** `debug!("Writer received close command")`, `debug!("Reaper task complete")`, `debug!("Poll waiting task complete")`
 
-### L5 MUST NOT log valid, intended configuration at `warn!`
+### L5 MUST NOT log at `warn!` a valid, intended setting that removes no guarantee
 
 Project rule. A setting the operator chose on purpose, and that removes no guarantee (L2), is stated once at `info!` or not at all. A `warn!` on every start teaches the operator to ignore `warn!`.
 
@@ -50,7 +50,7 @@ The OWASP Logging Cheat Sheet lists the events an application always logs: start
 
 Project rule, after RFC 9171 §5.10 and §6.1.1. The reason is the RFC 9171 status report reason code; a bundle dropped by a filter also records the filter in `filter`. A deletion that only a status report records is invisible on the node that made it.
 
-The deletion is logged at `debug!`. A local fault behind it is logged once, where it is handled (L23), with its `error`, at the level L1 or L2 sets: a storage write failure at `error!`, a filter that fails with an error at `warn!`; the deletion line does not repeat it, because the site that deletes a bundle usually holds only the reason code. A deletion with no reason code (a drop route that names none, a duplicate, a failed reassembly) omits `reason` and says why in the message. One with no bundle ID (a storage record that does not parse) records what does identify it, such as `storage.name`. During store recovery each deletion is `debug!` and the totals go in the L9 line, so a crash does not produce one `warn!` per bundle.
+The deletion is logged at `debug!`. A local fault behind it is logged once, where it is handled (L23), with its `error`, at the level L1 or L2 sets, as a storage write failure at `error!`; the deletion line does not repeat it, because the site that deletes a bundle usually holds only the reason code. A deletion with no reason code (a drop route that names none, a duplicate, a failed reassembly) omits `reason` and says why in the message. One with no bundle ID (a storage record that does not parse) records what does identify it, such as `storage.name`. During store recovery each deletion is `debug!` and the totals go in the L9 line, so a crash does not produce one `warn!` per bundle.
 
 **Do.** `debug!(bundle.id = %id, reason = ?code, "bundle deleted")`
 
@@ -58,7 +58,7 @@ The deletion is logged at `debug!`. A local fault behind it is logged once, wher
 
 ### L7 MUST log a session coming up, closing, and being lost, with `peer.addr` and `peer.node`
 
-Project rule. The CLA logs a session coming up, and closing by a TCPCLv4 `SESS_TERM` or by local shutdown, at `debug!`; the BPA's `peer added` and `peer removed` lines carry the change at `info!` (L25). A session lost without `SESS_TERM` (an I/O error, the peer process ending) is `warn!` under L2 on the node that dialled it, because bundles for that peer now wait in storage, and `debug!` on the node that accepted it, because a listener cannot tell a client that has finished from one that failed. A keepalive timeout is `warn!` on either side. A transfer cut off by the loss, and a protocol violation that ends the session, are part of this event, recorded in its `error`, not separate L11 events.
+Project rule. The CLA logs a session coming up, and closing by a TCPCLv4 `SESS_TERM` or by local shutdown, at `debug!`; the BPA's `peer added` and `peer removed` lines carry the change at `info!` (L25). A session lost without `SESS_TERM` (an I/O error, the peer process ending) is `warn!` under L2 on the node that dialled it, because bundles for that peer now wait in storage, unless the session was lost less than 30 seconds after it came up, which is `debug!` because the peer is reconnecting in a loop (L22); it is `debug!` on the node that accepted it, because a listener cannot tell a client that has finished from one that failed. A keepalive timeout is `warn!` on either side. A transfer cut off by the loss, and a protocol violation that ends the session, are part of this event, recorded in its `error`, not separate L11 events.
 
 **Do.** `warn!(peer.addr = %addr, peer.node = %NodeIdList(&node_ids), error = %ErrorReport(&e), "session lost")` in a session this node dialled.
 
@@ -74,7 +74,7 @@ Project rule. Start-up logs the version, the configuration source, and each comp
 
 Project rule. After a restart the operator needs to know how many bundles were recovered, how many were deleted as corrupt or orphaned, and that recovery finished.
 
-**Do.** `info!(bundles.recovered = recovered_count, bundles.deleted = deleted_count, "store recovery finished")`
+**Do.** `info!(bundles.recovered = counts.recovered, bundles.deleted = counts.deleted, "store recovery finished")`
 
 ### L10 MUST log a refused configuration or routes file with its path, the location of the fault, and what the node does instead
 
@@ -92,7 +92,7 @@ Project rule, after the OWASP entry for input validation failures. A refused tra
 
 ### L12 MUST log a fatal error once, through `error!` in `main`, with its context, and exit by returning from `main`
 
-Project rule. The site that fails adds its context to the error (`anyhow::Context::context`) and returns it; `main` logs it once with its causes (L18), drops the `hardy-otel` guard so the event is exported, and returns `ExitCode::FAILURE`. An error returned from `main` and printed by the runtime has no timestamp and bypasses the subscriber; `std::process::exit` at the failing site skips the guard's flush. A configuration that fails to load is the one fatal error that comes before the subscriber, whose level the configuration sets: `main` writes it to standard error once with its causes (L18), as `eprintln!("{}", ErrorReport(&e))`, or `eprintln!("{e:#}")` for an `anyhow::Error`, and returns `ExitCode::FAILURE`.
+Project rule. The site that fails adds its context to the error (`anyhow::Context::context`) and returns it; `main` logs it once with its causes (L18), drops the `hardy-otel` guard so the event is exported, and returns `ExitCode::FAILURE`. An error returned from `main` and printed by the runtime has no timestamp and bypasses the subscriber; `std::process::exit` at the failing site skips the guard's flush. A configuration that fails to load is the one fatal error that comes before the subscriber, whose level the configuration sets: `main` writes it to standard error once with its causes (L18), as `eprintln!("{}", ErrorReport(&e))`, or `ErrorReport(e.as_ref())` for an `anyhow::Error` (L18), and returns `ExitCode::FAILURE`.
 
 **Don't.** `Error: No DTN node ID configured`, printed when a built-in service named `echo` needs a `dtn` node ID, without naming the service or the missing scheme.
 
@@ -112,7 +112,7 @@ Project rule. One name per concept, with one format per name, lets an operator f
 
 | Field | Value | Recorded with |
 |-------|-------|---------------|
-| `bundle.id` | the bundle's ID: source, creation timestamp, sequence number, and fragment offset and length for a fragment | `%` |
+| `bundle.id` | the bundle's ID: source, creation timestamp, sequence number, and, for a fragment, its offset and the total application data unit length | `%` |
 | `bundle.source` | the bundle's source EID | `%` |
 | `bundle.destination` | the bundle's destination EID | `%` |
 | `bundles.recovered`, `bundles.deleted` | a count of bundles | the integer |
@@ -127,25 +127,25 @@ Project rule. One name per concept, with one format per name, lets an operator f
 | `route` | the route pattern that matched | `%` |
 | `filter` | the label of the filter that acted | `%` |
 | `reason` | the RFC 9171 status report reason code | `?` (`ReasonCode` has no `Display`, and its `Debug` names the code) |
-| `error` | the error's message, then its causes (L18) | `%format_args!("{e:#}")` for `anyhow::Error`, `%ErrorReport(&e)` (`hardy_bpv7::ErrorReport`) otherwise |
+| `error` | the error's message, then its causes (L18) | `%ErrorReport(&e)` (`hardy_bpv7::ErrorReport`) |
 | `path` | a file or directory path | `%` with `.display()` |
 | `line`, `column` | a position in `path`, from 1 | the integer |
 | `mode` | the Unix permission bits of `path`, in octal (`0640`) | `%format_args!("{mode:04o}")` |
 | `version` | the running software's version | `%` |
 
-A field that belongs to one concept takes that concept's prefix, and needs no row: `bundle.*`, `bundles.*` (counts), `peer.*`, `local.*`, `route.*` (`route.action`, `route.priority`, `route.source`), `routes.*` (counts, as `routes.added`), `storage.*`, `transfer.*`, `cla.*` (`cla.type`), `service.*` (`service.id`, the service number), `filter.*` (`filter.hook`), `bpsec.*` (`bpsec.source`, the security source), `tls.*` (`tls.ca_certs`), and `grpc.*` for the gRPC transport (`grpc.addr`, `grpc.service`). A field of one convergence layer protocol takes the protocol's name: `tcpcl.reason` for a TCPCLv4 reason code, `tcpcl.keepalive`, `tcpcl.version` for the version in a contact header, which `version` is not. A new prefix, or a name with no prefix, is added to this table in the same change. `reason` is the RFC 9171 code only, and `service` the service EID only.
+A field that belongs to one concept takes that concept's prefix, and needs no row: `bundle.*`, `bundles.*` (counts), `peer.*`, `local.*`, `route.*` (`route.action`, `route.priority`, `route.source`), `routes.*` (counts, as `routes.added`), `storage.*`, `transfer.*`, `cla.*` (`cla.type`), `service.*` (`service.id`, the service number), `filter.*` (`filter.hook`), `bpsec.*` (`bpsec.source`, the security source), `tls.*` (`tls.ca_certs`), and `grpc.*` for the gRPC transport (`grpc.addr`, `grpc.service`). A field of one convergence layer protocol takes the protocol's name: `tcpcl.reason` for a TCPCLv4 reason code, `tcpcl.keepalive`, `tcpcl.version` for the version in a contact header, which `version` is not. A new prefix, a new convergence layer protocol name, or a name with no prefix, is added to this table or to this list in the same change. `reason` is the RFC 9171 code only, and `service` the service EID only.
 
 A CLA crate that holds a `SocketAddr` records `peer.addr = %ClaAddress::Tcp(addr)`, so the field has one format on every node. The `remote_addr` and `local_addr` fields in `hardy-tcpclv4` become `peer.addr` and `local.addr` when their file is next changed.
 
 ### L15 MUST record `bundle.id` on every event about one bundle
 
-Project rule. Without it, no reader can tell which bundle a line is about, and the lines of two bundles in flight cannot be told apart. The field is on the event itself, or on an enclosing span that is compiled in under every feature set and enabled at the event's level (L19). An event about bytes not yet parsed as a bundle records what is known instead, such as the peer and `transfer.id`.
+Project rule. Without it, no reader can tell which bundle a line is about, and the lines of two bundles in flight cannot be told apart. The field is on the event itself, or on an enclosing span that is compiled in under every feature set and enabled at the event's level, for a `debug!` or `trace!` event (L19). An event about bytes not yet parsed as a bundle records what is known instead, such as the peer and `transfer.id`.
 
 **Do.** `debug!(bundle.id = %id, bundle.destination = %dest, "bundle stored, no route")`
 
 **Don't.** `debug!("Storing bundle until a forwarding opportunity arises")`
 
-### L16 MUST identify a peer by `peer.addr`, and by `peer.node` once the peer has presented it, never only by an internal index
+### L16 MUST identify a peer by `peer.addr`, or by `peer.host` before it resolves (L22), and by `peer.node` once the peer has presented it, never only by an internal index
 
 Project rule. A peer index exists only inside one process; an operator cannot match it to a host. A TCPCLv4 peer presents its node ID in `SESS_INIT`, so events before that carry `peer.addr` alone. A layer that holds only the index records the address where it can reach it, or leaves the event to the layer that has it and logs its own at `trace!`.
 
@@ -153,17 +153,17 @@ Project rule. A peer index exists only inside one process; an operator cannot ma
 
 ### L17 MUST record a domain value with `%` (`Display`), and use `?` (`Debug`) only at `trace!`
 
-The `tracing` docs: `%` records through `fmt::Display`, `?` through `fmt::Debug`. `Debug` output is the type's internal layout, written for a developer at a debugger. Two exceptions: a type without `Display` whose `Debug` is only the value's name, such as a fieldless enum or `ReasonCode`, whose one variant with a field, `Unassigned(u64)`, prints as the code's number; and untrusted text, whose `Debug` escapes control characters (L21). A type with fields and no `Display` gets a `Display` impl before it is logged above `trace!`.
+The `tracing` docs: `%` records through `fmt::Display`, `?` through `fmt::Debug`. `Debug` output is the type's internal layout, written for a developer at a debugger. Two exceptions: a type without `Display` whose `Debug` is only the value's name, such as a fieldless enum or `ReasonCode`, whose one variant with a field, `Unassigned(u64)`, prints as `Unassigned(42)`; and untrusted text, whose `Debug` escapes control characters (L21). A type with fields and no `Display` gets a `Display` impl before it is logged above `trace!`.
 
 **Don't.** `Added new peer 1: [[Ipn(IpnNodeId { allocator_id: 0, node_number: 2 })]]`; `Received SESS_INIT SessionInitMessage { keepalive_interval: 60, … }` at `debug!`.
 
-**Check.** `echo "$CHANGED" | xargs -r rg -nUP '\b(?:(?:debug|info|warn|error)(?:_span)?!\s*\(?|(?:tracing::)?(?:event|span)!\(\s*(?:tracing::)?Level::(?:DEBUG|INFO|WARN|ERROR)\s*(?=,))(?:[^;"()]|\((?:[^;"()]|\((?:[^;"()]|"(?:[^"\\]|\\.)*")*\)|"(?:[^"\\]|\\.)*")*\)|"(?:[^"\\]|\\.)*")*?(?:=\s*\?|(?:\(|,)\s*\?[A-Za-z_]|"(?:[^"\\\n]|\\.)*?\{[^}"]*:#?\?\})'` prints nothing but fields under the exceptions above. It does not look inside a nested `format_args!`, whose `{:?}` is found only by reading.
+**Check.** `echo "$CHANGED" | xargs -r rg -nUP '\b(?:(?:debug|info|warn|error)(?:_span)?!\s*\(?|(?:tracing::)?(?:event|span)!\(\s*(?:tracing::)?Level::(?:DEBUG|INFO|WARN|ERROR)\s*(?=,))(?:[^;"()]|\((?:[^;"()]|\((?:[^;"()]|"(?:[^"\\]|\\.)*")*\)|"(?:[^"\\]|\\.)*")*\)|"(?:[^"\\]|\\.)*")*?(?:=\s*\?|(?:\(|,)\s*\?[A-Za-z_]|"(?:[^"\\\n]|\\.)*?\{[^}":]*:[^}"]*\?\})'` prints nothing but fields under the exceptions above. It does not look inside a nested `format_args!`, whose `{:?}` is found only by reading.
 
-### L18 MUST record an error with its causes, as `error = %ErrorReport(&e)`, or `error = %format_args!("{e:#}")` for `anyhow::Error`
+### L18 MUST record an error with its causes, as `error = %ErrorReport(&e)`, in a crate that depends on `hardy-bpv7`
 
-Project rule. `Debug` of a nested error prints every wrapped type's layout on one line, which no operator can read. An error that follows C76 displays only its own message, so its causes are recorded with it, joined by `: `. An `anyhow::Error` does this with `{:#}`. Any other error is recorded through `pub struct ErrorReport<'a>(pub &'a (dyn core::error::Error + 'static))` in `hardy-bpv7`, which is `no_std` and which every crate that logs already depends on, directly or through `hardy-bpa`: its `Display` writes the error's message, then, for each `source()` in turn, `: ` and the cause's message, so that every crate writes one format. A boxed error such as `hardy_bpa::Error` is passed as `ErrorReport(&*e)`. `{:#}` on a `thiserror` type is its plain message, and `%e` alone drops every cause. Until every error type in a chain follows C76, `ErrorReport` skips a cause whose `Display` text is a substring of the text it has already written, so that no cause prints twice. `ErrorReport` and `NodeIdList` (L14) are added to `hardy-bpv7` by the first change that logs through them; until then an error is recorded as `error = %e` and a node ID list is formatted at the site by the rule in L14.
+Project rule. `Debug` of a nested error prints every wrapped type's layout on one line, which no operator can read. An error that follows C76 displays only its own message, so its causes are recorded with it, joined by `: `, through `pub struct ErrorReport<'a>(pub &'a (dyn core::error::Error + 'static))` in `hardy-bpv7`, which is `no_std` and which every crate that logs, other than `hardy-async` and `hardy-otel`, depends on, directly or through `hardy-bpa`: its `Display` writes the error's message, then, for each `source()` in turn, `: ` and the cause's message, so that every crate writes one format. `ErrorReport` takes the error itself: `ErrorReport(&e)` for an owned error, `ErrorReport(e)` where `e` is already a reference (an `|e|` closure, a `ref` binding, a `match` on `&result`), `ErrorReport(&*e)` for a boxed error such as `hardy_bpa::Error`, `ErrorReport(&**e)` for a reference to one, and `ErrorReport(e.as_ref())` for an `anyhow::Error`, whose `{:#}` repeats a cause that an inner error writes into its message. A generic error type that is logged is bounded by `Error + 'static`, not `Display`, and a function that logs an error it is passed takes it as `impl Error + 'static` or `&(dyn Error + 'static)`, never as `impl Display`, which keeps only the outer message. `{:#}` on a `thiserror` type is its plain message, and `%e` alone drops every cause. `hardy-async` and `hardy-otel`, which `hardy-bpv7` does not sit below, record `error = %e`. Until every error type in a chain follows C76, `ErrorReport` skips a cause whose `Display` text is a substring of the text it has already written, so that no cause prints twice. `ErrorReport` and `NodeIdList` (L14) are added to `hardy-bpv7` by the first change that logs through them; until then an error is recorded as `error = %e` and a node ID list is formatted at the site by the rule in L14.
 
-A third-party error whose `Display` writes its own source with `Debug`, as `tonic::Status` does (`…, source: hyper::Error(…)`), is recorded through its parts: `grpc.code = %s.code()`, `grpc.message = ?s.message()` (text from the peer, L21), and `error = %ErrorReport(src)` when `s.source()` is `Some(src)`.
+A third-party error whose `Display` writes its own source with `Debug`, as `tonic::Status` does (`…, source: hyper::Error(…)`), is recorded through its parts: `grpc.code = %s.code()`, `grpc.message = ?` the message cut to 256 bytes at a character boundary (text from the peer, L21), and `error = %ErrorReport(src)` when `s.source()` is `Some(src)`.
 
 **Don't.** `error!("gRPC connection failed: {e}")` on a `tonic::Status`, which printed `… source: hyper::Error(Body, Error { kind: Io(Custom { kind: BrokenPipe, … }) })`.
 
@@ -204,7 +204,7 @@ The OWASP cheat sheet: sanitise carriage return, line feed, and delimiter charac
 
 Project rule. A peer that stays unreachable, or storage that stays near capacity, does not fill the log with one line per attempt or check. The site keeps the count of failures since the last success, as `tcpclv4-server`'s `DialFailures` does, and logs the first at its level. A configured peer is named by `peer.host`, since a dial can fail at name resolution, before any address exists, and `peer.addr` is added once one is known.
 
-A peer that reconnects in a loop is a repeated failure too, and its `peer added` and `peer removed` lines are the attempts. The BPA keeps this state per peer, keyed on its `peer.node` and its `cla`, so that a node reached through two CLAs is tracked twice; never on `peer.addr`, whose port changes with every session a peer dials in. It logs `peer removed` at `info!` when its last `info!` line about that peer is `peer added`, and at `debug!` otherwise. It logs `peer added` at `info!` when the peer returns more than 30 seconds after its previous return, because one restart is a change of state; a return within 30 seconds of the previous one is logged at `debug!`, and once the peer has then stayed up for 30 seconds the BPA logs one `peer added` at `info!` with `peer.reconnects`, the number of returns since its last `info!` line. The last `info!` line about a peer therefore matches its state, or lags it by at most 30 seconds while it reconnects in a loop. A session that never completes contact negotiation adds no peer and logs nothing above `debug!` (L11).
+A peer that reconnects in a loop is a repeated failure too, and its `peer added` and `peer removed` lines are the attempts. The BPA keeps this state per peer, keyed on its `cla` and its `peer.node`, so that a node reached through two CLAs is tracked twice, or on its `cla` and `peer.addr` when it presented no node ID; never on `peer.addr` for a peer that presented one, because the port changes with every session a peer dials in. It logs `peer removed` at `info!`, or at `debug!` while the peer is in a reconnect loop, and a peer that leaves because its CLA unregisters is removed the same way. It logs `peer added` at `info!` when the peer returns 30 seconds or more after its previous return, because one restart is a change of state; a return less than 30 seconds after the previous one starts or continues a reconnect loop and is logged at `debug!`, and once the peer has then stayed up for 30 seconds the BPA logs one `peer added` at `info!` with `peer.reconnects`, the number of returns since its last `info!` line. The last `info!` line about a peer therefore matches its state, or lags it by at most 30 seconds while it reconnects in a loop. A session that never completes contact negotiation adds no peer and logs nothing above `debug!` (L11).
 
 **Do.**
 
@@ -242,6 +242,6 @@ Project rule. A change seen by two layers in one process, such as a TCPCLv4 sess
 - [ ] Does every bundle deletion, session change, start-up and shutdown step, recovery, refused configuration, refused transfer, and fatal error produce a line at the level its rule sets? (L6, L7, L8, L9, L10, L11, L12)
 - [ ] Is every value a field named from the vocabulary or under one of its prefixes, every bundle event carrying `bundle.id`, every peer named by address and node ID, every value recorded with `%`, and every error with its causes? (L13, L14, L15, L16, L17, L18)
 - [ ] Does session or request context come from a span, passed into spawned tasks, with every `info!` and higher event carrying its own identifying fields? (L19)
-- [ ] Is every message a constant, single-line string, with no raw wire bytes and each failure logged once where it is handled? (L20, L21, L22, L23)
+- [ ] Is every message a constant, single-line string, with no raw wire bytes, each repeated failure logged once at its level and then at `debug!` until it recovers, and each failure logged once where it is handled? (L20, L21, L22, L23)
 - [ ] Does every diagnostic go through `tracing`, and does every subscriber apply the `hardy-otel` crate filter? (L24)
 - [ ] Does no secret reach a log? (C49)
