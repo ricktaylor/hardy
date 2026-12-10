@@ -101,6 +101,13 @@ impl ConnectionPool {
         }
     }
 
+    fn transfer_mtu(&self) -> u64 {
+        self.inner
+            .lock()
+            .trace_expect("Failed to lock mutex")
+            .transfer_mtu
+    }
+
     fn idle_count(&self) -> usize {
         self.inner
             .lock()
@@ -399,12 +406,7 @@ impl ConnectionRegistry {
             .lock()
             .trace_expect("Failed to lock mutex")
             .get(remote_addr)
-            .map(|pool| {
-                pool.inner
-                    .lock()
-                    .trace_expect("Failed to lock mutex")
-                    .transfer_mtu
-            })
+            .map(|pool| pool.transfer_mtu())
     }
 
     pub fn transfer_permits(&self, remote_addr: SocketAddr) -> Arc<Semaphore> {
@@ -618,6 +620,17 @@ impl ConnectionRegistry {
             .cloned();
 
         if let Some(pool) = pool {
+            // RFC 9174 Section 4.6: no transfer is longer than the peer's
+            // Transfer MRU. The pool's value fits every session in it, so a
+            // longer bundle fails before a session is chosen.
+            let transfer_mtu = pool.transfer_mtu();
+            if bundle.len() as u64 > transfer_mtu {
+                debug!(
+                    "Bundle of {} bytes exceeds the peer's Transfer MRU of {transfer_mtu} bytes",
+                    bundle.len()
+                );
+                return Ok(TransferOutcome::Failed);
+            }
             match pool.try_send(bundle, on_busy).await {
                 Ok(r) => return Ok(r),
                 Err(b) => {
@@ -1042,6 +1055,42 @@ mod tests {
         }
 
         assert_eq!(registry.transfer_mtu(&addr(4556)), Some(50));
+    }
+
+    // RFC 9174 Section 4.6. The session's receiver is closed, so a bundle
+    // offered to it would come back as `Err`.
+    #[tokio::test]
+    async fn forward_fails_a_bundle_over_the_transfer_mtu_before_a_session() {
+        let registry = registry();
+        let (mut conn, rx) = conn(1);
+        drop(rx);
+        conn.transfer_mtu = 8;
+        registry
+            .register_session(Arc::new(MockSink), conn, addr(4556), Origin::Dialled, None)
+            .await;
+
+        let r = registry
+            .forward(&addr(4556), Bytes::from_static(b"123456789"), OnBusy::Queue)
+            .await;
+
+        assert_eq!(r, Ok(TransferOutcome::Failed));
+    }
+
+    #[tokio::test]
+    async fn forward_sends_a_bundle_of_exactly_the_transfer_mtu() {
+        let registry = registry();
+        let (mut conn, rx) = conn(1);
+        conn.transfer_mtu = 8;
+        serve_completed(rx);
+        registry
+            .register_session(Arc::new(MockSink), conn, addr(4556), Origin::Dialled, None)
+            .await;
+
+        let r = registry
+            .forward(&addr(4556), Bytes::from_static(b"12345678"), OnBusy::Queue)
+            .await;
+
+        assert_eq!(r, Ok(TransferOutcome::Completed));
     }
 
     // `add` is the path the constructor's check does not cover.

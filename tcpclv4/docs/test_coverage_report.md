@@ -55,7 +55,7 @@ The crate has 118 unit tests in `src/` and 15 integration tests in `tests/config
 | UT-TCP-10 | `connection/mod.rs` | 2 | Transfer permits bounded per peer, and evicted with the peer's last session |
 | UT-TCP-11 | `connection/mod.rs` | 1 | Accepted sessions never make a pool dialable |
 | UT-TCP-12 | `tcpclv4.rs` | 1 | `transmit` never dials an address only accepted sessions reached |
-| UT-TCP-13 | `session.rs`, `connection/mod.rs`, `tcpclv4.rs` | 4 | No transfer longer than the peer's Transfer MRU: refused by `forward` and by the session, a bundle of exactly the limit sent, the pool's smallest limit kept |
+| UT-TCP-13 | `connection/mod.rs`, `tcpclv4.rs` | 4 | No transfer longer than the peer's Transfer MRU: refused by `forward` and before a session is chosen, a bundle of exactly the limit sent, the pool's smallest limit kept |
 
 ### Fuzz Tests
 
@@ -103,7 +103,7 @@ TCP-01 to TCP-10 are covered by interop testing (9) or fuzz testing (1), and TCP
 | UT-TCP-10 | Per-peer Transfer Permits | `src/connection/mod.rs` | **Complete** (`connection::transfer_permits_are_bounded_per_peer`, `connection::a_peers_transfer_permits_go_with_its_last_session`) |
 | UT-TCP-11 | Accepted Pools Stay Undialable | `src/connection/mod.rs` | **Complete** (`connection::accepted_sessions_never_make_a_pool_dialable`) |
 | UT-TCP-12 | No Dial to an Accepted Pool's Address | `src/tcpclv4.rs` | **Complete** (`tcpclv4::transmit_never_dials_an_address_only_accepted_sessions_reached`) |
-| UT-TCP-13 | Peer Transfer MRU | `src/session.rs`, `src/connection/mod.rs`, `src/tcpclv4.rs` | **Complete** (`session::forward_to_peer_fails_a_bundle_over_the_peers_transfer_mru`, `session::forward_to_peer_sends_a_bundle_of_exactly_the_peers_transfer_mru`, `connection::pool_transfer_mtu_is_the_smallest_of_its_sessions`, `tcpclv4::forward_refuses_a_bundle_over_the_peers_transfer_mru`) |
+| UT-TCP-13 | Peer Transfer MRU | `src/connection/mod.rs`, `src/tcpclv4.rs` | **Complete** (`connection::forward_fails_a_bundle_over_the_transfer_mtu_before_a_session`, `connection::forward_sends_a_bundle_of_exactly_the_transfer_mtu`, `connection::pool_transfer_mtu_is_the_smallest_of_its_sessions`, `tcpclv4::forward_refuses_a_bundle_over_the_peers_transfer_mru`) |
 
 The `config::Config` conversion and schema are covered by `tests/config.rs` (15 tests): each field that can fail reaches the builder (listener bind, trust anchor, CA directory, identity, client auth, required TLS without an identity, the transfer MRU as the declared receive limit); the builder mapping touches no file until `build()`; and, under the `serde` feature, the schema rules the library owns — kebab-case keys parsing into the exact value, a serialized config parsing back to itself, `keepalive-interval: null` refused, a lone identity half refused, out-of-range scalars refused, and unknown keys refused at every level.
 

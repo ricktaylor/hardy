@@ -270,7 +270,6 @@ where
     keepalive_interval: Option<Duration>,
     segment_mtu: usize,
     transfer_mru: usize,
-    transfer_mtu: u64,
     from_sink: mpsc::Receiver<(Bytes, oneshot::Sender<TransferOutcome>)>,
     transfer_id: u64,
     acks: VecDeque<XferAck>,
@@ -299,7 +298,6 @@ where
         keepalive_interval: Option<Duration>,
         segment_mtu: usize,
         transfer_mru: usize,
-        transfer_mtu: u64,
         from_sink: mpsc::Receiver<(Bytes, oneshot::Sender<TransferOutcome>)>,
         cancel_token: CancellationToken,
     ) -> (Self, mpsc::Receiver<Ingest>) {
@@ -317,7 +315,6 @@ where
                 keepalive_interval,
                 segment_mtu,
                 transfer_mru,
-                transfer_mtu,
                 from_sink,
                 transfer_id: 0,
                 acks: VecDeque::new(),
@@ -665,18 +662,6 @@ where
         bundle: Bytes,
         result: oneshot::Sender<TransferOutcome>,
     ) -> Result<(), Error> {
-        // RFC 9174 Section 4.6: no transfer is longer than the peer's Transfer
-        // MRU. Only this bundle fails; the session stays up for the next.
-        if bundle.len() as u64 > self.transfer_mtu {
-            debug!(
-                "Bundle of {} bytes exceeds the peer's Transfer MRU of {} bytes",
-                bundle.len(),
-                self.transfer_mtu
-            );
-            _ = result.send(TransferOutcome::Failed);
-            return Ok(());
-        }
-
         // RFC 9174 Section 5.2.1: a Transfer ID is allocated without rollover.
         if self.transfer_id == u64::MAX {
             debug!("Out of Transfer Ids, closing session");
@@ -1023,7 +1008,6 @@ pub mod tests {
             None,
             segment_mtu,
             transfer_mru,
-            u64::MAX,
             from_sink,
             CancellationToken::new(),
         )
@@ -1447,47 +1431,6 @@ pub mod tests {
     async fn send_once_ignores_reserved_bits_in_acks() {
         let segments = run_send_once(250, 100, 0xFC).await;
         assert_eq!(segments.len(), 3);
-    }
-
-    // RFC 9174 Section 4.6. The reader holds no acknowledgment, so a transfer
-    // that started would end the session with an error.
-    #[tokio::test]
-    async fn forward_to_peer_fails_a_bundle_over_the_peers_transfer_mru() {
-        let (writer_tx, _written) = stub_writer();
-        let (mut session, _ingest_rx) = test_session(
-            empty::<Result<Message, codec::Error>>(),
-            writer_tx,
-            1024,
-            1 << 20,
-        );
-        session.transfer_mtu = 8;
-        let (result_tx, result_rx) = oneshot::channel();
-
-        session
-            .forward_to_peer(Bytes::from_static(b"123456789"), result_tx)
-            .await
-            .unwrap();
-
-        assert_eq!(result_rx.await, Ok(TransferOutcome::Failed));
-        assert_eq!(session.transfer_id, 0);
-    }
-
-    #[tokio::test]
-    async fn forward_to_peer_sends_a_bundle_of_exactly_the_peers_transfer_mru() {
-        let (writer_tx, _written) = stub_writer();
-        // Pending after the acknowledgment, as a peer that keeps the session.
-        let reader = stream::iter([Ok(Message::TransferAck(ack(0, true, true, 8)))])
-            .chain(stream::pending());
-        let (mut session, _ingest_rx) = test_session(reader, writer_tx, 1024, 1 << 20);
-        session.transfer_mtu = 8;
-        let (result_tx, result_rx) = oneshot::channel();
-
-        session
-            .forward_to_peer(Bytes::from_static(b"12345678"), result_tx)
-            .await
-            .unwrap();
-
-        assert_eq!(result_rx.await, Ok(TransferOutcome::Completed));
     }
 
     // RFC 9174 Section 5.2.4.

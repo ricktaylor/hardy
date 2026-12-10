@@ -318,7 +318,6 @@ impl ConnectionContext {
             keepalive_duration,
             negotiate_segment_mtu(segment_mtu, peer_init.segment_mru),
             usize::try_from(self.transfer_mru.get()).unwrap_or(usize::MAX),
-            peer_init.transfer_mru,
             rx,
             cancel_token,
         );

@@ -318,7 +318,6 @@ impl Connector {
             // guard stays satisfiable.
             usize::try_from(self.context.transfer_mru.get().min(isize::MAX as u64))
                 .expect("clamped into the addressable range"),
-            peer_init.transfer_mru,
             rx,
             cancel_token,
         );
