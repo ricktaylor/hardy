@@ -101,7 +101,12 @@ impl Source {
             allocator_id: 0,
             node_number: rng.random_range(1..=16383),
         };
-        let service_number = rng.random_range(1..=127);
+        // RFC 9758 §9.3: the Private Use range 0x0100..0x7FFF, clear of 7,
+        // which legacy echo services use, and of 128..255, where the
+        // well-known echo service number will be; an echo service does not
+        // answer a request from an echo service endpoint
+        // (draft-ietf-dtn-echo-service §3.3.1).
+        let service_number = rng.random_range(0x0100..=0x7FFF);
         Self {
             endpoint: Endpoint {
                 eid: Eid::Ipn {
@@ -525,6 +530,21 @@ mod tests {
     struct Args {
         #[command(flatten)]
         node: Options,
+    }
+
+    // RFC 9758 §9.3: the service number comes from the Private Use range
+    // 0x0100..0x7FFF, clear of 7 and of 128..255.
+    #[test]
+    fn random_source_service_number_is_private_use() {
+        for _ in 0..100 {
+            let Service::Ipn(service_number) = Source::random().service else {
+                panic!("an ipn service");
+            };
+            assert!(
+                (0x0100..=0x7FFF).contains(&service_number),
+                "{service_number}"
+            );
+        }
     }
 
     fn transport(args: &[&str]) -> Result<Transport, TransportError> {
