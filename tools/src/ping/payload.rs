@@ -5,7 +5,7 @@ use super::Command;
 use crate::duration::format_duration;
 
 // The echo-service draft defines no payload wire format — the echo reflects the
-// payload unchanged and never parses it (see draft-taylor-dtn-echo-service). This
+// payload unchanged and never parses it (see draft-ietf-dtn-echo-service). This
 // is purely the `bp ping` client's own internal format: a CBOR-encoded sequence
 // number so responses can be matched to requests, followed by optional 0xAA
 // padding for path-MTU probing. RTT timing and response validation are held in

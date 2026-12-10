@@ -66,7 +66,7 @@ bp ping [OPTIONS] DESTINATION [PEER]
 | `--no-payload-crc` | Disable CRC on the payload block only. Use for DTNME compatibility. | CRC enabled |
 | `--lax-rfc9171` | Relax the RFC 9171 ingress validity checks on received bundles: accept a bundle whose primary block has no CRC or BIB, and one with an unclocked creation timestamp and no Bundle Age block. | Off |
 | `--via` *NODE* | Node ID of the next hop to route the destination through. Needed whenever the peer is not the destination's own node. | The destination's own node |
-| `-S`, `--source` *EID* | Source EID. It must name a service: its node ID is the embedded BPA's node ID, and its service is the endpoint the pings are sent from. | A random ipn endpoint |
+| `-S`, `--source` *EID* | Source EID. It must name a service: its node ID is the embedded BPA's node ID, and its service is the endpoint the pings are sent from. | A random ipn endpoint whose service number is in the Private Use range 256–32767 (RFC 9758 §9.3), clear of 7 and of the range 128–255 from which the well-known echo service number will come |
 
 Beyond the first hop, a reply has to find its way back to the node ID `bp ping` runs as, which is the network's business: give `-S` a node ID the network already routes back through the peer.
 
@@ -218,7 +218,7 @@ bp send [OPTIONS] DESTINATION [PEER]
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `-S`, `--source` *EID* | Source EID. It must name a service: its node ID is the embedded BPA's node ID, and its service is the endpoint the bundle is sent from and the reports come back to. A node's administrative endpoint, such as `ipn:1.0`, is refused. | A random ipn endpoint |
+| `-S`, `--source` *EID* | Source EID. It must name a service: its node ID is the embedded BPA's node ID, and its service is the endpoint the bundle is sent from and the reports come back to. A node's administrative endpoint, such as `ipn:1.0`, is refused. | A random ipn endpoint whose service number is in the Private Use range 256–32767 (RFC 9758 §9.3), clear of 7 and of the range 128–255 from which the well-known echo service number will come |
 | `--via` *NODE* | Node ID of the next hop to route the destination through. | The destination's own node |
 | `-l`, `--lifetime` *DUR* | Bundle lifetime. | `1h` |
 | `-r`, `--report` *KIND* | Status report kind to request: `received`, `forwarded`, `delivered`, `deleted` or `all`. Repeatable. | None |

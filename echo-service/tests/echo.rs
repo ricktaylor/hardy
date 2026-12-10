@@ -12,6 +12,10 @@ use hardy_bpa::{
 use hardy_bpv7::{
     // `Flags` is the bundle's; the block's flags are aliased (C20).
     block::{Flags as BlockFlags, Type},
+    bpsec::{
+        encryptor::{Context as EncryptContext, Encryptor},
+        key::{EncAlgorithm, Key, Operation, Type as KeyType},
+    },
     builder::Builder,
     bundle::{Flags, Id},
     crc::CrcType,
@@ -20,6 +24,7 @@ use hardy_bpv7::{
     parse::{Parsed, parse},
 };
 use hardy_echo_service::EchoService;
+use rand::{TryRng, rngs::SysRng};
 use time::OffsetDateTime;
 
 // A `ServiceSink` that records the bytes of every bundle the service sends.
@@ -45,7 +50,7 @@ impl ServiceSink for RecordingSink {
     }
 }
 
-const ENDPOINT: &str = "ipn:2.1";
+const ENDPOINT: &str = "ipn:2.7";
 const LIFETIME: Duration = Duration::from_secs(7200);
 
 fn request(source: Eid, flags: Flags) -> Box<[u8]> {
@@ -77,13 +82,20 @@ fn request_with_crc_types(primary: CrcType, payload: CrcType) -> Box<[u8]> {
         .1
 }
 
-// Returns the bytes of every response the service sends for `data`.
+// Returns the bytes of every response a service registered on `ENDPOINT`
+// sends for `data`.
 async fn deliver(data: &[u8]) -> Vec<Vec<u8>> {
+    deliver_to(ENDPOINT, data).await
+}
+
+// Returns the bytes of every response a service registered on `endpoint`
+// sends for `data`.
+async fn deliver_to(endpoint: &str, data: &[u8]) -> Vec<Vec<u8>> {
     let service = EchoService::new();
     let responses = Arc::new(Mutex::new(Vec::new()));
     service
         .on_register(
-            &ENDPOINT.parse().unwrap(),
+            &endpoint.parse().unwrap(),
             Box::new(RecordingSink(responses.clone())),
         )
         .await;
@@ -206,4 +218,83 @@ async fn the_response_primary_block_keeps_crc32c() {
     let responses = deliver(&request).await;
     let Parsed { bundle, .. } = only_response(&responses);
     assert_eq!(bundle.primary.crc_type, CrcType::CRC32_CASTAGNOLI);
+}
+
+// RFC 9172 §1.4 makes the destination the security acceptor of a BCB over the
+// payload; the service holds no keys, so it reflects nothing rather than the
+// ciphertext.
+#[tokio::test]
+async fn no_response_to_an_encrypted_payload() {
+    let source: Eid = "ipn:1.1".parse().unwrap();
+    let (bundle, data) = Builder::new(source.clone(), ENDPOINT.parse().unwrap())
+        .with_lifetime(LIFETIME)
+        .with_payload(b"echo-me".as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+
+    // Immaterial key value: generated per the no-literal-keys rule.
+    let mut key_bytes = vec![0u8; 32];
+    SysRng.try_fill_bytes(&mut key_bytes).unwrap();
+    let key = Key {
+        key_type: KeyType::octet_sequence(key_bytes),
+        key_algorithm: None,
+        enc_algorithm: Some(EncAlgorithm::A256GCM),
+        operations: Some([Operation::Encrypt].into_iter().collect()),
+        id: None,
+        key_use: None,
+    };
+    let request = Encryptor::new(&bundle, &data)
+        .encrypt_block(1, EncryptContext::AES_GCM(Default::default()), source, &key)
+        .map_err(|(_, e)| e)
+        .unwrap()
+        .rebuild()
+        .unwrap();
+
+    assert!(deliver(&request).await.is_empty());
+}
+
+// draft-ietf-dtn-echo-service §3.3.1: a request from the well-known echo
+// service number is another echo service's response.
+#[tokio::test]
+async fn no_response_to_a_request_from_the_well_known_echo_service_number() {
+    let request = request("ipn:1.128".parse().unwrap(), Flags::default());
+    assert!(deliver(&request).await.is_empty());
+}
+
+// draft-ietf-dtn-echo-service §3.3.1: so is a request from the service number
+// this node registers its echo service on.
+#[tokio::test]
+async fn no_response_to_a_request_from_the_registered_echo_service_number() {
+    let request = request("ipn:1.7".parse().unwrap(), Flags::default());
+    assert!(deliver(&request).await.is_empty());
+}
+
+// The registered service is compared by its service, so a dtn-scheme echo
+// endpoint recognises its own service name on another node.
+#[tokio::test]
+async fn no_response_to_a_request_from_the_registered_echo_service_name() {
+    let endpoint = "dtn://node/echo";
+    let request = Builder::new(
+        "dtn://other/echo".parse().unwrap(),
+        endpoint.parse().unwrap(),
+    )
+    .with_lifetime(LIFETIME)
+    .with_payload(b"echo-me".as_slice().into())
+    .build(CreationTimestamp::now())
+    .unwrap()
+    .1;
+    assert!(deliver_to(endpoint, &request).await.is_empty());
+}
+
+// draft-ietf-dtn-echo-service §3.3.2: the response is assigned its own
+// creation timestamp, never the request's.
+#[tokio::test]
+async fn the_response_has_its_own_creation_timestamp() {
+    let request = request("ipn:1.1".parse().unwrap(), Flags::default());
+    let Parsed { bundle, .. } = parse(Bytes::copy_from_slice(&request)).unwrap();
+    let request_timestamp = bundle.primary.id.timestamp;
+
+    let responses = deliver(&request).await;
+    let Parsed { bundle, .. } = only_response(&responses);
+    assert_ne!(bundle.primary.id.timestamp, request_timestamp);
 }
