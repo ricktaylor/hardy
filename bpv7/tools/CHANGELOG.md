@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `create --lifetime` and `update-primary --lifetime` are parsed with `jiff`, replacing the unmaintained `humantime`. Days and weeks count as 24-hour multiples; months and years, which have no fixed length, are refused (`--lifetime 1year` is now an error; write `365d`). `inspect` prints the lifetime and bundle age as whole days plus the rest balanced up to hours (`1d`, `30d`, `2d 16m 40s`), not humantime's `1day`, `30days` or `1month`.
 
 ### Fixed
+- `rewrite` fails with "bundle has no creation time and no Bundle Age block" on a bundle without a creation time whose Bundle Age block fails to decrypt, as the BPA drops such a bundle. It removed the block, as RFC 9172 §5.1.1 has it remove any other non-payload target that fails to decrypt, and wrote a bundle without the block RFC 9171 §4.4.2 requires.
 - `inspect` lists a non-fragment bundle's primary flags: every flag after "Is a fragment", and the report-to note, sat inside the fragment check, so only a fragment's flags were printed. The note that status time is requested without reports now appears only when the bundle requests no status report at all, not whenever one of the four is unrequested.
 
 ### Removed

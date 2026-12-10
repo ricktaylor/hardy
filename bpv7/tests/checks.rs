@@ -340,6 +340,35 @@ fn classify_reports_the_facts_with_the_delete_verdict() {
     ));
 }
 
+// RFC 9171 §4.4.2: a removal request can name the Bundle Age block a bundle
+// without a creation time must keep, as a target that failed to decrypt
+// (RFC 9172 §5.1.1) can be. The bundle cannot then be kept, and
+// `apply_rewrites` returns that as an error, not a panic.
+#[test]
+fn apply_rewrites_refuses_to_remove_a_required_bundle_age() {
+    let (_, data) = builder::Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+        .with_payload(b"payload data".as_slice().into())
+        .build(creation_timestamp::CreationTimestamp::from_parts(None, 1))
+        .unwrap();
+    let (bytes, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&data)).unwrap();
+    let age = *raw
+        .blocks
+        .iter()
+        .find(|(_, b)| b.block_type == block::Type::BundleAge)
+        .expect("the builder adds a Bundle Age block")
+        .0;
+    assert!(matches!(
+        rewrite::apply_rewrites(
+            &bytes,
+            &raw,
+            &empty_keys(),
+            HashMap::new(),
+            HashSet::from([age])
+        ),
+        Err(Error::MissingBundleAge)
+    ));
+}
+
 // End-to-end tests for the BCB-covered BIB re-encryption cascade through
 // `parse_full_for_test` → `rewrite::apply_rewrites` →
 // `bpsec::edit::BPSecEditor::remove_blocks` (which internally calls the
