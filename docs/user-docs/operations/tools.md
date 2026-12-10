@@ -64,7 +64,7 @@ bp ping [OPTIONS] DESTINATION [PEER]
 | `-t`, `--ttl` *N* | Hop count limit (like IP TTL). | No limit |
 | `--lifetime` *DUR* | Bundle lifetime (time-based expiry). | Auto-calculated |
 | `--no-payload-crc` | Disable CRC on the payload block only. Use for DTNME compatibility. | CRC enabled |
-| `--lax-rfc9171` | Relax the RFC 9171 ingress validity checks on received bundles: accept a bundle whose primary block has no CRC or BIB, and one with an unclocked creation timestamp and no Bundle Age block. | Off |
+| `--lax-rfc9171` | Relax the RFC 9171 validity check on received bundles: accept a bundle whose primary block has no CRC or BIB. | Off |
 | `--via` *NODE* | Node ID of the next hop to route the destination through. Needed whenever the peer is not the destination's own node. | The destination's own node |
 | `-S`, `--source` *EID* | Source EID. It must name a service: its node ID is the embedded BPA's node ID, and its service is the endpoint the pings are sent from. | A random ipn endpoint |
 
@@ -226,7 +226,7 @@ bp send [OPTIONS] DESTINATION [PEER]
 | `--do-not-fragment` | Set the "do not fragment" bundle processing control flag. | Off |
 | `-p`, `--payload` *TEXT* | Payload text. | An empty payload |
 | `-f`, `--file` *PATH* | Read the payload from a file; `-` reads stdin. Conflicts with `--payload`. | -- |
-| `--lax-rfc9171` | Relax the RFC 9171 ingress validity checks on received bundles, as for `bp ping`. | Off |
+| `--lax-rfc9171` | Relax the RFC 9171 validity check on received bundles, as for `bp ping`. | Off |
 | `-v`, `--verbose`[=*LEVEL*] | Enable verbose output (`trace`, `debug`, `info`, `warn`, `error`). | Off |
 | `--cla` *NAME\|PATH* | CLA to use: the built-in `tcpclv4`, or the path to an external CLA binary. Any other value is refused when the command line is parsed. | `tcpclv4` |
 | `--cla-args` *ARGS* | Arguments for the external CLA binary. | -- |
