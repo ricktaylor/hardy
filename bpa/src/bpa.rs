@@ -250,7 +250,7 @@ impl Bpa {
     /// completion before this returns: recovery's checkpoint resets assume
     /// a quiescent store, so CLAs and services must only be registered
     /// after `start` resolves.
-    #[cfg_attr(feature = "instrument", instrument(skip(self)))]
+    #[cfg_attr(feature = "instrument", instrument(skip_all))]
     pub async fn start(&self, recover_storage: bool) {
         otel_metrics::init();
 
@@ -309,7 +309,7 @@ impl Bpa {
 
 #[async_trait]
 impl BpaRegistration for Bpa {
-    #[cfg_attr(feature = "instrument", instrument(skip(self, application)))]
+    #[cfg_attr(feature = "instrument", instrument(skip_all, fields(service.id = %service_id)))]
     async fn register_application(
         &self,
         service_id: hardy_bpv7::eid::Service,
@@ -326,7 +326,7 @@ impl BpaRegistration for Bpa {
             .await
     }
 
-    #[cfg_attr(feature = "instrument", instrument(skip(self, service)))]
+    #[cfg_attr(feature = "instrument", instrument(skip_all, fields(service.id = %service_id)))]
     async fn register_service(
         &self,
         service_id: hardy_bpv7::eid::Service,
@@ -343,7 +343,7 @@ impl BpaRegistration for Bpa {
             .await
     }
 
-    #[cfg_attr(feature = "instrument", instrument(skip(self, cla, policy)))]
+    #[cfg_attr(feature = "instrument", instrument(skip_all, fields(cla = %name)))]
     async fn register_cla(
         &self,
         name: String,
@@ -376,7 +376,7 @@ impl BpaRegistration for Bpa {
             .await
     }
 
-    #[cfg_attr(feature = "instrument", instrument(skip(self, agent)))]
+    #[cfg_attr(feature = "instrument", instrument(skip_all, fields(route.source = %name)))]
     async fn register_routing_agent(
         &self,
         name: String,

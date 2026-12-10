@@ -274,7 +274,7 @@ impl ServiceRegistryBuilder {
         if self.services.iter().any(|(id, _)| *id == service_id) {
             return Err(services::Error::ServiceIdInUse(service_id.to_string()));
         }
-        debug!(service = %service_id, "service configured");
+        debug!(service.id = %service_id, "service configured");
         self.services.push((service_id, service));
         Ok(())
     }
@@ -326,7 +326,7 @@ impl ServiceRegistry {
                 .register(&service_id, service, node_ids, rib, dispatcher)
                 .await
             {
-                error!(service = %service_id, error = %e, "configured service not registered");
+                error!(service.id = %service_id, error = %e, "configured service not registered");
             }
         }
     }

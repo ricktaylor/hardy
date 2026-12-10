@@ -150,7 +150,7 @@ impl Store {
     }
 
     /// Load bundle data by storage name (read-through cache).
-    #[cfg_attr(feature = "instrument", instrument(skip(self)))]
+    #[cfg_attr(feature = "instrument", instrument(skip_all, fields(storage.name = %storage_name)))]
     pub async fn load_data(&self, storage_name: &str) -> Option<Bytes> {
         self.bundle_storage
             .load(storage_name)
@@ -166,7 +166,7 @@ impl Store {
             .trace_expect("Failed to save bundle data")
     }
 
-    #[cfg_attr(feature = "instrument", instrument(skip(self)))]
+    #[cfg_attr(feature = "instrument", instrument(skip_all, fields(storage.name = %storage_name)))]
     pub async fn delete_data(&self, storage_name: &str) {
         self.bundle_storage
             .delete(storage_name)
@@ -216,7 +216,7 @@ impl Store {
         if m.id() != bundle_id {
             error!(
                 bundle.id = %bundle_id,
-                returned = %m.id(),
+                storage.bundle_id = %m.id(),
                 "metadata storage returned a different bundle"
             );
             None
@@ -244,7 +244,7 @@ impl Store {
     // Compare-and-swap from the caller's snapshot status: the arbiter for
     // writers racing the peer sweeps, the expiry reaper, and each other.
     // Gauges move only when the swap wins.
-    #[cfg_attr(feature = "instrument", instrument(skip(self, bundle),fields(bundle.id = %bundle.id())))]
+    #[cfg_attr(feature = "instrument", instrument(skip_all, fields(bundle.id = %bundle.id())))]
     pub async fn swap_status(&self, bundle: &mut Bundle, status: &BundleStatus) -> bool {
         let swapped = self
             .metadata_storage

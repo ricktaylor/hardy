@@ -256,8 +256,8 @@ where
 
         // A failed close drops fed-but-unflushed messages; retransmission
         // covers them, and the log line helps whoever debugs the peer's retry.
-        if self.writer.close().await.is_err() {
-            debug!("transport close failed, unflushed messages dropped");
+        if let Err(e) = self.writer.close().await {
+            debug!(error = %e, "transport close failed, unflushed messages dropped");
         }
     }
 

@@ -65,7 +65,7 @@ impl Dispatcher {
     /// Pure sugar over [`originate_streamed`](Self::originate_streamed): a
     /// resident payload is a one-segment stream (`Bytes` is a
     /// `Receiver<Segment>`), and its length is the declaration.
-    #[cfg_attr(feature = "instrument", instrument(skip(self, payload)))]
+    #[cfg_attr(feature = "instrument", instrument(skip_all, fields(bundle.source = %source, bundle.destination = %destination)))]
     pub async fn originate(
         &self,
         source: Eid,
@@ -100,7 +100,7 @@ impl Dispatcher {
     /// [`DuplicateBundle`](Error::DuplicateBundle) can only mean
     /// a collision with a pre-restart bundle (a wall clock that stepped
     /// backwards across a restart); the caller may resend.
-    #[cfg_attr(feature = "instrument", instrument(skip(self, stream)))]
+    #[cfg_attr(feature = "instrument", instrument(skip_all, fields(bundle.source = %source, bundle.destination = %destination)))]
     pub async fn originate_streamed(
         &self,
         source: Eid,
@@ -236,7 +236,7 @@ impl Dispatcher {
     /// seat. A producer that goes away before the final segment cancels
     /// the send: nothing is stored, and the caller gets
     /// [`StreamCancelled`](Error::StreamCancelled).
-    #[cfg_attr(feature = "instrument", instrument(skip(self, stream)))]
+    #[cfg_attr(feature = "instrument", instrument(skip_all, fields(bundle.source = %expected_source)))]
     pub async fn originate_raw(
         &self,
         expected_source: &Eid,

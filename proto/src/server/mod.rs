@@ -5,8 +5,14 @@
 
 use std::collections::BTreeMap;
 
+// `Mutex` in the crate root is the spin lock. The stream table is iterated
+// under its lock, and a spin lock is for O(1) critical sections only.
+use hardy_async::{
+    CancellationToken,
+    sync::{Mutex as SyncMutex, spin::Once},
+};
+
 use super::*;
-use hardy_async::{CancellationToken, sync::spin::Once};
 use proxy::*;
 
 mod application;
@@ -17,7 +23,7 @@ mod service;
 /// The streams the server holds open, each named by its service and the name
 /// it registered, for the shutdown log.
 #[derive(Clone, Default)]
-struct OpenStreams(Arc<Mutex<StreamTable>>);
+struct OpenStreams(Arc<SyncMutex<StreamTable>>);
 
 #[derive(Default)]
 struct StreamTable {
@@ -43,7 +49,9 @@ impl OpenStreams {
     }
 }
 
-/// One open stream; dropping it removes it from its [`OpenStreams`].
+/// One stream in an [`OpenStreams`] table.
+///
+/// Dropping it removes the stream from the table.
 struct OpenStream {
     streams: OpenStreams,
     service: &'static str,
@@ -51,9 +59,10 @@ struct OpenStream {
 }
 
 impl OpenStream {
-    fn name(&self, registered: impl core::fmt::Display) {
-        if let Some(name) = self.streams.0.lock().names.get_mut(&self.id) {
-            *name = format!("{}:{registered}", self.service);
+    fn set_name(&self, name: impl Display) {
+        let name = format!("{}:{name}", self.service);
+        if let Some(entry) = self.streams.0.lock().names.get_mut(&self.id) {
+            *entry = name;
         }
     }
 }
@@ -64,11 +73,11 @@ impl Drop for OpenStream {
     }
 }
 
-/// Holds a session until its stream closes, or until the server stops, which
-/// closes the stream: the graceful shutdown waits for every open stream, and a
-/// registered component's stream otherwise stays open until the BPA
-/// unregisters it.
-async fn hold<S, R>(proxy: &RpcProxy<S, R>, server: &CancellationToken)
+/// Waits until the stream closes, and closes it if the server stops first.
+///
+/// The graceful shutdown waits for every open stream, and a registered
+/// component's stream stays open until the BPA unregisters it.
+async fn close_on_shutdown<S, R>(proxy: &RpcProxy<S, R>, cancel: &CancellationToken)
 where
     R: RecvMsg + Send + 'static,
     R::Msg: Send,
@@ -77,7 +86,7 @@ where
 {
     tokio::select! {
         () = proxy.cancelled() => {}
-        () = server.cancelled() => proxy.shutdown().await,
+        () = cancel.cancelled() => proxy.shutdown().await,
     }
 }
 
@@ -205,7 +214,7 @@ impl GrpcServer {
         )
         .with_nodelay(Some(true));
         let streams = self.streams.clone();
-        let sessions = self.session_tasks.cancel_token().clone();
+        let session_cancel = self.session_tasks.cancel_token().clone();
         tonic::transport::Server::builder()
             .add_routes(self.routes)
             .add_service(health_service)
@@ -214,10 +223,10 @@ impl GrpcServer {
                 let names = streams.names();
                 info!(
                     grpc.streams = names.len(),
-                    grpc.sessions = %names.join(" "),
+                    grpc.stream_names = %names.join(" "),
                     "gRPC server stopping, closing open streams"
                 );
-                sessions.cancel();
+                session_cancel.cancel();
             })
             .await?;
         info!("gRPC streams closed, waiting for sessions to end");

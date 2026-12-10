@@ -115,8 +115,9 @@ impl Peer {
         // always exists.
         let queue = self.queues.get(queue as usize).unwrap_or_else(|| {
             warn!(
+                bundle.id = %bundle.id(),
                 peer.addr = %self.cla_addr,
-                queue,
+                peer.queue = queue,
                 "egress policy chose a queue that does not exist, queue 0 used"
             );
             &self.queues[0]

@@ -25,7 +25,7 @@ CHECKS = {
 }
 # A deletion event, in either build's words; a report of a deletion, a route
 # whose action is Drop, and a recovery summary are not deletions.
-DELETION = re.compile(r"^(bundle deleted|bundle already resolved, duplicate copy dropped|Route lookup silently drops|[Dd]eleting bundle|[Dd]ropping bundle|Bundle .*(deleted|dropped))")
+DELETION = re.compile(r"^(bundle deleted|bundle already resolved, duplicate copy dropped|Route lookup silently drops|[Dd]eleting bundle|[Dd]ropping bundle|Bundle .*(deleted|dropped)|[^=]* deleted(?= |$))")
 TARGET = re.compile(r"(?:^|[}:] )[a-z_][a-z0-9_]*(?:::[a-z0-9_]+)*: ")
 DEBUG_VALUE = re.compile(r'Some\(|\bNone\b|\b[A-Z]\w+ \{ |\bErr\(|\bOk\(|\\"|\b[A-Z]\w+\(\d')
 

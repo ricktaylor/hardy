@@ -167,7 +167,11 @@ impl Dispatcher {
                 // accumulated header bytes and the declared whole-bundle
                 // size — an over-cap bundle, resident or still on the
                 // wire, refuses before a single payload byte drains.
-                debug!(size, max, "bundle refused, larger than max_bundle_size");
+                debug!(
+                    bundle.len = size,
+                    bundle.max_len = max,
+                    "bundle refused, larger than max_bundle_size"
+                );
                 return Received::Refused;
             }
             Err(HeaderFailure::Invalid { error, report }) => {
@@ -210,7 +214,7 @@ impl Dispatcher {
         if u != 0 {
             debug!(
                 bundle.id = %hv.bundle.primary.id,
-                flags = %format_args!("{u:#x}"),
+                bundle.flags = %format_args!("{u:#x}"),
                 "primary block has unrecognised flag bits set"
             );
         }

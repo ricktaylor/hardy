@@ -118,7 +118,7 @@ impl ConnectionPool {
                 warn!(
                     peer.addr = %self.remote_addr,
                     peer.node = %node_id,
-                    pool.node = %node,
+                    peer.adjacency = %node,
                     "session names another node than its address's adjacency, adjacency kept"
                 );
             }
@@ -514,14 +514,15 @@ impl ConnectionRegistry {
         let held = self.reconcile(&node).await;
         if advertised {
             match held {
-                // The BPA logs the change of its peers (L25); another
-                // address of the node still holds the adjacency.
+                // The BPA logs its peers, and another address of the node
+                // still holds the adjacency.
                 NodeAdjacency::Held => debug!(
                     peer.addr = %pool.remote_addr,
                     peer.node = %node,
                     "adjacency held through another address of the node"
                 ),
-                NodeAdjacency::NotHeld => warn!(
+                // The BPA logs the peer's removal.
+                NodeAdjacency::NotHeld => debug!(
                     peer.addr = %pool.remote_addr,
                     peer.node = %node,
                     "adjacency removed, node unreachable until its next session"
@@ -1375,15 +1376,8 @@ mod tests {
         fn exit(&self, _span: &SpanId) {}
     }
 
-    fn adjacency_event(level: Level, message: &str, port: u16, node: &NodeId) -> (Level, String) {
-        (
-            level,
-            format!("{message} peer.addr={} peer.node={node}", tcp(port)),
-        )
-    }
-
-    // Debug lines are not asserted: an address the node holds through
-    // another changes no reachability, so it is logged at debug.
+    // Debug lines are not asserted: the BPA logs its peers, so only a failure
+    // to change an adjacency is logged above debug.
     #[tokio::test]
     async fn adjacency_changes_are_logged() {
         let logs = LogCapture::installed();
@@ -1413,13 +1407,7 @@ mod tests {
                 tcp(50000)
             ),
         );
-        let outage = adjacency_event(
-            Level::WARN,
-            "adjacency removed, node unreachable until its next session",
-            4557,
-            &n,
-        );
-        assert_eq!(logs.take(), vec![add_failure, outage]);
+        assert_eq!(logs.take(), vec![add_failure]);
     }
 
     #[tokio::test]

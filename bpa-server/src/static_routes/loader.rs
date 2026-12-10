@@ -148,13 +148,7 @@ fn routes<'a>(default_priority: u32) -> impl Parser<'a, &'a str, Vec<StaticRoute
         .then_ignore(end())
 }
 
-// Format a parse error with line number, column, source context, and a caret.
-//
-// Example output:
-//   line 3: expected action
-//     ipn:*.*.* Broken
-//               ^
-// The 1-based line and column of byte `offset` in `input`.
+/// Returns the 1-based line and column of byte `offset` in `input`.
 fn locate(input: &str, offset: usize) -> (usize, usize) {
     let before = &input[..offset];
     let line_start = before.rfind('\n').map_or(0, |i| i + 1);
@@ -174,8 +168,9 @@ pub enum LoadError {
     #[error("failed to read '{path}': {error}")]
     Io { path: PathBuf, error: io::Error },
 
-    /// The file does not parse; `line`, `column` and `message` describe
-    /// the first fault.
+    /// The file does not parse.
+    ///
+    /// `line`, `column` and `message` describe the first fault.
     #[error("failed to parse '{path}' at line {line}, column {column}: {message}")]
     Parse {
         path: PathBuf,

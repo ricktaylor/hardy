@@ -186,14 +186,14 @@ impl RouteTable {
         vias
     }
 
-    #[cfg_attr(feature = "instrument", instrument(skip(self, to, trail), fields(to = %to)))]
+    #[cfg_attr(feature = "instrument", instrument(skip_all, fields(route.eid = %to)))]
     pub(super) fn find_recurse<'a>(
         &'a self,
         to: &'a Eid,
         reflect: bool,
         trail: &mut Trail<'a>,
     ) -> Option<LookupResult<'a>> {
-        trace!(eid = %to, "route lookup");
+        trace!(route.eid = %to, "route lookup");
 
         let mut peers: PeerVec<'a> = SmallVec::new();
         for entries in self.routes.values() {
@@ -213,7 +213,7 @@ impl RouteTable {
                             }
                             Action::Route(RouteAction::Via(via)) => {
                                 if trail.contains(&to) {
-                                    trace!(route = %pattern, eid = %to, "recursive route skipped");
+                                    trace!(route = %pattern, route.eid = %to, "recursive route skipped");
                                     continue;
                                 }
                                 trail.push(to);
@@ -242,7 +242,7 @@ impl RouteTable {
                                 return Some(LookupResult::AdminEndpoint);
                             }
                             Action::Internal(InternalAction::Local(service)) => {
-                                trace!(route = %pattern, service = %service.service_id, "local service route matched");
+                                trace!(route = %pattern, service = %service.eid(), "local service route matched");
                                 return Some(LookupResult::Deliver(service.clone()));
                             }
                             Action::Internal(InternalAction::Forward(peer)) => {

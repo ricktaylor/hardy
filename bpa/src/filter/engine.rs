@@ -104,8 +104,8 @@ fn check_verifiers(
             debug!(
                 bundle.id = %ctx.bundle().primary.id,
                 filter = %entry.label,
-                hook,
-                reason = ?reason,
+                filter.hook = hook,
+                reason = reason.as_ref().map(debug),
                 "bundle dropped by a filter"
             );
             metrics::counter!("bpa.filter.filtered", "hook" => hook).increment(1);
@@ -120,7 +120,7 @@ fn check_verifiers(
 // success path pays for no diagnostics.
 #[cold]
 fn rewriter_failed(label: &str, what: &str, e: impl Display) -> ! {
-    error!(filter = %label, failure = what, error = %e, "rewriter failed");
+    error!(filter = %label, filter.failure = what, error = %e, "rewriter failed");
     panic!("Rewriter '{label}' {what}: {e}")
 }
 
@@ -130,7 +130,7 @@ fn rewriter_failed(label: &str, what: &str, e: impl Display) -> ! {
 // Logged, then the panic that aborts the process.
 #[cold]
 fn output_undecodable(hook: &str, e: impl Display) -> ! {
-    error!(hook, error = %e, "filter chain output does not decode");
+    error!(filter.hook = hook, error = %e, "filter chain output does not decode");
     panic!("The {hook} chain's bytes do not decode: {e}")
 }
 
@@ -301,8 +301,8 @@ impl FilterChains {
                     debug!(
                         bundle.id = %bundle.bpv7.primary.id,
                         filter = %entry.label,
-                        hook,
-                        reason = ?reason,
+                        filter.hook = hook,
+                        reason = reason.as_ref().map(debug),
                         "bundle dropped by a filter"
                     );
                     metrics::counter!("bpa.filter.filtered", "hook" => hook).increment(1);

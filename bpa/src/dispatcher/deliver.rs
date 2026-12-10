@@ -12,7 +12,7 @@ use super::*;
 use crate::services::registry::{Service, ServiceImpl};
 
 impl Dispatcher {
-    #[cfg_attr(feature = "instrument", instrument(skip(self, bundle),fields(bundle.id = %bundle.id())))]
+    #[cfg_attr(feature = "instrument", instrument(skip_all, fields(bundle.id = %bundle.id(), service = %service.eid())))]
     pub(super) async fn deliver_bundle(&self, service: Arc<Service>, bundle: bundle::Bundle) {
         let Some((mut bundle, data)) = self.load_data_or_drop(bundle).await else {
             return;

@@ -1,8 +1,9 @@
 use core::num::{NonZeroU32, NonZeroU64};
 
+use tracing::{field, info_span};
+
 use super::*;
 use proto::cla::*;
-use tracing::info_span;
 
 async fn forward(
     cla: &dyn hardy_bpa::cla::Cla,
@@ -79,11 +80,21 @@ impl hardy_bpa::cla::Sink for Sink {
         let bundle = match hardy_bpa::stream::concat_stream(stream, crate::MAX_PAYLOAD_SIZE).await {
             Ok(bundle) => bundle,
             Err(hardy_bpa::stream::ConcatError::Cancelled) => {
-                debug!("bundle stream cancelled mid-transfer, refused");
+                debug!(
+                    peer.addr = peer_addr.map(field::display),
+                    peer.node = peer_node.map(field::display),
+                    "bundle stream cancelled mid-transfer, refused"
+                );
                 return Ok(hardy_bpa::cla::Acceptance::Refused);
             }
             Err(hardy_bpa::stream::ConcatError::TooLarge { size, max }) => {
-                debug!(size, max, "bundle exceeds the gRPC message cap, refused");
+                debug!(
+                    peer.addr = peer_addr.map(field::display),
+                    peer.node = peer_node.map(field::display),
+                    bundle.len = size,
+                    grpc.max_len = max,
+                    "bundle exceeds the gRPC message cap, refused"
+                );
                 return Ok(hardy_bpa::cla::Acceptance::Refused);
             }
         };
@@ -96,12 +107,10 @@ impl hardy_bpa::cla::Sink for Sink {
             .await?
         {
             bpa_to_cla::Msg::Dispatch(response) => map_dispatch_verdict(response.verdict),
-            msg => {
-                unexpected_msg!("unexpected gRPC response", msg);
-                Err(hardy_bpa::cla::Error::Internal(
-                    tonic::Status::internal(format!("Unexpected response: {msg:?}")).into(),
-                ))
-            }
+            msg => Err(hardy_bpa::cla::Error::Internal(
+                tonic::Status::internal(format!("Unexpected response: {}", variant_name(&msg)))
+                    .into(),
+            )),
         }
     }
 
@@ -119,7 +128,8 @@ impl hardy_bpa::cla::Sink for Sink {
         {
             bpa_to_cla::Msg::AddPeer(response) => Ok(response.added),
             msg => Err(hardy_bpa::cla::Error::Internal(
-                tonic::Status::internal(format!("Unexpected response: {msg:?}")).into(),
+                tonic::Status::internal(format!("Unexpected response: {}", variant_name(&msg)))
+                    .into(),
             )),
         }
     }
@@ -136,7 +146,8 @@ impl hardy_bpa::cla::Sink for Sink {
         {
             bpa_to_cla::Msg::RemovePeer(response) => Ok(response.removed),
             msg => Err(hardy_bpa::cla::Error::Internal(
-                tonic::Status::internal(format!("Unexpected response: {msg:?}")).into(),
+                tonic::Status::internal(format!("Unexpected response: {}", variant_name(&msg)))
+                    .into(),
             )),
         }
     }
@@ -164,7 +175,8 @@ impl hardy_bpa::cla::Sink for Sink {
         {
             bpa_to_cla::Msg::TransferOutcome(_) => Ok(()),
             msg => Err(hardy_bpa::cla::Error::Internal(
-                tonic::Status::internal(format!("Unexpected response: {msg:?}")).into(),
+                tonic::Status::internal(format!("Unexpected response: {}", variant_name(&msg)))
+                    .into(),
             )),
         }
     }
@@ -198,7 +210,7 @@ impl ProxyHandler for Handler {
                 }
             }
             _ => {
-                unexpected_msg!("unsolicited gRPC response ignored", msg);
+                debug!(grpc.message = %variant_name(&msg), "unsolicited gRPC response ignored");
                 None
             }
         }
@@ -272,7 +284,8 @@ pub async fn register_cla(
         Some(bpa_to_cla::Msg::Register(response)) => response,
         Some(msg) => {
             return Err(hardy_bpa::cla::Error::Internal(
-                tonic::Status::internal(format!("Unexpected response: {msg:?}")).into(),
+                tonic::Status::internal(format!("Unexpected response: {}", variant_name(&msg)))
+                    .into(),
             ));
         }
     };
@@ -298,8 +311,10 @@ pub async fn register_cla(
         channel_sender,
         channel_receiver,
         handler,
-        Side::Client,
-        info_span!("grpc_session", cla = %name, bpa.addr = %grpc_addr),
+        Side::Client {
+            grpc_addr: grpc_addr.clone(),
+        },
+        info_span!("grpc_session", cla = %name, grpc.addr = %grpc_addr),
     );
 
     // Call on_register(). An absent cap means none was negotiated — a far
@@ -313,7 +328,7 @@ pub async fn register_cla(
     )
     .await;
 
-    debug!(cla = %name, bpa.addr = %grpc_addr, "registered with remote BPA");
+    info!(cla = %name, grpc.addr = %grpc_addr, "registered with remote BPA");
     Ok(node_ids)
 }
 

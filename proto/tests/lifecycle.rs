@@ -1,18 +1,28 @@
-//! Lifecycle tests for gRPC proxy unregistration (LIFE-01 through LIFE-06).
+//! Lifecycle tests for gRPC proxy unregistration (LIFE-01 through LIFE-07).
 //!
 //! These tests validate that stream close correctly triggers cleanup on
 //! both client and server sides for all shutdown scenarios.
 
 mod common;
 
-use common::MockBpa;
-use hardy_bpa::async_trait;
-use hardy_bpa::bpa::BpaRegistration;
-use hardy_bpa::routing::{RoutingAgent, RoutingSink};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use hardy_bpa::{
+    async_trait,
+    bpa::BpaRegistration,
+    routing::{RoutingAgent, RoutingSink},
+};
 use hardy_bpv7::eid::NodeId;
 use hardy_proto::client::RemoteBpa;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use tokio::time::timeout;
+
+use common::MockBpa;
 
 // A mock RoutingAgent that records lifecycle callbacks.
 struct MockRoutingAgent {
@@ -313,10 +323,8 @@ async fn life_06_exactly_once_unregister() {
 
 // LIFE-07: Server shutdown with a component still registered.
 //
-// Stopping the server closes every open stream itself: the graceful
-// shutdown waits for open streams, and a registered component's stream
-// otherwise stays open until the BPA unregisters it, which a node does
-// only after its server tasks have stopped.
+// The server closes every open stream when it stops. A node unregisters its
+// components only after its server tasks have stopped.
 #[tokio::test]
 async fn life_07_server_shutdown_closes_open_streams() {
     let bpa = Arc::new(MockBpa::new());
@@ -325,13 +333,13 @@ async fn life_07_server_shutdown_closes_open_streams() {
     let agent = Arc::new(MockRoutingAgent::new());
     let remote_bpa = RemoteBpa::new(grpc_addr);
     let _node_ids: Vec<NodeId> = remote_bpa
-        .register_routing_agent("test-agent".to_string(), agent.clone())
+        .register_routing_agent("test-agent".to_string(), agent)
         .await
         .expect("registration should succeed");
 
-    // A generous regression bound: without the fix the shutdown never
-    // completes, with it it completes as soon as the stream closes.
-    tokio::time::timeout(std::time::Duration::from_secs(10), server_tasks.shutdown())
+    // The timeout only bounds a regression; correct code completes as soon as
+    // the stream closes.
+    timeout(Duration::from_secs(10), server_tasks.shutdown())
         .await
         .expect("server shutdown should complete with a component registered");
 }

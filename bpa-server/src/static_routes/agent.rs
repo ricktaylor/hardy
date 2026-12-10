@@ -1,5 +1,4 @@
 use std::{
-    fmt::{self, Display, Formatter},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -74,7 +73,6 @@ impl StaticRoutesAgent {
                 async move {
                     match reload_routes(&routes_file, priority, sink.as_ref(), &routes).await {
                         Ok(changes) => log_loaded(&routes_file, &changes),
-                        // An empty file, not a missing one, withdraws the routes.
                         Err(LoadError::Parse {
                             line,
                             column,
@@ -87,6 +85,8 @@ impl StaticRoutesAgent {
                             error = %message,
                             "static routes refused, previous routes kept"
                         ),
+                        // A missing file keeps the routes; only an empty file
+                        // withdraws them.
                         Err(e) => warn!(
                             path = %routes_file.display(),
                             error = %e,
@@ -101,13 +101,22 @@ impl StaticRoutesAgent {
 }
 
 fn log_loaded(routes_file: &Path, changes: &Changes) {
-    info!(
-        path = %routes_file.display(),
-        routes.added = changes.added,
-        routes.removed = changes.removed,
-        routes.unchanged = changes.unchanged,
-        "static routes loaded"
-    );
+    // A load that leaves no route installed degrades forwarding.
+    if changes.added == 0 && changes.unchanged == 0 && changes.removed > 0 {
+        warn!(
+            path = %routes_file.display(),
+            routes.removed = changes.removed,
+            "static routes loaded, all static routes withdrawn"
+        );
+    } else {
+        info!(
+            path = %routes_file.display(),
+            routes.added = changes.added,
+            routes.removed = changes.removed,
+            routes.unchanged = changes.unchanged,
+            "static routes loaded"
+        );
+    }
 }
 
 /// The changes a load made to the installed routes.
@@ -116,16 +125,6 @@ struct Changes {
     added: usize,
     removed: usize,
     unchanged: usize,
-}
-
-impl Display for Changes {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} added, {} removed, {} unchanged",
-            self.added, self.removed, self.unchanged
-        )
-    }
 }
 
 /// Brings the installed routes in line with the file.
@@ -140,7 +139,6 @@ async fn reload_routes(
     routes: &Mutex<Vec<StaticRoute>>,
 ) -> Result<Changes, LoadError> {
     let new_routes = load_routes(routes_file, priority).await?;
-    let no_routes = new_routes.is_empty();
 
     let (to_remove, to_add, unchanged_count) = {
         let routes = routes.lock().unwrap();
@@ -158,13 +156,6 @@ async fn reload_routes(
     };
 
     let removals = remove_routes(sink, to_remove).await;
-    if no_routes && !removals.is_empty() {
-        warn!(
-            path = %routes_file.display(),
-            routes.removed = removals.len(),
-            "static routes file empty, all static routes withdrawn"
-        );
-    }
     let additions = add_routes(sink, to_add).await;
     let changes = Changes {
         added: additions.len(),

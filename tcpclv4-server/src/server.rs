@@ -67,7 +67,7 @@ impl Tcpclv4Server {
     }
 
     pub async fn run(self) -> anyhow::Result<()> {
-        info!(bpa.addr = %self.bpa_address, "connecting to BPA");
+        info!(grpc.addr = %self.bpa_address, "connecting to BPA");
 
         let remote_bpa = RemoteBpa::new(self.bpa_address.clone());
 
@@ -83,7 +83,7 @@ impl Tcpclv4Server {
 
         info!(
             cla = %self.cla_name,
-            node.ids = %node_ids
+            local.node = %node_ids
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
@@ -169,12 +169,12 @@ impl Tcpclv4Server {
         match cla.connect(&addr).await {
             Ok(()) => {
                 // The CLA logs the session itself; this line ends an outage.
-                let attempts = failures.end();
-                if attempts > 0 {
+                let dial_failures = failures.end();
+                if dial_failures > 0 {
                     info!(
                         peer.host = %peer,
                         peer.addr = %peer_addr,
-                        attempts,
+                        peer.dial_failures = dial_failures,
                         "peer reachable"
                     );
                 }
@@ -182,7 +182,7 @@ impl Tcpclv4Server {
                 debug!(peer.host = %peer, peer.addr = %peer_addr, "no session left to peer, redialling");
             }
             Err(cla::Error::Disconnected) => {
-                info!(peer.host = %peer, "CLA unregistered, peer no longer dialled");
+                debug!(peer.host = %peer, "CLA unregistered, peer no longer dialled");
                 return ControlFlow::Break(());
             }
             Err(e) => failures.report(peer, format_args!("failed to connect: {e}")),
@@ -553,7 +553,7 @@ mod tests {
                 (
                     Level::INFO,
                     format!(
-                        "peer reachable peer.host={relay_address} peer.addr=tcp:{relay_address} attempts=3"
+                        "peer reachable peer.host={relay_address} peer.addr=tcp:{relay_address} peer.dial_failures=3"
                     )
                 ),
             ]

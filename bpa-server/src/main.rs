@@ -1,10 +1,10 @@
-use std::{path::PathBuf, process::ExitCode};
+use std::{error::Error, path::PathBuf, process::ExitCode};
 
 use clap::Parser;
 use hardy_async::TaskPool;
 use tracing::{error, info};
 
-use self::server::BpaServer;
+use self::{config::Config, server::BpaServer};
 
 mod bpsec;
 mod config;
@@ -47,13 +47,21 @@ fn configure_tracing(log_level: tracing::Level) {
             tracing_subscriber::filter::LevelFilter::from_level(log_level).into(),
         )
         .from_env_lossy();
-    // The crate filter `hardy_otel::init` applies, which this build does
-    // not link.
-    let filter = ["reqwest", "tonic", "tower", "h2", "hyper_util"]
-        .iter()
-        .fold(filter, |filter, name| {
-            filter.add_directive(format!("{name}=off").parse().expect("valid directive"))
-        });
+    // The `SUPPRESSED_CRATES` list of `hardy-otel`, which this build does not
+    // link.
+    let filter = [
+        "reqwest",
+        "tonic",
+        "tower",
+        "h2",
+        "hyper_util",
+        "opentelemetry_otlp",
+        "opentelemetry_sdk",
+    ]
+    .iter()
+    .fold(filter, |filter, name| {
+        filter.add_directive(format!("{name}=off").parse().expect("valid directive"))
+    });
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer().with_filter(filter))
         .init();
@@ -63,8 +71,8 @@ fn configure_tracing(log_level: tracing::Level) {
 async fn main() -> ExitCode {
     let args = Args::parse();
 
-    let config_file = config::Config::resolve_path(args.config_file);
-    let config = match config::Config::load(Some(config_file.clone())) {
+    let config_file = Config::resolve_path(args.config_file);
+    let config = match Config::load(Some(config_file.clone())) {
         Ok(config) => config,
         Err(e) => {
             // The log level comes from the configuration, so no subscriber
@@ -96,11 +104,7 @@ async fn main() -> ExitCode {
     code
 }
 
-async fn run(
-    upgrade_storage: bool,
-    recover_storage: bool,
-    config: config::Config,
-) -> anyhow::Result<()> {
+async fn run(upgrade_storage: bool, recover_storage: bool, config: Config) -> anyhow::Result<()> {
     // Process policy lives here: the top-level task pool and the wiring of
     // SIGINT/SIGTERM to its cancellation token.
     let tasks = TaskPool::new();
@@ -113,10 +117,12 @@ async fn run(
     server.run().await
 }
 
-// The error and each cause its message does not already contain, on one
-// line: a `thiserror` variant that prints its source repeats it under
-// `{e:#}`.
-fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+/// Formats `e` and each cause whose message `e` does not already contain, on
+/// one line.
+///
+/// A `thiserror` variant whose message prints its source repeats it under
+/// `{e:#}`.
+fn error_chain(e: &(dyn Error + 'static)) -> String {
     let mut text = e.to_string();
     let mut source = e.source();
     while let Some(cause) = source {
@@ -131,32 +137,36 @@ fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
 }
 
 #[cfg(test)]
-mod error_chain_tests {
+mod tests {
     use core::fmt::{self, Display, Formatter};
+    use std::{
+        error,
+        io::{self, ErrorKind},
+    };
 
     use super::*;
 
     // An error whose message repeats its source's, as `#[error("…: {0}")]`
     // on a `#[from]` field does.
     #[derive(Debug)]
-    struct Layer(std::io::Error);
+    struct BindError(io::Error);
 
-    impl Display for Layer {
+    impl Display for BindError {
         fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
             write!(f, "failed to bind: {}", self.0)
         }
     }
 
-    impl std::error::Error for Layer {
-        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    impl error::Error for BindError {
+        fn source(&self) -> Option<&(dyn error::Error + 'static)> {
             Some(&self.0)
         }
     }
 
     #[test]
     fn error_chain_skips_a_cause_its_message_repeats() {
-        let io = std::io::Error::new(std::io::ErrorKind::AddrInUse, "address in use");
-        let e = anyhow::Error::new(Layer(io)).context("CLA not created");
+        let cause = io::Error::new(ErrorKind::AddrInUse, "address in use");
+        let e = anyhow::Error::new(BindError(cause)).context("CLA not created");
         assert_eq!(
             error_chain(e.as_ref()),
             "CLA not created: failed to bind: address in use"

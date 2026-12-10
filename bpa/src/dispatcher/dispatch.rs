@@ -1,6 +1,7 @@
 use futures::{FutureExt, join, select_biased};
 
 use super::*;
+use crate::{otel_metrics::reason_label, storage::channel::SendError};
 
 impl Dispatcher {
     /// Queue a bundle for dispatch processing.
@@ -14,7 +15,7 @@ impl Dispatcher {
             bundle::BundleStatus::Dispatching | bundle::BundleStatus::DispatchPending
         ));
 
-        if let Err(storage::channel::SendError(bundle)) = self.dispatch_tx.send(bundle).await {
+        if let Err(SendError(bundle)) = self.dispatch_tx.send(bundle).await {
             debug!(bundle.id = %bundle.id(), "dispatch queue closed, bundle not queued");
         }
     }
@@ -156,7 +157,7 @@ impl Dispatcher {
                     self.drop_bundle(bundle, reason).await
                 } else {
                     debug!(bundle.id = %bundle.id(), "bundle deleted by a drop route, no reason reported");
-                    metrics::counter!("bpa.bundle.dropped", "reason" => crate::otel_metrics::reason_label(&ReasonCode::NoAdditionalInformation)).increment(1);
+                    metrics::counter!("bpa.bundle.dropped", "reason" => reason_label(&ReasonCode::NoAdditionalInformation)).increment(1);
                     self.delete_bundle(bundle).await
                 }
             }

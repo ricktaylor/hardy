@@ -9,10 +9,10 @@ use super::{RecoveryResponse, store::Store};
 use crate::{
     Arc,
     bundle::Bundle,
-    dispatcher::{Dispatcher, restart::Restarted},
+    dispatcher::{Dispatcher, restart::RestartOutcome},
 };
 
-// Counts of what store recovery did, for the line that reports its outcome.
+/// The bundles store recovery recovered and deleted.
 #[derive(Default)]
 struct Counts {
     recovered: u64,
@@ -99,9 +99,9 @@ impl Store {
                                 break;
                             }
                             Ok(r) => match dispatcher.restart_bundle(r.0, r.1).await {
-                                Restarted::Recovered => counts.recovered += 1,
-                                Restarted::Deleted => counts.deleted += 1,
-                                Restarted::Missing => {}
+                                RestartOutcome::Recovered => counts.recovered += 1,
+                                RestartOutcome::Deleted => counts.deleted += 1,
+                                RestartOutcome::Missing => {}
                             },
                         },
                         _ = cancel_token.cancelled().fuse() => {

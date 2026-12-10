@@ -1,4 +1,7 @@
-use std::{env, path::PathBuf};
+use std::{
+    env::{self, var},
+    path::PathBuf,
+};
 
 use hardy_tcpclv4::config::Config as ClaConfig;
 use serde::{Deserialize, Serialize};
@@ -119,10 +122,11 @@ impl Config {
 
     const CONFIG_FILE_VAR: &str = "HARDY_TCPCLV4_CONFIG_FILE";
 
-    /// The file `load` reads for `config_file`.
+    /// Returns `config_file`, else the `HARDY_TCPCLV4_CONFIG_FILE` environment
+    /// variable, else the platform default.
     pub fn resolve_path(config_file: Option<PathBuf>) -> PathBuf {
         config_file
-            .or_else(|| env::var(Self::CONFIG_FILE_VAR).ok().map(PathBuf::from))
+            .or_else(|| var(Self::CONFIG_FILE_VAR).ok().map(PathBuf::from))
             .unwrap_or_else(default_config_path)
     }
 }

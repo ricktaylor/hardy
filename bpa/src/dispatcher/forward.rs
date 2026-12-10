@@ -3,9 +3,10 @@
 use hardy_bpv7::editor::Error as EditorError;
 
 use super::*;
+use crate::otel_metrics::status_label;
 
 impl Dispatcher {
-    #[cfg_attr(feature = "instrument", instrument(skip(self,cla,bundle),fields(bundle.id = %bundle.id())))]
+    #[cfg_attr(feature = "instrument", instrument(skip_all, fields(bundle.id = %bundle.id(), peer.addr = %cla_addr)))]
     pub async fn forward_bundle(
         &self,
         cla: &dyn cla::Cla,
@@ -204,7 +205,7 @@ impl Dispatcher {
         let bundle::BundleStatus::ForwardAckPending { peer } = bundle.status else {
             debug!(
                 bundle.id = %bundle_id,
-                status = %crate::otel_metrics::status_label(&bundle.status),
+                bundle.status = %status_label(&bundle.status),
                 "transfer outcome for a bundle not awaiting one, ignored"
             );
             return;

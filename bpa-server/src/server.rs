@@ -335,7 +335,12 @@ impl BpaServer {
             let cancel = self.tasks.cancel_token().clone();
             hardy_async::spawn!(self.tasks, "grpc_server", async move {
                 if let Err(e) = server.serve(cancel).await {
-                    error!(error = %e, "gRPC server stopped");
+                    // A tonic transport error's message omits its cause.
+                    error!(
+                        error = %e,
+                        source = e.source().map(display),
+                        "gRPC server stopped"
+                    );
                 }
             });
         }

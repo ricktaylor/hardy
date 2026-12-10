@@ -1,6 +1,7 @@
+use tracing::info_span;
+
 use super::*;
 use proto::routing::*;
-use tracing::info_span;
 
 struct Sink {
     proxy: RpcProxy<AgentToBpa, BpaToAgent>,
@@ -34,7 +35,8 @@ impl hardy_bpa::routing::RoutingSink for Sink {
         {
             bpa_to_agent::Msg::AddRoute(response) => Ok(response.added),
             msg => Err(hardy_bpa::routing::Error::Internal(
-                tonic::Status::internal(format!("Unexpected response: {msg:?}")).into(),
+                tonic::Status::internal(format!("Unexpected response: {}", variant_name(&msg)))
+                    .into(),
             )),
         }
     }
@@ -55,7 +57,8 @@ impl hardy_bpa::routing::RoutingSink for Sink {
         {
             bpa_to_agent::Msg::RemoveRoute(response) => Ok(response.removed),
             msg => Err(hardy_bpa::routing::Error::Internal(
-                tonic::Status::internal(format!("Unexpected response: {msg:?}")).into(),
+                tonic::Status::internal(format!("Unexpected response: {}", variant_name(&msg)))
+                    .into(),
             )),
         }
     }
@@ -76,7 +79,7 @@ impl ProxyHandler for Handler {
 
     async fn on_notify(&self, msg: Self::RMsg) -> Option<Self::SMsg> {
         {
-            unexpected_msg!("unsolicited gRPC response ignored", msg);
+            debug!(grpc.message = %variant_name(&msg), "unsolicited gRPC response ignored");
             None
         }
     }
@@ -135,7 +138,8 @@ pub async fn register_routing_agent(
         Some(bpa_to_agent::Msg::Register(response)) => response,
         Some(msg) => {
             return Err(hardy_bpa::routing::Error::Internal(
-                tonic::Status::internal(format!("Unexpected response: {msg:?}")).into(),
+                tonic::Status::internal(format!("Unexpected response: {}", variant_name(&msg)))
+                    .into(),
             ));
         }
     };
@@ -161,8 +165,10 @@ pub async fn register_routing_agent(
         channel_sender,
         channel_receiver,
         handler,
-        Side::Client,
-        info_span!("grpc_session", routing.agent = %name, bpa.addr = %grpc_addr),
+        Side::Client {
+            grpc_addr: grpc_addr.clone(),
+        },
+        info_span!("grpc_session", agent = %name, grpc.addr = %grpc_addr),
     );
 
     // Call on_register()
@@ -170,7 +176,7 @@ pub async fn register_routing_agent(
         .on_register(Box::new(Sink { proxy }), node_ids.as_slice())
         .await;
 
-    debug!(routing.agent = %name, bpa.addr = %grpc_addr, "registered with remote BPA");
+    info!(agent = %name, grpc.addr = %grpc_addr, "registered with remote BPA");
     Ok(node_ids)
 }
 

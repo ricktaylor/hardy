@@ -68,7 +68,8 @@ impl Connector {
         self.dial(remote_addr).instrument(span).await
     }
 
-    #[cfg_attr(feature = "instrument", instrument)]
+    // No `#[instrument]`: `Span::current()` must be the session span, which
+    // declares `local.addr`.
     async fn dial(self, remote_addr: &SocketAddr) -> Result<(), Error> {
         // A silently dropped SYN otherwise hangs for the OS connect timeout,
         // minutes at Linux defaults, and the dial-before-queueing preference
@@ -334,7 +335,7 @@ impl Connector {
             self.context.sink.clone(),
             peer_node,
             peer_addr,
-            true,
+            Origin::Dialled,
             keepalive_duration,
             negotiate_segment_mtu(segment_mtu, peer_init.segment_mru),
             // Clamped to the allocator's bound in u64, so the accumulation

@@ -230,7 +230,7 @@ impl Store {
         let Ok(adu_len) = usize::try_from(total_adu_length) else {
             debug!(
                 bundle.id = %first.0,
-                total_adu_length,
+                bundle.total_adu_length = total_adu_length,
                 "total ADU length is not addressable"
             );
             return None;
@@ -250,9 +250,9 @@ impl Store {
         for (offset, len) in extents {
             if offset != covered {
                 if offset > covered {
-                    debug!(bundle.id = %first.0, offset, covered, "fragments leave a gap");
+                    debug!(bundle.id = %first.0, bundle.fragment_offset = offset, bundle.adu_covered = covered, "fragments leave a gap");
                 } else {
-                    debug!(bundle.id = %first.0, offset, covered, "fragments overlap");
+                    debug!(bundle.id = %first.0, bundle.fragment_offset = offset, bundle.adu_covered = covered, "fragments overlap");
                 }
                 return None;
             }
@@ -261,8 +261,8 @@ impl Store {
         if covered != total_adu_length {
             debug!(
                 bundle.id = %first.0,
-                covered,
-                total_adu_length,
+                bundle.adu_covered = covered,
+                bundle.total_adu_length = total_adu_length,
                 "fragments do not cover the total ADU length"
             );
             return None;

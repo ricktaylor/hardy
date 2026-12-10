@@ -18,7 +18,7 @@ use tokio_util::{
     sync::CancellationToken,
 };
 use trace_err::*;
-use tracing::{Instrument, debug, error, field::display, trace, warn};
+use tracing::{Instrument as _, debug, error, field::display, trace, warn};
 #[cfg(feature = "instrument")]
 use tracing::{Span, instrument};
 
@@ -28,6 +28,7 @@ use crate::{
         SessionTermMessage, SessionTermReasonCode, TransferAckMessage, TransferRefuseMessage,
         TransferRefuseReasonCode, TransferSegmentMessage, TransferSegmentMessageFlags,
     },
+    connection::Origin,
     writer::{SendError, WriterHandle},
 };
 
@@ -61,8 +62,9 @@ pub enum Error {
     /// The peer's contact header is not TCPCLv4.
     #[error("the peer is not a TCPCLv4 speaker")]
     InvalidProtocol,
+
     /// The TLS handshake the contact headers agreed on failed.
-    #[error("TLS handshake failed: {0}")]
+    #[error("the TLS handshake failed: {0}")]
     TlsHandshake(io::Error),
 
     /// The peer sent SESS_TERM.
@@ -280,9 +282,8 @@ where
     sink: Arc<dyn Sink>,
     peer_node: Option<NodeId>,
     peer_addr: Option<ClaAddress>,
-    // Whether this node dialled the session; only the dialler logs a loss
-    // at warn.
-    dialled: bool,
+    // Only the side that dialled a session logs its loss at warn.
+    origin: Origin,
     keepalive_interval: Option<Duration>,
     segment_mtu: usize,
     transfer_mru: usize,
@@ -311,7 +312,7 @@ where
         sink: Arc<dyn Sink>,
         peer_node: Option<NodeId>,
         peer_addr: Option<ClaAddress>,
-        dialled: bool,
+        origin: Origin,
         keepalive_interval: Option<Duration>,
         segment_mtu: usize,
         transfer_mru: usize,
@@ -329,7 +330,7 @@ where
                 sink,
                 peer_node,
                 peer_addr,
-                dialled,
+                origin,
                 keepalive_interval,
                 segment_mtu,
                 transfer_mru,
@@ -846,7 +847,7 @@ where
         let ingest = {
             let span = tracing::trace_span!(parent: None, "session_ingest");
             span.follows_from(Span::current());
-            Instrument::instrument(ingest, span)
+            ingest.instrument(span)
         };
         // Spawned outside the `TaskPool`: the session joins it before closing.
         let ingest = spawn(ingest);
@@ -895,9 +896,9 @@ where
 
         metrics::counter!("tcpclv4.session.terminated", "reason" => e.reason()).increment(1);
 
-        // RFC 9174 Section 6.1: a session ended by SESS_TERM, from either side,
-        // is closed; one that ends without it is lost, and bundles for the
-        // peer wait for its next session.
+        // A session ended by SESS_TERM (RFC 9174 Section 6.1) from either side
+        // is closed. One that ends without it is lost, and bundles for the
+        // peer wait in storage for its next session.
         let (addr, node) = (self.peer_addr.clone(), self.peer_node.clone());
         let peer_addr = addr.as_ref().map(display);
         let peer_node = node.as_ref().map(display);
@@ -916,7 +917,7 @@ where
                     peer.addr = peer_addr,
                     peer.node = peer_node,
                     tcpcl.reason = ?SessionTermReasonCode::IdleTimeout,
-                    "session lost, no message within the keepalive interval"
+                    "session lost, no message within twice the keepalive interval"
                 );
                 self.shutdown(SessionTermReasonCode::IdleTimeout).await;
             }
@@ -950,10 +951,12 @@ where
                 );
                 self.shutdown(SessionTermReasonCode::Unknown).await;
             }
-            // The BPA logs the peer's removal; a lost session this node
-            // dialled also says why, as a listener cannot tell a client that
-            // has finished from one that failed.
-            e @ (Error::WriterClosed | Error::Io(_) | Error::PeerHangup) if self.dialled => {
+            // The BPA logs the peer's removal, and the side that dialled logs
+            // the cause. A listener cannot tell a client that has finished
+            // from one that failed.
+            e @ (Error::WriterClosed | Error::Io(_) | Error::PeerHangup)
+                if self.origin == Origin::Dialled =>
+            {
                 warn!(
                     peer.addr = peer_addr,
                     peer.node = peer_node,
@@ -1101,7 +1104,7 @@ pub mod tests {
             MockSink::new(false, None),
             None,
             None,
-            false,
+            Origin::Accepted,
             None,
             segment_mtu,
             transfer_mru,

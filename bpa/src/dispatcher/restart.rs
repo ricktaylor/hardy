@@ -1,28 +1,29 @@
 use super::{ingress::Received, *};
 
-/// What store recovery did with one item of stored bundle data.
-pub(crate) enum Restarted {
+/// The result of store recovery for one item of stored bundle data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartOutcome {
     /// The bundle was kept and resumes processing.
     Recovered,
     /// The data was deleted: corrupt, a duplicate, or refused or disposed
     /// of by the receive pipeline.
     Deleted,
-    /// The data had gone before it could be read.
+    /// The data was missing from bundle storage.
     Missing,
 }
 
 impl Dispatcher {
-    #[cfg_attr(feature = "instrument", instrument(skip(self)))]
+    #[cfg_attr(feature = "instrument", instrument(skip_all, fields(storage.name = %storage_name)))]
     pub(crate) async fn restart_bundle(
         &self,
         storage_name: Arc<str>,
         file_time: time::OffsetDateTime,
-    ) -> Restarted {
+    ) -> RestartOutcome {
         let Some(mut data) = self.store.load_data(&storage_name).await else {
             // Data has gone while we were restarting — the reaper hasn't started,
             // so this is data loss. Safe because metadata recovery will report it
             // if the bundle is in the metadata store.
-            return Restarted::Missing;
+            return RestartOutcome::Missing;
         };
 
         // Validate the stored bundle data is not corrupt. We use the
@@ -40,10 +41,10 @@ impl Dispatcher {
                 // Can't extract a bundle ID, so we can't check or clean up
                 // metadata here. Any orphaned metadata referencing this
                 // storage_name will be caught by metadata_storage_recovery.
-                warn!(storage.name = %storage_name, error = %e, "corrupt bundle data deleted");
+                debug!(storage.name = %storage_name, error = %e, "corrupt bundle data deleted");
                 self.store.delete_data(&storage_name).await;
                 metrics::counter!("bpa.restart.junk").increment(1);
-                return Restarted::Deleted;
+                return RestartOutcome::Deleted;
             }
         };
 
@@ -52,21 +53,21 @@ impl Dispatcher {
             if metadata.storage_name.as_ref() != Some(&storage_name) {
                 // Metadata references a different copy — this one is a duplicate
                 match &metadata.storage_name {
-                    None => warn!(
+                    None => debug!(
                         bundle.id = %bundle.primary.id,
                         storage.name = %storage_name,
                         "duplicate data of a processed bundle deleted"
                     ),
-                    Some(kept) => warn!(
+                    Some(metadata_name) => debug!(
                         bundle.id = %bundle.primary.id,
                         storage.name = %storage_name,
-                        storage.kept = %kept,
+                        storage.metadata_name = %metadata_name,
                         "duplicate bundle data deleted"
                     ),
                 }
                 self.store.delete_data(&storage_name).await;
                 metrics::counter!("bpa.restart.duplicate").increment(1);
-                return Restarted::Deleted;
+                return RestartOutcome::Deleted;
             }
 
             // Resume processing based on the checkpoint status, pairing the
@@ -140,22 +141,22 @@ impl Dispatcher {
             // duplicate.
             let metadata = bundle::BundleMetadata::new(file_time, bundle::Origin::Recovered);
             let id = bundle.primary.id.clone();
-            let restarted = match self.process_received_bundle(&mut data, metadata).await {
-                Received::Dispatched => Restarted::Recovered,
-                Received::Disposed => Restarted::Deleted,
+            let outcome = match self.process_received_bundle(&mut data, metadata).await {
+                Received::Dispatched => RestartOutcome::Recovered,
+                Received::Disposed => RestartOutcome::Deleted,
                 // A stored orphan has no live transfer to refuse (reachable
                 // only when the size cap tightened across the restart).
                 Received::Refused => {
-                    warn!(bundle.id = %id, storage.name = %storage_name, "orphan bundle data refused, deleted");
-                    Restarted::Deleted
+                    debug!(bundle.id = %id, storage.name = %storage_name, "orphan bundle data refused, deleted");
+                    RestartOutcome::Deleted
                 }
             };
             self.store.delete_data(&storage_name).await;
             metrics::counter!("bpa.restart.orphan").increment(1);
-            return restarted;
+            return outcome;
         }
 
-        Restarted::Recovered
+        RestartOutcome::Recovered
     }
 }
 

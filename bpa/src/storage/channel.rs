@@ -405,7 +405,7 @@ impl Store {
                     Ok(true) => {}
                     Ok(false) => break,
                     Err(_) => {
-                        trace!(status = ?shared.status, "queue poller exited");
+                        trace!(bundle.status = ?shared.status, "queue poller exited");
                         return;
                     }
                 }

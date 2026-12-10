@@ -1,5 +1,5 @@
 use core::num::{NonZeroU64, NonZeroUsize};
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, env::var, path::PathBuf};
 
 use hardy_async::watcher::WatchMode;
 use hardy_bpa::node_ids::NodeIds;
@@ -219,9 +219,9 @@ impl Config {
         let config_file = Self::resolve_path(config_file);
 
         let source_file = ::config::File::with_name(&config_file.to_string_lossy());
-        // `CONFIG_FILE_VAR` is consumed by `resolve_path` to locate the file; exclude
-        // it from the override source so the strict schema does not refuse
-        // it as an unknown `config-file` key. Iterating the OS environment
+        // `CONFIG_FILE_VAR` is consumed by `resolve_path` to locate the file;
+        // exclude it from the override source so the strict schema does not
+        // refuse it as an unknown `config-file` key. Iterating the OS environment
         // skips non-Unicode variables instead of panicking on them.
         let overrides: ::config::Map<String, String> = std::env::vars_os()
             .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
@@ -244,10 +244,11 @@ impl Config {
 
     const CONFIG_FILE_VAR: &str = "HARDY_BPA_SERVER_CONFIG_FILE";
 
-    // The file `load` reads for `config_file`.
+    /// Returns `config_file`, else the `HARDY_BPA_SERVER_CONFIG_FILE`
+    /// environment variable, else the platform default.
     pub fn resolve_path(config_file: Option<PathBuf>) -> PathBuf {
         config_file
-            .or_else(|| std::env::var(Self::CONFIG_FILE_VAR).ok().map(PathBuf::from))
+            .or_else(|| var(Self::CONFIG_FILE_VAR).ok().map(PathBuf::from))
             .unwrap_or_else(default_config_path)
     }
 }

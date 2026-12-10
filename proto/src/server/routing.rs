@@ -1,6 +1,7 @@
+use tracing::{Instrument as _, Span, field, info_span};
+
 use super::*;
 use proto::routing::*;
-use tracing::{Instrument, Span, field, info_span};
 
 type RoutingSink = Arc<dyn hardy_bpa::routing::RoutingSink>;
 
@@ -119,7 +120,7 @@ impl ProxyHandler for Handler {
             agent_to_bpa::Msg::AddRoute(msg) => self.agent.add_route(msg).await,
             agent_to_bpa::Msg::RemoveRoute(msg) => self.agent.remove_route(msg).await,
             _ => {
-                unexpected_msg!("unsolicited gRPC response ignored", msg);
+                debug!(grpc.message = %variant_name(&msg), "unsolicited gRPC response ignored");
                 return None;
             }
         };
@@ -157,7 +158,7 @@ impl routing_agent_server::RoutingAgent for Service {
         let span = info_span!(
             "grpc_session",
             grpc.addr = field::Empty,
-            routing.agent = field::Empty
+            agent = field::Empty
         );
         if let Some(addr) = request.remote_addr() {
             span.record("grpc.addr", field::display(addr));
@@ -168,7 +169,7 @@ impl routing_agent_server::RoutingAgent for Service {
         // response stream immediately so the client can start sending messages.
         let bpa = self.bpa.clone();
         let stream = self.streams.open("routing");
-        let server = self.session_tasks.cancel_token().clone();
+        let cancel = self.session_tasks.cancel_token().clone();
         hardy_async::spawn!(self.session_tasks, "routing_session", async move {
             run_routing_session(
                 channel_sender,
@@ -176,7 +177,7 @@ impl routing_agent_server::RoutingAgent for Service {
                 bpa,
                 span.clone(),
                 stream,
-                server,
+                cancel,
             )
             .instrument(span)
             .await;
@@ -194,7 +195,7 @@ async fn run_routing_session(
     bpa: Arc<dyn hardy_bpa::bpa::BpaRegistration>,
     span: Span,
     stream: OpenStream,
-    server: CancellationToken,
+    cancel: CancellationToken,
 ) {
     let agent = Arc::new(RemoteRoutingAgent {
         sink: Mutex::new(None),
@@ -205,8 +206,8 @@ async fn run_routing_session(
     let result = RpcProxy::recv(&mut channel_sender, &mut channel_receiver, |msg| async {
         match msg {
             agent_to_bpa::Msg::Register(request) => {
-                span.record("routing.agent", field::display(&request.name));
-                stream.name(&request.name);
+                span.record("agent", field::display(&request.name));
+                stream.set_name(&request.name);
                 let node_ids = bpa
                     .register_routing_agent(request.name, agent.clone())
                     .await
@@ -219,18 +220,16 @@ async fn run_routing_session(
                     node_ids,
                 }))
             }
-            _ => {
-                unexpected_msg!("gRPC registration expected, other message received", msg);
-                Err(tonic::Status::internal(format!(
-                    "Unexpected response: {msg:?}"
-                )))
-            }
+            _ => Err(tonic::Status::internal(format!(
+                "Unexpected response: {}",
+                variant_name(&msg)
+            ))),
         }
     })
     .await;
 
     if let Err(e) = result {
-        warn!(error = %StatusText(&e), "gRPC registration refused");
+        debug!(error = %StatusText(&e), "gRPC registration refused");
         return;
     }
 
@@ -248,7 +247,7 @@ async fn run_routing_session(
         )
     });
     if let Some(proxy) = agent.proxy.get() {
-        hold(proxy, &server).await;
+        close_on_shutdown(proxy, &cancel).await;
     }
 }
 

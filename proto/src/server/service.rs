@@ -1,6 +1,7 @@
+use tracing::{Instrument as _, Span, field, info_span};
+
 use super::*;
 use proto::service::*;
-use tracing::{Instrument, Span, field, info_span};
 
 type ServiceSink = Arc<dyn hardy_bpa::services::ServiceSink>;
 
@@ -101,12 +102,10 @@ impl hardy_bpa::services::Service for LowLevelService {
             .await?
         {
             service_to_bpa::Msg::Receive(_) => Ok(()),
-            msg => {
-                unexpected_msg!("unexpected gRPC response", msg);
-                Err(hardy_bpa::services::Error::Internal(
-                    tonic::Status::internal(format!("Unexpected response: {msg:?}")).into(),
-                ))
-            }
+            msg => Err(hardy_bpa::services::Error::Internal(
+                tonic::Status::internal(format!("Unexpected response: {}", variant_name(&msg)))
+                    .into(),
+            )),
         }
     }
 
@@ -144,10 +143,14 @@ impl hardy_bpa::services::Service for LowLevelService {
         {
             Ok(service_to_bpa::Msg::StatusNotify(_)) => {}
             Ok(msg) => {
-                unexpected_msg!("unexpected gRPC response", msg);
+                debug!(
+                    bundle.id = %bundle_id,
+                    grpc.message = %variant_name(&msg),
+                    "unexpected gRPC response to status notification"
+                );
             }
             Err(e) => {
-                debug!(error = %e, "status notification refused by service");
+                debug!(bundle.id = %bundle_id, error = %e, "status notification refused by service");
             }
         }
     }
@@ -166,7 +169,7 @@ impl ProxyHandler for Handler {
         let msg = match msg {
             service_to_bpa::Msg::Send(msg) => self.svc.send(msg).await,
             _ => {
-                unexpected_msg!("unsolicited gRPC response ignored", msg);
+                debug!(grpc.message = %variant_name(&msg), "unsolicited gRPC response ignored");
                 return None;
             }
         };
@@ -216,7 +219,7 @@ impl service_server::Service for GrpcService {
         // response stream immediately so the client can start sending messages.
         let bpa = self.bpa.clone();
         let stream = self.streams.open("service");
-        let server = self.session_tasks.cancel_token().clone();
+        let cancel = self.session_tasks.cancel_token().clone();
         hardy_async::spawn!(self.session_tasks, "service_session", async move {
             run_service_session(
                 channel_sender,
@@ -224,7 +227,7 @@ impl service_server::Service for GrpcService {
                 bpa,
                 span.clone(),
                 stream,
-                server,
+                cancel,
             )
             .instrument(span)
             .await;
@@ -242,7 +245,7 @@ async fn run_service_session(
     bpa: Arc<dyn hardy_bpa::bpa::BpaRegistration>,
     span: Span,
     stream: OpenStream,
-    server: CancellationToken,
+    cancel: CancellationToken,
 ) {
     let svc = Arc::new(LowLevelService {
         sink: Mutex::new(None),
@@ -267,7 +270,7 @@ async fn run_service_session(
                     .await
                     .map(|endpoint_id| {
                         span.record("service", field::display(&endpoint_id));
-                        stream.name(&endpoint_id);
+                        stream.set_name(&endpoint_id);
                         endpoint_id.to_string()
                     })
                     .map_err(|e| tonic::Status::from_error(e.into()))?;
@@ -276,18 +279,16 @@ async fn run_service_session(
                     endpoint_id,
                 }))
             }
-            _ => {
-                unexpected_msg!("gRPC registration expected, other message received", msg);
-                Err(tonic::Status::internal(format!(
-                    "Unexpected response: {msg:?}"
-                )))
-            }
+            _ => Err(tonic::Status::internal(format!(
+                "Unexpected response: {}",
+                variant_name(&msg)
+            ))),
         }
     })
     .await;
 
     if let Err(e) = result {
-        warn!(error = %StatusText(&e), "gRPC registration refused");
+        debug!(error = %StatusText(&e), "gRPC registration refused");
         return;
     }
 
@@ -303,7 +304,7 @@ async fn run_service_session(
         )
     });
     if let Some(proxy) = svc.proxy.get() {
-        hold(proxy, &server).await;
+        close_on_shutdown(proxy, &cancel).await;
     }
 }
 

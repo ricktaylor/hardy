@@ -1,11 +1,14 @@
 use core::num::NonZeroU32;
 
 use futures::{FutureExt, select_biased};
+use hardy_async::{sync::spin::Mutex, time::sleep};
 use hardy_bpv7::eid::{Eid, NodeId};
 use time::OffsetDateTime;
 
-use super::*;
-use churn::{PeerChurn, RECONNECT_WINDOW, Report};
+use super::{
+    churn::{Level, PeerChurn, RECONNECT_WINDOW},
+    *,
+};
 
 // CLA registry uses hardy_async::sync::spin::Mutex because:
 // 1. All operations are O(1) HashMap lookups/inserts
@@ -32,7 +35,7 @@ pub struct Cla {
 }
 
 impl Cla {
-    pub(crate) fn name(&self) -> &str {
+    pub fn name(&self) -> &str {
         &self.name
     }
 }
@@ -241,7 +244,7 @@ pub struct ClaRegistry {
     peers: Arc<peers::PeerTable>,
     poll_channel_depth: usize,
     tasks: hardy_async::TaskPool,
-    churn: Arc<hardy_async::sync::spin::Mutex<PeerChurn>>,
+    churn: Arc<Mutex<PeerChurn>>,
 }
 
 impl ClaRegistry {
@@ -423,10 +426,15 @@ impl ClaRegistry {
 
         let node = node_list(node_ids);
         let key = churn_key(&cla_addr, &node);
-        let report = self.churn.lock().added(&key, OffsetDateTime::now_utc());
-        log_peer_change(&report, &cla_name, &cla_addr, &node, true);
-        if let Report::Quiet(epoch) = report {
-            self.settle_later(key, epoch, cla_name.clone(), cla_addr.clone(), node);
+        let level = self.churn.lock().add(&key, OffsetDateTime::now_utc());
+        match level {
+            Level::Info => {
+                info!(cla = %cla_name, peer.addr = %cla_addr, peer.node = %node, "peer added")
+            }
+            Level::Debug(epoch) => {
+                debug!(cla = %cla_name, peer.addr = %cla_addr, peer.node = %node, "peer added");
+                self.settle_later(key, epoch, cla_name.clone(), cla_addr.clone(), node);
+            }
         }
 
         // Construct the peer complete, then publish: the table only ever
@@ -470,11 +478,18 @@ impl ClaRegistry {
         };
 
         let node = node_list(&node_ids);
-        let report = self
+        let level = self
             .churn
             .lock()
-            .removed(&churn_key(cla_addr, &node), OffsetDateTime::now_utc());
-        log_peer_change(&report, &cla.name, cla_addr, &node, false);
+            .remove(&churn_key(cla_addr, &node), OffsetDateTime::now_utc());
+        match level {
+            Level::Info => {
+                info!(cla = %cla.name, peer.addr = %cla_addr, peer.node = %node, "peer removed")
+            }
+            Level::Debug(_) => {
+                debug!(cla = %cla.name, peer.addr = %cla_addr, peer.node = %node, "peer removed")
+            }
+        }
 
         self.peers.remove(peer_id).await;
         for node_id in node_ids {
@@ -485,8 +500,8 @@ impl ClaRegistry {
         true
     }
 
-    // Logs a reconnect loop's end at info once its last reconnect has stayed
-    // up for the reconnect window.
+    /// Logs the end of a reconnect loop at info once its reconnect `epoch`
+    /// has had an adjacency for [`RECONNECT_WINDOW`].
     fn settle_later(
         &self,
         key: String,
@@ -500,7 +515,7 @@ impl ClaRegistry {
         hardy_async::spawn!(self.tasks, "peer_settle", async move {
             select_biased! {
                 _ = cancel.cancelled().fuse() => return,
-                _ = hardy_async::time::sleep(RECONNECT_WINDOW).fuse() => {}
+                _ = sleep(RECONNECT_WINDOW).fuse() => {}
             }
             let Some(reconnects) = churn.lock().settle(&key, epoch) else {
                 return;
@@ -516,8 +531,8 @@ impl ClaRegistry {
     }
 }
 
-// A peer's churn is tracked by the nodes it presented, or by its address
-// when it presented none.
+/// The key of a peer in [`PeerChurn`]: the node IDs it presented, or its
+/// address if it presented none.
 fn churn_key(cla_addr: &ClaAddress, node: &str) -> String {
     if node.is_empty() {
         cla_addr.to_string()
@@ -526,26 +541,8 @@ fn churn_key(cla_addr: &ClaAddress, node: &str) -> String {
     }
 }
 
-// A node that reconnects in a loop is logged at debug until it stays up
-// (L22).
-fn log_peer_change(report: &Report, cla: &str, cla_addr: &ClaAddress, node: &str, added: bool) {
-    match (report, added) {
-        (Report::Info, true) => {
-            info!(cla = %cla, peer.addr = %cla_addr, peer.node = %node, "peer added")
-        }
-        (Report::Info, false) => {
-            info!(cla = %cla, peer.addr = %cla_addr, peer.node = %node, "peer removed")
-        }
-        (Report::Quiet(_), true) => {
-            debug!(cla = %cla, peer.addr = %cla_addr, peer.node = %node, "peer added")
-        }
-        (Report::Quiet(_), false) => {
-            debug!(cla = %cla, peer.addr = %cla_addr, peer.node = %node, "peer removed")
-        }
-    }
-}
-
-// The node IDs a peer presented, space-separated, for its `peer.node` field.
+/// The node IDs a peer presented, separated by spaces, as the `peer.node`
+/// field records them.
 fn node_list(node_ids: &[NodeId]) -> String {
     node_ids
         .iter()

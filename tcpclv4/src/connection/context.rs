@@ -16,7 +16,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use trace_err::*;
-use tracing::{Instrument, debug, trace};
+use tracing::{Instrument as _, debug, trace};
 #[cfg(feature = "instrument")]
 use tracing::{Span, instrument};
 
@@ -322,7 +322,7 @@ impl ConnectionContext {
         let task = {
             let span = tracing::trace_span!(parent: None, "passive_session_writer");
             span.follows_from(Span::current());
-            Instrument::instrument(task, span)
+            task.instrument(span)
         };
         spawn(task);
 
@@ -332,7 +332,7 @@ impl ConnectionContext {
             self.sink.clone(),
             peer_node,
             peer_addr,
-            false,
+            Origin::Accepted,
             keepalive_duration,
             negotiate_segment_mtu(segment_mtu, peer_init.segment_mru),
             usize::try_from(self.transfer_mru.get()).unwrap_or(usize::MAX),

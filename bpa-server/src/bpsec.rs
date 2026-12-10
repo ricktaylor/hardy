@@ -15,7 +15,7 @@ use hardy_bpv7::{
 use hardy_eid_patterns::EidPattern;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, path::Path, sync::Arc};
-use tracing::{debug, info, warn};
+use tracing::{info, trace, warn};
 /// The BPA's role with respect to a security block (RFC 9172 Section 2.5).
 ///
 /// A role is expressed entirely through which operations keys are released
@@ -209,11 +209,11 @@ impl KeySource for PatternKeySource {
         // Gate the requested operations by the binding's role — iterator
         // based, no allocation.
         if !operations.iter().any(|op| binding.role.serves(op)) {
-            debug!(
-                bundle.source = %source,
-                role = ?binding.role,
-                operations = ?operations,
-                "BPSec role withholds keys for these operations"
+            trace!(
+                bpsec.source = %source,
+                bpsec.role = ?binding.role,
+                bpsec.operations = ?operations,
+                "keys withheld by the BPSec role"
             );
             return None;
         }

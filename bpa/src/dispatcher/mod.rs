@@ -5,7 +5,7 @@ use hardy_bpv7::{eid::Eid, status_report::ReasonCode};
 use hardy_eid_patterns::EidPattern;
 
 use super::*;
-use crate::filter::pack::chains::FilterChains;
+use crate::{filter::pack::chains::FilterChains, otel_metrics::reason_label};
 
 mod admin;
 mod deliver;
@@ -15,7 +15,7 @@ mod ingress;
 mod originate;
 mod reassemble;
 mod report;
-pub(crate) mod restart;
+pub mod restart;
 mod validate;
 
 // The default bound on a single reassembled bundle. Streaming producers
@@ -225,6 +225,11 @@ impl Dispatcher {
             None => {
                 if !bundle.has_expired() {
                     // Bundle data was deleted while queued - not reaped
+                    warn!(
+                        bundle.id = %bundle.id(),
+                        storage.name = %storage_name,
+                        "bundle data missing from storage"
+                    );
                     self.drop_bundle(bundle, ReasonCode::DepletedStorage).await;
                 }
                 None
@@ -239,7 +244,7 @@ impl Dispatcher {
     // another resolver's deletion report has gone out; this one stays
     // silent rather than contradict it. Callers therefore pass a bundle
     // whose metadata is already stored, with a current status snapshot.
-    #[cfg_attr(feature = "instrument", instrument(skip(self, bundle)))]
+    #[cfg_attr(feature = "instrument", instrument(skip_all, fields(bundle.id = %bundle.id())))]
     pub async fn drop_bundle(&self, bundle: bundle::Bundle, reason: ReasonCode) {
         if !self.store.tombstone_if(&bundle).await {
             debug!(
@@ -248,14 +253,8 @@ impl Dispatcher {
             );
             return;
         }
-        // A missing payload is a storage fault; every other reason is the
-        // bundle's own state or policy.
-        if reason == ReasonCode::DepletedStorage {
-            warn!(bundle.id = %bundle.id(), reason = ?reason, "bundle deleted");
-        } else {
-            debug!(bundle.id = %bundle.id(), reason = ?reason, "bundle deleted");
-        }
-        metrics::counter!("bpa.bundle.dropped", "reason" => crate::otel_metrics::reason_label(&reason)).increment(1);
+        debug!(bundle.id = %bundle.id(), reason = ?reason, "bundle deleted");
+        metrics::counter!("bpa.bundle.dropped", "reason" => reason_label(&reason)).increment(1);
         self.report_bundle_deletion(&bundle, reason).await;
         self.delete_bundle(bundle).await
     }
@@ -357,7 +356,7 @@ impl Dispatcher {
             OfferOutcome::Dropped(bundle, Some(reason)) => self.drop_bundle(bundle, reason).await,
             OfferOutcome::Dropped(bundle, None) => {
                 debug!(bundle.id = %bundle.id(), "bundle deleted, no reason reported");
-                metrics::counter!("bpa.bundle.dropped", "reason" => crate::otel_metrics::reason_label(&ReasonCode::NoAdditionalInformation)).increment(1);
+                metrics::counter!("bpa.bundle.dropped", "reason" => reason_label(&ReasonCode::NoAdditionalInformation)).increment(1);
                 self.delete_bundle(bundle).await
             }
             OfferOutcome::Parked(bundle, parked, seen) => {

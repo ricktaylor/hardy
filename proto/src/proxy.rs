@@ -2,7 +2,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use std::collections::HashMap;
 
 use hardy_async::sync::spin::Mutex;
-use tracing::{Instrument, Span};
+use tracing::{Instrument as _, Span};
 
 use super::*;
 
@@ -132,16 +132,24 @@ where
                 r = self.stream.message() => match r {
                     Ok(Some(msg)) => msg,
                     Ok(None) => {
-                        // On the server the BPA logs the unregistration this
-                        // causes; on the client nothing else reports it.
-                        match self.side {
+                        match &self.side {
+                            // The BPA logs the unregistration that follows.
                             Side::Server => debug!("gRPC stream closed by peer"),
-                            Side::Client => info!("gRPC stream closed by peer"),
+                            Side::Client { grpc_addr } => {
+                                info!(grpc.addr = %grpc_addr, "gRPC stream closed by peer");
+                            }
                         }
                         break;
                     }
                     Err(e) => {
-                        warn!(error = %StatusText(&e), "gRPC stream lost");
+                        match &self.side {
+                            // A server cannot tell a client that has finished
+                            // from one that failed.
+                            Side::Server => debug!(error = %StatusText(&e), "gRPC stream lost"),
+                            Side::Client { grpc_addr } => {
+                                warn!(grpc.addr = %grpc_addr, error = %StatusText(&e), "gRPC stream lost");
+                            }
+                        }
                         break;
                     }
                 },
@@ -228,9 +236,14 @@ pub type Sender<S> = tokio::sync::mpsc::Sender<S>;
 /// ids. Because neither end can mint an id the other might, an inbound id
 /// found in our own pending map is unambiguously a response to one of our
 /// calls, never a colliding request the peer has in flight.
-#[derive(Clone, Copy)]
 pub enum Side {
-    Client,
+    /// The component end, connected to the BPA's gRPC server.
+    ///
+    /// `grpc_addr` is recorded on each event above `debug!`. The OpenTelemetry
+    /// log bridge exports an event's own fields, not its span's.
+    Client {
+        grpc_addr: String,
+    },
     Server,
 }
 
@@ -238,9 +251,9 @@ impl Side {
     // The first id this side hands out; both step by 2 from here, so the
     // client's odd ids and the server's even ids never collide. The pre-run
     // handshake uses 0, which is over before any of these are minted.
-    fn first_id(self) -> u32 {
+    fn first_id(&self) -> u32 {
         match self {
-            Side::Client => 1,
+            Side::Client { .. } => 1,
             Side::Server => 2,
         }
     }
@@ -333,6 +346,7 @@ where
         span: Span,
     ) -> Self {
         let tasks = hardy_async::TaskPool::new();
+        let first_id = side.first_id();
         let (write_tx, write_rx) = tokio::sync::mpsc::channel(16);
         let pending: PendingMap<R::Msg> = Arc::new(Mutex::new(Some(HashMap::new())));
 
@@ -359,7 +373,7 @@ where
         Self {
             write_tx,
             pending,
-            next_msg_id: AtomicU32::new(side.first_id()),
+            next_msg_id: AtomicU32::new(first_id),
             tasks,
         }
     }

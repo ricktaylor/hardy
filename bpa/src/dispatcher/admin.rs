@@ -91,11 +91,11 @@ impl Dispatcher {
             Ok(AdministrativeRecord::BundleStatusReport(report)) => {
                 debug!(
                     bundle.id = %bundle.id(),
-                    report.bundle.id = %report.bundle_id,
+                    bundle.subject = %report.bundle_id,
                     reason = ?report.reason,
                     "status report received"
                 );
-                trace!(report = ?report, "status report contents");
+                trace!(bundle.status_report = ?report, "status report contents");
 
                 // Count each assertion type present in the report
                 if report.received.is_some() {

@@ -1,8 +1,9 @@
 use core::num::{NonZeroU32, NonZeroU64};
 
+use tracing::{Instrument as _, Span, field, info_span};
+
 use super::*;
 use proto::cla::*;
-use tracing::{Instrument, Span, field, info_span};
 
 type ClaSink = Arc<dyn hardy_bpa::cla::Sink>;
 
@@ -119,7 +120,7 @@ impl Cla {
                 hardy_bpa::cla::TransferOutcome::Completed
             }
             Some(transfer_outcome_request::Outcome::Failed(status)) => {
-                debug!(bundle.id = %bundle_id, error = %status.message, "CLA reports transfer failed");
+                debug!(bundle.id = %bundle_id, error = ?truncate(&status.message), "CLA reports transfer failed");
                 hardy_bpa::cla::TransferOutcome::Failed
             }
             None => return Err(tonic::Status::invalid_argument("Missing outcome")),
@@ -200,12 +201,10 @@ impl hardy_bpa::cla::Cla for Cla {
                     Ok(hardy_bpa::cla::ForwardBundleResult::Accepted)
                 }
             },
-            msg => {
-                unexpected_msg!("unexpected gRPC response", msg);
-                Err(hardy_bpa::cla::Error::Internal(
-                    tonic::Status::internal(format!("Unexpected response: {msg:?}")).into(),
-                ))
-            }
+            msg => Err(hardy_bpa::cla::Error::Internal(
+                tonic::Status::internal(format!("Unexpected response: {}", variant_name(&msg)))
+                    .into(),
+            )),
         }
     }
 }
@@ -226,7 +225,7 @@ impl ProxyHandler for Handler {
             cla_to_bpa::Msg::RemovePeer(msg) => self.cla.remove_peer(msg).await,
             cla_to_bpa::Msg::TransferOutcome(msg) => self.cla.transfer_outcome(msg).await,
             _ => {
-                unexpected_msg!("unsolicited gRPC response ignored", msg);
+                debug!(grpc.message = %variant_name(&msg), "unsolicited gRPC response ignored");
                 return None;
             }
         };
@@ -271,7 +270,7 @@ impl cla_server::Cla for Service {
         // response stream immediately so the client can start sending messages.
         let bpa = self.bpa.clone();
         let stream = self.streams.open("cla");
-        let server = self.session_tasks.cancel_token().clone();
+        let cancel = self.session_tasks.cancel_token().clone();
         hardy_async::spawn!(self.session_tasks, "cla_session", async move {
             run_cla_session(
                 channel_sender,
@@ -279,7 +278,7 @@ impl cla_server::Cla for Service {
                 bpa,
                 span.clone(),
                 stream,
-                server,
+                cancel,
             )
             .instrument(span)
             .await;
@@ -297,7 +296,7 @@ async fn run_cla_session(
     bpa: Arc<dyn hardy_bpa::bpa::BpaRegistration>,
     span: Span,
     stream: OpenStream,
-    server: CancellationToken,
+    cancel: CancellationToken,
 ) {
     let cla = Arc::new(Cla {
         sink: Mutex::new(None),
@@ -338,7 +337,7 @@ async fn run_cla_session(
                     declared => declared.and_then(NonZeroU32::new),
                 };
                 span.record("cla", field::display(&request.name));
-                stream.name(&request.name);
+                stream.set_name(&request.name);
                 let node_ids = bpa
                     .register_cla(
                         request.name,
@@ -370,18 +369,16 @@ async fn run_cla_session(
                         .map(NonZeroU64::get),
                 }))
             }
-            _ => {
-                unexpected_msg!("gRPC registration expected, other message received", msg);
-                Err(tonic::Status::internal(format!(
-                    "Unexpected response: {msg:?}"
-                )))
-            }
+            _ => Err(tonic::Status::internal(format!(
+                "Unexpected response: {}",
+                variant_name(&msg)
+            ))),
         }
     })
     .await;
 
     if let Err(e) = result {
-        warn!(error = %StatusText(&e), "gRPC registration refused");
+        debug!(error = %StatusText(&e), "gRPC registration refused");
         return;
     }
 
@@ -397,7 +394,7 @@ async fn run_cla_session(
         )
     });
     if let Some(proxy) = cla.proxy.get() {
-        hold(proxy, &server).await;
+        close_on_shutdown(proxy, &cancel).await;
     }
 }
 

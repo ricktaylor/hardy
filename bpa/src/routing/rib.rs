@@ -136,34 +136,39 @@ pub struct Decision {
     pub seen: RibSnapshot,
 }
 
-// A neighbour route repeats the CLA registry's `peer added` or `peer
-// removed` line, which names the peer by address, so it goes to trace with
-// the peer's internal index.
-fn log_route_change(
-    pattern: &EidPattern,
-    action: &Action,
-    priority: u32,
-    source: &str,
-    added: bool,
-) {
-    let neighbour = matches!(action, Action::Internal(InternalAction::Forward(_)));
-    match (neighbour, added) {
-        (true, true) => trace!(route = %pattern, route.action = %action, "route added"),
-        (true, false) => trace!(route = %pattern, route.action = %action, "route removed"),
-        (false, true) => debug!(
+/// Logs a route added to the table.
+///
+/// A neighbour route repeats the CLA registry's `peer added` line, which names
+/// the peer by address, so it is logged at trace with the peer's index.
+fn log_route_added(pattern: &EidPattern, action: &Action, priority: u32, source: &str) {
+    if matches!(action, Action::Internal(InternalAction::Forward(_))) {
+        trace!(route = %pattern, route.action = %action, "route added");
+    } else {
+        debug!(
             route = %pattern,
             route.action = %action,
             route.priority = priority,
             route.source = %source,
             "route added"
-        ),
-        (false, false) => debug!(
+        );
+    }
+}
+
+/// Logs a route removed from the table.
+///
+/// A neighbour route repeats the CLA registry's `peer removed` line, which
+/// names the peer by address, so it is logged at trace with the peer's index.
+fn log_route_removed(pattern: &EidPattern, action: &Action, priority: u32, source: &str) {
+    if matches!(action, Action::Internal(InternalAction::Forward(_))) {
+        trace!(route = %pattern, route.action = %action, "route removed");
+    } else {
+        debug!(
             route = %pattern,
             route.action = %action,
             route.priority = priority,
             route.source = %source,
             "route removed"
-        ),
+        );
     }
 }
 
@@ -326,8 +331,8 @@ impl Rib {
         // naming any other table is a strict no-match, and the bundle Waits
         // for its topology rather than leaking onto this one. An explicit
         // default is the default — the same normalisation as the key.
-        if let Some(table_id) = key.unknown_table() {
-            debug!(bundle.id = %bundle.id(), table = ?table_id, "route lookup names an unknown table, no match");
+        if key.unknown_table().is_some() {
+            debug!(bundle.id = %bundle.id(), "route lookup names an unknown table, no match");
             return None;
         }
 
@@ -393,7 +398,7 @@ impl Rib {
             return None;
         }
 
-        trace!(bundle.id = %bundle.primary.id, peers = ?peers, "forward route matched");
+        trace!(bundle.id = %bundle.primary.id, route.peers = ?peers, "forward route matched");
 
         // Member selection hashes the conversation only. The RoutingKey's
         // influence was spent selecting the group (the route the walk
@@ -444,7 +449,7 @@ impl Rib {
             let vias = table.impacted_vias(&pattern, priority);
             self.snapshot.store(Arc::new(table.clone()));
 
-            log_route_change(&pattern, &action, priority, &source, true);
+            log_route_added(&pattern, &action, priority, &source);
             metrics::gauge!("bpa.rib.entries", "source" => source).increment(1.0);
 
             vias
@@ -491,7 +496,7 @@ impl Rib {
             self.snapshot.store(Arc::new(table.clone()));
         }
 
-        log_route_change(&pattern, &action, priority, source, false);
+        log_route_removed(&pattern, &action, priority, source);
         metrics::gauge!("bpa.rib.entries", "source" => source.to_string()).decrement(1.0);
 
         match action {
@@ -538,7 +543,7 @@ impl Rib {
             return;
         }
 
-        debug!(route.source = %source, routes = removed_count, "routes removed");
+        debug!(route.source = %source, route.count = removed_count, "routes removed");
         metrics::gauge!("bpa.rib.entries", "source" => source.to_string())
             .decrement(removed_count as f64);
 
@@ -619,7 +624,7 @@ impl Rib {
             e.insert(agent.clone());
         }
 
-        info!(agent = %name, "routing agent registered");
+        info!(route.source = %name, "routing agent registered");
         metrics::gauge!("bpa.rib.agents").increment(1.0);
 
         let node_ids: Vec<NodeId> = (&*self.node_ids).into();
@@ -638,7 +643,7 @@ impl Rib {
             metrics::gauge!("bpa.rib.agents").decrement(1.0);
             agent.on_unregister().await;
             self.remove_by_source(name).await;
-            info!(agent = %name, "routing agent unregistered");
+            info!(route.source = %name, "routing agent unregistered");
         }
     }
 
@@ -657,7 +662,7 @@ impl Rib {
         for (name, agent) in agents {
             agent.on_unregister().await;
             self.remove_by_source(&name).await;
-            info!(agent = %name, "routing agent unregistered");
+            info!(route.source = %name, "routing agent unregistered");
         }
     }
 
