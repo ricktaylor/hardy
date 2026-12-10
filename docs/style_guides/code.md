@@ -356,6 +356,16 @@ As `std` has `ParseIntError`, `Utf8Error`, `AddrParseError` rather than one shar
 
 ### C28 MUST propagate with `?` and convert between error types with `#[from]` or `map_err`, never by stringifying
 
+### C76 MUST NOT both write an error's source into its message and return it from `source()`
+
+The Rust error handling project group: an error that wraps another either returns it from `source()` or includes its message in its own, never both, so that a report walking the chain prints each cause once (L18). A variant with `#[source]`, `#[from]` or a field named `source` leaves that field out of its `#[error("…")]` message; `#[error(transparent)]` forwards both and is unaffected.
+
+**Do.** `#[error("cannot read the routes file")] Read(#[from] io::Error)`
+
+**Don't.** `#[error("cannot read the routes file: {0}")] Read(#[from] io::Error)`, which prints the `io::Error` twice under `{e:#}`.
+
+**Check.** `git ls-files '*.rs' | xargs rg -nUP '#\[error\("[^"]*\{(0|source)\}[^"]*"\)\]\s*\n\s*\w+\s*[({]\s*(?:#\[(from|source)\]|source\s*:)'` prints nothing for the files you changed.
+
 ### C29 SHOULD NOT call `.unwrap()` or `.expect()` on a fallible path in library code
 
 **Exceptions.** An invariant that guarantees success: `trace_expect(reason)` in `bpa` and plain `.expect(reason)` in `bpv7`, with the reason stating the invariant that holds (`"the payload block exists"`). Tests may unwrap freely.
