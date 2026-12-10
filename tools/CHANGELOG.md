@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `bp ping --tls-insecure` and `--tls-ca` now conflict at argument parsing (previously both were accepted and rejected later at CLA startup), and problems with the CA directory are reported through the TCPCLv4 TLS loader's messages.
 
 ### Fixed
+- `bp ping` and `bp send` draw the default source's service number from the Private Use range 256–32767 (RFC 9758 §9.3) instead of 1–127, which contains 7, the number legacy echo services and every Hardy interop configuration use. An echo service that follows draft-ietf-dtn-echo-service-00 §3.3.1 answers no request from an echo service endpoint, so one run in 127 got no responses.
 - `bp ping --count` now waits for the replies. Each ping requests deletion reports with report-to set to the client, and the embedded BPA reported every ping deleted the moment it was forwarded (the `hardy-bpa` fix for a completed hand-off), which released the ping's termination permit as it was sent: the run ended one interval after the last ping whatever `--wait` said, and a reply that arrived later counted as lost. A ping now resolves on its reply, a payload mismatch, or a deletion by a hop that dropped it, so `--wait` bounds the wait for replies as documented.
 
 ## [0.2.0]
