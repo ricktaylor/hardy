@@ -2,7 +2,8 @@ use core::num::NonZeroU32;
 
 use futures::{FutureExt, select_biased};
 use hardy_async::{sync::spin::Mutex, time::sleep};
-use hardy_bpv7::eid::{Eid, NodeId};
+use hardy_bpv7::ErrorReport;
+use hardy_bpv7::eid::{Eid, NodeId, NodeIdList};
 use time::OffsetDateTime;
 
 use super::{
@@ -266,7 +267,7 @@ impl ClaRegistry {
                 )
                 .await
             {
-                error!(cla = %name, error = %e, "configured CLA not registered");
+                error!(cla = %name, error = %ErrorReport(&e), "configured CLA not registered");
             }
         }
     }
@@ -424,8 +425,8 @@ impl ClaRegistry {
 
         let cla_name = cla.name.clone();
 
-        let node = node_list(node_ids);
-        let key = churn_key(&cla_addr, &node);
+        let node = NodeIdList(node_ids).to_string();
+        let key = churn_key(&cla_name, &cla_addr, &node);
         let level = self.churn.lock().add(&key, OffsetDateTime::now_utc());
         match level {
             Level::Info => {
@@ -477,11 +478,11 @@ impl ClaRegistry {
             return false;
         };
 
-        let node = node_list(&node_ids);
+        let node = NodeIdList(&node_ids).to_string();
         let level = self
             .churn
             .lock()
-            .remove(&churn_key(cla_addr, &node), OffsetDateTime::now_utc());
+            .remove(&churn_key(&cla.name, cla_addr, &node));
         match level {
             Level::Info => {
                 info!(cla = %cla.name, peer.addr = %cla_addr, peer.node = %node, "peer removed")
@@ -531,24 +532,17 @@ impl ClaRegistry {
     }
 }
 
-/// The key of a peer in [`PeerChurn`]: the node IDs it presented, or its
-/// address if it presented none.
-fn churn_key(cla_addr: &ClaAddress, node: &str) -> String {
+/// The key of a peer in [`PeerChurn`]: its CLA and the node IDs it
+/// presented, or its address if it presented none.
+///
+/// The address of a peer that dials in changes with every session, so it is
+/// the key only of a peer with nothing else to identify it.
+fn churn_key(cla_name: &str, cla_addr: &ClaAddress, node: &str) -> String {
     if node.is_empty() {
-        cla_addr.to_string()
+        format!("{cla_name} {cla_addr}")
     } else {
-        node.to_string()
+        format!("{cla_name} {node}")
     }
-}
-
-/// The node IDs a peer presented, separated by spaces, as the `peer.node`
-/// field records them.
-fn node_list(node_ids: &[NodeId]) -> String {
-    node_ids
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 #[cfg(test)]

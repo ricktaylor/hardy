@@ -102,7 +102,7 @@ pub async fn register_routing_agent(
             hardy_bpa::routing::Error::Internal(
                 format!(
                     "failed to connect to gRPC server '{grpc_addr}': {}",
-                    ErrorChain(&e)
+                    ErrorReport(&e)
                 )
                 .into(),
             )

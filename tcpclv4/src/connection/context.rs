@@ -6,7 +6,7 @@ use std::{net::SocketAddr, num::NonZeroU64, sync::Arc};
 
 use futures::{SinkExt, StreamExt};
 use hardy_bpa::cla::{ClaAddress, Sink};
-use hardy_bpv7::eid::NodeId;
+use hardy_bpv7::{ErrorReport, eid::NodeId};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpStream,
@@ -101,7 +101,7 @@ impl ConnectionContext {
         // Small messages must not wait on Nagle's algorithm.
         stream
             .set_nodelay(true)
-            .inspect_err(|e| debug!(error = %e, "TCP_NODELAY not set"))
+            .inspect_err(|e| debug!(error = %ErrorReport(e), "TCP_NODELAY not set"))
             .ok();
 
         let local_addr = stream
@@ -117,7 +117,7 @@ impl ConnectionContext {
         {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
-                debug!(error = %e, "contact header read failed");
+                debug!(error = %ErrorReport(&e), "contact header read failed");
                 return;
             }
             Err(_) => {
@@ -136,7 +136,7 @@ impl ConnectionContext {
         // Sent before the version check, so a peer on another version still
         // sees this side's header.
         if let Err(e) = stream.write_all(&self.accepting_contact_header()).await {
-            debug!(error = %e, "contact header send failed");
+            debug!(error = %ErrorReport(&e), "contact header send failed");
             return;
         }
 
@@ -216,7 +216,7 @@ impl ConnectionContext {
             .await
             {
                 Err(e) => {
-                    debug!(error = %e, "SESS_INIT not received");
+                    debug!(error = %ErrorReport(&e), "SESS_INIT not received");
                     return;
                 }
                 Ok(Message::SessionInit(init)) => break init,
@@ -230,7 +230,7 @@ impl ConnectionContext {
                         }))
                         .await
                     {
-                        debug!(error = %e, "MSG_REJECT send failed");
+                        debug!(error = %ErrorReport(&e), "MSG_REJECT send failed");
                         return;
                     }
                 }
@@ -261,7 +261,7 @@ impl ConnectionContext {
             }))
             .await
         {
-            debug!(error = %e, "SESS_INIT send failed");
+            debug!(error = %ErrorReport(&e), "SESS_INIT send failed");
             return;
         }
 
@@ -395,7 +395,7 @@ impl ConnectionContext {
                 .await;
             }
             Err(e) => {
-                debug!(error = %e, "TLS handshake failed");
+                debug!(error = %ErrorReport(&e), "TLS handshake failed");
             }
         }
     }

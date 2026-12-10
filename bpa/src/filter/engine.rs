@@ -19,9 +19,10 @@
 //! panics, which aborts the process — the fail-fast rule, by analogy with a
 //! storage fault.
 
-use core::{fmt::Display, mem::take};
+use core::{error::Error, mem::take};
 
 use hardy_bpv7::{
+    ErrorReport,
     bpsec::{
         DecryptingReader, bcb,
         key::{KeySet, KeySource},
@@ -119,8 +120,8 @@ fn check_verifiers(
 // process. Cold, and the only place the message is formatted, so the
 // success path pays for no diagnostics.
 #[cold]
-fn rewriter_failed(label: &str, what: &str, e: impl Display) -> ! {
-    error!(filter = %label, filter.failure = what, error = %e, "rewriter failed");
+fn rewriter_failed(label: &str, what: &str, e: impl Error + 'static) -> ! {
+    error!(filter = %label, filter.failure = what, error = %ErrorReport(&e), "rewriter failed");
     panic!("Rewriter '{label}' {what}: {e}")
 }
 
@@ -129,8 +130,8 @@ fn rewriter_failed(label: &str, what: &str, e: impl Display) -> ! {
 // bug or storage corruption.
 // Logged, then the panic that aborts the process.
 #[cold]
-fn output_undecodable(hook: &str, e: impl Display) -> ! {
-    error!(filter.hook = hook, error = %e, "filter chain output does not decode");
+fn output_undecodable(hook: &str, e: impl Error + 'static) -> ! {
+    error!(filter.hook = hook, error = %ErrorReport(&e), "filter chain output does not decode");
     panic!("The {hook} chain's bytes do not decode: {e}")
 }
 

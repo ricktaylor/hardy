@@ -1,4 +1,4 @@
-use hardy_bpv7::eid::{DtnNodeId, Eid, Error, IpnNodeId, UnknownSsp};
+use hardy_bpv7::eid::{DtnNodeId, Eid, Error, IpnNodeId, NodeId, NodeIdList, UnknownSsp};
 // Aliased: collides with the eid `Error` imported above.
 use hardy_cbor::{
     decode::{Error as CborError, parse},
@@ -486,4 +486,25 @@ fn tagged_dtn_ssp_rejected_as_not_canonical() {
         matches!(source.as_ref(), Error::NotCanonical),
         "expected NotCanonical, got {source:?}"
     );
+}
+
+#[test]
+fn node_id_list_separates_node_ids_with_one_space() {
+    let node_ids = [
+        NodeId::Ipn(IpnNodeId {
+            allocator_id: 0,
+            node_number: 1,
+        }),
+        NodeId::Ipn(IpnNodeId {
+            allocator_id: 977,
+            node_number: 2,
+        }),
+    ];
+
+    assert_eq!(NodeIdList(&node_ids).to_string(), "ipn:1.0 ipn:977.2.0");
+}
+
+#[test]
+fn node_id_list_of_no_node_ids_is_empty() {
+    assert_eq!(NodeIdList(&[]).to_string(), "");
 }

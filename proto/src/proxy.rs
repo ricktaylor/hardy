@@ -145,9 +145,9 @@ where
                         match &self.side {
                             // A server cannot tell a client that has finished
                             // from one that failed.
-                            Side::Server => debug!(error = %StatusText(&e), "gRPC stream lost"),
+                            Side::Server => debug!(grpc.code = %e.code(), grpc.message = ?peer_message(&e), error = status_cause(&e), "gRPC stream lost"),
                             Side::Client { grpc_addr } => {
-                                warn!(grpc.addr = %grpc_addr, error = %StatusText(&e), "gRPC stream lost");
+                                warn!(grpc.addr = %grpc_addr, grpc.code = %e.code(), grpc.message = ?peer_message(&e), error = status_cause(&e), "gRPC stream lost");
                             }
                         }
                         break;
@@ -194,7 +194,7 @@ where
         let req = match msg.msg() {
             Ok(req) => req,
             Err(status) => {
-                debug!(error = %StatusText(&status), "gRPC peer sent an error status as a request");
+                debug!(grpc.code = %status.code(), grpc.message = ?peer_message(&status), error = status_cause(&status), "gRPC peer sent an error status as a request");
                 return;
             }
         };

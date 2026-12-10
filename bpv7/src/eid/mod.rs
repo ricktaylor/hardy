@@ -136,6 +136,21 @@ impl fmt::Display for NodeId {
     }
 }
 
+/// Node IDs separated by one space, as a log's `peer.node` field records them.
+pub struct NodeIdList<'a>(pub &'a [NodeId]);
+
+impl fmt::Display for NodeIdList<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, node_id) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(" ")?;
+            }
+            write!(f, "{node_id}")?;
+        }
+        Ok(())
+    }
+}
+
 /// The service demultiplexer for the `ipn` EID scheme (RFC 9171 Section 4.2.5.1.2).
 pub type IpnServiceNumber = u32;
 /// The service demultiplexer for the `dtn` EID scheme (RFC 9171 Section 4.2.5.1.3).

@@ -17,6 +17,7 @@ use hardy_bpa::{
     routing::RoutingAgent,
     storage::{BundleMemStorage, BundleStorage, MetadataMemStorage, MetadataStorage},
 };
+use hardy_bpv7::ErrorReport;
 #[cfg(feature = "echo")]
 use hardy_echo_service::EchoService;
 #[cfg(feature = "file-cla")]
@@ -335,12 +336,7 @@ impl BpaServer {
             let cancel = self.tasks.cancel_token().clone();
             hardy_async::spawn!(self.tasks, "grpc_server", async move {
                 if let Err(e) = server.serve(cancel).await {
-                    // A tonic transport error's message omits its cause.
-                    error!(
-                        error = %e,
-                        source = e.source().map(display),
-                        "gRPC server stopped"
-                    );
+                    error!(error = %ErrorReport(&*e), "gRPC server stopped");
                 }
             });
         }

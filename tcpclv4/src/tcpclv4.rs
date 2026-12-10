@@ -16,7 +16,7 @@ use hardy_bpa::{
     },
     stream::{Receiver, buffer_stream},
 };
-use hardy_bpv7::{bundle::Id, eid::NodeId};
+use hardy_bpv7::{ErrorReport, bundle::Id, eid::NodeId};
 use tokio_util::sync::CancellationToken;
 use trace_err::*;
 #[cfg(feature = "instrument")]
@@ -361,7 +361,7 @@ impl Cla for Tcpclv4 {
                     TransferOutcome::Failed => debug!("transfer failed"),
                 }
                 if let Err(e) = context.sink.transfer_outcome(&bundle_id, outcome).await {
-                    debug!(error = %e, "transfer outcome not reported to the BPA");
+                    debug!(error = %ErrorReport(&e), "transfer outcome not reported to the BPA");
                 }
             }
             .instrument(span),
@@ -434,7 +434,7 @@ async fn transmit(
                 // timeout) are the norm for firewalled peers with
                 // asymmetric reachability that hold a session open without
                 // being able to accept another.
-                debug!(error = %e, "dial failed, transfer queued on a busy session");
+                debug!(error = %ErrorReport(&e), "dial failed, transfer queued on a busy session");
                 return context
                     .registry
                     .forward(&remote_addr, bundle, OnBusy::Queue)

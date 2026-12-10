@@ -1,5 +1,5 @@
 use hardy_async::async_trait;
-use hardy_bpv7::eid::Eid;
+use hardy_bpv7::{ErrorReport, eid::Eid};
 use portable_atomic::{AtomicU32, Ordering};
 use tracing::{debug, error, info};
 
@@ -147,7 +147,7 @@ impl Sink {
         if let Some(service) = self.service.upgrade()
             && let Err(e) = self.registry.unregister(service, &self.rib).await
         {
-            error!(error = %e, "service not unregistered");
+            error!(error = %ErrorReport(&e), "service not unregistered");
         }
     }
 }
@@ -241,7 +241,7 @@ impl Drop for Sink {
             let rib = self.rib.clone();
             hardy_async::spawn!(self.registry.tasks, "sink_drop_cleanup", async move {
                 if let Err(e) = registry.unregister(service, &rib).await {
-                    error!(error = %e, "service not unregistered");
+                    error!(error = %ErrorReport(&e), "service not unregistered");
                 }
             });
         }
@@ -326,7 +326,7 @@ impl ServiceRegistry {
                 .register(&service_id, service, node_ids, rib, dispatcher)
                 .await
             {
-                error!(service.id = %service_id, error = %e, "configured service not registered");
+                error!(service.id = %service_id, error = %ErrorReport(&e), "configured service not registered");
             }
         }
     }
@@ -344,7 +344,7 @@ impl ServiceRegistry {
 
         for service in services {
             if let Err(e) = self.unregister_service(service, rib).await {
-                error!(error = %e, "service not unregistered");
+                error!(error = %ErrorReport(&e), "service not unregistered");
             }
         }
 

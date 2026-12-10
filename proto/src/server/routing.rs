@@ -229,7 +229,7 @@ async fn run_routing_session(
     .await;
 
     if let Err(e) = result {
-        debug!(error = %StatusText(&e), "gRPC registration refused");
+        debug!(grpc.code = %e.code(), grpc.message = ?peer_message(&e), error = status_cause(&e), "gRPC registration refused");
         return;
     }
 

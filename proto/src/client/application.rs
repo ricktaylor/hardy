@@ -228,7 +228,7 @@ pub async fn register_application_service(
             hardy_bpa::services::Error::Internal(
                 format!(
                     "failed to connect to gRPC server '{grpc_addr}': {}",
-                    ErrorChain(&e)
+                    ErrorReport(&e)
                 )
                 .into(),
             )

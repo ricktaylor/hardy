@@ -28,9 +28,13 @@ use std::sync::{Arc, Weak};
 
 use hardy_async::sync::spin::Mutex;
 use hardy_bpa::async_trait;
-use hardy_bpv7::eid;
+use hardy_bpv7::{ErrorReport, eid};
 use tonic::Status;
-use tracing::{debug, info, trace, warn};
+use tracing::{
+    debug,
+    field::{DisplayValue, display},
+    info, trace, warn,
+};
 
 pub(crate) mod proto;
 pub(crate) mod proxy;
@@ -56,7 +60,7 @@ pub mod client;
 /// Server-side gRPC endpoints that expose a local BPA to remote components.
 pub mod server;
 
-/// The longest text from a peer, in characters, that [`StatusText`] writes.
+/// The longest text from a peer, in bytes, that an event or an error records.
 const MAX_PEER_TEXT: usize = 256;
 
 /// A gRPC status as its message followed by its causes, on one line.
@@ -76,13 +80,20 @@ impl Display for StatusText<'_> {
     }
 }
 
-/// An error followed by its causes, on one line.
-pub(crate) struct ErrorChain<'a>(pub(crate) &'a (dyn Error + 'static));
+/// A gRPC status's message, as the `grpc.message` field records it.
+///
+/// The message can come from the peer, so it is cut to [`MAX_PEER_TEXT`]
+/// bytes; the field records it with `?`, which escapes control characters.
+pub(crate) fn peer_message(status: &Status) -> &str {
+    truncate(status.message())
+}
 
-impl Display for ErrorChain<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write_chain(f, self.0.to_string(), self.0.source())
-    }
+/// A gRPC status's source and its causes, as the `error` field records them.
+///
+/// `tonic::Status`'s own `Display` writes its source through `Debug`, so an
+/// event records the status through its parts.
+pub(crate) fn status_cause(status: &Status) -> Option<DisplayValue<ErrorReport<'_>>> {
+    Error::source(status).map(|source| display(ErrorReport(source)))
 }
 
 /// Writes `text`, then each cause whose message `text` and the earlier causes
@@ -112,11 +123,14 @@ fn write_chain(
     Ok(())
 }
 
-/// Returns `text` cut to at most [`MAX_PEER_TEXT`] characters.
+/// Returns `text` cut to at most [`MAX_PEER_TEXT`] bytes, at a character
+/// boundary.
 fn truncate(text: &str) -> &str {
-    text.char_indices()
-        .nth(MAX_PEER_TEXT)
-        .map_or(text, |(end, _)| &text[..end])
+    let end = (0..=MAX_PEER_TEXT.min(text.len()))
+        .rev()
+        .find(|&end| text.is_char_boundary(end))
+        .unwrap_or(0);
+    &text[..end]
 }
 
 /// The name of a message's variant: its `Debug` output up to the first field.
@@ -135,45 +149,11 @@ fn variant_name(msg: &impl Debug) -> String {
 mod tests {
     use super::*;
 
-    #[derive(Debug)]
-    struct Layer {
-        message: &'static str,
-        source: Option<Box<Layer>>,
-    }
-
-    impl Display for Layer {
-        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-            f.write_str(self.message)
-        }
-    }
-
-    impl Error for Layer {
-        fn source(&self) -> Option<&(dyn Error + 'static)> {
-            self.source.as_deref().map(|e| e as _)
-        }
-    }
-
-    fn layer(message: &'static str, source: Option<Layer>) -> Layer {
-        Layer {
-            message,
-            source: source.map(Box::new),
-        }
-    }
-
     #[test]
-    fn error_chain_skips_a_cause_its_message_repeats() {
-        let error = layer(
-            "h2 protocol error: error reading a body from connection",
-            Some(layer(
-                "error reading a body from connection",
-                Some(layer("stream closed because of a broken pipe", None)),
-            )),
-        );
+    fn truncate_stops_at_a_character_boundary() {
+        let text = format!("{}é", "x".repeat(MAX_PEER_TEXT - 1));
 
-        assert_eq!(
-            ErrorChain(&error).to_string(),
-            "h2 protocol error: error reading a body from connection: stream closed because of a broken pipe"
-        );
+        assert_eq!(truncate(&text), "x".repeat(MAX_PEER_TEXT - 1));
     }
 
     #[test]

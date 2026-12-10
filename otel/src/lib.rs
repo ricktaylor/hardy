@@ -131,8 +131,7 @@ pub fn init(pkg_name: &'static str, pkg_ver: &'static str, level: tracing::Level
     // (https://github.com/open-telemetry/opentelemetry-rust/issues/2877),
     // filtering like this is the best way to suppress such logs.
     //
-    // Note: This filtering will also drop logs from these components even when
-    // they are used outside of the OTLP Exporter.
+    // The formatted output lets `RUST_LOG` turn them back on.
     const SUPPRESSED_CRATES: &[&str] = &[
         "reqwest",
         "tonic",
@@ -152,8 +151,17 @@ pub fn init(pkg_name: &'static str, pkg_ver: &'static str, level: tracing::Level
     let filter_otel = add_common_filters(make_filter());
     let otel_layer = otel_layer.with_filter(filter_otel);
 
-    let filter_fmt =
-        add_common_filters(make_filter()).add_directive("opentelemetry=off".parse().unwrap());
+    // The formatted output lists the crates before `RUST_LOG`, so a target
+    // that `RUST_LOG` names keeps the level given there: the feedback loop is
+    // the exporter's alone.
+    let suppressed = SUPPRESSED_CRATES
+        .iter()
+        .chain(&["opentelemetry"])
+        .map(|crate_name| format!("{crate_name}=off"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let env = std::env::var(EnvFilter::DEFAULT_ENV).unwrap_or_default();
+    let filter_fmt = EnvFilter::builder().parse_lossy(format!("{level},{suppressed},{env}"));
     let fmt_layer = tracing_subscriber::fmt::layer().with_filter(filter_fmt);
 
     let tracer = tracer_provider.tracer("tracing-otel-subscriber");
@@ -196,12 +204,12 @@ impl OtelGuard {
     pub fn force_flush(&self) {
         self.tracer_provider.force_flush().unwrap_or_else(|e| {
             if self.endpoint_configured {
-                tracing::warn!("OTEL tracer flush failed: {e}");
+                tracing::warn!(error = %e, "OTEL tracer flush failed");
             }
         });
         self.meter_provider.force_flush().unwrap_or_else(|e| {
             if self.endpoint_configured {
-                tracing::warn!("OTEL meter flush failed: {e}");
+                tracing::warn!(error = %e, "OTEL meter flush failed");
             }
         });
         self.logger_provider.force_flush().unwrap_or_else(|e| {
@@ -220,12 +228,12 @@ impl Drop for OtelGuard {
 
         self.tracer_provider.shutdown().unwrap_or_else(|e| {
             if self.endpoint_configured {
-                tracing::warn!("OTEL tracer provider did not shut down cleanly: {e}");
+                tracing::warn!(error = %e, "OTEL tracer provider did not shut down cleanly");
             }
         });
         self.meter_provider.shutdown().unwrap_or_else(|e| {
             if self.endpoint_configured {
-                tracing::warn!("OTEL meter provider did not shut down cleanly: {e}");
+                tracing::warn!(error = %e, "OTEL meter provider did not shut down cleanly");
             }
         });
         self.logger_provider.shutdown().unwrap_or_else(|e| {

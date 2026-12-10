@@ -9,7 +9,7 @@ use hardy_async::{
     watcher::{self, WatchMode},
 };
 use hardy_bpa::routing::{RouteAction, RoutingAgent, RoutingSink};
-use hardy_bpv7::eid::NodeId;
+use hardy_bpv7::{ErrorReport, eid::NodeId};
 use hardy_eid_patterns::EidPattern;
 use tracing::{error, info, warn};
 
@@ -89,7 +89,7 @@ impl StaticRoutesAgent {
                         // withdraws them.
                         Err(e) => warn!(
                             path = %routes_file.display(),
-                            error = %e,
+                            error = %ErrorReport(&e),
                             "static routes refused, previous routes kept"
                         ),
                     }
@@ -184,7 +184,7 @@ async fn remove_routes(sink: &dyn RoutingSink, routes: Vec<StaticRoute>) -> Vec<
             Err(e) => warn!(
                 route = %route.pattern,
                 route.action = %route.action,
-                error = %e,
+                error = %ErrorReport(&e),
                 "static route withdrawal failed, route kept"
             ),
         }
@@ -207,7 +207,7 @@ async fn add_routes(sink: &dyn RoutingSink, routes: Vec<StaticRoute>) -> Vec<Sta
             Err(e) => warn!(
                 route = %route.pattern,
                 route.action = %route.action,
-                error = %e,
+                error = %ErrorReport(&e),
                 "static route refused by the RIB"
             ),
         }
@@ -244,7 +244,7 @@ impl RoutingAgent for StaticRoutesAgent {
             ),
             Err(e) => error!(
                 path = %self.routes_file.display(),
-                error = %e,
+                error = %ErrorReport(&e),
                 "static routes refused, no static routes installed"
             ),
         }

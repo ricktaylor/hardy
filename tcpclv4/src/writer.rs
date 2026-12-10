@@ -1,11 +1,8 @@
-use core::{
-    fmt::{Debug, Display},
-    future::pending,
-    time::Duration,
-};
+use core::{error::Error, fmt::Debug, future::pending, time::Duration};
 use std::ops::ControlFlow;
 
 use futures::{Sink, SinkExt as _};
+use hardy_bpv7::ErrorReport;
 use tokio::{
     sync::{
         mpsc::{self, error::TryRecvError},
@@ -126,7 +123,7 @@ where
 impl<W> SessionWriter<W>
 where
     W: Sink<Message> + Unpin,
-    W::Error: Debug + Display,
+    W::Error: Error + 'static,
 {
     pub fn new(
         writer: W,
@@ -177,7 +174,7 @@ where
                             r = self.writer.flush() => r,
                         };
                         if let Err(e) = res {
-                            debug!(error = %e, "session flush failed, writer closing");
+                            debug!(error = %ErrorReport(&e), "session flush failed, writer closing");
                             break;
                         }
                         needs_flush = false;
@@ -200,7 +197,7 @@ where
                         r = self.writer.send(Message::Keepalive) => r,
                     };
                     if let Err(e) = res {
-                        debug!(error = %e, "KEEPALIVE send failed, writer closing");
+                        debug!(error = %ErrorReport(&e), "KEEPALIVE send failed, writer closing");
                         break;
                     }
                     last_sent = Instant::now();
@@ -246,7 +243,7 @@ where
                         r = self.writer.send(Message::Keepalive) => r,
                     };
                     if let Err(e) = res {
-                        debug!(error = %e, "KEEPALIVE send failed, writer closing");
+                        debug!(error = %ErrorReport(&e), "KEEPALIVE send failed, writer closing");
                         break;
                     }
                     last_sent = Instant::now();
@@ -257,7 +254,7 @@ where
         // A failed close drops fed-but-unflushed messages; retransmission
         // covers them, and the log line helps whoever debugs the peer's retry.
         if let Err(e) = self.writer.close().await {
-            debug!(error = %e, "transport close failed, unflushed messages dropped");
+            debug!(error = %ErrorReport(&e), "transport close failed, unflushed messages dropped");
         }
     }
 
@@ -285,7 +282,7 @@ where
                 // close rather than feed a broken sink.
                 let flow = match &r {
                     Err(e) => {
-                        debug!(tcpcl.message = ?msg_type, error = %e, "message send failed, writer closing");
+                        debug!(tcpcl.message = ?msg_type, error = %ErrorReport(e), "message send failed, writer closing");
                         ControlFlow::Break(())
                     }
                     Ok(()) => {
@@ -309,7 +306,7 @@ where
                     r = self.writer.feed(msg) => r,
                 };
                 if let Err(e) = r {
-                    debug!(tcpcl.message = ?msg_type, error = %e, "message send failed, writer closing");
+                    debug!(tcpcl.message = ?msg_type, error = %ErrorReport(&e), "message send failed, writer closing");
                     return ControlFlow::Break(());
                 }
                 *last_sent = Instant::now();
@@ -332,7 +329,7 @@ pub fn create_writer<W>(
 ) -> (WriterHandle<W::Error>, SessionWriter<W>)
 where
     W: Sink<Message> + Unpin,
-    W::Error: Debug + Display,
+    W::Error: Error + 'static,
 {
     // 16 bounds the buffer at 16 × segment MTU per session (256 KiB at the
     // default MRU).

@@ -24,11 +24,11 @@ pub enum Error {
     Io(#[from] io::Error),
 
     /// A SESS_INIT node ID is not valid UTF-8.
-    #[error("invalid Node Id string: {0}")]
+    #[error("invalid Node Id string")]
     InvalidNodeIdUtf8(#[from] Utf8Error),
 
     /// A SESS_INIT node ID does not parse as a BPv7 EID.
-    #[error("invalid Node Id: {0}")]
+    #[error("invalid Node Id")]
     InvalidNodeId(#[from] eid::Error),
 
     /// A session or transfer extension item claims more bytes than its list

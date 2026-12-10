@@ -13,6 +13,7 @@ use std::{
 
 use hardy_async::TaskPool;
 use hardy_bpa::cla::ClaAddress;
+use hardy_bpv7::ErrorReport;
 // Aliased beside tokio's `TcpListener`, which the service wraps.
 use tokio::net::{TcpListener, TcpStream};
 use tower::{Service, ServiceBuilder, ServiceExt as _};
@@ -74,7 +75,7 @@ impl Listener {
     #[cfg_attr(feature = "instrument", instrument(skip(tasks, listener)))]
     pub async fn listen(self, tasks: Arc<TaskPool>, listener: StdTcpListener) {
         let Ok(listener) = TcpListener::from_std(listener)
-            .inspect_err(|e| error!(error = %e, "TCP listener not started"))
+            .inspect_err(|e| error!(error = %ErrorReport(e), "TCP listener not started"))
         else {
             return;
         };
@@ -107,11 +108,11 @@ impl Listener {
                                     context.new_contact(stream, remote_addr).await
                                 }.instrument(span));
                             }
-                            Err(e) => warn!(local.addr = local_addr.map(display), error = %e, "TCP connection not accepted")
+                            Err(e) => warn!(local.addr = local_addr.map(display), error = %ErrorReport(&e), "TCP connection not accepted")
                         }
                     }
                     Err(e) => {
-                        error!(local.addr = local_addr.map(display), error = %e, "TCP listener stopped");
+                        error!(local.addr = local_addr.map(display), error = %ErrorReport(&e), "TCP listener stopped");
                         break;
                     }
                 },

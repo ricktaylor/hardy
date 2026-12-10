@@ -11,7 +11,7 @@ use hardy_bpa::{
     Bytes,
     cla::{self, ClaAddress, Sink, TransferOutcome},
 };
-use hardy_bpv7::eid::NodeId;
+use hardy_bpv7::{ErrorReport, eid::NodeId};
 use rand::seq::IteratorRandom as _;
 // The crate uses tokio directly as its network runtime. Its `Mutex` is held
 // across `.await`, and is aliased beside std's.
@@ -154,7 +154,7 @@ impl ConnectionPool {
                 warn!(
                     peer.addr = %self.remote_addr,
                     peer.node = %node,
-                    error = %e,
+                    error = %ErrorReport(&e),
                     "adjacency not added"
                 );
                 false
@@ -198,7 +198,7 @@ impl ConnectionPool {
                 warn!(
                     peer.addr = %self.remote_addr,
                     peer.node = %node,
-                    error = %e,
+                    error = %ErrorReport(&e),
                     "adjacency not withdrawn"
                 );
                 false

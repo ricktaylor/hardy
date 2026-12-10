@@ -2,6 +2,7 @@ use core::ops::Range;
 
 use futures::{FutureExt, join, select_biased};
 use hardy_bpv7::{
+    ErrorReport,
     bundle::Id as Bpv7Id,
     editor::{Chunk, Editor},
 };
@@ -335,7 +336,7 @@ impl Store {
                 ..
             }) => (buf, b),
             Err(e) => {
-                debug!(bundle.id = %first.0, error = %e, "stored fragment does not parse");
+                debug!(bundle.id = %first.0, error = %ErrorReport(&e), "stored fragment does not parse");
                 return None;
             }
         };
@@ -343,7 +344,7 @@ impl Store {
         editor = match editor.with_fragment_info(None) {
             Ok(e) => e,
             Err((_, e)) => {
-                debug!(bundle.id = %first.0, error = %e, "fragment info not cleared");
+                debug!(bundle.id = %first.0, error = %ErrorReport(&e), "fragment info not cleared");
                 return None;
             }
         };
@@ -351,12 +352,12 @@ impl Store {
         // Now rebuild
         let chunks = match editor.update_block(1) {
             Err((_, e)) => {
-                debug!(bundle.id = %first.0, error = %e, "payload block not found");
+                debug!(bundle.id = %first.0, error = %ErrorReport(&e), "payload block not found");
                 return None;
             }
             Ok(b) => match b.with_data(new_data.into()).rebuild().rebuild() {
                 Err(e) => {
-                    debug!(bundle.id = %first.0, error = %e, "reassembled bundle not rebuilt");
+                    debug!(bundle.id = %first.0, error = %ErrorReport(&e), "reassembled bundle not rebuilt");
                     return None;
                 }
                 Ok(chunks) => chunks,

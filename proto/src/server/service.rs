@@ -1,3 +1,4 @@
+use hardy_bpv7::ErrorReport;
 use tracing::{Instrument as _, Span, field, info_span};
 
 use super::*;
@@ -150,7 +151,7 @@ impl hardy_bpa::services::Service for LowLevelService {
                 );
             }
             Err(e) => {
-                debug!(bundle.id = %bundle_id, error = %e, "status notification refused by service");
+                debug!(bundle.id = %bundle_id, error = %ErrorReport(&e), "status notification refused by service");
             }
         }
     }
@@ -288,7 +289,7 @@ async fn run_service_session(
     .await;
 
     if let Err(e) = result {
-        debug!(error = %StatusText(&e), "gRPC registration refused");
+        debug!(grpc.code = %e.code(), grpc.message = ?peer_message(&e), error = status_cause(&e), "gRPC registration refused");
         return;
     }
 

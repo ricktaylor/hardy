@@ -6,6 +6,7 @@ use std::{
     sync::Arc,
 };
 
+use hardy_bpv7::ErrorReport;
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
@@ -333,7 +334,7 @@ impl TlsBuilder {
             {
                 Ok(parsed) => parsed,
                 Err(e) => {
-                    debug!(path = %file_path.display(), error = %e, "file skipped, not a PEM certificate");
+                    debug!(path = %file_path.display(), error = %ErrorReport(&e), "file skipped, not a PEM certificate");
                     continue;
                 }
             };

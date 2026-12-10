@@ -235,7 +235,7 @@ pub async fn register_cla(
             hardy_bpa::cla::Error::Internal(
                 format!(
                     "failed to connect to gRPC server '{grpc_addr}': {}",
-                    ErrorChain(&e)
+                    ErrorReport(&e)
                 )
                 .into(),
             )

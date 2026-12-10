@@ -7,6 +7,7 @@ use hardy_bpa::{
     bpa::BpaRegistration,
     cla::{self, ClaAddress},
 };
+use hardy_bpv7::ErrorReport;
 use hardy_proto::client::RemoteBpa;
 use hardy_tcpclv4::Tcpclv4;
 use tokio::{
@@ -160,7 +161,7 @@ impl Tcpclv4Server {
                 return ControlFlow::Continue(());
             }
             Err(e) => {
-                failures.report(peer, format_args!("failed to resolve: {e}"));
+                failures.report(peer, format_args!("failed to resolve: {}", ErrorReport(&e)));
                 return ControlFlow::Continue(());
             }
         };
@@ -185,7 +186,7 @@ impl Tcpclv4Server {
                 debug!(peer.host = %peer, "CLA unregistered, peer no longer dialled");
                 return ControlFlow::Break(());
             }
-            Err(e) => failures.report(peer, format_args!("failed to connect: {e}")),
+            Err(e) => failures.report(peer, format_args!("failed to connect: {}", ErrorReport(&e))),
         }
         ControlFlow::Continue(())
     }

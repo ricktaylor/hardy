@@ -1,6 +1,7 @@
-use core::{fmt::Display, time::Duration};
+use core::{error::Error, time::Duration};
 
 use futures::{Sink, SinkExt, StreamExt};
+use hardy_bpv7::ErrorReport;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 #[cfg(feature = "instrument")]
@@ -23,7 +24,7 @@ pub async fn terminate<T>(
     cancel_token: &CancellationToken,
 ) where
     T: StreamExt<Item = Result<Message, codec::Error>> + SinkExt<Message> + Unpin,
-    <T as Sink<Message>>::Error: Display,
+    <T as Sink<Message>>::Error: Error + 'static,
 {
     let msg = SessionTermMessage {
         reason_code,
@@ -36,14 +37,14 @@ pub async fn terminate<T>(
         .send(Message::SessionTerm(msg))
         .await
         .inspect_err(|e| {
-            debug!(error = %e, "SESS_TERM send failed");
+            debug!(error = %ErrorReport(e), "SESS_TERM send failed");
         })
         .is_ok()
     {
         loop {
             match next_with_timeout(&mut transport, reply_timeout, cancel_token).await {
                 Err(e) => {
-                    debug!(error = %e, "SESS_TERM reply not received");
+                    debug!(error = %ErrorReport(&e), "SESS_TERM reply not received");
                     break;
                 }
                 Ok(Message::SessionTerm(mut msg)) => {
@@ -55,7 +56,7 @@ pub async fn terminate<T>(
                             .send(Message::SessionTerm(msg))
                             .await
                             .unwrap_or_else(|e| {
-                                debug!(error = %e, "SESS_TERM reply send failed");
+                                debug!(error = %ErrorReport(&e), "SESS_TERM reply send failed");
                             });
                     } else if msg != expected_reply {
                         debug!(
@@ -75,7 +76,7 @@ pub async fn terminate<T>(
                         }))
                         .await
                     {
-                        debug!(error = %e, "MSG_REJECT send failed");
+                        debug!(error = %ErrorReport(&e), "MSG_REJECT send failed");
                         break;
                     }
                 }
@@ -84,7 +85,7 @@ pub async fn terminate<T>(
     }
 
     transport.close().await.unwrap_or_else(|e| {
-        trace!(error = %e, "transport close failed");
+        trace!(error = %ErrorReport(&e), "transport close failed");
     })
 }
 

@@ -1,7 +1,7 @@
 // `Bpv7Error` disambiguates the bpv7 wire-format error from this crate's
 // `Error` in scope via the parent module.
 use hardy_bpv7::{
-    Error as Bpv7Error,
+    Error as Bpv7Error, ErrorReport,
     block::Payload,
     bpsec,
     parse::{self, Parsed},
@@ -153,7 +153,7 @@ impl Dispatcher {
                     }
                     Err(e) => {
                         // Other decryption error - skip delivery
-                        debug!(bundle.id = %bundle.id(), error = %e, "payload unreadable");
+                        debug!(bundle.id = %bundle.id(), error = %ErrorReport(&e), "payload unreadable");
 
                         // TODO: This is where we can wrap the damaged bundle in a "Junk Bundle Payload" and forward it to a 'lost+found' endpoint.  For now we just drop it.
 
@@ -180,7 +180,7 @@ impl Dispatcher {
         };
 
         if let Err(e) = delivery_result {
-            debug!(bundle.id = %bundle.id(), error = %e, "service delivery deferred");
+            debug!(bundle.id = %bundle.id(), error = %ErrorReport(&e), "service delivery deferred");
             // Park under the registration EID for the next registration; the
             // park re-checks the routing snapshot, so a service that
             // (re-)registered while this delivery was in flight re-dispatches

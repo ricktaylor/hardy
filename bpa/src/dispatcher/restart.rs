@@ -1,3 +1,5 @@
+use hardy_bpv7::ErrorReport;
+
 use super::{ingress::Received, *};
 
 /// The result of store recovery for one item of stored bundle data.
@@ -41,7 +43,7 @@ impl Dispatcher {
                 // Can't extract a bundle ID, so we can't check or clean up
                 // metadata here. Any orphaned metadata referencing this
                 // storage_name will be caught by metadata_storage_recovery.
-                debug!(storage.name = %storage_name, error = %e, "corrupt bundle data deleted");
+                debug!(storage.name = %storage_name, error = %ErrorReport(&e), "corrupt bundle data deleted");
                 self.store.delete_data(&storage_name).await;
                 metrics::counter!("bpa.restart.junk").increment(1);
                 return RestartOutcome::Deleted;
