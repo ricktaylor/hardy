@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 - **BREAKING:** An entity accepts at most `max-accepted-connections` (default: 256) connections at once, where it previously accepted without limit, so a deployment that needs more must now say so. Only the per-second accept rate was bounded before, and a peer dialling steadily could grow the count until the process ran out of descriptors.
+- `Tcpclv4Builder::keepalive_interval` no longer logs; `build()` emits the out-of-range warning once, for the interval actually built with. A setter called twice warned twice, and `From<Config> for Tcpclv4Builder`, documented as pure, logged.
 - Error messages start lowercase, as `std`'s do. `Error::Tls` now reads `tls error: …`, and the two CA-directory errors read `no CA certificate directory at '…'` and `the CA certificate path '…' is a file, not a directory`.
 - `Tcpclv4::connect` refuses a dial started after the entity has unregistered with `Disconnected`, as it does one started before registration.
 - A transfer the BPA refuses acceptance of (`Acceptance::Refused`) is answered with XFER_REFUSE (reason "Not Acceptable") in place of its final acknowledgement, and the session stays up — refusal is a per-bundle outcome. Previously every dispatch failure tore the whole session down, so a peer persistently offering one over-cap bundle could loop reconnect-and-retransmit forever. Teardown is now reserved for dispatch faults (the sink or BPA going away).
