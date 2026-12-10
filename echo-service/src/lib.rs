@@ -1,16 +1,20 @@
 //! Bundle echo service for the Hardy BPA.
 //!
-//! Implements a simple echo (ping) service: for each received bundle it builds a
-//! fresh response bundle that reflects the payload back to the sender, conforming
-//! to the BPv7 Echo Service specification (draft-ietf-dtn-echo-service). The
-//! response is a freshly-sourced bundle (new creation timestamp) sourced from the
-//! pinged endpoint and addressed to the request's source; only the payload is
-//! reflected, in a payload block with the request payload block's CRC type. The
-//! response is submitted to the BPA for normal forwarding.
+//! Implements the echo service of draft-ietf-dtn-echo-service: for each
+//! request bundle delivered to a registered endpoint, the service builds a
+//! response bundle, sourced from that endpoint and addressed to the request's
+//! source, with its own creation timestamp and the request's payload in a
+//! payload block with the request payload block's CRC type. The response is
+//! submitted to the BPA, which forwards it like any bundle the node sources.
 //!
 //! # Key types
 //!
 //! - [`EchoService`] — the service implementation, one instance per registered endpoint.
+//!
+//! # Feature flags
+//!
+//! - `std` — the standard library (default); `hardy-bpa` does not build without it yet.
+//! - `instrument` — a `tracing` span on each delivery, carrying the bundle id.
 
 use core::fmt::{self, Debug, Formatter};
 
@@ -40,9 +44,9 @@ const PAYLOAD_BLOCK_NUMBER: u64 = 1;
 
 /// A BPA service that echoes received bundles back to their source.
 ///
-/// A bundle delivered to the registered endpoint is answered with a fresh
-/// bundle that reflects the payload back to its source: the DTN equivalent of
-/// ICMP echo.
+/// A bundle delivered to the registered endpoint is answered with a response
+/// bundle that carries its payload back to its source, as ICMP echo does for
+/// IP.
 #[derive(Default)]
 pub struct EchoService {
     /// Set once, when the BPA registers the service.
@@ -71,6 +75,7 @@ impl EchoService {
         }
     }
 
+    /// Unregisters the service from the BPA, if it was registered.
     pub async fn unregister(&self) {
         if let Some(registration) = self.registration.get() {
             registration.sink.unregister().await;
@@ -206,7 +211,7 @@ impl Debug for EchoService {
 
 #[async_trait]
 impl hardy_bpa::services::Service for EchoService {
-    /// Stores the BPA sink for later use when echoing bundles.
+    /// Stores the endpoint and the sink the responses are sent through.
     async fn on_register(&self, endpoint: &Eid, sink: Box<dyn hardy_bpa::services::ServiceSink>) {
         self.registration.call_once(|| Registration {
             endpoint: endpoint.clone(),
