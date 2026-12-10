@@ -90,6 +90,7 @@ The rule text lives only in its guide; this is an index.
 - **L15** MUST record `bundle.id` on every event about one bundle
 - **L17** MUST record a domain value with `%` (`Display`), and use `?` (`Debug`) only at `trace!`
 - **L21** MUST keep an event on one line, and never log raw wire bytes
+- **L25** MUST log one change of state once in a process, from the layer that owns it
 - **T1** MUST NOT order two operations with a sleep or timing margin; synchronise on the event itself
 - **T3** MUST use `timeout()` only as a generous regression bound on an event-driven wait, and say so in a comment
 - **T5** MUST drive time-dependent behaviour on the paused clock
