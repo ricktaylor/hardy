@@ -11,14 +11,14 @@ use hardy_bpv7::{ErrorReport, eid::NodeId};
 use tokio::{
     spawn,
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
-    time::timeout,
+    time::{Instant, timeout},
 };
 use tokio_util::{
     bytes::{Bytes, BytesMut},
     sync::CancellationToken,
 };
 use trace_err::*;
-use tracing::{Instrument as _, debug, error, field::display, trace, warn};
+use tracing::{Instrument as _, Level, debug, error, field::display, trace, warn};
 #[cfg(feature = "instrument")]
 use tracing::{Span, instrument};
 
@@ -284,6 +284,7 @@ where
     peer_addr: Option<ClaAddress>,
     // Only the side that dialled a session logs its loss at warn.
     origin: Origin,
+    established_at: Instant,
     keepalive_interval: Option<Duration>,
     segment_mtu: usize,
     transfer_mru: usize,
@@ -331,6 +332,7 @@ where
                 peer_node,
                 peer_addr,
                 origin,
+                established_at: Instant::now(),
                 keepalive_interval,
                 segment_mtu,
                 transfer_mru,
@@ -957,12 +959,11 @@ where
             e @ (Error::WriterClosed | Error::Io(_) | Error::PeerHangup)
                 if self.origin == Origin::Dialled =>
             {
-                warn!(
-                    peer.addr = peer_addr,
-                    peer.node = peer_node,
-                    error = %ErrorReport(&e),
-                    "session lost"
-                );
+                if loss_level(self.established_at.elapsed()) == Level::WARN {
+                    warn!(peer.addr = peer_addr, peer.node = peer_node, error = %ErrorReport(&e), "session lost");
+                } else {
+                    debug!(peer.addr = peer_addr, peer.node = peer_node, error = %ErrorReport(&e), "session lost");
+                }
             }
             e @ (Error::WriterClosed | Error::Io(_) | Error::PeerHangup) => {
                 debug!(
@@ -997,6 +998,20 @@ where
             error!(error = %ErrorReport(&e), "ingest task failed");
         }
         writer.close().await;
+    }
+}
+
+/// The time a dialled session lasts before its loss is a change of state
+/// rather than one turn of a reconnect loop (L7).
+const RECONNECT_LOOP_WINDOW: Duration = Duration::from_secs(30);
+
+/// The level at which the loss of a dialled session that `lasted` this long
+/// is logged.
+fn loss_level(lasted: Duration) -> Level {
+    if lasted < RECONNECT_LOOP_WINDOW {
+        Level::DEBUG
+    } else {
+        Level::WARN
     }
 }
 
@@ -1155,6 +1170,12 @@ pub mod tests {
     }
 
     // Stale expectations would desynchronise the acknowledgment matcher.
+    #[test]
+    fn a_dialled_session_lost_within_the_window_is_logged_at_debug() {
+        assert_eq!(loss_level(Duration::from_secs(29)), Level::DEBUG);
+        assert_eq!(loss_level(Duration::from_secs(30)), Level::WARN);
+    }
+
     #[tokio::test]
     async fn refuse_clears_all_expectations_for_refused_transfer() {
         let (writer_tx, _writer_rx) = mpsc::channel(16);

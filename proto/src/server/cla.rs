@@ -32,7 +32,7 @@ impl Cla {
         match proxy.call(msg).await {
             Ok(None) => Err(hardy_bpa::cla::Error::Disconnected),
             Ok(Some(msg)) => Ok(msg),
-            Err(e) => Err(hardy_bpa::cla::Error::Internal(e.into())),
+            Err(e) => Err(hardy_bpa::cla::Error::Internal(PeerStatus(e).into())),
         }
     }
 
@@ -120,7 +120,7 @@ impl Cla {
                 hardy_bpa::cla::TransferOutcome::Completed
             }
             Some(transfer_outcome_request::Outcome::Failed(status)) => {
-                debug!(bundle.id = %bundle_id, error = ?truncate(&status.message), "CLA reports transfer failed");
+                debug!(bundle.id = %bundle_id, grpc.message = ?truncate(&status.message), "CLA reports transfer failed");
                 hardy_bpa::cla::TransferOutcome::Failed
             }
             None => return Err(tonic::Status::invalid_argument("Missing outcome")),
@@ -225,7 +225,7 @@ impl ProxyHandler for Handler {
             cla_to_bpa::Msg::RemovePeer(msg) => self.cla.remove_peer(msg).await,
             cla_to_bpa::Msg::TransferOutcome(msg) => self.cla.transfer_outcome(msg).await,
             _ => {
-                debug!(grpc.message = %variant_name(&msg), "unsolicited gRPC response ignored");
+                debug!(grpc.msg_type = %variant_name(&msg), "unsolicited gRPC response ignored");
                 return None;
             }
         };

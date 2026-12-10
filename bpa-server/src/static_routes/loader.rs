@@ -209,9 +209,25 @@ pub async fn load_routes(
                 path: routes_file.to_path_buf(),
                 line,
                 column,
-                message: first.to_string(),
+                message: one_line(&first.to_string()),
             }
         })
+}
+
+/// Returns `text` with every control character escaped.
+///
+/// A token the parser reports, such as a line feed, would otherwise split
+/// the log line (L21).
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -356,6 +372,20 @@ mod test {
     fn multiple_routes() {
         let routes = parse_ok("ipn:*.*.* via ipn:0.1.0\ndtn://**/** reflect priority 1200");
         assert_eq!(routes.len(), 2);
+    }
+
+    #[test]
+    fn a_parse_error_on_a_line_feed_is_one_line() {
+        let input = "ipn:*.*.* via\n";
+        let errors = routes(DEFAULT_PRIORITY)
+            .parse(input)
+            .into_result()
+            .unwrap_err();
+
+        assert_eq!(
+            one_line(&errors[0].to_string()),
+            "found '\\n' expected something else, or inline whitespace"
+        );
     }
 
     #[test]

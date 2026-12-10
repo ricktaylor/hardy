@@ -28,7 +28,7 @@ impl Application {
         match proxy.call(msg).await {
             Ok(None) => Err(hardy_bpa::services::Error::Disconnected),
             Ok(Some(msg)) => Ok(msg),
-            Err(e) => Err(hardy_bpa::services::Error::Internal(e.into())),
+            Err(e) => Err(hardy_bpa::services::Error::Internal(PeerStatus(e).into())),
         }
     }
 
@@ -72,7 +72,11 @@ impl Application {
                     bundle_id: bundle_id.to_key(),
                 })
             })
-            .map_err(|e| tonic::Status::from_error(e.into()))
+            .map_err(|e| {
+                // The error goes to the peer, which this node cannot see (L23).
+                debug!(error = %ErrorReport(&e), "bundle send refused");
+                tonic::Status::from_error(e.into())
+            })
     }
 
     async fn unregister(&self) {
@@ -171,7 +175,7 @@ impl hardy_bpa::services::Application for Application {
             Ok(msg) => {
                 debug!(
                     bundle.id = %bundle_id,
-                    grpc.message = %variant_name(&msg),
+                    grpc.msg_type = %variant_name(&msg),
                     "unexpected gRPC response to status notification"
                 );
             }
@@ -195,7 +199,7 @@ impl ProxyHandler for Handler {
         let msg = match msg {
             app_to_bpa::Msg::Send(msg) => self.app.send(msg).await,
             _ => {
-                debug!(grpc.message = %variant_name(&msg), "unsolicited gRPC response ignored");
+                debug!(grpc.msg_type = %variant_name(&msg), "unsolicited gRPC response ignored");
                 return None;
             }
         };

@@ -1,4 +1,4 @@
-use tracing::{debug, warn};
+use tracing::debug;
 
 use super::{Dispatcher, ingress::Received};
 use crate::{
@@ -55,7 +55,7 @@ impl Dispatcher {
             // A reassembled ADU has no live transfer to refuse (the one
             // reachable refusal is the size cap — the refusal site logs it).
             Received::Refused => {
-                warn!(storage.name = %storage_name, "reassembled bundle refused, deleted");
+                debug!(bundle.id = %bundle.id(), storage.name = %storage_name, "reassembled bundle refused, deleted");
             }
         }
         self.store.delete_data(&storage_name).await;

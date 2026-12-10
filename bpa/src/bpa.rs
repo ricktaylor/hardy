@@ -222,6 +222,11 @@ pub struct Bpa {
 }
 
 impl Bpa {
+    #[cfg(test)]
+    pub(crate) fn cla_registry(&self) -> &Arc<ClaRegistry> {
+        &self.cla_registry
+    }
+
     pub(crate) fn from_parts(
         node_ids: Arc<crate::node_ids::NodeIds>,
         store: Arc<Store>,
@@ -376,7 +381,7 @@ impl BpaRegistration for Bpa {
             .await
     }
 
-    #[cfg_attr(feature = "instrument", instrument(skip_all, fields(route.source = %name)))]
+    #[cfg_attr(feature = "instrument", instrument(skip_all, fields(agent = %name)))]
     async fn register_routing_agent(
         &self,
         name: String,

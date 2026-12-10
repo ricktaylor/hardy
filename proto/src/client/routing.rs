@@ -10,7 +10,7 @@ struct Sink {
 impl Sink {
     async fn call(&self, msg: agent_to_bpa::Msg) -> hardy_bpa::routing::Result<bpa_to_agent::Msg> {
         match self.proxy.call(msg).await {
-            Err(e) => Err(hardy_bpa::routing::Error::Internal(e.into())),
+            Err(e) => Err(hardy_bpa::routing::Error::Internal(PeerStatus(e).into())),
             Ok(None) => Err(hardy_bpa::routing::Error::Disconnected),
             Ok(Some(msg)) => Ok(msg),
         }
@@ -79,7 +79,7 @@ impl ProxyHandler for Handler {
 
     async fn on_notify(&self, msg: Self::RMsg) -> Option<Self::SMsg> {
         {
-            debug!(grpc.message = %variant_name(&msg), "unsolicited gRPC response ignored");
+            debug!(grpc.msg_type = %variant_name(&msg), "unsolicited gRPC response ignored");
             None
         }
     }
@@ -100,10 +100,10 @@ pub async fn register_routing_agent(
         .await
         .map_err(|e| {
             hardy_bpa::routing::Error::Internal(
-                format!(
-                    "failed to connect to gRPC server '{grpc_addr}': {}",
-                    ErrorReport(&e)
-                )
+                RegistrationError::Connect {
+                    addr: grpc_addr.clone(),
+                    source: e,
+                }
                 .into(),
             )
         })?
@@ -116,9 +116,7 @@ pub async fn register_routing_agent(
         .register(tokio_stream::wrappers::ReceiverStream::new(rx))
         .await
         .map_err(|e| {
-            hardy_bpa::routing::Error::Internal(
-                format!("gRPC registration failed: {}", StatusText(&e)).into(),
-            )
+            hardy_bpa::routing::Error::Internal(RegistrationError::Refused(PeerStatus(e)).into())
         })?
         .into_inner();
 
@@ -130,9 +128,7 @@ pub async fn register_routing_agent(
     )
     .await
     .map_err(|e| {
-        hardy_bpa::routing::Error::Internal(
-            format!("gRPC registration not sent: {}", StatusText(&e)).into(),
-        )
+        hardy_bpa::routing::Error::Internal(RegistrationError::NotSent(PeerStatus(e)).into())
     })? {
         None => return Err(hardy_bpa::routing::Error::Disconnected),
         Some(bpa_to_agent::Msg::Register(response)) => response,
@@ -153,7 +149,7 @@ pub async fn register_routing_agent(
             Ok::<_, hardy_bpv7::eid::Error>(v)
         })
         .map_err(|e| {
-            hardy_bpa::routing::Error::Internal(format!("BPA sent an invalid node ID: {e}").into())
+            hardy_bpa::routing::Error::Internal(RegistrationError::InvalidEid(e).into())
         })?;
 
     let handler = Box::new(Handler {

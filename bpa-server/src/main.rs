@@ -42,6 +42,8 @@ fn configure_tracing(log_level: tracing::Level) -> hardy_otel::OtelGuard {
 
 #[cfg(not(feature = "otel"))]
 fn configure_tracing(log_level: tracing::Level) {
+    use std::env::var;
+
     use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
     // The `SUPPRESSED_CRATES` list of `hardy-otel`, which this build does not
     // link. It comes before `RUST_LOG`, so a target that `RUST_LOG` names
@@ -57,7 +59,7 @@ fn configure_tracing(log_level: tracing::Level) {
     ]
     .map(|name| format!("{name}=off"))
     .join(",");
-    let env = std::env::var(EnvFilter::DEFAULT_ENV).unwrap_or_default();
+    let env = var(EnvFilter::DEFAULT_ENV).unwrap_or_default();
     let filter = EnvFilter::builder().parse_lossy(format!("{log_level},{suppressed},{env}"));
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer().with_filter(filter))

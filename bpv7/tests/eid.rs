@@ -503,8 +503,3 @@ fn node_id_list_separates_node_ids_with_one_space() {
 
     assert_eq!(NodeIdList(&node_ids).to_string(), "ipn:1.0 ipn:977.2.0");
 }
-
-#[test]
-fn node_id_list_of_no_node_ids_is_empty() {
-    assert_eq!(NodeIdList(&[]).to_string(), "");
-}

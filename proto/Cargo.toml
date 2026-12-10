@@ -33,6 +33,7 @@ tonic-health = "0.14"
 prost = "0.14"
 prost-types = "0.14"
 serde = { version = "1", features = ["derive"], optional = true }
+thiserror = "2"
 time = "0.3"
 tracing = { version = "0.1", default-features = false }
 

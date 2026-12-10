@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use clap::Args;
 use hardy_async::TaskPool;
 use hardy_bpa::{
@@ -15,6 +15,7 @@ use hardy_bpa::{
     routing::{RouteAction, StaticRoutingAgent},
 };
 use hardy_bpv7::{
+    ErrorReport,
     eid::{self, Eid, IpnNodeId, NodeId, Service},
     status_report::ReasonCode,
 };
@@ -347,7 +348,7 @@ impl Options {
             )])),
         )
         .await
-        .map_err(|e| anyhow!("Failed to register the catch-all route: {e}"))?;
+        .context("Failed to register the catch-all route")?;
 
         bpa.start(false).await;
 
@@ -450,7 +451,7 @@ impl Options {
         let cancel = tasks.cancel_token().clone();
         hardy_async::spawn!(tasks, "grpc_server", async move {
             if let Err(e) = server.serve(cancel).await {
-                tracing::error!("gRPC server failed: {e}");
+                tracing::error!(error = %ErrorReport(&*e), "gRPC server stopped");
             }
         });
 

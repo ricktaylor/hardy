@@ -1,7 +1,9 @@
-// `EditorError` keeps bpv7's editor error apart from this crate's `Error`,
-// in scope through the parent module.
-use hardy_bpv7::ErrorReport;
-use hardy_bpv7::editor::Error as EditorError;
+use hardy_bpv7::{
+    ErrorReport,
+    // `EditorError` keeps bpv7's editor error apart from this crate's
+    // `Error`, in scope through the parent module.
+    editor::Error as EditorError,
+};
 
 use super::*;
 use crate::otel_metrics::status_label;
@@ -128,7 +130,7 @@ impl Dispatcher {
                 );
             }
             Err(PerHopRefusal::Covered(e)) => {
-                warn!(bundle.id = %bundle.id(), error = %ErrorReport(&e), "extension block update failed, bundle waiting for a route");
+                debug!(bundle.id = %bundle.id(), error = %ErrorReport(&e), "extension block update failed, bundle waiting for a route");
                 return OfferOutcome::Parked(bundle, bundle::BundleStatus::Waiting, seen);
             }
         };

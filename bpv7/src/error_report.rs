@@ -9,6 +9,7 @@ use core::{
 /// A cause whose message the text already holds is skipped, since an error
 /// that writes its source into its own message would otherwise print it
 /// twice.
+#[derive(Debug, Clone, Copy)]
 pub struct ErrorReport<'a>(pub &'a (dyn Error + 'static));
 
 impl Display for ErrorReport<'_> {

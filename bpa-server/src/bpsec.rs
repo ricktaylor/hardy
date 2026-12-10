@@ -9,6 +9,7 @@ use arc_swap::ArcSwap;
 use hardy_async::{TaskPool, watcher};
 use hardy_bpa::keys::KeyProvider;
 use hardy_bpv7::{
+    ErrorReport,
     bpsec::key::{Key, KeySet, KeySource, Operation, Type},
     eid::Eid,
 };
@@ -304,7 +305,7 @@ pub fn watch_keys(tasks: &TaskPool, config: BPSecConfig, provider: Arc<PatternKe
                     }
                     Err(e) => warn!(
                         path = %config.keys_file.display(),
-                        error = %format_args!("{e:#}"),
+                        error = %ErrorReport(e.as_ref()),
                         "BPSec keys refused, previous keys kept"
                     ),
                 }

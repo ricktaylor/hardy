@@ -2,8 +2,10 @@ use core::num::NonZeroU32;
 
 use futures::{FutureExt, select_biased};
 use hardy_async::{sync::spin::Mutex, time::sleep};
-use hardy_bpv7::ErrorReport;
-use hardy_bpv7::eid::{Eid, NodeId, NodeIdList};
+use hardy_bpv7::{
+    ErrorReport,
+    eid::{Eid, NodeId, NodeIdList},
+};
 use time::OffsetDateTime;
 
 use super::{
@@ -379,7 +381,8 @@ impl ClaRegistry {
         }
 
         let peers = core::mem::take(&mut *cla.peers.lock());
-        for (_, (node_ids, peer_id)) in peers {
+        for (cla_addr, (node_ids, peer_id)) in peers {
+            self.log_peer_removed(&cla.name, &cla_addr, &node_ids);
             // Close the peer's egress queues first, then withdraw its RIB
             // entries: the ForwardPending/ForwardAckPending sweeps inside
             // remove_forward must run once no new send can re-enter the
@@ -478,20 +481,7 @@ impl ClaRegistry {
             return false;
         };
 
-        let node = NodeIdList(&node_ids).to_string();
-        let level = self
-            .churn
-            .lock()
-            .remove(&churn_key(&cla.name, cla_addr, &node));
-        match level {
-            Level::Info => {
-                info!(cla = %cla.name, peer.addr = %cla_addr, peer.node = %node, "peer removed")
-            }
-            Level::Debug(_) => {
-                debug!(cla = %cla.name, peer.addr = %cla_addr, peer.node = %node, "peer removed")
-            }
-        }
-
+        self.log_peer_removed(&cla.name, cla_addr, &node_ids);
         self.peers.remove(peer_id).await;
         for node_id in node_ids {
             self.rib.remove_forward(node_id, peer_id).await;
@@ -499,6 +489,23 @@ impl ClaRegistry {
         }
 
         true
+    }
+
+    /// Logs a peer's removal at the level its reconnect state sets (L22).
+    fn log_peer_removed(&self, cla_name: &str, cla_addr: &ClaAddress, node_ids: &[NodeId]) {
+        let node = NodeIdList(node_ids).to_string();
+        let level = self.churn.lock().remove(
+            &churn_key(cla_name, cla_addr, &node),
+            OffsetDateTime::now_utc(),
+        );
+        match level {
+            Level::Info => {
+                info!(cla = %cla_name, peer.addr = %cla_addr, peer.node = %node, "peer removed")
+            }
+            Level::Debug(_) => {
+                debug!(cla = %cla_name, peer.addr = %cla_addr, peer.node = %node, "peer removed")
+            }
+        }
     }
 
     /// Logs the end of a reconnect loop at info once its reconnect `epoch`
@@ -609,6 +616,44 @@ mod tests {
     }
 
     // Adding a peer installs a RIB entry; removing it withdraws it.
+    #[tokio::test]
+    async fn a_peer_of_an_unregistered_cla_no_longer_counts_as_up() {
+        let bpa = Bpa::builder().build().await.unwrap();
+        bpa.start(false).await;
+
+        let cla = Arc::new(TestCla::new());
+        bpa.register_cla(
+            "churn-cla".to_string(),
+            cla.clone(),
+            None,
+            ClaInit::default(),
+        )
+        .await
+        .unwrap();
+        let sink = cla.sink.get().expect("Sink should be set after register");
+        let peer_addr = ClaAddress::Private("peer1".as_bytes().into());
+        let peer_node = hardy_bpv7::eid::NodeId::Ipn(hardy_bpv7::eid::IpnNodeId {
+            allocator_id: 0,
+            node_number: 10,
+        });
+        sink.add_peer(peer_addr.clone(), core::slice::from_ref(&peer_node))
+            .await
+            .unwrap();
+
+        sink.unregister().await;
+
+        // The peer comes back at once: a quick return, not a second adjacency.
+        let key = churn_key("churn-cla", &peer_addr, "ipn:10.0");
+        let level = bpa
+            .cla_registry()
+            .churn
+            .lock()
+            .add(&key, OffsetDateTime::now_utc());
+        assert_eq!(level, Level::Debug(1));
+
+        bpa.shutdown().await;
+    }
+
     #[tokio::test]
     async fn test_peer_lifecycle() {
         let bpa = Bpa::builder().build().await.unwrap();

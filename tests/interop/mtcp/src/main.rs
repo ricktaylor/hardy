@@ -12,14 +12,17 @@ use hardy_bpa::{
     bpa::BpaRegistration,
     cla::{ClaAddressType, ClaInit},
 };
-use hardy_bpv7::eid::NodeId;
+use hardy_bpv7::{
+    ErrorReport,
+    eid::{NodeId, NodeIdList},
+};
 use std::sync::Arc;
 use tracing::{debug, error, info, warn};
 
+use anyhow::Context;
 use clap::Parser;
 use std::path::PathBuf;
 
-const PKG_NAME: &str = env!("CARGO_PKG_NAME");
 const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Parser, Debug)]
@@ -47,9 +50,11 @@ async fn main() -> anyhow::Result<()> {
             .init();
     }
 
-    info!("{} version {} starting...", PKG_NAME, PKG_VERSION);
+    info!(version = %PKG_VERSION, "MTCP CLA starting");
 
-    inner_main(config).await.inspect_err(|e| error!("{e}"))
+    inner_main(config)
+        .await
+        .inspect_err(|e| error!(error = %ErrorReport(e.as_ref()), "MTCP CLA failed"))
 }
 
 async fn inner_main(config: config::Config) -> anyhow::Result<()> {
@@ -62,25 +67,25 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
     };
     let cla = Arc::new(cla::Cla::new(config.cla));
 
-    info!("Connecting to BPA at {}", config.bpa_address);
+    info!(grpc.addr = %config.bpa_address, "connecting to the BPA");
 
     let remote_bpa = hardy_proto::client::RemoteBpa::new(config.bpa_address);
 
     let node_ids = remote_bpa
         .register_cla(config.cla_name.clone(), cla.clone(), None, init)
         .await
-        .map_err(|e| anyhow::anyhow!("CLA registration failed: {e}"))?;
+        .context("CLA registration failed")?;
 
     info!(
-        "CLA {} registered, node IDs: {:?}",
-        config.cla_name,
-        node_ids.iter().map(|n| n.to_string()).collect::<Vec<_>>()
+        cla = %config.cla_name,
+        local.node = %NodeIdList(&node_ids),
+        "CLA registered"
     );
 
     let tasks = TaskPool::new();
     hardy_async::signal::listen_for_cancel(&tasks);
 
-    info!("Started successfully");
+    info!("MTCP CLA ready");
 
     tasks.cancel_token().cancelled().await;
 

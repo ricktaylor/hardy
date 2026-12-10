@@ -63,21 +63,52 @@ pub mod server;
 /// The longest text from a peer, in bytes, that an event or an error records.
 const MAX_PEER_TEXT: usize = 256;
 
-/// A gRPC status as its message followed by its causes, on one line.
+/// A gRPC status from the peer, as an error: its message escaped and cut to
+/// [`MAX_PEER_TEXT`] bytes, and its source the status's own.
 ///
-/// `tonic::Status`'s own `Display` includes its source through `Debug`. The
-/// message can come from the peer, so it is cut to [`MAX_PEER_TEXT`]
-/// characters.
-pub(crate) struct StatusText<'a>(pub(crate) &'a Status);
+/// `tonic::Status`'s own `Display` writes its source through `Debug`, and its
+/// message is the peer's text.
+#[derive(Debug)]
+pub(crate) struct PeerStatus(pub(crate) Status);
 
-impl Display for StatusText<'_> {
+impl Display for PeerStatus {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write_chain(
-            f,
-            truncate(self.0.message()).to_string(),
-            Error::source(self.0),
-        )
+        for c in truncate(self.0.message()).chars() {
+            if c.is_control() {
+                write!(f, "{}", c.escape_default())?;
+            } else {
+                f.write_char(c)?;
+            }
+        }
+        Ok(())
     }
+}
+
+impl Error for PeerStatus {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Error::source(&self.0)
+    }
+}
+
+/// A failure to register a component with a remote BPA.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RegistrationError {
+    /// The gRPC server cannot be reached.
+    #[error("cannot connect to gRPC server '{addr}'")]
+    Connect {
+        addr: String,
+        #[source]
+        source: tonic::transport::Error,
+    },
+    /// The BPA refused the registration stream.
+    #[error("gRPC registration refused")]
+    Refused(#[source] PeerStatus),
+    /// The registration request was not sent.
+    #[error("gRPC registration not sent")]
+    NotSent(#[source] PeerStatus),
+    /// The BPA sent a node ID or an EID that does not parse.
+    #[error("BPA sent an invalid EID")]
+    InvalidEid(#[source] eid::Error),
 }
 
 /// A gRPC status's message, as the `grpc.message` field records it.
@@ -94,33 +125,6 @@ pub(crate) fn peer_message(status: &Status) -> &str {
 /// event records the status through its parts.
 pub(crate) fn status_cause(status: &Status) -> Option<DisplayValue<ErrorReport<'_>>> {
     Error::source(status).map(|source| display(ErrorReport(source)))
-}
-
-/// Writes `text`, then each cause whose message `text` and the earlier causes
-/// do not already contain, with every control character escaped.
-///
-/// hyper and tonic repeat their source's message in their own.
-fn write_chain(
-    f: &mut Formatter<'_>,
-    mut text: String,
-    mut source: Option<&(dyn Error + 'static)>,
-) -> fmt::Result {
-    while let Some(e) = source {
-        let cause = e.to_string();
-        if !text.contains(&cause) {
-            text.push_str(": ");
-            text.push_str(&cause);
-        }
-        source = e.source();
-    }
-    for c in text.chars() {
-        if c.is_control() {
-            write!(f, "{}", c.escape_default())?;
-        } else {
-            f.write_char(c)?;
-        }
-    }
-    Ok(())
 }
 
 /// Returns `text` cut to at most [`MAX_PEER_TEXT`] bytes, at a character
@@ -157,17 +161,17 @@ mod tests {
     }
 
     #[test]
-    fn status_text_escapes_a_line_feed_in_the_message() {
+    fn peer_status_escapes_a_line_feed_in_the_message() {
         let status = Status::internal("refused\nforged line");
 
-        assert_eq!(StatusText(&status).to_string(), "refused\\nforged line");
+        assert_eq!(PeerStatus(status).to_string(), "refused\\nforged line");
     }
 
     #[test]
-    fn status_text_truncates_a_long_message() {
+    fn peer_status_truncates_a_long_message() {
         let status = Status::internal("x".repeat(MAX_PEER_TEXT + 1));
 
-        assert_eq!(StatusText(&status).to_string(), "x".repeat(MAX_PEER_TEXT));
+        assert_eq!(PeerStatus(status).to_string(), "x".repeat(MAX_PEER_TEXT));
     }
 
     #[derive(Debug)]

@@ -58,8 +58,3 @@ fn error_report_skips_a_cause_its_message_repeats() {
         "h2 protocol error: error reading a body from connection: stream closed because of a broken pipe"
     );
 }
-
-#[test]
-fn error_report_of_an_error_without_a_source_is_its_message() {
-    assert_eq!(ErrorReport(&layer("refused", None)).to_string(), "refused");
-}

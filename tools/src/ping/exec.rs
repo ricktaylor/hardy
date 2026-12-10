@@ -3,7 +3,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use anyhow::anyhow;
+use anyhow::Context;
 use hardy_async::{TaskPool, signal::listen_for_cancel};
 use hardy_bpa::bpa::{Bpa, BpaRegistration};
 use tokio::time::timeout;
@@ -103,7 +103,7 @@ async fn exec_inner(
 ) -> anyhow::Result<()> {
     bpa.register_service(args.source.service().clone(), service.clone())
         .await
-        .map_err(|e| anyhow!("Failed to register as {}: {e}", args.source))?;
+        .with_context(|| format!("Failed to register as {}", args.source))?;
 
     for seq_no in 0..args.count.unwrap_or(u32::MAX) {
         service.send(args, seq_no).await?;

@@ -543,7 +543,7 @@ impl Rib {
             return;
         }
 
-        debug!(route.source = %source, route.count = removed_count, "routes removed");
+        debug!(route.source = %source, routes.removed = removed_count, "routes removed");
         metrics::gauge!("bpa.rib.entries", "source" => source.to_string())
             .decrement(removed_count as f64);
 
@@ -624,7 +624,7 @@ impl Rib {
             e.insert(agent.clone());
         }
 
-        info!(route.source = %name, "routing agent registered");
+        info!(agent = %name, "routing agent registered");
         metrics::gauge!("bpa.rib.agents").increment(1.0);
 
         let node_ids: Vec<NodeId> = (&*self.node_ids).into();
@@ -643,7 +643,7 @@ impl Rib {
             metrics::gauge!("bpa.rib.agents").decrement(1.0);
             agent.on_unregister().await;
             self.remove_by_source(name).await;
-            info!(route.source = %name, "routing agent unregistered");
+            info!(agent = %name, "routing agent unregistered");
         }
     }
 
@@ -662,7 +662,7 @@ impl Rib {
         for (name, agent) in agents {
             agent.on_unregister().await;
             self.remove_by_source(&name).await;
-            info!(route.source = %name, "routing agent unregistered");
+            info!(agent = %name, "routing agent unregistered");
         }
     }
 

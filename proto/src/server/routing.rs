@@ -120,7 +120,7 @@ impl ProxyHandler for Handler {
             agent_to_bpa::Msg::AddRoute(msg) => self.agent.add_route(msg).await,
             agent_to_bpa::Msg::RemoveRoute(msg) => self.agent.remove_route(msg).await,
             _ => {
-                debug!(grpc.message = %variant_name(&msg), "unsolicited gRPC response ignored");
+                debug!(grpc.msg_type = %variant_name(&msg), "unsolicited gRPC response ignored");
                 return None;
             }
         };

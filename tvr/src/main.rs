@@ -1,8 +1,10 @@
 use std::{path::PathBuf, sync::Arc};
 
+use anyhow::Context;
 use clap::Parser;
 use hardy_async::TaskPool;
 use hardy_bpa::bpa::BpaRegistration;
+use hardy_bpv7::{ErrorReport, eid::NodeIdList};
 use tracing::{error, info};
 
 use self::contact_plan::{load_at_startup, reload_on_change};
@@ -48,9 +50,11 @@ async fn main() -> anyhow::Result<()> {
             .init();
     }
 
-    info!("{} version {} starting...", PKG_NAME, PKG_VERSION);
+    info!(version = %PKG_VERSION, "TVR agent starting");
 
-    inner_main(config).await.inspect_err(|e| error!("{e}"))
+    inner_main(config)
+        .await
+        .inspect_err(|e| error!(error = %ErrorReport(e.as_ref()), "TVR agent failed"))
 }
 
 async fn inner_main(config: config::Config) -> anyhow::Result<()> {
@@ -94,19 +98,19 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
         scheduler_handle.clone(),
     ));
 
-    info!("Connecting to BPA at {}", config.bpa_address);
+    info!(grpc.addr = %config.bpa_address, "connecting to the BPA");
 
     let remote_bpa = hardy_proto::client::RemoteBpa::new(config.bpa_address);
 
     let node_ids = remote_bpa
         .register_routing_agent(config.agent_name.clone(), agent.clone())
         .await
-        .map_err(|e| anyhow::anyhow!("RoutingAgent registration failed: {e}"))?;
+        .context("RoutingAgent registration failed")?;
 
     info!(
-        "Routing agent '{}' registered, node IDs: {:?}",
-        config.agent_name,
-        node_ids.iter().map(|n| n.to_string()).collect::<Vec<_>>()
+        agent = %config.agent_name,
+        local.node = %NodeIdList(&node_ids),
+        "routing agent registered"
     );
 
     let tasks = TaskPool::new();
@@ -129,10 +133,7 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
             let scheduler = scheduler_handle.clone();
             let cancel = tasks.cancel_token().clone();
 
-            info!(
-                "Watching contact plan file '{}' for changes",
-                plan.display()
-            );
+            info!(path = %plan.display(), "contact plan watched for changes");
 
             hardy_async::spawn!(tasks, "contact_plan_watcher", async move {
                 let watch_path = plan.clone();
@@ -149,7 +150,7 @@ async fn inner_main(config: config::Config) -> anyhow::Result<()> {
         }
     }
 
-    info!("Started successfully");
+    info!("TVR agent ready");
 
     tasks.cancel_token().cancelled().await;
 

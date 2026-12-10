@@ -137,6 +137,7 @@ impl fmt::Display for NodeId {
 }
 
 /// Node IDs separated by one space, as a log's `peer.node` field records them.
+#[derive(Debug, Clone, Copy)]
 pub struct NodeIdList<'a>(pub &'a [NodeId]);
 
 impl fmt::Display for NodeIdList<'_> {

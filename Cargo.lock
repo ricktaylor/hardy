@@ -2213,6 +2213,7 @@ dependencies = [
  "prost",
  "prost-types",
  "serde",
+ "thiserror",
  "time",
  "tokio",
  "tokio-stream",

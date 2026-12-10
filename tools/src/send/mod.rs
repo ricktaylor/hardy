@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use clap::{Parser, ValueEnum};
 use hardy_async::{TaskPool, signal::listen_for_cancel};
 use hardy_bpa::{
@@ -263,7 +263,7 @@ async fn exec_async(
         .await
     {
         Ok(_) => send(args, &application, payload, tasks.cancel_token()).await,
-        Err(e) => Err(anyhow!("Failed to register as {}: {e}", args.source)),
+        Err(e) => Err(e).with_context(|| format!("Failed to register as {}", args.source)),
     };
 
     node.shutdown().await;

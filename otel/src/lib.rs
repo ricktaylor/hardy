@@ -8,6 +8,8 @@ OTLP/gRPC. The [`init`] function wires up providers, installs a
 implementation flushes and shuts down every provider cleanly.
 */
 
+use std::env::var;
+
 use opentelemetry::{KeyValue, global, metrics::MeterProvider, trace::TracerProvider};
 use opentelemetry_sdk::{
     Resource, logs::SdkLoggerProvider, metrics::SdkMeterProvider, trace::SdkTracerProvider,
@@ -160,7 +162,7 @@ pub fn init(pkg_name: &'static str, pkg_ver: &'static str, level: tracing::Level
         .map(|crate_name| format!("{crate_name}=off"))
         .collect::<Vec<_>>()
         .join(",");
-    let env = std::env::var(EnvFilter::DEFAULT_ENV).unwrap_or_default();
+    let env = var(EnvFilter::DEFAULT_ENV).unwrap_or_default();
     let filter_fmt = EnvFilter::builder().parse_lossy(format!("{level},{suppressed},{env}"));
     let fmt_layer = tracing_subscriber::fmt::layer().with_filter(filter_fmt);
 

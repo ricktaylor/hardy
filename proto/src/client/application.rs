@@ -86,7 +86,7 @@ impl Sink {
         match self.proxy.call(msg).await {
             Ok(None) => Err(hardy_bpa::services::Error::Disconnected),
             Ok(Some(msg)) => Ok(msg),
-            Err(e) => Err(hardy_bpa::services::Error::Internal(e.into())),
+            Err(e) => Err(hardy_bpa::services::Error::Internal(PeerStatus(e).into())),
         }
     }
 }
@@ -204,7 +204,7 @@ impl ProxyHandler for Handler {
                 }
             }
             _ => {
-                debug!(grpc.message = %variant_name(&msg), "unsolicited gRPC response ignored");
+                debug!(grpc.msg_type = %variant_name(&msg), "unsolicited gRPC response ignored");
                 None
             }
         }
@@ -226,10 +226,10 @@ pub async fn register_application_service(
         .await
         .map_err(|e| {
             hardy_bpa::services::Error::Internal(
-                format!(
-                    "failed to connect to gRPC server '{grpc_addr}': {}",
-                    ErrorReport(&e)
-                )
+                RegistrationError::Connect {
+                    addr: grpc_addr.clone(),
+                    source: e,
+                }
                 .into(),
             )
         })?
@@ -244,9 +244,7 @@ pub async fn register_application_service(
         .register(tokio_stream::wrappers::ReceiverStream::new(rx))
         .await
         .map_err(|e| {
-            hardy_bpa::services::Error::Internal(
-                format!("gRPC registration failed: {}", StatusText(&e)).into(),
-            )
+            hardy_bpa::services::Error::Internal(RegistrationError::Refused(PeerStatus(e)).into())
         })?
         .into_inner();
 
@@ -267,9 +265,7 @@ pub async fn register_application_service(
     )
     .await
     .map_err(|e| {
-        hardy_bpa::services::Error::Internal(
-            format!("gRPC registration not sent: {}", StatusText(&e)).into(),
-        )
+        hardy_bpa::services::Error::Internal(RegistrationError::NotSent(PeerStatus(e)).into())
     })? {
         None => return Err(hardy_bpa::services::Error::Disconnected),
         Some(bpa_to_app::Msg::Register(response)) => response,
@@ -281,12 +277,9 @@ pub async fn register_application_service(
         }
     };
 
-    let eid = response
-        .endpoint_id
-        .parse()
-        .map_err(|e: hardy_bpv7::eid::Error| {
-            hardy_bpa::services::Error::Internal(format!("BPA sent an invalid EID: {e}").into())
-        })?;
+    let eid = response.endpoint_id.parse().map_err(|e| {
+        hardy_bpa::services::Error::Internal(RegistrationError::InvalidEid(e).into())
+    })?;
 
     // Now we have got here, we can create a Sink proxy and call on_register()
     let handler = Box::new(Handler {

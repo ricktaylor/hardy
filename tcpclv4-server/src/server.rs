@@ -1,20 +1,20 @@
-use core::{fmt::Display, mem::take, ops::ControlFlow, time::Duration};
+use core::{error::Error, mem::take, ops::ControlFlow, time::Duration};
 use std::sync::Arc;
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use hardy_async::{CancellationToken, TaskPool};
 use hardy_bpa::{
     bpa::BpaRegistration,
     cla::{self, ClaAddress},
 };
-use hardy_bpv7::ErrorReport;
+use hardy_bpv7::{ErrorReport, eid::NodeIdList};
 use hardy_proto::client::RemoteBpa;
 use hardy_tcpclv4::Tcpclv4;
 use tokio::{
     net::lookup_host,
     time::{Instant, sleep_until},
 };
-use tracing::{debug, info, warn};
+use tracing::{debug, field::display, info, warn};
 
 use crate::config::Config;
 
@@ -29,12 +29,15 @@ const PEER_REDIAL_INTERVAL: Duration = Duration::from_secs(5);
 struct DialFailures(u32);
 
 impl DialFailures {
-    fn report(&mut self, peer: &str, reason: impl Display) {
+    /// Counts a failed attempt to reach `peer`, at `addr` once it has
+    /// resolved.
+    fn report(&mut self, peer: &str, addr: Option<&ClaAddress>, error: &(dyn Error + 'static)) {
         self.0 = self.0.saturating_add(1);
+        let addr = addr.map(display);
         if self.0 == 1 {
-            warn!(peer.host = %peer, error = %reason, "peer unreachable");
+            warn!(peer.host = %peer, peer.addr = addr, error = %ErrorReport(error), "peer unreachable");
         } else {
-            debug!(peer.host = %peer, error = %reason, "peer still unreachable");
+            debug!(peer.host = %peer, peer.addr = addr, error = %ErrorReport(error), "peer still unreachable");
         }
     }
 
@@ -80,15 +83,11 @@ impl Tcpclv4Server {
                 self.cla.cla_init(),
             )
             .await
-            .map_err(|e| anyhow::anyhow!("CLA registration failed: {e}"))?;
+            .context("CLA registration failed")?;
 
         info!(
             cla = %self.cla_name,
-            local.node = %node_ids
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(" "),
+            local.node = %NodeIdList(&node_ids),
             "CLA registered"
         );
 
@@ -157,11 +156,11 @@ impl Tcpclv4Server {
         let addr = match lookup_host(peer).await.map(|mut addrs| addrs.next()) {
             Ok(Some(addr)) => addr,
             Ok(None) => {
-                failures.report(peer, "no addresses resolved");
+                failures.report(peer, None, anyhow!("no addresses resolved").as_ref());
                 return ControlFlow::Continue(());
             }
             Err(e) => {
-                failures.report(peer, format_args!("failed to resolve: {}", ErrorReport(&e)));
+                failures.report(peer, None, &e);
                 return ControlFlow::Continue(());
             }
         };
@@ -186,7 +185,7 @@ impl Tcpclv4Server {
                 debug!(peer.host = %peer, "CLA unregistered, peer no longer dialled");
                 return ControlFlow::Break(());
             }
-            Err(e) => failures.report(peer, format_args!("failed to connect: {}", ErrorReport(&e))),
+            Err(e) => failures.report(peer, Some(&peer_addr), &e),
         }
         ControlFlow::Continue(())
     }
@@ -548,7 +547,7 @@ mod tests {
                 (
                     Level::WARN,
                     format!(
-                        "peer unreachable peer.host={relay_address} error=failed to connect: session error: transport I/O failed: early eof"
+                        "peer unreachable peer.host={relay_address} peer.addr=tcp:{relay_address} error=session error: transport I/O failed: early eof"
                     )
                 ),
                 (
