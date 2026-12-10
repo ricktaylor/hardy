@@ -358,13 +358,13 @@ As `std` has `ParseIntError`, `Utf8Error`, `AddrParseError` rather than one shar
 
 ### C76 MUST NOT both write an error's source into its message and return it from `source()`
 
-The Rust error handling project group: an error that wraps another either returns it from `source()` or includes its message in its own, never both, so that a report walking the chain prints each cause once (L18). A variant with `#[source]`, `#[from]` or a field named `source` leaves that field out of its `#[error("…")]` message; `#[error(transparent)]` forwards both and is unaffected.
+The Rust error handling project group: an error that wraps another either returns it from `source()` or includes its message in its own, never both, so that a report walking the chain prints each cause once (L18). A variant with `#[source]`, `#[from]` or a field named `source` leaves that field out of its `#[error("…")]` message; `#[error(transparent)]` forwards both and is unaffected. A site that turns an error into text for a user or a peer, such as a `tonic::Status` message, writes the whole chain with `hardy_async::ErrorReport`, not `to_string()`, so the text keeps the causes that leave the message. The change that takes a cause out of an error's message also changes every site that formats that error with `{}` or `to_string()` to use `ErrorReport`, so that no log line or reply loses the cause.
 
 **Do.** `#[error("cannot read the routes file")] Read(#[from] io::Error)`
 
-**Don't.** `#[error("cannot read the routes file: {0}")] Read(#[from] io::Error)`, which prints the `io::Error` twice under `{e:#}`.
+**Don't.** `#[error("cannot read the routes file: {0}")] Read(#[from] io::Error)`, which prints the `io::Error` twice in a report that walks `source()` (L18).
 
-**Check.** `git ls-files '*.rs' | xargs rg -nUP '#\[error\("[^"]*\{(0|source)\}[^"]*"\)\]\s*\n\s*\w+\s*[({]\s*(?:#\[(from|source)\]|source\s*:)'` prints nothing for the files you changed.
+**Check.** From the repository root, `{ git diff --name-only --diff-filter=d "$(git merge-base origin/HEAD HEAD)" -- '*.rs'; git ls-files --others --exclude-standard -- '*.rs'; } | xargs -r rg -nUP '#\[error\("[^"]*\{(?:\d+|source)(?::[^}]*)?\}[^"]*"\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:struct\s+)?\w+\s*[({][^)}]*?(?:#\[(?:from|source)\]|\bsource\s*:)|#\[error\("[^"]*\{(\w+)(?::[^}]*)?\}[^"]*"\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:struct\s+)?\w+\s*\{[^}]*#\[(?:from|source)\]\s*(?:pub(?:\([^)]*\))?\s+)?\1\s*:'` prints nothing but a variant whose interpolated positional field is not its source.
 
 ### C29 SHOULD NOT call `.unwrap()` or `.expect()` on a fallible path in library code
 
@@ -573,7 +573,7 @@ Placement, synchronisation, and assertions: the [test style guide](tests.md). Th
 - [ ] Are `use` statements in three ordered blocks, one nested `use` per crate, none inside a function, and every glob one of the four allowed? (C14, C15, C16, C18)
 - [ ] Is every item imported and written by name, every collision aliased `<Origin><Name>` or, for a role-named pair or two modules' `Error`/`Result`, written through its module, and every methods-only trait imported as `_`? (C19, C20, C52, C53)
 - [ ] Is visibility set at each definition, with plain `pub` inside private modules except a method on a type that escapes one, and every re-export at a module or crate root? (C22, C23, C24, C72)
-- [ ] Are errors `thiserror` enums with a lowercase `#[error]` message and a doc line per variant, and does no parser `panic!` on wire input? (C25, C30)
+- [ ] Are errors `thiserror` enums with a lowercase `#[error]` message and a doc line per variant, and does no parser `panic!` on wire input, and does no error both write its source into its message and return it from `source()`? (C25, C30, C76)
 - [ ] Is every `u64` read from the wire compared in `u64` and converted with `try_from`, never `as usize`? (C31)
 - [ ] Does every comment say something the code cannot, as a sentence about the present code, with `// SAFETY:` above each `unsafe` and each `TODO` naming its tracker? (C38, C54, C55, C57, C58, C67, C70)
 - [ ] Is every word in a comment std's, the owning crate's or the RFC's, with the crate's own terms defined where they are introduced and no metaphor or idiom? (C67, C74)
