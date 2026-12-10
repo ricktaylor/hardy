@@ -139,6 +139,12 @@ clas:
     # The maximum number of transfers accepted but not yet resolved with an outcome, per peer (zero is rejected).
     # max-outstanding-transfers: 16
 
+    # A hard cap on the connections accepted from peers at once, across every
+    # listener. At the limit a listener stops accepting, so further peers wait
+    # in the kernel backlog. Connections this node dials are not counted (zero
+    # is rejected).
+    # max-accepted-connections: 256
+
     # --- Default Session Parameters for TCPCLv4 ---
     # These settings apply to all sessions unless overridden by a specific peer configuration.
 

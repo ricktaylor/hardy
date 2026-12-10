@@ -16,7 +16,7 @@ use tokio::{
         mpsc::{self, Receiver},
         oneshot,
     },
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 use trace_err::*;
 #[cfg(feature = "instrument")]
@@ -34,7 +34,7 @@ use crate::{
     },
     session::{Error, Ingest, Session},
     tls::Tls,
-    transport::{next_with_timeout, terminate},
+    transport::{next_with_deadline, terminate},
     writer::create_writer,
 };
 
@@ -78,6 +78,11 @@ impl Connector {
             .local_addr()
             .trace_expect("Failed to get socket local address");
 
+        // RFC 9174 Section 4.1: one deadline for the whole contact
+        // procedure, which starts on the established connection. A timeout
+        // per step would let a peer renew the wait at every step.
+        let deadline = Instant::now() + self.context.contact_timeout_duration();
+
         stream
             .write_all(&self.context.dialing_contact_header())
             .await
@@ -86,14 +91,11 @@ impl Connector {
             )?;
 
         let mut buffer = [0u8; 6];
-        timeout(
-            self.context.contact_timeout_duration(),
-            stream.read_exact(&mut buffer),
-        )
-        .await
-        .map_err(|_| Error::PeerTimeout)
-        .inspect_err(|_| debug!(%local_addr, %remote_addr, "Connection timed out"))?
-        .inspect_err(|e| debug!(%local_addr, %remote_addr, "Read failed: {e}"))?;
+        timeout_at(deadline, stream.read_exact(&mut buffer))
+            .await
+            .map_err(|_| Error::PeerTimeout)
+            .inspect_err(|_| debug!(%local_addr, %remote_addr, "Connection timed out"))?
+            .inspect_err(|e| debug!(%local_addr, %remote_addr, "Read failed: {e}"))?;
 
         if buffer[0..4] != *b"dtn!" {
             debug!(%local_addr, %remote_addr, "Contact header isn't: 'dtn!'");
@@ -132,7 +134,7 @@ impl Connector {
             if let Some(tls_config) = self.context.tls.clone() {
                 debug!(%local_addr, %remote_addr, "Initiating TLS handshake");
                 return self
-                    .tls_handshake(stream, remote_addr, local_addr, tls_config)
+                    .tls_handshake(stream, remote_addr, local_addr, tls_config, deadline)
                     .await
                     .inspect_err(|e| {
                         debug!(%local_addr, %remote_addr, "TLS session negotiation failed: {e}")
@@ -163,6 +165,7 @@ impl Connector {
             local_addr,
             remote_addr,
             None,
+            deadline,
             MessageCodec::new_framed(stream, segment_mru),
         )
         .await
@@ -175,6 +178,7 @@ impl Connector {
         remote_addr: &SocketAddr,
         local_addr: SocketAddr,
         tls_config: Arc<Tls>,
+        deadline: Instant,
     ) -> Result<(), Error> {
         let server_name = if let Some(configured_name) = tls_config.server_name() {
             ServerName::try_from(configured_name.to_string()).map_err(|e| {
@@ -192,10 +196,18 @@ impl Connector {
         };
 
         let connector = tls_config.connector();
-        let tls_stream = connector.connect(server_name, stream).await.map_err(|e| {
-            debug!(%local_addr, %remote_addr, "TLS session key negotiation failed: {e}");
-            Error::InvalidProtocol
-        })?;
+        // Under the contact deadline: a peer that stalls mid-handshake would
+        // otherwise hold the dial open indefinitely.
+        let tls_stream = timeout_at(deadline, connector.connect(server_name, stream))
+            .await
+            .map_err(|_| {
+                debug!(%local_addr, %remote_addr, "TLS handshake timed out");
+                Error::PeerTimeout
+            })?
+            .map_err(|e| {
+                debug!(%local_addr, %remote_addr, "TLS session key negotiation failed: {e}");
+                Error::InvalidProtocol
+            })?;
 
         debug!(%local_addr, %remote_addr, "TLS session key negotiation completed");
 
@@ -204,6 +216,7 @@ impl Connector {
             local_addr,
             remote_addr,
             None,
+            deadline,
             MessageCodec::new_framed(tls_stream, segment_mru),
         )
         .await
@@ -215,6 +228,7 @@ impl Connector {
         local_addr: SocketAddr,
         remote_addr: &SocketAddr,
         segment_mtu: Option<usize>,
+        deadline: Instant,
         mut transport: T,
     ) -> Result<(), Error>
     where
@@ -242,15 +256,12 @@ impl Connector {
         debug!(%local_addr, %remote_addr, "Reading SESS_INIT");
 
         let peer_init = loop {
-            match next_with_timeout(
-                &mut transport,
-                self.context.contact_timeout_duration(),
-                &self.context.task_cancel_token,
-            )
-            .await
-            .inspect_err(
-                |e| debug!(%local_addr, %remote_addr, "Failed to receive SESS_INIT message: {e:?}"),
-            )? {
+            let msg = next_with_deadline(&mut transport, deadline, &self.context.task_cancel_token)
+                .await
+                .inspect_err(
+                    |e| debug!(%local_addr, %remote_addr, "Failed to receive SESS_INIT message: {e:?}"),
+                )?;
+            match msg {
                 Message::SessionInit(init) => break init,
                 msg => {
                     debug!(%local_addr, %remote_addr, "Unexpected message while waiting for SESS_INIT: {msg:?}");

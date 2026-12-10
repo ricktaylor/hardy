@@ -105,6 +105,8 @@ tower::ServiceBuilder::new()
 
 This limits the rate at which connections are accepted (`connection_rate_limit`, default 64 per second) without modifying the core acceptance logic. Future security layers (IP blocking, authentication gates) can be composed as additional middleware.
 
+Accepted connections are also capped in number (`max_accepted_connections`, default 256). The listener takes a semaphore permit once a connection is accepted and the permit lives as long as the session task, so at the limit the listener holds one further connection and stops accepting, leaving the rest in the kernel's backlog instead of each holding a task, a socket and a reassembly buffer. Connections this entity dials take no permit; they fall under `max_idle_connections`.
+
 A failed `accept(2)` leaves the listening socket usable, so the loop logs the error and accepts again. Linux reports an error pending on the connection being accepted as an error from `accept(2)` itself, so `ECONNREFUSED`, `ECONNABORTED` and `ECONNRESET` are per connection and retried at once; everything else, such as the `EMFILE` and `ENFILE` process and system descriptor limits, holds across accepts, so the next accept waits a second rather than spinning on the same error.
 
 ### TLS Integration
@@ -189,6 +191,8 @@ Following RFC 9174 Section 3.2, session establishment proceeds through:
 4. **Session Initialization**: Exchange SESS_INIT messages with keepalive interval, segment/transfer MRU, and node ID
 5. **Established**: Bidirectional bundle transfer via XFER_SEGMENT/XFER_ACK
 
+`contact-timeout` is one deadline over steps 2 to 4, taken once the TCP connection is established. A timeout per step would let a peer renew the wait at every step and hold an accepted connection's permit for a multiple of the configured value.
+
 One task owns an established session from there: it registers the session with the connection registry, runs it, and unregisters it when it ends. On the dialling side `connect` returns once the session is registered, so a forward that dialled finds its own session. A caller that drops `connect` part-way leaves either no session, or one that is registered and unregisters itself when it ends.
 
 Session termination follows RFC 9174 Section 6: send SESS_TERM, continue receiving, await SESS_TERM reply, close. The implementation handles "terminations passing in the night" where both peers initiate termination simultaneously.
@@ -209,8 +213,9 @@ Peers may refuse transfers (XFER_REFUSE) for reasons including: already received
 | `segment_mru(NonZeroU64)` | 16384 | Maximum segment payload size to receive, advertised in SESS_INIT; an inbound XFER_SEGMENT declaring more is rejected as it is decoded and ends the session, as is a SESS_INIT or START segment whose extension list is declared longer |
 | `transfer_mru(NonZeroU64)` | 1 GiB | Maximum total bundle size to receive (assembled in memory) |
 | `max_idle_connections(usize)` | 6 | Soft cap on a pool's sessions, active plus idle, per remote socket address: a busy dialable pool under it dials another session; 0 closes every session after one transfer and dials without limit |
+| `max_accepted_connections(NonZeroUsize)` | 256 | Hard cap on the connections accepted at once across every listener, counted from the accept until the session ends; at the limit a listener holds one further connection and stops accepting, and dialled connections are not counted |
 | `connection_rate_limit(NonZeroU32)` | 64 | Maximum incoming connections per second |
-| `contact_timeout(ContactTimeout)` | 15 s | Wait for the contact header; the type bounds it to 1..=60 seconds (Section 4.2) |
+| `contact_timeout(ContactTimeout)` | 15 s | One deadline for the contact procedure, from the established connection through to SESS_INIT; the type bounds it to 1..=60 seconds (Section 4.2) |
 | `keepalive_interval(KeepaliveInterval)` / `no_keepalive()` | 60 s | Keepalive proposal; disabled is the wire zero (Section 4.7) |
 | `tls(TlsBuilder)` | plaintext | TLS inputs from `tls::Tls::builder()`, loaded by `build()`; `required(true)` on the TLS builder refuses sessions that do not negotiate TLS |
 

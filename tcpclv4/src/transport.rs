@@ -1,7 +1,7 @@
 use core::{fmt::Debug, time::Duration};
 
 use futures::{Sink, SinkExt, StreamExt};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 #[cfg(feature = "instrument")]
@@ -32,6 +32,10 @@ pub async fn terminate<T>(
     let mut expected_reply = msg.clone();
     expected_reply.message_flags.reply = true;
 
+    // One deadline for the exchange: a per-message timeout lets a peer
+    // sending unexpected messages renew the wait at every turn of the loop.
+    let deadline = Instant::now() + reply_timeout;
+
     if transport
         .send(Message::SessionTerm(msg))
         .await
@@ -41,7 +45,7 @@ pub async fn terminate<T>(
         .is_ok()
     {
         loop {
-            match next_with_timeout(&mut transport, reply_timeout, cancel_token).await {
+            match next_with_deadline(&mut transport, deadline, cancel_token).await {
                 Err(e) => {
                     debug!("Failed to read next message: {e:?}");
                     break;
@@ -88,16 +92,16 @@ pub async fn terminate<T>(
 }
 
 #[cfg_attr(feature = "instrument", instrument(skip(transport, cancel_token)))]
-pub async fn next_with_timeout<T>(
+pub async fn next_with_deadline<T>(
     transport: &mut T,
-    read_timeout: Duration,
+    deadline: Instant,
     cancel_token: &CancellationToken,
 ) -> Result<Message, session::Error>
 where
     T: StreamExt<Item = Result<Message, codec::Error>> + Unpin,
 {
     tokio::select! {
-        r = timeout(read_timeout, transport.next()) => match r {
+        r = timeout_at(deadline, transport.next()) => match r {
             Ok(Some(Ok(m))) => {
                 Ok(m)
             }
