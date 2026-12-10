@@ -72,19 +72,42 @@ impl StaticRoutesAgent {
                 let sink = sink.clone();
                 let routes = routes.clone();
                 async move {
-                    info!("Reloading static routes from '{}'", routes_file.display());
                     match reload_routes(&routes_file, priority, sink.as_ref(), &routes).await {
-                        Ok(changes) => info!("Static routes loaded: {changes}"),
-                        Err(e @ LoadError::NotFound { .. }) => error!(
-                            "Keeping the installed static routes: {e}. Write an empty file to withdraw them"
+                        Ok(changes) => log_loaded(&routes_file, &changes),
+                        // An empty file, not a missing one, withdraws the routes.
+                        Err(LoadError::Parse {
+                            line,
+                            column,
+                            message,
+                            ..
+                        }) => warn!(
+                            path = %routes_file.display(),
+                            line,
+                            column,
+                            error = %message,
+                            "static routes refused, previous routes kept"
                         ),
-                        Err(e) => error!("Keeping the installed static routes: {e}"),
+                        Err(e) => warn!(
+                            path = %routes_file.display(),
+                            error = %e,
+                            "static routes refused, previous routes kept"
+                        ),
                     }
                 }
             })
             .await;
         });
     }
+}
+
+fn log_loaded(routes_file: &Path, changes: &Changes) {
+    info!(
+        path = %routes_file.display(),
+        routes.added = changes.added,
+        routes.removed = changes.removed,
+        routes.unchanged = changes.unchanged,
+        "static routes loaded"
+    );
 }
 
 /// The changes a load made to the installed routes.
@@ -137,9 +160,9 @@ async fn reload_routes(
     let removals = remove_routes(sink, to_remove).await;
     if no_routes && !removals.is_empty() {
         warn!(
-            "'{}' contains no routes: withdrew {} static routes",
-            routes_file.display(),
-            removals.len()
+            path = %routes_file.display(),
+            routes.removed = removals.len(),
+            "static routes file empty, all static routes withdrawn"
         );
     }
     let additions = add_routes(sink, to_add).await;
@@ -168,8 +191,10 @@ async fn remove_routes(sink: &dyn RoutingSink, routes: Vec<StaticRoute>) -> Vec<
         {
             Ok(_) => removals.push(route),
             Err(e) => warn!(
-                "Failed to withdraw static route {} => {}: {e}",
-                route.pattern, route.action
+                route = %route.pattern,
+                route.action = %route.action,
+                error = %e,
+                "static route withdrawal failed, route kept"
             ),
         }
     }
@@ -189,8 +214,10 @@ async fn add_routes(sink: &dyn RoutingSink, routes: Vec<StaticRoute>) -> Vec<Sta
         {
             Ok(_) => additions.push(route),
             Err(e) => warn!(
-                "Rejected static route {} => {}: {e}",
-                route.pattern, route.action
+                route = %route.pattern,
+                route.action = %route.action,
+                error = %e,
+                "static route refused by the RIB"
             ),
         }
     }
@@ -203,11 +230,6 @@ impl RoutingAgent for StaticRoutesAgent {
         let sink: Arc<dyn RoutingSink> = sink.into();
         let sink = self.sink.call_once(|| sink);
 
-        info!(
-            "Loading static routes from '{}'",
-            self.routes_file.display()
-        );
-
         match reload_routes(
             &self.routes_file,
             self.priority,
@@ -216,9 +238,24 @@ impl RoutingAgent for StaticRoutesAgent {
         )
         .await
         {
-            Ok(changes) => info!("Static routes loaded: {changes}"),
-            Err(e @ LoadError::NotFound { .. }) => warn!("No static routes installed: {e}"),
-            Err(e) => error!("No static routes installed: {e}"),
+            Ok(changes) => log_loaded(&self.routes_file, &changes),
+            Err(LoadError::Parse {
+                line,
+                column,
+                message,
+                ..
+            }) => error!(
+                path = %self.routes_file.display(),
+                line,
+                column,
+                error = %message,
+                "static routes refused, no static routes installed"
+            ),
+            Err(e) => error!(
+                path = %self.routes_file.display(),
+                error = %e,
+                "static routes refused, no static routes installed"
+            ),
         }
 
         if let Some(mode) = self.watch {

@@ -15,7 +15,7 @@ mod ingress;
 mod originate;
 mod reassemble;
 mod report;
-mod restart;
+pub(crate) mod restart;
 mod validate;
 
 // The default bound on a single reassembled bundle. Streaming producers
@@ -119,7 +119,7 @@ impl Dispatcher {
         filters: FilterChains,
     ) -> (Arc<Self>, impl FnOnce(Arc<cla::registry::ClaRegistry>)) {
         if config.status_reports {
-            warn!("Bundle status reports are enabled");
+            info!("bundle status reports enabled");
         }
 
         let poll_channel_depth_usize: usize = config.poll_channel_depth.into();
@@ -243,10 +243,17 @@ impl Dispatcher {
     pub async fn drop_bundle(&self, bundle: bundle::Bundle, reason: ReasonCode) {
         if !self.store.tombstone_if(&bundle).await {
             debug!(
-                "Drop of bundle {} lost the resolution race, ignored",
-                bundle.id()
+                bundle.id = %bundle.id(),
+                "bundle deletion lost the resolution race, ignored"
             );
             return;
+        }
+        // A missing payload is a storage fault; every other reason is the
+        // bundle's own state or policy.
+        if reason == ReasonCode::DepletedStorage {
+            warn!(bundle.id = %bundle.id(), reason = ?reason, "bundle deleted");
+        } else {
+            debug!(bundle.id = %bundle.id(), reason = ?reason, "bundle deleted");
         }
         metrics::counter!("bpa.bundle.dropped", "reason" => crate::otel_metrics::reason_label(&reason)).increment(1);
         self.report_bundle_deletion(&bundle, reason).await;
@@ -279,7 +286,7 @@ impl Dispatcher {
         seen: &routing::RibSnapshot,
     ) {
         if !self.store.swap_status(&mut bundle, &parked).await {
-            debug!("Bundle already resolved, dropping duplicate copy");
+            debug!(bundle.id = %bundle.id(), "bundle already resolved, duplicate copy dropped");
             return;
         }
 
@@ -289,13 +296,14 @@ impl Dispatcher {
                 .swap_status(&mut bundle, &bundle::BundleStatus::Dispatching)
                 .await
         {
-            let Some(bundle) = self.store.get_metadata(bundle.id()).await else {
+            let id = bundle.id().clone();
+            let Some(bundle) = self.store.get_metadata(&id).await else {
                 // Someone resolved the bundle after the swap (e.g. the
                 // reaper dropped it as expired); their resolution stands.
-                debug!("Re-dispatch lost the bundle to a concurrent resolution");
+                debug!(bundle.id = %id, "bundle resolved concurrently, re-dispatch abandoned");
                 return;
             };
-            debug!("Routing changed mid-flight, re-dispatching parked bundle");
+            debug!(bundle.id = %id, "routing changed in flight, bundle re-dispatched");
             return self.dispatch_bundle(bundle).await;
         }
 
@@ -324,8 +332,8 @@ impl Dispatcher {
                 // rather than contradict it.
                 if !self.store.tombstone_if(&bundle).await {
                     debug!(
-                        "Hand-off completion for {} lost the resolution race, ignored",
-                        bundle.id()
+                        bundle.id = %bundle.id(),
+                        "hand-off completion lost the resolution race, ignored"
                     );
                     return;
                 }
@@ -347,7 +355,11 @@ impl Dispatcher {
                 self.delete_bundle(bundle).await
             }
             OfferOutcome::Dropped(bundle, Some(reason)) => self.drop_bundle(bundle, reason).await,
-            OfferOutcome::Dropped(bundle, None) => self.delete_bundle(bundle).await,
+            OfferOutcome::Dropped(bundle, None) => {
+                debug!(bundle.id = %bundle.id(), "bundle deleted, no reason reported");
+                metrics::counter!("bpa.bundle.dropped", "reason" => crate::otel_metrics::reason_label(&ReasonCode::NoAdditionalInformation)).increment(1);
+                self.delete_bundle(bundle).await
+            }
             OfferOutcome::Parked(bundle, parked, seen) => {
                 self.park_bundle(bundle, parked, &seen).await
             }
@@ -424,7 +436,7 @@ impl Dispatcher {
                         .swap_status(&mut bundle, &bundle::BundleStatus::Dispatching)
                         .await
                     {
-                        debug!("Service-waiting bundle already claimed, skipping");
+                        debug!(bundle.id = %bundle.id(), "service-waiting bundle already claimed, skipped");
                         continue;
                     }
                     dispatcher.dispatch_bundle(bundle).await;

@@ -126,13 +126,17 @@ impl Tcpclv4Builder {
     /// The negotiated value is the minimum of both peers' proposals. RFC 9174 recommends 30 to 600 seconds on shared networks, and values outside that range are accepted with a warning; zero ([`KeepaliveInterval::DISABLED`]) disables keepalives. Default: 60 seconds.
     pub fn keepalive_interval(mut self, interval: KeepaliveInterval) -> Self {
         if interval.is_disabled() {
-            debug!("Session keepalive disabled");
+            debug!("session keepalive disabled");
         } else if interval.get() < 30 {
             warn!(
-                "RFC9174 Section 5.1.1 specifies keepalive SHOULD be a minimum of 30 seconds for shared networks"
+                tcpcl.keepalive = interval.get(),
+                "keepalive interval below the 30 s RFC 9174 Section 5.1.1 recommends for shared networks"
             );
         } else if interval.get() > 600 {
-            warn!("RFC9174 specifies keepalive SHOULD be a maximum of 600 seconds");
+            warn!(
+                tcpcl.keepalive = interval.get(),
+                "keepalive interval above the 600 s RFC 9174 Section 5.1.1 recommends"
+            );
         }
         self.keepalive_interval = interval;
         self
@@ -162,7 +166,7 @@ impl Tcpclv4Builder {
         let tls = self.tls.map(TlsBuilder::build).transpose()?.map(Arc::new);
         if tls.is_none() {
             warn!(
-                "No TLS configuration provided - connections will be unencrypted and TLS-requiring peers will refuse connection"
+                "TLS not configured, sessions are unencrypted and peers that require TLS refuse them"
             );
         }
 

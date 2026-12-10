@@ -2,6 +2,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use std::collections::HashMap;
 
 use hardy_async::sync::spin::Mutex;
+use tracing::{Instrument, Span};
 
 use super::*;
 
@@ -59,7 +60,7 @@ async fn writer_task<S>(
                 match msg {
                     Some(msg) => {
                         if tx.send(msg).await.is_err() {
-                            debug!("Outbound channel closed");
+                            trace!("gRPC outbound channel closed");
                             break;
                         }
                     }
@@ -90,6 +91,8 @@ where
     handler: Arc<dyn ProxyHandler<SMsg = S::Msg, RMsg = R::Msg>>,
     tasks: hardy_async::TaskPool,
     permits: Arc<tokio::sync::Semaphore>,
+    side: Side,
+    span: Span,
 }
 
 impl<S, R> Reader<S, R>
@@ -105,6 +108,8 @@ where
         pending: PendingMap<R::Msg>,
         handler: Arc<dyn ProxyHandler<SMsg = S::Msg, RMsg = R::Msg>>,
         tasks: hardy_async::TaskPool,
+        side: Side,
+        span: Span,
     ) -> Self {
         Self {
             stream,
@@ -115,6 +120,8 @@ where
             permits: Arc::new(tokio::sync::Semaphore::new(
                 hardy_async::available_parallelism().get(),
             )),
+            side,
+            span,
         }
     }
 
@@ -124,10 +131,24 @@ where
             let msg = tokio::select! {
                 r = self.stream.message() => match r {
                     Ok(Some(msg)) => msg,
-                    Ok(None) => { debug!("gRPC connection closed"); break; }
-                    Err(e) => { error!("gRPC connection failed: {e}"); break; }
+                    Ok(None) => {
+                        // On the server the BPA logs the unregistration this
+                        // causes; on the client nothing else reports it.
+                        match self.side {
+                            Side::Server => debug!("gRPC stream closed by peer"),
+                            Side::Client => info!("gRPC stream closed by peer"),
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        warn!(error = %StatusText(&e), "gRPC stream lost");
+                        break;
+                    }
                 },
-                _ = cancel.cancelled() => break,
+                _ = cancel.cancelled() => {
+                    debug!("gRPC stream closed locally");
+                    break;
+                }
             };
             self.dispatch(msg);
         }
@@ -165,7 +186,7 @@ where
         let req = match msg.msg() {
             Ok(req) => req,
             Err(status) => {
-                warn!("{status}");
+                debug!(error = %StatusText(&status), "gRPC peer sent an error status as a request");
                 return;
             }
         };
@@ -174,21 +195,27 @@ where
         let write_tx = self.write_tx.clone();
         let permits = self.permits.clone();
         let cancel = self.tasks.cancel_token().clone();
-        hardy_async::spawn!(self.tasks, "rpc_proxy_handler", async move {
-            let _permit = tokio::select! {
-                permit = permits.acquire_owned() => match permit {
-                    Ok(permit) => permit,
-                    Err(_) => return,
-                },
-                _ = cancel.cancelled() => return,
-            };
-            if let Some(response) = handler.on_notify(req).await {
-                let _ = write_tx
-                    .send(S::compose(msg_id, response))
-                    .await
-                    .inspect_err(|_| debug!("Response dropped (connection closed)"));
+        let span = self.span.clone();
+        hardy_async::spawn!(
+            self.tasks,
+            "rpc_proxy_handler",
+            async move {
+                let _permit = tokio::select! {
+                    permit = permits.acquire_owned() => match permit {
+                        Ok(permit) => permit,
+                        Err(_) => return,
+                    },
+                    _ = cancel.cancelled() => return,
+                };
+                if let Some(response) = handler.on_notify(req).await {
+                    let _ = write_tx
+                        .send(S::compose(msg_id, response))
+                        .await
+                        .inspect_err(|_| trace!("gRPC response dropped, stream closed"));
+                }
             }
-        });
+            .instrument(span)
+        );
     }
 }
 
@@ -294,7 +321,8 @@ where
     /// `side` selects the request-id parity for this end (see [`Side`]); the
     /// two ends of a connection must pass opposite sides. The reader, writer,
     /// and per-request handlers all run on one task pool. Call `shutdown()` to
-    /// cancel and drain them, or drop the proxy to cancel them.
+    /// cancel and drain them, or drop the proxy to cancel them. `span`
+    /// names the peer on the events the proxy logs.
     ///
     /// After this call, use `call()` to send messages and await responses.
     pub fn run(
@@ -302,6 +330,7 @@ where
         channel_receiver: tonic::Streaming<R>,
         handler: Box<dyn ProxyHandler<SMsg = S::Msg, RMsg = R::Msg>>,
         side: Side,
+        span: Span,
     ) -> Self {
         let tasks = hardy_async::TaskPool::new();
         let (write_tx, write_rx) = tokio::sync::mpsc::channel(16);
@@ -318,8 +347,14 @@ where
             pending.clone(),
             Arc::from(handler),
             tasks.clone(),
+            side,
+            span.clone(),
         );
-        hardy_async::spawn!(tasks, "rpc_proxy_reader", async move { reader.run().await });
+        hardy_async::spawn!(
+            tasks,
+            "rpc_proxy_reader",
+            async move { reader.run().await }.instrument(span)
+        );
 
         Self {
             write_tx,
@@ -373,6 +408,12 @@ where
     /// asynchronously.
     pub fn cancel(&self) {
         self.tasks.cancel_token().cancel();
+    }
+
+    /// Waits until the proxy is cancelled: by either end closing the stream,
+    /// by [`cancel`](Self::cancel), or by [`shutdown`](Self::shutdown).
+    pub async fn cancelled(&self) {
+        self.tasks.cancel_token().cancelled().await;
     }
 
     /// Cancel all tasks and await their completion.

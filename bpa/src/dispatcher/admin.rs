@@ -9,7 +9,8 @@ impl Dispatcher {
         // This is a bundle for an Admin Endpoint
         if !bundle.primary().flags.is_admin_record {
             debug!(
-                "Received a bundle for an administrative endpoint that isn't marked as an administrative record"
+                bundle.id = %bundle.id(),
+                "bundle for the administrative endpoint is not an administrative record"
             );
             metrics::counter!("bpa.admin_record.unknown").increment(1);
             return self
@@ -70,7 +71,7 @@ impl Dispatcher {
                 return;
             }
             Err(e) => {
-                debug!("Received an invalid administrative record: {e}");
+                debug!(bundle.id = %bundle.id(), error = %e, "administrative record payload unreadable");
                 return self
                     .drop_bundle(bundle, ReasonCode::BlockUnintelligible)
                     .await;
@@ -82,13 +83,19 @@ impl Dispatcher {
         // bytes after it (a smuggling vector) with `parse_exact`, not `parse`.
         match hardy_cbor::decode::parse_exact(data.as_ref()) {
             Err(e) => {
-                debug!("Failed to parse administrative record: {e}");
+                debug!(bundle.id = %bundle.id(), error = %e, "administrative record does not decode");
                 metrics::counter!("bpa.admin_record.unknown").increment(1);
                 self.drop_bundle(bundle, ReasonCode::BlockUnintelligible)
                     .await
             }
             Ok(AdministrativeRecord::BundleStatusReport(report)) => {
-                debug!("Received administrative record: {report:?}");
+                debug!(
+                    bundle.id = %bundle.id(),
+                    report.bundle.id = %report.bundle_id,
+                    reason = ?report.reason,
+                    "status report received"
+                );
+                trace!(report = ?report, "status report contents");
 
                 // Count each assertion type present in the report
                 if report.received.is_some() {

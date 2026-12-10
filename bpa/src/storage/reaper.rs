@@ -22,7 +22,7 @@ use hardy_async::{Notify, TaskPool, sync::Mutex};
 use hardy_bpv7::{bundle::Id, eid::Eid};
 use time::OffsetDateTime;
 use trace_err::*;
-use tracing::debug;
+use tracing::{debug, trace};
 
 use crate::{
     Arc, BTreeSet,
@@ -144,7 +144,7 @@ impl Reaper {
 
             select_biased! {
                 _ = self.tasks.cancel_token().cancelled().fuse() => {
-                    debug!("Reaper task complete");
+                    trace!("reaper task exited");
                     break;
                 }
                 _ = self.wakeup.notified().fuse() => {},
@@ -181,7 +181,7 @@ impl Reaper {
                     // re-arms this watch) or re-enters dispatch, whose expiry
                     // checkpoint drops it as LifetimeExpired.
                     if bundle.status.defers_expiry() {
-                        debug!("Deferring expiry of in-flight hand-off");
+                        debug!(bundle.id = %id, "bundle expired during a hand-off, expiry deferred");
                         continue;
                     }
                     dispatcher

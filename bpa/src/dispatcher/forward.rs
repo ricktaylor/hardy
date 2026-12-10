@@ -19,7 +19,7 @@ impl Dispatcher {
         // channel only delivers this queue's assignments, so any other
         // status here is a stale copy whose owner resolves it elsewhere.
         let bundle::BundleStatus::ForwardPending { next_hop, .. } = &bundle.status else {
-            debug!("Bundle reached forwarding without a queue assignment, dropping copy");
+            debug!(bundle.id = %bundle.id(), "bundle reached forwarding without a queue assignment, copy dropped");
             return;
         };
         let next_hop = next_hop.clone();
@@ -58,7 +58,7 @@ impl Dispatcher {
             )
             .await
         {
-            debug!("Bundle already claimed for forwarding or swept, skipping offer");
+            debug!(bundle.id = %bundle.id(), "bundle already claimed for forwarding or swept, offer skipped");
             return;
         }
 
@@ -116,7 +116,9 @@ impl Dispatcher {
             }
             Err(PerHopRefusal::ProtectedPrimary) => {
                 debug!(
-                    "Legacy next hop {next_hop} needs a re-encoded primary, which a BPSec operation covers"
+                    bundle.id = %bundle.id(),
+                    peer.node = %next_hop,
+                    "legacy next hop needs a re-encoded primary block, which a BPSec operation covers"
                 );
                 return OfferOutcome::Dropped(
                     bundle,
@@ -124,7 +126,7 @@ impl Dispatcher {
                 );
             }
             Err(PerHopRefusal::Covered(e)) => {
-                warn!("Failed to update extension blocks: {e}");
+                warn!(bundle.id = %bundle.id(), error = %e, "extension block update failed, bundle waiting for a route");
                 return OfferOutcome::Parked(bundle, bundle::BundleStatus::Waiting, seen);
             }
         };
@@ -150,14 +152,21 @@ impl Dispatcher {
                 // sweep touches only ForwardPending, never this claimed
                 // bundle, so it can run before the park.
                 debug!(
-                    "CLA indicates neighbour has gone, clearing queue assignment for peer {peer}"
+                    bundle.id = %bundle.id(),
+                    peer.addr = %cla_addr,
+                    "CLA reports the neighbour gone, peer queue reset"
                 );
                 self.store.reset_peer_queue(peer).await;
                 OfferOutcome::Parked(bundle, bundle::BundleStatus::Waiting, seen)
             }
             Err(e) => {
                 metrics::counter!("bpa.bundle.forwarding.failed").increment(1);
-                debug!("Failed to forward bundle to peer {peer}: {e}, returning it to Waiting");
+                debug!(
+                    bundle.id = %bundle.id(),
+                    peer.addr = %cla_addr,
+                    error = %e,
+                    "bundle forward failed, bundle waiting for a route"
+                );
 
                 // Bundle-scoped evidence about a single transfer: park only
                 // this bundle, leaving the rest of the peer's queue alone —
@@ -188,14 +197,15 @@ impl Dispatcher {
         outcome: cla::TransferOutcome,
     ) {
         let Some(mut bundle) = self.store.get_metadata(bundle_id).await else {
-            debug!("Transfer outcome for unknown bundle {bundle_id}, ignored");
+            debug!(bundle.id = %bundle_id, "transfer outcome for an unknown bundle, ignored");
             return;
         };
 
         let bundle::BundleStatus::ForwardAckPending { peer } = bundle.status else {
             debug!(
-                "Transfer outcome for bundle {bundle_id} that is not awaiting one ({:?}), ignored",
-                bundle.status
+                bundle.id = %bundle_id,
+                status = %crate::otel_metrics::status_label(&bundle.status),
+                "transfer outcome for a bundle not awaiting one, ignored"
             );
             return;
         };
@@ -203,7 +213,11 @@ impl Dispatcher {
         if !cla.owns_peer(peer) {
             // Also fires for a legitimate CLA whose outcome raced the peer's
             // removal, so this is unremarkable rather than a warning
-            debug!("Transfer outcome for peer {peer} from a CLA that does not own it, ignored");
+            debug!(
+                bundle.id = %bundle_id,
+                cla = %cla.name(),
+                "transfer outcome from a CLA that does not own the peer, ignored"
+            );
             return;
         }
 
@@ -226,7 +240,8 @@ impl Dispatcher {
                     .await
                 {
                     debug!(
-                        "Transfer outcome for bundle {bundle_id} lost the resolution race, ignored"
+                        bundle.id = %bundle_id,
+                        "transfer outcome lost the resolution race, ignored"
                     );
                     return;
                 }
@@ -339,7 +354,7 @@ impl Dispatcher {
                     )
                     .rebuild(),
                 Err((editor, e)) => {
-                    debug!("Hop Count block travels unchanged: {e}");
+                    debug!(bundle.id = %bundle.id(), error = %e, "hop count block left unchanged");
                     editor
                 }
             };

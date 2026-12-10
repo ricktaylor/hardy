@@ -60,6 +60,9 @@ impl Store {
 
         // Remove the fragments from bundle_storage even if we failed to fully reassemble
         for (bundle_id, storage_name, _) in fragments.adus.values() {
+            if result.is_none() {
+                debug!(bundle.id = %bundle_id, "fragment deleted, reassembly failed");
+            }
             self.delete_data(storage_name).await;
             self.tombstone_metadata(bundle_id).await;
             // Only the polled siblings were parked to AduFragment; the trigger
@@ -196,10 +199,9 @@ impl Store {
 
     async fn reassemble(&self, results: &FragmentSet) -> Option<(Arc<str>, Bytes)> {
         let first = results.adus.get(&0).or_else(|| {
-            debug!(
-                "Series of fragments with no offset 0 fragment found: {:?}",
-                results.adus.values().next().map(|v| &v.0)
-            );
+            if let Some((id, ..)) = results.adus.values().next() {
+                debug!(bundle.id = %id, "fragment set has no fragment at offset 0");
+            }
             None
         })?;
 
@@ -227,8 +229,9 @@ impl Store {
         // 32-bit targets.
         let Ok(adu_len) = usize::try_from(total_adu_length) else {
             debug!(
-                "Total ADU length {total_adu_length} is not addressable: {:?}",
-                first.0
+                bundle.id = %first.0,
+                total_adu_length,
+                "total ADU length is not addressable"
             );
             return None;
         };
@@ -246,23 +249,21 @@ impl Store {
         let mut covered: u64 = 0;
         for (offset, len) in extents {
             if offset != covered {
-                debug!(
-                    "Fragment at offset {offset} {} covered length {covered}: {:?}",
-                    if offset > covered {
-                        "leaves a gap below"
-                    } else {
-                        "overlaps"
-                    },
-                    first.0
-                );
+                if offset > covered {
+                    debug!(bundle.id = %first.0, offset, covered, "fragments leave a gap");
+                } else {
+                    debug!(bundle.id = %first.0, offset, covered, "fragments overlap");
+                }
                 return None;
             }
             covered = covered.saturating_add(len);
         }
         if covered != total_adu_length {
             debug!(
-                "Total reassembled ADU does not match fragment info: {:?}",
-                first.0
+                bundle.id = %first.0,
+                covered,
+                total_adu_length,
+                "fragments do not cover the total ADU length"
             );
             return None;
         }
@@ -277,17 +278,14 @@ impl Store {
         {
             let len = first.2.len();
             if len > adu_len {
-                debug!("Fragment 0 extends beyond total ADU length: {}", first.0);
+                debug!(bundle.id = %first.0, "fragment extends beyond the total ADU length");
                 return None;
             }
             // Defence-in-depth: the range is stored metadata, the loaded
             // bytes are ground truth. A disagreement is a failed
             // reassembly, never a panic.
             let Some(payload) = old_data.get(first.2.clone()) else {
-                debug!(
-                    "Fragment 0 payload range exceeds its stored data: {}",
-                    first.0
-                );
+                debug!(bundle.id = %first.0, "fragment payload range exceeds its stored data");
                 return None;
             };
             new_data[..len].copy_from_slice(payload);
@@ -304,26 +302,24 @@ impl Store {
                 .as_ref()
                 .trace_expect("Fragment missing fragment_info in reassembly?!");
             if fi.total_adu_length != total_adu_length {
-                debug!(
-                    "Total ADU length mismatch during fragment reassembly detected: {bundle_id}"
-                );
+                debug!(bundle.id = %bundle_id, "fragment total ADU length differs from fragment 0");
                 return None;
             }
 
             let len = payload.len();
             if fi.offset.saturating_add(len as u64) > total_adu_length {
-                debug!("Fragment extends beyond total ADU length: {bundle_id}");
+                debug!(bundle.id = %bundle_id, "fragment extends beyond the total ADU length");
                 return None;
             }
             let Ok(offset) = usize::try_from(fi.offset) else {
-                debug!("Fragment offset is not addressable: {bundle_id}");
+                debug!(bundle.id = %bundle_id, "fragment offset is not addressable");
                 return None;
             };
 
             let data = self.load_data(storage_name).await?;
             // Same defence-in-depth as fragment 0 above.
             let Some(adu) = data.get(payload.clone()) else {
-                debug!("Fragment payload range exceeds its stored data: {bundle_id}");
+                debug!(bundle.id = %bundle_id, "fragment payload range exceeds its stored data");
                 return None;
             };
             new_data[offset..offset + len].copy_from_slice(adu);
@@ -339,7 +335,7 @@ impl Store {
                 ..
             }) => (buf, b),
             Err(e) => {
-                debug!("Failed to re-parse stored bundle: {e}");
+                debug!(bundle.id = %first.0, error = %e, "stored fragment does not parse");
                 return None;
             }
         };
@@ -347,7 +343,7 @@ impl Store {
         editor = match editor.with_fragment_info(None) {
             Ok(e) => e,
             Err((_, e)) => {
-                debug!("Failed to clear fragment info: {e}");
+                debug!(bundle.id = %first.0, error = %e, "fragment info not cleared");
                 return None;
             }
         };
@@ -355,12 +351,12 @@ impl Store {
         // Now rebuild
         let chunks = match editor.update_block(1) {
             Err((_, e)) => {
-                debug!("Missing payload block?: {e}");
+                debug!(bundle.id = %first.0, error = %e, "payload block not found");
                 return None;
             }
             Ok(b) => match b.with_data(new_data.into()).rebuild().rebuild() {
                 Err(e) => {
-                    debug!("Failed to rebuild bundle: {e}");
+                    debug!(bundle.id = %first.0, error = %e, "reassembled bundle not rebuilt");
                     return None;
                 }
                 Ok(chunks) => chunks,

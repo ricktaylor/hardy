@@ -19,7 +19,7 @@
 //! panics, which aborts the process — the fail-fast rule, by analogy with a
 //! storage fault.
 
-use core::{fmt::Debug, mem::take};
+use core::{fmt::Display, mem::take};
 
 use hardy_bpv7::{
     bpsec::{
@@ -101,7 +101,13 @@ fn check_verifiers(
 ) -> Option<Option<ReasonCode>> {
     for entry in verifiers {
         if let Verdict::Drop(reason) = entry.verifier.verify(ctx) {
-            debug!("Verifier '{}' dropped bundle: {reason:?}", entry.label);
+            debug!(
+                bundle.id = %ctx.bundle().primary.id,
+                filter = %entry.label,
+                hook,
+                reason = ?reason,
+                "bundle dropped by a filter"
+            );
             metrics::counter!("bpa.filter.filtered", "hook" => hook).increment(1);
             return Some(reason);
         }
@@ -113,9 +119,9 @@ fn check_verifiers(
 // process. Cold, and the only place the message is formatted, so the
 // success path pays for no diagnostics.
 #[cold]
-fn rewriter_failed(label: &str, what: &str, e: impl Debug) -> ! {
-    error!("Rewriter '{label}' {what}: {e:?}");
-    panic!("Rewriter '{label}' {what}: {e:?}")
+fn rewriter_failed(label: &str, what: &str, e: impl Display) -> ! {
+    error!(filter = %label, failure = what, error = %e, "rewriter failed");
+    panic!("Rewriter '{label}' {what}: {e}")
 }
 
 // An output chain's bytes failing the engine's own decode: they were
@@ -123,9 +129,9 @@ fn rewriter_failed(label: &str, what: &str, e: impl Debug) -> ! {
 // bug or storage corruption.
 // Logged, then the panic that aborts the process.
 #[cold]
-fn output_undecodable(hook: &str, e: impl Debug) -> ! {
-    error!("The {hook} chain's bytes do not decode: {e:?}");
-    panic!("The {hook} chain's bytes do not decode: {e:?}")
+fn output_undecodable(hook: &str, e: impl Display) -> ! {
+    error!(hook, error = %e, "filter chain output does not decode");
+    panic!("The {hook} chain's bytes do not decode: {e}")
 }
 
 // An output chain's state after its Rewriter stage: the bundle and the wire
@@ -292,7 +298,13 @@ impl FilterChains {
             match entry.classifier.classify(&ctx) {
                 Verdict::Continue(delta) => bundle.metadata.apply(delta),
                 Verdict::Drop(reason) => {
-                    debug!("Classifier '{}' dropped bundle: {reason:?}", entry.label);
+                    debug!(
+                        bundle.id = %bundle.bpv7.primary.id,
+                        filter = %entry.label,
+                        hook,
+                        reason = ?reason,
+                        "bundle dropped by a filter"
+                    );
                     metrics::counter!("bpa.filter.filtered", "hook" => hook).increment(1);
                     return ChainOutcome::Drop(bundle, reason);
                 }

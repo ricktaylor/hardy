@@ -154,34 +154,11 @@ fn routes<'a>(default_priority: u32) -> impl Parser<'a, &'a str, Vec<StaticRoute
 //   line 3: expected action
 //     ipn:*.*.* Broken
 //               ^
-fn format_error(input: &str, error: &Rich<'_, char, Span>) -> String {
-    let offset = error.span().start;
-
-    // Compute line number (1-based) and column (1-based)
-    let mut line_num = 1;
-    let mut line_start = 0;
-    for (i, ch) in input.char_indices() {
-        if i >= offset {
-            break;
-        }
-        if ch == '\n' {
-            line_num += 1;
-            line_start = i + 1;
-        }
-    }
-    let col = offset - line_start + 1;
-
-    // Extract the source line
-    let line_end = input[line_start..]
-        .find('\n')
-        .map(|i| line_start + i)
-        .unwrap_or(input.len());
-    let source_line = &input[line_start..line_end];
-
-    // Build the caret indicator
-    let caret = format!("{:>width$}", "^", width = col);
-
-    format!("line {line_num}: {error}\n  {source_line}\n  {caret}")
+// The 1-based line and column of byte `offset` in `input`.
+fn locate(input: &str, offset: usize) -> (usize, usize) {
+    let before = &input[..offset];
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    (before.matches('\n').count() + 1, offset - line_start + 1)
 }
 
 #[derive(Debug, Error)]
@@ -197,11 +174,15 @@ pub enum LoadError {
     #[error("failed to read '{path}': {error}")]
     Io { path: PathBuf, error: io::Error },
 
-    /// The file does not parse.
-    ///
-    /// `errors` holds the rendered diagnostics.
-    #[error("failed to parse '{path}':\n{errors}")]
-    Parse { path: PathBuf, errors: String },
+    /// The file does not parse; `line`, `column` and `message` describe
+    /// the first fault.
+    #[error("failed to parse '{path}' at line {line}, column {column}: {message}")]
+    Parse {
+        path: PathBuf,
+        line: usize,
+        column: usize,
+        message: String,
+    },
 }
 
 /// Reads and parses the routes file, giving a route that names no priority
@@ -226,13 +207,15 @@ pub async fn load_routes(
     routes(default_priority)
         .parse(&input)
         .into_result()
-        .map_err(|errors| LoadError::Parse {
-            path: routes_file.to_path_buf(),
-            errors: errors
-                .iter()
-                .map(|e| format_error(&input, e))
-                .collect::<Vec<_>>()
-                .join("\n"),
+        .map_err(|errors| {
+            let first = &errors[0];
+            let (line, column) = locate(&input, first.span().start);
+            LoadError::Parse {
+                path: routes_file.to_path_buf(),
+                line,
+                column,
+                message: first.to_string(),
+            }
         })
 }
 
@@ -381,41 +364,13 @@ mod test {
     }
 
     #[test]
-    fn error_messages_are_useful() {
-        let input = "ipn:*.*.* Broken";
-        let result = routes(DEFAULT_PRIORITY).parse(input).into_result();
-        let errors = result.unwrap_err();
-        let formatted = format_error(input, &errors[0]);
-
-        // Should include line number, source context, and caret
-        assert!(
-            formatted.contains("line 1"),
-            "Should include line number, got: {formatted}"
-        );
-        assert!(
-            formatted.contains("Broken"),
-            "Should include source context, got: {formatted}"
-        );
-        assert!(
-            formatted.contains('^'),
-            "Should include caret indicator, got: {formatted}"
-        );
-    }
-
-    #[test]
-    fn multiline_error_shows_correct_line() {
+    fn locate_reports_line_and_column() {
         let input = "ipn:*.*.* via ipn:0.1.0\nBroken line here\nipn:2.*.* drop";
-        let result = routes(DEFAULT_PRIORITY).parse(input).into_result();
-        let errors = result.unwrap_err();
-        let formatted = format_error(input, &errors[0]);
+        let errors = routes(DEFAULT_PRIORITY)
+            .parse(input)
+            .into_result()
+            .unwrap_err();
 
-        assert!(
-            formatted.contains("line 2"),
-            "Should point to line 2, got: {formatted}"
-        );
-        assert!(
-            formatted.contains("Broken line here"),
-            "Should show the offending line, got: {formatted}"
-        );
+        assert_eq!(locate(input, errors[0].span().start), (2, 1));
     }
 }

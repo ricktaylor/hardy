@@ -4,7 +4,7 @@ use hardy_async::{async_trait, sync::Mutex};
 use hardy_bpv7::{bundle::Id, eid::Eid};
 use lru::LruCache;
 use time::OffsetDateTime;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::{ConfirmResponse, MetadataStorage, Result};
 use crate::{
@@ -94,7 +94,8 @@ impl Inner {
                     metrics::counter!("bpa.mem_metadata.evictions", "kind" => "expired")
                         .increment(1);
                 }
-                Entry::Live(_) => {
+                Entry::Live(bundle) => {
+                    debug!(bundle.id = %bundle.id(), "bundle metadata evicted, storage full");
                     self.live -= 1;
                     self.evicted_live += 1;
                     metrics::counter!("bpa.mem_metadata.evictions", "kind" => "live").increment(1);
@@ -160,7 +161,8 @@ impl MetadataMemStorage {
     pub fn new(max_bundles: Option<NonZeroUsize>) -> Self {
         let max_bundles = max_bundles.unwrap_or(DEFAULT_MAX_BUNDLES);
         warn!(
-            "Using in-memory metadata storage (max {max_bundles} bundles): bundle metadata will NOT survive a restart",
+            bundles.max = max_bundles,
+            "metadata storage is in memory, bundle metadata does not survive a restart"
         );
 
         let max = max_bundles.get();
@@ -183,20 +185,24 @@ impl MetadataMemStorage {
 
     fn log_edge(&self, edge: Option<Edge>) {
         match edge {
-            Some(Edge::Enter { live }) => info!(
-                "In-memory metadata storage is nearly full: {live} of {} entries are live bundles",
-                self.max_bundles
+            Some(Edge::Enter { live }) => warn!(
+                bundles.live = live,
+                bundles.max = self.max_bundles,
+                "in-memory metadata storage nearly full"
             ),
             Some(Edge::Exit {
                 live,
                 evicted_live: 0,
             }) => info!(
-                "In-memory metadata storage is no longer nearly full: {live} of {} entries are live bundles",
-                self.max_bundles
+                bundles.live = live,
+                bundles.max = self.max_bundles,
+                "in-memory metadata storage no longer nearly full"
             ),
             Some(Edge::Exit { live, evicted_live }) => info!(
-                "In-memory metadata storage is no longer nearly full: {live} of {} entries are live bundles; {evicted_live} live bundles were evicted while nearly full",
-                self.max_bundles
+                bundles.live = live,
+                bundles.max = self.max_bundles,
+                bundles.evicted = evicted_live,
+                "in-memory metadata storage no longer nearly full"
             ),
             None => {}
         }

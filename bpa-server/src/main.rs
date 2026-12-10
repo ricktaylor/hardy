@@ -1,8 +1,8 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, process::ExitCode};
 
 use clap::Parser;
 use hardy_async::TaskPool;
-use tracing::info;
+use tracing::{error, info};
 
 use self::server::BpaServer;
 
@@ -12,6 +12,7 @@ mod error;
 mod server;
 mod static_routes;
 
+#[cfg(feature = "otel")]
 const PKG_NAME: &str = env!("CARGO_PKG_NAME");
 const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -46,20 +47,60 @@ fn configure_tracing(log_level: tracing::Level) {
             tracing_subscriber::filter::LevelFilter::from_level(log_level).into(),
         )
         .from_env_lossy();
+    // The crate filter `hardy_otel::init` applies, which this build does
+    // not link.
+    let filter = ["reqwest", "tonic", "tower", "h2", "hyper_util"]
+        .iter()
+        .fold(filter, |filter, name| {
+            filter.add_directive(format!("{name}=off").parse().expect("valid directive"))
+        });
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer().with_filter(filter))
         .init();
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> ExitCode {
     let args = Args::parse();
 
-    let config = config::Config::load(args.config_file)?;
-    let _guard = configure_tracing(config.log_level);
+    let config_file = config::Config::resolve_path(args.config_file);
+    let config = match config::Config::load(Some(config_file.clone())) {
+        Ok(config) => config,
+        Err(e) => {
+            // The log level comes from the configuration, so no subscriber
+            // exists yet to report this through.
+            eprintln!("{}", error_chain(&e));
+            return ExitCode::FAILURE;
+        }
+    };
+    #[cfg(feature = "otel")]
+    let guard = configure_tracing(config.log_level);
+    #[cfg(not(feature = "otel"))]
+    configure_tracing(config.log_level);
 
-    info!("{} version {} starting...", PKG_NAME, PKG_VERSION);
+    info!(
+        version = PKG_VERSION,
+        path = %config_file.display(),
+        "BPA server starting"
+    );
 
+    let code = match run(args.upgrade_storage, args.recover_storage, config).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            error!(error = %error_chain(e.as_ref()), "BPA server failed");
+            ExitCode::FAILURE
+        }
+    };
+    #[cfg(feature = "otel")]
+    drop(guard);
+    code
+}
+
+async fn run(
+    upgrade_storage: bool,
+    recover_storage: bool,
+    config: config::Config,
+) -> anyhow::Result<()> {
     // Process policy lives here: the top-level task pool and the wiring of
     // SIGINT/SIGTERM to its cancellation token.
     let tasks = TaskPool::new();
@@ -67,7 +108,58 @@ async fn main() -> anyhow::Result<()> {
 
     // An upgrade can remove records for recovery to rebuild from the bundle
     // data, so it always runs recovery.
-    let recover_storage = args.recover_storage || args.upgrade_storage;
-    let server = BpaServer::new(config, tasks, args.upgrade_storage, recover_storage).await?;
+    let recover_storage = recover_storage || upgrade_storage;
+    let server = BpaServer::new(config, tasks, upgrade_storage, recover_storage).await?;
     server.run().await
+}
+
+// The error and each cause its message does not already contain, on one
+// line: a `thiserror` variant that prints its source repeats it under
+// `{e:#}`.
+fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        let message = cause.to_string();
+        if !text.contains(&message) {
+            text.push_str(": ");
+            text.push_str(&message);
+        }
+        source = cause.source();
+    }
+    text
+}
+
+#[cfg(test)]
+mod error_chain_tests {
+    use core::fmt::{self, Display, Formatter};
+
+    use super::*;
+
+    // An error whose message repeats its source's, as `#[error("…: {0}")]`
+    // on a `#[from]` field does.
+    #[derive(Debug)]
+    struct Layer(std::io::Error);
+
+    impl Display for Layer {
+        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+            write!(f, "failed to bind: {}", self.0)
+        }
+    }
+
+    impl std::error::Error for Layer {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn error_chain_skips_a_cause_its_message_repeats() {
+        let io = std::io::Error::new(std::io::ErrorKind::AddrInUse, "address in use");
+        let e = anyhow::Error::new(Layer(io)).context("CLA not created");
+        assert_eq!(
+            error_chain(e.as_ref()),
+            "CLA not created: failed to bind: address in use"
+        );
+    }
 }

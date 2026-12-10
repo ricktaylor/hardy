@@ -15,7 +15,7 @@ use hardy_bpv7::{
 use hardy_eid_patterns::EidPattern;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, path::Path, sync::Arc};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 /// The BPA's role with respect to a security block (RFC 9172 Section 2.5).
 ///
 /// A role is expressed entirely through which operations keys are released
@@ -143,7 +143,7 @@ impl PatternKeySource {
         let mut keys = HashMap::new();
         for key in key_set.keys {
             let Some(kid) = key.id.clone() else {
-                warn!("Key file contains a key without a 'kid' field, skipping");
+                warn!(path = %config.keys_file.display(), "key without a kid ignored");
                 continue;
             };
 
@@ -191,10 +191,9 @@ fn check_permissions(path: &Path) {
         let mode = meta.mode() & 0o777;
         if mode & 0o077 != 0 {
             warn!(
-                "Key file '{}' has group/other permissions (mode {:04o}). \
-                 Restrict to owner-only (chmod 0600).",
-                path.display(),
-                mode
+                path = %path.display(),
+                mode = %format_args!("{mode:04o}"),
+                "key file readable by group or others, restrict it to its owner"
             );
         }
     }
@@ -211,8 +210,10 @@ impl KeySource for PatternKeySource {
         // based, no allocation.
         if !operations.iter().any(|op| binding.role.serves(op)) {
             debug!(
-                "Role {:?} for {source} withholds keys for {operations:?}",
-                binding.role
+                bundle.source = %source,
+                role = ?binding.role,
+                operations = ?operations,
+                "BPSec role withholds keys for these operations"
             );
             return None;
         }
@@ -296,15 +297,16 @@ pub fn watch_keys(tasks: &TaskPool, config: BPSecConfig, provider: Arc<PatternKe
             let config = config.clone();
             let provider = provider.clone();
             async move {
-                info!("Key file changed, reloading");
                 match PatternKeySource::load(&config) {
                     Ok(source) => {
                         provider.set(source);
-                        info!("Keys reloaded successfully");
+                        info!(path = %config.keys_file.display(), "BPSec keys reloaded");
                     }
-                    Err(e) => {
-                        error!("Failed to reload keys: {e}. Keeping previous keys.");
-                    }
+                    Err(e) => warn!(
+                        path = %config.keys_file.display(),
+                        error = %format_args!("{e:#}"),
+                        "BPSec keys refused, previous keys kept"
+                    ),
                 }
             }
         })

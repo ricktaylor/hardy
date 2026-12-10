@@ -3,7 +3,10 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use hardy_async::{CancellationToken, TaskPool};
-use hardy_bpa::{bpa::BpaRegistration, cla};
+use hardy_bpa::{
+    bpa::BpaRegistration,
+    cla::{self, ClaAddress},
+};
 use hardy_proto::client::RemoteBpa;
 use hardy_tcpclv4::Tcpclv4;
 use tokio::{
@@ -28,14 +31,10 @@ impl DialFailures {
     fn report(&mut self, peer: &str, reason: impl Display) {
         self.0 = self.0.saturating_add(1);
         if self.0 == 1 {
-            warn!("Peer {peer} is unreachable: {reason}");
+            warn!(peer.host = %peer, error = %reason, "peer unreachable");
         } else {
-            debug!("Peer {peer} is still unreachable: {reason}");
+            debug!(peer.host = %peer, error = %reason, "peer still unreachable");
         }
-    }
-
-    fn is_ongoing(&self) -> bool {
-        self.0 > 0
     }
 
     /// Ends the run, returning how many attempts it held.
@@ -68,7 +67,7 @@ impl Tcpclv4Server {
     }
 
     pub async fn run(self) -> anyhow::Result<()> {
-        info!("Connecting to BPA at {}", self.bpa_address);
+        info!(bpa.addr = %self.bpa_address, "connecting to BPA");
 
         let remote_bpa = RemoteBpa::new(self.bpa_address.clone());
 
@@ -83,9 +82,13 @@ impl Tcpclv4Server {
             .map_err(|e| anyhow::anyhow!("CLA registration failed: {e}"))?;
 
         info!(
-            "CLA {} registered, node IDs: {:?}",
-            self.cla_name,
-            node_ids.iter().map(|n| n.to_string()).collect::<Vec<_>>()
+            cla = %self.cla_name,
+            node.ids = %node_ids
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" "),
+            "CLA registered"
         );
 
         for peer in &self.peers {
@@ -97,13 +100,13 @@ impl Tcpclv4Server {
             });
         }
 
-        info!("Started successfully");
+        info!("TCPCLv4 server ready");
 
         self.tasks.cancel_token().cancelled().await;
 
+        info!("TCPCLv4 server stopping");
         self.shutdown().await;
-
-        info!("Stopped");
+        info!("TCPCLv4 server stopped");
 
         Ok(())
     }
@@ -111,7 +114,9 @@ impl Tcpclv4Server {
     /// Unregisters first, so the BPA stops offering bundles and sweeps this
     /// CLA's queues, then waits for the remaining tasks.
     async fn shutdown(&self) {
+        info!(cla = %self.cla_name, "unregistering CLA");
         self.cla.unregister().await;
+        info!("CLA unregistered, waiting for server tasks to stop");
         self.tasks.shutdown().await;
     }
 
@@ -159,23 +164,25 @@ impl Tcpclv4Server {
                 return ControlFlow::Continue(());
             }
         };
-        if failures.is_ongoing() {
-            debug!("Connecting to peer {peer} ({addr})");
-        } else {
-            info!("Connecting to peer {peer} ({addr})");
-        }
+        let peer_addr = ClaAddress::Tcp(addr);
+        debug!(peer.host = %peer, peer.addr = %peer_addr, "dialling peer");
         match cla.connect(&addr).await {
             Ok(()) => {
-                match failures.end() {
-                    0 => info!("Connected to peer {peer}"),
-                    1 => info!("Connected to peer {peer} after 1 failed attempt"),
-                    n => info!("Connected to peer {peer} after {n} failed attempts"),
+                // The CLA logs the session itself; this line ends an outage.
+                let attempts = failures.end();
+                if attempts > 0 {
+                    info!(
+                        peer.host = %peer,
+                        peer.addr = %peer_addr,
+                        attempts,
+                        "peer reachable"
+                    );
                 }
                 cla.sessions_closed(addr).await;
-                info!("No session left to peer {peer} ({addr})");
+                debug!(peer.host = %peer, peer.addr = %peer_addr, "no session left to peer, redialling");
             }
             Err(cla::Error::Disconnected) => {
-                info!("Unregistered from the BPA: no longer dialling peer {peer}");
+                info!(peer.host = %peer, "CLA unregistered, peer no longer dialled");
                 return ControlFlow::Break(());
             }
             Err(e) => failures.report(peer, format_args!("failed to connect: {e}")),
@@ -462,10 +469,13 @@ mod tests {
 
     struct MessageVisitor(String);
 
+    // Records the message, then each field as ` name=value`.
     impl Visit for MessageVisitor {
         fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
             if field.name() == "message" {
-                self.0 = format!("{value:?}");
+                self.0.insert_str(0, &format!("{value:?}"));
+            } else {
+                self.0.push_str(&format!(" {}={value:?}", field.name()));
             }
         }
     }
@@ -524,29 +534,27 @@ mod tests {
             .expect("connect_peer ignored cancellation")
             .unwrap();
 
-        // The listening peer logs too, on this thread.
-        let peer_name = relay_address.to_string();
+        // The CLA and the listening peer log too, on this thread.
+        let peer_host = format!("peer.host={relay_address}");
         let lines: Vec<_> = logs
             .take()
             .into_iter()
-            .filter(|(_, message)| message.contains(&peer_name))
+            .filter(|(_, message)| message.contains(&peer_host))
             .collect();
         assert_eq!(
             lines,
             [
                 (
-                    Level::INFO,
-                    format!("Connecting to peer {relay_address} ({relay_address})")
-                ),
-                (
                     Level::WARN,
                     format!(
-                        "Peer {relay_address} is unreachable: failed to connect: session error: transport I/O failed: early eof"
+                        "peer unreachable peer.host={relay_address} error=failed to connect: session error: transport I/O failed: early eof"
                     )
                 ),
                 (
                     Level::INFO,
-                    format!("Connected to peer {relay_address} after 3 failed attempts")
+                    format!(
+                        "peer reachable peer.host={relay_address} peer.addr=tcp:{relay_address} attempts=3"
+                    )
                 ),
             ]
         );

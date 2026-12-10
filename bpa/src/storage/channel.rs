@@ -64,7 +64,7 @@ use hardy_async::{Notify, closeable::TrySendError, time::sleep};
 use portable_atomic::{AtomicUsize, Ordering};
 use time::Duration;
 use trace_err::*;
-use tracing::debug;
+use tracing::{debug, trace};
 
 use super::store::Store;
 use crate::{
@@ -243,7 +243,7 @@ impl Sender {
         // duplicate copy of a bundle that has already moved on must lose
         // here, not stomp the live assignment (see the delivery contract)
         if !self.store.swap_status(&mut bundle, &status).await {
-            debug!("Bundle already moved on, dropping duplicate send");
+            debug!(bundle.id = %bundle.id(), "bundle already moved on, duplicate send dropped");
             return Ok(());
         }
 
@@ -405,7 +405,7 @@ impl Store {
                     Ok(true) => {}
                     Ok(false) => break,
                     Err(_) => {
-                        debug!("Poll queue {:?} complete", shared.status);
+                        trace!(status = ?shared.status, "queue poller exited");
                         return;
                     }
                 }

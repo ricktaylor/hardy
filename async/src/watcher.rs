@@ -15,7 +15,7 @@ use notify_debouncer_full::{
     DebounceEventResult, DebouncedEvent, Debouncer, RecommendedCache, new_debouncer_opt,
 };
 use trace_err::*;
-use tracing::error;
+use tracing::warn;
 
 use crate::CancellationToken;
 
@@ -90,7 +90,7 @@ fn debouncer<W: Watcher>(
         }
         Err(errors) => {
             for e in errors {
-                error!("File watch error: {e}");
+                warn!(error = %e, "file watch error");
             }
         }
     };

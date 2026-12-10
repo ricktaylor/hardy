@@ -159,7 +159,7 @@ impl Dispatcher {
         {
             Ok(parts) => parts,
             Err(HeaderFailure::Cancelled) => {
-                debug!("Bundle stream cancelled mid-header; refused");
+                debug!("bundle refused, stream cancelled");
                 return Received::Refused;
             }
             Err(HeaderFailure::TooLarge { size, max }) => {
@@ -167,12 +167,18 @@ impl Dispatcher {
                 // accumulated header bytes and the declared whole-bundle
                 // size — an over-cap bundle, resident or still on the
                 // wire, refuses before a single payload byte drains.
-                debug!("Bundle exceeds max_bundle_size: {size} > {max}; refused");
+                debug!(size, max, "bundle refused, larger than max_bundle_size");
                 return Received::Refused;
             }
-            Err(HeaderFailure::Invalid { report, .. }) => {
+            Err(HeaderFailure::Invalid { error, report }) => {
                 let reason = match report {
                     Some((bundle, reception, reason)) => {
+                        debug!(
+                            bundle.id = %bundle.primary.id,
+                            reason = ?reason,
+                            error = %error,
+                            "bundle deleted, invalid"
+                        );
                         // Complete but invalid, with a recoverable id: the
                         // drop is reported like the sibling gate and drain
                         // drops (RFC 9171 §5.6/§5.10). A structural failure,
@@ -188,7 +194,10 @@ impl Dispatcher {
                         .await;
                         reason
                     }
-                    None => ReasonCode::BlockUnintelligible,
+                    None => {
+                        debug!(error = %error, "bundle discarded, headers do not parse");
+                        ReasonCode::BlockUnintelligible
+                    }
                 };
                 count_received_dropped(&reason);
                 return Received::Disposed;
@@ -200,8 +209,9 @@ impl Dispatcher {
         let u = hv.bundle.primary.flags.unrecognised;
         if u != 0 {
             debug!(
-                bundle_id = %hv.bundle.primary.id,
-                "Bundle primary block has unrecognised flag bits set: {u:#x}"
+                bundle.id = %hv.bundle.primary.id,
+                flags = %format_args!("{u:#x}"),
+                "primary block has unrecognised flag bits set"
             );
         }
 
@@ -211,6 +221,7 @@ impl Dispatcher {
         // overlap.)
         if let Some(reason) = hv.gate_reason(metadata.received_at()) {
             count_received_dropped(&reason);
+            debug!(bundle.id = %hv.bundle.primary.id, reason = ?reason, "bundle deleted at the ingress gate");
             if let ReasonCode::LifetimeExpired = reason {
                 // A bundle that arrives already expired is treated as if it
                 // never arrived, not amplified into report traffic — §5.10
@@ -219,7 +230,6 @@ impl Dispatcher {
                 // reaper). Dropping before anything
                 // is stored also keeps expired traffic from churning the
                 // metadata store's dedup LRU.
-                debug!("Bundle arrived already expired; dropped");
                 return Received::Disposed;
             }
             self.report_bundle_reception(
@@ -238,6 +248,7 @@ impl Dispatcher {
         // any other gated drop (§5.6/§5.10).
         if let Some(reason) = self.rfc9171_gate_reason(&hv) {
             count_received_dropped(&reason);
+            debug!(bundle.id = %hv.bundle.primary.id, reason = ?reason, "bundle deleted at the ingress gate");
             self.report_bundle_reception(
                 &hv.bundle,
                 metadata.received_at(),
@@ -350,7 +361,7 @@ impl Dispatcher {
                     // Truncated: the transfer never completed, so it is
                     // refused — the peer retains custody and may resend.
                     // A refusal is never reported.
-                    debug!("Truncated payload; refused");
+                    debug!(bundle.id = %bundle.id(), "bundle refused, payload truncated");
                     return Received::Refused;
                 };
                 // Complete but unacceptable: the transfer was accepted,
@@ -358,7 +369,12 @@ impl Dispatcher {
                 // reported like the sibling gate drops (RFC 9171
                 // §5.6/§5.10). Nothing remains staged: the settle above
                 // discarded any save the verdict rejected.
-                debug!("Streamed payload rejected: {failure}");
+                debug!(
+                    bundle.id = %bundle.id(),
+                    reason = ?reason,
+                    error = %failure,
+                    "bundle deleted, payload rejected"
+                );
                 count_received_dropped(&reason);
                 self.report_bundle_reception(
                     &bundle.bpv7,
@@ -406,6 +422,7 @@ impl Dispatcher {
         if !self.store.insert_metadata(&bundle).await {
             // Bundle with matching id already exists in the metadata store.
             metrics::counter!("bpa.bundle.received.duplicate").increment(1);
+            debug!(bundle.id = %bundle.id(), "duplicate bundle discarded");
             // The spool saved this copy's data; the duplicate loses it.
             self.store.delete_data(&storage_name).await;
             return Received::Disposed;
@@ -448,7 +465,7 @@ impl Dispatcher {
         // (RFC 9171 §5.6 reports on reception; dedup is a dispatch
         // concern), exactly as the post-spool duplicate path reports it.
         if self.store.seen_recently(bundle.id()) {
-            debug!("Duplicate bundle detected at the ingress gate");
+            debug!(bundle.id = %bundle.id(), "duplicate bundle discarded at the ingress gate");
             metrics::counter!("bpa.bundle.received.duplicate").increment(1);
             self.report_bundle_reception(&bundle.bpv7, bundle.metadata.received_at(), report, None)
                 .await;
@@ -501,7 +518,7 @@ impl Dispatcher {
             // path has already had.
             match reason {
                 Some(reason) => {
-                    debug!("Route lookup drops the bundle at the ingress gate: {reason:?}");
+                    debug!(bundle.id = %bundle.id(), reason = ?reason, "bundle deleted at the ingress gate by a drop route");
                     self.report_bundle_reception(
                         &bundle.bpv7,
                         bundle.metadata.received_at(),
@@ -510,7 +527,10 @@ impl Dispatcher {
                     )
                     .await;
                 }
-                None => debug!("Route lookup silently drops the bundle at the ingress gate"),
+                None => debug!(
+                    bundle.id = %bundle.id(),
+                    "bundle deleted at the ingress gate by a drop route, no reason reported"
+                ),
             }
             return None;
         }
@@ -532,7 +552,7 @@ impl Dispatcher {
             && matches!(hv.bundle.primary.crc_type, CrcType::None)
             && matches!(primary_block.bib, BibCoverage::None)
         {
-            debug!("Rejecting bundle: primary block has no integrity protection (no CRC, no BIB)");
+            debug!(bundle.id = %hv.bundle.primary.id, "primary block has no CRC and no BIB");
             return Some(ReasonCode::BlockUnintelligible);
         }
 
@@ -542,7 +562,10 @@ impl Dispatcher {
             && !hv.bundle.primary.id.timestamp.is_clocked()
             && hv.extensions.age.is_none()
         {
-            debug!("Rejecting bundle: no clock in creation timestamp and no Bundle Age block");
+            debug!(
+                bundle.id = %hv.bundle.primary.id,
+                "creation timestamp has no clock and the bundle has no bundle age block"
+            );
             return Some(ReasonCode::LifetimeExpired);
         }
 

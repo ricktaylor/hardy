@@ -2,6 +2,7 @@ use core::num::{NonZeroU32, NonZeroU64};
 
 use super::*;
 use proto::cla::*;
+use tracing::info_span;
 
 async fn forward(
     cla: &dyn hardy_bpa::cla::Cla,
@@ -78,11 +79,11 @@ impl hardy_bpa::cla::Sink for Sink {
         let bundle = match hardy_bpa::stream::concat_stream(stream, crate::MAX_PAYLOAD_SIZE).await {
             Ok(bundle) => bundle,
             Err(hardy_bpa::stream::ConcatError::Cancelled) => {
-                debug!("Bundle stream cancelled mid-transfer, refused");
+                debug!("bundle stream cancelled mid-transfer, refused");
                 return Ok(hardy_bpa::cla::Acceptance::Refused);
             }
             Err(hardy_bpa::stream::ConcatError::TooLarge { size, max }) => {
-                debug!("Bundle exceeds the transport cap ({size} > {max}), refused");
+                debug!(size, max, "bundle exceeds the gRPC message cap, refused");
                 return Ok(hardy_bpa::cla::Acceptance::Refused);
             }
         };
@@ -96,7 +97,7 @@ impl hardy_bpa::cla::Sink for Sink {
         {
             bpa_to_cla::Msg::Dispatch(response) => map_dispatch_verdict(response.verdict),
             msg => {
-                warn!("Unexpected response: {msg:?}");
+                unexpected_msg!("unexpected gRPC response", msg);
                 Err(hardy_bpa::cla::Error::Internal(
                     tonic::Status::internal(format!("Unexpected response: {msg:?}")).into(),
                 ))
@@ -197,7 +198,7 @@ impl ProxyHandler for Handler {
                 }
             }
             _ => {
-                warn!("Ignoring unsolicited response: {msg:?}");
+                unexpected_msg!("unsolicited gRPC response ignored", msg);
                 None
             }
         }
@@ -219,8 +220,13 @@ pub async fn register_cla(
     let mut cla_client = cla_client::ClaClient::connect(grpc_addr.clone())
         .await
         .map_err(|e| {
-            error!("Failed to connect to gRPC server '{grpc_addr}': {e}");
-            hardy_bpa::cla::Error::Internal(e.into())
+            hardy_bpa::cla::Error::Internal(
+                format!(
+                    "failed to connect to gRPC server '{grpc_addr}': {}",
+                    ErrorChain(&e)
+                )
+                .into(),
+            )
         })?
         .max_encoding_message_size(crate::MAX_MESSAGE_SIZE)
         .max_decoding_message_size(crate::MAX_MESSAGE_SIZE);
@@ -233,8 +239,9 @@ pub async fn register_cla(
         .register(tokio_stream::wrappers::ReceiverStream::new(rx))
         .await
         .map_err(|e| {
-            error!("CLA Registration failed: {e}");
-            hardy_bpa::cla::Error::Internal(e.into())
+            hardy_bpa::cla::Error::Internal(
+                format!("gRPC registration failed: {}", StatusText(&e)).into(),
+            )
         })?
         .into_inner();
 
@@ -257,13 +264,13 @@ pub async fn register_cla(
     )
     .await
     .map_err(|e| {
-        error!("Failed to send registration: {e}");
-        hardy_bpa::cla::Error::Internal(e.into())
+        hardy_bpa::cla::Error::Internal(
+            format!("gRPC registration not sent: {}", StatusText(&e)).into(),
+        )
     })? {
         None => return Err(hardy_bpa::cla::Error::Disconnected),
         Some(bpa_to_cla::Msg::Register(response)) => response,
         Some(msg) => {
-            error!("CLA Registration failed: Unexpected response: {msg:?}");
             return Err(hardy_bpa::cla::Error::Internal(
                 tonic::Status::internal(format!("Unexpected response: {msg:?}")).into(),
             ));
@@ -279,8 +286,7 @@ pub async fn register_cla(
             Ok::<_, hardy_bpv7::eid::Error>(v)
         })
         .map_err(|e| {
-            error!("Failed to parse node IDs in response: {e}");
-            hardy_bpa::cla::Error::Internal(e.into())
+            hardy_bpa::cla::Error::Internal(format!("BPA sent an invalid node ID: {e}").into())
         })?;
 
     let handler = Box::new(Handler {
@@ -288,7 +294,13 @@ pub async fn register_cla(
     });
 
     // Start the proxy
-    let proxy = RpcProxy::run(channel_sender, channel_receiver, handler, Side::Client);
+    let proxy = RpcProxy::run(
+        channel_sender,
+        channel_receiver,
+        handler,
+        Side::Client,
+        info_span!("grpc_session", cla = %name, bpa.addr = %grpc_addr),
+    );
 
     // Call on_register(). An absent cap means none was negotiated — a far
     // BPA that predates the field (its cap is unknowable) or one with no
@@ -301,7 +313,7 @@ pub async fn register_cla(
     )
     .await;
 
-    info!("Proxy CLA {name} started");
+    debug!(cla = %name, bpa.addr = %grpc_addr, "registered with remote BPA");
     Ok(node_ids)
 }
 

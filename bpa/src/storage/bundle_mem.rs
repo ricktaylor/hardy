@@ -8,7 +8,7 @@ use rand::{
     rngs::{SmallRng, SysRng},
 };
 use time::OffsetDateTime;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::{BundleStorage, RecoveryResponse, Result};
 use crate::{Arc, Bytes, stream::Sender};
@@ -48,9 +48,10 @@ impl Inner {
     // are accumulated into the episode counters for the watermark exit line.
     fn evict_to_capacity(&mut self, max_capacity: usize, min_bundles: usize) {
         while self.cache.len() > min_bundles && self.capacity > max_capacity {
-            let Some((_, (_, d))) = self.cache.pop_lru() else {
+            let Some((storage_name, (_, d))) = self.cache.pop_lru() else {
                 break;
             };
+            debug!(storage.name = %storage_name, "bundle data evicted, storage full");
             self.capacity = self.capacity.saturating_sub(d.len());
             self.evicted_count += 1;
             self.evicted_bytes += d.len() as u64;
@@ -106,7 +107,8 @@ impl BundleMemStorage {
     pub fn new(capacity_bytes: Option<NonZeroUsize>, min_bundles: Option<NonZeroUsize>) -> Self {
         let capacity = capacity_bytes.unwrap_or(DEFAULT_CAPACITY);
         warn!(
-            "Using in-memory bundle storage (capacity {capacity} bytes): stored bundles will NOT survive a restart",
+            storage.capacity = capacity,
+            "bundle storage is in memory, stored bundles do not survive a restart"
         );
 
         let inner = Mutex::new(Inner {
@@ -134,25 +136,30 @@ impl BundleMemStorage {
 
     fn log_edge(&self, edge: Option<Edge>) {
         match edge {
-            Some(Edge::Enter { bytes }) => info!(
-                "In-memory bundle storage is nearly full: {bytes} of {} bytes used",
-                self.max_capacity
+            Some(Edge::Enter { bytes }) => warn!(
+                storage.bytes = bytes,
+                storage.capacity = self.max_capacity,
+                "in-memory bundle storage nearly full"
             ),
             Some(Edge::Exit {
                 bytes,
                 evicted_count: 0,
                 ..
             }) => info!(
-                "In-memory bundle storage is no longer nearly full: {bytes} of {} bytes used",
-                self.max_capacity
+                storage.bytes = bytes,
+                storage.capacity = self.max_capacity,
+                "in-memory bundle storage no longer nearly full"
             ),
             Some(Edge::Exit {
                 bytes,
                 evicted_count,
                 evicted_bytes,
             }) => info!(
-                "In-memory bundle storage is no longer nearly full: {bytes} of {} bytes used; {evicted_count} bundles ({evicted_bytes} bytes) were evicted while nearly full",
-                self.max_capacity
+                storage.bytes = bytes,
+                storage.capacity = self.max_capacity,
+                bundles.evicted = evicted_count,
+                storage.evicted_bytes = evicted_bytes,
+                "in-memory bundle storage no longer nearly full"
             ),
             None => {}
         }

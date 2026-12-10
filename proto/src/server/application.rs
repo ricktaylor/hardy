@@ -1,5 +1,6 @@
 use super::*;
 use proto::service::*;
+use tracing::{Instrument, Span, field, info_span};
 
 type AppSink = Arc<dyn hardy_bpa::services::ApplicationSink>;
 
@@ -17,10 +18,10 @@ impl Application {
     }
 
     async fn call(&self, msg: bpa_to_app::Msg) -> hardy_bpa::services::Result<app_to_bpa::Msg> {
-        let proxy = self.proxy.get().ok_or_else(|| {
-            error!("call made before on_register!");
-            hardy_bpa::services::Error::Disconnected
-        })?;
+        let proxy = self
+            .proxy
+            .get()
+            .ok_or(hardy_bpa::services::Error::Disconnected)?;
 
         match proxy.call(msg).await {
             Ok(None) => Err(hardy_bpa::services::Error::Disconnected),
@@ -126,7 +127,7 @@ impl hardy_bpa::services::Application for Application {
         {
             app_to_bpa::Msg::Receive(_) => Ok(()),
             msg => {
-                warn!("Unexpected response: {msg:?}");
+                unexpected_msg!("unexpected gRPC response", msg);
                 Err(hardy_bpa::services::Error::Internal(
                     tonic::Status::internal(format!("Unexpected response: {msg:?}")).into(),
                 ))
@@ -168,10 +169,10 @@ impl hardy_bpa::services::Application for Application {
         {
             Ok(app_to_bpa::Msg::StatusNotify(_)) => {}
             Ok(msg) => {
-                warn!("Unexpected response: {msg:?}");
+                unexpected_msg!("unexpected gRPC response", msg);
             }
             Err(e) => {
-                warn!("Service refused notification: {e}");
+                debug!(error = %e, "status notification refused by service");
             }
         }
     }
@@ -190,7 +191,7 @@ impl ProxyHandler for Handler {
         let msg = match msg {
             app_to_bpa::Msg::Send(msg) => self.app.send(msg).await,
             _ => {
-                warn!("Ignoring unsolicited response: {msg:?}");
+                unexpected_msg!("unsolicited gRPC response ignored", msg);
                 return None;
             }
         };
@@ -212,6 +213,7 @@ impl ProxyHandler for Handler {
 pub struct Service {
     bpa: Arc<dyn hardy_bpa::bpa::BpaRegistration>,
     session_tasks: hardy_async::TaskPool,
+    streams: OpenStreams,
     channel_size: usize,
 }
 
@@ -224,13 +226,32 @@ impl application_server::Application for Service {
         request: tonic::Request<tonic::Streaming<AppToBpa>>,
     ) -> Result<tonic::Response<Self::RegisterStream>, tonic::Status> {
         let (channel_sender, rx) = tokio::sync::mpsc::channel(self.channel_size);
+        let span = info_span!(
+            "grpc_session",
+            grpc.addr = field::Empty,
+            service = field::Empty
+        );
+        if let Some(addr) = request.remote_addr() {
+            span.record("grpc.addr", field::display(addr));
+        }
         let channel_receiver = request.into_inner();
 
         // Spawn the registration handshake and proxy — we must return the
         // response stream immediately so the client can start sending messages.
         let bpa = self.bpa.clone();
+        let stream = self.streams.open("application");
+        let server = self.session_tasks.cancel_token().clone();
         hardy_async::spawn!(self.session_tasks, "application_session", async move {
-            run_application_session(channel_sender, channel_receiver, bpa).await;
+            run_application_session(
+                channel_sender,
+                channel_receiver,
+                bpa,
+                span.clone(),
+                stream,
+                server,
+            )
+            .instrument(span)
+            .await;
         });
 
         Ok(tonic::Response::new(
@@ -243,6 +264,9 @@ async fn run_application_session(
     mut channel_sender: tokio::sync::mpsc::Sender<Result<BpaToApp, tonic::Status>>,
     mut channel_receiver: tonic::Streaming<AppToBpa>,
     bpa: Arc<dyn hardy_bpa::bpa::BpaRegistration>,
+    span: Span,
+    stream: OpenStream,
+    server: CancellationToken,
 ) {
     let app = Arc::new(Application {
         sink: Mutex::new(None),
@@ -265,13 +289,17 @@ async fn run_application_session(
                 let endpoint_id = bpa
                     .register_application(service_id, app.clone())
                     .await
-                    .map(|endpoint_id| endpoint_id.to_string())
+                    .map(|endpoint_id| {
+                        span.record("service", field::display(&endpoint_id));
+                        stream.name(&endpoint_id);
+                        endpoint_id.to_string()
+                    })
                     .map_err(|e| tonic::Status::from_error(e.into()))?;
 
                 Ok(bpa_to_app::Msg::Register(RegisterResponse { endpoint_id }))
             }
             _ => {
-                warn!("Application sent incorrect message: {msg:?}");
+                unexpected_msg!("gRPC registration expected, other message received", msg);
                 Err(tonic::Status::internal(format!(
                     "Unexpected response: {msg:?}"
                 )))
@@ -281,24 +309,36 @@ async fn run_application_session(
     .await;
 
     if let Err(e) = result {
-        warn!("Application registration failed: {e}");
+        warn!(error = %StatusText(&e), "gRPC registration refused");
         return;
     }
 
     // Start the proxy for ongoing communication
     let handler = Box::new(Handler { app: app.clone() });
-    app.proxy
-        .call_once(|| RpcProxy::run(channel_sender, channel_receiver, handler, Side::Server));
+    app.proxy.call_once(|| {
+        RpcProxy::run(
+            channel_sender,
+            channel_receiver,
+            handler,
+            Side::Server,
+            span,
+        )
+    });
+    if let Some(proxy) = app.proxy.get() {
+        hold(proxy, &server).await;
+    }
 }
 
 /// Create a new Application gRPC service.
 pub fn new_application_service(
     bpa: &Arc<dyn hardy_bpa::bpa::BpaRegistration>,
     tasks: &hardy_async::TaskPool,
+    streams: &OpenStreams,
 ) -> application_server::ApplicationServer<Service> {
     application_server::ApplicationServer::new(Service {
         bpa: bpa.clone(),
         session_tasks: tasks.clone(),
+        streams: streams.clone(),
         channel_size: 16,
     })
     .max_encoding_message_size(crate::MAX_MESSAGE_SIZE)

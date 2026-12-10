@@ -25,7 +25,7 @@ impl Dispatcher {
                     return;
                 }
                 ReassemblyResult::Failed => {
-                    debug!("Fragment reassembly failed for bundle {}", bundle.id());
+                    debug!(bundle.id = %bundle.id(), "fragment reassembly failed");
                     return;
                 }
                 ReassemblyResult::Done {
@@ -55,7 +55,7 @@ impl Dispatcher {
             // A reassembled ADU has no live transfer to refuse (the one
             // reachable refusal is the size cap — the refusal site logs it).
             Received::Refused => {
-                warn!("Reassembled bundle refused, deleted");
+                warn!(storage.name = %storage_name, "reassembled bundle refused, deleted");
             }
         }
         self.store.delete_data(&storage_name).await;

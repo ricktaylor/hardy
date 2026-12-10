@@ -54,7 +54,7 @@ impl Dispatcher {
             )
             .await
         {
-            debug!("Bundle already claimed for delivery or swept, skipping offer");
+            debug!(bundle.id = %bundle.id(), "bundle already claimed for delivery or swept, offer skipped");
             return;
         }
 
@@ -142,7 +142,7 @@ impl Dispatcher {
                         // TODO: We are unable to decrypt the payload, what do we do?
                         // For now, park for the next registration (which may
                         // bring usable keys).
-                        debug!("Failed to decrypt payload: No valid keys");
+                        debug!(bundle.id = %bundle.id(), service = %service_eid, "payload not decrypted, no key, bundle waiting for the service");
                         return OfferOutcome::Parked(
                             bundle,
                             bundle::BundleStatus::WaitingForService {
@@ -153,7 +153,7 @@ impl Dispatcher {
                     }
                     Err(e) => {
                         // Other decryption error - skip delivery
-                        debug!("Received an invalid payload: {e}");
+                        debug!(bundle.id = %bundle.id(), error = %e, "payload unreadable");
 
                         // TODO: This is where we can wrap the damaged bundle in a "Junk Bundle Payload" and forward it to a 'lost+found' endpoint.  For now we just drop it.
 
@@ -180,7 +180,7 @@ impl Dispatcher {
         };
 
         if let Err(e) = delivery_result {
-            debug!("Service delivery deferred: {e}");
+            debug!(bundle.id = %bundle.id(), error = %e, "service delivery deferred");
             // Park under the registration EID for the next registration; the
             // park re-checks the routing snapshot, so a service that
             // (re-)registered while this delivery was in flight re-dispatches

@@ -154,8 +154,7 @@ impl TlsBuilder {
         let ca_certs = if self.insecure_skip_verify {
             if self.ca_certs.is_some() {
                 warn!(
-                    "insecure-skip-verify overrides ca-certs: the CA certificates are \
-                    IGNORED and any peer certificate is accepted"
+                    "insecure-skip-verify set, ca-certs ignored and any peer certificate accepted"
                 );
             }
             None
@@ -188,10 +187,7 @@ impl TlsBuilder {
                         .add(cert)
                         .map_err(|source| Error::AddTrustAnchor { path: file, source })?;
                 }
-                info!(
-                    "Successfully loaded CA certificate(s) from directory (total in store: {})",
-                    store.len()
-                );
+                info!(path = %dir.display(), tls.ca_certs = store.len(), "CA certificates loaded");
                 Some((dir, Arc::new(store)))
             }
             None => None,
@@ -276,7 +272,7 @@ impl TlsBuilder {
                 base.with_no_client_auth()
             };
             if self.insecure_skip_verify {
-                warn!("TLS client: accepting any peer certificate without validation (INSECURE)");
+                warn!("TLS peer certificate validation disabled, any peer certificate accepted");
                 let verifier = InsecureVerifier::new(client.crypto_provider().clone());
                 client
                     .dangerous()
@@ -310,7 +306,7 @@ impl TlsBuilder {
             });
         }
 
-        debug!("Loading CA certificates from directory: {}", dir.display());
+        debug!(path = %dir.display(), "CA certificates loading");
 
         let entries = fs::read_dir(dir).map_err(|source| Error::ReadCaCerts {
             path: dir.to_path_buf(),
@@ -337,10 +333,7 @@ impl TlsBuilder {
             {
                 Ok(parsed) => parsed,
                 Err(e) => {
-                    debug!(
-                        "Skipping file {} (not a valid certificate file: {e})",
-                        file_path.display()
-                    );
+                    debug!(path = %file_path.display(), error = %e, "file skipped, not a PEM certificate");
                     continue;
                 }
             };

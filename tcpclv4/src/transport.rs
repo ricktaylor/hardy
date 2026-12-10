@@ -1,11 +1,11 @@
-use core::{fmt::Debug, time::Duration};
+use core::{fmt::Display, time::Duration};
 
 use futures::{Sink, SinkExt, StreamExt};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
 #[cfg(feature = "instrument")]
 use tracing::instrument;
+use tracing::{debug, trace};
 
 use crate::{
     codec::{
@@ -23,7 +23,7 @@ pub async fn terminate<T>(
     cancel_token: &CancellationToken,
 ) where
     T: StreamExt<Item = Result<Message, codec::Error>> + SinkExt<Message> + Unpin,
-    <T as Sink<Message>>::Error: Debug,
+    <T as Sink<Message>>::Error: Display,
 {
     let msg = SessionTermMessage {
         reason_code,
@@ -36,14 +36,14 @@ pub async fn terminate<T>(
         .send(Message::SessionTerm(msg))
         .await
         .inspect_err(|e| {
-            debug!("Failed to send session terminate message: {e:?}");
+            debug!(error = %e, "SESS_TERM send failed");
         })
         .is_ok()
     {
         loop {
             match next_with_timeout(&mut transport, reply_timeout, cancel_token).await {
                 Err(e) => {
-                    debug!("Failed to read next message: {e:?}");
+                    debug!(error = %e, "SESS_TERM reply not received");
                     break;
                 }
                 Ok(Message::SessionTerm(mut msg)) => {
@@ -55,17 +55,18 @@ pub async fn terminate<T>(
                             .send(Message::SessionTerm(msg))
                             .await
                             .unwrap_or_else(|e| {
-                                debug!("Failed to send termination message to peer: {e:?}");
+                                debug!(error = %e, "SESS_TERM reply send failed");
                             });
                     } else if msg != expected_reply {
                         debug!(
-                            "Mismatched SESS_TERM message: {msg:?}, expected {expected_reply:?}",
+                            tcpcl.reason = ?msg.reason_code,
+                            "SESS_TERM reply does not match the SESS_TERM sent"
                         );
                     }
                     break;
                 }
                 Ok(msg) => {
-                    debug!("Unexpected message while waiting for SESS_TERM reply: {msg:?}");
+                    debug!(tcpcl.message = ?msg.message_type(), "message rejected, SESS_TERM reply expected");
 
                     if let Err(e) = transport
                         .send(Message::Reject(MessageRejectMessage {
@@ -74,7 +75,7 @@ pub async fn terminate<T>(
                         }))
                         .await
                     {
-                        debug!("Failed to send rejection message to peer: {e:?}");
+                        debug!(error = %e, "MSG_REJECT send failed");
                         break;
                     }
                 }
@@ -83,7 +84,7 @@ pub async fn terminate<T>(
     }
 
     transport.close().await.unwrap_or_else(|e| {
-        debug!("Failed to cleanly close transport: {e:?}");
+        trace!(error = %e, "transport close failed");
     })
 }
 

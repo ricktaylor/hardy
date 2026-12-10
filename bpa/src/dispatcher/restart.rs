@@ -1,17 +1,28 @@
 use super::{ingress::Received, *};
 
+/// What store recovery did with one item of stored bundle data.
+pub(crate) enum Restarted {
+    /// The bundle was kept and resumes processing.
+    Recovered,
+    /// The data was deleted: corrupt, a duplicate, or refused or disposed
+    /// of by the receive pipeline.
+    Deleted,
+    /// The data had gone before it could be read.
+    Missing,
+}
+
 impl Dispatcher {
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
     pub(crate) async fn restart_bundle(
         &self,
         storage_name: Arc<str>,
         file_time: time::OffsetDateTime,
-    ) {
+    ) -> Restarted {
         let Some(mut data) = self.store.load_data(&storage_name).await else {
             // Data has gone while we were restarting — the reaper hasn't started,
             // so this is data loss. Safe because metadata recovery will report it
             // if the bundle is in the metadata store.
-            return;
+            return Restarted::Missing;
         };
 
         // Validate the stored bundle data is not corrupt. We use the
@@ -29,10 +40,10 @@ impl Dispatcher {
                 // Can't extract a bundle ID, so we can't check or clean up
                 // metadata here. Any orphaned metadata referencing this
                 // storage_name will be caught by metadata_storage_recovery.
-                warn!("Corrupt bundle data found: {storage_name}, {e}");
+                warn!(storage.name = %storage_name, error = %e, "corrupt bundle data deleted");
                 self.store.delete_data(&storage_name).await;
                 metrics::counter!("bpa.restart.junk").increment(1);
-                return;
+                return Restarted::Deleted;
             }
         };
 
@@ -40,17 +51,22 @@ impl Dispatcher {
         if let Some((metadata, status)) = self.store.confirm_exists(&bundle.primary.id).await {
             if metadata.storage_name.as_ref() != Some(&storage_name) {
                 // Metadata references a different copy — this one is a duplicate
-                if metadata.storage_name.is_none() {
-                    warn!("Duplicate copy of processed bundle data found: {storage_name}");
-                } else {
-                    warn!(
-                        "Duplicate bundle data found: {storage_name} != {:?}",
-                        metadata.storage_name.as_ref()
-                    );
+                match &metadata.storage_name {
+                    None => warn!(
+                        bundle.id = %bundle.primary.id,
+                        storage.name = %storage_name,
+                        "duplicate data of a processed bundle deleted"
+                    ),
+                    Some(kept) => warn!(
+                        bundle.id = %bundle.primary.id,
+                        storage.name = %storage_name,
+                        storage.kept = %kept,
+                        "duplicate bundle data deleted"
+                    ),
                 }
                 self.store.delete_data(&storage_name).await;
                 metrics::counter!("bpa.restart.duplicate").increment(1);
-                return;
+                return Restarted::Deleted;
             }
 
             // Resume processing based on the checkpoint status, pairing the
@@ -95,7 +111,7 @@ impl Dispatcher {
                     let mut bundle = bundle;
                     metrics::gauge!("bpa.bundle.status", "state" => crate::otel_metrics::status_label(&bundle.status)).increment(1.0);
                     if !self.store.swap_status(&mut bundle, &parked).await {
-                        debug!("Recovered checkpoint moved on, leaving it be");
+                        debug!(bundle.id = %bundle.id(), "recovered checkpoint moved on, left as it is");
                     }
                 }
                 // Handled by their own recovery mechanisms — poll_waiting,
@@ -123,17 +139,23 @@ impl Dispatcher {
             // re-admits it on the next restart, where it loses as a
             // duplicate.
             let metadata = bundle::BundleMetadata::new(file_time, bundle::Origin::Recovered);
-            match self.process_received_bundle(&mut data, metadata).await {
-                Received::Dispatched | Received::Disposed => {}
+            let id = bundle.primary.id.clone();
+            let restarted = match self.process_received_bundle(&mut data, metadata).await {
+                Received::Dispatched => Restarted::Recovered,
+                Received::Disposed => Restarted::Deleted,
                 // A stored orphan has no live transfer to refuse (reachable
                 // only when the size cap tightened across the restart).
                 Received::Refused => {
-                    warn!("Restart orphan refused, deleted");
+                    warn!(bundle.id = %id, storage.name = %storage_name, "orphan bundle data refused, deleted");
+                    Restarted::Deleted
                 }
-            }
+            };
             self.store.delete_data(&storage_name).await;
             metrics::counter!("bpa.restart.orphan").increment(1);
+            return restarted;
         }
+
+        Restarted::Recovered
     }
 }
 

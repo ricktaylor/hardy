@@ -9,6 +9,7 @@ pub use crate::stream::Segment;
 pub(crate) mod peers;
 pub(crate) mod registry;
 
+mod churn;
 mod egress_queue;
 
 /// A specialized `Result` type for CLA operations.

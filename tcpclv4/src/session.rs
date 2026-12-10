@@ -18,9 +18,9 @@ use tokio_util::{
     sync::CancellationToken,
 };
 use trace_err::*;
+use tracing::{Instrument, debug, error, field::display, trace, warn};
 #[cfg(feature = "instrument")]
-use tracing::{Instrument, Span, instrument};
-use tracing::{debug, error, warn};
+use tracing::{Span, instrument};
 
 use crate::{
     codec::{
@@ -61,6 +61,9 @@ pub enum Error {
     /// The peer's contact header is not TCPCLv4.
     #[error("the peer is not a TCPCLv4 speaker")]
     InvalidProtocol,
+    /// The TLS handshake the contact headers agreed on failed.
+    #[error("TLS handshake failed: {0}")]
+    TlsHandshake(io::Error),
 
     /// The peer sent SESS_TERM.
     ///
@@ -111,6 +114,7 @@ impl Error {
             Error::PeerTimeout => "peer_timeout".to_string(),
             Error::ShuttingDown => "shutting_down".to_string(),
             Error::InvalidProtocol => "invalid_protocol".to_string(),
+            Error::TlsHandshake(_) => "tls_handshake".to_string(),
         }
     }
 }
@@ -196,7 +200,10 @@ async fn run_ingest(
                     Ok(Acceptance::Refused) => {
                         // The final ack is withheld, so the peer keeps the
                         // bundle.
-                        debug!("BPA refused bundle acceptance, refusing transfer");
+                        debug!(
+                            transfer.id = ack.transfer_id,
+                            "transfer refused, BPA did not accept the bundle"
+                        );
                         metrics::counter!("tcpclv4.transfers.dispatch_refused").increment(1);
                         if !writer
                             .feed(Message::TransferRefuse(TransferRefuseMessage {
@@ -205,14 +212,20 @@ async fn run_ingest(
                             }))
                             .await
                         {
-                            debug!("Writer closed, stopping ingest");
+                            trace!("writer closed, ingest stopping");
                             cancel_token.cancel();
                             return;
                         }
                         continue;
                     }
                     Err(e) => {
-                        warn!("CLA dispatch failed: {e:?}");
+                        warn!(
+                            peer.addr = peer_addr.as_ref().map(display),
+                            peer.node = peer_node.as_ref().map(display),
+                            transfer.id = ack.transfer_id,
+                            error = %e,
+                            "bundle dispatch to the BPA failed"
+                        );
                         cancel_token.cancel();
                         return;
                     }
@@ -221,7 +234,7 @@ async fn run_ingest(
         };
 
         if !writer.feed(Message::TransferAck(ack)).await {
-            debug!("Writer closed, stopping ingest");
+            trace!("writer closed, ingest stopping");
             cancel_token.cancel();
             return;
         }
@@ -267,6 +280,9 @@ where
     sink: Arc<dyn Sink>,
     peer_node: Option<NodeId>,
     peer_addr: Option<ClaAddress>,
+    // Whether this node dialled the session; only the dialler logs a loss
+    // at warn.
+    dialled: bool,
     keepalive_interval: Option<Duration>,
     segment_mtu: usize,
     transfer_mru: usize,
@@ -295,6 +311,7 @@ where
         sink: Arc<dyn Sink>,
         peer_node: Option<NodeId>,
         peer_addr: Option<ClaAddress>,
+        dialled: bool,
         keepalive_interval: Option<Duration>,
         segment_mtu: usize,
         transfer_mru: usize,
@@ -312,6 +329,7 @@ where
                 sink,
                 peer_node,
                 peer_addr,
+                dialled,
                 keepalive_interval,
                 segment_mtu,
                 transfer_mru,
@@ -362,7 +380,10 @@ where
                 // dispatch a cross-transfer amalgam; its remaining segments are
                 // swallowed.
                 self.refusing = (!msg.message_flags.end).then_some(msg.transfer_id);
-                debug!("Out of order segment received");
+                debug!(
+                    transfer.id = msg.transfer_id,
+                    "segment rejected, previous transfer not finished"
+                );
                 return self.unexpected_msg(MessageType::XFER_SEGMENT).await;
             }
             self.ingress_bundle = Some(BytesMut::with_capacity(msg.data.len()));
@@ -374,7 +395,10 @@ where
         }
 
         let Some(bundle) = &mut self.ingress_bundle else {
-            debug!("Unexpected segment received");
+            debug!(
+                transfer.id = msg.transfer_id,
+                "segment rejected, no transfer started"
+            );
             return self.unexpected_msg(MessageType::XFER_SEGMENT).await;
         };
 
@@ -383,7 +407,11 @@ where
             self.ingress_bundle = None;
             self.refusing = (!msg.message_flags.end).then_some(msg.transfer_id);
 
-            debug!("Segment received beyond the negotiated MRU");
+            debug!(
+                transfer.id = msg.transfer_id,
+                tcpcl.transfer_mru = self.transfer_mru,
+                "transfer refused, larger than the transfer MRU"
+            );
             self.writer
                 .send(Message::TransferRefuse(TransferRefuseMessage {
                     transfer_id: msg.transfer_id,
@@ -430,7 +458,7 @@ where
         };
 
         self.ingest_tx.send(item).await.map_err(|_| {
-            debug!("Ingest task has stopped");
+            trace!("ingest task stopped");
             Error::IngestStopped
         })
     }
@@ -439,7 +467,7 @@ where
     async fn on_peer_msg_while_sending(&mut self, msg: Message) -> Result<SendState, Error> {
         match msg {
             Message::SessionTerm(msg) => {
-                debug!("Peer has started to end the session: {msg:?}");
+                debug!(tcpcl.reason = ?msg.reason_code, "SESS_TERM received");
                 Err(Error::PeerTerminated(msg))
             }
             Message::TransferSegment(msg) => {
@@ -450,8 +478,9 @@ where
                 if let Some(ack) = self.acks.pop_front() {
                     if ack.transfer_id != msg.transfer_id {
                         debug!(
-                            "Mismatched transfer id in TransferAck message: expected {:?} got {:?}",
-                            ack.transfer_id, msg.transfer_id
+                            transfer.id = msg.transfer_id,
+                            transfer.expected = ack.transfer_id,
+                            "XFER_ACK rejected, transfer ID mismatch"
                         );
                     } else if (ack.flags.start, ack.flags.end)
                         != (msg.message_flags.start, msg.message_flags.end)
@@ -460,19 +489,24 @@ where
                         // the segment, and a receiver ignores the bits it
                         // cannot decode, so only START and END are matched.
                         debug!(
-                            "Mismatched flags in TransferAck message: expected {:?} got {:?}",
-                            ack.flags, msg.message_flags
+                            transfer.id = msg.transfer_id,
+                            "XFER_ACK rejected, START or END flag mismatch"
                         );
                     } else if ack.acknowledged_length as u64 != msg.acknowledged_length {
                         debug!(
-                            "Mismatched acknowledged_length in TransferAck message: expected {} got {}",
-                            ack.acknowledged_length, msg.acknowledged_length
+                            transfer.id = msg.transfer_id,
+                            transfer.acknowledged = msg.acknowledged_length,
+                            transfer.expected = ack.acknowledged_length,
+                            "XFER_ACK rejected, acknowledged length mismatch"
                         );
                     } else {
                         return Ok(SendState::Continue);
                     }
                 } else {
-                    debug!("Received TransferAck with no outstanding transfers");
+                    debug!(
+                        transfer.id = msg.transfer_id,
+                        "XFER_ACK rejected, no transfer outstanding"
+                    );
                 }
 
                 self.reject_msg(
@@ -504,11 +538,15 @@ where
                         return Ok(SendState::Refused(msg.reason_code));
                     }
                     debug!(
-                        "Mismatched transfer id in TransferRefuse message: expected {:?} got {:?}",
-                        ack.transfer_id, msg.transfer_id
+                        transfer.id = msg.transfer_id,
+                        transfer.expected = ack.transfer_id,
+                        "XFER_REFUSE rejected, transfer ID mismatch"
                     );
                 } else {
-                    debug!("Received TransferRefuse with no outstanding transfers");
+                    debug!(
+                        transfer.id = msg.transfer_id,
+                        "XFER_REFUSE rejected, no transfer outstanding"
+                    );
                 }
 
                 self.reject_msg(
@@ -630,7 +668,7 @@ where
                 )
                 .await?
             {
-                debug!("Peer refused the transfer: {refused:?}");
+                debug!(transfer.id = transfer_id, tcpcl.reason = ?refused, "transfer refused by peer");
                 return Ok(Some(refused));
             }
 
@@ -651,7 +689,7 @@ where
         .await
         .inspect(|r| {
             r.as_ref().inspect(|r| {
-                debug!("Peer refused the transfer: {r:?}");
+                debug!(transfer.id = transfer_id, tcpcl.reason = ?r, "transfer refused by peer");
             });
         })
     }
@@ -664,7 +702,7 @@ where
     ) -> Result<(), Error> {
         // RFC 9174 Section 5.2.1: a Transfer ID is allocated without rollover.
         if self.transfer_id == u64::MAX {
-            debug!("Out of Transfer Ids, closing session");
+            debug!("transfer IDs exhausted, closing session");
             return Err(Error::LocalShutdown(
                 SessionTermReasonCode::ResourceExhaustion,
             ));
@@ -802,6 +840,8 @@ where
             self.writer.clone(),
             self.cancel_token.clone(),
         );
+        // The session span, so the ingest task's events name the peer.
+        let ingest = ingest.in_current_span();
         #[cfg(feature = "instrument")]
         let ingest = {
             let span = tracing::trace_span!(parent: None, "session_ingest");
@@ -837,7 +877,7 @@ where
             if let Err(e) = match msg {
                 Ok(Message::TransferSegment(msg)) => self.on_transfer(msg).await,
                 Ok(Message::SessionTerm(msg)) => {
-                    debug!("Peer has started to end the session: {msg:?}");
+                    debug!(tcpcl.reason = ?msg.reason_code, "SESS_TERM received");
                     Err(Error::PeerTerminated(msg))
                 }
                 Ok(msg) => self.unexpected_msg(msg.message_type()).await,
@@ -855,35 +895,91 @@ where
 
         metrics::counter!("tcpclv4.session.terminated", "reason" => e.reason()).increment(1);
 
+        // RFC 9174 Section 6.1: a session ended by SESS_TERM, from either side,
+        // is closed; one that ends without it is lost, and bundles for the
+        // peer wait for its next session.
+        let (addr, node) = (self.peer_addr.clone(), self.peer_node.clone());
+        let peer_addr = addr.as_ref().map(display);
+        let peer_node = node.as_ref().map(display);
         match e {
             Error::PeerTerminated(session_term_message) => {
+                debug!(
+                    peer.addr = peer_addr,
+                    peer.node = peer_node,
+                    tcpcl.reason = ?session_term_message.reason_code,
+                    "session closed by peer"
+                );
                 self.on_terminate(session_term_message).await;
             }
+            Error::LocalShutdown(SessionTermReasonCode::IdleTimeout) => {
+                warn!(
+                    peer.addr = peer_addr,
+                    peer.node = peer_node,
+                    tcpcl.reason = ?SessionTermReasonCode::IdleTimeout,
+                    "session lost, no message within the keepalive interval"
+                );
+                self.shutdown(SessionTermReasonCode::IdleTimeout).await;
+            }
             Error::LocalShutdown(session_term_reason_code) => {
+                debug!(
+                    peer.addr = peer_addr,
+                    peer.node = peer_node,
+                    tcpcl.reason = ?session_term_reason_code,
+                    "session closed"
+                );
                 self.shutdown(session_term_reason_code).await;
             }
-            Error::WriterClosed => {
-                debug!("Writer closed, ending session");
-            }
             Error::IngestStopped => {
+                debug!(
+                    peer.addr = peer_addr,
+                    peer.node = peer_node,
+                    tcpcl.reason = ?SessionTermReasonCode::ResourceExhaustion,
+                    error = %e,
+                    "session closed"
+                );
                 self.shutdown(SessionTermReasonCode::ResourceExhaustion)
                     .await;
             }
-            Error::Io(e) if e.kind() == ErrorKind::UnexpectedEof => {
-                debug!("Peer closed connection (UnexpectedEof), ending session");
-            }
-            Error::Io(e) => {
-                debug!("Session I/O failure: {e:?}, ending session");
-            }
-            Error::Codec(e) => {
-                debug!("Peer sent invalid data: {e:?}, shutting down session");
+            Error::Codec(ref codec_error) => {
+                debug!(
+                    peer.addr = peer_addr,
+                    peer.node = peer_node,
+                    tcpcl.reason = ?SessionTermReasonCode::Unknown,
+                    error = %codec_error,
+                    "session closed, peer sent an invalid message"
+                );
                 self.shutdown(SessionTermReasonCode::Unknown).await;
             }
-            Error::PeerHangup => {
-                debug!("Peer hung up, ending session");
+            // The BPA logs the peer's removal; a lost session this node
+            // dialled also says why, as a listener cannot tell a client that
+            // has finished from one that failed.
+            e @ (Error::WriterClosed | Error::Io(_) | Error::PeerHangup) if self.dialled => {
+                warn!(
+                    peer.addr = peer_addr,
+                    peer.node = peer_node,
+                    error = %e,
+                    "session lost"
+                );
             }
-            e @ (Error::PeerTimeout | Error::ShuttingDown | Error::InvalidProtocol) => {
-                debug!("Session failed: {e:?}, shutting down session");
+            e @ (Error::WriterClosed | Error::Io(_) | Error::PeerHangup) => {
+                debug!(
+                    peer.addr = peer_addr,
+                    peer.node = peer_node,
+                    error = %e,
+                    "session ended without SESS_TERM"
+                );
+            }
+            e @ (Error::PeerTimeout
+            | Error::ShuttingDown
+            | Error::InvalidProtocol
+            | Error::TlsHandshake(_)) => {
+                debug!(
+                    peer.addr = peer_addr,
+                    peer.node = peer_node,
+                    tcpcl.reason = ?SessionTermReasonCode::Unknown,
+                    error = %e,
+                    "session closed"
+                );
                 self.shutdown(SessionTermReasonCode::Unknown).await;
             }
         }
@@ -895,7 +991,7 @@ where
         } = self;
         drop(ingest_tx);
         if let Err(e) = ingest.await {
-            error!("Ingest task failed: {e}");
+            error!(error = %e, "ingest task failed");
         }
         writer.close().await;
     }
@@ -1005,6 +1101,7 @@ pub mod tests {
             MockSink::new(false, None),
             None,
             None,
+            false,
             None,
             segment_mtu,
             transfer_mru,

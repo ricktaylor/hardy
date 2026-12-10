@@ -1,5 +1,5 @@
 use hardy_bpv7::eid::Eid;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::*;
 
@@ -16,6 +16,7 @@ pub struct Peer {
     // This peer's controller: owns the queue assignment (`queue_for`), so
     // the hot forwarding path touches no shared policy state.
     controller: Arc<dyn policy::FlowController>,
+    cla_addr: ClaAddress,
 }
 
 impl Peer {
@@ -40,7 +41,7 @@ impl Peer {
                 cla.cla.clone(),
                 dispatcher,
                 peer,
-                cla_addr,
+                cla_addr.clone(),
                 cla.lane_count,
             ))
             .await;
@@ -58,7 +59,11 @@ impl Peer {
             ));
         }
 
-        Arc::new(Self { queues, controller })
+        Arc::new(Self {
+            queues,
+            controller,
+            cla_addr,
+        })
     }
 
     fn start_queue_poller(
@@ -109,7 +114,11 @@ impl Peer {
         // An out-of-range index is a policy bug: clamp to queue 0, which
         // always exists.
         let queue = self.queues.get(queue as usize).unwrap_or_else(|| {
-            warn!("Egress policy classified a bundle into out-of-range queue {queue}");
+            warn!(
+                peer.addr = %self.cla_addr,
+                queue,
+                "egress policy chose a queue that does not exist, queue 0 used"
+            );
             &self.queues[0]
         });
 
@@ -120,6 +129,12 @@ impl Peer {
         else {
             unreachable!("Egress queue with a non-ForwardPending target status")
         };
+        debug!(
+            bundle.id = %bundle.id(),
+            peer.addr = %self.cla_addr,
+            peer.node = %next_hop,
+            "bundle queued for forwarding"
+        );
         let status = bundle::BundleStatus::ForwardPending {
             peer: *peer,
             queue: *q,

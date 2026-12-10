@@ -1,4 +1,8 @@
-use core::{fmt::Debug, future::pending, time::Duration};
+use core::{
+    fmt::{Debug, Display},
+    future::pending,
+    time::Duration,
+};
 use std::ops::ControlFlow;
 
 use futures::{Sink, SinkExt as _};
@@ -10,7 +14,7 @@ use tokio::{
     time::{Instant, sleep},
 };
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, trace};
 
 use crate::codec::Message;
 
@@ -122,7 +126,7 @@ where
 impl<W> SessionWriter<W>
 where
     W: Sink<Message> + Unpin,
-    W::Error: Debug,
+    W::Error: Debug + Display,
 {
     pub fn new(
         writer: W,
@@ -149,7 +153,7 @@ where
             // never reaches the select below.
             if needs_flush {
                 if self.cancel_token.is_cancelled() {
-                    debug!("Writer cancelled");
+                    trace!("writer cancelled");
                     break;
                 }
                 match self.from_session.try_recv() {
@@ -167,13 +171,13 @@ where
                         let res = tokio::select! {
                             biased;
                             _ = cancel_token.cancelled() => {
-                                debug!("Writer cancelled");
+                                trace!("writer cancelled");
                                 break;
                             }
                             r = self.writer.flush() => r,
                         };
-                        if res.is_err() {
-                            debug!("Failed to flush, closing writer");
+                        if let Err(e) = res {
+                            debug!(error = %e, "session flush failed, writer closing");
                             break;
                         }
                         needs_flush = false;
@@ -190,13 +194,13 @@ where
                     let res = tokio::select! {
                         biased;
                         _ = cancel_token.cancelled() => {
-                            debug!("Writer cancelled");
+                            trace!("writer cancelled");
                             break;
                         }
                         r = self.writer.send(Message::Keepalive) => r,
                     };
-                    if res.is_err() {
-                        debug!("Failed to send keepalive, closing writer");
+                    if let Err(e) = res {
+                        debug!(error = %e, "KEEPALIVE send failed, writer closing");
                         break;
                     }
                     last_sent = Instant::now();
@@ -211,13 +215,13 @@ where
                 biased;
 
                 _ = self.cancel_token.cancelled() => {
-                    debug!("Writer cancelled");
+                    trace!("writer cancelled");
                     break;
                 }
 
                 cmd = self.from_session.recv() => {
                     let Some(cmd) = cmd else {
-                        debug!("Writer command channel closed");
+                        trace!("writer command channel closed");
                         break;
                     };
                     if self.handle_command(cmd, &mut last_sent, &mut needs_flush).await.is_break() {
@@ -236,13 +240,13 @@ where
                     let res = tokio::select! {
                         biased;
                         _ = cancel_token.cancelled() => {
-                            debug!("Writer cancelled");
+                            trace!("writer cancelled");
                             break;
                         }
                         r = self.writer.send(Message::Keepalive) => r,
                     };
-                    if res.is_err() {
-                        debug!("Failed to send keepalive, closing writer");
+                    if let Err(e) = res {
+                        debug!(error = %e, "KEEPALIVE send failed, writer closing");
                         break;
                     }
                     last_sent = Instant::now();
@@ -253,7 +257,7 @@ where
         // A failed close drops fed-but-unflushed messages; retransmission
         // covers them, and the log line helps whoever debugs the peer's retry.
         if self.writer.close().await.is_err() {
-            debug!("Failed to close writer transport; unflushed messages dropped");
+            debug!("transport close failed, unflushed messages dropped");
         }
     }
 
@@ -270,7 +274,7 @@ where
                 let r = tokio::select! {
                     biased;
                     _ = cancel_token.cancelled() => {
-                        debug!("Writer cancelled");
+                        trace!("writer cancelled");
                         // Dropping the result reports Closed to the caller.
                         drop(result);
                         return ControlFlow::Break(());
@@ -280,8 +284,8 @@ where
                 // After a failed write the sink is almost certainly dead, so
                 // close rather than feed a broken sink.
                 let flow = match &r {
-                    Err(_) => {
-                        debug!("Failed to send {msg_type:?}, closing writer");
+                    Err(e) => {
+                        debug!(tcpcl.message = ?msg_type, error = %e, "message send failed, writer closing");
                         ControlFlow::Break(())
                     }
                     Ok(()) => {
@@ -299,13 +303,13 @@ where
                 let r = tokio::select! {
                     biased;
                     _ = cancel_token.cancelled() => {
-                        debug!("Writer cancelled");
+                        trace!("writer cancelled");
                         return ControlFlow::Break(());
                     }
                     r = self.writer.feed(msg) => r,
                 };
-                if r.is_err() {
-                    debug!("Failed to feed {msg_type:?}, closing writer");
+                if let Err(e) = r {
+                    debug!(tcpcl.message = ?msg_type, error = %e, "message send failed, writer closing");
                     return ControlFlow::Break(());
                 }
                 *last_sent = Instant::now();
@@ -313,7 +317,7 @@ where
                 ControlFlow::Continue(())
             }
             WriteCommand::Close => {
-                debug!("Writer received close command");
+                trace!("writer close command received");
                 ControlFlow::Break(())
             }
         }
@@ -328,7 +332,7 @@ pub fn create_writer<W>(
 ) -> (WriterHandle<W::Error>, SessionWriter<W>)
 where
     W: Sink<Message> + Unpin,
-    W::Error: Debug,
+    W::Error: Debug + Display,
 {
     // 16 bounds the buffer at 16 × segment MTU per session (256 KiB at the
     // default MRU).

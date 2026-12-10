@@ -16,9 +16,9 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use trace_err::*;
+use tracing::{Instrument, debug, trace};
 #[cfg(feature = "instrument")]
-use tracing::{Instrument, Span, instrument};
-use tracing::{debug, warn};
+use tracing::{Span, instrument};
 
 use crate::{
     ContactTimeout, KeepaliveInterval,
@@ -101,7 +101,7 @@ impl ConnectionContext {
         // Small messages must not wait on Nagle's algorithm.
         stream
             .set_nodelay(true)
-            .inspect_err(|e| debug!("Failed to set TCP_NODELAY: {e}"))
+            .inspect_err(|e| debug!(error = %e, "TCP_NODELAY not set"))
             .ok();
 
         let local_addr = stream
@@ -117,31 +117,34 @@ impl ConnectionContext {
         {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
-                debug!(%local_addr, %remote_addr, "Read failed: {e}");
+                debug!(error = %e, "contact header read failed");
                 return;
             }
             Err(_) => {
-                debug!(%local_addr, %remote_addr, "Connection timed out");
+                debug!("contact header not received within the contact timeout");
                 return;
             }
         }
 
         if buffer[0..4] != *b"dtn!" {
-            debug!(%local_addr, %remote_addr, "Contact header isn't: 'dtn!'");
+            debug!("contact header refused, bad magic");
             return;
         }
 
-        debug!(%local_addr, %remote_addr, "Contact header received");
+        trace!("contact header received");
 
         // Sent before the version check, so a peer on another version still
         // sees this side's header.
         if let Err(e) = stream.write_all(&self.accepting_contact_header()).await {
-            debug!(%local_addr, %remote_addr, "Failed to send contact header: {e}");
+            debug!(error = %e, "contact header send failed");
             return;
         }
 
         if buffer[4] != 4 {
-            debug!(%local_addr, %remote_addr, "Unsupported protocol version {}", buffer[4]);
+            debug!(
+                tcpcl.version = buffer[4],
+                "contact header refused, unsupported version"
+            );
 
             return terminate(
                 MessageCodec::new_framed(stream, self.segment_mru.get()),
@@ -153,23 +156,23 @@ impl ConnectionContext {
         }
 
         if buffer[5] & 0xFE != 0 {
-            debug!(%local_addr, %remote_addr, "Reserved flags {:#x} set in contact header", buffer[5]);
+            debug!(tcpcl.flags = %format_args!("{:#x}", buffer[5]), "contact header has reserved flags set");
         }
 
         if buffer[5] & 1 != 0 {
             if let Some(tls_config) = self.tls.clone()
                 && tls_config.has_identity()
             {
-                debug!(%local_addr, %remote_addr, "TLS connection received");
+                trace!("TLS requested by peer");
                 return self
                     .tls_accept(stream, remote_addr, local_addr, tls_config)
                     .await;
             }
             // RFC 9174 Section 4.2: TLS needs both flags, and the accepting
             // header did not advertise it.
-            debug!(%local_addr, %remote_addr, "TLS requested by peer, but this listener cannot serve TLS (no identity configured)");
+            debug!("TLS requested by peer, not offered, no TLS identity configured");
         } else if self.tls.as_ref().is_some_and(|tls| tls.is_required()) {
-            warn!(%local_addr, %remote_addr, "Peer does not support TLS, but TLS is required by configuration");
+            debug!("contact header refused, TLS required and not requested by peer");
             return terminate(
                 MessageCodec::new_framed(stream, self.segment_mru.get()),
                 SessionTermReasonCode::ContactFailure,
@@ -179,7 +182,7 @@ impl ConnectionContext {
             .await;
         }
 
-        debug!(%local_addr, %remote_addr, "New TCP (NO-TLS) connection accepted");
+        debug!("contact header accepted without TLS");
         let segment_mru = self.segment_mru.get();
         self.new_passive(
             local_addr,
@@ -213,12 +216,12 @@ impl ConnectionContext {
             .await
             {
                 Err(e) => {
-                    debug!(%local_addr, %remote_addr, "Failed to receive SESS_INIT message: {e:?}");
+                    debug!(error = %e, "SESS_INIT not received");
                     return;
                 }
                 Ok(Message::SessionInit(init)) => break init,
                 Ok(msg) => {
-                    debug!(%local_addr, %remote_addr, "Unexpected message while waiting for SESS_INIT: {msg:?}");
+                    debug!(tcpcl.message = ?msg.message_type(), "message rejected, SESS_INIT expected");
 
                     if let Err(e) = transport
                         .send(Message::Reject(MessageRejectMessage {
@@ -227,7 +230,7 @@ impl ConnectionContext {
                         }))
                         .await
                     {
-                        debug!(%local_addr, %remote_addr, "Failed to send message: {e:?}");
+                        debug!(error = %e, "MSG_REJECT send failed");
                         return;
                     }
                 }
@@ -258,7 +261,7 @@ impl ConnectionContext {
             }))
             .await
         {
-            debug!(%local_addr, %remote_addr, "Failed to send SESS_INIT message: {e:?}");
+            debug!(error = %e, "SESS_INIT send failed");
             return;
         }
 
@@ -273,6 +276,11 @@ impl ConnectionContext {
             if i.item_flags.critical {
                 // No extension is supported, so a critical one ends the
                 // session.
+                debug!(
+                    peer.node = peer_init.node_id.as_ref().map(display),
+                    tcpcl.extension = i.item_type,
+                    "SESS_INIT refused, unsupported critical extension"
+                );
                 return terminate(
                     transport,
                     SessionTermReasonCode::ContactFailure,
@@ -282,6 +290,14 @@ impl ConnectionContext {
                 .await;
             }
         }
+
+        debug!(
+            peer.node = peer_init.node_id.as_ref().map(display),
+            tcpcl.keepalive = keepalive_interval,
+            tcpcl.segment_mru = peer_init.segment_mru,
+            tcpcl.transfer_mru = peer_init.transfer_mru,
+            "SESS_INIT received"
+        );
 
         let (tx, rx) = channel(1);
         let peer_node = peer_init.node_id.clone();
@@ -300,7 +316,8 @@ impl ConnectionContext {
         // `WriteCommand::Close` and the token.
         let task = async move {
             writer_task.run().await;
-        };
+        }
+        .in_current_span();
         #[cfg(feature = "instrument")]
         let task = {
             let span = tracing::trace_span!(parent: None, "passive_session_writer");
@@ -315,11 +332,19 @@ impl ConnectionContext {
             self.sink.clone(),
             peer_node,
             peer_addr,
+            false,
             keepalive_duration,
             negotiate_segment_mtu(segment_mtu, peer_init.segment_mru),
             usize::try_from(self.transfer_mru.get()).unwrap_or(usize::MAX),
             rx,
             cancel_token,
+        );
+
+        debug!(
+            peer.addr = %ClaAddress::Tcp(remote_addr),
+            peer.node = peer_init.node_id.as_ref().map(display),
+            local.addr = %local_addr,
+            "session established"
         );
 
         self.registry
@@ -335,8 +360,6 @@ impl ConnectionContext {
         metrics::counter!("tcpclv4.session.established").increment(1);
 
         session.run(ingest_rx).await;
-
-        debug!(%local_addr, %remote_addr, "Session closed");
 
         self.registry
             .unregister_session(&local_addr, &remote_addr)
@@ -361,7 +384,7 @@ impl ConnectionContext {
                 // A verified peer holds a certificate from a trusted CA, not one
                 // bound to its Node ID (RFC 9174 Section 4.4.4.3): see Peer
                 // identity in the design document.
-                debug!(%local_addr, %remote_addr, "TLS session key negotiation completed");
+                debug!("TLS handshake completed");
                 let segment_mru = self.segment_mru.get();
                 self.new_passive(
                     local_addr,
@@ -372,7 +395,7 @@ impl ConnectionContext {
                 .await;
             }
             Err(e) => {
-                debug!(%local_addr, %remote_addr, "TLS session key negotiation failed: {e}");
+                debug!(error = %e, "TLS handshake failed");
             }
         }
     }

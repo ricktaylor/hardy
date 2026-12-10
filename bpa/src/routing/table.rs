@@ -193,7 +193,7 @@ impl RouteTable {
         reflect: bool,
         trail: &mut Trail<'a>,
     ) -> Option<LookupResult<'a>> {
-        trace!("Looking for route for {to}");
+        trace!(eid = %to, "route lookup");
 
         let mut peers: PeerVec<'a> = SmallVec::new();
         for entries in self.routes.values() {
@@ -202,18 +202,18 @@ impl RouteTable {
                     for entry in actions {
                         match &entry.action {
                             Action::Route(RouteAction::Drop(reason)) => {
-                                trace!("Drop {reason:?}");
+                                trace!(route = %pattern, reason = ?reason, "drop route matched");
                                 return Some(LookupResult::Drop(*reason));
                             }
                             Action::Route(RouteAction::Reflect) => {
                                 if reflect {
-                                    trace!("Reflect");
+                                    trace!(route = %pattern, "reflect route matched");
                                     return Some(LookupResult::Reflect);
                                 }
                             }
                             Action::Route(RouteAction::Via(via)) => {
                                 if trail.contains(&to) {
-                                    trace!("Skipping recursive route for {to}");
+                                    trace!(route = %pattern, eid = %to, "recursive route skipped");
                                     continue;
                                 }
                                 trail.push(to);
@@ -238,11 +238,11 @@ impl RouteTable {
                                 }
                             }
                             Action::Internal(InternalAction::AdminEndpoint) => {
-                                trace!("Deliver to Admin Endpoint");
+                                trace!(route = %pattern, "administrative endpoint route matched");
                                 return Some(LookupResult::AdminEndpoint);
                             }
                             Action::Internal(InternalAction::Local(service)) => {
-                                trace!("Deliver to Service {}", service.service_id);
+                                trace!(route = %pattern, service = %service.service_id, "local service route matched");
                                 return Some(LookupResult::Deliver(service.clone()));
                             }
                             Action::Internal(InternalAction::Forward(peer)) => {

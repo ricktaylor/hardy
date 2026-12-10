@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use trace_err::*;
 #[cfg(feature = "instrument")]
 use tracing::instrument;
-use tracing::{debug, error, info, warn};
+use tracing::{Instrument as _, debug, debug_span, info, trace, warn};
 
 use crate::{
     ContactTimeout, Error, KeepaliveInterval,
@@ -157,10 +157,7 @@ impl Tcpclv4 {
     ///
     /// Dropping the returned future abandons the dial. A session it had already negotiated stays up, registered like any other, and [`sessions_closed`](Self::sessions_closed) waits for it.
     pub async fn connect(&self, remote_addr: &SocketAddr) -> cla::Result<()> {
-        let context = self.connection_context().ok_or_else(|| {
-            error!("connect called before on_register!");
-            cla::Error::Disconnected
-        })?;
+        let context = self.connection_context().ok_or(cla::Error::Disconnected)?;
         if self.session_cancel_token.is_cancelled() {
             return Err(cla::Error::Disconnected);
         }
@@ -271,8 +268,9 @@ impl Cla for Tcpclv4 {
             max_bundle_size.map_or(self.transfer_mru, |cap| self.transfer_mru.min(cap));
         if transfer_mru < self.transfer_mru {
             info!(
-                "Transfer MRU clamped from {} to the BPA's max bundle size {transfer_mru}",
-                self.transfer_mru
+                tcpcl.transfer_mru.configured = self.transfer_mru,
+                tcpcl.transfer_mru = transfer_mru,
+                "transfer MRU lowered to the BPA's maximum bundle size"
             );
         }
 
@@ -293,7 +291,7 @@ impl Cla for Tcpclv4 {
             }
         });
         if !first_registration {
-            warn!("Registration refused: {}", Error::AlreadyRegistered);
+            warn!(error = %Error::AlreadyRegistered, "CLA registration refused");
             return;
         }
 
@@ -326,10 +324,7 @@ impl Cla for Tcpclv4 {
         total_len: u64,
         stream: &mut dyn Receiver<cla::Segment>,
     ) -> cla::Result<ForwardBundleResult> {
-        let context = self.connection_context().ok_or_else(|| {
-            error!("forward called before on_register!");
-            cla::Error::Disconnected
-        })?;
+        let context = self.connection_context().ok_or(cla::Error::Disconnected)?;
 
         let ClaAddress::Tcp(remote_addr) = cla_addr else {
             return Ok(ForwardBundleResult::NoNeighbour);
@@ -337,7 +332,7 @@ impl Cla for Tcpclv4 {
 
         let bundle = buffer_stream(stream, total_len).await?;
 
-        debug!("Forwarding bundle to TCPCLv4 peer at {remote_addr}");
+        debug!(bundle.id = %bundle_id, peer.addr = %cla_addr, "bundle accepted for transfer");
 
         // Take ownership of the transfer and resolve it out-of-band: the
         // session-side transmit-and-acknowledge cycle costs at least one
@@ -353,16 +348,24 @@ impl Cla for Tcpclv4 {
             .trace_expect("Transfer permit semaphore closed");
 
         let tasks = self.tasks.clone();
+        let span = debug_span!("transfer", bundle.id = %bundle_id, peer.addr = %cla_addr);
         let bundle_id = bundle_id.clone();
         let remote_addr = *remote_addr;
-        self.tasks.spawn(async move {
-            let _permit = permit;
+        self.tasks.spawn(
+            async move {
+                let _permit = permit;
 
-            let outcome = transmit(tasks, &context, remote_addr, bundle).await;
-            if let Err(e) = context.sink.transfer_outcome(&bundle_id, outcome).await {
-                debug!("Failed to report transfer outcome: {e}");
+                let outcome = transmit(tasks, &context, remote_addr, bundle).await;
+                match outcome {
+                    TransferOutcome::Completed => debug!("transfer completed"),
+                    TransferOutcome::Failed => debug!("transfer failed"),
+                }
+                if let Err(e) = context.sink.transfer_outcome(&bundle_id, outcome).await {
+                    debug!(error = %e, "transfer outcome not reported to the BPA");
+                }
             }
-        });
+            .instrument(span),
+        );
 
         Ok(ForwardBundleResult::Accepted)
     }
@@ -386,12 +389,9 @@ async fn transmit(
             .forward(&remote_addr, bundle, OnBusy::Dial)
             .await
         {
-            Ok(r) => {
-                debug!("Bundle forwarded successfully using existing connection");
-                return r;
-            }
+            Ok(r) => return r,
             Err(bundle) => {
-                debug!("No free connections, will attempt to create new one");
+                trace!("no idle session, dialling");
                 bundle
             }
         };
@@ -434,7 +434,7 @@ async fn transmit(
                 // timeout) are the norm for firewalled peers with
                 // asymmetric reachability that hold a session open without
                 // being able to accept another.
-                debug!("Dial to {remote_addr} failed: {e:?}; falling back to a busy session");
+                debug!(error = %e, "dial failed, transfer queued on a busy session");
                 return context
                     .registry
                     .forward(&remote_addr, bundle, OnBusy::Queue)

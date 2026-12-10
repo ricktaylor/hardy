@@ -51,10 +51,10 @@ async fn wait_for_signal(cancel_token: &crate::CancellationToken) {
                     .expect("Failed to register signal handlers");
             tokio::select! {
                 _ = term_handler.recv() => {
-                    info!("Received terminate signal, stopping...");
+                    info!(signal = %"SIGTERM", "signal received, stopping");
                 }
                 _ = tokio::signal::ctrl_c() => {
-                    info!("Received CTRL+C, stopping...");
+                    info!(signal = %"SIGINT", "signal received, stopping");
                 }
                 _ = cancel_token.cancelled() => {}
             }
@@ -63,7 +63,7 @@ async fn wait_for_signal(cancel_token: &crate::CancellationToken) {
             tokio::select! {
                 result = tokio::signal::ctrl_c() => {
                     result.expect("Failed to listen for CTRL+C");
-                    info!("Received CTRL+C, stopping...");
+                    info!(signal = %"SIGINT", "signal received, stopping");
                 }
                 _ = cancel_token.cancelled() => {}
             }

@@ -14,8 +14,8 @@ impl Dispatcher {
             bundle::BundleStatus::Dispatching | bundle::BundleStatus::DispatchPending
         ));
 
-        if self.dispatch_tx.send(bundle).await.is_err() {
-            debug!("Dispatch queue closed, bundle dropped");
+        if let Err(storage::channel::SendError(bundle)) = self.dispatch_tx.send(bundle).await {
+            debug!(bundle.id = %bundle.id(), "dispatch queue closed, bundle not queued");
         }
     }
 
@@ -39,7 +39,7 @@ impl Dispatcher {
                     .swap_status(&mut bundle, &bundle::BundleStatus::Dispatching)
                     .await
                 {
-                    debug!("Bundle already claimed for processing, dropping duplicate copy");
+                    debug!(bundle.id = %bundle.id(), "bundle already claimed for processing, duplicate copy dropped");
                     return;
                 }
 
@@ -50,7 +50,7 @@ impl Dispatcher {
             .await;
         }
 
-        debug!("Dispatch queue consumer exiting");
+        trace!("dispatch queue consumer exited");
     }
 
     /// Routing decision hub: determines bundle disposition based on RIB lookup.
@@ -110,7 +110,7 @@ impl Dispatcher {
         mut decision: routing::Decision,
     ) {
         if self.rib.table_changed_since(&decision.seen) {
-            debug!("Routing changed during the drain, deciding again");
+            debug!(bundle.id = %bundle.id(), "routing changed during the drain, route looked up again");
             decision = self.rib.decide(&bundle);
         }
 
@@ -153,10 +153,10 @@ impl Dispatcher {
         match action {
             Some(routing::DispatchAction::Drop(reason)) => {
                 if let Some(reason) = reason {
-                    debug!("Routing lookup indicates bundle should be dropped: {reason:?}");
                     self.drop_bundle(bundle, reason).await
                 } else {
-                    debug!("Routing lookup indicates bundle should be dropped without reason");
+                    debug!(bundle.id = %bundle.id(), "bundle deleted by a drop route, no reason reported");
+                    metrics::counter!("bpa.bundle.dropped", "reason" => crate::otel_metrics::reason_label(&ReasonCode::NoAdditionalInformation)).increment(1);
                     self.delete_bundle(bundle).await
                 }
             }
@@ -176,7 +176,7 @@ impl Dispatcher {
                         // the canonical registration EID stored at
                         // construction — the exact key the re-registration
                         // poll matches.
-                        debug!("Service delivery queue closed, parking bundle");
+                        debug!(bundle.id = %bundle.id(), service = %service.eid(), "service delivery queue closed, bundle waiting for the service");
                         self.park_bundle(
                             bundle,
                             bundle::BundleStatus::WaitingForService {
@@ -189,13 +189,12 @@ impl Dispatcher {
                 }
             }
             Some(routing::DispatchAction::Forward { peer, next_hop }) => {
-                debug!("Queuing bundle for forwarding to CLA peer {peer}");
                 if let Err(bundle) = cla_registry.forward(peer, next_hop, bundle).await {
                     // The peer vanished between the RIB lookup and the
                     // forward: return the bundle to Waiting so the next route
                     // event re-dispatches it, rather than leaving it stranded
                     // in Dispatching/ForwardPending until lifetime expiry.
-                    debug!("CLA forward failed, returning bundle to Waiting");
+                    debug!(bundle.id = %bundle.id(), "peer gone before the forward, bundle waiting for a route");
                     self.park_bundle(bundle, bundle::BundleStatus::Waiting, &seen)
                         .await
                 }
@@ -206,7 +205,6 @@ impl Dispatcher {
                 // destination) waits for its service to register; anything
                 // else waits for a route, including a table other than the
                 // default, which no registration can satisfy.
-                debug!("Storing bundle until a forwarding opportunity arises");
 
                 let key = bundle.metadata.routing_key();
                 let service = match key.unknown_table() {
@@ -219,6 +217,11 @@ impl Dispatcher {
                     Some(service) => bundle::BundleStatus::WaitingForService { service },
                     None => bundle::BundleStatus::Waiting,
                 };
+                debug!(
+                    bundle.id = %bundle.id(),
+                    bundle.destination = %bundle.primary().destination,
+                    "bundle stored, no route"
+                );
                 self.park_bundle(bundle, parked, &seen).await
             }
         }

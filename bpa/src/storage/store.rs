@@ -215,8 +215,9 @@ impl Store {
 
         if m.id() != bundle_id {
             error!(
-                "Metadata store failed to return correct bundle: {} != {bundle_id}",
-                m.id()
+                bundle.id = %bundle_id,
+                returned = %m.id(),
+                "metadata storage returned a different bundle"
             );
             None
         } else {

@@ -9,7 +9,7 @@ use std::{
 
 use hardy_bpa::{
     Bytes,
-    cla::{ClaAddress, Sink, TransferOutcome},
+    cla::{self, ClaAddress, Sink, TransferOutcome},
 };
 use hardy_bpv7::eid::NodeId;
 use rand::seq::IteratorRandom as _;
@@ -22,7 +22,7 @@ use tokio::{
 use trace_err::*;
 #[cfg(feature = "instrument")]
 use tracing::instrument;
-use tracing::{debug, info, warn};
+use tracing::{debug, trace, warn};
 
 pub mod connect;
 pub mod context;
@@ -116,8 +116,10 @@ impl ConnectionPool {
             (None, node_id) => inner.node = node_id,
             (Some(node), Some(node_id)) if *node != node_id => {
                 warn!(
-                    "A session at {} names {node_id}, but its pool's adjacency names {node}",
-                    self.remote_addr
+                    peer.addr = %self.remote_addr,
+                    peer.node = %node_id,
+                    pool.node = %node,
+                    "session names another node than its address's adjacency, adjacency kept"
                 );
             }
             _ => {}
@@ -145,16 +147,15 @@ impl ConnectionPool {
         {
             Ok(true) => true,
             Ok(false) => {
-                warn!(
-                    "The BPA refused the adjacency for {node} at {}",
-                    self.remote_addr
-                );
+                warn!(peer.addr = %self.remote_addr, peer.node = %node, "adjacency refused by the BPA");
                 false
             }
             Err(e) => {
                 warn!(
-                    "Failed to add the adjacency for {node} at {}: {e}",
-                    self.remote_addr
+                    peer.addr = %self.remote_addr,
+                    peer.node = %node,
+                    error = %e,
+                    "adjacency not added"
                 );
                 false
             }
@@ -178,15 +179,27 @@ impl ConnectionPool {
             Ok(true) => true,
             Ok(false) => {
                 debug!(
-                    "The BPA held no adjacency for {node} at {} to withdraw",
-                    self.remote_addr
+                    peer.addr = %self.remote_addr,
+                    peer.node = %node,
+                    "adjacency withdrawal found none held"
                 );
                 true
             }
+            // The BPA has unregistered the CLA, which drops its adjacencies.
+            Err(cla::Error::Disconnected) => {
+                debug!(
+                    peer.addr = %self.remote_addr,
+                    peer.node = %node,
+                    "adjacency not withdrawn, CLA already unregistered"
+                );
+                false
+            }
             Err(e) => {
                 warn!(
-                    "Failed to withdraw the adjacency for {node} at {}: {e}",
-                    self.remote_addr
+                    peer.addr = %self.remote_addr,
+                    peer.node = %node,
+                    error = %e,
+                    "adjacency not withdrawn"
                 );
                 false
             }
@@ -239,7 +252,7 @@ impl ConnectionPool {
                         }
                         return Ok(r);
                     }
-                    debug!("Connection failed to transfer bundle");
+                    trace!("session closed before the transfer finished, next session tried");
                 }
 
                 self.inner
@@ -273,7 +286,7 @@ impl ConnectionPool {
                     if let Ok(r) = rx.await {
                         return Ok(r);
                     }
-                    debug!("Connection failed to transfer bundle");
+                    trace!("session closed before the transfer finished, next session tried");
                 }
 
                 self.inner
@@ -460,9 +473,10 @@ impl ConnectionRegistry {
         let held = self.reconcile(&node).await;
         let (_, dialable, advertised) = pool.adjacency();
         if !dialable && !advertised && held == NodeAdjacency::Held {
-            info!(
-                "Withholding {} for {node}: another pool holds the adjacency",
-                pool.remote_addr
+            debug!(
+                peer.addr = %pool.remote_addr,
+                peer.node = %node,
+                "adjacency withheld, another address holds it"
             );
         }
     }
@@ -500,13 +514,17 @@ impl ConnectionRegistry {
         let held = self.reconcile(&node).await;
         if advertised {
             match held {
-                NodeAdjacency::Held => info!(
-                    "The last session at {} ended; another pool holds the adjacency for {node}",
-                    pool.remote_addr
+                // The BPA logs the change of its peers (L25); another
+                // address of the node still holds the adjacency.
+                NodeAdjacency::Held => debug!(
+                    peer.addr = %pool.remote_addr,
+                    peer.node = %node,
+                    "adjacency held through another address of the node"
                 ),
                 NodeAdjacency::NotHeld => warn!(
-                    "No pool took over the adjacency for {node} from {}: the node is unreachable until its next session",
-                    pool.remote_addr
+                    peer.addr = %pool.remote_addr,
+                    peer.node = %node,
+                    "adjacency removed, node unreachable until its next session"
                 ),
                 NodeAdjacency::NoPool => {}
             }
@@ -554,17 +572,19 @@ impl ConnectionRegistry {
                 (false, false) => {
                     if pool.advertise(node).await {
                         debug!(
-                            "Advertising {} for {node}: no dialled pool holds the adjacency",
-                            pool.remote_addr
+                            peer.addr = %pool.remote_addr,
+                            peer.node = %node,
+                            "adjacency advertised, no dialled address holds it"
                         );
                         held = true;
                     }
                 }
                 (false, true) => held = true,
                 (true, true) => {
-                    info!(
-                        "Withholding {} for {node}: a dialled pool holds the adjacency",
-                        pool.remote_addr
+                    debug!(
+                        peer.addr = %pool.remote_addr,
+                        peer.node = %node,
+                        "adjacency withheld, a dialled address holds it"
                     );
                     pool.withdraw(node).await;
                 }
@@ -1317,12 +1337,15 @@ mod tests {
         }
     }
 
+    // The message, then each field as `name=value` in recording order.
     struct MessageVisitor(String);
 
     impl Visit for MessageVisitor {
         fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
             if field.name() == "message" {
-                self.0 = format!("{value:?}");
+                self.0.insert_str(0, &format!("{value:?}"));
+            } else {
+                self.0.push_str(&format!(" {}={value:?}", field.name()));
             }
         }
     }
@@ -1352,18 +1375,15 @@ mod tests {
         fn exit(&self, _span: &SpanId) {}
     }
 
-    fn info(message: String) -> (Level, String) {
-        (Level::INFO, message)
+    fn adjacency_event(level: Level, message: &str, port: u16, node: &NodeId) -> (Level, String) {
+        (
+            level,
+            format!("{message} peer.addr={} peer.node={node}", tcp(port)),
+        )
     }
 
-    fn withheld_for_dialled(port: u16, node: &NodeId) -> (Level, String) {
-        info(format!(
-            "Withholding {} for {node}: a dialled pool holds the adjacency",
-            tcp(port)
-        ))
-    }
-
-    // Debug lines are not asserted.
+    // Debug lines are not asserted: an address the node holds through
+    // another changes no reachability, so it is logged at debug.
     #[tokio::test]
     async fn adjacency_changes_are_logged() {
         let logs = LogCapture::installed();
@@ -1373,51 +1393,33 @@ mod tests {
 
         let _a = register(&registry, &sink, 1, 50000, Origin::Accepted, n.clone()).await;
         let _d = register(&registry, &sink, 2, 4556, Origin::Dialled, n.clone()).await;
-        assert_eq!(logs.take(), vec![withheld_for_dialled(50000, &n)]);
-
         let _b = register(&registry, &sink, 3, 50001, Origin::Accepted, n.clone()).await;
-        let other_holder = format!(
-            "Withholding {} for {n}: another pool holds the adjacency",
-            tcp(50001)
-        );
-        assert_eq!(logs.take(), vec![info(other_holder)]);
+        assert_eq!(logs.take(), vec![]);
 
         registry.unregister_session(&addr(2), &addr(4556)).await;
-        let handover = format!(
-            "The last session at {} ended; another pool holds the adjacency for {n}",
-            tcp(4556)
-        );
-        assert_eq!(logs.take(), vec![info(handover)]);
+        assert_eq!(logs.take(), vec![]);
 
         let _e = register(&registry, &sink, 4, 4557, Origin::Dialled, n.clone()).await;
-        let mut lines = logs.take();
-        lines.sort();
-        assert_eq!(
-            lines,
-            vec![
-                withheld_for_dialled(50000, &n),
-                withheld_for_dialled(50001, &n)
-            ]
-        );
-
         registry.unregister_session(&addr(3), &addr(50001)).await;
         assert_eq!(logs.take(), vec![]);
 
         sink.fail_next_add(tcp(50000));
         registry.unregister_session(&addr(4), &addr(4557)).await;
         let error = cla::Error::Internal("armed to fail".into());
-        let add_failure = format!(
-            "Failed to add the adjacency for {n} at {}: {error}",
-            tcp(50000)
+        let add_failure = (
+            Level::WARN,
+            format!(
+                "adjacency not added peer.addr={} peer.node={n} error={error}",
+                tcp(50000)
+            ),
         );
-        let outage = format!(
-            "No pool took over the adjacency for {n} from {}: the node is unreachable until its next session",
-            tcp(4557)
+        let outage = adjacency_event(
+            Level::WARN,
+            "adjacency removed, node unreachable until its next session",
+            4557,
+            &n,
         );
-        assert_eq!(
-            logs.take(),
-            vec![(Level::WARN, add_failure), (Level::WARN, outage)]
-        );
+        assert_eq!(logs.take(), vec![add_failure, outage]);
     }
 
     #[tokio::test]

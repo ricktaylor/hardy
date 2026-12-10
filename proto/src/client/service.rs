@@ -1,5 +1,6 @@
 use super::*;
 use proto::service::*;
+use tracing::info_span;
 
 async fn receive(
     service: &dyn hardy_bpa::services::Service,
@@ -37,7 +38,7 @@ async fn status_notify(
         .map_err(|e| tonic::Status::from_error(e.into()))?
     {
         status_notify_request::StatusKind::Unused => {
-            warn!("Unused status kind");
+            debug!("status notification with an unused kind refused");
             return Err(tonic::Status::invalid_argument("Unused status"));
         }
         status_notify_request::StatusKind::Deleted => hardy_bpa::services::StatusNotify::Deleted,
@@ -122,7 +123,7 @@ impl hardy_bpa::services::ServiceSink for Sink {
                     .map_err(|e| hardy_bpa::services::Error::Internal(e.into()))
             }
             msg => {
-                warn!("Unexpected response: {msg:?}");
+                unexpected_msg!("unexpected gRPC response", msg);
                 Err(hardy_bpa::services::Error::Internal(
                     tonic::Status::internal(format!("Unexpected response: {msg:?}")).into(),
                 ))
@@ -171,7 +172,7 @@ impl ProxyHandler for Handler {
                 }
             }
             _ => {
-                warn!("Ignoring unsolicited response: {msg:?}");
+                unexpected_msg!("unsolicited gRPC response ignored", msg);
                 None
             }
         }
@@ -196,8 +197,13 @@ pub async fn register_endpoint_service(
     let mut svc_client = service_client::ServiceClient::connect(grpc_addr.clone())
         .await
         .map_err(|e| {
-            error!("Failed to connect to gRPC server '{grpc_addr}': {e}");
-            hardy_bpa::services::Error::Internal(e.into())
+            hardy_bpa::services::Error::Internal(
+                format!(
+                    "failed to connect to gRPC server '{grpc_addr}': {}",
+                    ErrorChain(&e)
+                )
+                .into(),
+            )
         })?
         .max_encoding_message_size(crate::MAX_MESSAGE_SIZE)
         .max_decoding_message_size(crate::MAX_MESSAGE_SIZE);
@@ -210,8 +216,9 @@ pub async fn register_endpoint_service(
         .register(tokio_stream::wrappers::ReceiverStream::new(rx))
         .await
         .map_err(|e| {
-            error!("Service Registration failed: {e}");
-            hardy_bpa::services::Error::Internal(e.into())
+            hardy_bpa::services::Error::Internal(
+                format!("gRPC registration failed: {}", StatusText(&e)).into(),
+            )
         })?
         .into_inner();
 
@@ -232,13 +239,13 @@ pub async fn register_endpoint_service(
     )
     .await
     .map_err(|e| {
-        error!("Failed to send registration: {e}");
-        hardy_bpa::services::Error::Internal(e.into())
+        hardy_bpa::services::Error::Internal(
+            format!("gRPC registration not sent: {}", StatusText(&e)).into(),
+        )
     })? {
         None => return Err(hardy_bpa::services::Error::Disconnected),
         Some(bpa_to_service::Msg::Register(response)) => response,
         Some(msg) => {
-            error!("Service Registration failed: Unexpected response: {msg:?}");
             return Err(hardy_bpa::services::Error::Internal(
                 tonic::Status::internal(format!("Unexpected response: {msg:?}")).into(),
             ));
@@ -249,8 +256,7 @@ pub async fn register_endpoint_service(
         .endpoint_id
         .parse()
         .map_err(|e: hardy_bpv7::eid::Error| {
-            warn!("Failed to parse EID in response: {e}");
-            hardy_bpa::services::Error::Internal(e.into())
+            hardy_bpa::services::Error::Internal(format!("BPA sent an invalid EID: {e}").into())
         })?;
 
     // Now we have got here, we can create a Sink proxy and call on_register()
@@ -259,11 +265,17 @@ pub async fn register_endpoint_service(
     });
 
     // Start the proxy
-    let proxy = RpcProxy::run(channel_sender, channel_receiver, handler, Side::Client);
+    let proxy = RpcProxy::run(
+        channel_sender,
+        channel_receiver,
+        handler,
+        Side::Client,
+        info_span!("grpc_session", service = %eid, bpa.addr = %grpc_addr),
+    );
 
     // Call on_register()
     service.on_register(&eid, Box::new(Sink { proxy })).await;
 
-    info!("Proxy Service {eid} started");
+    debug!(service = %eid, bpa.addr = %grpc_addr, "registered with remote BPA");
     Ok(eid)
 }

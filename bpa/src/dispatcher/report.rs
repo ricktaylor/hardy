@@ -35,7 +35,11 @@ impl Dispatcher {
         reception: ReceptionReport,
         deletion: Option<ReasonCode>,
     ) {
-        debug!("Bundle {} received", bundle.primary.id);
+        debug!(
+            bundle.id = %bundle.primary.id,
+            bundle.destination = %bundle.primary.destination,
+            "bundle received"
+        );
 
         if !self.reportable(bundle) {
             return;
@@ -52,8 +56,9 @@ impl Dispatcher {
         }
 
         debug!(
-            "Reporting bundle reception to {}",
-            &bundle.primary.report_to
+            bundle.id = %bundle.primary.id,
+            report_to = %bundle.primary.report_to,
+            "bundle reception reported"
         );
         if received {
             metrics::counter!("bpa.status_report.sent", "type" => "reception").increment(1);
@@ -85,13 +90,14 @@ impl Dispatcher {
 
     #[cfg_attr(feature = "instrument", instrument(skip_all,fields(bundle.id = %bundle.id())))]
     pub(super) async fn report_bundle_forwarded(&self, bundle: &bundle::Bundle) {
-        debug!("Bundle {} forwarded", bundle.id());
+        debug!(bundle.id = %bundle.id(), "bundle forwarded");
 
         // Check if a report is requested
         if self.reportable(&bundle.bpv7) && bundle.primary().flags.forward_report_requested {
             debug!(
-                "Reporting bundle as forwarded to {}",
-                &bundle.primary().report_to
+                bundle.id = %bundle.id(),
+                report_to = %bundle.primary().report_to,
+                "bundle forwarding reported"
             );
             metrics::counter!("bpa.status_report.sent", "type" => "forwarding").increment(1);
 
@@ -118,13 +124,14 @@ impl Dispatcher {
 
     #[cfg_attr(feature = "instrument", instrument(skip_all,fields(bundle.id = %bundle.id())))]
     pub(super) async fn report_bundle_delivery(&self, bundle: &bundle::Bundle) {
-        debug!("Bundle {} delivered", bundle.id());
+        debug!(bundle.id = %bundle.id(), "bundle delivered");
 
         // Check if a report is requested
         if self.reportable(&bundle.bpv7) && bundle.primary().flags.delivery_report_requested {
             debug!(
-                "Reporting bundle delivery to {}",
-                &bundle.primary().report_to
+                bundle.id = %bundle.id(),
+                report_to = %bundle.primary().report_to,
+                "bundle delivery reported"
             );
             metrics::counter!("bpa.status_report.sent", "type" => "delivery").increment(1);
 
@@ -155,8 +162,9 @@ impl Dispatcher {
         // Check if a report is requested
         if self.reportable(&bundle.bpv7) && bundle.primary().flags.delete_report_requested {
             debug!(
-                "Reporting bundle deletion to {}",
-                &bundle.primary().report_to
+                bundle.id = %bundle.id(),
+                report_to = %bundle.primary().report_to,
+                "bundle deletion reported"
             );
             metrics::counter!("bpa.status_report.sent", "type" => "deletion").increment(1);
 
@@ -215,7 +223,7 @@ impl Dispatcher {
         // Store (no Originate filter - not user-originated)
         if !self.store.store(&mut bundle, &data).await {
             // Duplicate status report - shouldn't happen but handle gracefully
-            debug!("Duplicate status report bundle");
+            debug!(bundle.id = %bundle.id(), "status report already stored, duplicate dropped");
             return;
         }
 

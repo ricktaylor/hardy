@@ -33,7 +33,7 @@ use hardy_s3_storage::S3Storage;
 use hardy_sqlite_storage::SqliteStorage;
 #[cfg(feature = "tcpclv4")]
 use hardy_tcpclv4::Tcpclv4;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::bpsec::{self, PatternKeyProvider, PatternKeySource};
 use crate::config::{Config, FlowControllerFactoryConfig, cla::ClaType, storage};
@@ -227,7 +227,7 @@ impl BpaServer {
             feature = "echo" => {
                 if let Some(services) = config.built_in_services.echo {
                     if services.is_empty() {
-                        warn!("built-in-services.echo: no endpoints configured, skipping");
+                        warn!("echo service has no endpoints configured, not started");
                     } else {
                         for service_id in services {
                             builder = builder
@@ -238,7 +238,7 @@ impl BpaServer {
             }
             _ => {
                 if config.built_in_services.echo.is_some() {
-                    warn!("Ignoring built-in-services.echo: echo feature is disabled at compile time");
+                    warn!("echo service configured but not compiled in, not started");
                 }
             }
         }
@@ -257,7 +257,7 @@ impl BpaServer {
                 |(name, policy_config)| -> Option<(String, Arc<dyn FlowControllerFactory>)> {
                     match policy_config {
                         FlowControllerFactoryConfig::Unknown => {
-                            warn!("Ignoring policy '{name}' with unknown type");
+                            warn!(policy = %name, "policy type unknown, policy ignored");
                             None
                         }
                     }
@@ -283,8 +283,9 @@ impl BpaServer {
                 )),
                 ClaType::Other { cla_type, .. } => {
                     warn!(
-                        "Ignoring CLA '{}' with unknown type '{cla_type}'",
-                        cla_config.name
+                        cla = %cla_config.name,
+                        cla.type = %cla_type,
+                        "CLA type unknown, CLA ignored"
                     );
                     None
                 }
@@ -334,18 +335,18 @@ impl BpaServer {
             let cancel = self.tasks.cancel_token().clone();
             hardy_async::spawn!(self.tasks, "grpc_server", async move {
                 if let Err(e) = server.serve(cancel).await {
-                    tracing::error!("gRPC server failed: {e}");
+                    error!(error = %e, "gRPC server stopped");
                 }
             });
         }
 
-        info!("Started successfully");
+        info!("BPA server ready");
 
         self.tasks.cancel_token().cancelled().await;
 
+        info!("BPA server stopping");
         self.shutdown().await;
-
-        info!("Stopped");
+        info!("BPA server stopped");
 
         Ok(())
     }
@@ -354,7 +355,9 @@ impl BpaServer {
     // front end, BPSec watcher) are wound down before the BPA they drive
     // work into.
     async fn shutdown(&self) {
+        info!("waiting for server tasks to stop");
         self.tasks.shutdown().await;
+        info!("server tasks stopped, stopping BPA");
         self.bpa.shutdown().await;
     }
 }

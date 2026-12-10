@@ -310,3 +310,28 @@ async fn life_06_exactly_once_unregister() {
 
     server_tasks.shutdown().await;
 }
+
+// LIFE-07: Server shutdown with a component still registered.
+//
+// Stopping the server closes every open stream itself: the graceful
+// shutdown waits for open streams, and a registered component's stream
+// otherwise stays open until the BPA unregisters it, which a node does
+// only after its server tasks have stopped.
+#[tokio::test]
+async fn life_07_server_shutdown_closes_open_streams() {
+    let bpa = Arc::new(MockBpa::new());
+    let (grpc_addr, server_tasks) = common::start_server(&bpa, &["routing"]).await;
+
+    let agent = Arc::new(MockRoutingAgent::new());
+    let remote_bpa = RemoteBpa::new(grpc_addr);
+    let _node_ids: Vec<NodeId> = remote_bpa
+        .register_routing_agent("test-agent".to_string(), agent.clone())
+        .await
+        .expect("registration should succeed");
+
+    // A generous regression bound: without the fix the shutdown never
+    // completes, with it it completes as soon as the stream closes.
+    tokio::time::timeout(std::time::Duration::from_secs(10), server_tasks.shutdown())
+        .await
+        .expect("server shutdown should complete with a component registered");
+}

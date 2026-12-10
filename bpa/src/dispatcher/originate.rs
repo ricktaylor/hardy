@@ -27,7 +27,6 @@ use hardy_bpv7::{
     eid::Eid,
     status_report::ReasonCode,
 };
-use tracing::debug;
 
 #[cfg(feature = "instrument")]
 use tracing::instrument;
@@ -116,9 +115,6 @@ impl Dispatcher {
         // and no accepted length can overflow the built bundle's extents.
         let max = self.max_bundle_size_wire();
         if total_len > max {
-            debug!(
-                "Originated payload declares {total_len} bytes, exceeding max_bundle_size {max}"
-            );
             return Err(Error::PayloadTooLarge {
                 size: total_len,
                 max,
@@ -342,7 +338,6 @@ impl Dispatcher {
         // the cache's horizon, and a cold cache after restart all settle
         // at that same refusal.
         if self.store.seen_recently(record.id()) {
-            debug!("Duplicate bundle detected at the originate gate");
             return Err(Error::DuplicateBundle);
         }
 
@@ -411,7 +406,6 @@ impl Dispatcher {
         let declared = bundle.bpv7.encoded_len();
         let max = self.max_bundle_size_wire();
         if declared > max {
-            debug!("Originated bundle declares {declared} bytes, exceeding max_bundle_size {max}");
             return Err(Error::PayloadTooLarge {
                 size: declared,
                 max,
@@ -504,7 +498,6 @@ impl Dispatcher {
                 ChainOutcome::Drop(_, reason) => {
                     let label = reason.unwrap_or(ReasonCode::NoAdditionalInformation);
                     count_originated_dropped(&label);
-                    debug!("Originate filter chain dropped the bundle: {label:?}");
                     return Err(Error::Dropped(reason));
                 }
             }
@@ -522,7 +515,6 @@ impl Dispatcher {
         if let Some(DispatchAction::Drop(reason)) = decision.action {
             let label = reason.unwrap_or(ReasonCode::NoAdditionalInformation);
             count_originated_dropped(&label);
-            debug!("Route lookup drops the bundle at the originate door: {label:?}");
             return Err(Error::Dropped(reason));
         }
 

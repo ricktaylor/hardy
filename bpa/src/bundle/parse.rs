@@ -37,7 +37,6 @@ use hardy_bpv7::{
     Bundle as Bpv7Bundle, block, bpsec, bundle_age, checks, parse, status_report::ReasonCode,
 };
 use time::OffsetDateTime;
-use tracing::debug;
 
 use super::{ExtensionFields, expiry};
 use crate::{HashMap, HashSet, cla::Segment, stream::Receiver};
@@ -431,7 +430,6 @@ where
             // The stream ended inside the header region: with no parsed
             // headers there is no bundle id to report — the §4.1 discard.
             Ok(parse::ParserProgress::NeedMore(n)) if last => {
-                debug!("Truncated bundle: the stream ended inside its headers");
                 return Err(HeaderFailure::Invalid {
                     error: hardy_cbor::decode::Error::NeedMoreData(n).into(),
                     report: None,
@@ -447,7 +445,6 @@ where
                     );
                 }
                 Err(e) => {
-                    debug!("Bundle BPSec structural validation failed: {e}");
                     return Err(HeaderFailure::Invalid {
                         error: e,
                         report: None,
@@ -461,7 +458,6 @@ where
                 let parsed = match parser.finish(consumed) {
                     Ok(parsed) => parsed,
                     Err(e) => {
-                        debug!("Bundle BPSec structural validation failed: {e}");
                         return Err(HeaderFailure::Invalid {
                             error: e,
                             report: None,
@@ -474,7 +470,6 @@ where
                 match parser.finish(consumed.clone()) {
                     Ok(parsed) => break (parsed, consumed, Some(tail)),
                     Err(e) => {
-                        debug!("Bundle BPSec structural validation failed: {e}");
                         return Err(HeaderFailure::Invalid {
                             error: e,
                             report: None,
@@ -483,7 +478,6 @@ where
                 }
             }
             Err(e) => {
-                debug!("Bundle structural parse failed: {e}");
                 return Err(HeaderFailure::Invalid {
                     error: e,
                     report: None,
@@ -527,7 +521,6 @@ where
         // than re-derived from the prefix later.
         Ok(hv) => Ok((hv, headers, tail, bcb_ops)),
         Err((bundle, error, reception)) => {
-            debug!("Invalid bundle received: {error}");
             let reason = status_report_reason_for(&error);
             Err(HeaderFailure::Invalid {
                 error,
@@ -552,13 +545,11 @@ async fn await_final(
             Ok(Segment::Next(b)) if b.is_empty() => {}
             Ok(Segment::Final(b)) if b.is_empty() => ended = true,
             Ok(_) => {
-                debug!("Bytes follow a complete bundle");
                 let error = hardy_bpv7::Error::AdditionalData;
                 let report = Some(reported_drop(parsed, &error));
                 return Err(HeaderFailure::Invalid { error, report });
             }
             Err(_) => {
-                debug!("Bundle stream cancelled after a complete bundle");
                 return Err(HeaderFailure::Cancelled);
             }
         }
@@ -585,7 +576,6 @@ impl Arrival<'_> {
             Ok(Segment::Next(b)) => (b, false),
             Ok(Segment::Final(b)) => (b, true),
             Err(_) => {
-                debug!("Bundle stream cancelled");
                 return Err(HeaderFailure::Cancelled);
             }
         };
@@ -607,7 +597,6 @@ fn tail_rejected_at_final(tail: parse::PayloadTail, parsed: parse::Parsed) -> He
     let error = tail
         .finish()
         .expect_err("a tail incomplete at `Final` is unfinished or failed");
-    debug!("Payload block rejected at the stream's Final: {error}");
     let report = Some(reported_drop(parsed, &error));
     HeaderFailure::Invalid { error, report }
 }
@@ -686,7 +675,6 @@ async fn hold_peek(
             }
             Ok(false) => {}
             Err(error) => {
-                debug!("Payload block rejected while holding the payload peek: {error}");
                 let report = Some(reported_drop(parsed, &error));
                 return Err(HeaderFailure::Invalid { error, report });
             }

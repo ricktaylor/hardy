@@ -1,7 +1,7 @@
 use hardy_async::async_trait;
 use hardy_bpv7::eid::Eid;
 use portable_atomic::{AtomicU32, Ordering};
-use tracing::{error, info};
+use tracing::{debug, error, info};
 
 use crate::{Arc, Bytes, HashMap, Weak, bundle, dispatcher, node_ids, routing, services, storage};
 
@@ -147,7 +147,7 @@ impl Sink {
         if let Some(service) = self.service.upgrade()
             && let Err(e) = self.registry.unregister(service, &self.rib).await
         {
-            error!("Failed to unregister service: {e}");
+            error!(error = %e, "service not unregistered");
         }
     }
 }
@@ -241,7 +241,7 @@ impl Drop for Sink {
             let rib = self.rib.clone();
             hardy_async::spawn!(self.registry.tasks, "sink_drop_cleanup", async move {
                 if let Err(e) = registry.unregister(service, &rib).await {
-                    error!("Failed to unregister service: {e}");
+                    error!(error = %e, "service not unregistered");
                 }
             });
         }
@@ -274,7 +274,7 @@ impl ServiceRegistryBuilder {
         if self.services.iter().any(|(id, _)| *id == service_id) {
             return Err(services::Error::ServiceIdInUse(service_id.to_string()));
         }
-        info!("Inserted service: {service_id}");
+        debug!(service = %service_id, "service configured");
         self.services.push((service_id, service));
         Ok(())
     }
@@ -326,7 +326,7 @@ impl ServiceRegistry {
                 .register(&service_id, service, node_ids, rib, dispatcher)
                 .await
             {
-                error!("Failed to activate configured service {service_id}: {e}");
+                error!(service = %service_id, error = %e, "configured service not registered");
             }
         }
     }
@@ -344,7 +344,7 @@ impl ServiceRegistry {
 
         for service in services {
             if let Err(e) = self.unregister_service(service, rib).await {
-                error!("Failed to unregister service: {e}");
+                error!(error = %e, "service not unregistered");
             }
         }
 
@@ -481,6 +481,7 @@ impl ServiceRegistry {
             });
         }
         metrics::gauge!("bpa.service.registered").increment(1.0);
+        info!(service = %eid, "service registered");
         Ok(eid)
     }
 
@@ -519,7 +520,7 @@ impl ServiceRegistry {
             ServiceImpl::Application(app) => app.on_unregister().await,
         }
 
-        info!("Unregistered service: {eid}");
+        info!(service = %eid, "service unregistered");
         Ok(())
     }
 }

@@ -2,6 +2,7 @@ use core::num::{NonZeroU32, NonZeroU64};
 
 use super::*;
 use proto::cla::*;
+use tracing::{Instrument, Span, field, info_span};
 
 type ClaSink = Arc<dyn hardy_bpa::cla::Sink>;
 
@@ -22,10 +23,10 @@ impl Cla {
     }
 
     async fn call(&self, msg: bpa_to_cla::Msg) -> hardy_bpa::cla::Result<cla_to_bpa::Msg> {
-        let proxy = self.proxy.get().ok_or_else(|| {
-            error!("call made before on_register!");
-            hardy_bpa::cla::Error::Disconnected
-        })?;
+        let proxy = self
+            .proxy
+            .get()
+            .ok_or(hardy_bpa::cla::Error::Disconnected)?;
 
         match proxy.call(msg).await {
             Ok(None) => Err(hardy_bpa::cla::Error::Disconnected),
@@ -118,7 +119,7 @@ impl Cla {
                 hardy_bpa::cla::TransferOutcome::Completed
             }
             Some(transfer_outcome_request::Outcome::Failed(status)) => {
-                debug!("CLA reports transfer of {bundle_id} failed: {status:?}");
+                debug!(bundle.id = %bundle_id, error = %status.message, "CLA reports transfer failed");
                 hardy_bpa::cla::TransferOutcome::Failed
             }
             None => return Err(tonic::Status::invalid_argument("Missing outcome")),
@@ -200,7 +201,7 @@ impl hardy_bpa::cla::Cla for Cla {
                 }
             },
             msg => {
-                warn!("Unexpected response: {msg:?}");
+                unexpected_msg!("unexpected gRPC response", msg);
                 Err(hardy_bpa::cla::Error::Internal(
                     tonic::Status::internal(format!("Unexpected response: {msg:?}")).into(),
                 ))
@@ -225,7 +226,7 @@ impl ProxyHandler for Handler {
             cla_to_bpa::Msg::RemovePeer(msg) => self.cla.remove_peer(msg).await,
             cla_to_bpa::Msg::TransferOutcome(msg) => self.cla.transfer_outcome(msg).await,
             _ => {
-                warn!("Ignoring unsolicited response: {msg:?}");
+                unexpected_msg!("unsolicited gRPC response ignored", msg);
                 return None;
             }
         };
@@ -247,6 +248,7 @@ impl ProxyHandler for Handler {
 pub struct Service {
     bpa: Arc<dyn hardy_bpa::bpa::BpaRegistration>,
     session_tasks: hardy_async::TaskPool,
+    streams: OpenStreams,
     channel_size: usize,
 }
 
@@ -259,13 +261,28 @@ impl cla_server::Cla for Service {
         request: tonic::Request<tonic::Streaming<ClaToBpa>>,
     ) -> Result<tonic::Response<Self::RegisterStream>, tonic::Status> {
         let (channel_sender, rx) = tokio::sync::mpsc::channel(self.channel_size);
+        let span = info_span!("grpc_session", grpc.addr = field::Empty, cla = field::Empty);
+        if let Some(addr) = request.remote_addr() {
+            span.record("grpc.addr", field::display(addr));
+        }
         let channel_receiver = request.into_inner();
 
         // Spawn the registration handshake and proxy — we must return the
         // response stream immediately so the client can start sending messages.
         let bpa = self.bpa.clone();
+        let stream = self.streams.open("cla");
+        let server = self.session_tasks.cancel_token().clone();
         hardy_async::spawn!(self.session_tasks, "cla_session", async move {
-            run_cla_session(channel_sender, channel_receiver, bpa).await;
+            run_cla_session(
+                channel_sender,
+                channel_receiver,
+                bpa,
+                span.clone(),
+                stream,
+                server,
+            )
+            .instrument(span)
+            .await;
         });
 
         Ok(tonic::Response::new(
@@ -278,6 +295,9 @@ async fn run_cla_session(
     mut channel_sender: tokio::sync::mpsc::Sender<Result<BpaToCla, tonic::Status>>,
     mut channel_receiver: tonic::Streaming<ClaToBpa>,
     bpa: Arc<dyn hardy_bpa::bpa::BpaRegistration>,
+    span: Span,
+    stream: OpenStream,
+    server: CancellationToken,
 ) {
     let cla = Arc::new(Cla {
         sink: Mutex::new(None),
@@ -317,6 +337,8 @@ async fn run_cla_session(
                     }
                     declared => declared.and_then(NonZeroU32::new),
                 };
+                span.record("cla", field::display(&request.name));
+                stream.name(&request.name);
                 let node_ids = bpa
                     .register_cla(
                         request.name,
@@ -349,7 +371,7 @@ async fn run_cla_session(
                 }))
             }
             _ => {
-                warn!("CLA sent incorrect message: {msg:?}");
+                unexpected_msg!("gRPC registration expected, other message received", msg);
                 Err(tonic::Status::internal(format!(
                     "Unexpected response: {msg:?}"
                 )))
@@ -359,24 +381,36 @@ async fn run_cla_session(
     .await;
 
     if let Err(e) = result {
-        warn!("CLA registration failed: {e}");
+        warn!(error = %StatusText(&e), "gRPC registration refused");
         return;
     }
 
     // Start the proxy for ongoing communication
     let handler = Box::new(Handler { cla: cla.clone() });
-    cla.proxy
-        .call_once(|| RpcProxy::run(channel_sender, channel_receiver, handler, Side::Server));
+    cla.proxy.call_once(|| {
+        RpcProxy::run(
+            channel_sender,
+            channel_receiver,
+            handler,
+            Side::Server,
+            span,
+        )
+    });
+    if let Some(proxy) = cla.proxy.get() {
+        hold(proxy, &server).await;
+    }
 }
 
 /// Create a new CLA gRPC service.
 pub fn new_cla_service(
     bpa: &Arc<dyn hardy_bpa::bpa::BpaRegistration>,
     tasks: &hardy_async::TaskPool,
+    streams: &OpenStreams,
 ) -> cla_server::ClaServer<Service> {
     cla_server::ClaServer::new(Service {
         bpa: bpa.clone(),
         session_tasks: tasks.clone(),
+        streams: streams.clone(),
         channel_size: 16,
     })
     .max_encoding_message_size(crate::MAX_MESSAGE_SIZE)

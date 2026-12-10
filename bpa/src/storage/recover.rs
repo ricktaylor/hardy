@@ -1,12 +1,23 @@
 use futures::{FutureExt, join, select_biased};
 use hardy_bpv7::status_report::ReasonCode;
 use trace_err::*;
-use tracing::info;
 #[cfg(feature = "instrument")]
 use tracing::instrument;
+use tracing::{debug, info};
 
 use super::{RecoveryResponse, store::Store};
-use crate::{Arc, bundle::Bundle, dispatcher::Dispatcher};
+use crate::{
+    Arc,
+    bundle::Bundle,
+    dispatcher::{Dispatcher, restart::Restarted},
+};
+
+// Counts of what store recovery did, for the line that reports its outcome.
+#[derive(Default)]
+struct Counts {
+    recovered: u64,
+    deleted: u64,
+}
 
 impl Store {
     /// Run the store consistency check to completion.
@@ -18,18 +29,32 @@ impl Store {
     /// this before accepting CLA or service registrations — this can take a
     /// while, as the whole store is walked.
     pub async fn recover(self: &Arc<Self>, dispatcher: &Arc<Dispatcher>) {
-        info!("Starting store consistency check...");
+        info!("store recovery started");
+
+        let mut counts = Counts::default();
 
         self.start_metadata_storage_recovery().await;
 
-        self.bundle_storage_recovery(dispatcher.clone()).await;
+        self.bundle_storage_recovery(dispatcher.clone(), &mut counts)
+            .await;
 
         if !self.tasks.is_cancelled() {
-            self.metadata_storage_recovery(dispatcher.clone()).await;
+            self.metadata_storage_recovery(dispatcher.clone(), &mut counts)
+                .await;
         }
 
-        if !self.tasks.is_cancelled() {
-            info!("Store consistency check completed");
+        if self.tasks.is_cancelled() {
+            info!(
+                bundles.recovered = counts.recovered,
+                bundles.deleted = counts.deleted,
+                "store recovery cancelled"
+            );
+        } else {
+            info!(
+                bundles.recovered = counts.recovered,
+                bundles.deleted = counts.deleted,
+                "store recovery finished"
+            );
         }
     }
 
@@ -44,7 +69,11 @@ impl Store {
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
-    async fn bundle_storage_recovery(self: &Arc<Self>, dispatcher: Arc<Dispatcher>) {
+    async fn bundle_storage_recovery(
+        self: &Arc<Self>,
+        dispatcher: Arc<Dispatcher>,
+        counts: &mut Counts,
+    ) {
         let cancel_token = self.tasks.cancel_token().clone();
         let (stream, rx) = hardy_async::channel::bounded::<RecoveryResponse>(16);
 
@@ -69,9 +98,11 @@ impl Store {
                             Err(_) => {
                                 break;
                             }
-                            Ok(r) => {
-                                dispatcher.restart_bundle(r.0, r.1).await;
-                            }
+                            Ok(r) => match dispatcher.restart_bundle(r.0, r.1).await {
+                                Restarted::Recovered => counts.recovered += 1,
+                                Restarted::Deleted => counts.deleted += 1,
+                                Restarted::Missing => {}
+                            },
                         },
                         _ = cancel_token.cancelled().fuse() => {
                             break;
@@ -83,7 +114,11 @@ impl Store {
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
-    async fn metadata_storage_recovery(self: &Arc<Self>, dispatcher: Arc<Dispatcher>) {
+    async fn metadata_storage_recovery(
+        self: &Arc<Self>,
+        dispatcher: Arc<Dispatcher>,
+        counts: &mut Counts,
+    ) {
         let cancel_token = self.tasks.cancel_token().clone();
         let (stream, rx) = hardy_async::channel::bounded::<Bundle>(16);
 
@@ -108,6 +143,12 @@ impl Store {
                             Err(_) => break,
                             Ok(bundle) => {
                                 metrics::counter!("bpa.restart.orphan").increment(1);
+                                counts.deleted += 1;
+                                debug!(
+                                    bundle.id = %bundle.id(),
+                                    reason = ?ReasonCode::DepletedStorage,
+                                    "bundle deleted, data missing after restart"
+                                );
 
                                 // The data associated with `bundle` has gone!
                                 dispatcher.report_bundle_deletion(

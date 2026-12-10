@@ -136,6 +136,37 @@ pub struct Decision {
     pub seen: RibSnapshot,
 }
 
+// A neighbour route repeats the CLA registry's `peer added` or `peer
+// removed` line, which names the peer by address, so it goes to trace with
+// the peer's internal index.
+fn log_route_change(
+    pattern: &EidPattern,
+    action: &Action,
+    priority: u32,
+    source: &str,
+    added: bool,
+) {
+    let neighbour = matches!(action, Action::Internal(InternalAction::Forward(_)));
+    match (neighbour, added) {
+        (true, true) => trace!(route = %pattern, route.action = %action, "route added"),
+        (true, false) => trace!(route = %pattern, route.action = %action, "route removed"),
+        (false, true) => debug!(
+            route = %pattern,
+            route.action = %action,
+            route.priority = priority,
+            route.source = %source,
+            "route added"
+        ),
+        (false, false) => debug!(
+            route = %pattern,
+            route.action = %action,
+            route.priority = priority,
+            route.source = %source,
+            "route removed"
+        ),
+    }
+}
+
 pub struct Rib {
     snapshot: ArcSwap<RouteTable>,
     table: Mutex<RouteTable>,
@@ -243,7 +274,7 @@ impl Rib {
                     },
                 }
             }
-            debug!("Poll waiting task complete");
+            trace!("waiting-bundle poll task exited");
         });
 
         self.request_poll();
@@ -296,7 +327,7 @@ impl Rib {
         // for its topology rather than leaking onto this one. An explicit
         // default is the default — the same normalisation as the key.
         if let Some(table_id) = key.unknown_table() {
-            debug!("Lookup names unknown table {table_id:?}: no match");
+            debug!(bundle.id = %bundle.id(), table = ?table_id, "route lookup names an unknown table, no match");
             return None;
         }
 
@@ -362,7 +393,7 @@ impl Rib {
             return None;
         }
 
-        trace!(peers = ?peers, "Forward to CLA peers");
+        trace!(bundle.id = %bundle.primary.id, peers = ?peers, "forward route matched");
 
         // Member selection hashes the conversation only. The RoutingKey's
         // influence was spent selecting the group (the route the walk
@@ -413,7 +444,7 @@ impl Rib {
             let vias = table.impacted_vias(&pattern, priority);
             self.snapshot.store(Arc::new(table.clone()));
 
-            debug!("Adding route {pattern} => {action}, priority {priority}, source '{source}'");
+            log_route_change(&pattern, &action, priority, &source, true);
             metrics::gauge!("bpa.rib.entries", "source" => source).increment(1.0);
 
             vias
@@ -460,7 +491,7 @@ impl Rib {
             self.snapshot.store(Arc::new(table.clone()));
         }
 
-        debug!("Removed route {pattern} => {action}, priority {priority}, source '{source}'");
+        log_route_change(&pattern, &action, priority, source, false);
         metrics::gauge!("bpa.rib.entries", "source" => source.to_string()).decrement(1.0);
 
         match action {
@@ -507,7 +538,7 @@ impl Rib {
             return;
         }
 
-        debug!("Removed all routes from source '{source}'");
+        debug!(route.source = %source, routes = removed_count, "routes removed");
         metrics::gauge!("bpa.rib.entries", "source" => source.to_string())
             .decrement(removed_count as f64);
 
@@ -588,7 +619,7 @@ impl Rib {
             e.insert(agent.clone());
         }
 
-        info!("Registered new routing agent: {name}");
+        info!(agent = %name, "routing agent registered");
         metrics::gauge!("bpa.rib.agents").increment(1.0);
 
         let node_ids: Vec<NodeId> = (&*self.node_ids).into();
@@ -607,7 +638,7 @@ impl Rib {
             metrics::gauge!("bpa.rib.agents").decrement(1.0);
             agent.on_unregister().await;
             self.remove_by_source(name).await;
-            info!("Unregistered routing agent: {name}");
+            info!(agent = %name, "routing agent unregistered");
         }
     }
 
@@ -626,7 +657,7 @@ impl Rib {
         for (name, agent) in agents {
             agent.on_unregister().await;
             self.remove_by_source(&name).await;
-            info!("Unregistered routing agent: {name}");
+            info!(agent = %name, "routing agent unregistered");
         }
     }
 

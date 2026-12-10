@@ -93,18 +93,14 @@ impl Config {
     ///
     /// Environment variables prefixed `HARDY_TCPCLV4_` override the file.
     pub fn load(config_file: Option<PathBuf>) -> anyhow::Result<Config> {
-        const CONFIG_FILE_VAR: &str = "HARDY_TCPCLV4_CONFIG_FILE";
-
-        let config_file = config_file
-            .or_else(|| env::var(CONFIG_FILE_VAR).ok().map(PathBuf::from))
-            .unwrap_or_else(default_config_path);
+        let config_file = Self::resolve_path(config_file);
 
         let source_file = config::File::with_name(&config_file.to_string_lossy());
         // `CONFIG_FILE_VAR` is excluded so the strict schema does not refuse
         // it; `vars_os` skips non-Unicode variables instead of panicking.
         let overrides: config::Map<String, String> = env::vars_os()
             .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
-            .filter(|(key, _)| key != CONFIG_FILE_VAR)
+            .filter(|(key, _)| key != Self::CONFIG_FILE_VAR)
             .collect();
         let source_env = config::Environment::with_prefix("HARDY_TCPCLV4")
             .prefix_separator("_")
@@ -118,9 +114,16 @@ impl Config {
             .add_source(source_env)
             .build()?
             .try_deserialize()?;
-
-        eprintln!("Loaded configuration from '{}'", config_file.display());
         Ok(config)
+    }
+
+    const CONFIG_FILE_VAR: &str = "HARDY_TCPCLV4_CONFIG_FILE";
+
+    /// The file `load` reads for `config_file`.
+    pub fn resolve_path(config_file: Option<PathBuf>) -> PathBuf {
+        config_file
+            .or_else(|| env::var(Self::CONFIG_FILE_VAR).ok().map(PathBuf::from))
+            .unwrap_or_else(default_config_path)
     }
 }
 

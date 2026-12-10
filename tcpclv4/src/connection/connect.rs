@@ -21,7 +21,11 @@ use tokio::{
 use trace_err::*;
 #[cfg(feature = "instrument")]
 use tracing::instrument;
-use tracing::{debug, error};
+use tracing::{
+    Instrument as _, Span, debug, error,
+    field::{Empty, display},
+    info_span, trace,
+};
 
 use crate::{
     codec::{
@@ -52,8 +56,20 @@ impl Debug for Connector {
 }
 
 impl Connector {
-    #[cfg_attr(feature = "instrument", instrument)]
     pub async fn connect(self, remote_addr: &SocketAddr) -> Result<(), Error> {
+        // A root span: the session outlives the transfer that may dial it.
+        let span = info_span!(
+            parent: None,
+            "session",
+            peer.addr = %ClaAddress::Tcp(*remote_addr),
+            local.addr = Empty,
+        );
+        span.follows_from(Span::current());
+        self.dial(remote_addr).instrument(span).await
+    }
+
+    #[cfg_attr(feature = "instrument", instrument)]
+    async fn dial(self, remote_addr: &SocketAddr) -> Result<(), Error> {
         // A silently dropped SYN otherwise hangs for the OS connect timeout,
         // minutes at Linux defaults, and the dial-before-queueing preference
         // turns that stall into a stalled forward.
@@ -63,27 +79,26 @@ impl Connector {
         )
         .await
         .map_err(|_| {
-            debug!("Timed out TCP connecting to {remote_addr}");
+            debug!("TCP connection not established within the contact timeout");
             Error::PeerTimeout
         })?
-        .inspect_err(|e| debug!("Failed to TCP connect to {remote_addr}: {e}"))?;
+        .inspect_err(|e| debug!(error = %e, "TCP connection failed"))?;
 
         // Small messages must not wait on Nagle's algorithm.
         stream
             .set_nodelay(true)
-            .inspect_err(|e| debug!("Failed to set TCP_NODELAY: {e}"))
+            .inspect_err(|e| debug!(error = %e, "TCP_NODELAY not set"))
             .ok();
 
         let local_addr = stream
             .local_addr()
             .trace_expect("Failed to get socket local address");
+        Span::current().record("local.addr", display(local_addr));
 
         stream
             .write_all(&self.context.dialing_contact_header())
             .await
-            .inspect_err(
-                |e| debug!(%local_addr, %remote_addr, "Failed to send contact header: {e}"),
-            )?;
+            .inspect_err(|e| debug!(error = %e, "contact header send failed"))?;
 
         let mut buffer = [0u8; 6];
         timeout(
@@ -92,25 +107,29 @@ impl Connector {
         )
         .await
         .map_err(|_| Error::PeerTimeout)
-        .inspect_err(|_| debug!(%local_addr, %remote_addr, "Connection timed out"))?
-        .inspect_err(|e| debug!(%local_addr, %remote_addr, "Read failed: {e}"))?;
+        .inspect_err(|_| debug!("contact header not received within the contact timeout"))?
+        .inspect_err(|e| debug!(error = %e, "contact header read failed"))?;
 
         if buffer[0..4] != *b"dtn!" {
-            debug!(%local_addr, %remote_addr, "Contact header isn't: 'dtn!'");
+            debug!("contact header refused, bad magic");
             return Err(Error::InvalidProtocol);
         }
 
-        debug!(%local_addr, %remote_addr, "Contact header received");
+        trace!("contact header received");
 
         if buffer[4] != 4 {
-            debug!(%local_addr, %remote_addr, "Unsupported protocol version {}", buffer[4]);
+            debug!(
+                tcpcl.version = buffer[4],
+                "contact header refused, unsupported version"
+            );
 
             if buffer[4] == 3 {
-                debug!(%local_addr, %remote_addr, "Sending TCPCLv3 SHUTDOWN message");
+                trace!("TCPCLv3 SHUTDOWN sending");
 
-                stream.write_all(&[0x45, 0x01]).await.inspect_err(
-                    |e| debug!(%local_addr, %remote_addr, "Failed to send TCPv3 SHUTDOWN message: {e}"),
-                )?;
+                stream
+                    .write_all(&[0x45, 0x01])
+                    .await
+                    .inspect_err(|e| debug!(error = %e, "TCPCLv3 SHUTDOWN send failed"))?;
                 stream.shutdown().await?;
             } else {
                 terminate(
@@ -125,27 +144,24 @@ impl Connector {
         }
 
         if buffer[5] & 0xFE != 0 {
-            debug!(%local_addr, %remote_addr, "Reserved flags {:#x} set in contact header", buffer[5]);
+            debug!(tcpcl.flags = %format_args!("{:#x}", buffer[5]), "contact header has reserved flags set");
         }
 
         if buffer[5] & 1 != 0 {
             if let Some(tls_config) = self.context.tls.clone() {
-                debug!(%local_addr, %remote_addr, "Initiating TLS handshake");
+                trace!("TLS handshake starting");
                 return self
                     .tls_handshake(stream, remote_addr, local_addr, tls_config)
-                    .await
-                    .inspect_err(|e| {
-                        debug!(%local_addr, %remote_addr, "TLS session negotiation failed: {e}")
-                    });
+                    .await;
             }
-            debug!(%local_addr, %remote_addr, "TLS requested by peer but no TLS configuration provided");
+            debug!("TLS requested by peer, not used, no TLS configured");
         } else if self
             .context
             .tls
             .as_ref()
             .is_some_and(|tls| tls.is_required())
         {
-            debug!(%local_addr, %remote_addr, "Peer does not support TLS, but TLS is required by configuration");
+            debug!("contact header refused, TLS required and not offered by peer");
             terminate(
                 MessageCodec::new_framed(stream, self.context.segment_mru.get()),
                 SessionTermReasonCode::ContactFailure,
@@ -157,7 +173,7 @@ impl Connector {
             return Err(Error::InvalidProtocol);
         }
 
-        debug!(%local_addr, %remote_addr, "New TCP (NO-TLS) connection connected");
+        debug!("contact header accepted without TLS");
         let segment_mru = self.context.segment_mru.get();
         self.new_active(
             local_addr,
@@ -178,12 +194,12 @@ impl Connector {
     ) -> Result<(), Error> {
         let server_name = if let Some(configured_name) = tls_config.server_name() {
             ServerName::try_from(configured_name.to_string()).map_err(|e| {
-                error!("Invalid configured server name for TLS: {e}");
+                error!(error = %e, "TLS server name in the configuration is not valid");
                 Error::InvalidProtocol
             })?
         } else if remote_addr.ip().is_loopback() {
             ServerName::try_from("localhost").map_err(|e| {
-                error!("Invalid server name for TLS: {e}");
+                error!(error = %e, "TLS server name is not valid");
                 Error::InvalidProtocol
             })?
         } else {
@@ -192,12 +208,12 @@ impl Connector {
         };
 
         let connector = tls_config.connector();
-        let tls_stream = connector.connect(server_name, stream).await.map_err(|e| {
-            debug!(%local_addr, %remote_addr, "TLS session key negotiation failed: {e}");
-            Error::InvalidProtocol
-        })?;
+        let tls_stream = connector
+            .connect(server_name, stream)
+            .await
+            .map_err(Error::TlsHandshake)?;
 
-        debug!(%local_addr, %remote_addr, "TLS session key negotiation completed");
+        debug!("TLS handshake completed");
 
         let segment_mru = self.context.segment_mru.get();
         self.new_active(
@@ -224,7 +240,7 @@ impl Connector {
             + Send
             + 'static,
     {
-        debug!(%local_addr, %remote_addr, "Sending SESS_INIT");
+        trace!("SESS_INIT sending");
 
         transport
             .send(Message::SessionInit(SessionInitMessage {
@@ -235,11 +251,9 @@ impl Connector {
                 ..Default::default()
             }))
             .await
-            .inspect_err(
-                |e| debug!(%local_addr, %remote_addr, "Failed to send SESS_INIT message: {e:?}"),
-            )?;
+            .inspect_err(|e| debug!(error = %e, "SESS_INIT send failed"))?;
 
-        debug!(%local_addr, %remote_addr, "Reading SESS_INIT");
+        trace!("SESS_INIT reading");
 
         let peer_init = loop {
             match next_with_timeout(
@@ -248,12 +262,11 @@ impl Connector {
                 &self.context.task_cancel_token,
             )
             .await
-            .inspect_err(
-                |e| debug!(%local_addr, %remote_addr, "Failed to receive SESS_INIT message: {e:?}"),
-            )? {
+            .inspect_err(|e| debug!(error = %e, "SESS_INIT not received"))?
+            {
                 Message::SessionInit(init) => break init,
                 msg => {
-                    debug!(%local_addr, %remote_addr, "Unexpected message while waiting for SESS_INIT: {msg:?}");
+                    debug!(tcpcl.message = ?msg.message_type(), "message rejected, SESS_INIT expected");
 
                     transport
                         .send(Message::Reject(MessageRejectMessage {
@@ -261,14 +274,10 @@ impl Connector {
                             rejected_message: msg.message_type() as u8,
                         }))
                         .await
-                        .inspect_err(
-                            |e| debug!(%local_addr, %remote_addr, "Failed to send message: {e:?}"),
-                        )?;
+                        .inspect_err(|e| debug!(error = %e, "MSG_REJECT send failed"))?;
                 }
             };
         };
-
-        debug!(%local_addr, %remote_addr, "Received SESS_INIT {peer_init:?}");
 
         // RFC 9174 Section 4.7: the keepalive is the minimum of the two
         // SESS_INIT values.
@@ -278,10 +287,23 @@ impl Connector {
             .negotiate(peer_init.keepalive_interval)
             .get();
 
+        debug!(
+            peer.node = peer_init.node_id.as_ref().map(display),
+            tcpcl.keepalive = keepalive_interval,
+            tcpcl.segment_mru = peer_init.segment_mru,
+            tcpcl.transfer_mru = peer_init.transfer_mru,
+            "SESS_INIT received"
+        );
+
         for i in &peer_init.session_extensions {
             if i.item_flags.critical {
                 // No extension is supported, so a critical one ends the
                 // session.
+                debug!(
+                    peer.node = peer_init.node_id.as_ref().map(display),
+                    tcpcl.extension = i.item_type,
+                    "SESS_INIT refused, unsupported critical extension"
+                );
                 terminate(
                     transport,
                     SessionTermReasonCode::ContactFailure,
@@ -312,6 +334,7 @@ impl Connector {
             self.context.sink.clone(),
             peer_node,
             peer_addr,
+            true,
             keepalive_duration,
             negotiate_segment_mtu(segment_mtu, peer_init.segment_mru),
             // Clamped to the allocator's bound in u64, so the accumulation
@@ -322,9 +345,14 @@ impl Connector {
             cancel_token,
         );
 
-        hardy_async::spawn!(self.tasks, "active_session_writer", async move {
-            writer_task.run().await;
-        });
+        hardy_async::spawn!(
+            self.tasks,
+            "active_session_writer",
+            async move {
+                writer_task.run().await;
+            }
+            .in_current_span()
+        );
 
         self.spawn_session(
             session,
@@ -359,22 +387,32 @@ impl Connector {
         let local_addr = connection.local_addr;
         let (registered_tx, registered_rx) = oneshot::channel();
 
-        hardy_async::spawn!(self.tasks, "active_session_task", async move {
-            registry
-                .register_session(sink, connection, remote_addr, Origin::Dialled, node_id)
-                .await;
+        hardy_async::spawn!(
+            self.tasks,
+            "active_session_task",
+            async move {
+                debug!(
+                    peer.addr = %ClaAddress::Tcp(remote_addr),
+                    peer.node = node_id.as_ref().map(display),
+                    local.addr = %local_addr,
+                    "session established"
+                );
 
-            metrics::counter!("tcpclv4.session.established").increment(1);
+                registry
+                    .register_session(sink, connection, remote_addr, Origin::Dialled, node_id)
+                    .await;
 
-            // Nobody is waiting if the dial was dropped.
-            _ = registered_tx.send(());
+                metrics::counter!("tcpclv4.session.established").increment(1);
 
-            session.run(ingest_rx).await;
+                // Nobody is waiting if the dial was dropped.
+                _ = registered_tx.send(());
 
-            debug!(%local_addr, %remote_addr, "Session closed");
+                session.run(ingest_rx).await;
 
-            registry.unregister_session(&local_addr, &remote_addr).await
-        });
+                registry.unregister_session(&local_addr, &remote_addr).await
+            }
+            .in_current_span()
+        );
 
         // The task signals before it runs the session, so the signal is lost
         // only with the runtime.
@@ -415,6 +453,38 @@ mod tests {
         assert!(matches!(
             connector.connect(&addr).await,
             Err(Error::InvalidProtocol)
+        ));
+        server.await.unwrap();
+    }
+
+    // A handshake the peer answers with bytes that are not TLS returns its
+    // cause, so the dialler's log names TLS rather than the contact header.
+    #[tokio::test]
+    async fn a_failed_tls_handshake_returns_its_cause() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0u8; 6];
+            stream.read_exact(&mut header).await.unwrap();
+            stream.write_all(b"dtn!\x04\x01").await.unwrap();
+            stream.write_all(b"not a TLS server hello").await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+
+        let tls = Tls::builder()
+            .dangerous()
+            .insecure_skip_verify()
+            .build()
+            .unwrap();
+        let connector = Connector {
+            tasks: Arc::new(TaskPool::new()),
+            context: test_context(Some(Arc::new(tls))),
+        };
+        assert!(matches!(
+            connector.connect(&addr).await,
+            Err(Error::TlsHandshake(_))
         ));
         server.await.unwrap();
     }

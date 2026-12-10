@@ -1,8 +1,11 @@
 use core::num::NonZeroU32;
 
+use futures::{FutureExt, select_biased};
 use hardy_bpv7::eid::{Eid, NodeId};
+use time::OffsetDateTime;
 
 use super::*;
+use churn::{PeerChurn, RECONNECT_WINDOW, Report};
 
 // CLA registry uses hardy_async::sync::spin::Mutex because:
 // 1. All operations are O(1) HashMap lookups/inserts
@@ -26,6 +29,12 @@ pub struct Cla {
     // Value: (known EIDs for the peer, peer_id in PeerTable)
     // An empty EID vec means a Neighbour (EID not yet known; no RIB entry installed)
     peers: hardy_async::sync::spin::Mutex<HashMap<ClaAddress, (Vec<NodeId>, u32)>>,
+}
+
+impl Cla {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 impl PartialEq for Cla {
@@ -189,7 +198,7 @@ impl ClaRegistryBuilder {
         let hash_map::Entry::Vacant(e) = self.clas.entry(name.clone()) else {
             return Err(cla::Error::AlreadyExists(name));
         };
-        info!("Inserted CLA: {name}");
+        debug!(cla = %name, "CLA configured");
         e.insert(PendingCla { cla, policy, init });
         Ok(())
     }
@@ -215,6 +224,7 @@ impl ClaRegistryBuilder {
             peers,
             poll_channel_depth,
             tasks: hardy_async::TaskPool::new(),
+            churn: Default::default(),
         })
     }
 }
@@ -231,6 +241,7 @@ pub struct ClaRegistry {
     peers: Arc<peers::PeerTable>,
     poll_channel_depth: usize,
     tasks: hardy_async::TaskPool,
+    churn: Arc<hardy_async::sync::spin::Mutex<PeerChurn>>,
 }
 
 impl ClaRegistry {
@@ -252,7 +263,7 @@ impl ClaRegistry {
                 )
                 .await
             {
-                error!("Failed to activate configured CLA {name}: {e}");
+                error!(cla = %name, error = %e, "configured CLA not registered");
             }
         }
     }
@@ -339,7 +350,7 @@ impl ClaRegistry {
             .await;
 
         metrics::gauge!("bpa.cla.registered").increment(1.0);
-        info!("Registered CLA: {name}");
+        info!(cla = %name, "CLA registered");
 
         Ok(node_ids)
     }
@@ -377,7 +388,7 @@ impl ClaRegistry {
             }
         }
 
-        info!("Unregistered CLA: {}", cla.name);
+        info!(cla = %cla.name, "CLA unregistered");
     }
 
     async fn add_peer(
@@ -410,7 +421,13 @@ impl ClaRegistry {
 
         let cla_name = cla.name.clone();
 
-        debug!("Added new peer {peer_id}: [{node_ids:?}] at {cla_addr} via CLA {cla_name}");
+        let node = node_list(node_ids);
+        let key = churn_key(&cla_addr, &node);
+        let report = self.churn.lock().added(&key, OffsetDateTime::now_utc());
+        log_peer_change(&report, &cla_name, &cla_addr, &node, true);
+        if let Report::Quiet(epoch) = report {
+            self.settle_later(key, epoch, cla_name.clone(), cla_addr.clone(), node);
+        }
 
         // Construct the peer complete, then publish: the table only ever
         // holds working peers.
@@ -452,16 +469,89 @@ impl ClaRegistry {
             return false;
         };
 
+        let node = node_list(&node_ids);
+        let report = self
+            .churn
+            .lock()
+            .removed(&churn_key(cla_addr, &node), OffsetDateTime::now_utc());
+        log_peer_change(&report, &cla.name, cla_addr, &node, false);
+
         self.peers.remove(peer_id).await;
         for node_id in node_ids {
             self.rib.remove_forward(node_id, peer_id).await;
             metrics::gauge!("bpa.fib.entries", "cla" => cla.name.clone()).decrement(1.0);
         }
 
-        debug!("Removed peer {peer_id}");
-
         true
     }
+
+    // Logs a reconnect loop's end at info once its last reconnect has stayed
+    // up for the reconnect window.
+    fn settle_later(
+        &self,
+        key: String,
+        epoch: u64,
+        cla_name: Arc<str>,
+        cla_addr: ClaAddress,
+        node: String,
+    ) {
+        let churn = self.churn.clone();
+        let cancel = self.tasks.cancel_token().clone();
+        hardy_async::spawn!(self.tasks, "peer_settle", async move {
+            select_biased! {
+                _ = cancel.cancelled().fuse() => return,
+                _ = hardy_async::time::sleep(RECONNECT_WINDOW).fuse() => {}
+            }
+            let Some(reconnects) = churn.lock().settle(&key, epoch) else {
+                return;
+            };
+            info!(
+                cla = %cla_name,
+                peer.addr = %cla_addr,
+                peer.node = %node,
+                peer.reconnects = reconnects,
+                "peer added"
+            );
+        });
+    }
+}
+
+// A peer's churn is tracked by the nodes it presented, or by its address
+// when it presented none.
+fn churn_key(cla_addr: &ClaAddress, node: &str) -> String {
+    if node.is_empty() {
+        cla_addr.to_string()
+    } else {
+        node.to_string()
+    }
+}
+
+// A node that reconnects in a loop is logged at debug until it stays up
+// (L22).
+fn log_peer_change(report: &Report, cla: &str, cla_addr: &ClaAddress, node: &str, added: bool) {
+    match (report, added) {
+        (Report::Info, true) => {
+            info!(cla = %cla, peer.addr = %cla_addr, peer.node = %node, "peer added")
+        }
+        (Report::Info, false) => {
+            info!(cla = %cla, peer.addr = %cla_addr, peer.node = %node, "peer removed")
+        }
+        (Report::Quiet(_), true) => {
+            debug!(cla = %cla, peer.addr = %cla_addr, peer.node = %node, "peer added")
+        }
+        (Report::Quiet(_), false) => {
+            debug!(cla = %cla, peer.addr = %cla_addr, peer.node = %node, "peer removed")
+        }
+    }
+}
+
+// The node IDs a peer presented, space-separated, for its `peer.node` field.
+fn node_list(node_ids: &[NodeId]) -> String {
+    node_ids
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]

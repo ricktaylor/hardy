@@ -12,13 +12,14 @@ use std::{
 };
 
 use hardy_async::TaskPool;
+use hardy_bpa::cla::ClaAddress;
 // Aliased beside tokio's `TcpListener`, which the service wraps.
 use tokio::net::{TcpListener, TcpStream};
 use tower::{Service, ServiceBuilder, ServiceExt as _};
 use trace_err::*;
 #[cfg(feature = "instrument")]
 use tracing::instrument;
-use tracing::{debug, error, info, warn};
+use tracing::{Instrument as _, error, info, info_span, trace, warn};
 
 use crate::connection::context::ConnectionContext;
 
@@ -73,15 +74,13 @@ impl Listener {
     #[cfg_attr(feature = "instrument", instrument(skip(tasks, listener)))]
     pub async fn listen(self, tasks: Arc<TaskPool>, listener: StdTcpListener) {
         let Ok(listener) = TcpListener::from_std(listener)
-            .inspect_err(|e| error!("Failed to register the TCP listener with the runtime: {e:?}"))
+            .inspect_err(|e| error!(error = %e, "TCP listener not started"))
         else {
             return;
         };
 
-        match listener.local_addr() {
-            Ok(address) => info!("TCP server listening on {address}"),
-            Err(_) => info!("TCP server listening"),
-        }
+        let local_addr = listener.local_addr().ok();
+        info!(local.addr = local_addr.map(display), "TCP listener started");
 
         let mut svc = ServiceBuilder::new()
             .rate_limit(
@@ -96,18 +95,23 @@ impl Listener {
                     Ok(_) => {
                         match svc.call(()).await {
                             Ok((stream,remote_addr)) => {
-                                debug!(%remote_addr, "New TCP connection");
+                                let span = info_span!(
+                                    "session",
+                                    peer.addr = %ClaAddress::Tcp(remote_addr),
+                                    local.addr = stream.local_addr().ok().map(display),
+                                );
+                                span.in_scope(|| trace!("TCP connection accepted"));
                                 // Spawn immediately to prevent head-of-line blocking
                                 let context = self.context.clone();
                                 hardy_async::spawn!(tasks, "passive_session_task", async move {
                                     context.new_contact(stream, remote_addr).await
-                                });
+                                }.instrument(span));
                             }
-                            Err(e) => warn!("Failed to accept connection: {e}")
+                            Err(e) => warn!(local.addr = local_addr.map(display), error = %e, "TCP connection not accepted")
                         }
                     }
                     Err(e) => {
-                        warn!("Listener closed: {e}");
+                        error!(local.addr = local_addr.map(display), error = %e, "TCP listener stopped");
                         break;
                     }
                 },

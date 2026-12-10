@@ -1,5 +1,6 @@
 use hardy_async::async_trait;
 use hardy_bpv7::eid::NodeId;
+use tracing::info;
 #[cfg(feature = "instrument")]
 use tracing::instrument;
 
@@ -292,11 +293,17 @@ impl Bpa {
         // responses.
 
         self.rib.shutdown_agents().await;
+        info!("routing agents stopped");
         self.cla_registry.shutdown().await;
+        info!("CLAs stopped");
         self.service_registry.shutdown(&self.rib).await;
+        info!("services stopped");
         self.rib.shutdown().await;
+        info!("routing stopped");
         self.dispatcher.shutdown().await;
+        info!("dispatcher stopped");
         self.store.shutdown().await;
+        info!("storage stopped");
     }
 }
 

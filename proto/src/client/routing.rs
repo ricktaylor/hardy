@@ -1,5 +1,6 @@
 use super::*;
 use proto::routing::*;
+use tracing::info_span;
 
 struct Sink {
     proxy: RpcProxy<AgentToBpa, BpaToAgent>,
@@ -75,7 +76,7 @@ impl ProxyHandler for Handler {
 
     async fn on_notify(&self, msg: Self::RMsg) -> Option<Self::SMsg> {
         {
-            warn!("Ignoring unsolicited response: {msg:?}");
+            unexpected_msg!("unsolicited gRPC response ignored", msg);
             None
         }
     }
@@ -95,8 +96,13 @@ pub async fn register_routing_agent(
     let mut client = routing_agent_client::RoutingAgentClient::connect(grpc_addr.clone())
         .await
         .map_err(|e| {
-            error!("Failed to connect to gRPC server '{grpc_addr}': {e}");
-            hardy_bpa::routing::Error::Internal(e.into())
+            hardy_bpa::routing::Error::Internal(
+                format!(
+                    "failed to connect to gRPC server '{grpc_addr}': {}",
+                    ErrorChain(&e)
+                )
+                .into(),
+            )
         })?
         .max_encoding_message_size(crate::MAX_MESSAGE_SIZE)
         .max_decoding_message_size(crate::MAX_MESSAGE_SIZE);
@@ -107,8 +113,9 @@ pub async fn register_routing_agent(
         .register(tokio_stream::wrappers::ReceiverStream::new(rx))
         .await
         .map_err(|e| {
-            error!("Routing agent registration failed: {e}");
-            hardy_bpa::routing::Error::Internal(e.into())
+            hardy_bpa::routing::Error::Internal(
+                format!("gRPC registration failed: {}", StatusText(&e)).into(),
+            )
         })?
         .into_inner();
 
@@ -120,13 +127,13 @@ pub async fn register_routing_agent(
     )
     .await
     .map_err(|e| {
-        error!("Failed to send registration: {e}");
-        hardy_bpa::routing::Error::Internal(e.into())
+        hardy_bpa::routing::Error::Internal(
+            format!("gRPC registration not sent: {}", StatusText(&e)).into(),
+        )
     })? {
         None => return Err(hardy_bpa::routing::Error::Disconnected),
         Some(bpa_to_agent::Msg::Register(response)) => response,
         Some(msg) => {
-            error!("Routing agent registration failed: Unexpected response: {msg:?}");
             return Err(hardy_bpa::routing::Error::Internal(
                 tonic::Status::internal(format!("Unexpected response: {msg:?}")).into(),
             ));
@@ -142,8 +149,7 @@ pub async fn register_routing_agent(
             Ok::<_, hardy_bpv7::eid::Error>(v)
         })
         .map_err(|e| {
-            error!("Failed to parse node IDs in response: {e}");
-            hardy_bpa::routing::Error::Internal(e.into())
+            hardy_bpa::routing::Error::Internal(format!("BPA sent an invalid node ID: {e}").into())
         })?;
 
     let handler = Box::new(Handler {
@@ -151,14 +157,20 @@ pub async fn register_routing_agent(
     });
 
     // Start the proxy
-    let proxy = RpcProxy::run(channel_sender, channel_receiver, handler, Side::Client);
+    let proxy = RpcProxy::run(
+        channel_sender,
+        channel_receiver,
+        handler,
+        Side::Client,
+        info_span!("grpc_session", routing.agent = %name, bpa.addr = %grpc_addr),
+    );
 
     // Call on_register()
     agent
         .on_register(Box::new(Sink { proxy }), node_ids.as_slice())
         .await;
 
-    info!("Proxy routing agent {name} started");
+    debug!(routing.agent = %name, bpa.addr = %grpc_addr, "registered with remote BPA");
     Ok(node_ids)
 }
 

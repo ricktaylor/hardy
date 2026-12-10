@@ -216,20 +216,16 @@ impl Config {
     // env var, then the platform default (`/etc/hardy/bpa` on Unix).
     // Environment variables prefixed with `HARDY_BPA_SERVER_` override file values.
     pub fn load(config_file: Option<PathBuf>) -> Result<Config, Error> {
-        const CONFIG_FILE_VAR: &str = "HARDY_BPA_SERVER_CONFIG_FILE";
-
-        let config_file = config_file
-            .or_else(|| std::env::var(CONFIG_FILE_VAR).ok().map(PathBuf::from))
-            .unwrap_or_else(default_config_path);
+        let config_file = Self::resolve_path(config_file);
 
         let source_file = ::config::File::with_name(&config_file.to_string_lossy());
-        // `CONFIG_FILE_VAR` is consumed above to locate the file; exclude
+        // `CONFIG_FILE_VAR` is consumed by `resolve_path` to locate the file; exclude
         // it from the override source so the strict schema does not refuse
         // it as an unknown `config-file` key. Iterating the OS environment
         // skips non-Unicode variables instead of panicking on them.
         let overrides: ::config::Map<String, String> = std::env::vars_os()
             .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
-            .filter(|(key, _)| key != CONFIG_FILE_VAR)
+            .filter(|(key, _)| key != Self::CONFIG_FILE_VAR)
             .collect();
         let source_env = ::config::Environment::with_prefix("HARDY_BPA_SERVER")
             .prefix_separator("_")
@@ -243,9 +239,16 @@ impl Config {
             .add_source(source_env)
             .build()?
             .try_deserialize()?;
-
-        eprintln!("Loaded configuration from '{}'", config_file.display());
         Ok(config)
+    }
+
+    const CONFIG_FILE_VAR: &str = "HARDY_BPA_SERVER_CONFIG_FILE";
+
+    // The file `load` reads for `config_file`.
+    pub fn resolve_path(config_file: Option<PathBuf>) -> PathBuf {
+        config_file
+            .or_else(|| std::env::var(Self::CONFIG_FILE_VAR).ok().map(PathBuf::from))
+            .unwrap_or_else(default_config_path)
     }
 }
 

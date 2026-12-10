@@ -6,7 +6,7 @@ use tokio_util::{
     bytes::{Buf as _, BufMut as _, Bytes, BytesMut},
     codec::{Decoder, Encoder, Framed},
 };
-use tracing::debug;
+use tracing::trace;
 
 /// The TCPCLv4 message codec's failures: bytes that do not decode as the
 /// RFC 9174 wire dialect, and the I/O errors of the framed stream.
@@ -305,7 +305,7 @@ impl From<u8> for ExtensionItemFlags {
     fn from(value: u8) -> Self {
         let reserved = value & 0xFE;
         if reserved != 0 {
-            debug!("Parsing an extension item with reserved flag bits set: {reserved:#x}");
+            trace!(tcpcl.flags = %format_args!("{reserved:#x}"), "extension item has reserved flags set");
         }
         Self {
             critical: value & 1 != 0,
@@ -367,10 +367,7 @@ impl From<u8> for SessionTermMessageFlags {
 
         flags.reserved = value & 0xFE;
         if flags.reserved != 0 {
-            debug!(
-                "Parsing session term message with reserved flag bits set: {:#x}",
-                flags.reserved
-            );
+            trace!(tcpcl.flags = %format_args!("{:#x}", flags.reserved), "SESS_TERM has reserved flags set");
         }
         flags
     }
@@ -411,11 +408,11 @@ impl From<u8> for SessionTermReasonCode {
             4 => Self::ContactFailure,
             5 => Self::ResourceExhaustion,
             n @ 6..=0xEF => {
-                debug!("Parsing session term message with unassigned reason code: {n}");
+                trace!(tcpcl.reason = n, "SESS_TERM has an unassigned reason code");
                 Self::Unassigned(n)
             }
             n @ 0xF0..=0xFF => {
-                debug!("Parsing session term message with private reason code: {n}");
+                trace!(tcpcl.reason = n, "SESS_TERM has a private reason code");
                 Self::Private(n)
             }
         }
@@ -484,11 +481,11 @@ impl From<u8> for MessageRejectionReasonCode {
             2 => Self::Unsupported,
             3 => Self::Unexpected,
             n @ 0 | n @ 4..=0xEF => {
-                debug!("Parsing rejection message with unassigned reason code: {n}");
+                trace!(tcpcl.reason = n, "MSG_REJECT has an unassigned reason code");
                 Self::Unassigned(n)
             }
             n @ 0xF0..=0xFF => {
-                debug!("Parsing rejection message with private reason code: {n}");
+                trace!(tcpcl.reason = n, "MSG_REJECT has a private reason code");
                 Self::Private(n)
             }
         }
@@ -560,11 +557,14 @@ impl From<u8> for TransferRefuseReasonCode {
             5 => Self::ExtensionFailure,
             6 => Self::SessionTerminating,
             n @ 7..=0xEF => {
-                debug!("Parsing transfer refuse message with unassigned reason code: {n}");
+                trace!(
+                    tcpcl.reason = n,
+                    "XFER_REFUSE has an unassigned reason code"
+                );
                 Self::Unassigned(n)
             }
             n @ 0xF0..=0xFF => {
-                debug!("Parsing transfer refuse message with private reason code: {n}");
+                trace!(tcpcl.reason = n, "XFER_REFUSE has a private reason code");
                 Self::Private(n)
             }
         }
@@ -750,10 +750,7 @@ impl From<u8> for TransferSegmentMessageFlags {
 
         flags.reserved = value & 0xFC;
         if flags.reserved != 0 {
-            debug!(
-                "Parsing transfer segment message with reserved flag bits set: {:#x}",
-                flags.reserved
-            );
+            trace!(tcpcl.flags = %format_args!("{:#x}", flags.reserved), "XFER_SEGMENT has reserved flags set");
         }
         flags
     }

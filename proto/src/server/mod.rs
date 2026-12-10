@@ -3,14 +3,83 @@
 //! This module provides gRPC server implementations that allow remote CLAs,
 //! services, and applications to connect to a BPA instance.
 
+use std::collections::BTreeMap;
+
 use super::*;
-use hardy_async::sync::spin::Once;
+use hardy_async::{CancellationToken, sync::spin::Once};
 use proxy::*;
 
 mod application;
 mod cla;
 mod routing;
 mod service;
+
+/// The streams the server holds open, each named by its service and the name
+/// it registered, for the shutdown log.
+#[derive(Clone, Default)]
+struct OpenStreams(Arc<Mutex<StreamTable>>);
+
+#[derive(Default)]
+struct StreamTable {
+    next_id: u64,
+    names: BTreeMap<u64, String>,
+}
+
+impl OpenStreams {
+    fn open(&self, service: &'static str) -> OpenStream {
+        let mut table = self.0.lock();
+        let id = table.next_id;
+        table.next_id += 1;
+        table.names.insert(id, service.to_string());
+        OpenStream {
+            streams: self.clone(),
+            service,
+            id,
+        }
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.0.lock().names.values().cloned().collect()
+    }
+}
+
+/// One open stream; dropping it removes it from its [`OpenStreams`].
+struct OpenStream {
+    streams: OpenStreams,
+    service: &'static str,
+    id: u64,
+}
+
+impl OpenStream {
+    fn name(&self, registered: impl core::fmt::Display) {
+        if let Some(name) = self.streams.0.lock().names.get_mut(&self.id) {
+            *name = format!("{}:{registered}", self.service);
+        }
+    }
+}
+
+impl Drop for OpenStream {
+    fn drop(&mut self) {
+        self.streams.0.lock().names.remove(&self.id);
+    }
+}
+
+/// Holds a session until its stream closes, or until the server stops, which
+/// closes the stream: the graceful shutdown waits for every open stream, and a
+/// registered component's stream otherwise stays open until the BPA
+/// unregisters it.
+async fn hold<S, R>(proxy: &RpcProxy<S, R>, server: &CancellationToken)
+where
+    R: RecvMsg + Send + 'static,
+    R::Msg: Send,
+    S: SendMsg + Send + 'static,
+    S::Msg: Send,
+{
+    tokio::select! {
+        () = proxy.cancelled() => {}
+        () = server.cancelled() => proxy.shutdown().await,
+    }
+}
 
 fn to_timestamp(t: time::OffsetDateTime) -> prost_types::Timestamp {
     prost_types::Timestamp {
@@ -54,6 +123,7 @@ pub struct GrpcServer {
     listener: std::net::TcpListener,
     local_addr: std::net::SocketAddr,
     session_tasks: hardy_async::TaskPool,
+    streams: OpenStreams,
 }
 
 impl GrpcServer {
@@ -68,23 +138,25 @@ impl GrpcServer {
         }
 
         let tasks = hardy_async::TaskPool::new();
+        let streams = OpenStreams::default();
         let mut routes = tonic::service::Routes::builder();
         for svc in &config.services {
             match svc.as_str() {
                 "application" => {
-                    routes.add_service(application::new_application_service(&bpa, &tasks));
+                    routes
+                        .add_service(application::new_application_service(&bpa, &tasks, &streams));
                 }
                 "cla" => {
-                    routes.add_service(cla::new_cla_service(&bpa, &tasks));
+                    routes.add_service(cla::new_cla_service(&bpa, &tasks, &streams));
                 }
                 "service" => {
-                    routes.add_service(service::new_endpoint_service(&bpa, &tasks));
+                    routes.add_service(service::new_endpoint_service(&bpa, &tasks, &streams));
                 }
                 "routing" => {
-                    routes.add_service(routing::new_routing_agent_service(&bpa, &tasks));
+                    routes.add_service(routing::new_routing_agent_service(&bpa, &tasks, &streams));
                 }
                 s => {
-                    warn!("Ignoring unknown gRPC service {s}");
+                    warn!(grpc.service = %s, "gRPC service unknown, not hosted");
                 }
             }
         }
@@ -94,8 +166,9 @@ impl GrpcServer {
         let local_addr = listener.local_addr()?;
 
         info!(
-            "gRPC server hosting {:?}, listening on {local_addr}",
-            config.services
+            local.addr = %local_addr,
+            grpc.services = %config.services.join(" "),
+            "gRPC server listening"
         );
 
         Ok(Self {
@@ -103,6 +176,7 @@ impl GrpcServer {
             listener,
             local_addr,
             session_tasks: tasks,
+            streams,
         })
     }
 
@@ -130,12 +204,25 @@ impl GrpcServer {
             tokio::net::TcpListener::from_std(self.listener)?,
         )
         .with_nodelay(Some(true));
+        let streams = self.streams.clone();
+        let sessions = self.session_tasks.cancel_token().clone();
         tonic::transport::Server::builder()
             .add_routes(self.routes)
             .add_service(health_service)
-            .serve_with_incoming_shutdown(incoming, cancel.cancelled())
+            .serve_with_incoming_shutdown(incoming, async move {
+                cancel.cancelled().await;
+                let names = streams.names();
+                info!(
+                    grpc.streams = names.len(),
+                    grpc.sessions = %names.join(" "),
+                    "gRPC server stopping, closing open streams"
+                );
+                sessions.cancel();
+            })
             .await?;
+        info!("gRPC streams closed, waiting for sessions to end");
         self.session_tasks.shutdown().await;
+        info!("gRPC server stopped");
         Ok(())
     }
 }

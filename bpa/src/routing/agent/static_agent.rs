@@ -45,7 +45,7 @@ impl RoutingAgent for StaticRoutingAgent {
                 .add_route(pattern.clone(), action.clone(), *priority)
                 .await
             {
-                warn!("Rejected route {pattern} => {action}: {e}");
+                warn!(route = %pattern, route.action = %action, error = %e, "static route refused");
             }
         }
         self.sink.call_once(|| sink);
