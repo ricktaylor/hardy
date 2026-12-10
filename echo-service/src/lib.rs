@@ -30,6 +30,7 @@ use hardy_bpv7::{
     parse::{Parsed, parse},
     status_report::ReasonCode,
 };
+use time::OffsetDateTime;
 use tracing::{debug, warn};
 
 // RFC 9171 §4.1: the payload block's block number is 1.
@@ -74,27 +75,27 @@ impl EchoService {
         }
     }
 
-    async fn echo(&self, data: hardy_bpa::Bytes) -> Result<(), hardy_bpa::Error> {
+    async fn echo(&self, bundle_id: &Id, data: hardy_bpa::Bytes) -> Result<(), hardy_bpa::Error> {
         let Some(Registration { endpoint, sink }) = self.registration.get() else {
             return Ok(());
         };
 
         // A malformed bundle is a permanent failure: an error would park it
         // for a retry that cannot succeed. Only a failed send is transient.
-        let Ok(Parsed { data, bundle, .. }) =
-            parse(data).inspect_err(|e| debug!("Failed to parse incoming bundle: {e:?}"))
-        else {
+        let Ok(Parsed { data, bundle, .. }) = parse(data).inspect_err(
+            |e| debug!(bundle.id = %bundle_id, error = ?e, "Failed to parse incoming bundle"),
+        ) else {
             return Ok(());
         };
 
         // A bundle from the null endpoint has no return path, and an echoed
         // administrative record would reflect status reports and loop.
         if bundle.primary.id.source.is_null() {
-            debug!("Not echoing bundle from the null endpoint");
+            debug!(bundle.id = %bundle_id, "Not echoing bundle from the null endpoint");
             return Ok(());
         }
         if bundle.primary.flags.is_admin_record {
-            debug!("Not echoing administrative record");
+            debug!(bundle.id = %bundle_id, "Not echoing administrative record");
             return Ok(());
         }
 
@@ -103,12 +104,12 @@ impl EchoService {
         // request is another echo service's response (see docs/design.md,
         // "Requests from echo service endpoints").
         if is_echo_service_endpoint(&bundle.primary.id.source, endpoint) {
-            debug!("Not echoing bundle from an echo service endpoint");
+            debug!(bundle.id = %bundle_id, "Not echoing bundle from an echo service endpoint");
             return Ok(());
         }
 
         let Some(payload_block) = bundle.blocks.get(&PAYLOAD_BLOCK_NUMBER) else {
-            debug!("Incoming bundle has no payload block");
+            debug!(bundle.id = %bundle_id, "Incoming bundle has no payload block");
             return Ok(());
         };
 
@@ -116,17 +117,18 @@ impl EchoService {
         // payload, and the service holds no keys (see docs/design.md, "Encrypted
         // payloads").
         if payload_block.bcb.is_some() {
-            debug!("Not echoing encrypted payload");
+            debug!(bundle.id = %bundle_id, "Not echoing encrypted payload");
             return Ok(());
         }
 
         let Some(payload) = payload_block.payload(&data) else {
-            debug!("Incoming bundle has no payload data");
+            debug!(bundle.id = %bundle_id, "Incoming bundle has no payload data");
             return Ok(());
         };
         let crc_type = payload_block.crc_type;
 
         debug!(
+            bundle.id = %bundle_id,
             source = %bundle.primary.id.source,
             destination = %bundle.primary.destination,
             "Received bundle, building echo response"
@@ -167,12 +169,15 @@ impl EchoService {
                     .build(payload.into())
             })
             .and_then(|builder| builder.build(CreationTimestamp::now()))
-            .inspect_err(|e| debug!("Failed to build echo response: {e:?}"))
+            .inspect_err(
+                |e| debug!(bundle.id = %bundle_id, error = ?e, "Failed to build echo response"),
+            )
         else {
             return Ok(());
         };
 
         debug!(
+            bundle.id = %bundle_id,
             source = %bundle.primary.destination,
             destination = %bundle.primary.id.source,
             "Sending echo response"
@@ -180,9 +185,9 @@ impl EchoService {
 
         sink.send(&mut hardy_bpa::Bytes::from(response))
             .await
-            .inspect_err(|e| {
-                warn!("Failed to send echo response: {e:?}");
-            })?;
+            .inspect_err(
+                |e| warn!(bundle.id = %bundle_id, error = ?e, "Failed to send echo response"),
+            )?;
 
         Ok(())
     }
@@ -217,7 +222,7 @@ impl hardy_bpa::services::Service for EchoService {
         _from: &Eid,
         _kind: StatusNotify,
         _reason: ReasonCode,
-        _timestamp: Option<time::OffsetDateTime>,
+        _timestamp: Option<OffsetDateTime>,
     ) {
     }
 
@@ -225,13 +230,13 @@ impl hardy_bpa::services::Service for EchoService {
     // bpa/docs/streaming_pipeline_design.md).
     async fn on_deliver(
         &self,
-        _bundle_id: &Id,
-        _expiry: time::OffsetDateTime,
+        bundle_id: &Id,
+        _expiry: OffsetDateTime,
         total_len: u64,
         stream: &mut dyn Receiver<Segment>,
     ) -> hardy_bpa::services::Result<()> {
         let data = buffer_stream(stream, total_len).await?;
-        self.echo(data).await.map_err(Into::into)
+        self.echo(bundle_id, data).await.map_err(Into::into)
     }
 }
 
