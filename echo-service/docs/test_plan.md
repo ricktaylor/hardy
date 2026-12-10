@@ -5,18 +5,18 @@
 | **Functional Area** | Bundle Echo Service |
 | **Module** | `echo-service` |
 | **Implements** | `hardy_bpa::services::Service` trait |
-| **Standard** | [draft-taylor-dtn-echo-service](https://datatracker.ietf.org/doc/draft-taylor-dtn-echo-service/) |
+| **Standard** | [draft-ietf-dtn-echo-service](https://datatracker.ietf.org/doc/html/draft-ietf-dtn-echo-service-00) |
 | **Requirements Ref** | None (application-level service, no LLRs) |
 | **Test Suite ID** | PLAN-ECHO-01 |
 | **Version** | 1.1 |
 
 ## 1. Introduction
 
-This document details the testing strategy for the `echo-service` crate. This service implements draft-taylor-dtn-echo-service: it receives bundles at a well-known endpoint, builds a fresh response bundle with the bpv7 `Builder` that reflects the payload to the request's source, and sends it back through the BPA pipeline.
+This document details the testing strategy for the `echo-service` crate. This service implements draft-ietf-dtn-echo-service: it receives bundles at a well-known endpoint, builds a fresh response bundle with the bpv7 `Builder` that reflects the payload to the request's source, and sends it back through the BPA pipeline.
 
 ## 2. Requirements Mapping
 
-This crate implements draft-taylor-dtn-echo-service. There are no formal LLRs assigned to this crate. Correct behaviour is verified in isolation through the `Service` trait and end-to-end through interop testing.
+This crate implements draft-ietf-dtn-echo-service. There are no formal LLRs assigned to this crate. Correct behaviour is verified in isolation through the `Service` trait and end-to-end through interop testing.
 
 ## 3. Test Coverage
 

@@ -1,10 +1,10 @@
 # hardy-echo-service Design
 
-In-process echo service implementing [draft-taylor-dtn-echo-service](https://datatracker.ietf.org/doc/html/draft-taylor-dtn-echo-service-01) for bundle round-trip testing.
+In-process echo service implementing [draft-ietf-dtn-echo-service](https://datatracker.ietf.org/doc/html/draft-ietf-dtn-echo-service-00) for bundle round-trip testing.
 
 ## Design Goals
 
-- **Conformance.** Produce, for each request bundle, exactly the response bundle that draft-taylor-dtn-echo-service Section 3.2 specifies, and no other bundle.
+- **Conformance.** Produce, for each request bundle, exactly the response bundle that draft-ietf-dtn-echo-service Section 3.3 specifies, and no other bundle.
 
 - **Interoperability.** Produce a response that the widest range of BPv7 implementations accepts, since the service's purpose is to verify connectivity with peers that may implement less of RFC 9171 than Hardy does.
 
@@ -34,11 +34,11 @@ The service implements `hardy_bpa::services::Service` rather than the higher-lev
 
 ### A fresh bundle rather than an edited copy
 
-The response is built with the `hardy_bpv7` `Builder` from the request's fields, not by editing the request in place. Revision -00 of the draft described the response as the request with its endpoints swapped, and an earlier version of this crate edited the request accordingly. Revision -01 forbids reusing the request's creation timestamp, forbids copying the control flags wholesale, and makes reproducing extension blocks optional, so a copy would have to be unpicked field by field; building a new bundle states the response's content directly. The cost is one copy of the payload into the response.
+The response is built with the `hardy_bpv7` `Builder` from the request's fields, not by editing the request in place. draft-taylor-dtn-echo-service-00 described the response as the request with its endpoints swapped, and an earlier version of this crate edited the request accordingly. Its successor, now draft-ietf-dtn-echo-service-00, forbids reusing the request's creation timestamp, forbids copying the control flags wholesale, and makes reproducing extension blocks optional, so a copy would have to be unpicked field by field; building a new bundle states the response's content directly. The cost is one copy of the payload into the response.
 
 ### Which request fields the response takes
 
-Each field follows draft-taylor-dtn-echo-service Section 3.2.2 and Section 3.2.3:
+Each field follows draft-ietf-dtn-echo-service Section 3.3.2 and Section 3.3.2.1:
 
 - Destination and source are the request's source and the endpoint the request was addressed to.
 - The lifetime is the request's, which the draft permits and the BPA bounds by its local policy like any bundle the node sources.
@@ -80,7 +80,7 @@ When compiled with the `echo` feature, the server instantiates an `EchoService` 
 
 ## Standards Compliance
 
-- [draft-taylor-dtn-echo-service-01](https://datatracker.ietf.org/doc/html/draft-taylor-dtn-echo-service-01), Section 3.2: when a response is sent, and the response's primary block, control flags, payload block, and extension blocks. The service reproduces no extension block from the request; the BPA adds those its outbound processing requires.
+- [draft-ietf-dtn-echo-service-00](https://datatracker.ietf.org/doc/html/draft-ietf-dtn-echo-service-00), Section 3.3: when a response is sent, and the response's primary block, control flags, payload block, and extension blocks. The service reproduces no extension block from the request; the BPA adds those its outbound processing requires.
 - [RFC 9171](https://www.rfc-editor.org/rfc/rfc9171.html) Section 4.3.1 and Section 4.3.2: the primary block's CRC type is non-zero, and the payload block's CRC type is the request's.
 
 ## Testing

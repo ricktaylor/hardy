@@ -2,7 +2,7 @@
 //!
 //! Implements a simple echo (ping) service: for each received bundle it builds a
 //! fresh response bundle that reflects the payload back to the sender, conforming
-//! to the BPv7 Echo Service specification (draft-taylor-dtn-echo-service). The
+//! to the BPv7 Echo Service specification (draft-ietf-dtn-echo-service). The
 //! response is a freshly-sourced bundle (new creation timestamp) sourced from the
 //! pinged endpoint and addressed to the request's source; only the payload is
 //! reflected, in a payload block with the request payload block's CRC type. The
@@ -253,10 +253,10 @@ fn requested_status_reports(flags: &Flags) -> bool {
         || flags.delete_report_requested
 }
 
-// draft-taylor-dtn-echo-service: the response reflects do-not-fragment,
-// mirrors the status-report flags and report-status-time only when the
-// request asked for reports, and takes the node-sourced default for every
-// other flag.
+// draft-ietf-dtn-echo-service §3.3.2.1: the response copies `do_not_fragment`,
+// mirrors the four status-report-request flags and `report_status_time` only
+// when the request asked for a status report, and takes the default for every
+// other bundle processing control flag.
 fn response_flags(request: &Flags) -> Flags {
     let mut flags = Flags {
         do_not_fragment: request.do_not_fragment,

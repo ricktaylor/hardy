@@ -4,7 +4,7 @@
 | :--- | :--- |
 | **Module** | `hardy-echo-service` |
 | **Crate version** | `0.2.0` |
-| **Standard** | [draft-taylor-dtn-echo-service](https://datatracker.ietf.org/doc/draft-taylor-dtn-echo-service/) |
+| **Standard** | [draft-ietf-dtn-echo-service](https://datatracker.ietf.org/doc/html/draft-ietf-dtn-echo-service-00) |
 | **Test Plans** | [`PLAN-ECHO-01`](test_plan.md), [`PLAN-INTEROP-01`](../../tests/interop/docs/test_plan.md) |
 
 ## 1. Functional Coverage Summary

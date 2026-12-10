@@ -1,6 +1,6 @@
 # hardy-echo-service
 
-DTN Bundle Echo Service implementing [draft-taylor-dtn-echo-service](https://datatracker.ietf.org/doc/draft-taylor-dtn-echo-service/).
+DTN Bundle Echo Service implementing [draft-ietf-dtn-echo-service](https://datatracker.ietf.org/doc/html/draft-ietf-dtn-echo-service-00).
 
 Part of the [Hardy](https://github.com/ricktaylor/hardy) DTN Bundle Protocol implementation.
 Implements the `Service` trait from hardy-bpa. Parses each incoming bundle, swaps
