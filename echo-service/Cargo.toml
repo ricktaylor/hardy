@@ -30,4 +30,7 @@ tracing = { version = "0.1", default-features = false }
 time = { version = "0.3", default-features = false }
 
 [dev-dependencies]
+# The tests encrypt a request's payload block.
+hardy-bpv7 = { version = "0.6", path = "../bpv7", features = ["rfc9173"] }
+rand = { version = "0.10", default-features = false, features = ["alloc", "sys_rng"] }
 tokio = { version = "1", features = ["macros", "rt"] }

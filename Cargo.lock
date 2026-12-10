@@ -2096,6 +2096,7 @@ dependencies = [
  "hardy-async",
  "hardy-bpa",
  "hardy-bpv7",
+ "rand 0.10.4",
  "time",
  "tokio",
  "tracing",

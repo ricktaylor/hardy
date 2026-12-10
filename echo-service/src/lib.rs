@@ -85,16 +85,24 @@ impl EchoService {
             return Ok(());
         }
 
-        let Some((payload, crc_type)) =
-            bundle.blocks.get(&PAYLOAD_BLOCK_NUMBER).and_then(|block| {
-                block
-                    .payload(&data)
-                    .map(|payload| (payload, block.crc_type))
-            })
-        else {
+        let Some(payload_block) = bundle.blocks.get(&PAYLOAD_BLOCK_NUMBER) else {
             debug!("Incoming bundle has no payload block");
             return Ok(());
         };
+
+        // RFC 9172 §1.4 makes this node the security acceptor of a BCB over the
+        // payload, and the service holds no keys (see docs/design.md, "Encrypted
+        // payloads").
+        if payload_block.bcb.is_some() {
+            debug!("Not echoing encrypted payload");
+            return Ok(());
+        }
+
+        let Some(payload) = payload_block.payload(&data) else {
+            debug!("Incoming bundle has no payload data");
+            return Ok(());
+        };
+        let crc_type = payload_block.crc_type;
 
         debug!(
             source = %bundle.primary.id.source,

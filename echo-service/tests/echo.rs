@@ -12,6 +12,10 @@ use hardy_bpa::{
 use hardy_bpv7::{
     // `Flags` is the bundle's; the block's flags are aliased (C20).
     block::{Flags as BlockFlags, Type},
+    bpsec::{
+        encryptor::{Context as EncryptContext, Encryptor},
+        key::{EncAlgorithm, Key, Operation, Type as KeyType},
+    },
     builder::Builder,
     bundle::{Flags, Id},
     crc::CrcType,
@@ -20,6 +24,7 @@ use hardy_bpv7::{
     parse::{Parsed, parse},
 };
 use hardy_echo_service::EchoService;
+use rand::{TryRng, rngs::SysRng};
 use time::OffsetDateTime;
 
 // A `ServiceSink` that records the bytes of every bundle the service sends.
@@ -206,4 +211,37 @@ async fn the_response_primary_block_keeps_crc32c() {
     let responses = deliver(&request).await;
     let Parsed { bundle, .. } = only_response(&responses);
     assert_eq!(bundle.primary.crc_type, CrcType::CRC32_CASTAGNOLI);
+}
+
+// RFC 9172 §1.4 makes the destination the security acceptor of a BCB over the
+// payload; the service holds no keys, so it reflects nothing rather than the
+// ciphertext.
+#[tokio::test]
+async fn no_response_to_an_encrypted_payload() {
+    let source: Eid = "ipn:1.1".parse().unwrap();
+    let (bundle, data) = Builder::new(source.clone(), ENDPOINT.parse().unwrap())
+        .with_lifetime(LIFETIME)
+        .with_payload(b"echo-me".as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+
+    // Immaterial key value: generated per the no-literal-keys rule.
+    let mut key_bytes = vec![0u8; 32];
+    SysRng.try_fill_bytes(&mut key_bytes).unwrap();
+    let key = Key {
+        key_type: KeyType::octet_sequence(key_bytes),
+        key_algorithm: None,
+        enc_algorithm: Some(EncAlgorithm::A256GCM),
+        operations: Some([Operation::Encrypt].into_iter().collect()),
+        id: None,
+        key_use: None,
+    };
+    let request = Encryptor::new(&bundle, &data)
+        .encrypt_block(1, EncryptContext::AES_GCM(Default::default()), source, &key)
+        .map_err(|(_, e)| e)
+        .unwrap()
+        .rebuild()
+        .unwrap();
+
+    assert!(deliver(&request).await.is_empty());
 }

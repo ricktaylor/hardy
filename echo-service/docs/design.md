@@ -46,6 +46,10 @@ Each field follows draft-taylor-dtn-echo-service Section 3.2.2 and Section 3.2.3
 - The "bundle must not be fragmented" flag is copied.
 - Every other flag takes its default; in particular the administrative record and application acknowledgement flags are never set.
 
+### Encrypted payloads
+
+A request whose payload block is the target of a Block Confidentiality Block gets no response. RFC 9172 Section 1.4 makes the bundle destination the security acceptor of every security block it receives, so the BCB is for this node to process, and the service has no keys with which to do so. The BPA decrypts the payload for the `Application` trait but hands the `Service` trait the bundle as received, so the service would otherwise reflect the ciphertext in an unprotected payload block, bytes the requester never sent. The alternative of asking the BPA for a decrypted payload is a change to the `Service` contract rather than to this crate.
+
 ### Payload block CRC type
 
 The response payload block carries the request payload block's CRC type, including no CRC when the request had none; the primary block always carries CRC-32C.
@@ -54,7 +58,7 @@ RFC 9171 Section 4.3.2 leaves the CRC of a canonical block optional, and the dra
 
 ### Permanent and transient failures
 
-A request that does not parse, that comes from the null endpoint, that is an administrative record, or that has no payload block gets no response, and `on_deliver` returns success so that the BPA does not retry a delivery that cannot succeed. Only a failed submission of the response is returned as an error, since the BPA can retry it.
+A request that does not parse, that comes from the null endpoint, that is an administrative record, that has no payload block, or whose payload block is under a Block Confidentiality Block gets no response, and `on_deliver` returns success so that the BPA does not retry a delivery that cannot succeed. Only a failed submission of the response is returned as an error, since the BPA can retry it.
 
 ## Integration
 

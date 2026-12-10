@@ -38,6 +38,7 @@ The service is registered with a `ServiceSink` that records every bundle it send
 | **Report flags and report-to** | `the_response_mirrors_the_report_flags_and_report_to` | A request asking for delivery reports with status time, report-to `ipn:9.9` | The response asks for the same reports and reports to `ipn:9.9`. |
 | **Payload block CRC type** | `the_response_payload_block_takes_the_request_payload_crc_type` | One request per CRC type (none, CRC-16 X.25, CRC-32C) on the payload block | The response payload block has the request's CRC type and the request's payload. |
 | **Primary block CRC type** | `the_response_primary_block_keeps_crc32c` | A request with CRC-16 X.25 on the primary block and no CRC on the payload block | The response primary block has CRC-32C. |
+| **Encrypted payload** | `no_response_to_an_encrypted_payload` | A request whose payload block is encrypted under a BCB-AES-GCM operation with a generated key | No response is sent. |
 
 ### Unit Tests (`src/lib.rs`)
 
