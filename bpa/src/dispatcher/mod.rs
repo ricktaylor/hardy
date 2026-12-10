@@ -200,7 +200,7 @@ impl Dispatcher {
 
     // The cap as an in-memory accumulation bound: the wire cap, which the
     // construction-time clamp guarantees fits a `usize`.
-    // TODO: interim seam — the streaming pipeline derives the whole-bundle
+    // TODO: interim method — the streaming pipeline derives the whole-bundle
     // length in the u64 domain and spools payloads to storage, removing this
     // usize-domain bound entirely (see docs/streaming_pipeline_design.md).
     fn max_bundle_size_mem(&self) -> usize {

@@ -16,7 +16,7 @@
 //!
 //! Blocks inserted through this editor are valid targets for its own
 //! `replace`/`remove`: a fresh insert is by definition an uncovered
-//! extension block, so every gate above still holds.
+//! extension block, so every check above still holds.
 //!
 //! An edit that would make a malformed bundle is refused at call time instead
 //! of failing at the owner's rebuild or at the receiver's decoders. What the

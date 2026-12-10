@@ -469,8 +469,8 @@ fn non_canonical_rewriting_rejects_outer_tag() {
     tagged.extend_from_slice(&[0xD9, 0xD9, 0xF7]); // Tag 55799
     tagged.extend_from_slice(&data);
 
-    // The tag-wrapped form is rejected at the parse layer's first-byte
-    // gate (the first byte isn't 0x9F), and the error reports the byte.
+    // The tag-wrapped form is rejected by the parse layer's first-byte
+    // check (the first byte isn't 0x9F), and the error reports the byte.
     assert!(matches!(
         parse::parse(Bytes::copy_from_slice(&tagged)),
         Err(Error::NotABundle(0xD9))
@@ -478,9 +478,9 @@ fn non_canonical_rewriting_rejects_outer_tag() {
 }
 
 // RFC 9171 §4.1: the only legal outer-array head byte is 0x9F. The
-// first-byte gate classifies everything else from that single byte, with
+// first-byte check classifies everything else from that single byte, with
 // error variants that carry no owned data — adversarial garbage is rejected
-// without a heap allocation. Only the head byte is stamped below; the gate
+// without a heap allocation. Only the head byte is stamped below; the check
 // never reads further.
 #[test]
 fn first_byte_gate_classifies_non_bundles() {
@@ -510,7 +510,7 @@ fn first_byte_gate_classifies_non_bundles() {
 }
 
 // RFC 9171 §4.1 permits no CBOR tags on a block array, so a tag head at a
-// block position can never become valid input. The block gate refuses a
+// block position can never become valid input. The block check refuses a
 // tag run from its first byte without reading it — adversarial garbage at
 // the BPA's core ingress must not buy per-tag work or a per-tag
 // allocation on the reject path (the one constant field-label box
@@ -529,7 +529,7 @@ fn block_gate_rejects_tag_head_as_not_canonical() {
         .extent
         .start as usize;
 
-    // A single tag and a long run classify identically: the gate never
+    // A single tag and a long run classify identically: the check never
     // reads past the first byte of the run.
     for run in [1, 65_536] {
         let mut evil = data[..block_start].to_vec();
@@ -541,7 +541,7 @@ fn block_gate_rejects_tag_head_as_not_canonical() {
             source,
         }) = parse::parse(Bytes::from(evil))
         else {
-            panic!("a tag run of {run} at a block position must fail the block gate");
+            panic!("a tag run of {run} at a block position must fail the block check");
         };
         assert!(
             matches!(source.as_ref(), Error::NotCanonical),
@@ -647,7 +647,7 @@ fn non_tag24_block_data_head_is_rejected() {
             source,
         }) = parse::parse(Bytes::from(evil))
         else {
-            panic!("{why} on block data must fail the block-data gate");
+            panic!("{why} on block data must fail the block-data check");
         };
         assert!(
             matches!(source.as_ref(), Error::NotCanonical),

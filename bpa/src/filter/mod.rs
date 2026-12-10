@@ -1,4 +1,4 @@
-//! The filter subsystem — the embedder's extension seam on the bundle
+//! The filter subsystem — the embedder's extension point on the bundle
 //! pipeline.
 //!
 //! Three kinds: read-only [`Verifier`]s (Ingress, Originate and Deliver),

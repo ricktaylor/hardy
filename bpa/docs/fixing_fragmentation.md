@@ -31,7 +31,7 @@ The 2026-07-16 examination sharpens the severity: because the `Failed` path dele
 ### What full §5.9 support needs
 
 - `FragmentSet` must hold *trimmed* ranges decided at insert time by arrival order: on insert, clip the new fragment's payload range against the extents already covered (possibly splitting it), rather than keying whole fragments by raw offset.
-- The completeness gate in `poll_fragments()` (`adu_totals >= total_adu_len`) must sum material extents, not raw payload lengths, or completion fires early on overlapping sets.
+- The completeness check in `poll_fragments()` (`adu_totals >= total_adu_len`) must sum material extents, not raw payload lengths, or completion fires early on overlapping sets.
 - The copy loop in `reassemble()` then slices each stored payload sub-range; the tiling invariant holds by construction.
 - §5.9 requires the reassembled ADU to replace the payload of the fragment whose material extents include offset zero — the current "fragment 0" special-casing needs re-deriving from material extents, not from a raw offset-0 key.
 

@@ -12,7 +12,7 @@ The rejected alternative is progressive reassembly by random-access writes: each
 
 ## Decisions at a glance
 
-1. The divert decision is policy: an Ingress **Classifier sets a `reassemble` flag**; unset defaults to destination locality. The filter chain runs **once per ADU**, at the first fragment only (today it runs per fragment — [`filter_subsystem_design.md`](filter_subsystem_design.md) describes the built seam).
+1. The divert decision is policy: an Ingress **Classifier sets a `reassemble` flag**; unset defaults to destination locality. The filter chain runs **once per ADU**, at the first fragment only (today it runs per fragment — [`filter_subsystem_design.md`](filter_subsystem_design.md) describes the filter chain as built).
 2. Reception status reports fire **per fragment** at reception (RFC 9171 §5.6 reports the bundle received — the fragment).
 3. The stored partial is a **full wire-form bundle** — parseable at every step, "best so far" literally: the reaper, restart, and completion all see a real bundle.
 4. The merge is **reception-driven, one pull chain, store-paced back-pressure**: the fragment's validated stream feeds the store directly through a splice; no staged intermediate blob, no funnel task. Sibling merges serialize under a transient per-ADU permit (a new `hardy_async::sync::AsyncMutex`); a dedicated `storage::channel` per-ADU write seat is ledgered as the possible ultimate shape once the storage tranche lands true streaming backends.
@@ -127,7 +127,7 @@ RFC 9172 §5.2: security on fragments cannot be evaluated until reassembly. Rece
 
 ## Implementation programme
 
-Its own tranche, sequenced after the streamed originate entry points; the usual train discipline (each package staged and gate-verified, committed before the next).
+Its own tranche, sequenced after the streamed originate entry points; the usual train discipline (each package staged with fmt, Clippy and the tests passing, committed before the next).
 
 - **P1 — bpv7:** built: `Parsed::check` defers every operation on a fragment, reception stores a fragment unchecked, and the stitcher restores the payload under its operations (`Editor::restore_block`), with pipeline tests: a fragment carrying a payload BIB is stored and forwarded as received; the reassembled whole verifies; a tampered fragment fails at the completion re-run.
 - **P2 — bpa data model (dormant):** `Coverage` + hardening, ported with its tests from PR #507's `bpa/src/fragmentation/coverage.rs`; `ReassemblyState` on `BundleMetadata`; `ReassemblyPending` unit variant + backend codecs and migrations; `update_reassembled` in all three backends; `status_label` + metrics; reaper/restart arms. Gates green with no producers.

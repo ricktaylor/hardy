@@ -56,7 +56,7 @@ The embedded BPA has no store, so neither subcommand can hold a bundle until a r
 
 The `Application` trait rather than `Service` is the right level here. The BPA parses administrative records itself and hands the application typed status notifications, and `bp send` needs nothing from a bundle beyond those and a delivered payload.
 
-The payload is read before the runtime is built. `--payload` carries text from the command line, `--file` a path, and `--file -` standard input; both doors are blocking reads, and standard input waits on whoever is writing it, so reading the payload first keeps a runtime, a BPA and a connection to the peer from being held open while an operator has not finished typing.
+The payload is read before the runtime is built. `--payload` carries text from the command line, `--file` a path, and `--file -` standard input; reading a file and reading standard input both block, and standard input waits on whoever is writing it, so reading the payload first keeps a runtime, a BPA and a connection to the peer from being held open while an operator has not finished typing.
 
 The command ends on the first event that decides the bundle's fate: a delivery or deletion report for the bundle it sent, or any bundle delivered to its source endpoint, which is what an echo service sends back. Nothing correlates that bundle with the one sent — the payload is the operator's and an echo is not required to reflect anything identifying — so a bundle that arrives at the source endpoint for some other reason ends the wait too. Reception and forwarding reports are printed but do not end the wait, since more are expected.
 

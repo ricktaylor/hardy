@@ -790,7 +790,7 @@ mod tests {
         }
     }
 
-    // Gates on the predecessor's edit being visible with consistent extents:
+    // Checks that the predecessor's edit is visible with consistent extents:
     // the inserted block decodes from the rewritten bytes, and the payload
     // still reads back intact.
     struct BlockExpecter;
