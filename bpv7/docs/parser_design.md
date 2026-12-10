@@ -53,7 +53,7 @@ Verification (§C7) reads plaintext recovered earlier: encrypted BIB bodies from
 
 A Previous Node, Bundle Age or Hop Count block's data is wire truth as far as RFC 9171 §4.4 defines it, so the parse decodes the plaintext ones once, into `Parsed::per_hop` beside the `Bundle`, and rejects data that does not decode. What the values mean, the hop limit, the expiry, the previous node to reflect to, is the consumer's; so is decoding a block §C8 decrypted, with the same decoder (`PerHopFields::decode`), since the parse holds only ciphertext for it.
 
-### The keyless / keyed seam
+### The keyless / keyed split
 
 Classification (§A), run in `finish`, and the per-OperationSet structural checks (`bpsec::{bib,bcb}::OperationSet::check`) need no keys and are the structural parser's; decrypt/verify (§B/§C7/§C8) and the edit cascade need a `KeySource`. Splitting helpers at that key boundary means a caller can run the keyless checks with no key material at all, and the structural parser and the keyed pass can share one source of truth for the structural rules.
 

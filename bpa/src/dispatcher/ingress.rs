@@ -328,7 +328,7 @@ impl Dispatcher {
             });
         }
 
-        // Every arrival spools through the store's streaming seam — the
+        // Every arrival spools through the store's streaming write — the
         // resident head may include payload bytes, or the whole bundle, so
         // there is one store path, not a resident/streamed fork. Reception
         // owns the validation: a `ValidatingReceiver` decorates the arrival

@@ -48,7 +48,8 @@ pub enum Error {
     /// A bundle stream completed with fewer bytes than its declared
     /// `total_len`. An implementation may size buffers — or frame a
     /// transfer — from the declared length before pulling the first
-    /// segment, so an under-delivering producer is rejected at the seam.
+    /// segment, so an under-delivering producer is rejected when its stream
+    /// completes.
     /// The fields are wire-size-domain `u64`.
     #[error("Bundle stream delivered {size} bytes of the {expected} declared")]
     PayloadUnderrun { size: u64, expected: u64 },

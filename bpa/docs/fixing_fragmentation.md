@@ -31,7 +31,7 @@ The 2026-07-16 examination sharpens the severity: because the `Failed` path dele
 ### What full §5.9 support needs
 
 - `FragmentSet` must hold *trimmed* ranges decided at insert time by arrival order: on insert, clip the new fragment's payload range against the extents already covered (possibly splitting it), rather than keying whole fragments by raw offset.
-- The completeness gate in `poll_fragments()` (`adu_totals >= total_adu_len`) must sum material extents, not raw payload lengths, or completion fires early on overlapping sets.
+- The completeness check in `poll_fragments()` (`adu_totals >= total_adu_len`) must sum material extents, not raw payload lengths, or completion fires early on overlapping sets.
 - The copy loop in `reassemble()` then slices each stored payload sub-range; the tiling invariant holds by construction.
 - §5.9 requires the reassembled ADU to replace the payload of the fragment whose material extents include offset zero — the current "fragment 0" special-casing needs re-deriving from material extents, not from a raw offset-0 key.
 
@@ -55,7 +55,7 @@ Hardy's keyed ingress has no fragment exemption: payload-target BIBs verify over
 
 ## 4. Reassembly is the remaining full-materialisation island
 
-The streaming pipeline's memory goal (`streaming_pipeline_design.md` §2.5: peak per-bundle resident memory ≈ header size) does not hold for fragmented traffic. The current path loads every fragment payload fully, assembles into `vec![0; adu_len]`, editor-rebuilds, saves the whole ADU through `Store::save`, then re-enters ingress with the entire ADU as one `Bytes` stream — where `process_received_bundle` re-parses it and spools the same bytes afresh through `Store::save`, deleting the pre-stored copy afterwards. Peak RAM is roughly twice the ADU, and the payload bytes are written to storage three times across the path (fragments, reassembled save, re-entry spool). The seam is the whole-buffer `process_received_bundle` call in `dispatcher/reassemble.rs` (restart orphan re-admission in `dispatcher/restart.rs` has the same shape).
+The streaming pipeline's memory goal (`streaming_pipeline_design.md` §2.5: peak per-bundle resident memory ≈ header size) does not hold for fragmented traffic. The current path loads every fragment payload fully, assembles into `vec![0; adu_len]`, editor-rebuilds, saves the whole ADU through `Store::save`, then re-enters ingress with the entire ADU as one `Bytes` stream — where `process_received_bundle` re-parses it and spools the same bytes afresh through `Store::save`, deleting the pre-stored copy afterwards. Peak RAM is roughly twice the ADU, and the payload bytes are written to storage three times across the path (fragments, reassembled save, re-entry spool). The call to replace is the whole-buffer `process_received_bundle` in `dispatcher/reassemble.rs` (restart orphan re-admission in `dispatcher/restart.rs` has the same shape).
 
 Until then, an ADU whose total length exceeds `max_bundle_size` is never rebuilt: each fragment is dropped at reassembly as it arrives, Depleted storage, reported, since the whole would be refused by the cap as it re-entered reception, and a fragment or total beyond this host's address space is a failed reassembly rather than a fault.
 

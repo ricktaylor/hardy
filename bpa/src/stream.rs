@@ -315,7 +315,7 @@ pub enum BufferError {
 /// stream completing with fewer bytes than `total_len` yields
 /// [`BufferError::Underrun`] — an implementation may have sized buffers or
 /// framed a transfer from the declared length, so an under-delivering
-/// producer fails here at the seam.
+/// producer fails here.
 pub async fn buffer_stream<R: Receiver<Segment> + ?Sized>(
     stream: &mut R,
     total_len: u64,

@@ -635,12 +635,12 @@ impl<'a> BlockTemplate<'a> {
     ) -> Self {
         Self {
             block: block::Block {
-                // Canonicalized here as the invariant every door funnels
-                // through: a stored template never holds an `Unrecognised`
-                // alias of a known code or flag, so type-keyed policy,
-                // replace-by-type matches and flag-reading normalisation over
-                // templates are sound even if a future door forgets its own
-                // canonicalize.
+                // Canonicalized here, in the constructor every method that
+                // adds a block calls: a stored template never holds an
+                // `Unrecognised` alias of a known code or flag, so type-keyed
+                // policy, replace-by-type matches and flag-reading
+                // normalisation over templates are sound even if a future
+                // method forgets its own canonicalize.
                 block_type: block_type.canonicalize(),
                 flags: flags.canonicalize(),
                 crc_type,
@@ -793,10 +793,11 @@ fn test_template() {
         .unwrap();
 }
 
-// The constructor is the backstop every door funnels through: a template
-// never holds an alias of a known code or flag, even from a door that forgot
-// its own canonicalize. Through the public API every door canonicalizes
-// first, so only a direct construction reaches it with an alias.
+// The constructor canonicalizes for every method that adds a block: a
+// template never holds an alias of a known code or flag, even from a method
+// that forgot its own canonicalize. Through the public API every such method
+// canonicalizes first, so only a direct construction reaches it with an
+// alias.
 #[test]
 fn block_template_canonicalizes_its_type_and_flags() {
     let template = BlockTemplate::new(

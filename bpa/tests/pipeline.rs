@@ -5545,8 +5545,9 @@ async fn throughput() {
     eprintln!("Throughput: {count} bundles in {duration:.2?} = {bundles_per_sec:.0} bundles/sec",);
 
     // REQ-13 (>1000 bundles/sec, in memory) is measured by the criterion
-    // benchmark, not gated: a wall-clock gate here fails under build load.
-    // This test pins that every bundle arrives, and reports the rate.
+    // benchmark, not asserted: a wall-clock assertion here fails under
+    // build load. This test pins that every bundle arrives, and reports the
+    // rate.
 
     // `bpa.shutdown()` is not called: 1000 ForwardPending bundles in metadata
     // make the internal poller re-poll indefinitely during shutdown. The BPA

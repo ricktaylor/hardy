@@ -230,7 +230,7 @@ impl Command {
         // peer are an argument error, not a connection failure.
         let transport = ExitCode::or_fail(self.node.transport());
 
-        // Both payload doors are blocking reads, and stdin waits on whoever
+        // Reading the payload file or stdin blocks, and stdin waits on whoever
         // is writing it, so the payload is in hand before the runtime starts.
         let payload = ExitCode::or_fail(self.payload());
 
@@ -463,7 +463,7 @@ mod tests {
     }
 
     // The payload is the text given to --payload, and an empty one when
-    // neither door is used.
+    // neither option is given.
     #[test]
     fn the_payload_is_the_text_or_nothing() {
         assert_eq!(command(&["-p", "hello"]).payload().unwrap(), "hello");

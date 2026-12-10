@@ -182,7 +182,7 @@ impl core::fmt::Display for ClaAddress {
 /// convergence layers that learn their peer's acceptance later: returning
 /// early frees the egress lane while that acknowledgement is in flight, so
 /// a session can pipeline many transfers concurrently. This deferred
-/// callback is the pipelining seam — a `forward` that awaited the final
+/// callback is what allows pipelining — a `forward` that awaited the final
 /// outcome would serialize every lane on a wire round-trip. Local delivery
 /// has no analogue of `Accepted` because `on_deliver` completes in-process,
 /// with no round-trip to wait out.

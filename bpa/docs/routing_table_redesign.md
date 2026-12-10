@@ -1,6 +1,6 @@
 # Routing Table Redesign (DRAFT / RFC)
 
-> **Status: draft for review.** The routing-key-selection and multi-topology-routing design. Its companion, [`filter_subsystem_design.md`](filter_subsystem_design.md), owns the classification-delta *seam*: `route_key` and `route_table` are this tranche's fields on the delta, and `class` is the policy tranche's; everything in this document is the routing tranche. Once implemented this folds into [`routing_subsystem_design.md`](routing_subsystem_design.md) and the draft is retired. Only the first [Sequencing](#sequencing) step is implemented: `route_key` and `route_table` ride the delta and persist in the classification group as the `{table, key}` pair `rib.find` resolves from the bundle's record, and only the default table exists (a record naming any other table is a strict no-match, so the bundle waits). Tables, jumps, the policy epoch's lazy re-derivation, and the compiled FIB are not yet implemented.
+> **Status: draft for review.** The routing-key-selection and multi-topology-routing design. Its companion, [`filter_subsystem_design.md`](filter_subsystem_design.md), owns the classification delta: `route_key` and `route_table` are this tranche's fields on the delta, and `class` is the policy tranche's; everything in this document is the routing tranche. Once implemented this folds into [`routing_subsystem_design.md`](routing_subsystem_design.md) and the draft is retired. Only the first [Sequencing](#sequencing) step is implemented: `route_key` and `route_table` ride the delta and persist in the classification group as the `{table, key}` pair `rib.find` resolves from the bundle's record, and only the default table exists (a record naming any other table is a strict no-match, so the bundle waits). Tables, jumps, the policy epoch's lazy re-derivation, and the compiled FIB are not yet implemented.
 >
 > **Terminology.** This document uses **RIB** for the BPA's routing component (as the code does — `bpa/src/routing`, `rib.find`) and **FIB** for the compiled lookup structure internal to it. The wider "TVR holds the RIB, the BPA holds the FIB" framing lives one level up and is unchanged by this design.
 
@@ -24,7 +24,7 @@ action = lookup(table, key)               default: glob match + specificity orde
 
 This design makes each one right: key and table selection become Classifier concerns (metadata-fed, with a default table), and the lookup becomes an internally-compiled, per-scheme LPM walk with explicit inter-table jumps.
 
-## Key selection — the filter seam
+## Key selection — the filter interface
 
 The RIB lookup generalises to `route_key.unwrap_or(destination)`, where `route_key: Option<Eid>` is a Classifier-set `MetadataDelta` field (see [`filter_subsystem_design.md`](filter_subsystem_design.md)). This is the Linux fwmark shape: classification feeds routing through metadata; the lookup itself stays fixed machinery, and Dispatch stays hook-free.
 
@@ -92,7 +92,7 @@ Fall-through between tables is not engine configuration but an explicit, optiona
 
 The three pieces are decoupled, and the FIB compilation — being a pure performance hack behind an unchanged lookup contract — can land **last**, benchmarked against the matcher it replaces:
 
-1. The classification-delta seam in the filter tranche (Phase 2 ships the delta with slots only); `route_key` and `route_table` joined the delta together with this tranche's first step (the only cross-tranche commitments — both are Classifier-emitted routing inputs, neither is a class property).
+1. The classification delta in the filter tranche (Phase 2 ships the delta with slots only); `route_key` and `route_table` joined the delta together with this tranche's first step (the only cross-tranche commitments — both are Classifier-emitted routing inputs, neither is a class property).
 2. Tables, selection policy, and the jump action on top of the *existing* pattern-matching lookup (mechanism first, representation later).
 3. The compiled FIB (interning + LPM) as a drop-in replacement for the per-table matcher.
 
