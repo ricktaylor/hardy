@@ -60,6 +60,10 @@ The response payload block carries the request payload block's CRC type, includi
 
 RFC 9171 Section 4.3.2 leaves the CRC of a canonical block optional, and the draft does not constrain it, so either a fixed CRC-32C or a mirrored type conforms. Mirroring is chosen for interoperability: a peer that sends a payload block without a CRC, or with CRC-16 X.25, has shown what it emits, and a peer that cannot verify a CRC-32C may delete a bundle that carries one. The primary block is new content sourced by this node, and RFC 9171 Section 4.3.1 requires its CRC type to be non-zero, so it keeps the builder's CRC-32C.
 
+### Reflection safeguards
+
+Section 5.1 and Section 5.3 of the draft ask that the size of the requests an echo service answers, and the rate at which it answers them, be limited, since a request with a forged source directs the response at a victim. The service sets no size limit of its own. The BPA refuses a bundle above its `max-bundle-size` before any service sees it, a response is the same size as its request, and a path size probe such as `bp ping -s` needs the largest payload the network carries; Section 5.3 says these protections need not be implemented by the echo service itself where the BPA can provide them before requests are delivered. The service does not rate-limit responses, and nothing in Hardy declines requests by rate today, which is what draft Section 4.2 means by rate limiting; the BPA's TBF and HTB egress policies delay a CLA's outgoing bundles but decline none. Draft Sections 4.1 and 5.3 let the BPA provide the limit before delivery, where every service's traffic is visible; that is where it belongs, and it is not implemented yet.
+
 ### Permanent and transient failures
 
 A request that does not parse, that comes from the null endpoint, that is an administrative record, that has no payload block, whose payload block is under a Block Confidentiality Block, or whose source is an echo service endpoint gets no response, and `on_deliver` returns success so that the BPA does not retry a delivery that cannot succeed. Only a failed submission of the response is returned as an error, since the BPA can retry it.

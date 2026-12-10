@@ -56,7 +56,15 @@ impl Default for EchoService {
 }
 
 impl EchoService {
-    /// Creates a new `EchoService` with no BPA sink attached.
+    /// Creates an `EchoService` with no BPA sink attached.
+    ///
+    /// The service reflects a payload of any length the BPA delivers.
+    /// draft-ietf-dtn-echo-service §5.3 asks that the size of the requests an
+    /// echo service answers be limited, and lets the BPA provide the limit
+    /// before delivery; here the BPA's bound on the size of a bundle it
+    /// accepts is that limit, since a response is the same size as its
+    /// request and a path size probe (`bp ping -s`) needs the largest payload
+    /// the network carries.
     pub fn new() -> Self {
         EchoService {
             registration: Once::new(),
