@@ -97,10 +97,15 @@ The TCP listener wraps connection acceptance as a Tower `Service`, enabling midd
 ```rust
 tower::ServiceBuilder::new()
     .rate_limit(u64::from(connection_rate_limit.get()), Duration::from_secs(1))
-    .service(ListenerService::new(listener))
+    .service(service_fn(move |()| {
+        let listener = listener.clone();
+        async move { listener.accept().await }
+    }))
 ```
 
 This limits the rate at which connections are accepted (`connection_rate_limit`, default 64 per second) without modifying the core acceptance logic. Future security layers (IP blocking, authentication gates) can be composed as additional middleware.
+
+A failed `accept(2)` leaves the listening socket usable, so the loop logs the error and accepts again. Linux reports an error pending on the connection being accepted as an error from `accept(2)` itself, so `ECONNREFUSED`, `ECONNABORTED` and `ECONNRESET` are per connection and retried at once; everything else, such as the `EMFILE` and `ENFILE` process and system descriptor limits, holds across accepts, so the next accept waits a second rather than spinning on the same error.
 
 ### TLS Integration
 
