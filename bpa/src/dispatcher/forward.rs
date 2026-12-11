@@ -30,7 +30,7 @@ impl Dispatcher {
         };
 
         // Snapshot the routing table before the claim: the parks below
-        // re-check it to close the park-vs-poll window (see park_bundle).
+        // re-check it to close the park-vs-poll window (see retain_bundle).
         let seen = self.rib.table_snapshot();
 
         // A transfer commits at the claim below — the reaper defers an
@@ -107,7 +107,7 @@ impl Dispatcher {
         // BCB, possibly peer-specific) belong after them. The rewrite shifts
         // block extents, so the rebuilt block map replaces the old one. It is
         // in-memory only: parks persist status alone, and a re-dispatch
-        // re-enters from the persisted representation (see park_bundle), so
+        // re-enters from the persisted representation (see retain_bundle), so
         // no exit needs to restore the stored map.
         let mut data = match self.update_extension_blocks(&bundle, data, &next_hop) {
             Ok((new_bundle, data)) => {
@@ -125,7 +125,7 @@ impl Dispatcher {
             }
             Err(PerHopRefusal::Covered(e)) => {
                 warn!("Failed to update extension blocks: {e}");
-                return OfferOutcome::Parked(bundle, bundle::BundleStatus::Waiting, seen);
+                return OfferOutcome::Retained(bundle, bundle::BundleStatus::Waiting, seen);
             }
         };
 
@@ -153,7 +153,7 @@ impl Dispatcher {
                     "CLA indicates neighbour has gone, clearing queue assignment for peer {peer}"
                 );
                 self.store.reset_peer_queue(peer).await;
-                OfferOutcome::Parked(bundle, bundle::BundleStatus::Waiting, seen)
+                OfferOutcome::Retained(bundle, bundle::BundleStatus::Waiting, seen)
             }
             Err(e) => {
                 metrics::counter!("bpa.bundle.forwarding.failed").increment(1);
@@ -167,9 +167,9 @@ impl Dispatcher {
                 // failure can be deterministic and instantaneous, so
                 // re-running dispatch inline here could spin; the retry
                 // waits in Waiting for the next routing or link event —
-                // park_bundle re-dispatches at most once, and only if such
+                // retain_bundle re-dispatches at most once, and only if such
                 // an event landed while this transfer was in flight.
-                OfferOutcome::Parked(bundle, bundle::BundleStatus::Waiting, seen)
+                OfferOutcome::Retained(bundle, bundle::BundleStatus::Waiting, seen)
             }
         }
     }

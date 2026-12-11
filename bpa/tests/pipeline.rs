@@ -4603,7 +4603,7 @@ impl cla::Cla for BlockingCla {
 /// when the flight began and re-enters dispatch — the only path to the
 /// second offer, since no further route events occur.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn forward_failure_park_recheck_redispatches() {
+async fn forward_failure_retention_recheck_redispatches() {
     let bpa = Bpa::builder().build().await.unwrap();
     bpa.start(false).await;
 

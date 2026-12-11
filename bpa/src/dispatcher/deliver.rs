@@ -27,7 +27,7 @@ impl Dispatcher {
 
         // Snapshot the routing table before the claim: the parks in the
         // offer re-check it to close the park-vs-poll window (see
-        // park_bundle).
+        // retain_bundle).
         let seen = self.rib.table_snapshot();
 
         // Delivery commits at the claim below — the reaper defers an
@@ -143,7 +143,7 @@ impl Dispatcher {
                         // For now, park for the next registration (which may
                         // bring usable keys).
                         debug!("Failed to decrypt payload: No valid keys");
-                        return OfferOutcome::Parked(
+                        return OfferOutcome::Retained(
                             bundle,
                             bundle::BundleStatus::WaitingForService {
                                 service: service_eid,
@@ -184,8 +184,8 @@ impl Dispatcher {
             // Park under the registration EID for the next registration; the
             // park re-checks the routing snapshot, so a service that
             // (re-)registered while this delivery was in flight re-dispatches
-            // the bundle instead of stranding it (see park_bundle).
-            return OfferOutcome::Parked(
+            // the bundle instead of stranding it (see retain_bundle).
+            return OfferOutcome::Retained(
                 bundle,
                 bundle::BundleStatus::WaitingForService {
                     service: service_eid,

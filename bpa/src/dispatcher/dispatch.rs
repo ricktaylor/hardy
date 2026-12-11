@@ -84,7 +84,7 @@ impl Dispatcher {
         cla_registry: &cla::registry::ClaRegistry,
     ) {
         // The decision carries the table it was made against: the parks
-        // re-check it to close the park-vs-poll window (see park_bundle). A
+        // re-check it to close the park-vs-poll window (see retain_bundle). A
         // Forward result names the peer, whose egress queue carries the
         // adjacency.
         let decision = self.rib.decide(&bundle);
@@ -177,7 +177,7 @@ impl Dispatcher {
                         // construction — the exact key the re-registration
                         // poll matches.
                         debug!("Service delivery queue closed, parking bundle");
-                        self.park_bundle(
+                        self.retain_bundle(
                             bundle,
                             bundle::BundleStatus::WaitingForService {
                                 service: service.eid().clone(),
@@ -196,7 +196,7 @@ impl Dispatcher {
                     // event re-dispatches it, rather than leaving it stranded
                     // in Dispatching/ForwardPending until lifetime expiry.
                     debug!("CLA forward failed, returning bundle to Waiting");
-                    self.park_bundle(bundle, bundle::BundleStatus::Waiting, &seen)
+                    self.retain_bundle(bundle, bundle::BundleStatus::Waiting, &seen)
                         .await
                 }
             }
@@ -219,7 +219,7 @@ impl Dispatcher {
                     Some(service) => bundle::BundleStatus::WaitingForService { service },
                     None => bundle::BundleStatus::Waiting,
                 };
-                self.park_bundle(bundle, parked, &seen).await
+                self.retain_bundle(bundle, parked, &seen).await
             }
         }
     }
