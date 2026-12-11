@@ -1,164 +1,117 @@
 //! Bundle echo service for the Hardy BPA.
 //!
-//! Implements a simple echo (ping) service: for each received bundle it builds a
-//! fresh response bundle that reflects the payload back to the sender, conforming
-//! to the BPv7 Echo Service specification (draft-taylor-dtn-echo-service). The
-//! response is a freshly-sourced bundle (new creation timestamp) sourced from the
-//! pinged endpoint and addressed to the request's source; only the payload is
-//! reflected, in a payload block with the request payload block's CRC type. The
-//! response is submitted to the BPA for normal forwarding.
+//! Implements the echo service of draft-ietf-dtn-echo-service: for each
+//! request bundle delivered to a registered endpoint, the service builds a
+//! response bundle, sourced from that endpoint and addressed to the request's
+//! source, with its own creation timestamp and the request's payload in a
+//! payload block with the request payload block's CRC type. The response is
+//! submitted to the BPA, which forwards it like any bundle the node sources.
 //!
 //! # Key types
 //!
 //! - [`EchoService`] — the service implementation, one instance per registered endpoint.
+//!
+//! # Feature flags
+//!
+//! - `std` — the standard library (default); `hardy-bpa` does not build without it yet.
+//! - `instrument` — a `tracing` span on each delivery, carrying the bundle id.
+
+use core::fmt::{self, Debug, Formatter};
 
 use hardy_async::sync::spin::Once;
 use hardy_bpa::{
-    async_trait,
-    services::StatusNotify,
+    Bytes, async_trait,
+    services::{self, Service, ServiceSink, StatusNotify},
     stream::{Receiver, Segment, buffer_stream},
 };
-use hardy_bpv7::{
-    // `Flags` is the bundle's; the block's flags are aliased (C20).
-    block::{Flags as BlockFlags, Type},
-    builder::Builder,
-    bundle::{Flags, Id},
-    creation_timestamp::CreationTimestamp,
-    eid::Eid,
-    parse::{Parsed, parse},
-    status_report::ReasonCode,
-};
+use hardy_bpv7::{bundle::Id, eid::Eid, status_report::ReasonCode};
+use time::OffsetDateTime;
+#[cfg(feature = "instrument")]
+use tracing::instrument;
 use tracing::{debug, warn};
+
+mod response;
+
 /// A BPA service that echoes received bundles back to their source.
 ///
-/// A bundle delivered to the registered endpoint is answered with a fresh
-/// bundle that reflects the payload back to its source: the DTN equivalent of
-/// ICMP echo.
+/// A bundle delivered to the registered endpoint is answered with a response
+/// bundle that carries its payload back to its source, as ICMP echo does for
+/// IP.
+#[derive(Default)]
 pub struct EchoService {
-    /// Communication channel back to the BPA, set once during registration.
-    sink: Once<Box<dyn hardy_bpa::services::ServiceSink>>,
+    /// Set once, when the BPA registers the service.
+    registration: Once<Registration>,
 }
 
-impl Default for EchoService {
-    fn default() -> Self {
-        Self::new()
-    }
+/// The endpoint the service is registered on, and the sink the BPA handed it.
+struct Registration {
+    endpoint: Eid,
+    sink: Box<dyn ServiceSink>,
 }
 
 impl EchoService {
-    /// Creates a new `EchoService` with no BPA sink attached.
+    /// Creates an `EchoService` with no BPA sink attached.
+    ///
+    /// The service reflects a payload of any length the BPA delivers.
+    /// draft-ietf-dtn-echo-service §5.3 asks that the size of the requests an
+    /// echo service answers be limited, and lets the BPA provide the limit
+    /// before delivery; here the BPA's bound on the size of a bundle it
+    /// accepts is that limit, since a response is the same size as its
+    /// request and a path size probe (`bp ping -s`) needs the largest payload
+    /// the network carries.
     pub fn new() -> Self {
-        EchoService { sink: Once::new() }
+        EchoService {
+            registration: Once::new(),
+        }
     }
 
+    /// Unregisters the service from the BPA, if it was registered.
     pub async fn unregister(&self) {
-        if let Some(sink) = self.sink.get() {
-            sink.unregister().await;
+        if let Some(registration) = self.registration.get() {
+            registration.sink.unregister().await;
         }
     }
 
-    async fn echo(&self, data: hardy_bpa::Bytes) -> Result<(), hardy_bpa::Error> {
-        let Some(sink) = self.sink.get() else {
+    async fn echo(&self, bundle_id: &Id, data: Bytes) -> services::Result<()> {
+        let Some(Registration { endpoint, sink }) = self.registration.get() else {
             return Ok(());
         };
 
-        // A malformed bundle is a permanent failure: an error would park it
-        // for a retry that cannot succeed. Only a failed send is transient.
-        let Ok(Parsed { data, bundle, .. }) =
-            parse(data).inspect_err(|e| debug!("Failed to parse incoming bundle: {e:?}"))
+        // `Ok` for a request that gets no response completes its delivery; an
+        // `Err` would have the BPA retry a delivery that cannot succeed. Only
+        // a failed send is transient.
+        let Ok(response) = response::build(endpoint, data)
+            .inspect_err(|reason| debug!(bundle.id = %bundle_id, %reason, "Not echoing bundle"))
         else {
             return Ok(());
         };
 
-        // A bundle from the null endpoint has no return path, and an echoed
-        // administrative record would reflect status reports and loop.
-        if bundle.primary.id.source.is_null() {
-            debug!("Not echoing bundle from the null endpoint");
-            return Ok(());
-        }
-        if bundle.primary.flags.is_admin_record {
-            debug!("Not echoing administrative record");
-            return Ok(());
-        }
-
-        let Some((payload, crc_type)) = bundle.blocks.get(&1).and_then(|block| {
-            block
-                .payload(&data)
-                .map(|payload| (payload, block.crc_type))
-        }) else {
-            debug!("Incoming bundle has no payload block");
-            return Ok(());
-        };
-
-        debug!(
-            source = %bundle.primary.id.source,
-            destination = %bundle.primary.destination,
-            "Received bundle, building echo response"
-        );
-
-        // The response is a fresh bundle from the pinged endpoint back to the
-        // request's source, with the request's lifetime, which the BPA bounds
-        // as for any bundle.
-        let mut builder = Builder::new(
-            bundle.primary.destination.clone(),
-            bundle.primary.id.source.clone(),
-        )
-        .with_lifetime(bundle.primary.lifetime)
-        .with_flags(response_flags(&bundle.primary.flags));
-
-        // The response's reports go to the request's report-to, so an observer
-        // follows both legs of the exchange.
-        if requested_status_reports(&bundle.primary.flags) {
-            builder = builder.with_report_to(bundle.primary.report_to.clone());
-        }
-
-        // The payload block takes the request payload block's CRC type,
-        // including no CRC, so a peer that omits the CRC it cannot verify
-        // receives a response without one. RFC 9171 §4.3.2 leaves the CRC of
-        // a canonical block optional. The primary block keeps the builder's
-        // CRC-32C: it is new content, and §4.3.1 requires its CRC type to be
-        // non-zero.
-        //
-        // Building from a parsed bundle is deterministic, so a failure is
-        // permanent too.
-        let Ok((_, response)) = builder
-            .add_extension_block(Type::Payload)
-            .map(|payload_block| {
-                payload_block
-                    .with_flags(BlockFlags {
-                        delete_bundle_on_failure: true,
-                        ..Default::default()
-                    })
-                    .with_crc_type(crc_type)
-                    .build(payload.into())
-            })
-            .and_then(|builder| builder.build(CreationTimestamp::now()))
-            .inspect_err(|e| debug!("Failed to build echo response: {e:?}"))
-        else {
-            return Ok(());
-        };
-
-        debug!(
-            source = %bundle.primary.destination,
-            destination = %bundle.primary.id.source,
-            "Sending echo response"
-        );
-
-        sink.send(&mut hardy_bpa::Bytes::from(response))
+        sink.send(&mut Bytes::from(response))
             .await
             .inspect_err(|e| {
-                warn!("Failed to send echo response: {e:?}");
+                warn!(bundle.id = %bundle_id, error = ?e, "Failed to send echo response");
             })?;
-
         Ok(())
     }
 }
 
+// By hand: the sink is a trait object without `Debug`.
+impl Debug for EchoService {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EchoService")
+            .field("registered", &self.registration.is_completed())
+            .finish()
+    }
+}
+
 #[async_trait]
-impl hardy_bpa::services::Service for EchoService {
-    /// Stores the BPA sink for later use when echoing bundles.
-    async fn on_register(&self, _source: &Eid, sink: Box<dyn hardy_bpa::services::ServiceSink>) {
-        self.sink.call_once(|| sink);
+impl Service for EchoService {
+    /// Stores the endpoint and the sink the responses are sent through.
+    async fn on_register(&self, endpoint: &Eid, sink: Box<dyn ServiceSink>) {
+        self.registration.call_once(|| Registration {
+            endpoint: endpoint.clone(),
+            sink,
+        });
     }
 
     /// Does nothing: the sink is the only resource.
@@ -171,107 +124,24 @@ impl hardy_bpa::services::Service for EchoService {
         _from: &Eid,
         _kind: StatusNotify,
         _reason: ReasonCode,
-        _timestamp: Option<time::OffsetDateTime>,
+        _timestamp: Option<OffsetDateTime>,
     ) {
     }
 
     // Interim: the request is buffered whole before it is parsed (see
     // bpa/docs/streaming_pipeline_design.md).
+    #[cfg_attr(
+        feature = "instrument",
+        instrument(skip_all, fields(bundle.id = %bundle_id))
+    )]
     async fn on_deliver(
         &self,
-        _bundle_id: &Id,
-        _expiry: time::OffsetDateTime,
+        bundle_id: &Id,
+        _expiry: OffsetDateTime,
         total_len: u64,
         stream: &mut dyn Receiver<Segment>,
-    ) -> hardy_bpa::services::Result<()> {
+    ) -> services::Result<()> {
         let data = buffer_stream(stream, total_len).await?;
-        self.echo(data).await.map_err(Into::into)
-    }
-}
-
-fn requested_status_reports(flags: &Flags) -> bool {
-    flags.receipt_report_requested
-        || flags.forward_report_requested
-        || flags.delivery_report_requested
-        || flags.delete_report_requested
-}
-
-// draft-taylor-dtn-echo-service: the response reflects do-not-fragment,
-// mirrors the status-report flags and report-status-time only when the
-// request asked for reports, and takes the node-sourced default for every
-// other flag.
-fn response_flags(request: &Flags) -> Flags {
-    let mut flags = Flags {
-        do_not_fragment: request.do_not_fragment,
-        ..Default::default()
-    };
-    if requested_status_reports(request) {
-        flags.report_status_time = request.report_status_time;
-        flags.receipt_report_requested = request.receipt_report_requested;
-        flags.forward_report_requested = request.forward_report_requested;
-        flags.delivery_report_requested = request.delivery_report_requested;
-        flags.delete_report_requested = request.delete_report_requested;
-    }
-    flags
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn requested_status_reports_is_true_for_any_report_flag() {
-        assert!(!requested_status_reports(&Flags::default()));
-
-        for set in [
-            |f: &mut Flags| f.receipt_report_requested = true,
-            |f: &mut Flags| f.forward_report_requested = true,
-            |f: &mut Flags| f.delivery_report_requested = true,
-            |f: &mut Flags| f.delete_report_requested = true,
-        ] {
-            let mut flags = Flags::default();
-            set(&mut flags);
-            assert!(requested_status_reports(&flags));
-        }
-    }
-
-    #[test]
-    fn response_flags_without_a_report_request_mirror_only_do_not_fragment() {
-        let request = Flags {
-            do_not_fragment: true,
-            report_status_time: true,
-            is_admin_record: true,
-            app_ack_requested: true,
-            ..Default::default()
-        };
-
-        assert_eq!(
-            response_flags(&request),
-            Flags {
-                do_not_fragment: true,
-                ..Default::default()
-            }
-        );
-        assert_eq!(response_flags(&Flags::default()), Flags::default());
-    }
-
-    #[test]
-    fn response_flags_with_a_report_request_mirror_the_report_flags() {
-        let request = Flags {
-            delivery_report_requested: true,
-            delete_report_requested: true,
-            report_status_time: true,
-            ..Default::default()
-        };
-
-        assert_eq!(
-            response_flags(&request),
-            Flags {
-                delivery_report_requested: true,
-                delete_report_requested: true,
-                report_status_time: true,
-                ..Default::default()
-            }
-        );
+        self.echo(bundle_id, data).await
     }
 }

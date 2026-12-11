@@ -65,7 +65,7 @@ bp ping -v=debug ipn:2.0 192.168.1.10:4556
 | `-v, --verbose` | -- | Verbose output (`trace`, `debug`, `info`, `warn`, `error`) |
 | `-t, --ttl` | -- | Hop limit (like IP TTL) |
 | `--lifetime` | auto | Bundle lifetime |
-| `-S, --source` | random ipn endpoint | Source EID, which must name a service |
+| `-S, --source` | random ipn endpoint, service 256–32767 | Source EID, which must name a service |
 | `--via` | destination's node | Node id of the next hop to route the destination through |
 | `--lax-rfc9171` | -- | Relax RFC 9171 ingress checks on received bundles |
 | `--cla` | `tcpclv4` | The built-in `tcpclv4`, or a path to an external CLA binary |
@@ -108,7 +108,7 @@ bp send -W 5s -p hello ipn:2.7 192.168.1.10:4556
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `-S, --source` | random ipn endpoint | Source EID, which must name a service |
+| `-S, --source` | random ipn endpoint, service 256–32767 | Source EID, which must name a service |
 | `--via` | destination's node | Node id of the next hop to route the destination through |
 | `-l, --lifetime` | `1h` | Bundle lifetime |
 | `-r, --report` | none | Status report kind to request (`received`, `forwarded`, `delivered`, `deleted`, `all`); repeatable |

@@ -558,3 +558,72 @@ async fn racing_forward_is_not_stranded_by_unregister() {
 
     bpa.shutdown().await;
 }
+
+// The gate holds the unregistration in its sweep of the first peer, after
+// it has taken the peer map. Nothing withdraws a peer claimed after that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn add_peer_after_unregister_takes_the_peers_is_refused() {
+    let (metadata_store, gates) = SweepGate::new();
+    let bpa = Bpa::builder()
+        .metadata_storage(metadata_store)
+        .build()
+        .await
+        .unwrap();
+    bpa.start(false).await;
+
+    let cla = IngressCla::new();
+    bpa.register_cla(
+        "late-peer".to_string(),
+        cla.clone(),
+        None,
+        cla::ClaInit::default(),
+    )
+    .await
+    .unwrap();
+    let sink = cla.sink.get().unwrap();
+    assert!(
+        sink.add_peer(
+            cla::ClaAddress::Private("first".as_bytes().into()),
+            &[NodeId::Ipn(IpnNodeId {
+                allocator_id: 0,
+                node_number: 3,
+            })],
+        )
+        .await
+        .unwrap()
+    );
+
+    let handle = {
+        let cla = cla.clone();
+        tokio::spawn(async move { cla.sink.get().unwrap().unregister().await })
+    };
+    recv(
+        &gates.qs_entered_rx,
+        "the first peer's ForwardPending sweep",
+    )
+    .await;
+
+    assert!(
+        !sink
+            .add_peer(
+                cla::ClaAddress::Private("late".as_bytes().into()),
+                &[NodeId::Ipn(IpnNodeId {
+                    allocator_id: 0,
+                    node_number: 4,
+                })],
+            )
+            .await
+            .unwrap(),
+        "a peer added after the unregistration took the peer map must be refused"
+    );
+
+    gates.qs_release_tx.send(()).unwrap();
+    recv(
+        &gates.ack_entered_rx,
+        "the first peer's ForwardAckPending sweep",
+    )
+    .await;
+    gates.ack_release_tx.send(()).unwrap();
+    handle.await.unwrap();
+    bpa.shutdown().await;
+}

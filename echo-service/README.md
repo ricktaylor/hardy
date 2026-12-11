@@ -1,11 +1,9 @@
 # hardy-echo-service
 
-DTN Bundle Echo Service implementing [draft-taylor-dtn-echo-service](https://datatracker.ietf.org/doc/draft-taylor-dtn-echo-service/).
+DTN Bundle Echo Service implementing [draft-ietf-dtn-echo-service](https://datatracker.ietf.org/doc/html/draft-ietf-dtn-echo-service-00).
 
 Part of the [Hardy](https://github.com/ricktaylor/hardy) DTN Bundle Protocol implementation.
-Implements the `Service` trait from hardy-bpa. Parses each incoming bundle, swaps
-source and destination EIDs via the bpv7 Editor, and sends the bundle back to the
-originator. Used by `bp ping` and interoperability testing.
+Implements the `Service` trait from hardy-bpa. Parses each request bundle and builds a response bundle with the bpv7 `Builder`, from the service's endpoint back to the request's source, carrying the request's payload. Used by `bp ping` and interoperability testing.
 
 ## Installation
 

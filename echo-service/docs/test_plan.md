@@ -5,18 +5,18 @@
 | **Functional Area** | Bundle Echo Service |
 | **Module** | `echo-service` |
 | **Implements** | `hardy_bpa::services::Service` trait |
-| **Standard** | [draft-taylor-dtn-echo-service](https://datatracker.ietf.org/doc/draft-taylor-dtn-echo-service/) |
+| **Standard** | [draft-ietf-dtn-echo-service](https://datatracker.ietf.org/doc/html/draft-ietf-dtn-echo-service-00) |
 | **Requirements Ref** | None (application-level service, no LLRs) |
 | **Test Suite ID** | PLAN-ECHO-01 |
 | **Version** | 1.1 |
 
 ## 1. Introduction
 
-This document details the testing strategy for the `echo-service` crate. This service implements draft-taylor-dtn-echo-service: it receives bundles at a well-known endpoint, builds a fresh response bundle with the bpv7 `Builder` that reflects the payload to the request's source, and sends it back through the BPA pipeline.
+This document details the testing strategy for the `echo-service` crate. This service implements draft-ietf-dtn-echo-service: it receives bundles at a well-known endpoint, builds a fresh response bundle with the bpv7 `Builder` that reflects the payload to the request's source, and sends it back through the BPA pipeline.
 
 ## 2. Requirements Mapping
 
-This crate implements draft-taylor-dtn-echo-service. There are no formal LLRs assigned to this crate. Correct behaviour is verified in isolation through the `Service` trait and end-to-end through interop testing.
+This crate implements draft-ietf-dtn-echo-service. There are no formal LLRs assigned to this crate. Correct behaviour is verified in isolation through the `Service` trait and end-to-end through interop testing.
 
 ## 3. Test Coverage
 
@@ -38,10 +38,15 @@ The service is registered with a `ServiceSink` that records every bundle it send
 | **Report flags and report-to** | `the_response_mirrors_the_report_flags_and_report_to` | A request asking for delivery reports with status time, report-to `ipn:9.9` | The response asks for the same reports and reports to `ipn:9.9`. |
 | **Payload block CRC type** | `the_response_payload_block_takes_the_request_payload_crc_type` | One request per CRC type (none, CRC-16 X.25, CRC-32C) on the payload block | The response payload block has the request's CRC type and the request's payload. |
 | **Primary block CRC type** | `the_response_primary_block_keeps_crc32c` | A request with CRC-16 X.25 on the primary block and no CRC on the payload block | The response primary block has CRC-32C. |
+| **Encrypted payload** | `no_response_to_an_encrypted_payload` | A request whose payload block is encrypted under a BCB-AES-GCM operation with a generated key | No response is sent. |
+| **Well-known echo source** | `no_response_to_a_request_from_the_well_known_echo_service_number` | A request from `ipn:1.128` | No response is sent. |
+| **Registered echo source** | `no_response_to_a_request_from_the_registered_echo_service_number` | A request from `ipn:1.7` to a service registered on `ipn:2.7` | No response is sent. |
+| **Registered echo source, dtn** | `no_response_to_a_request_from_the_registered_echo_service_name` | A request from `dtn://other/echo` to a service registered on `dtn://node/echo` | No response is sent. |
+| **Own creation timestamp** | `the_response_has_its_own_creation_timestamp` | A request with a clocked creation timestamp | The response's creation timestamp differs from the request's. |
 
-### Unit Tests (`src/lib.rs`)
+### Unit Tests (`src/response.rs`)
 
-The flag derivation is private, so its tests are inline.
+The flag derivation is private to the `response` module, so its tests are inline.
 
 | Test Scenario | Test Function | Expected Output |
 | ----- | ----- | ----- |
