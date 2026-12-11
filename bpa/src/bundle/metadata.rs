@@ -10,6 +10,7 @@ use hardy_cbor::decode::{Head, Marker, parse, parse_exact};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+use super::{creation_time, expiry};
 use crate::{
     Arc,
     cla::ClaAddress,
@@ -90,6 +91,14 @@ struct Classification {
         serde(default, skip_serializing_if = "core::ops::Not::not")
     )]
     add_bundle_age: bool,
+    // A Classifier's decision whether this node reassembles the fragment,
+    // `None` leaving it to the route. It is persisted because reassembly runs
+    // on the processing pool, after the dispatch queue, from the record alone.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    reassemble: Option<bool>,
     // Policy-epoch stamp for lazy restart re-admission — engine bookkeeping
     // with no accessor at all.
     #[cfg_attr(
@@ -190,14 +199,14 @@ impl BundleMetadata {
     /// field. Lives here because both fallback inputs are this record's —
     /// the primary block is the caller's argument.
     pub fn creation_time(&self, primary: &PrimaryBlock) -> OffsetDateTime {
-        super::creation_time(primary, self.per_hop.bundle_age, self.received_at())
+        creation_time(primary, self.per_hop.bundle_age, self.received_at())
     }
 
     /// When the bundle's lifetime ends:
     /// [`creation_time`](Self::creation_time) plus the primary block's
     /// lifetime, saturating.
     pub fn expiry(&self, primary: &PrimaryBlock) -> OffsetDateTime {
-        super::expiry(primary, self.per_hop.bundle_age, self.received_at())
+        expiry(primary, self.per_hop.bundle_age, self.received_at())
     }
 
     /// Whether [`expiry`](Self::expiry) has already passed.
@@ -253,6 +262,13 @@ impl BundleMetadata {
     /// [`MetadataDelta::add_bundle_age`]).
     pub fn add_bundle_age(&self) -> bool {
         self.classification.add_bundle_age
+    }
+
+    /// Returns a Classifier's decision whether this node reassembles the
+    /// bundle, a fragment (see [`MetadataDelta::reassemble`]): `None` leaves it
+    /// to the route, the destination reassembling and a relay forwarding.
+    pub fn reassemble(&self) -> Option<bool> {
+        self.classification.reassemble
     }
 
     /// Reads an annotation slot, decoding the stored value.
@@ -328,6 +344,9 @@ impl BundleMetadata {
         if let Some(add) = delta.add_bundle_age {
             self.classification.add_bundle_age = add;
         }
+        if let Some(reassemble) = delta.reassemble {
+            self.classification.reassemble = Some(reassemble);
+        }
     }
 
     /// Clears the classification group for re-derivation (restart
@@ -338,6 +357,7 @@ impl BundleMetadata {
         self.classification.slots.clear();
         self.classification.routing = RoutingKey::default();
         self.classification.add_bundle_age = false;
+        self.classification.reassemble = None;
         self.classification.epoch = epoch;
     }
 }
@@ -346,9 +366,8 @@ impl BundleMetadata {
 mod tests {
     use hardy_bpv7::eid::IpnNodeId;
 
-    use crate::{bundle::tests::test_bundle, filter::slots::Blob};
-
     use super::*;
+    use crate::{bundle::tests::test_bundle, filter::slots::Blob};
 
     // Slots built by name: the stale-type tests need two slots sharing a
     // name, which `slot!` cannot declare.
@@ -368,6 +387,7 @@ mod tests {
         delta.route_table = Some(TableId::new(3));
         delta.route_key = Some("ipn:9.0".parse().unwrap());
         delta.add_bundle_age = Some(true);
+        delta.reassemble = Some(false);
         metadata.apply(delta);
 
         let json = serde_json::to_string(&metadata).unwrap();
@@ -500,6 +520,7 @@ mod tests {
             route_table: Some(TableId::new(1)),
             route_key: Some("ipn:0.2.1".parse().unwrap()),
             add_bundle_age: Some(true),
+            reassemble: Some(true),
             ..Default::default()
         });
 
@@ -508,6 +529,7 @@ mod tests {
         assert!(md.route_key().is_none());
         assert!(md.route_table().is_none());
         assert!(!md.add_bundle_age());
+        assert!(md.reassemble().is_none());
     }
 
     #[test]
