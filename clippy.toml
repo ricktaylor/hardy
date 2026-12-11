@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "aead::Aead::decrypt", reason = "returns the plaintext in a Vec whose spare capacity holds the tag, which a shrink may reallocate unzeroized; decrypt in place into a Zeroizing<Box<[u8]>> with AeadInOut::decrypt_inout_detached" },
+]
