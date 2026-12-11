@@ -34,8 +34,12 @@ pub enum Error {
     /// a received stream grows past the BPA's `max_bundle_size`, and by
     /// transport-backed sinks (e.g. gRPC) when a pre-flight size check
     /// fails, instead of letting the oversized message break the
-    /// underlying stream. The fields are wire-size-domain `u64`; today
-    /// they carry in-memory byte counts.
+    /// underlying stream. Also returned by a CLA's `forward` for a bundle
+    /// longer than it can carry, such as one over the peer's Transfer MRU
+    /// (TCPCLv4) or one whose encapsulation would exceed the BPA's cap
+    /// (BIBE); the dispatcher parks that bundle alone in `Waiting`. The
+    /// fields are wire-size-domain `u64`; today they carry in-memory byte
+    /// counts.
     #[error("Bundle too large: {size} bytes exceeds the maximum of {max} bytes")]
     PayloadTooLarge { size: u64, max: u64 },
 
