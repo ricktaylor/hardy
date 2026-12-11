@@ -49,6 +49,9 @@ pub type ConnectionTx = mpsc::Sender<(Bytes, oneshot::Sender<TransferOutcome>)>;
 pub struct Connection {
     pub tx: ConnectionTx,
     pub local_addr: SocketAddr,
+    /// The session's Transfer MTU (RFC 9174 Section 4.7): the Transfer MRU the
+    /// peer announced in its SESS_INIT (Section 4.6).
+    pub transfer_mtu: u64,
 }
 
 struct ConnectionPoolInner {
@@ -63,6 +66,12 @@ struct ConnectionPoolInner {
     node: Option<NodeId>,
     /// Changed only under the registry's membership lock.
     advertised: bool,
+    /// The smallest Transfer MTU of the sessions that joined the pool, so a
+    /// bundle no longer than it fits whichever session carries it.
+    ///
+    /// Held until the pool empties, so it can refuse a bundle a remaining
+    /// session could carry, but never admits one too long for any of them.
+    transfer_mtu: u64,
 }
 
 struct ConnectionPool {
@@ -84,6 +93,7 @@ impl ConnectionPool {
         Self {
             inner: Mutex::new(ConnectionPoolInner {
                 active: HashMap::new(),
+                transfer_mtu: conn.transfer_mtu,
                 idle: vec![conn],
                 dialable: origin == Origin::Dialled,
                 node: None,
@@ -93,6 +103,13 @@ impl ConnectionPool {
             max_idle,
             remote_addr: ClaAddress::Tcp(remote_addr),
         }
+    }
+
+    fn transfer_mtu(&self) -> u64 {
+        self.inner
+            .lock()
+            .trace_expect("Failed to lock mutex")
+            .transfer_mtu
     }
 
     fn idle_count(&self) -> usize {
@@ -105,6 +122,7 @@ impl ConnectionPool {
 
     fn add(&self, conn: Connection, origin: Origin) {
         let mut inner = self.inner.lock().trace_expect("Failed to lock mutex");
+        inner.transfer_mtu = inner.transfer_mtu.min(conn.transfer_mtu);
         inner.idle.push(conn);
         inner.dialable |= origin == Origin::Dialled;
         metrics::gauge!("tcpclv4.pool.idle").increment(1.0);
@@ -384,6 +402,15 @@ impl ConnectionRegistry {
             .trace_expect("Failed to lock mutex")
             .get(&remote_addr)
             .cloned()
+    }
+
+    /// `None` while no session is registered at the address.
+    pub fn transfer_mtu(&self, remote_addr: &SocketAddr) -> Option<u64> {
+        self.pools
+            .lock()
+            .trace_expect("Failed to lock mutex")
+            .get(remote_addr)
+            .map(|pool| pool.transfer_mtu())
     }
 
     pub fn transfer_permits(&self, remote_addr: SocketAddr) -> Arc<Semaphore> {
@@ -806,6 +833,7 @@ mod tests {
             Connection {
                 tx,
                 local_addr: addr(port),
+                transfer_mtu: u64::MAX,
             },
             rx,
         )
@@ -1003,6 +1031,23 @@ mod tests {
 
         assert!(registry.dial_lock(addr(50000)).is_none());
         assert!(registry.dial_lock(addr(4556)).is_some());
+    }
+
+    // RFC 9174 Section 4.6: each session's peer announces its own Transfer MRU.
+    #[tokio::test]
+    async fn pool_transfer_mtu_is_the_smallest_of_its_sessions() {
+        let registry = registry();
+        assert_eq!(registry.transfer_mtu(&addr(4556)), None);
+
+        for (port, transfer_mtu) in [(1, 100), (2, 50), (3, 80)] {
+            let (mut conn, _rx) = conn(port);
+            conn.transfer_mtu = transfer_mtu;
+            registry
+                .register_session(Arc::new(MockSink), conn, addr(4556), Origin::Dialled, None)
+                .await;
+        }
+
+        assert_eq!(registry.transfer_mtu(&addr(4556)), Some(50));
     }
 
     // `add` is the path the constructor's check does not cover.
