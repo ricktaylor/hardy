@@ -1,10 +1,15 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    error,
+};
 
 use bytes::Bytes;
 use hardy_bpv7::{
+    block::Type,
     bpsec::{Role, Roles, SecurityServices, edit::BPSecEditor, key},
-    editor::Editor,
-    parse, rewrite,
+    editor::{Chunk, Editor},
+    parse::parse,
+    rewrite::apply_rewrites,
 };
 use serde_json::json;
 
@@ -28,8 +33,8 @@ use serde_json::json;
 fn parse_and_rewrite(
     data: &[u8],
     keys: &key::KeySet,
-) -> Result<Option<Vec<hardy_bpv7::editor::Chunk>>, Box<dyn std::error::Error>> {
-    let mut parsed = parse::parse(Bytes::copy_from_slice(data))?;
+) -> Result<Option<Vec<Chunk>>, Box<dyn error::Error>> {
+    let mut parsed = parse(Bytes::copy_from_slice(data))?;
 
     // The parser's classification (§A) decides the deletions.
     if let Some(error) = parsed.classification.delete_bundle.take() {
@@ -50,9 +55,7 @@ fn parse_and_rewrite(
         .filter(|(_, b)| {
             matches!(
                 b.block_type,
-                hardy_bpv7::block::Type::PreviousNode
-                    | hardy_bpv7::block::Type::BundleAge
-                    | hardy_bpv7::block::Type::HopCount
+                Type::PreviousNode | Type::BundleAge | Type::HopCount
             )
         })
         .map(|(&n, _)| (n, Roles::each(Role::Acceptor, SecurityServices::BOTH)))
@@ -69,9 +72,7 @@ fn parse_and_rewrite(
     let mut editor = Editor::new(&parsed.bundle, &parsed.data).with_key_source(keys);
     for (&n, block) in &parsed.bundle.blocks {
         if block.bcb.is_some() {
-            editor = match editor.remove_encryption(n) {
-                Ok(editor) | Err((editor, _)) => editor,
-            };
+            let _ = editor.remove_encryption(n);
         }
     }
     let _ = editor.rebuild();
@@ -92,7 +93,7 @@ fn parse_and_rewrite(
 
     // §E — apply rewrites; discard the post-rewrite Bundle (fuzz only
     // needs the chunks for its convergence replay).
-    Ok(rewrite::apply_rewrites(
+    Ok(apply_rewrites(
         Editor::new(&parsed.bundle, &parsed.data).with_key_source(keys),
         to_update,
         to_remove,
@@ -123,7 +124,6 @@ fn extract_canonical_rewrites<V: AsRef<[u8]>>(
     blocks: &HashMap<u64, hardy_bpv7::block::Block>,
     decrypted: &HashMap<u64, V>,
 ) -> Result<Vec<(u64, Vec<u8>)>, hardy_bpv7::Error> {
-    use hardy_bpv7::block::Type;
     let mut rewrites = Vec::new();
 
     let candidates: Vec<(u64, Type)> = blocks
