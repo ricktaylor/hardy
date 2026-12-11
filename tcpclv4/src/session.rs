@@ -39,7 +39,7 @@ const INGEST_QUEUE_DEPTH: usize = 128;
 // the 1 GiB default it still allows 2 GiB held per session.
 const INGEST_MAX_PENDING_DISPATCH: usize = 2;
 
-/// The terminal outcome of a session or its establishment.
+/// The terminal outcome of a running session.
 ///
 /// The run loop's epilogue is the single consumer and dispatches teardown on
 /// the variant.
@@ -49,18 +49,6 @@ pub enum Error {
     /// exchange.
     #[error("peer closed the connection")]
     PeerHangup,
-
-    /// No message arrived within the contact timeout or the keepalive window.
-    #[error("timed out waiting for message from peer")]
-    PeerTimeout,
-
-    /// The local entity is shutting down.
-    #[error("the local entity is shutting down")]
-    ShuttingDown,
-
-    /// The peer's contact header is not TCPCLv4.
-    #[error("the peer is not a TCPCLv4 speaker")]
-    InvalidProtocol,
 
     /// The peer sent SESS_TERM.
     ///
@@ -108,9 +96,6 @@ impl Error {
             Error::Io(e) if e.kind() == ErrorKind::UnexpectedEof => "hangup".to_string(),
             Error::Io(_) => "io_error".to_string(),
             Error::Codec(_) => "codec_error".to_string(),
-            Error::PeerTimeout => "peer_timeout".to_string(),
-            Error::ShuttingDown => "shutting_down".to_string(),
-            Error::InvalidProtocol => "invalid_protocol".to_string(),
         }
     }
 }
@@ -881,10 +866,6 @@ where
             }
             Error::PeerHangup => {
                 debug!("Peer hung up, ending session");
-            }
-            e @ (Error::PeerTimeout | Error::ShuttingDown | Error::InvalidProtocol) => {
-                debug!("Session failed: {e:?}, shutting down session");
-                self.shutdown(SessionTermReasonCode::Unknown).await;
             }
         }
 
