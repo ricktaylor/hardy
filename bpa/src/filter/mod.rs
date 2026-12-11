@@ -31,7 +31,9 @@
 //! not (not resident, no key, not decryptable). It memoises, decrypting a
 //! covered block at most once for the filters that share it: one reader
 //! serves a whole input pass and the Verifiers that close the Deliver
-//! chain. [`ReaderExt::extract`](hardy_bpv7::reader::ReaderExt::extract)
+//! chain, which read the attempt's editor as the Deliver Rewriters left it,
+//! never a materialised bundle.
+//! [`ReaderExt::extract`](hardy_bpv7::reader::ReaderExt::extract)
 //! CBOR-decodes a block body. A Verifier's and a Classifier's context also
 //! lends the payload's resident prefix, the declared peek among it, through
 //! [`VerifyContext::payload_peek`].
@@ -44,10 +46,9 @@
 //! [`reader`](RewriteContext::reader) is a decrypting reader over the
 //! editor, taken on demand: it borrows the context, so a Rewriter reads
 //! before it edits, and takes the reader once, since each one memoises its
-//! own decrypts. At Egress the editor works over the stored bundle's
-//! resident bytes: the headers always, and the payload while it is in
-//! hand. A payload still streaming from the store reads as `NotResident`;
-//! until a storage backend streams its load, the whole bundle is resident.
+//! own decrypts. At Egress and at delivery the editor works over the stored
+//! bundle's resident bytes: the headers always, and the payload while it is
+//! resident. A payload still streaming from the store reads as `NotResident`.
 //!
 //! # Failure and Drop contract
 //!
@@ -95,8 +96,6 @@ use hardy_bpv7::{
 use crate::{Arc, HashMap, bundle::BundleMetadata};
 
 mod engine;
-
-pub(crate) use self::engine::output_keys;
 
 pub mod pack;
 pub mod slots;
@@ -174,14 +173,16 @@ impl<'a> VerifyContext<'a> {
     /// that has arrived, whether or not the payload is all resident. Where
     /// the payload is resident, it is all of it.
     ///
-    /// At the input hooks the door holds at least the first min(P, payload
-    /// length) bytes before the chain runs, P being the largest payload peek
-    /// declared at that hook (see [`FilterPack`](pack::FilterPack)); an empty
-    /// slice means no payload byte has arrived, or the payload is empty, which
-    /// a filter that declared a peek can tell apart. There the bytes may
+    /// At the input hooks and at Deliver the door holds at least the first
+    /// min(P, payload length) bytes before the chain runs, P being the
+    /// largest payload peek declared at that hook (see
+    /// [`FilterPack`](pack::FilterPack)); an empty slice means no payload
+    /// byte has arrived, or the payload is empty, which a filter that
+    /// declared a peek can tell apart. At the input hooks the bytes may
     /// precede the payload's CRC and BIB checks, as may block 1 read through
     /// [`reader`](Self::reader); both settle before the bundle commits or its
-    /// route executes. Treat the peek as unauthenticated input: classify or
+    /// route executes. At Deliver they are read from the store, checked at
+    /// ingress. Treat the peek as unauthenticated input: classify or
     /// drop on it, but do not let it drive durable or attributable effects,
     /// which a forged prefix on a genuinely signed bundle would drive under
     /// its source's name.
@@ -456,9 +457,7 @@ pub trait Classifier: Send + Sync {
 ///
 /// Its edits are confined to *extension* blocks — never the payload — and
 /// the reader decrypts any block it needs to inspect. Each Rewriter sees
-/// its predecessors' edits: they all edit the attempt's one editor, and each
-/// reads the bundle as the links before it left it. Nothing is materialised
-/// until the output door rebuilds the bundle, once.
+/// its predecessors' edits (see [reading the bundle](self#reading-the-bundle)).
 ///
 /// At Egress the Rewriters run before the BPA's per-hop writes (RFC 9171
 /// §5.4), which supersede their edits to the blocks those writes cover: the
@@ -469,12 +468,14 @@ pub trait Classifier: Send + Sync {
 /// Rewriter adds or edits where the BPA writes none travels as the Rewriter
 /// left it.
 ///
+/// At Deliver the BPA makes no per-hop writes and strips no per-hop block:
+/// a raw service receives Previous Node, Hop Count and Bundle Age as they
+/// arrived, or as a Deliver Rewriter left them.
+///
 /// A Rewriter has no verdict: it edits the bundle or leaves it as it is,
 /// and never drops it. An [`ExtensionEditor`] refusal is the Rewriter's
 /// no-match path. A block the Rewriter inserted is a valid target for its
-/// own later `replace` or `remove` in the same invocation. The editor checks
-/// every edit when it is staged, so an accepted edit materialises (see the
-/// [failure contract](self#failure-and-drop-contract)).
+/// own later `replace` or `remove` in the same invocation.
 pub trait Rewriter: Send + Sync {
     /// Edit extension blocks through the context's
     /// [`editor`](RewriteContext::editor) — insert/replace/remove only,
@@ -482,8 +483,7 @@ pub trait Rewriter: Send + Sync {
     /// under existing BPSec coverage. The context's bundle and reader show
     /// the bundle as the preceding links left it, and its
     /// [`boundary`](RewriteContext::boundary) says where it runs (and, at
-    /// Egress, the resolved next hop). The accepted edits stay staged in the
-    /// attempt's editor, which the output door rebuilds.
+    /// Egress, the resolved next hop).
     fn rewrite(&self, ctx: &mut RewriteContext<'_, '_>);
 }
 

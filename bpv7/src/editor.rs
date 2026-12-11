@@ -1,5 +1,5 @@
 use alloc::borrow::Cow;
-use core::ops::Range;
+use core::{ops::Range, time::Duration};
 
 use bytes::Bytes;
 use hardy_cbor::decode::parse_exact;
@@ -8,7 +8,16 @@ use thiserror::Error;
 use super::*;
 #[cfg(feature = "bpsec")]
 use crate::bpsec::{Decrypted, key::KeySource};
-use crate::reader::{Availability, Reader};
+use crate::{
+    block::{BibCoverage, Block, Type},
+    bpsec::{bcb, bib, edit::resolve_maybe},
+    builder::{PayloadTrailer, streamed_payload_block, streamed_payload_header},
+    bundle::Flags,
+    crc::CrcType,
+    eid::Eid,
+    primary_block::PrimaryBlock,
+    reader::{Availability, Reader},
+};
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -34,29 +43,29 @@ pub enum Error {
     PrimaryBlockHasBib,
 
     /// The block is the target of no BCB, so has no encryption to remove.
-    #[error("Block is not the target of a BCB")]
+    #[error("block is not the target of a BCB")]
     NotEncrypted,
 
     /// The block is the target of no BIB, so has no integrity operation to
     /// remove.
-    #[error("Block is not the target of a BIB")]
+    #[error("block is not the target of a BIB")]
     NotSigned,
 
     /// An encrypted BIB that could not be decrypted may cover the block, so
     /// the edit cannot tell whether it breaks an integrity operation.
-    #[error("Block {0} may be protected by an encrypted BIB that couldn't be decrypted")]
+    #[error("block {0} may be protected by an encrypted BIB that couldn't be decrypted")]
     MaybeHasBib(u64),
 
     /// Removing the BCB without its targets would leave their ciphertext to
     /// reparse as plaintext.
-    #[error("Cannot remove BCB {0} without also removing all of its targets")]
+    #[error("cannot remove BCB {0} without also removing all of its targets")]
     StrandsCiphertext(u64),
 
     /// Removing `block` would remove its operation from the encrypted BIB
     /// `bib`, which also covers a block that stays: the BIB would have to be
     /// encrypted again, which only its BCB's security source may do.
     #[error(
-        "Removing block {block} would shrink encrypted BIB {bib}, which only its BCB's security source may encrypt"
+        "removing block {block} would shrink encrypted BIB {bib}, which only its BCB's security source may encrypt"
     )]
     ShrinksEncryptedBib { block: u64, bib: u64 },
 
@@ -73,7 +82,7 @@ pub enum Error {
     /// The payload's data was staged, but the payload streams past the
     /// editor ([`Editor::with_streamed_payload`]): the staged data would
     /// never reach the wire.
-    #[error("The payload's data is staged, but the payload streams")]
+    #[error("the payload's data is staged, but the payload streams")]
     StagedPayload,
 
     /// A block carries `report_on_failure` on a bundle whose final primary
@@ -480,6 +489,13 @@ impl<'a> Editor<'a> {
         self.generation
     }
 
+    /// Returns `true` if the editor holds any staged edit: a block inserted,
+    /// updated, restored or removed, or a primary field set.
+    #[must_use]
+    pub fn is_modified(&self) -> bool {
+        self.generation > 0
+    }
+
     /// Declares that the payload's data streams past the editor, as the
     /// source bytes hold only the headers, and that its plaintext is
     /// `plaintext_len` bytes long: the payload's security acceptor decrypts
@@ -495,7 +511,7 @@ impl<'a> Editor<'a> {
     }
 
     /// The primary block as the staged edits leave it.
-    pub(crate) fn current_primary(&self) -> &primary_block::PrimaryBlock {
+    pub(crate) fn current_primary(&self) -> &PrimaryBlock {
         self.primary.as_ref().unwrap_or(&self.original.primary)
     }
 
@@ -505,10 +521,10 @@ impl<'a> Editor<'a> {
     /// judges a parsed one, with the block's current coverage.
     #[must_use]
     pub fn primary_has_integrity(&self) -> bool {
-        !matches!(self.current_primary().crc_type, crc::CrcType::None)
+        !matches!(self.current_primary().crc_type, CrcType::None)
             || self
                 .current_coverage(0)
-                .is_some_and(|(bib, _)| !matches!(bib, block::BibCoverage::None))
+                .is_some_and(|(bib, _)| !matches!(bib, BibCoverage::None))
     }
 
     /// The bundle as the staged edits leave it: the current primary block
@@ -522,7 +538,7 @@ impl<'a> Editor<'a> {
     /// [`Reader`] impl, or through a
     /// [`DecryptingReader`](crate::bpsec::DecryptingReader) over it.
     #[must_use]
-    pub fn current_bundle(&self) -> bundle::Bundle {
+    pub fn current_bundle(&self) -> Bundle {
         let blocks = self
             .blocks
             .keys()
@@ -531,9 +547,7 @@ impl<'a> Editor<'a> {
                     .current_block(block_number)
                     .expect("the editor holds every block it lists");
                 let mut header = match (block_number, &self.primary) {
-                    (0, Some(primary)) => {
-                        primary_block::PrimaryBlock::as_block(primary.crc_type, 0..0)
-                    }
+                    (0, Some(primary)) => PrimaryBlock::as_block(primary.crc_type, 0..0),
                     _ => block.clone(),
                 };
                 header.bib = bib;
@@ -541,7 +555,7 @@ impl<'a> Editor<'a> {
                 (block_number, header)
             })
             .collect();
-        bundle::Bundle {
+        Bundle {
             primary: self.current_primary().clone(),
             blocks,
         }
@@ -575,7 +589,7 @@ impl<'a> Editor<'a> {
     pub(crate) fn current_block(
         &self,
         block_number: u64,
-    ) -> Option<(&block::Block, block::BibCoverage, Option<u64>)> {
+    ) -> Option<(&Block, BibCoverage, Option<u64>)> {
         let (block, _) = self.block(block_number)?;
         Some((
             block,
@@ -592,10 +606,7 @@ impl<'a> Editor<'a> {
 
     /// A block's current BIB and BCB coverage, as
     /// [`current_block`](Self::current_block) gives it.
-    pub(crate) fn current_coverage(
-        &self,
-        block_number: u64,
-    ) -> Option<(block::BibCoverage, Option<u64>)> {
+    pub(crate) fn current_coverage(&self, block_number: u64) -> Option<(BibCoverage, Option<u64>)> {
         self.current_block(block_number)
             .map(|(_, bib, bcb)| (bib, bcb))
     }
@@ -661,7 +672,7 @@ impl<'a> Editor<'a> {
     /// [`Error::PrimaryBlockHasBib`] while a BIB targets the primary block,
     /// and [`Error::PrimaryInSecurityScope`] while a remaining operation's
     /// scope includes it (see [`Editor`]).
-    pub fn set_bundle_flags(&mut self, flags: bundle::Flags) -> Result<(), Error> {
+    pub fn set_bundle_flags(&mut self, flags: Flags) -> Result<(), Error> {
         let pb = self.primary_block()?;
         pb.flags = flags.canonicalize();
         pb.flags.is_fragment = pb.id.fragment_info.is_some();
@@ -676,7 +687,7 @@ impl<'a> Editor<'a> {
     /// [`Error::PrimaryBlockHasBib`] while a BIB targets the primary block,
     /// and [`Error::PrimaryInSecurityScope`] while a remaining operation's
     /// scope includes it (see [`Editor`]).
-    pub fn set_bundle_crc_type(&mut self, crc_type: crc::CrcType) -> Result<(), Error> {
+    pub fn set_bundle_crc_type(&mut self, crc_type: CrcType) -> Result<(), Error> {
         let pb = self.primary_block()?;
         pb.crc_type = crc_type;
         self.generation += 1;
@@ -706,7 +717,7 @@ impl<'a> Editor<'a> {
     /// [`Error::PrimaryBlockHasBib`] while a BIB targets the primary block,
     /// and [`Error::PrimaryInSecurityScope`] while a remaining operation's
     /// scope includes it (see [`Editor`]).
-    pub fn set_source(&mut self, source: eid::Eid) -> Result<(), Error> {
+    pub fn set_source(&mut self, source: Eid) -> Result<(), Error> {
         let pb = self.primary_block()?;
         pb.id.source = source;
         self.generation += 1;
@@ -720,7 +731,7 @@ impl<'a> Editor<'a> {
     /// [`Error::PrimaryBlockHasBib`] while a BIB targets the primary block,
     /// and [`Error::PrimaryInSecurityScope`] while a remaining operation's
     /// scope includes it (see [`Editor`]).
-    pub fn set_destination(&mut self, destination: eid::Eid) -> Result<(), Error> {
+    pub fn set_destination(&mut self, destination: Eid) -> Result<(), Error> {
         let pb = self.primary_block()?;
         pb.destination = destination;
         self.generation += 1;
@@ -734,7 +745,7 @@ impl<'a> Editor<'a> {
     /// [`Error::PrimaryBlockHasBib`] while a BIB targets the primary block,
     /// and [`Error::PrimaryInSecurityScope`] while a remaining operation's
     /// scope includes it (see [`Editor`]).
-    pub fn set_report_to(&mut self, report_to: eid::Eid) -> Result<(), Error> {
+    pub fn set_report_to(&mut self, report_to: Eid) -> Result<(), Error> {
         let pb = self.primary_block()?;
         pb.report_to = report_to;
         self.generation += 1;
@@ -748,9 +759,9 @@ impl<'a> Editor<'a> {
     /// [`Error::PrimaryBlockHasBib`] while a BIB targets the primary block,
     /// and [`Error::PrimaryInSecurityScope`] while a remaining operation's
     /// scope includes it (see [`Editor`]).
-    pub fn set_lifetime(&mut self, lifetime: core::time::Duration) -> Result<(), Error> {
+    pub fn set_lifetime(&mut self, lifetime: Duration) -> Result<(), Error> {
         let pb = self.primary_block()?;
-        pb.lifetime = lifetime.min(core::time::Duration::from_millis(u64::MAX));
+        pb.lifetime = lifetime.min(Duration::from_millis(u64::MAX));
         self.generation += 1;
         Ok(())
     }
@@ -933,7 +944,7 @@ impl<'a> Editor<'a> {
             return Err(Error::NoSuchBlock(block_number));
         };
         if matches!(bib, block::BibCoverage::Maybe) {
-            bib = bpsec::edit::resolve_maybe(self, block_number)?;
+            bib = resolve_maybe(self, block_number)?;
         }
 
         // Handle BIB coverage — must remove from target list if present
@@ -977,10 +988,8 @@ impl<'a> Editor<'a> {
     pub fn restore_block(&mut self, block_number: u64) -> Result<BlockBuilder<'_, 'a>, Error> {
         match self.block(block_number).map(|(block, _)| block.block_type) {
             None => Err(Error::NoSuchBlock(block_number)),
-            Some(block::Type::Primary) => Err(Error::PrimaryBlock),
-            Some(block::Type::BlockIntegrity | block::Type::BlockSecurity) => {
-                Err(Error::SecurityBlock)
-            }
+            Some(Type::Primary) => Err(Error::PrimaryBlock),
+            Some(Type::BlockIntegrity | Type::BlockSecurity) => Err(Error::SecurityBlock),
             Some(_) => self.update_block_inner(block_number),
         }
     }
@@ -1077,7 +1086,7 @@ impl<'a> Editor<'a> {
         }
         if let Some((mut bib, _)) = self.current_coverage(block_number) {
             if matches!(bib, block::BibCoverage::Maybe) {
-                bib = bpsec::edit::resolve_maybe(self, block_number)?;
+                bib = resolve_maybe(self, block_number)?;
             }
             match bib {
                 block::BibCoverage::Maybe => {
@@ -1169,7 +1178,7 @@ impl<'a> Editor<'a> {
         bib_block: u64,
     ) -> Result<(), Error> {
         if let Some((_, Some(bib_payload))) = self.block(bib_block) {
-            let mut opset = parse_exact::<bpsec::bib::OperationSet>(bib_payload).map_err(|e| {
+            let mut opset = parse_exact::<bib::OperationSet>(bib_payload).map_err(|e| {
                 Error::from(error::Error::InvalidField {
                     field: "BIB Abstract Syntax Block",
                     source: Box::new(e.into()),
@@ -1206,7 +1215,7 @@ impl<'a> Editor<'a> {
         bcb_block: u64,
     ) -> Result<(), Error> {
         if let Some((_, Some(bcb_payload))) = self.block(bcb_block) {
-            let mut opset = parse_exact::<bpsec::bcb::OperationSet>(bcb_payload).map_err(|e| {
+            let mut opset = parse_exact::<bcb::OperationSet>(bcb_payload).map_err(|e| {
                 Error::from(error::Error::InvalidField {
                     field: "BCB Abstract Syntax Block",
                     source: Box::new(e.into()),
@@ -1284,7 +1293,9 @@ impl<'a> Editor<'a> {
         self.check_bundle_age()?;
         let mut blocks_out: HashMap<u64, block::Block> = HashMap::new();
 
-        self.blocks.remove(&0).expect("No primary block!");
+        self.blocks
+            .remove(&0)
+            .expect("the editor holds the primary block");
 
         // Build primary chunk + final PrimaryBlock for the output Bundle.
         let (primary_out, primary_chunk) = if let Some(primary) = self.primary.take() {
@@ -1382,9 +1393,7 @@ impl<'a> Editor<'a> {
     /// [`PayloadLengthOverflow`](builder::Error::PayloadLengthOverflow)
     /// for a declared length whose wire form would pass `u64::MAX`.
     #[allow(clippy::type_complexity)]
-    pub fn rebuild_streamed(
-        mut self,
-    ) -> Result<(bundle::Bundle, Vec<Chunk>, builder::PayloadTrailer), Error> {
+    pub fn rebuild_streamed(mut self) -> Result<(Bundle, Vec<Chunk>, PayloadTrailer), Error> {
         let plaintext_len = self
             .streamed_payload
             .ok_or(Error::Builder(builder::Error::NoBlockData))?;
@@ -1412,13 +1421,13 @@ impl<'a> Editor<'a> {
             _ => return Err(Error::Builder(builder::Error::NoBlockData)),
         };
         let (header, trailer) =
-            builder::streamed_payload_header(&payload.flags, payload.crc_type, plaintext_len)?;
+            streamed_payload_header(&payload.flags, payload.crc_type, plaintext_len)?;
         // Every header but the payload rebuilds as usual, the payload's
         // header standing in for its block.
         self.blocks.insert(
             1,
             BlockTemplate::Update(builder::BlockTemplate::new(
-                block::Type::Payload,
+                Type::Payload,
                 payload.flags.clone(),
                 payload.crc_type,
                 Some(Cow::Borrowed(&[])),
@@ -1428,7 +1437,7 @@ impl<'a> Editor<'a> {
         let last = chunks.pop().expect("the payload's chunk is last");
         debug_assert!(matches!(last, Chunk::New(_)));
         let extent_start = bundle.blocks[&1].extent.start;
-        let mut entry = builder::streamed_payload_block(
+        let mut entry = streamed_payload_block(
             payload.flags,
             payload.crc_type,
             header.len() as u64,
@@ -1456,7 +1465,9 @@ impl<'a> Editor<'a> {
     pub fn rebuild(mut self) -> Result<Vec<Chunk>, Error> {
         self.check_report_on_failure()?;
         self.check_bundle_age()?;
-        self.blocks.remove(&0).expect("No primary block!");
+        self.blocks
+            .remove(&0)
+            .expect("the editor holds the primary block");
 
         // Build primary chunk
         let primary_chunk = if let Some(primary) = self.primary.take() {
@@ -1672,15 +1683,14 @@ impl<'a> Editor<'a> {
     /// encrypted BIB covers.
     pub(crate) fn set_bib_target(&mut self, target_block: u64, bib_block: u64) {
         self.bib_overrides
-            .insert(target_block, block::BibCoverage::Some(bib_block));
+            .insert(target_block, BibCoverage::Some(bib_block));
     }
 
     /// Records that no BIB covers the given target block: used by
     /// `BPSecEditor::remove_encryption` once decrypting the bundle's
     /// encrypted BIBs shows that none covers a block read as `Maybe`.
     pub(crate) fn clear_bib_target(&mut self, target_block: u64) {
-        self.bib_overrides
-            .insert(target_block, block::BibCoverage::None);
+        self.bib_overrides.insert(target_block, BibCoverage::None);
     }
 
     /// Records that a BCB covers the given target block.

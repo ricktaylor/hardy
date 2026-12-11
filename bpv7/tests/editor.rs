@@ -6,17 +6,30 @@ use core::{num::NonZeroU8, time::Duration};
 use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
+// Aliased: the block and bundle `Flags` collide.
 use hardy_bpv7::{
-    Bundle, block,
+    Bundle,
+    block::{self, BibCoverage, Flags as BlockFlags, Type},
     bpsec::{
-        self, Decrypted, SecurityService, checks::Checked, edit::BPSecEditor, encryptor, key,
-        rfc9173::ScopeFlags, signer,
+        Decrypted, DecryptingReader, SecurityService,
+        bcb::{OperationArgs, OperationSet},
+        checks::Checked,
+        edit::BPSecEditor,
+        encryptor::{self, Encryptor},
+        key::{self, Key, KeySet},
+        rfc9173::ScopeFlags,
+        signer::{self, Signer},
     },
-    builder, bundle, crc, creation_timestamp,
+    builder::{self, Builder, PayloadTrailer},
+    bundle::{self, Flags as BundleFlags, FragmentInfo},
+    crc::{self, CrcType},
+    creation_timestamp::{self, CreationTimestamp},
     editor::{Chunk, Editor, Error},
-    eid,
+    eid::{self, Eid},
     extension_editor::{self, ExtensionEditor},
-    hop_info, parse, reader,
+    hop_info::{self, HopInfo},
+    parse::{self, BundleParser, Parsed, ParserProgress, parse},
+    reader::{Availability, PlainReader, Reader},
 };
 // Aliased: the parser's error, beside the editor's `Error` imported above.
 use hardy_bpv7::Error as Bpv7Error;
@@ -25,9 +38,14 @@ use hardy_cbor::{
     decode::{Error as CborError, parse_exact},
     encode::emit,
 };
+use serde_json::{from_value, json};
+use zeroize::Zeroizing;
 
 mod common;
-use self::common::{insert_after_primary, make_block, make_unknown_context_asb, rand_k};
+use self::common::{
+    insert_after_primary, make_block, make_unknown_context_asb, rand_k, verify_all_bibs,
+    verify_as_receiver,
+};
 
 // Build a bundle, parse it, return (bundle, data) ready for editing.
 fn make_bundle() -> (Bundle, Box<[u8]>) {
@@ -141,7 +159,7 @@ fn change_lifetime() {
 fn change_crc_type() {
     let (bundle, data) = make_bundle();
     let mut editor = Editor::new(&bundle, &data);
-    editor.set_bundle_crc_type(crc::CrcType::CRC16_X25).unwrap();
+    editor.set_bundle_crc_type(CrcType::CRC16_X25).unwrap();
     let new_data = editor.rebuild().map(|c| Chunk::flatten(c, &data)).unwrap();
     let reparsed = reparse(&new_data);
     assert!(matches!(reparsed.primary.crc_type, crc::CrcType::CRC16_X25));
@@ -152,7 +170,7 @@ fn add_extension_block() {
     let (bundle, data) = make_bundle();
     let mut editor = Editor::new(&bundle, &data);
     editor
-        .push_block(block::Type::Unrecognised(200))
+        .push_block(Type::Unrecognised(200))
         .unwrap()
         .with_data((&[0xCA, 0xFE][..]).into())
         .rebuild();
@@ -205,7 +223,7 @@ fn cannot_remove_primary() {
 fn cannot_add_duplicate_hop_count() {
     let (bundle, data) = make_bundle_with_hop_count();
     let mut editor = Editor::new(&bundle, &data);
-    let result = editor.push_block(block::Type::HopCount);
+    let result = editor.push_block(Type::HopCount);
     assert!(matches!(result, Err(Error::IllegalDuplicate(_))));
 }
 
@@ -229,7 +247,7 @@ fn insert_new_block_type() {
     let (bundle, data) = make_bundle();
     let mut editor = Editor::new(&bundle, &data);
     editor
-        .insert_block(block::Type::Unrecognised(200))
+        .insert_block(Type::Unrecognised(200))
         .unwrap()
         .with_data((&[0x01, 0x02][..]).into())
         .rebuild();
@@ -238,9 +256,9 @@ fn insert_new_block_type() {
     assert!(reparsed.blocks.contains_key(&2));
 }
 
-/// Asserts that the Bundle returned by `rebuild_bundle()` matches a fresh
-/// parse of the same data — same block set, same extents, same primary
-/// block fields.
+// Asserts that the Bundle returned by `rebuild_bundle()` matches a fresh
+// parse of the same data — same block set, same extents, same primary
+// block fields.
 fn assert_rebuild_matches_parse(bundle: &Bundle, data: &[u8]) {
     let reparsed = reparse(data);
 
@@ -383,8 +401,8 @@ fn rebuild_bundle_canonicalizes_flag_aliases() {
     assert_rebuild_matches_parse(&new_bundle, &new_data);
 
     let mut editor = Editor::new(&bundle, &data);
-    let block = editor.insert_block(block::Type::Unrecognised(200)).unwrap();
-    let inserted = block.block_number();
+    let block = editor.insert_block(Type::Unrecognised(200)).unwrap();
+    let block_number = block.block_number();
     block
         .with_flags(block::Flags {
             unrecognised: 1 << 1,
@@ -396,11 +414,11 @@ fn rebuild_bundle_canonicalizes_flag_aliases() {
         .rebuild_bundle()
         .map(|(b, c)| (b, Chunk::flatten(c, &data)))
         .unwrap();
-    assert!(new_bundle.blocks[&inserted].flags.report_on_failure);
-    assert!(new_bundle.blocks[&inserted].flags.is_canonical());
+    assert!(new_bundle.blocks[&block_number].flags.report_on_failure);
+    assert!(new_bundle.blocks[&block_number].flags.is_canonical());
     assert_eq!(
-        new_bundle.blocks[&inserted].flags,
-        reparse(&new_data).blocks[&inserted].flags
+        new_bundle.blocks[&block_number].flags,
+        reparse(&new_data).blocks[&block_number].flags
     );
 }
 
@@ -426,7 +444,7 @@ fn rebuild_bundle_add_block() {
     let (bundle, data) = make_bundle();
     let mut editor = Editor::new(&bundle, &data);
     editor
-        .push_block(block::Type::Unrecognised(200))
+        .push_block(Type::Unrecognised(200))
         .unwrap()
         .with_data((&[0xCA, 0xFE][..]).into())
         .rebuild();
@@ -478,14 +496,14 @@ fn flatten_inplace_change_destination() {
 
     let mut editor = Editor::new(&bundle, &data);
     editor.set_destination(new_dest.clone()).unwrap();
-    let flattened = editor.rebuild().map(|c| Chunk::flatten(c, &data)).unwrap();
+    let expected = editor.rebuild().map(|c| Chunk::flatten(c, &data)).unwrap();
 
     let mut editor = Editor::new(&bundle, &data);
     editor.set_destination(new_dest).unwrap();
     let chunks = editor.rebuild().unwrap();
     let mut inplace = data.to_vec();
     Chunk::flatten_inplace(chunks, &mut inplace);
-    assert_eq!(&*flattened, &*inplace);
+    assert_eq!(&*expected, &*inplace);
 }
 
 #[test]
@@ -494,22 +512,22 @@ fn flatten_inplace_add_block() {
 
     let mut editor = Editor::new(&bundle, &data);
     editor
-        .push_block(block::Type::Unrecognised(200))
+        .push_block(Type::Unrecognised(200))
         .unwrap()
         .with_data((&[0xCA, 0xFE][..]).into())
         .rebuild();
-    let flattened = editor.rebuild().map(|c| Chunk::flatten(c, &data)).unwrap();
+    let expected = editor.rebuild().map(|c| Chunk::flatten(c, &data)).unwrap();
 
     let mut editor = Editor::new(&bundle, &data);
     editor
-        .push_block(block::Type::Unrecognised(200))
+        .push_block(Type::Unrecognised(200))
         .unwrap()
         .with_data((&[0xCA, 0xFE][..]).into())
         .rebuild();
     let chunks = editor.rebuild().unwrap();
     let mut inplace = data.to_vec();
     Chunk::flatten_inplace(chunks, &mut inplace);
-    assert_eq!(&*flattened, &*inplace);
+    assert_eq!(&*expected, &*inplace);
 }
 
 #[test]
@@ -524,14 +542,14 @@ fn flatten_inplace_remove_block() {
 
     let mut editor = Editor::new(&bundle, &data);
     editor.remove_block(hop_block).unwrap();
-    let flattened = editor.rebuild().map(|c| Chunk::flatten(c, &data)).unwrap();
+    let expected = editor.rebuild().map(|c| Chunk::flatten(c, &data)).unwrap();
 
     let mut editor = Editor::new(&bundle, &data);
     editor.remove_block(hop_block).unwrap();
     let chunks = editor.rebuild().unwrap();
     let mut inplace = data.to_vec();
     Chunk::flatten_inplace(chunks, &mut inplace);
-    assert_eq!(&*flattened, &*inplace);
+    assert_eq!(&*expected, &*inplace);
 }
 
 // `flatten` is `flatten_head` with the break: a streamed rebuild's header
@@ -543,7 +561,7 @@ fn flatten_is_flatten_head_with_the_break() {
     let hop_block = bundle
         .blocks
         .iter()
-        .find(|(_, b)| matches!(b.block_type, block::Type::HopCount))
+        .find(|(_, b)| matches!(b.block_type, Type::HopCount))
         .map(|(n, _)| *n)
         .expect("Should have hop count block");
     let rebuild = || {
@@ -577,23 +595,23 @@ fn flatten_inplace_mixed_shift() {
     let mut editor = Editor::new(&bundle, &data);
     editor.set_destination(short.clone()).unwrap();
     editor
-        .push_block(block::Type::PreviousNode)
+        .push_block(Type::PreviousNode)
         .unwrap()
         .with_data(vec![0xAA; 64].into())
         .rebuild();
-    let flattened = editor.rebuild().map(|c| Chunk::flatten(c, &data)).unwrap();
+    let expected = editor.rebuild().map(|c| Chunk::flatten(c, &data)).unwrap();
 
     let mut editor = Editor::new(&bundle, &data);
     editor.set_destination(short).unwrap();
     editor
-        .push_block(block::Type::PreviousNode)
+        .push_block(Type::PreviousNode)
         .unwrap()
         .with_data(vec![0xAA; 64].into())
         .rebuild();
     let chunks = editor.rebuild().unwrap();
     let mut inplace = data.to_vec();
     Chunk::flatten_inplace(chunks, &mut inplace);
-    assert_eq!(&*flattened, &*inplace);
+    assert_eq!(&*expected, &*inplace);
 }
 
 // R-3: Editor::remove_block must reject a security block (BIB/BCB). Removing a
@@ -619,7 +637,7 @@ fn remove_block_rejects_security_block() {
     }))
     .unwrap();
 
-    let mut signer = signer::Signer::new(&bundle, &bundle_bytes);
+    let mut signer = Signer::new(&bundle, &bundle_bytes);
     signer
         .sign_block(
             1,
@@ -660,8 +678,8 @@ fn primary_edit_refused_while_a_bib_covers_it() {
         Err(Error::PrimaryBlockHasBib)
     ));
 
-    let mut stripped = Editor::new(&bundle, &data);
-    stripped
+    let mut editor = Editor::new(&bundle, &data);
+    editor
         .update_block(hop_count)
         .unwrap()
         .with_data(
@@ -674,7 +692,7 @@ fn primary_edit_refused_while_a_bib_covers_it() {
         )
         .rebuild();
     assert!(matches!(
-        stripped.set_destination(new_dest),
+        editor.set_destination(new_dest),
         Err(Error::PrimaryBlockHasBib)
     ));
 }
@@ -687,25 +705,25 @@ fn remove_integrity_releases_the_primary() {
     let (bundle, data, hop_count, bib, key) = make_signed_hop_count(true, shared(false));
     let new_dest: eid::Eid = "ipn:9.0".parse().unwrap();
 
-    let mut edited = Editor::new(&bundle, &data);
-    edited.remove_integrity(0).unwrap();
-    edited.set_destination(new_dest.clone()).unwrap();
-    let edited = edited
+    let mut editor = Editor::new(&bundle, &data);
+    editor.remove_integrity(0).unwrap();
+    editor.set_destination(new_dest.clone()).unwrap();
+    let new_data = editor
         .rebuild()
         .map(|c| Chunk::flatten(c, &data))
         .expect("rebuild the edited bundle");
     let parse::Parsed {
-        data: edited,
+        data: new_data,
         bundle: edited_bundle,
         ..
-    } = parse::parse(Bytes::copy_from_slice(&edited)).expect("parse the edited bundle");
+    } = parse::parse(Bytes::copy_from_slice(&new_data)).expect("parse the edited bundle");
     assert_eq!(edited_bundle.primary.destination, new_dest);
     assert_eq!(edited_bundle.blocks[&0].bib, block::BibCoverage::None);
     assert_eq!(
         edited_bundle.blocks[&hop_count].bib,
         block::BibCoverage::Some(bib)
     );
-    common::verify_all_bibs(&edited, &key::KeySet::new(vec![key]))
+    verify_all_bibs(&new_data, &KeySet::new(vec![key]))
         .expect("the Hop Count's operation verifies");
 }
 
@@ -724,19 +742,18 @@ fn removing_the_bib_releases_the_primary() {
     );
 
     let mut editor = Editor::new(&bundle, &data);
-    let removed = editor
+    let blocks = editor
         .remove_blocks(&HashSet::from([bib]))
         .expect("remove the BIB");
-    let mut edited = editor;
-    assert_eq!(removed, HashSet::from([bib]));
-    edited.set_destination(new_dest.clone()).unwrap();
-    let edited = edited
+    assert_eq!(blocks, HashSet::from([bib]));
+    editor.set_destination(new_dest.clone()).unwrap();
+    let new_data = editor
         .rebuild()
         .map(|c| Chunk::flatten(c, &data))
         .expect("rebuild the edited bundle");
-    let edited = reparse(&edited);
-    assert_eq!(edited.primary.destination, new_dest);
-    assert_eq!(edited.primary.crc_type, crc_type);
+    let new_bundle = reparse(&new_data);
+    assert_eq!(new_bundle.primary.destination, new_dest);
+    assert_eq!(new_bundle.primary.crc_type, crc_type);
 }
 
 // A primary edit is refused while an operation on another target has the
@@ -756,11 +773,11 @@ fn primary_edit_refused_under_a_bib_scope_that_includes_it() {
     let (bundle, data, _, _, _) = make_signed_hop_count(false, primary_excluded());
     let mut editor = Editor::new(&bundle, &data);
     editor.set_destination(new_dest.clone()).unwrap();
-    let edited = editor
+    let new_data = editor
         .rebuild()
         .map(|c| Chunk::flatten(c, &data))
         .expect("rebuild the edited bundle");
-    assert_eq!(reparse(&edited).primary.destination, new_dest);
+    assert_eq!(reparse(&new_data).primary.destination, new_dest);
 }
 
 // A BCB's AAD scope counts the same way.
@@ -835,7 +852,7 @@ fn primary_edit_refusal_names_the_lowest_scoping_block() {
     };
     let (payload_key, hop_key) = (key("ipn:2.1"), key("ipn:3.1"));
     let context = signer::Context::HMAC_SHA2(ScopeFlags::default());
-    let mut signer = signer::Signer::new(&bundle, &data);
+    let mut signer = Signer::new(&bundle, &data);
     signer
         .sign_block(1, context.clone(), "ipn:2.1".parse().unwrap(), &payload_key)
         .expect("sign the payload");
@@ -873,7 +890,7 @@ fn primary_edit_allowed_once_the_scoping_bib_is_removed() {
         "k": rand_k(32)
     }))
     .unwrap();
-    let mut signer = signer::Signer::new(&bundle, &data);
+    let mut signer = Signer::new(&bundle, &data);
     signer
         .sign_block(
             1,
@@ -893,18 +910,18 @@ fn primary_edit_allowed_once_the_scoping_bib_is_removed() {
     let new_dest: eid::Eid = "ipn:9.0".parse().unwrap();
 
     let mut editor = Editor::new(&signed, &signed_bytes);
-    let removed = editor
+    let blocks = editor
         .remove_blocks(&HashSet::from([bib]))
         .expect("remove the BIB");
-    assert_eq!(removed, HashSet::from([bib]));
+    assert_eq!(blocks, HashSet::from([bib]));
     editor.set_destination(new_dest.clone()).unwrap();
-    let edited = editor
+    let new_data = editor
         .rebuild()
         .map(|c| Chunk::flatten(c, &signed_bytes))
         .expect("rebuild the edited bundle");
-    let edited = reparse(&edited);
-    assert_eq!(edited.primary.destination, new_dest);
-    assert!(!edited.blocks.contains_key(&bib), "the BIB is gone");
+    let new_bundle = reparse(&new_data);
+    assert_eq!(new_bundle.primary.destination, new_dest);
+    assert!(!new_bundle.blocks.contains_key(&bib), "the BIB is gone");
 }
 
 // A strip that fails leaves the editor holding the block: here the keyed
@@ -915,15 +932,14 @@ fn a_failed_strip_leaves_the_block_in_place() {
     let (signed, signed_bytes, hop, bib, _) = make_signed_hop_count(false, ScopeFlags::default());
     let enc_key = aes_key();
     let (_, encrypted_bytes) = encrypt(&signed, &signed_bytes, hop, &enc_key);
-    let mut parsed =
-        parse::parse(Bytes::copy_from_slice(&encrypted_bytes)).expect("parse encrypted");
-    let facts = common::verify_as_receiver(
+    let mut parsed = parse(Bytes::copy_from_slice(&encrypted_bytes)).expect("parse encrypted");
+    let facts = verify_as_receiver(
         &mut parsed,
         &key::KeySet::new(vec![enc_key]),
         &HashSet::new(),
     )
     .expect("the keyed verification decrypts and checks the BIB");
-    let parse::Parsed { data, bundle, .. } = parsed;
+    let Parsed { data, bundle, .. } = parsed;
     assert!(
         facts
             .targets_of(SecurityService::Confidentiality, Checked::Failed)
@@ -994,16 +1010,13 @@ fn remove_integrity_on_the_primary_keeps_another_scope_valid() {
     let mut editor = Editor::new(&bundle, &data);
     editor.remove_integrity(0).unwrap();
     let (edited_bundle, chunks) = editor.rebuild_bundle().expect("rebuild the edited bundle");
-    let edited = Chunk::flatten(chunks, &data);
+    let new_data = Chunk::flatten(chunks, &data);
     assert_eq!(edited_bundle.primary.crc_type, bundle.primary.crc_type);
-    assert_eq!(edited_bundle.blocks[&0].bib, block::BibCoverage::None);
-    assert_eq!(
-        edited_bundle.blocks[&hop_count].bib,
-        block::BibCoverage::Some(bib)
-    );
-    let parse::Parsed { data: edited, .. } =
-        parse::parse(Bytes::copy_from_slice(&edited)).expect("parse the edited bundle");
-    common::verify_all_bibs(&edited, &key::KeySet::new(vec![key]))
+    assert_eq!(edited_bundle.blocks[&0].bib, BibCoverage::None);
+    assert_eq!(edited_bundle.blocks[&hop_count].bib, BibCoverage::Some(bib));
+    let Parsed { data: new_data, .. } =
+        parse(Bytes::copy_from_slice(&new_data)).expect("parse the edited bundle");
+    verify_all_bibs(&new_data, &KeySet::new(vec![key]))
         .expect("the Hop Count's operation verifies over the unchanged primary");
 }
 
@@ -1012,20 +1025,20 @@ fn remove_integrity_on_the_primary_keeps_another_scope_valid() {
 // or `remove_blocks`: no edit changes the primary block.
 #[test]
 fn a_crcless_primary_stays_crcless_once_its_bib_goes() {
-    let (_, data) = builder::Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
-        .with_crc_type(crc::CrcType::None)
+    let (_, data) = Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
+        .with_crc_type(CrcType::None)
         .with_payload("Hello".as_bytes().into())
-        .build(creation_timestamp::CreationTimestamp::now())
+        .build(CreationTimestamp::now())
         .unwrap();
     let bundle = reparse(&data);
-    let key: key::Key = serde_json::from_value(serde_json::json!({
+    let key: Key = from_value(json!({
         "kty": "oct",
         "alg": "HS256",
         "key_ops": ["sign", "verify"],
         "k": rand_k(32)
     }))
     .unwrap();
-    let mut signer = signer::Signer::new(&bundle, &data);
+    let mut signer = Signer::new(&bundle, &data);
     signer
         .sign_block(
             0,
@@ -1035,31 +1048,31 @@ fn a_crcless_primary_stays_crcless_once_its_bib_goes() {
         )
         .expect("sign the primary");
     let signed_bytes = signer.rebuild().expect("rebuild signed");
-    let signed = reparse(&signed_bytes);
-    assert_eq!(signed.primary.crc_type, crc::CrcType::None);
-    let block::BibCoverage::Some(bib) = signed.blocks[&0].bib else {
+    let bundle = reparse(&signed_bytes);
+    assert_eq!(bundle.primary.crc_type, CrcType::None);
+    let BibCoverage::Some(bib) = bundle.blocks[&0].bib else {
         panic!("the primary is signed");
     };
 
-    let mut by_integrity = Editor::new(&signed, &signed_bytes);
+    let mut by_integrity = Editor::new(&bundle, &signed_bytes);
     by_integrity.remove_integrity(0).unwrap();
-    let mut editor = Editor::new(&signed, &signed_bytes);
-    let removed = editor
+    let mut editor = Editor::new(&bundle, &signed_bytes);
+    let blocks = editor
         .remove_blocks(&HashSet::from([bib]))
         .expect("remove_blocks");
     let by_blocks = editor;
-    assert_eq!(removed, HashSet::from([bib]));
+    assert_eq!(blocks, HashSet::from([bib]));
     for (how, editor) in [
         ("remove_integrity", by_integrity),
         ("remove_blocks", by_blocks),
     ] {
-        let edited = editor
+        let new_data = editor
             .rebuild()
             .map(|c| Chunk::flatten(c, &signed_bytes))
             .expect("rebuild the edited bundle");
-        let edited = reparse(&edited);
-        assert_eq!(edited.blocks[&0].bib, block::BibCoverage::None, "{how}");
-        assert_eq!(edited.primary.crc_type, crc::CrcType::None, "{how}");
+        let new_bundle = reparse(&new_data);
+        assert_eq!(new_bundle.blocks[&0].bib, BibCoverage::None, "{how}");
+        assert_eq!(new_bundle.primary.crc_type, CrcType::None, "{how}");
     }
 }
 
@@ -1076,7 +1089,7 @@ fn remove_blocks_removes_the_primary_bib_under_another_scope() {
         "k": rand_k(32)
     }))
     .unwrap();
-    let mut signer = signer::Signer::new(&bundle, &data);
+    let mut signer = Signer::new(&bundle, &data);
     signer
         .sign_block(
             0,
@@ -1106,26 +1119,23 @@ fn remove_blocks_removes_the_primary_bib_under_another_scope() {
     assert_ne!(primary_bib, payload_bib, "precondition: two BIBs");
 
     let mut editor = Editor::new(&signed, &signed_bytes);
-    let removed = editor
+    let blocks = editor
         .remove_blocks(&HashSet::from([primary_bib]))
         .expect("remove_blocks");
-    assert_eq!(removed, HashSet::from([primary_bib]));
-    let edited = editor
+    assert_eq!(blocks, HashSet::from([primary_bib]));
+    let new_data = editor
         .rebuild()
         .map(|c| Chunk::flatten(c, &signed_bytes))
         .expect("rebuild the edited bundle");
-    let parse::Parsed {
-        data: edited,
+    let Parsed {
+        data: new_data,
         bundle: edited_bundle,
         ..
-    } = parse::parse(Bytes::copy_from_slice(&edited)).expect("parse the edited bundle");
+    } = parse(Bytes::copy_from_slice(&new_data)).expect("parse the edited bundle");
     assert_eq!(edited_bundle.primary.crc_type, signed.primary.crc_type);
-    assert_eq!(edited_bundle.blocks[&0].bib, block::BibCoverage::None);
-    assert_eq!(
-        edited_bundle.blocks[&1].bib,
-        block::BibCoverage::Some(payload_bib)
-    );
-    common::verify_all_bibs(&edited, &key::KeySet::new(vec![key]))
+    assert_eq!(edited_bundle.blocks[&0].bib, BibCoverage::None);
+    assert_eq!(edited_bundle.blocks[&1].bib, BibCoverage::Some(payload_bib));
+    verify_all_bibs(&new_data, &KeySet::new(vec![key]))
         .expect("the payload's operation verifies over the unchanged primary");
 }
 
@@ -1134,10 +1144,10 @@ fn remove_blocks_removes_the_primary_bib_under_another_scope() {
 // editor by the primary as its edits leave it.
 #[test]
 fn primary_integrity_is_a_crc_or_a_bib() {
-    let (_, data) = builder::Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
-        .with_crc_type(crc::CrcType::None)
+    let (_, data) = Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
+        .with_crc_type(CrcType::None)
         .with_payload("Hello".as_bytes().into())
-        .build(creation_timestamp::CreationTimestamp::now())
+        .build(CreationTimestamp::now())
         .unwrap();
     let mut bundle = reparse(&data);
     assert!(!bundle.primary_has_integrity());
@@ -1145,13 +1155,13 @@ fn primary_integrity_is_a_crc_or_a_bib() {
         let mut editor = Editor::new(&bundle, &data);
         assert!(!editor.primary_has_integrity());
         editor
-            .set_bundle_crc_type(crc::CrcType::CRC32_CASTAGNOLI)
+            .set_bundle_crc_type(CrcType::CRC32_CASTAGNOLI)
             .expect("no BIB covers the primary");
         assert!(editor.primary_has_integrity(), "a staged CRC protects it");
     }
 
     // An encrypted BIB that may target the primary counts as protection.
-    bundle.blocks.get_mut(&0).unwrap().bib = block::BibCoverage::Maybe;
+    bundle.blocks.get_mut(&0).unwrap().bib = BibCoverage::Maybe;
     assert!(bundle.primary_has_integrity());
     assert!(Editor::new(&bundle, &data).primary_has_integrity());
 }
@@ -1164,7 +1174,7 @@ fn the_fragment_flag_follows_the_fragment_info() {
     let (bundle, data) = make_bundle();
     let mut editor = Editor::new(&bundle, &data);
     editor
-        .set_fragment_info(Some(bundle::FragmentInfo {
+        .set_fragment_info(Some(FragmentInfo {
             offset: 0,
             total_adu_length: 5,
         }))
@@ -1175,7 +1185,7 @@ fn the_fragment_flag_follows_the_fragment_info() {
     assert_eq!(current.blocks[&0].data, 0..0);
 
     editor
-        .set_bundle_flags(bundle::Flags::default())
+        .set_bundle_flags(BundleFlags::default())
         .expect("no BIB covers the primary");
     assert!(
         editor.current_bundle().primary.flags.is_fragment,
@@ -1195,7 +1205,7 @@ fn fragment_info_edits_are_exempt() {
     let (bundle, data, _, _, key) = make_signed_hop_count(false, ScopeFlags::default());
     let mut editor = Editor::new(&bundle, &data);
     editor
-        .set_fragment_info(Some(bundle::FragmentInfo {
+        .set_fragment_info(Some(FragmentInfo {
             offset: 0,
             total_adu_length: 5,
         }))
@@ -1225,7 +1235,7 @@ fn fragment_info_edits_are_exempt() {
         ..
     } = parse::parse(Bytes::copy_from_slice(&whole)).expect("parse the reassembled bundle");
     assert_eq!(whole_bundle.primary.id.fragment_info, None);
-    common::verify_all_bibs(&whole, &key::KeySet::new(vec![key]))
+    verify_all_bibs(&whole, &KeySet::new(vec![key]))
         .expect("the Hop Count's operation verifies over the restored primary");
 }
 
@@ -1237,7 +1247,7 @@ fn fragment_info_edits_are_exempt() {
 fn owner_editor_refuses_the_forbidden_flag_at_rebuild() {
     fn with_reporting_block(mut editor: Editor<'_>) -> Editor<'_> {
         editor
-            .push_block(block::Type::Unrecognised(200))
+            .push_block(Type::Unrecognised(200))
             .unwrap()
             .with_flags(block::Flags {
                 report_on_failure: true,
@@ -1280,7 +1290,7 @@ fn owner_editor_refuses_the_forbidden_flag_at_rebuild() {
     editor.set_bundle_flags(admin.clone()).unwrap();
     refused(editor.rebuild_bundle(), pushed);
     let mut editor = with_reporting_block(Editor::new(&bundle, &data));
-    editor.set_source(eid::Eid::Null).unwrap();
+    editor.set_source(Eid::Null).unwrap();
     refused(editor.rebuild_bundle(), pushed);
 
     // A kept block: the Hop Count reports on an ordinary bundle, then the
@@ -1425,15 +1435,15 @@ fn push_block_rejects_reserved_wire_codes() {
     let (bundle, data) = make_bundle();
 
     let mut editor = Editor::new(&bundle, &data);
-    let result = editor.push_block(block::Type::Unrecognised(0));
+    let result = editor.push_block(Type::Unrecognised(0));
     assert!(matches!(result, Err(Error::PrimaryBlock)));
 
     let mut editor = Editor::new(&bundle, &data);
-    let result = editor.push_block(block::Type::Unrecognised(11));
+    let result = editor.push_block(Type::Unrecognised(11));
     assert!(matches!(result, Err(Error::SecurityBlock)));
 
     let mut editor = Editor::new(&bundle, &data);
-    let result = editor.push_block(block::Type::Unrecognised(12));
+    let result = editor.push_block(Type::Unrecognised(12));
     assert!(matches!(result, Err(Error::SecurityBlock)));
 }
 
@@ -1444,18 +1454,18 @@ fn push_block_rejects_reserved_wire_codes() {
 fn push_block_rejects_singleton_duplicates_by_wire_code() {
     let (bundle, data) = make_bundle();
     let mut editor = Editor::new(&bundle, &data);
-    let result = editor.push_block(block::Type::Unrecognised(1));
+    let result = editor.push_block(Type::Unrecognised(1));
     assert!(matches!(
         result,
-        Err(Error::IllegalDuplicate(block::Type::Payload))
+        Err(Error::IllegalDuplicate(Type::Payload))
     ));
 
     let (bundle, data) = make_bundle_with_hop_count();
     let mut editor = Editor::new(&bundle, &data);
-    let result = editor.push_block(block::Type::Unrecognised(10));
+    let result = editor.push_block(Type::Unrecognised(10));
     assert!(matches!(
         result,
-        Err(Error::IllegalDuplicate(block::Type::HopCount))
+        Err(Error::IllegalDuplicate(Type::HopCount))
     ));
 }
 
@@ -1468,15 +1478,15 @@ fn insert_block_rejects_reserved_wire_codes() {
     let (bundle, data) = make_bundle();
 
     let mut editor = Editor::new(&bundle, &data);
-    let result = editor.insert_block(block::Type::Unrecognised(0));
+    let result = editor.insert_block(Type::Unrecognised(0));
     assert!(matches!(result, Err(Error::PrimaryBlock)));
 
     let mut editor = Editor::new(&bundle, &data);
-    let result = editor.insert_block(block::Type::Unrecognised(11));
+    let result = editor.insert_block(Type::Unrecognised(11));
     assert!(matches!(result, Err(Error::SecurityBlock)));
 
     let mut editor = Editor::new(&bundle, &data);
-    let result = editor.insert_block(block::Type::Unrecognised(12));
+    let result = editor.insert_block(Type::Unrecognised(12));
     assert!(matches!(result, Err(Error::SecurityBlock)));
 }
 
@@ -1509,26 +1519,23 @@ fn update_block_refuses_the_primary_and_security_blocks() {
 // coverage stamped, and the operation still verifies over the restored data.
 #[test]
 fn restore_block_keeps_the_coverage() {
-    let (signed, signed_bytes, ext, bib, kek) = make_signed_extension();
-    let mut editor = Editor::new(&signed, &signed_bytes);
+    let (bundle, signed_bytes, ext, bib, kek) = make_signed_extension();
+    let mut editor = Editor::new(&bundle, &signed_bytes);
     editor
         .restore_block(ext)
         .unwrap()
         .with_data(b"ext-data".as_slice().into())
         .rebuild();
-    let restored = editor
+    let data = editor
         .rebuild()
         .map(|c| Chunk::flatten(c, &signed_bytes))
         .expect("rebuild the restored bundle");
-    let parsed = parse::parse(Bytes::from(restored)).expect("the restored bundle parses");
-    assert_eq!(
-        parsed.bundle.blocks[&ext].bib,
-        block::BibCoverage::Some(bib)
-    );
+    let parsed = parse(Bytes::from(data)).expect("the restored bundle parses");
+    assert_eq!(parsed.bundle.blocks[&ext].bib, BibCoverage::Some(bib));
     assert!(parsed.bibs[&bib].operations().contains_key(&ext));
-    let facts = common::verify_as_receiver(
-        &mut parse::parse(parsed.data.clone()).unwrap(),
-        &key::KeySet::new(vec![kek]),
+    let facts = verify_as_receiver(
+        &mut parse(parsed.data.clone()).unwrap(),
+        &KeySet::new(vec![kek]),
         &HashSet::new(),
     )
     .expect("the check reports");
@@ -1543,14 +1550,14 @@ fn restore_block_keeps_the_coverage() {
 // type, as `update_block` does.
 #[test]
 fn restore_block_refuses_the_primary_and_security_blocks() {
-    let (signed, signed_bytes, _, bib, _) = make_signed_extension();
-    let mut editor = Editor::new(&signed, &signed_bytes);
+    let (bundle, signed_bytes, _, bib, _) = make_signed_extension();
+    let mut editor = Editor::new(&bundle, &signed_bytes);
     let result = editor.restore_block(0);
     assert!(matches!(result, Err(Error::PrimaryBlock)));
-    let mut editor = Editor::new(&signed, &signed_bytes);
+    let mut editor = Editor::new(&bundle, &signed_bytes);
     let result = editor.restore_block(bib);
     assert!(matches!(result, Err(Error::SecurityBlock)));
-    let mut editor = Editor::new(&signed, &signed_bytes);
+    let mut editor = Editor::new(&bundle, &signed_bytes);
     let result = editor.restore_block(99);
     assert!(matches!(result, Err(Error::NoSuchBlock(99))));
 }
@@ -1598,7 +1605,7 @@ fn make_bundle_with_extension() -> (Bundle, Box<[u8]>, u64) {
     let (bundle, data) = make_bundle();
     let mut editor = Editor::new(&bundle, &data);
     editor
-        .push_block(block::Type::Unrecognised(200))
+        .push_block(Type::Unrecognised(200))
         .unwrap()
         .with_data(b"ext-data".as_slice().into())
         .rebuild();
@@ -1625,7 +1632,7 @@ fn make_signed_extension() -> (Bundle, Box<[u8]>, u64, u64, key::Key) {
         "k": rand_k(16)
     }))
     .unwrap();
-    let mut signer = signer::Signer::new(&bundle, &data);
+    let mut signer = Signer::new(&bundle, &data);
     signer
         .sign_block(
             ext,
@@ -1726,37 +1733,36 @@ fn extension_editor_reserves_primary_and_payload_targets() {
 #[test]
 fn extension_editor_keeps_a_required_bundle_age() {
     for (timestamp, required) in [
-        (creation_timestamp::CreationTimestamp::default(), true),
-        (creation_timestamp::CreationTimestamp::now(), false),
+        (CreationTimestamp::default(), true),
+        (CreationTimestamp::now(), false),
     ] {
-        let (_, data) =
-            builder::Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
-                .add_extension_block(block::Type::BundleAge)
-                .unwrap()
-                .build(emit(&300u64).0.into())
-                .with_payload("Hello".as_bytes().into())
-                .build(timestamp)
-                .unwrap();
+        let (_, data) = Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
+            .add_extension_block(Type::BundleAge)
+            .unwrap()
+            .build(emit(&300u64).0.into())
+            .with_payload("Hello".as_bytes().into())
+            .build(timestamp)
+            .unwrap();
         let bundle = reparse(&data);
         let (&block_number, _) = bundle
             .blocks
             .iter()
-            .find(|(_, b)| b.block_type == block::Type::BundleAge)
+            .find(|(_, b)| b.block_type == Type::BundleAge)
             .expect("the Bundle Age is present");
 
         let mut owner = Editor::new(&bundle, &data);
         let mut editor = ExtensionEditor::new(&mut owner);
-        let removed = editor.remove(block_number);
+        let result = editor.remove(block_number);
         if required {
             assert!(matches!(
-                removed,
+                result,
                 Err(extension_editor::Error::Invalid(
                     Bpv7Error::MissingBundleAge
                 ))
             ));
             assert!(!editor.is_modified(), "a refusal is not an edit");
         } else {
-            removed.expect("a clocked bundle's Bundle Age may be removed");
+            result.expect("a clocked bundle's Bundle Age may be removed");
         }
     }
 }
@@ -1818,7 +1824,7 @@ fn extension_editor_refuses_bcb_covered_targets() {
         include_security_header: false,
         ..ScopeFlags::default()
     };
-    let mut encryptor = encryptor::Encryptor::new(&bundle, &data);
+    let mut encryptor = Encryptor::new(&bundle, &data);
     encryptor
         .encrypt_block(
             ext,
@@ -1859,7 +1865,7 @@ fn extension_editor_refuses_hidden_targets_not_bystanders() {
 
     let mut editor = Editor::new(&bundle, &data);
     editor
-        .push_block(block::Type::Unrecognised(201))
+        .push_block(Type::Unrecognised(201))
         .unwrap()
         .with_data(b"bystander".as_slice().into())
         .rebuild();
@@ -1881,7 +1887,7 @@ fn extension_editor_refuses_hidden_targets_not_bystanders() {
         "k": rand_k(16)
     }))
     .unwrap();
-    let mut signer = signer::Signer::new(&bundle, &bystander_data);
+    let mut signer = Signer::new(&bundle, &bystander_data);
     signer
         .sign_block(
             ext,
@@ -1906,7 +1912,7 @@ fn extension_editor_refuses_hidden_targets_not_bystanders() {
         include_security_header: false,
         ..ScopeFlags::default()
     };
-    let mut encryptor = encryptor::Encryptor::new(&signed, &signed_bytes);
+    let mut encryptor = Encryptor::new(&signed, &signed_bytes);
     encryptor
         .encrypt_block(
             ext,
@@ -1999,8 +2005,8 @@ fn extension_editor_inserts_reach_the_owners_rebuild() {
     let (bundle, data) = make_bundle();
 
     let mut owner = Editor::new(&bundle, &data);
-    let untouched = ExtensionEditor::new(&mut owner);
-    assert!(!untouched.is_modified(), "a fresh handle has made no edit");
+    let editor = ExtensionEditor::new(&mut owner);
+    assert!(!editor.is_modified(), "a fresh handle has made no edit");
 
     let mut owner = Editor::new(&bundle, &data);
     let mut editor = ExtensionEditor::new(&mut owner);
@@ -2026,13 +2032,13 @@ fn extension_editor_inserts_reach_the_owners_rebuild() {
 // record frees it, so the handle may replace it.
 #[test]
 fn extension_editor_gates_on_the_owners_current_coverage() {
-    let (signed, signed_bytes, ext, bib, _) = make_signed_extension();
-    assert_eq!(signed.blocks[&ext].bib, block::BibCoverage::Some(bib));
-    let mut owner = Editor::new(&signed, &signed_bytes);
-    let removed = owner
+    let (bundle, signed_bytes, ext, bib, _) = make_signed_extension();
+    assert_eq!(bundle.blocks[&ext].bib, BibCoverage::Some(bib));
+    let mut owner = Editor::new(&bundle, &signed_bytes);
+    let blocks = owner
         .remove_blocks(&HashSet::from([bib]))
         .expect("remove the BIB");
-    assert_eq!(removed, HashSet::from([bib]));
+    assert_eq!(blocks, HashSet::from([bib]));
 
     let mut editor = ExtensionEditor::new(&mut owner);
     editor
@@ -2040,9 +2046,9 @@ fn extension_editor_gates_on_the_owners_current_coverage() {
         .expect("the owner released the block from its BIB");
     let (_, chunks) = owner.rebuild_bundle().expect("materialise");
     let new_data = Chunk::flatten(chunks, &signed_bytes);
-    let reparsed = reparse(&new_data);
+    let new_bundle = reparse(&new_data);
     assert_eq!(
-        reparsed.blocks[&ext].payload(&new_data),
+        new_bundle.blocks[&ext].payload(&new_data),
         Some(b"x".as_slice())
     );
 }
@@ -2055,7 +2061,7 @@ fn extension_editor_refusals_keep_the_owners_edits() {
     let (bundle, data) = make_bundle_with_hop_count();
     let mut owner = Editor::new(&bundle, &data);
     owner
-        .push_block(block::Type::Unrecognised(201))
+        .push_block(Type::Unrecognised(201))
         .expect("push the owner's block")
         .with_data(b"owner".as_slice().into())
         .rebuild();
@@ -2067,33 +2073,33 @@ fn extension_editor_refusals_keep_the_owners_edits() {
     ));
     assert!(matches!(
         editor.insert(
-            block::Type::HopCount,
-            block::Flags::default(),
-            crc::CrcType::None,
+            Type::HopCount,
+            BlockFlags::default(),
+            CrcType::None,
             hop_count_body(),
         ),
         Err(extension_editor::Error::Editor(Error::IllegalDuplicate(
-            block::Type::HopCount
+            Type::HopCount
         )))
     ));
     assert!(!editor.is_modified());
     editor
         .insert(
-            block::Type::Unrecognised(202),
-            block::Flags::default(),
-            crc::CrcType::None,
+            Type::Unrecognised(202),
+            BlockFlags::default(),
+            CrcType::None,
             b"handle".as_slice().into(),
         )
         .expect("insert after the refusals");
 
     let (_, chunks) = owner.rebuild_bundle().expect("materialise");
     let new_data = Chunk::flatten(chunks, &data);
-    let reparsed = reparse(&new_data);
+    let new_bundle = reparse(&new_data);
     for (block_type, body) in [
-        (block::Type::Unrecognised(201), b"owner".as_slice()),
-        (block::Type::Unrecognised(202), b"handle".as_slice()),
+        (Type::Unrecognised(201), b"owner".as_slice()),
+        (Type::Unrecognised(202), b"handle".as_slice()),
     ] {
-        let block = reparsed
+        let block = new_bundle
             .blocks
             .values()
             .find(|b| b.block_type == block_type)
@@ -2113,9 +2119,9 @@ fn extension_editor_handles_edit_one_owner_in_turn() {
         let mut editor = ExtensionEditor::new(&mut owner);
         let first = editor
             .insert(
-                block::Type::Unrecognised(201),
-                block::Flags::default(),
-                crc::CrcType::None,
+                Type::Unrecognised(201),
+                BlockFlags::default(),
+                CrcType::None,
                 b"first".as_slice().into(),
             )
             .expect("the first handle inserts");
@@ -2130,9 +2136,9 @@ fn extension_editor_handles_edit_one_owner_in_turn() {
         .expect("the second handle replaces the first's insert");
     let second = editor
         .insert(
-            block::Type::Unrecognised(202),
-            block::Flags::default(),
-            crc::CrcType::None,
+            Type::Unrecognised(202),
+            BlockFlags::default(),
+            CrcType::None,
             b"second".as_slice().into(),
         )
         .expect("the second handle inserts");
@@ -2140,13 +2146,13 @@ fn extension_editor_handles_edit_one_owner_in_turn() {
 
     let (_, chunks) = owner.rebuild_bundle().expect("materialise");
     let new_data = Chunk::flatten(chunks, &data);
-    let reparsed = reparse(&new_data);
+    let new_bundle = reparse(&new_data);
     assert_eq!(
-        reparsed.blocks[&first].payload(&new_data),
+        new_bundle.blocks[&first].payload(&new_data),
         Some(b"replaced".as_slice())
     );
     assert_eq!(
-        reparsed.blocks[&second].payload(&new_data),
+        new_bundle.blocks[&second].payload(&new_data),
         Some(b"second".as_slice())
     );
 }
@@ -2531,10 +2537,10 @@ fn insert_block_replace_strips_bib_coverage_like_update_block() {
 
     let mut editor = Editor::new(&signed, &signed_bytes);
     editor
-        .insert_block(block::Type::HopCount)
+        .insert_block(Type::HopCount)
         .unwrap()
         .with_data(
-            emit(&hop_info::HopInfo {
+            emit(&HopInfo {
                 limit: NonZeroU8::new(30).unwrap(),
                 count: 1,
             })
@@ -2592,7 +2598,7 @@ fn insert_block_replace_refuses_an_encrypted_bib() {
         include_security_header: false,
         ..ScopeFlags::default()
     };
-    let mut encryptor = encryptor::Encryptor::new(&signed, &signed_bytes);
+    let mut encryptor = Encryptor::new(&signed, &signed_bytes);
     encryptor
         .encrypt_block(
             hop,
@@ -2610,7 +2616,7 @@ fn insert_block_replace_refuses_an_encrypted_bib() {
     // target: it reads as Maybe, and the replace refuses on unprovable
     // coverage, exactly as update_block does. (BibIsEncrypted is the
     // verify-stamped shape, where coverage is known to be Some.)
-    let result = editor.insert_block(block::Type::HopCount);
+    let result = editor.insert_block(Type::HopCount);
     assert!(
         matches!(
             result,
@@ -2641,7 +2647,7 @@ fn insert_block_replace_proceeds_on_a_bystander() {
         "k": rand_k(16)
     }))
     .unwrap();
-    let mut signer = signer::Signer::new(&bundle, &data);
+    let mut signer = Signer::new(&bundle, &data);
     signer
         .sign_block(
             1,
@@ -2665,7 +2671,7 @@ fn insert_block_replace_proceeds_on_a_bystander() {
         include_security_header: false,
         ..ScopeFlags::default()
     };
-    let mut encryptor = encryptor::Encryptor::new(&signed, &signed_bytes);
+    let mut encryptor = Encryptor::new(&signed, &signed_bytes);
     encryptor
         .encrypt_block(
             1,
@@ -2684,10 +2690,10 @@ fn insert_block_replace_proceeds_on_a_bystander() {
 
     let mut editor = Editor::new(&encrypted, &encrypted_bytes);
     editor
-        .insert_block(block::Type::HopCount)
+        .insert_block(Type::HopCount)
         .unwrap()
         .with_data(
-            emit(&hop_info::HopInfo {
+            emit(&HopInfo {
                 limit: NonZeroU8::new(30).unwrap(),
                 count: 1,
             })
@@ -2766,7 +2772,7 @@ fn encrypt_scoped(
     key: &key::Key,
     flags: ScopeFlags,
 ) -> (Bundle, Box<[u8]>) {
-    let mut encryptor = encryptor::Encryptor::new(bundle, data);
+    let mut encryptor = Encryptor::new(bundle, data);
     encryptor
         .encrypt_block(
             n,
@@ -2788,9 +2794,9 @@ fn insert_block_replace_refuses_a_resolved_encrypted_bib() {
     let enc_key = aes_key();
     let (_, encrypted_bytes) = encrypt(&signed, &signed_bytes, hop, &enc_key);
 
-    let parse::Parsed { data, bundle, .. } =
-        parse::parse(Bytes::copy_from_slice(&encrypted_bytes)).expect("parse encrypted");
-    assert_eq!(bundle.blocks[&hop].bib, block::BibCoverage::Maybe);
+    let Parsed { data, bundle, .. } =
+        parse(Bytes::copy_from_slice(&encrypted_bytes)).expect("parse encrypted");
+    assert_eq!(bundle.blocks[&hop].bib, BibCoverage::Maybe);
     assert!(
         bundle.blocks[&bib].bcb.is_some(),
         "the covering BIB is itself encrypted"
@@ -2801,7 +2807,7 @@ fn insert_block_replace_refuses_a_resolved_encrypted_bib() {
     let keys = key::KeySet::new(vec![enc_key]);
 
     let mut editor = Editor::new(&bundle, &data).with_key_source(&keys);
-    let Err(Error::BibIsEncrypted(n)) = editor.insert_block(block::Type::HopCount) else {
+    let Err(Error::BibIsEncrypted(n)) = editor.insert_block(Type::HopCount) else {
         panic!("the replace must refuse");
     };
     assert_eq!(n, hop);
@@ -2809,7 +2815,7 @@ fn insert_block_replace_refuses_a_resolved_encrypted_bib() {
     let (rebuilt, _) = editor
         .rebuild_bundle()
         .expect("the refused editor rebuilds");
-    assert_eq!(rebuilt.blocks[&hop].bib, block::BibCoverage::Some(bib));
+    assert_eq!(rebuilt.blocks[&hop].bib, BibCoverage::Some(bib));
 }
 
 // RFC 9172 §5.1.1 removal of a signed-then-encrypted block by a node that
@@ -2821,13 +2827,13 @@ fn remove_blocks_drops_an_emptied_encrypted_bib() {
     let (signed, signed_bytes, hop, bib, _) = make_signed_hop_count(false, ScopeFlags::default());
     let enc_key = aes_key();
     let (encrypted, encrypted_bytes) = encrypt(&signed, &signed_bytes, hop, &enc_key);
-    let keys = key::KeySet::new(vec![enc_key]);
+    let keys = KeySet::new(vec![enc_key]);
 
     let mut editor = Editor::new(&encrypted, &encrypted_bytes).with_key_source(&keys);
-    let removed = editor
+    let blocks = editor
         .remove_blocks(&HashSet::from([hop]))
         .expect("remove the hop count");
-    assert_eq!(removed, HashSet::from([hop]));
+    assert_eq!(blocks, HashSet::from([hop]));
     let out = editor
         .rebuild()
         .map(|c| Chunk::flatten(c, &encrypted_bytes))
@@ -2867,7 +2873,7 @@ fn remove_blocks_refuses_to_shrink_a_shared_encrypted_bib() {
     .unwrap();
     // One BIB over both targets: a scope without the security header shares.
     let context = signer::Context::HMAC_SHA2(shared(false));
-    let mut signer = signer::Signer::new(&bundle, &data);
+    let mut signer = Signer::new(&bundle, &data);
     signer
         .sign_block(1, context.clone(), "ipn:2.1".parse().unwrap(), &sign_key)
         .expect("sign the payload");
@@ -2884,16 +2890,16 @@ fn remove_blocks_refuses_to_shrink_a_shared_encrypted_bib() {
         .0;
     let enc_key = aes_key();
     let (encrypted, encrypted_bytes) = encrypt(&signed, &signed_bytes, hop, &enc_key);
-    let keys = key::KeySet::new(vec![enc_key]);
+    let keys = KeySet::new(vec![enc_key]);
 
     let mut editor = Editor::new(&encrypted, &encrypted_bytes).with_key_source(&keys);
-    let refused = editor.remove_blocks(&HashSet::from([hop])).map(|_| ());
+    let result = editor.remove_blocks(&HashSet::from([hop])).map(|_| ());
     assert!(
         matches!(
-            refused,
+            result,
             Err(Error::ShrinksEncryptedBib { block, bib: b }) if block == hop && b == bib
         ),
-        "{refused:?}"
+        "{result:?}"
     );
 }
 
@@ -2902,23 +2908,23 @@ fn remove_blocks_refuses_to_shrink_a_shared_encrypted_bib() {
 // still does, since a signature on one can stand.
 #[test]
 fn a_previous_node_or_bundle_age_is_never_maybe() {
-    let (_, data) = builder::Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
-        .add_extension_block(block::Type::PreviousNode)
+    let (_, data) = Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
+        .add_extension_block(Type::PreviousNode)
         .unwrap()
-        .build(emit(&"ipn:3.0".parse::<eid::Eid>().unwrap()).0.into())
-        .add_extension_block(block::Type::BundleAge)
+        .build(emit(&"ipn:3.0".parse::<Eid>().unwrap()).0.into())
+        .add_extension_block(Type::BundleAge)
         .unwrap()
         .build(emit(&5_000u64).0.into())
-        .with_hop_count(&hop_info::HopInfo {
+        .with_hop_count(&HopInfo {
             limit: NonZeroU8::new(30).unwrap(),
             count: 0,
         })
         .with_payload("Hello".as_bytes().into())
-        .build(creation_timestamp::CreationTimestamp::now())
+        .build(CreationTimestamp::now())
         .unwrap();
     let mut data = data;
     let mut bundle = reparse(&data);
-    let number = |bundle: &Bundle, block_type: block::Type| {
+    let number = |bundle: &Bundle, block_type: Type| {
         *bundle
             .blocks
             .iter()
@@ -2927,16 +2933,16 @@ fn a_previous_node_or_bundle_age_is_never_maybe() {
             .0
     };
     let (previous, age, hop) = (
-        number(&bundle, block::Type::PreviousNode),
-        number(&bundle, block::Type::BundleAge),
-        number(&bundle, block::Type::HopCount),
+        number(&bundle, Type::PreviousNode),
+        number(&bundle, Type::BundleAge),
+        number(&bundle, Type::HopCount),
     );
 
     let enc_key = aes_key();
     for target in [previous, age, hop] {
         (bundle, data) = encrypt(&bundle, &data, target, &enc_key);
     }
-    let sign_key: key::Key = serde_json::from_value(serde_json::json!({
+    let sign_key: Key = from_value(json!({
         "kid": "ipn:2.1",
         "kty": "oct",
         "alg": "HS256",
@@ -2944,7 +2950,7 @@ fn a_previous_node_or_bundle_age_is_never_maybe() {
         "k": rand_k(16)
     }))
     .unwrap();
-    let mut signer = signer::Signer::new(&bundle, &data);
+    let mut signer = Signer::new(&bundle, &data);
     signer
         .sign_block(
             1,
@@ -2956,23 +2962,23 @@ fn a_previous_node_or_bundle_age_is_never_maybe() {
     let signed_bytes = signer.rebuild().expect("rebuild signed");
     let (both, both_bytes) = encrypt(&reparse(&signed_bytes), &signed_bytes, 1, &enc_key);
 
-    assert_eq!(both.blocks[&previous].bib, block::BibCoverage::None);
-    assert_eq!(both.blocks[&age].bib, block::BibCoverage::None);
-    assert_eq!(both.blocks[&hop].bib, block::BibCoverage::Maybe);
+    assert_eq!(both.blocks[&previous].bib, BibCoverage::None);
+    assert_eq!(both.blocks[&age].bib, BibCoverage::None);
+    assert_eq!(both.blocks[&hop].bib, BibCoverage::Maybe);
 
     let mut editor = Editor::new(&both, &both_bytes);
     editor
-        .insert_block(block::Type::PreviousNode)
+        .insert_block(Type::PreviousNode)
         .unwrap()
-        .with_data(emit(&"ipn:4.0".parse::<eid::Eid>().unwrap()).0.into())
+        .with_data(emit(&"ipn:4.0".parse::<Eid>().unwrap()).0.into())
         .rebuild();
-    let replaced = editor
+    let new_data = editor
         .rebuild()
         .map(|c| Chunk::flatten(c, &both_bytes))
         .expect("a keyless editor replaces the Previous Node");
-    let replaced = reparse(&replaced);
+    let new_bundle = reparse(&new_data);
     assert!(
-        replaced.blocks[&previous].bcb.is_none(),
+        new_bundle.blocks[&previous].bcb.is_none(),
         "the replacement is plaintext"
     );
 }
@@ -2986,12 +2992,12 @@ fn a_key_source_resolves_maybe_coverage() {
     let hop = bundle
         .blocks
         .iter()
-        .find(|(_, b)| matches!(b.block_type, block::Type::HopCount))
+        .find(|(_, b)| matches!(b.block_type, Type::HopCount))
         .map(|(n, _)| *n)
         .expect("the hop count block is present");
     let enc_key = aes_key();
-    let (encrypted, encrypted_bytes) = encrypt(&bundle, &data, hop, &enc_key);
-    let sign_key: key::Key = serde_json::from_value(serde_json::json!({
+    let (bundle, encrypted_bytes) = encrypt(&bundle, &data, hop, &enc_key);
+    let sign_key: Key = from_value(json!({
         "kid": "ipn:2.1",
         "kty": "oct",
         "alg": "HS256",
@@ -2999,7 +3005,7 @@ fn a_key_source_resolves_maybe_coverage() {
         "k": rand_k(16)
     }))
     .unwrap();
-    let mut signer = signer::Signer::new(&encrypted, &encrypted_bytes);
+    let mut signer = Signer::new(&bundle, &encrypted_bytes);
     signer
         .sign_block(
             1,
@@ -3010,16 +3016,16 @@ fn a_key_source_resolves_maybe_coverage() {
         .expect("sign the payload");
     let signed_bytes = signer.rebuild().expect("rebuild signed");
     let (both, both_bytes) = encrypt(&reparse(&signed_bytes), &signed_bytes, 1, &enc_key);
-    assert_eq!(both.blocks[&hop].bib, block::BibCoverage::Maybe);
+    assert_eq!(both.blocks[&hop].bib, BibCoverage::Maybe);
 
     let mut editor = Editor::new(&both, &both_bytes);
     assert!(matches!(
-        editor.insert_block(block::Type::HopCount),
+        editor.insert_block(Type::HopCount),
         Err(Error::MaybeHasBib(n))
             if n == hop
     ));
 
-    let keys = key::KeySet::new(vec![enc_key]);
+    let keys = KeySet::new(vec![enc_key]);
     let mut editor = Editor::new(&both, &both_bytes);
     // No BIB covers it: removing its integrity has nothing to strip, and
     // removing it strips only its BCB operation.
@@ -3041,30 +3047,30 @@ fn a_key_source_resolves_maybe_coverage() {
     ));
     let mut editor = Editor::new(&both, &both_bytes).with_key_source(&keys);
     editor.remove_block(hop).expect("remove the hop count");
-    let (removed, _) = editor
+    let (new_bundle, _) = editor
         .rebuild_bundle()
         .expect("rebuild without the hop count");
-    assert!(!removed.blocks.contains_key(&hop));
+    assert!(!new_bundle.blocks.contains_key(&hop));
 
-    let new_body = emit(&hop_info::HopInfo {
+    let new_body = emit(&HopInfo {
         limit: NonZeroU8::new(30).unwrap(),
         count: 1,
     })
     .0;
     let mut editor = Editor::new(&both, &both_bytes).with_key_source(&keys);
     editor
-        .insert_block(block::Type::HopCount)
+        .insert_block(Type::HopCount)
         .unwrap()
         .with_data(new_body.clone().into())
         .rebuild();
     let (rebuilt, chunks) = editor.rebuild_bundle().expect("rebuild with fresh data");
-    assert_eq!(rebuilt.blocks[&hop].bib, block::BibCoverage::None);
+    assert_eq!(rebuilt.blocks[&hop].bib, BibCoverage::None);
     let new_data = Chunk::flatten(chunks, &both_bytes);
-    let replaced = parse::parse(Bytes::copy_from_slice(&new_data))
+    let new_bundle = parse(Bytes::copy_from_slice(&new_data))
         .expect("the emitted wire form parses")
         .bundle;
     assert_eq!(
-        replaced.blocks[&hop].payload(&new_data),
+        new_bundle.blocks[&hop].payload(&new_data),
         Some(new_body.as_slice())
     );
 }
@@ -3089,7 +3095,7 @@ fn insert_block_replace_of_a_bcb_only_block_needs_fresh_data() {
 
     let mut editor = Editor::new(&encrypted, &encrypted_bytes);
     editor
-        .insert_block(block::Type::HopCount)
+        .insert_block(Type::HopCount)
         .unwrap()
         .with_flags(block::Flags::default())
         .rebuild();
@@ -3109,7 +3115,7 @@ fn insert_block_replace_of_a_bcb_only_block_needs_fresh_data() {
     .0;
     let mut editor = Editor::new(&encrypted, &encrypted_bytes);
     editor
-        .insert_block(block::Type::HopCount)
+        .insert_block(Type::HopCount)
         .unwrap()
         .with_data(new_body.clone().into())
         .rebuild();
@@ -3167,7 +3173,7 @@ fn insert_block_replace_keeps_an_uncovered_blocks_flags_and_crc() {
 
     let mut editor = Editor::new(&bundle, &data);
     editor
-        .insert_block(block::Type::HopCount)
+        .insert_block(Type::HopCount)
         .unwrap()
         .with_data(
             emit(&hop_info::HopInfo {
@@ -3222,16 +3228,16 @@ fn remove_block_after_update_reads_the_current_coverage() {
         .unwrap()
         .with_data(hop_count_body().into_vec().into())
         .rebuild();
-    let pushed = editor
-        .push_block(block::Type::Unrecognised(200))
+    let block = editor
+        .push_block(Type::Unrecognised(200))
         .unwrap()
         .with_data(b"ext-data".as_slice().into());
     assert_eq!(
-        pushed.block_number(),
+        block.block_number(),
         bcb,
         "precondition: the pushed block reuses the BCB's number"
     );
-    pushed.rebuild();
+    block.rebuild();
     editor.remove_block(hop).unwrap();
     let rebuilt = editor
         .rebuild()
@@ -3275,16 +3281,16 @@ fn update_block_after_update_reads_the_current_coverage() {
         .unwrap()
         .with_data(hop_count_body().into_vec().into())
         .rebuild();
-    let pushed = editor
-        .push_block(block::Type::Unrecognised(200))
+    let block = editor
+        .push_block(Type::Unrecognised(200))
         .unwrap()
         .with_data(b"ext-data".as_slice().into());
     assert_eq!(
-        pushed.block_number(),
+        block.block_number(),
         bcb,
         "precondition: the pushed block reuses the BCB's number"
     );
-    pushed.rebuild();
+    block.rebuild();
     editor
         .update_block(hop)
         .unwrap()
@@ -3314,20 +3320,20 @@ fn a_removed_bibs_target_reads_its_current_coverage() {
     let (signed, signed_bytes, hop, bib, _) = make_signed_hop_count(false, primary_excluded());
     let reused = || {
         let mut editor = Editor::new(&signed, &signed_bytes);
-        let removed = editor
+        let blocks = editor
             .remove_blocks(&HashSet::from([bib]))
             .expect("remove the BIB");
-        assert_eq!(removed, HashSet::from([bib]));
-        let pushed = editor
-            .push_block(block::Type::Unrecognised(203))
+        assert_eq!(blocks, HashSet::from([bib]));
+        let block = editor
+            .push_block(Type::Unrecognised(203))
             .unwrap()
             .with_data(b"ext-data".as_slice().into());
         assert_eq!(
-            pushed.block_number(),
+            block.block_number(),
             bib,
             "precondition: the pushed block reuses the BIB's number"
         );
-        pushed.rebuild();
+        block.rebuild();
         editor
     };
     let finish = |editor: Editor| {
@@ -3343,7 +3349,7 @@ fn a_removed_bibs_target_reads_its_current_coverage() {
         rebuilt
     };
 
-    let updated = finish({
+    let bundle = finish({
         let mut editor = reused();
         editor
             .update_block(hop)
@@ -3352,25 +3358,25 @@ fn a_removed_bibs_target_reads_its_current_coverage() {
             .rebuild();
         editor
     });
-    assert_eq!(updated.blocks[&hop].bib, block::BibCoverage::None);
+    assert_eq!(bundle.blocks[&hop].bib, block::BibCoverage::None);
 
-    let replaced = finish({
+    let bundle = finish({
         let mut editor = reused();
         editor
-            .insert_block(block::Type::HopCount)
+            .insert_block(Type::HopCount)
             .unwrap()
             .with_data(hop_count_body().into_vec().into())
             .rebuild();
         editor
     });
-    assert_eq!(replaced.blocks[&hop].bib, block::BibCoverage::None);
+    assert_eq!(bundle.blocks[&hop].bib, block::BibCoverage::None);
 
-    let removed = finish({
+    let bundle = finish({
         let mut editor = reused();
         editor.remove_block(hop).unwrap();
         editor
     });
-    assert!(!removed.blocks.contains_key(&hop), "the hop count is gone");
+    assert!(!bundle.blocks.contains_key(&hop), "the hop count is gone");
 }
 
 // The headers of `data` alone, as a streaming receiver holds them before the
@@ -3382,23 +3388,23 @@ fn headers_only(data: &[u8]) -> (Bundle, Bytes) {
 
 // The headers-only parse of `data`, a bundle whose payload streams, as the
 // streaming parser hands it over at the payload.
-fn headers_parsed(data: &[u8]) -> parse::Parsed {
-    let mut parser = parse::BundleParser::new(256);
+fn headers_parsed(data: &[u8]) -> Parsed {
+    let mut parser = BundleParser::new(256);
     for chunk in data.chunks(64) {
         match parser.push(Bytes::copy_from_slice(chunk)).unwrap() {
-            parse::ParserProgress::NeedMore(_) => {}
-            parse::ParserProgress::Partial { consumed, .. } => {
+            ParserProgress::NeedMore(_) => {}
+            ParserProgress::Partial { consumed, .. } => {
                 return parser.finish(consumed).unwrap();
             }
-            parse::ParserProgress::Ready(_) => panic!("a payload this large is streamed"),
+            ParserProgress::Ready(_) => panic!("a payload this large is streamed"),
         }
     }
     panic!("the parser never reached the payload");
 }
 
 // A generated HMAC key, its value immaterial.
-fn hmac_key() -> key::Key {
-    serde_json::from_value(serde_json::json!({
+fn hmac_key() -> Key {
+    from_value(json!({
         "kid": "ipn:2.1",
         "kty": "oct",
         "alg": "HS256",
@@ -3411,16 +3417,16 @@ fn hmac_key() -> key::Key {
 // A bundle whose 4 KiB payload, with `signed` a BIB over it, its source then
 // encrypted, encrypting the BIB too (RFC 9172 §3.9): the bundle, its bytes,
 // the payload's plaintext and the keys.
-fn encrypted_payload(signed: bool) -> (Bundle, Box<[u8]>, Vec<u8>, key::KeySet) {
+fn encrypted_payload(signed: bool) -> (Bundle, Box<[u8]>, Vec<u8>, KeySet) {
     let plaintext: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
-    let (_, data) = builder::Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
+    let (_, data) = Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
         .with_payload(plaintext.as_slice().into())
-        .build(creation_timestamp::CreationTimestamp::now())
+        .build(CreationTimestamp::now())
         .unwrap();
     let (mut bundle, mut data) = (reparse(&data), data);
     let sign = hmac_key();
     if signed {
-        let mut signer = signer::Signer::new(&bundle, &data);
+        let mut signer = Signer::new(&bundle, &data);
         signer
             .sign_block(
                 1,
@@ -3434,25 +3440,25 @@ fn encrypted_payload(signed: bool) -> (Bundle, Box<[u8]>, Vec<u8>, key::KeySet) 
     }
     let enc = aes_key();
     let (bundle, data) = encrypt(&bundle, &data, 1, &enc);
-    (bundle, data, plaintext, key::KeySet::new(vec![sign, enc]))
+    (bundle, data, plaintext, KeySet::new(vec![sign, enc]))
 }
 
 // The payload's plaintext, decrypted as it streams from the headers alone,
 // as its security acceptor's drain decrypts it.
-fn streamed_plaintext(full: &[u8], keys: &key::KeySet) -> zeroize::Zeroizing<Box<[u8]>> {
+fn streamed_plaintext(full: &[u8], keys: &KeySet) -> Zeroizing<Box<[u8]>> {
     let (headers_bundle, headers) = headers_only(full);
-    let parsed = parse::parse(Bytes::copy_from_slice(full)).unwrap();
+    let parsed = parse(Bytes::copy_from_slice(full)).unwrap();
     let bcb = parsed.bundle.blocks[&1].bcb.unwrap();
     let ops = &parsed.bcbs[&bcb];
     let data = &parsed.bundle.blocks[&1].data;
     let mut decryptor = ops.operations()[&1]
         .begin_decrypt(
             keys,
-            &bpsec::bcb::OperationArgs {
+            &OperationArgs {
                 source: ops.source(),
                 target: 1,
                 security_block: bcb,
-                blocks: &reader::PlainReader {
+                blocks: &PlainReader {
                     blocks: &headers_bundle.blocks,
                     source_data: &headers,
                 },
@@ -3470,7 +3476,7 @@ fn assemble(
     chunks: Vec<Chunk>,
     source: &[u8],
     plaintext: &[u8],
-    mut trailer: builder::PayloadTrailer,
+    mut trailer: PayloadTrailer,
     run: usize,
 ) -> Vec<u8> {
     let mut out = Chunk::flatten(chunks, source).into_vec();
@@ -3494,10 +3500,10 @@ fn streamed_rebuild(
     headers_bundle: &Bundle,
     headers: &[u8],
     plaintext_len: u64,
-    plaintexts: Option<&HashMap<u64, zeroize::Zeroizing<Box<[u8]>>>>,
-    keys: &key::KeySet,
+    plaintexts: Option<&HashMap<u64, Zeroizing<Box<[u8]>>>>,
+    keys: &KeySet,
     accept_bib: bool,
-) -> (Bundle, Vec<Chunk>, builder::PayloadTrailer) {
+) -> (Bundle, Vec<Chunk>, PayloadTrailer) {
     let cache = plaintexts.map(|plaintext| Decrypted {
         plaintext: plaintext.clone(),
         ..Default::default()
@@ -3523,31 +3529,28 @@ fn streamed_rebuild(
 #[test]
 fn a_streamed_payload_is_written_in_plaintext() {
     let (_, full, plaintext, keys) = encrypted_payload(false);
-    let decrypted = streamed_plaintext(&full, &keys);
-    assert_eq!(decrypted.as_ref(), plaintext.as_slice());
+    let payload = streamed_plaintext(&full, &keys);
+    assert_eq!(payload.as_ref(), plaintext.as_slice());
     let (headers_bundle, headers) = headers_only(&full);
 
     for run in [1, 7, 4096] {
         let (index, chunks, trailer) = streamed_rebuild(
             &headers_bundle,
             &headers,
-            decrypted.len() as u64,
+            payload.len() as u64,
             None,
-            &key::KeySet::new(Vec::new()),
+            &KeySet::new(Vec::new()),
             false,
         );
-        let stored = assemble(chunks, &headers, &decrypted, trailer, run);
-        let parsed = parse::parse(Bytes::from(stored)).unwrap();
+        let data = assemble(chunks, &headers, &payload, trailer, run);
+        let parsed = parse(Bytes::from(data)).unwrap();
         assert_eq!(
             parsed.bundle.blocks[&1].payload(&parsed.data),
             Some(plaintext.as_slice()),
             "run {run}"
         );
         assert_eq!(parsed.bundle.blocks[&1].bcb, None);
-        assert_eq!(
-            parsed.bundle.blocks[&1].crc_type,
-            crc::CrcType::CRC32_CASTAGNOLI
-        );
+        assert_eq!(parsed.bundle.blocks[&1].crc_type, CrcType::CRC32_CASTAGNOLI);
         assert!(
             parsed.bcbs.is_empty(),
             "the BCB is gone with its one target"
@@ -3565,12 +3568,12 @@ fn a_streamed_payload_is_written_in_plaintext() {
 #[test]
 fn a_streamed_payloads_encrypted_bib_goes_with_its_bcb() {
     let (full_bundle, full, plaintext, keys) = encrypted_payload(true);
-    let decrypted = streamed_plaintext(&full, &keys);
+    let payload = streamed_plaintext(&full, &keys);
     // The acceptor's cache, as the receiver's keyed pass leaves it: the
     // encrypted BIB over the payload, decrypted by necessity.
     let mut parsed = headers_parsed(&full);
-    common::verify_as_receiver(&mut parsed, &keys, &HashSet::from([1])).unwrap();
-    let parse::Parsed {
+    verify_as_receiver(&mut parsed, &keys, &HashSet::from([1])).unwrap();
+    let Parsed {
         data: headers,
         bundle: headers_bundle,
         decrypted: cache,
@@ -3579,7 +3582,7 @@ fn a_streamed_payloads_encrypted_bib_goes_with_its_bcb() {
     let bib = *full_bundle
         .blocks
         .iter()
-        .find(|(_, b)| b.block_type == block::Type::BlockIntegrity)
+        .find(|(_, b)| b.block_type == Type::BlockIntegrity)
         .unwrap()
         .0;
     assert!(
@@ -3590,13 +3593,13 @@ fn a_streamed_payloads_encrypted_bib_goes_with_its_bcb() {
     let (_, chunks, trailer) = streamed_rebuild(
         &headers_bundle,
         &headers,
-        decrypted.len() as u64,
+        payload.len() as u64,
         Some(&cache.plaintext),
-        &key::KeySet::new(Vec::new()),
+        &KeySet::new(Vec::new()),
         false,
     );
-    let stored = assemble(chunks, &headers, &decrypted, trailer, 512);
-    let parsed = parse::parse(Bytes::from(stored)).unwrap();
+    let data = assemble(chunks, &headers, &payload, trailer, 512);
+    let parsed = parse(Bytes::from(data)).unwrap();
     assert_eq!(
         parsed.bundle.blocks[&1].payload(&parsed.data),
         Some(plaintext.as_slice())
@@ -3606,25 +3609,21 @@ fn a_streamed_payloads_encrypted_bib_goes_with_its_bcb() {
         parsed.bundle.blocks[&bib].bcb, None,
         "the BIB is in plaintext"
     );
-    common::verify_all_bibs(&parsed.data, &keys)
-        .expect("the BIB verifies over the plaintext payload");
+    verify_all_bibs(&parsed.data, &keys).expect("the BIB verifies over the plaintext payload");
 
     let (_, chunks, trailer) = streamed_rebuild(
         &headers_bundle,
         &headers,
-        decrypted.len() as u64,
+        payload.len() as u64,
         Some(&cache.plaintext),
-        &key::KeySet::new(Vec::new()),
+        &KeySet::new(Vec::new()),
         true,
     );
-    let stored = assemble(chunks, &headers, &decrypted, trailer, 512);
-    let parsed = parse::parse(Bytes::from(stored)).unwrap();
+    let data = assemble(chunks, &headers, &payload, trailer, 512);
+    let parsed = parse(Bytes::from(data)).unwrap();
     assert!(parsed.bibs.is_empty(), "the accepted BIB is removed");
-    assert_eq!(parsed.bundle.blocks[&1].bib, block::BibCoverage::None);
-    assert_eq!(
-        parsed.bundle.blocks[&1].crc_type,
-        crc::CrcType::CRC32_CASTAGNOLI
-    );
+    assert_eq!(parsed.bundle.blocks[&1].bib, BibCoverage::None);
+    assert_eq!(parsed.bundle.blocks[&1].crc_type, CrcType::CRC32_CASTAGNOLI);
     assert_eq!(
         parsed.bundle.blocks[&1].payload(&parsed.data),
         Some(plaintext.as_slice())
@@ -3672,17 +3671,17 @@ fn a_streamed_rebuild_refuses_a_staged_payload() {
 #[test]
 fn a_streamed_payload_fed_short_is_refused() {
     let (_, full, _, keys) = encrypted_payload(false);
-    let decrypted = streamed_plaintext(&full, &keys);
+    let payload = streamed_plaintext(&full, &keys);
     let (headers_bundle, headers) = headers_only(&full);
     let (_, _, mut trailer) = streamed_rebuild(
         &headers_bundle,
         &headers,
-        decrypted.len() as u64,
+        payload.len() as u64,
         None,
-        &key::KeySet::new(Vec::new()),
+        &KeySet::new(Vec::new()),
         false,
     );
-    trailer.update(&decrypted[..decrypted.len() - 1]).unwrap();
+    trailer.update(&payload[..payload.len() - 1]).unwrap();
     assert!(trailer.finish().is_err());
 }
 
@@ -3696,11 +3695,8 @@ fn removing_encryption_then_integrity_keeps_the_crc() {
     editor.remove_encryption(1).unwrap();
     editor.remove_integrity(1).unwrap();
     let rebuilt = editor.rebuild().map(|c| Chunk::flatten(c, &data)).unwrap();
-    let parsed = parse::parse(Bytes::from(rebuilt.into_vec())).unwrap();
-    assert_eq!(
-        parsed.bundle.blocks[&1].crc_type,
-        crc::CrcType::CRC32_CASTAGNOLI
-    );
+    let parsed = parse(Bytes::from(rebuilt.into_vec())).unwrap();
+    assert_eq!(parsed.bundle.blocks[&1].crc_type, CrcType::CRC32_CASTAGNOLI);
     assert_eq!(
         parsed.bundle.blocks[&1].payload(&parsed.data),
         Some(plaintext.as_slice())
@@ -3713,13 +3709,13 @@ fn removing_encryption_then_integrity_keeps_the_crc() {
 #[test]
 fn a_plaintext_payloads_accepted_bib_streams() {
     let plaintext: Vec<u8> = (0..4096u32).map(|i| (i % 241) as u8).collect();
-    let (_, data) = builder::Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
+    let (_, data) = Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
         .with_payload(plaintext.as_slice().into())
-        .build(creation_timestamp::CreationTimestamp::now())
+        .build(CreationTimestamp::now())
         .unwrap();
     let bundle = reparse(&data);
     let sign = hmac_key();
-    let mut signer = signer::Signer::new(&bundle, &data);
+    let mut signer = Signer::new(&bundle, &data);
     signer
         .sign_block(
             1,
@@ -3728,11 +3724,11 @@ fn a_plaintext_payloads_accepted_bib_streams() {
             &sign,
         )
         .unwrap();
-    let signed = signer.rebuild().unwrap();
-    let (headers_bundle, headers) = headers_only(&signed);
+    let data = signer.rebuild().unwrap();
+    let (headers_bundle, headers) = headers_only(&data);
     assert_eq!(
         headers_bundle.blocks[&1].crc_type,
-        crc::CrcType::CRC32_CASTAGNOLI,
+        CrcType::CRC32_CASTAGNOLI,
         "signing leaves the payload's CRC"
     );
 
@@ -3740,13 +3736,10 @@ fn a_plaintext_payloads_accepted_bib_streams() {
         Editor::new(&headers_bundle, &headers).with_streamed_payload(plaintext.len() as u64);
     editor.remove_integrity(1).unwrap();
     let (index, chunks, trailer) = editor.rebuild_streamed().unwrap();
-    let stored = assemble(chunks, &headers, &plaintext, trailer, 100);
-    let parsed = parse::parse(Bytes::from(stored)).unwrap();
+    let data = assemble(chunks, &headers, &plaintext, trailer, 100);
+    let parsed = parse(Bytes::from(data)).unwrap();
     assert!(parsed.bibs.is_empty(), "the accepted BIB is removed");
-    assert_eq!(
-        parsed.bundle.blocks[&1].crc_type,
-        crc::CrcType::CRC32_CASTAGNOLI
-    );
+    assert_eq!(parsed.bundle.blocks[&1].crc_type, CrcType::CRC32_CASTAGNOLI);
     assert_eq!(
         parsed.bundle.blocks[&1].payload(&parsed.data),
         Some(plaintext.as_slice())
@@ -3758,10 +3751,10 @@ fn a_plaintext_payloads_accepted_bib_streams() {
 
 // The plaintext a reader yields for `block_number`, or `None` for a block it
 // does not hold. Any other state fails the test, naming the state.
-fn body<'a>(reader: &'a dyn reader::Reader<'a>, block_number: u64) -> Option<Vec<u8>> {
+fn body<'a>(reader: &'a dyn Reader<'a>, block_number: u64) -> Option<Vec<u8>> {
     let (_, availability) = reader.block(block_number)?;
     match availability {
-        reader::Availability::Available(payload) => Some(payload.as_ref().to_vec()),
+        Availability::Available(payload) => Some(payload.as_ref().to_vec()),
         other => panic!("block {block_number} reads as {other:?}"),
     }
 }
@@ -3769,18 +3762,17 @@ fn body<'a>(reader: &'a dyn reader::Reader<'a>, block_number: u64) -> Option<Vec
 // The BCB operation sets `editor`'s BCB blocks carry as staged, keyed by
 // block number, decoded from the bodies the editor reads for them: what a
 // decrypting reader over the editor is built with.
-fn staged_bcbs(current: &Bundle, editor: &Editor<'_>) -> HashMap<u64, bpsec::bcb::OperationSet> {
+fn staged_bcbs(current: &Bundle, editor: &Editor<'_>) -> HashMap<u64, OperationSet> {
     current
         .blocks
         .iter()
-        .filter(|(_, b)| b.block_type == block::Type::BlockSecurity)
+        .filter(|(_, b)| b.block_type == Type::BlockSecurity)
         .map(|(&n, _)| {
-            let (_, availability) = reader::Reader::block(editor, n).expect("the BCB is held");
-            let reader::Availability::Available(body) = availability else {
+            let (_, availability) = Reader::block(editor, n).expect("the BCB is held");
+            let Availability::Available(body) = availability else {
                 panic!("the BCB's body is resident");
             };
-            let opset = parse_exact::<bpsec::bcb::OperationSet>(body.as_ref())
-                .expect("the BCB body decodes");
+            let opset = parse_exact::<OperationSet>(body.as_ref()).expect("the BCB body decodes");
             (n, opset)
         })
         .collect()
@@ -3794,15 +3786,15 @@ fn the_current_bundle_copies_the_edits_staged_when_taken() {
     let (bundle, data, ext) = make_bundle_with_extension();
     let mut owner = Editor::new(&bundle, &data);
     owner
-        .push_block(block::Type::Unrecognised(201))
+        .push_block(Type::Unrecognised(201))
         .expect("push a block")
         .with_data(b"inserted".as_slice().into())
         .rebuild();
-    let inserted = *owner
+    let block_number = *owner
         .current_bundle()
         .blocks
         .iter()
-        .find(|(_, b)| b.block_type == block::Type::Unrecognised(201))
+        .find(|(_, b)| b.block_type == Type::Unrecognised(201))
         .expect("the insert is in the current bundle")
         .0;
     owner
@@ -3812,21 +3804,18 @@ fn the_current_bundle_copies_the_edits_staged_when_taken() {
         .rebuild();
     let current = owner.current_bundle();
 
-    let keys = key::KeySet::EMPTY;
+    let keys = KeySet::EMPTY;
     let bcbs = staged_bcbs(&current, &owner);
-    let decrypting = bpsec::DecryptingReader::over_editor(&current.blocks, &owner, &bcbs, &keys);
-    for reader in [
-        &owner as &dyn reader::Reader,
-        &decrypting as &dyn reader::Reader,
-    ] {
-        assert_eq!(body(reader, inserted), Some(b"inserted".to_vec()));
+    let decrypting = DecryptingReader::over_editor(&current.blocks, &owner, &bcbs, &keys);
+    for reader in [&owner as &dyn Reader, &decrypting as &dyn Reader] {
+        assert_eq!(body(reader, block_number), Some(b"inserted".to_vec()));
         assert_eq!(body(reader, ext), Some(b"updated".to_vec()));
         assert_eq!(body(reader, 1), Some(b"Hello".to_vec()), "the kept payload");
     }
     drop(decrypting);
 
     // A later edit leaves the copy alone: the editor has moved on past it.
-    owner.remove_block(inserted).expect("remove the insert");
+    owner.remove_block(block_number).expect("remove the insert");
     owner.remove_block(ext).expect("remove the extension block");
     assert!(current.blocks.contains_key(&ext));
     assert!(!owner.current_bundle().blocks.contains_key(&ext));
@@ -3839,24 +3828,24 @@ fn the_current_bundle_copies_the_edits_staged_when_taken() {
 fn a_reader_over_an_editor_decrypts_a_kept_covered_block() {
     let (bundle, data, ext) = make_bundle_with_extension();
     let enc_key = aes_key();
-    let (encrypted, encrypted_bytes) = encrypt(&bundle, &data, ext, &enc_key);
-    let editor = Editor::new(&encrypted, &encrypted_bytes);
+    let (bundle, encrypted_bytes) = encrypt(&bundle, &data, ext, &enc_key);
+    let editor = Editor::new(&bundle, &encrypted_bytes);
     let current = editor.current_bundle();
     let bcbs = staged_bcbs(&current, &editor);
 
-    let keys = key::KeySet::new(vec![enc_key]);
+    let keys = KeySet::new(vec![enc_key]);
     assert_eq!(
         body(
-            &bpsec::DecryptingReader::over_editor(&current.blocks, &editor, &bcbs, &keys),
+            &DecryptingReader::over_editor(&current.blocks, &editor, &bcbs, &keys),
             ext
         ),
         Some(b"ext-data".to_vec())
     );
-    let no_keys = key::KeySet::EMPTY;
-    let keyless = bpsec::DecryptingReader::over_editor(&current.blocks, &editor, &bcbs, &no_keys);
+    let no_keys = KeySet::EMPTY;
+    let keyless = DecryptingReader::over_editor(&current.blocks, &editor, &bcbs, &no_keys);
     assert!(matches!(
-        reader::Reader::block(&keyless, ext),
-        Some((_, reader::Availability::NoKey))
+        Reader::block(&keyless, ext),
+        Some((_, Availability::NoKey))
     ));
 }
 
@@ -3867,13 +3856,13 @@ fn a_reader_over_an_editor_decrypts_a_kept_covered_block() {
 fn a_reader_over_an_editor_serves_a_decrypted_blocks_plaintext() {
     let (bundle, data, ext) = make_bundle_with_extension();
     let enc_key = aes_key();
-    let (encrypted, encrypted_bytes) = encrypt(&bundle, &data, ext, &enc_key);
-    let bcb = encrypted.blocks[&ext]
+    let (bundle, encrypted_bytes) = encrypt(&bundle, &data, ext, &enc_key);
+    let bcb = bundle.blocks[&ext]
         .bcb
         .expect("the extension block is encrypted");
-    let keys = key::KeySet::new(vec![enc_key]);
+    let keys = KeySet::new(vec![enc_key]);
 
-    let mut editor = Editor::new(&encrypted, &encrypted_bytes).with_key_source(&keys);
+    let mut editor = Editor::new(&bundle, &encrypted_bytes).with_key_source(&keys);
     editor
         .remove_encryption(ext)
         .expect("remove the extension block's encryption");
@@ -3890,12 +3879,7 @@ fn a_reader_over_an_editor_serves_a_decrypted_blocks_plaintext() {
 
     assert_eq!(
         body(
-            &bpsec::DecryptingReader::over_editor(
-                &current.blocks,
-                &editor,
-                &bcbs,
-                &key::KeySet::EMPTY
-            ),
+            &DecryptingReader::over_editor(&current.blocks, &editor, &bcbs, &KeySet::EMPTY),
             ext
         ),
         Some(b"ext-data".to_vec()),

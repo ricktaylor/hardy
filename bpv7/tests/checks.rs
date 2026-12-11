@@ -2,32 +2,49 @@
 //! the public `hardy_bpv7::{parse, checks, rewrite}` primitives the way a
 //! consumer would (mirrors the reference pipeline in `bpa::bundle::arrival`).
 
-use bytes::Bytes;
-use hardy_bpv7::parse::Parsed;
-use hardy_bpv7::{
-    Bundle, Error, block,
-    bpsec::{
-        self, Decrypted, Role, Roles, SecurityService, SecurityServices,
-        checks::{self, Checked},
-    },
-    builder,
-    bundle::FragmentInfo,
-    crc, creation_timestamp,
-    editor::{self, Chunk, Editor},
-    eid, parse,
-    reader::PlainReader,
-    rewrite,
+use core::num::NonZeroU8;
+use std::{
+    collections::{HashMap, HashSet},
+    error,
 };
-use std::collections::{HashMap, HashSet};
+
+use bytes::Bytes;
+use hardy_bpv7::{
+    Bundle, Error,
+    block::{self, BibCoverage, Block},
+    bpsec::{
+        self, Decrypted, DecryptingReader, Role, Roles, SecurityService, SecurityServices,
+        bcb::Decryptor,
+        bib::Verifier,
+        checks::{Checked, Facts},
+        encryptor::{self, Encryptor},
+        key::{Key, KeySet, KeySource, Operation},
+        rfc9173::ScopeFlags,
+        signer::{self, Signer},
+    },
+    builder::{self, Builder},
+    bundle::FragmentInfo,
+    crc::CrcType,
+    creation_timestamp::{self, CreationTimestamp},
+    editor::{self, Chunk, Editor},
+    eid::{self, Eid},
+    hop_info::HopInfo,
+    parse::{self, Parsed, parse},
+    reader::PlainReader,
+    rewrite::{self, apply_rewrites},
+};
+use hardy_cbor::encode::emit;
+use serde_json::{from_value, json};
 
 mod common;
 use self::common::{
     direct_enc_key, enc_key, insert_after_primary, make_block, make_unknown_context_asb, rand_k,
+    verify_as_receiver,
 };
 
 // The operations `facts` found `checked`, as (security block, target), in
 // block-number order.
-fn found(facts: &checks::Facts, checked: Checked) -> Vec<(u64, u64)> {
+fn found(facts: &Facts, checked: Checked) -> Vec<(u64, u64)> {
     let mut found: Vec<(u64, u64)> = facts
         .outcomes
         .iter()
@@ -38,15 +55,14 @@ fn found(facts: &checks::Facts, checked: Checked) -> Vec<(u64, u64)> {
     found
 }
 
-// The targets of the operations `facts` found `checked`, in order.
-fn found_targets(facts: &checks::Facts, checked: Checked) -> Vec<u64> {
+fn found_targets(facts: &Facts, checked: Checked) -> Vec<u64> {
     let mut targets: Vec<u64> = facts.targets(checked).collect();
     targets.sort_unstable();
     targets
 }
 
-/// Adapter: drive the public `parse::parse` and expose the legacy 4-tuple
-/// shape the pipeline tests are written against.
+// Exposes the public `parse::parse` as the 4-tuple the pipeline tests are
+// written against.
 #[allow(clippy::type_complexity)]
 fn raw_parse_tuple(
     data: Bytes,
@@ -83,7 +99,7 @@ fn empty_keys() -> bpsec::key::KeySet {
 
 // The pipeline's failures span the parse, the checks and the rewrite, whose
 // error types differ; the tests only display them.
-type PipelineResult<T> = Result<T, Box<dyn std::error::Error>>;
+type PipelineResult<T> = Result<T, Box<dyn error::Error>>;
 
 // Full-mode pipeline: composes the per-section helpers exactly as
 // `bpa::bundle::arrival` does, so the cascade tests exercise the real
@@ -92,7 +108,7 @@ type PipelineResult<T> = Result<T, Box<dyn std::error::Error>>;
 fn parse_full_for_test(
     data: &[u8],
     keys: &bpsec::key::KeySet,
-) -> PipelineResult<(Bundle, Option<Vec<editor::Chunk>>)> {
+) -> PipelineResult<(Bundle, Option<Vec<Chunk>>)> {
     parse_full_accepting(data, keys, &HashSet::new())
 }
 
@@ -100,10 +116,10 @@ fn parse_full_for_test(
 // `acceptors`, so an encrypted BIB that may cover one is decrypted.
 fn parse_full_accepting(
     data: &[u8],
-    keys: &bpsec::key::KeySet,
+    keys: &KeySet,
     acceptors: &HashSet<u64>,
-) -> PipelineResult<(Bundle, Option<Vec<editor::Chunk>>)> {
-    let mut parsed = parse::parse(Bytes::copy_from_slice(data))?;
+) -> PipelineResult<(Bundle, Option<Vec<Chunk>>)> {
+    let mut parsed = parse(Bytes::copy_from_slice(data))?;
 
     if let Some(error) = parsed.classification.delete_bundle.take() {
         return Err(error.into());
@@ -113,14 +129,14 @@ fn parse_full_accepting(
     to_remove.extend(parsed.classification.bib_deletable.iter().copied());
 
     let to_update: HashMap<u64, Vec<u8>> = HashMap::new();
-    let facts = common::verify_as_receiver(&mut parsed, keys, acceptors)?;
+    let facts = verify_as_receiver(&mut parsed, keys, acceptors)?;
     // RFC 9172 §5.1.1: a corrupt target is removed. The editor cascade
     // strips it from its covering BCB and drops the BCB once it empties;
     // naming the BCB here would leave a surviving co-target's ciphertext
     // without its BCB.
-    let failed = |service| facts.targets_of(service, Checked::Failed);
-    to_remove.extend(failed(SecurityService::Confidentiality));
-    if failed(SecurityService::Integrity).next().is_some() {
+    let failures = |service| facts.targets_of(service, Checked::Failed);
+    to_remove.extend(failures(SecurityService::Confidentiality));
+    if failures(SecurityService::Integrity).next().is_some() {
         return Err(bpsec::Error::IntegrityCheckFailed.into());
     }
     // `check` itself fails a bundle without a creation time whose Bundle
@@ -139,7 +155,7 @@ fn parse_full_accepting(
     let chunks = if to_update.is_empty() && to_remove.is_empty() {
         None
     } else {
-        rewrite::apply_rewrites(
+        apply_rewrites(
             Editor::new(&raw, &data).with_key_source(keys),
             to_update,
             to_remove,
@@ -175,7 +191,7 @@ fn build_parse_roundtrip() {
     // Verify canonicalization-mode invariants by composing primitives
     // directly: callers run `parse::parse` plus the per-section helpers they
     // actually care about.
-    let parsed = parse::parse(Bytes::copy_from_slice(&data)).unwrap();
+    let parsed = parse(Bytes::copy_from_slice(&data)).unwrap();
     let raw_bundle = &parsed.bundle;
     assert_eq!(raw_bundle.primary.id.source, original.primary.id.source);
     assert_eq!(raw_bundle.primary.destination, original.primary.destination);
@@ -209,8 +225,8 @@ fn a_deletion_verdict_names_the_lowest_block() {
     // the wire.
     let later = make_block(999, 3, 0x04, &[0xDE, 0xAD]);
     let earlier = make_block(998, 2, 0x04, &[0xBE, 0xEF]);
-    let modified = insert_after_primary(&data, &[&later, &earlier]);
-    let parsed = parse::parse(Bytes::copy_from_slice(&modified)).expect("the blocks parse");
+    let data = insert_after_primary(&data, &[&later, &earlier]);
+    let parsed = parse(Bytes::copy_from_slice(&data)).expect("the blocks parse");
     assert!(
         matches!(
             parsed.classification.delete_bundle,
@@ -229,13 +245,12 @@ fn unknown_block_discard() {
     // Insert an unknown extension block (type 999) with delete_block_on_failure flag
     // between the primary block and the payload block.
     let unknown_block = make_block(999, 2, 0x10, &[0xDE, 0xAD, 0xBE, 0xEF]);
-    let modified = insert_after_primary(&data, &[&unknown_block]);
+    let data = insert_after_primary(&data, &[&unknown_block]);
 
     // Preserve-mode semantics demonstrated via primitives: parse keeps every
     // block, `classify` identifies block 2 as deletable, and a Preserve-mode
     // caller ignores the deletable list (block 2 stays).
-    let parsed =
-        parse::parse(Bytes::copy_from_slice(&modified)).expect("parse accepts the unknown block");
+    let parsed = parse(Bytes::copy_from_slice(&data)).expect("parse accepts the unknown block");
     assert!(
         parsed.bundle.blocks.contains_key(&2),
         "parse should preserve unknown block 2"
@@ -254,7 +269,7 @@ fn unknown_block_discard() {
     // Full-mode end-to-end smoke check via composed primitives — verifies
     // that the deletable list produced by `classify` actually flows through
     // apply_rewrites and the block is gone.
-    let (bundle, _chunks) = parse_full_for_test(&modified, &empty_keys())
+    let (bundle, _chunks) = parse_full_for_test(&data, &empty_keys())
         .unwrap_or_else(|error| panic!("Bundle with unknown block should parse: {error}"));
     assert!(
         !bundle.blocks.contains_key(&2),
@@ -302,7 +317,7 @@ fn classify_distinguishes_security_kind() {
     // Unrecognised-context BCB: must_replicate (payload target) +
     // report_on_failure (0x03) → only the security fact fires.
     let modified = splice_unrecognised_bcb(&build_minimal_bundle(), 0x03);
-    let classification = parse::parse(Bytes::copy_from_slice(&modified))
+    let classification = parse(Bytes::copy_from_slice(&modified))
         .expect("parse accepts an unrecognised-context BCB")
         .classification;
     assert!(classification.report_unsupported_security);
@@ -312,7 +327,7 @@ fn classify_distinguishes_security_kind() {
     // → only the block fact fires.
     let unknown_block = make_block(999, 2, 0x02, &[0xDE, 0xAD]);
     let modified = insert_after_primary(&build_minimal_bundle(), &[&unknown_block]);
-    let classification = parse::parse(Bytes::copy_from_slice(&modified))
+    let classification = parse(Bytes::copy_from_slice(&modified))
         .unwrap()
         .classification;
     assert!(classification.report_unsupported_block);
@@ -327,7 +342,7 @@ fn classify_distinguishes_security_kind() {
 fn unsupported_security_delete_bundle_errors() {
     // must_replicate + delete_bundle_on_failure (0x05).
     let modified = splice_unrecognised_bcb(&build_minimal_bundle(), 0x05);
-    let parsed = parse::parse(Bytes::copy_from_slice(&modified)).unwrap();
+    let parsed = parse(Bytes::copy_from_slice(&modified)).unwrap();
     assert!(matches!(
         parsed.classification.delete_bundle,
         Some(Error::InvalidBPSec(bpsec::Error::UnrecognisedContext(99)))
@@ -348,7 +363,7 @@ fn classify_reports_the_security_facts_with_the_delete_verdict() {
         &[&make_block(11, 2, 0x06, &make_unknown_context_asb(1))],
     );
     for (kind, modified) in [("BCB", bcb), ("BIB", bib)] {
-        let classification = parse::parse(Bytes::copy_from_slice(&modified))
+        let classification = parse(Bytes::copy_from_slice(&modified))
             .unwrap()
             .classification;
         assert!(
@@ -384,7 +399,7 @@ fn classify_reports_the_facts_with_the_delete_verdict() {
         &build_minimal_bundle(),
         &[&unknown_block, &deletable_bib, &deletable_block],
     );
-    let classification = parse::parse(Bytes::copy_from_slice(&modified))
+    let classification = parse(Bytes::copy_from_slice(&modified))
         .unwrap()
         .classification;
     assert!(classification.report_unsupported_block);
@@ -429,11 +444,11 @@ fn apply_rewrites_refuses_to_remove_a_required_bundle_age() {
 #[test]
 fn an_unsupported_bib_is_left_to_the_classification() {
     for (flags, deletable) in [(0x00, false), (0x10, true)] {
-        let modified = insert_after_primary(
+        let data = insert_after_primary(
             &build_minimal_bundle(),
             &[&make_block(11, 2, flags, &make_unknown_context_asb(1))],
         );
-        let mut parsed = parse::parse(Bytes::from(modified)).unwrap();
+        let mut parsed = parse(Bytes::from(data)).unwrap();
 
         let classification = &parsed.classification;
         assert_eq!(
@@ -446,7 +461,7 @@ fn an_unsupported_bib_is_left_to_the_classification() {
         assert!(
             matches!(
                 ops.operations()[&1].begin_verify(
-                    &bpsec::key::KeySet::EMPTY,
+                    &KeySet::EMPTY,
                     &bpsec::bib::OperationArgs {
                         source: ops.source(),
                         target: 1,
@@ -527,26 +542,24 @@ mod cascade_reencryption_tests {
     // A bundle with a payload plus an unknown extension block (type 999,
     // block #2) that carries a CRC-32.
     fn build_with_crc_block() -> Box<[u8]> {
-        let (_, data) =
-            builder::Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
-                .add_extension_block(block::Type::Unrecognised(999))
-                .unwrap()
-                .with_crc_type(crc::CrcType::CRC32_CASTAGNOLI)
-                .build([0xDE, 0xAD].as_slice().into())
-                .with_payload(b"payload data".as_slice().into())
-                .build(creation_timestamp::CreationTimestamp::now())
-                .unwrap();
+        let (_, data) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+            .add_extension_block(block::Type::Unrecognised(999))
+            .unwrap()
+            .with_crc_type(CrcType::CRC32_CASTAGNOLI)
+            .build([0xDE, 0xAD].as_slice().into())
+            .with_payload(b"payload data".as_slice().into())
+            .build(CreationTimestamp::now())
+            .unwrap();
         data
     }
 
     // As `build_with_unknown_block`, plus a second unknown extension block
     // (type 998, block #3).
     fn build_with_unknown_blocks() -> Vec<u8> {
-        let (_, base) =
-            builder::Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
-                .with_payload(b"payload data".as_slice().into())
-                .build(creation_timestamp::CreationTimestamp::now())
-                .unwrap();
+        let (_, base) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+            .with_payload(b"payload data".as_slice().into())
+            .build(CreationTimestamp::now())
+            .unwrap();
         insert_after_primary(
             &base,
             &[
@@ -586,19 +599,14 @@ mod cascade_reencryption_tests {
     }
 
     // As `encrypt`, under the security source `source`.
-    fn encrypt_as(
-        bundle_bytes: &[u8],
-        target: u64,
-        source: &str,
-        enc_k: &bpsec::key::Key,
-    ) -> Box<[u8]> {
+    fn encrypt_as(bundle_bytes: &[u8], target: u64, source: &str, enc_k: &Key) -> Box<[u8]> {
         let (bundle_bytes, raw, _, _) =
             raw_parse_tuple(Bytes::copy_from_slice(bundle_bytes)).expect("parse");
         let flags = bpsec::rfc9173::ScopeFlags {
             include_security_header: false,
             ..bpsec::rfc9173::ScopeFlags::default()
         };
-        let mut encryptor = bpsec::encryptor::Encryptor::new(&raw, &bundle_bytes);
+        let mut encryptor = Encryptor::new(&raw, &bundle_bytes);
         encryptor
             .encrypt_block(
                 target,
@@ -638,9 +646,9 @@ mod cascade_reencryption_tests {
         // encrypts the BIB and the unknown block too, each AES-GCM operation
         // in its own BCB.
         let with_unknown = build_with_unknown_block();
-        let signed = sign(&with_unknown, &[1, 2], &sign_k);
-        let encrypted = encrypt(&signed, 1, &enc_k);
-        let parsed = parse::parse(Bytes::copy_from_slice(&encrypted)).unwrap();
+        let bytes = sign(&with_unknown, &[1, 2], &sign_k);
+        let bytes = encrypt(&bytes, 1, &enc_k);
+        let parsed = parse(Bytes::copy_from_slice(&bytes)).unwrap();
         let bib = find_bib(&parsed.bundle).expect("BIB present");
         assert!(
             parsed.bundle.blocks[&bib].bcb.is_some(),
@@ -648,21 +656,21 @@ mod cascade_reencryption_tests {
         );
 
         let mut editor = Editor::new(&parsed.bundle, &parsed.data).with_key_source(&keys);
-        let refused = editor.remove_blocks(&HashSet::from([2])).map(|_| ());
+        let result = editor.remove_blocks(&HashSet::from([2])).map(|_| ());
         assert!(
             matches!(
-                refused,
+                result,
                 Err(editor::Error::ShrinksEncryptedBib { block: 2, bib: b }) if b == bib
             ),
-            "{refused:?}"
+            "{result:?}"
         );
 
         let mut editor = Editor::new(&parsed.bundle, &parsed.data).with_key_source(&keys);
-        let removed = editor
+        let blocks = editor
             .remove_blocks(&HashSet::from([2, bib]))
             .expect("naming the BIB removes it whole");
-        assert_eq!(removed, HashSet::from([2, bib]));
-        let rebuilt = parse::parse(Bytes::from(editor::Chunk::flatten(
+        assert_eq!(blocks, HashSet::from([2, bib]));
+        let rebuilt = parse(Bytes::from(Chunk::flatten(
             editor.rebuild().unwrap(),
             &parsed.data,
         )))
@@ -686,10 +694,10 @@ mod cascade_reencryption_tests {
 
         let with_unknown = build_with_unknown_block();
         // Sign ONLY the unknown block → BIB has exactly one target.
-        let signed = sign(&with_unknown, &[2], &sign_k);
-        let encrypted = encrypt(&signed, 2, &enc_k);
+        let bytes = sign(&with_unknown, &[2], &sign_k);
+        let bytes = encrypt(&bytes, 2, &enc_k);
 
-        let new_bundle = match parse_full_for_test(&encrypted, &keys) {
+        let new_bundle = match parse_full_for_test(&bytes, &keys) {
             Ok((bundle, Some(_))) => bundle,
             Ok((_, None)) => panic!("expected Rewritten"),
             Err(error) => panic!("Parse failed: {error}"),
@@ -731,13 +739,13 @@ mod cascade_reencryption_tests {
                 .with_payload(b"payload data".as_slice().into())
                 .build(creation_timestamp::CreationTimestamp::now())
                 .unwrap();
-        let signed = sign(&base, &[1], &sign_k);
-        let encrypted = encrypt(&signed, 1, &enc_k);
+        let bytes = sign(&base, &[1], &sign_k);
+        let bytes = encrypt(&bytes, 1, &enc_k);
 
         // Capture which block is the BIB and which BCB protects it (using
         // correct keys) so we can assert their removal precisely.
         let (pre, _) = parse_full_for_test(
-            &encrypted,
+            &bytes,
             &bpsec::key::KeySet::new(vec![sign_k.clone(), enc_k.clone()]),
         )
         .expect("correct keys parse");
@@ -752,7 +760,7 @@ mod cascade_reencryption_tests {
 
         // The pipeline's §5.1.1 failure-drop removes the corrupt BIB and its
         // BCB; the payload, not corrupt, stays encrypted under its own BCB.
-        let (bundle, _chunks) = parse_full_accepting(&encrypted, &wrong_keys, &HashSet::from([1]))
+        let (bundle, _chunks) = parse_full_accepting(&bytes, &wrong_keys, &HashSet::from([1]))
             .expect("§5.1.1 failure-drop: bundle survives a corrupt covered BIB");
 
         assert!(
@@ -803,25 +811,21 @@ mod cascade_reencryption_tests {
     #[test]
     fn apply_rewrites_returns_a_cascade_failure() {
         let enc_k = enc_key();
-        let encrypted = encrypt(
+        let bytes = encrypt(
             &sign(&build_with_unknown_block(), &[2], &sign_key()),
             2,
             &enc_k,
         );
-        let mut parsed = parse::parse(Bytes::copy_from_slice(&encrypted)).expect("parse");
-        let facts = common::verify_as_receiver(
-            &mut parsed,
-            &bpsec::key::KeySet::new(vec![enc_k]),
-            &HashSet::from([2]),
-        )
-        .expect("the keyed verification decrypts the BIB");
+        let mut parsed = parse(Bytes::copy_from_slice(&bytes)).expect("parse");
+        let facts = verify_as_receiver(&mut parsed, &KeySet::new(vec![enc_k]), &HashSet::from([2]))
+            .expect("the keyed verification decrypts the BIB");
         assert!(!facts.any(Checked::Failed));
         let raw = &parsed.bundle;
         let bib = find_bib(raw).expect("BIB present");
-        assert_eq!(raw.blocks[&2].bib, block::BibCoverage::Some(bib));
+        assert_eq!(raw.blocks[&2].bib, BibCoverage::Some(bib));
 
         assert!(matches!(
-            rewrite::apply_rewrites(
+            apply_rewrites(
                 Editor::new(raw, &parsed.data),
                 HashMap::new(),
                 HashSet::from([2])
@@ -841,26 +845,25 @@ mod cascade_reencryption_tests {
     #[test]
     fn decrypted_bib_with_a_missing_target_fails() {
         let enc_k = enc_key();
-        let keys = bpsec::key::KeySet::new(vec![enc_k.clone()]);
-        let encrypted = encrypt(
+        let keys = KeySet::new(vec![enc_k.clone()]);
+        let bytes = encrypt(
             &sign(&build_with_unknown_blocks(), &[2, 3], &sign_key()),
             2,
             &enc_k,
         );
 
-        let (_, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&encrypted)).expect("parse");
+        let (_, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&bytes)).expect("parse");
         let bcb = raw.blocks[&3]
             .bcb
             .expect("the encryptor encrypts the BIB's other targets");
         let mut extents = [3, bcb].map(|n| raw.blocks[&n].extent.clone());
         extents.sort_by_key(|extent| extent.start);
-        let mut cut = encrypted.to_vec();
+        let mut cut = bytes.to_vec();
         for extent in extents.into_iter().rev() {
             cut.drain(usize::try_from(extent.start).unwrap()..usize::try_from(extent.end).unwrap());
         }
 
-        let mut parsed =
-            parse::parse(Bytes::from(cut)).expect("the parse cannot read the BIB's targets");
+        let mut parsed = parse(Bytes::from(cut)).expect("the parse cannot read the BIB's targets");
         let raw = &parsed.bundle;
         let data = &parsed.data;
         assert!(!raw.blocks.contains_key(&3));
@@ -868,7 +871,7 @@ mod cascade_reencryption_tests {
         assert!(raw.blocks[&bib].bcb.is_some());
 
         assert!(matches!(
-            rewrite::apply_rewrites(
+            apply_rewrites(
                 Editor::new(raw, data).with_key_source(&keys),
                 HashMap::new(),
                 HashSet::from([2])
@@ -886,7 +889,7 @@ mod cascade_reencryption_tests {
             Err(editor::Error::Bpsec(bpsec::Error::MissingSecurityTarget))
         ));
         assert!(matches!(
-            common::verify_as_receiver(&mut parsed, &keys, &HashSet::from([2])),
+            verify_as_receiver(&mut parsed, &keys, &HashSet::from([2])),
             Err(Error::InvalidBPSec(bpsec::Error::MissingSecurityTarget))
         ));
     }
@@ -918,11 +921,11 @@ mod cascade_reencryption_tests {
         //   block 4 — BCB over block 2
         //   block 5 — BCB over BIB(3)
         let base = build_with_unknown_block();
-        let signed = sign(&base, &[2], &sign_k);
-        let encrypted = encrypt(&signed, 2, &enc_k);
+        let bytes = sign(&base, &[2], &sign_k);
+        let bytes = encrypt(&bytes, 2, &enc_k);
 
         // Parse structurally to find block numbers (no keys needed).
-        let (enc_bytes, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&encrypted)).unwrap();
+        let (enc_bytes, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&bytes)).unwrap();
         let bib_num = find_bib(&raw).expect("BIB present");
         let bcb_over_2 = raw.blocks[&2].bcb.expect("block 2 is BCB-encrypted");
         let bcb_over_bib = raw.blocks[&bib_num].bcb.expect("BIB is BCB-encrypted");
@@ -937,7 +940,7 @@ mod cascade_reencryption_tests {
         // remove_blocks hits DecryptFailed on BIB staging and continues
         // (was a hard error before this fix); all four blocks are removed.
         let to_remove: HashSet<u64> = [2, bib_num, bcb_over_2, bcb_over_bib].into_iter().collect();
-        let (bundle, _chunks) = rewrite::apply_rewrites(
+        let (bundle, _chunks) = apply_rewrites(
             Editor::new(&raw, &enc_bytes).with_key_source(&wrong_keys),
             HashMap::new(),
             to_remove,
@@ -971,16 +974,16 @@ mod cascade_reencryption_tests {
     fn removing_bib_outright_clears_target_coverage() {
         let sign_k = sign_key();
         let base = build_with_unknown_block();
-        let signed = sign(&base, &[1, 2], &sign_k);
+        let bytes = sign(&base, &[1, 2], &sign_k);
 
-        let (bytes, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&signed)).unwrap();
+        let (bytes, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&bytes)).unwrap();
         let bib_num = find_bib(&raw).expect("BIB present");
         assert!(matches!(raw.blocks[&1].bib, block::BibCoverage::Some(n) if n == bib_num));
         assert!(matches!(raw.blocks[&2].bib, block::BibCoverage::Some(n) if n == bib_num));
 
         let mut editor = Editor::new(&raw, &bytes);
-        let removed = editor.remove_blocks(&HashSet::from([bib_num])).unwrap();
-        assert_eq!(removed, HashSet::from([bib_num]));
+        let blocks = editor.remove_blocks(&HashSet::from([bib_num])).unwrap();
+        assert_eq!(blocks, HashSet::from([bib_num]));
 
         let (bundle, _) = editor.rebuild_bundle().unwrap();
         assert!(!bundle.blocks.contains_key(&bib_num), "BIB removed");
@@ -1021,9 +1024,9 @@ mod cascade_reencryption_tests {
         // Encrypted bundle: removing the BCB alone would strand block 2's
         // ciphertext — refused. (Together with its target it succeeds, as
         // the failure-drop test above shows.)
-        let signed = sign(&base, &[2], &sign_k);
-        let encrypted = encrypt(&signed, 2, &enc_k);
-        let (bytes, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&encrypted)).unwrap();
+        let bytes = sign(&base, &[2], &sign_k);
+        let bytes = encrypt(&bytes, 2, &enc_k);
+        let (bytes, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&bytes)).unwrap();
         let bcb_over_2 = raw.blocks[&2].bcb.expect("block 2 is BCB-encrypted");
         let mut editor = Editor::new(&raw, &bytes);
         let err = editor
@@ -1045,17 +1048,17 @@ mod cascade_reencryption_tests {
         let sign_k = sign_key();
         let enc_k = enc_key();
         let base = build_with_unknown_block();
-        let signed = sign(&base, &[2], &sign_k);
-        let encrypted = encrypt(&signed, 2, &enc_k);
+        let bytes = sign(&base, &[2], &sign_k);
+        let bytes = encrypt(&bytes, 2, &enc_k);
 
-        let (bytes, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&encrypted)).unwrap();
+        let (bytes, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&bytes)).unwrap();
         assert!(matches!(raw.blocks[&2].bib, block::BibCoverage::Maybe));
 
         let mut editor = Editor::new(&raw, &bytes);
-        let refused = editor.remove_blocks(&HashSet::from([2u64])).map(|_| ());
+        let result = editor.remove_blocks(&HashSet::from([2u64])).map(|_| ());
         assert!(
-            matches!(refused, Err(editor::Error::MaybeHasBib(2))),
-            "{refused:?}"
+            matches!(result, Err(editor::Error::MaybeHasBib(2))),
+            "{result:?}"
         );
 
         let result = rewrite::apply_rewrites(
@@ -1077,8 +1080,8 @@ mod cascade_reencryption_tests {
         let (bytes, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&base)).unwrap();
 
         let mut editor = Editor::new(&raw, &bytes);
-        let removed = editor.remove_blocks(&HashSet::from([99u64])).unwrap();
-        assert!(removed.is_empty());
+        let blocks = editor.remove_blocks(&HashSet::from([99u64])).unwrap();
+        assert!(blocks.is_empty());
 
         let result = rewrite::apply_rewrites(
             Editor::new(&raw, &bytes),
@@ -1104,8 +1107,8 @@ mod cascade_reencryption_tests {
                 .with_payload(b"payload data".as_slice().into())
                 .build(creation_timestamp::CreationTimestamp::now())
                 .unwrap();
-        let encrypted = encrypt(&base, 1, &enc_k);
-        let (bytes, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&encrypted)).unwrap();
+        let bytes = encrypt(&base, 1, &enc_k);
+        let (bytes, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&bytes)).unwrap();
         let bcb_num = raw.blocks[&1].bcb.expect("payload is BCB-encrypted");
 
         let mut editor = Editor::new(&raw, &bytes).with_key_source(&keys);
@@ -1124,14 +1127,10 @@ mod cascade_reencryption_tests {
     // Keys by security source. A `KeySet` hands out its first key for an
     // operation whatever the source, so it cannot hold two encryption keys a
     // node uses for different sources.
-    struct KeysBySource(Vec<(eid::Eid, bpsec::key::Key)>);
+    struct KeysBySource(Vec<(Eid, Key)>);
 
-    impl bpsec::key::KeySource for KeysBySource {
-        fn key<'a>(
-            &'a self,
-            source: &eid::Eid,
-            operations: &[bpsec::key::Operation],
-        ) -> Option<&'a bpsec::key::Key> {
+    impl KeySource for KeysBySource {
+        fn key<'a>(&'a self, source: &Eid, operations: &[Operation]) -> Option<&'a Key> {
             self.0
                 .iter()
                 .find(|(key_source, key)| {
@@ -1148,30 +1147,25 @@ mod cascade_reencryption_tests {
     // After a removal coupled to the BIB over blocks 2 and 3: no BCB is
     // left, the BIB is in plaintext over both, each holds its plaintext
     // with the CRC type it was made with, none, and the BIB still verifies.
-    fn assert_coupled_set_decrypted(
-        editor: Editor<'_>,
-        bytes: &[u8],
-        bib: u64,
-        sign_k: &bpsec::key::Key,
-    ) {
+    fn assert_coupled_set_decrypted(editor: Editor<'_>, bytes: &[u8], bib: u64, sign_k: &Key) {
         let (bundle, chunks) = editor.rebuild_bundle().unwrap();
         for target in [2, 3] {
-            assert_eq!(bundle.blocks[&target].bib, block::BibCoverage::Some(bib));
+            assert_eq!(bundle.blocks[&target].bib, BibCoverage::Some(bib));
         }
-        let decrypted = editor::Chunk::flatten(chunks, bytes);
-        let mut parsed = parse::parse(Bytes::copy_from_slice(&decrypted)).expect("parse");
+        let bytes = Chunk::flatten(chunks, bytes);
+        let mut parsed = parse(Bytes::copy_from_slice(&bytes)).expect("parse");
         let raw = &parsed.bundle;
         assert_eq!(count_type(raw, block::Type::BlockSecurity), 0);
         assert!(raw.blocks[&bib].bcb.is_none());
         for (target, plaintext) in [(2, [0xDE, 0xAD]), (3, [0xBE, 0xEF])] {
             let block = &raw.blocks[&target];
             assert_eq!(block.payload(&parsed.data), Some(plaintext.as_slice()));
-            assert_eq!(block.crc_type, crc::CrcType::None);
-            assert_eq!(block.bib, block::BibCoverage::Some(bib));
+            assert_eq!(block.crc_type, CrcType::None);
+            assert_eq!(block.bib, BibCoverage::Some(bib));
         }
-        let facts = common::verify_as_receiver(
+        let facts = verify_as_receiver(
             &mut parsed,
-            &bpsec::key::KeySet::new(vec![sign_k.clone()]),
+            &KeySet::new(vec![sign_k.clone()]),
             &HashSet::new(),
         )
         .expect("the bundle verifies");
@@ -1185,17 +1179,16 @@ mod cascade_reencryption_tests {
     fn remove_encryption_takes_the_encrypted_bib_over_its_target() {
         let sign_k = sign_key();
         let enc_k = enc_key();
-        let encrypted = encrypt(
+        let bytes = encrypt(
             &sign(&build_with_unknown_blocks(), &[2, 3], &sign_k),
             2,
             &enc_k,
         );
-        let (bytes, raw, _, _) =
-            raw_parse_tuple(Bytes::copy_from_slice(&encrypted)).expect("parse");
-        assert_eq!(raw.blocks[&2].bib, block::BibCoverage::Maybe);
+        let (bytes, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&bytes)).expect("parse");
+        assert_eq!(raw.blocks[&2].bib, BibCoverage::Maybe);
         let bib = find_bib(&raw).expect("BIB present");
 
-        let keys = bpsec::key::KeySet::new(vec![enc_k]);
+        let keys = KeySet::new(vec![enc_k]);
         let mut editor = Editor::new(&raw, &bytes).with_key_source(&keys);
         editor.remove_encryption(2).unwrap();
         assert_coupled_set_decrypted(editor, &bytes, bib, &sign_k);
@@ -1206,16 +1199,15 @@ mod cascade_reencryption_tests {
     fn remove_encryption_of_a_bib_takes_its_targets() {
         let sign_k = sign_key();
         let enc_k = enc_key();
-        let encrypted = encrypt(
+        let bytes = encrypt(
             &sign(&build_with_unknown_blocks(), &[2, 3], &sign_k),
             2,
             &enc_k,
         );
-        let (bytes, raw, _, _) =
-            raw_parse_tuple(Bytes::copy_from_slice(&encrypted)).expect("parse");
+        let (bytes, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&bytes)).expect("parse");
         let bib = find_bib(&raw).expect("BIB present");
 
-        let keys = bpsec::key::KeySet::new(vec![enc_k]);
+        let keys = KeySet::new(vec![enc_k]);
         let mut editor = Editor::new(&raw, &bytes).with_key_source(&keys);
         editor.remove_encryption(bib).unwrap();
         assert_coupled_set_decrypted(editor, &bytes, bib, &sign_k);
@@ -1227,10 +1219,10 @@ mod cascade_reencryption_tests {
     #[test]
     fn remove_encryption_from_supplied_plaintext_is_all_or_none() {
         let sign_k = sign_key();
-        let signed = sign(&build_with_unknown_blocks(), &[2, 3], &sign_k);
-        let encrypted = encrypt(&signed, 2, &enc_key());
+        let bib_bundle = sign(&build_with_unknown_blocks(), &[2, 3], &sign_k);
+        let bcb_bundle = encrypt(&bib_bundle, 2, &enc_key());
         let (signed_bytes, signed_raw, _, _) =
-            raw_parse_tuple(Bytes::copy_from_slice(&signed)).expect("parse");
+            raw_parse_tuple(Bytes::copy_from_slice(&bib_bundle)).expect("parse");
         let bib = find_bib(&signed_raw).expect("BIB present");
         let bib_plaintext = signed_raw.blocks[&bib]
             .payload(&signed_bytes)
@@ -1250,7 +1242,7 @@ mod cascade_reencryption_tests {
         complete.plaintext.insert(3, plaintext(&[0xBE, 0xEF]));
 
         let (bytes, raw, _, _) =
-            raw_parse_tuple(Bytes::copy_from_slice(&encrypted)).expect("parse");
+            raw_parse_tuple(Bytes::copy_from_slice(&bcb_bundle)).expect("parse");
         let no_keys = empty_keys();
         let mut editor = Editor::new(&raw, &bytes)
             .with_key_source(&no_keys)
@@ -1260,8 +1252,8 @@ mod cascade_reencryption_tests {
         };
         assert!(matches!(e, editor::Error::Bpsec(bpsec::Error::NoKey)));
         assert_eq!(
-            editor::Chunk::flatten(editor.rebuild().unwrap(), &bytes),
-            encrypted,
+            Chunk::flatten(editor.rebuild().unwrap(), &bytes),
+            bcb_bundle,
             "nothing is removed"
         );
 
@@ -1281,7 +1273,7 @@ mod cascade_reencryption_tests {
         let key_b = enc_key();
         // Block 3 is encrypted under ipn:3.1 with no BIB over it; block 2 is
         // signed, then encrypted with its BIB under ipn:2.1.
-        let encrypted = encrypt(
+        let bytes = encrypt(
             &sign(
                 &encrypt_as(&build_with_unknown_blocks(), 3, "ipn:3.1", &key_b),
                 &[2],
@@ -1290,12 +1282,11 @@ mod cascade_reencryption_tests {
             2,
             &key_a,
         );
-        let (bytes, raw, _, _) =
-            raw_parse_tuple(Bytes::copy_from_slice(&encrypted)).expect("parse");
-        assert_eq!(raw.blocks[&3].bib, block::BibCoverage::Maybe);
+        let (bytes, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&bytes)).expect("parse");
+        assert_eq!(raw.blocks[&3].bib, BibCoverage::Maybe);
         let bib = find_bib(&raw).expect("BIB present");
-        let source_a: eid::Eid = "ipn:2.1".parse().unwrap();
-        let source_b: eid::Eid = "ipn:3.1".parse().unwrap();
+        let source_a: Eid = "ipn:2.1".parse().unwrap();
+        let source_b: Eid = "ipn:3.1".parse().unwrap();
 
         let only_b = KeysBySource(vec![(source_b.clone(), key_b.clone())]);
         let mut editor = Editor::new(&raw, &bytes).with_key_source(&only_b);
@@ -1308,13 +1299,13 @@ mod cascade_reencryption_tests {
         let mut editor = Editor::new(&raw, &bytes).with_key_source(&both);
         editor.remove_encryption(3).unwrap();
         let (bundle, chunks) = editor.rebuild_bundle().unwrap();
-        assert_eq!(bundle.blocks[&3].bib, block::BibCoverage::None);
-        let decrypted = editor::Chunk::flatten(chunks, &bytes);
-        let (data, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&decrypted)).expect("parse");
+        assert_eq!(bundle.blocks[&3].bib, BibCoverage::None);
+        let data = Chunk::flatten(chunks, &bytes);
+        let (data, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&data)).expect("parse");
         let block = &raw.blocks[&3];
         assert_eq!(block.payload(&data), Some([0xBE, 0xEF].as_slice()));
         assert!(block.bcb.is_none());
-        assert_eq!(block.crc_type, crc::CrcType::None);
+        assert_eq!(block.crc_type, CrcType::None);
         assert!(raw.blocks[&bib].bcb.is_some(), "the BIB stays encrypted");
         assert!(raw.blocks[&2].bcb.is_some(), "its target stays encrypted");
     }
@@ -1324,28 +1315,24 @@ mod cascade_reencryption_tests {
     // type as it was, and verification accepts a CRC as it stands.
     #[test]
     fn removing_a_bib_operation_leaves_the_targets_crc_as_it_is() {
-        let signed = sign(&build_with_unknown_block(), &[2], &sign_key());
-        let (data, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&signed)).expect("parse");
-        assert_eq!(raw.blocks[&2].crc_type, crc::CrcType::None);
+        let data = sign(&build_with_unknown_block(), &[2], &sign_key());
+        let (data, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&data)).expect("parse");
+        assert_eq!(raw.blocks[&2].crc_type, CrcType::None);
         let mut editor = Editor::new(&raw, &data);
         editor.remove_integrity(2).unwrap();
         let (bundle, _) = editor.rebuild_bundle().unwrap();
-        assert_eq!(bundle.blocks[&2].crc_type, crc::CrcType::None);
+        assert_eq!(bundle.blocks[&2].crc_type, CrcType::None);
 
         let key = sign_key();
-        let signed = sign(&build_with_crc_block(), &[2], &key);
-        let mut parsed = parse::parse(Bytes::copy_from_slice(&signed)).expect("parse");
+        let data = sign(&build_with_crc_block(), &[2], &key);
+        let mut parsed = parse(Bytes::copy_from_slice(&data)).expect("parse");
         assert_eq!(
             parsed.bundle.blocks[&2].crc_type,
-            crc::CrcType::CRC32_CASTAGNOLI,
+            CrcType::CRC32_CASTAGNOLI,
             "signing leaves the target's CRC"
         );
-        let facts = common::verify_as_receiver(
-            &mut parsed,
-            &bpsec::key::KeySet::new(vec![key]),
-            &HashSet::new(),
-        )
-        .expect("the bundle verifies");
+        let facts = verify_as_receiver(&mut parsed, &KeySet::new(vec![key]), &HashSet::new())
+            .expect("the bundle verifies");
         assert!(
             found_targets(&facts, Checked::Verified).contains(&2),
             "the operation verifies over a target that carries a CRC"
@@ -1353,26 +1340,25 @@ mod cascade_reencryption_tests {
         let mut editor = Editor::new(&parsed.bundle, &parsed.data);
         editor.remove_integrity(2).unwrap();
         let (bundle, _) = editor.rebuild_bundle().unwrap();
-        assert_eq!(bundle.blocks[&2].crc_type, crc::CrcType::CRC32_CASTAGNOLI);
+        assert_eq!(bundle.blocks[&2].crc_type, CrcType::CRC32_CASTAGNOLI);
 
-        let (_, base) =
-            builder::Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
-                .with_payload(b"payload data".as_slice().into())
-                .build(creation_timestamp::CreationTimestamp::now())
-                .unwrap();
-        let unrecognised = insert_after_primary(
+        let (_, base) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+            .with_payload(b"payload data".as_slice().into())
+            .build(CreationTimestamp::now())
+            .unwrap();
+        let data = insert_after_primary(
             &base,
             &[
                 &make_block(999, 2, 0, &[0xDE, 0xAD]),
                 &make_block(11, 3, 0, &make_unknown_context_asb(2)),
             ],
         );
-        let (data, raw, _, _) = raw_parse_tuple(Bytes::from(unrecognised)).expect("parse");
-        assert_eq!(raw.blocks[&2].bib, block::BibCoverage::Some(3));
+        let (data, raw, _, _) = raw_parse_tuple(Bytes::from(data)).expect("parse");
+        assert_eq!(raw.blocks[&2].bib, BibCoverage::Some(3));
         let mut editor = Editor::new(&raw, &data);
         editor.remove_integrity(2).unwrap();
         let (bundle, _) = editor.rebuild_bundle().unwrap();
-        assert_eq!(bundle.blocks[&2].crc_type, crc::CrcType::None);
+        assert_eq!(bundle.blocks[&2].crc_type, CrcType::None);
         assert!(!bundle.blocks.contains_key(&3), "the emptied BIB goes");
     }
 
@@ -1387,56 +1373,55 @@ mod cascade_reencryption_tests {
         };
         let no_keys = empty_keys();
 
-        let encrypted = encrypt(&build_with_unknown_block(), 2, &enc_key());
-        let (data, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&encrypted)).expect("parse");
-        assert_eq!(raw.blocks[&2].crc_type, crc::CrcType::None);
+        let data = encrypt(&build_with_unknown_block(), 2, &enc_key());
+        let (data, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&data)).expect("parse");
+        assert_eq!(raw.blocks[&2].crc_type, CrcType::None);
         let mut editor = Editor::new(&raw, &data)
             .with_key_source(&no_keys)
             .with_decrypted(&plaintexts);
         editor.remove_encryption(2).unwrap();
         let (bundle, _) = editor.rebuild_bundle().unwrap();
-        assert_eq!(bundle.blocks[&2].crc_type, crc::CrcType::None);
+        assert_eq!(bundle.blocks[&2].crc_type, CrcType::None);
 
         let enc = enc_key();
-        let encrypted = encrypt(&build_with_crc_block(), 2, &enc);
-        let (data, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&encrypted)).expect("parse");
+        let data = encrypt(&build_with_crc_block(), 2, &enc);
+        let (data, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&data)).expect("parse");
         assert_eq!(
             raw.blocks[&2].crc_type,
-            crc::CrcType::CRC32_CASTAGNOLI,
+            CrcType::CRC32_CASTAGNOLI,
             "encrypting leaves the target's CRC type, the CRC over its ciphertext"
         );
         assert!(raw.blocks[&2].bcb.is_some());
-        let enc_keys = bpsec::key::KeySet::new(vec![enc]);
+        let enc_keys = KeySet::new(vec![enc]);
         let mut editor = Editor::new(&raw, &data).with_key_source(&enc_keys);
         editor.remove_encryption(2).unwrap();
         let (bundle, chunks) = editor.rebuild_bundle().unwrap();
-        assert_eq!(bundle.blocks[&2].crc_type, crc::CrcType::CRC32_CASTAGNOLI);
-        let decrypted = editor::Chunk::flatten(chunks, &data);
-        let (data, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&decrypted))
-            .expect("the CRC is the plaintext's");
+        assert_eq!(bundle.blocks[&2].crc_type, CrcType::CRC32_CASTAGNOLI);
+        let data = Chunk::flatten(chunks, &data);
+        let (data, raw, _, _) =
+            raw_parse_tuple(Bytes::copy_from_slice(&data)).expect("the CRC is the plaintext's");
         assert_eq!(raw.blocks[&2].payload(&data), Some([0xDE, 0xAD].as_slice()));
         assert!(raw.blocks[&2].bcb.is_none());
 
-        let (_, base) =
-            builder::Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
-                .with_payload(b"payload data".as_slice().into())
-                .build(creation_timestamp::CreationTimestamp::now())
-                .unwrap();
-        let unrecognised = insert_after_primary(
+        let (_, base) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+            .with_payload(b"payload data".as_slice().into())
+            .build(CreationTimestamp::now())
+            .unwrap();
+        let data = insert_after_primary(
             &base,
             &[
                 &make_block(999, 2, 0, &[0xDE, 0xAD]),
                 &make_block(12, 3, 0, &make_unknown_context_asb(2)),
             ],
         );
-        let (data, raw, _, _) = raw_parse_tuple(Bytes::from(unrecognised)).expect("parse");
+        let (data, raw, _, _) = raw_parse_tuple(Bytes::from(data)).expect("parse");
         assert_eq!(raw.blocks[&2].bcb, Some(3));
         let mut editor = Editor::new(&raw, &data)
             .with_key_source(&no_keys)
             .with_decrypted(&plaintexts);
         editor.remove_encryption(2).unwrap();
         let (bundle, _) = editor.rebuild_bundle().unwrap();
-        assert_eq!(bundle.blocks[&2].crc_type, crc::CrcType::None);
+        assert_eq!(bundle.blocks[&2].crc_type, CrcType::None);
         assert!(!bundle.blocks.contains_key(&3), "the emptied BCB goes");
     }
 
@@ -1445,21 +1430,20 @@ mod cascade_reencryption_tests {
     // not for its CRC.
     #[test]
     fn an_unrecognised_bcb_context_does_not_forbid_the_targets_crc() {
-        let (_, base) =
-            builder::Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
-                .add_extension_block(block::Type::Unrecognised(999))
-                .unwrap()
-                .with_crc_type(crc::CrcType::CRC32_CASTAGNOLI)
-                .build([0xDE, 0xAD].as_slice().into())
-                .with_payload(b"payload data".as_slice().into())
-                .build(creation_timestamp::CreationTimestamp::now())
-                .unwrap();
-        let encrypted = insert_after_primary(
+        let (_, base) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+            .add_extension_block(block::Type::Unrecognised(999))
+            .unwrap()
+            .with_crc_type(CrcType::CRC32_CASTAGNOLI)
+            .build([0xDE, 0xAD].as_slice().into())
+            .with_payload(b"payload data".as_slice().into())
+            .build(CreationTimestamp::now())
+            .unwrap();
+        let data = insert_after_primary(
             &base,
             &[&make_block(12, 3, 0, &make_unknown_context_asb(2))],
         );
-        let (data, raw, _, _) = raw_parse_tuple(Bytes::from(encrypted)).expect("parse");
-        assert_eq!(raw.blocks[&2].crc_type, crc::CrcType::CRC32_CASTAGNOLI);
+        let (data, raw, _, _) = raw_parse_tuple(Bytes::from(data)).expect("parse");
+        assert_eq!(raw.blocks[&2].crc_type, CrcType::CRC32_CASTAGNOLI);
         assert_eq!(raw.blocks[&2].bcb, Some(3));
 
         let mut editor = Editor::new(&raw, &data);
@@ -1508,11 +1492,11 @@ mod deferred_payload_bib_tests {
     // missing key begins none.
     fn payload_verifiers(
         data: &[u8],
-        keys: &bpsec::key::KeySet,
-        blocks: &HashMap<u64, block::Block>,
+        keys: &KeySet,
+        blocks: &HashMap<u64, Block>,
         bib_ops: &HashMap<u64, bpsec::bib::OperationSet>,
         target_len: u64,
-    ) -> Vec<(u64, bpsec::bib::Verifier)> {
+    ) -> Vec<(u64, Verifier)> {
         let reader = PlainReader {
             blocks,
             source_data: data,
@@ -1536,8 +1520,7 @@ mod deferred_payload_bib_tests {
             .collect()
     }
 
-    // The payload's received length, from its parsed extent.
-    fn received_len(blocks: &HashMap<u64, block::Block>) -> u64 {
+    fn received_len(blocks: &HashMap<u64, Block>) -> u64 {
         let data = &blocks[&1].data;
         data.end - data.start
     }
@@ -1546,10 +1529,10 @@ mod deferred_payload_bib_tests {
     // not hold the payload.
     fn payload_decryptor(
         data: &[u8],
-        keys: &bpsec::key::KeySet,
-        blocks: &HashMap<u64, block::Block>,
+        keys: &KeySet,
+        blocks: &HashMap<u64, Block>,
         bcb_ops: &HashMap<u64, bpsec::bcb::OperationSet>,
-    ) -> Result<bpsec::bcb::Decryptor, bpsec::Error> {
+    ) -> Result<Decryptor, bpsec::Error> {
         let bcb = blocks[&1].bcb.expect("a BCB covers the payload");
         let ops = &bcb_ops[&bcb];
         ops.operations()[&1].begin_decrypt(
@@ -1588,7 +1571,7 @@ mod deferred_payload_bib_tests {
                 .build(creation_timestamp::CreationTimestamp::now())
                 .unwrap();
         let (bytes, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&base)).expect("parse");
-        let mut signer = bpsec::signer::Signer::new(&raw, &bytes);
+        let mut signer = Signer::new(&raw, &bytes);
         signer
             .sign_block(
                 1,
@@ -1640,7 +1623,7 @@ mod deferred_payload_bib_tests {
             "payload body must not be resident in the headers-only buffer"
         );
 
-        let facts = common::verify_as_receiver(&mut parsed, &keys, &HashSet::new()).unwrap();
+        let facts = verify_as_receiver(&mut parsed, &keys, &HashSet::new()).unwrap();
         assert_eq!(
             found(&facts, Checked::Deferred),
             vec![(bib_block, 1)],
@@ -1677,16 +1660,11 @@ mod deferred_payload_bib_tests {
     fn deferred_setup(
         full: &[u8],
         keys: &bpsec::key::KeySet,
-    ) -> (
-        Bytes,
-        hardy_bpv7::bundle::Bundle,
-        HashMap<u64, bpsec::bib::OperationSet>,
-        checks::Facts,
-    ) {
+    ) -> (Bytes, Bundle, HashMap<u64, bpsec::bib::OperationSet>, Facts) {
         let mut parsed = parse_headers_only(full);
         // As the payload's acceptor: an encrypted BIB that may cover it is
         // decrypted, so its op-set is handed over for the plaintext.
-        let facts = common::verify_as_receiver(&mut parsed, keys, &HashSet::from([1])).unwrap();
+        let facts = verify_as_receiver(&mut parsed, keys, &HashSet::from([1])).unwrap();
         let Parsed {
             data: consumed,
             bundle: raw,
@@ -1703,14 +1681,14 @@ mod deferred_payload_bib_tests {
     #[test]
     fn payload_bib_verifies_incrementally() {
         let (full, keys) = signed_payload_and_keys();
-        let (consumed, raw, bibs, facts) = deferred_setup(&full, &keys);
+        let (headers, raw, bibs, facts) = deferred_setup(&full, &keys);
         let bib_block = found(&facts, Checked::Deferred)
             .first()
             .expect("a deferred BIB")
             .0;
 
         let mut verifiers = payload_verifiers(
-            &consumed,
+            &headers,
             &keys,
             &raw.blocks,
             &bibs,
@@ -1739,10 +1717,10 @@ mod deferred_payload_bib_tests {
     #[test]
     fn payload_bib_incremental_tamper_fails() {
         let (full, keys) = signed_payload_and_keys();
-        let (consumed, raw, bibs, _) = deferred_setup(&full, &keys);
+        let (headers, raw, bibs, _) = deferred_setup(&full, &keys);
 
         let mut verifiers = payload_verifiers(
-            &consumed,
+            &headers,
             &keys,
             &raw.blocks,
             &bibs,
@@ -1771,25 +1749,21 @@ mod deferred_payload_bib_tests {
     #[test]
     fn a_bib_without_its_key_is_reported() {
         let (full, keys) = signed_payload_and_keys();
-        let bib_block = *parse::parse(Bytes::copy_from_slice(&full))
+        let bib_block = *parse(Bytes::copy_from_slice(&full))
             .unwrap()
             .bibs
             .keys()
             .next()
             .expect("a BIB op-set");
-        let mut parsed = parse::parse(Bytes::copy_from_slice(&full)).unwrap();
-        let facts = common::verify_as_receiver(
-            &mut parsed,
-            &bpsec::key::KeySet::new(vec![]),
-            &HashSet::new(),
-        )
-        .expect("a missing key is a fact, not an error");
+        let mut parsed = parse(Bytes::copy_from_slice(&full)).unwrap();
+        let facts = verify_as_receiver(&mut parsed, &KeySet::new(vec![]), &HashSet::new())
+            .expect("a missing key is a fact, not an error");
         assert_eq!(found(&facts, Checked::NoKey), vec![(bib_block, 1)]);
         assert!(!facts.any(Checked::Failed));
 
         // With the key, the same operation passes.
-        let mut parsed = parse::parse(Bytes::copy_from_slice(&full)).unwrap();
-        let facts = common::verify_as_receiver(&mut parsed, &keys, &HashSet::new()).unwrap();
+        let mut parsed = parse(Bytes::copy_from_slice(&full)).unwrap();
+        let facts = verify_as_receiver(&mut parsed, &keys, &HashSet::new()).unwrap();
         assert!(!facts.any(Checked::NoKey) && !facts.any(Checked::Failed));
     }
 
@@ -1798,11 +1772,11 @@ mod deferred_payload_bib_tests {
     #[test]
     fn payload_bib_incremental_nokey_skips() {
         let (full, keys) = signed_payload_and_keys();
-        let (consumed, raw, bibs, _) = deferred_setup(&full, &keys);
+        let (headers, raw, bibs, _) = deferred_setup(&full, &keys);
 
         let empty_keys = bpsec::key::KeySet::new(vec![]);
         let verifiers = payload_verifiers(
-            &consumed,
+            &headers,
             &empty_keys,
             &raw.blocks,
             &bibs,
@@ -1828,7 +1802,7 @@ mod deferred_payload_bib_tests {
         let mut parsed = parse_headers_only(&full);
         let bib_block = *parsed.bibs.keys().next().expect("a BIB op-set");
 
-        let facts = common::verify_as_receiver(&mut parsed, &keys, &HashSet::new())
+        let facts = verify_as_receiver(&mut parsed, &keys, &HashSet::new())
             .expect("the non-resident payload target defers, it does not fail");
         assert_eq!(found(&facts, Checked::Deferred), vec![(bib_block, 1)]);
         assert!(!facts.any(Checked::Failed));
@@ -1840,8 +1814,8 @@ mod deferred_payload_bib_tests {
     fn all_resident_verifies_inline_without_deferring() {
         let (full, keys) = signed_payload_and_keys();
 
-        let mut parsed = parse::parse(Bytes::copy_from_slice(&full)).unwrap();
-        let facts = common::verify_as_receiver(&mut parsed, &keys, &HashSet::new()).unwrap();
+        let mut parsed = parse(Bytes::copy_from_slice(&full)).unwrap();
+        let facts = verify_as_receiver(&mut parsed, &keys, &HashSet::new()).unwrap();
         assert!(
             !facts.any(Checked::Deferred),
             "nothing is deferred when the payload is resident"
@@ -1850,16 +1824,13 @@ mod deferred_payload_bib_tests {
 
     // `signed_large_payload`'s bundle with its payload then encrypted, which
     // encrypts the BIB over it too (RFC 9172 §3.9).
-    fn signed_then_encrypted_payload(
-        sign_key: &bpsec::key::Key,
-        enc_key: &bpsec::key::Key,
-    ) -> Box<[u8]> {
-        let signed = parse::parse(Bytes::from(signed_large_payload(sign_key))).unwrap();
-        let mut encryptor = bpsec::encryptor::Encryptor::new(&signed.bundle, &signed.data);
+    fn signed_then_encrypted_payload(sign_key: &Key, enc_key: &Key) -> Box<[u8]> {
+        let parsed = parse(Bytes::from(signed_large_payload(sign_key))).unwrap();
+        let mut encryptor = Encryptor::new(&parsed.bundle, &parsed.data);
         encryptor
             .encrypt_block(
                 1,
-                bpsec::encryptor::Context::AES_GCM(bpsec::rfc9173::ScopeFlags {
+                encryptor::Context::AES_GCM(ScopeFlags {
                     include_security_header: false,
                     ..Default::default()
                 }),
@@ -1870,11 +1841,9 @@ mod deferred_payload_bib_tests {
         encryptor.rebuild().unwrap()
     }
 
-    // The payload's plaintext, decrypted from the whole bundle.
-    fn payload_plaintext(full: &[u8], keys: &bpsec::key::KeySet) -> Box<[u8]> {
-        let parsed = parse::parse(Bytes::copy_from_slice(full)).unwrap();
-        let reader =
-            bpsec::DecryptingReader::new(&parsed.bundle.blocks, &parsed.data, &parsed.bcbs, keys);
+    fn payload_plaintext(full: &[u8], keys: &KeySet) -> Box<[u8]> {
+        let parsed = parse(Bytes::copy_from_slice(full)).unwrap();
+        let reader = DecryptingReader::new(&parsed.bundle.blocks, &parsed.data, &parsed.bcbs, keys);
         let payload = reader
             .into_block_data(1)
             .expect("the payload decrypts")
@@ -1890,8 +1859,8 @@ mod deferred_payload_bib_tests {
         let sign_key = sign_key();
         let enc_key = enc_key();
         let full = signed_then_encrypted_payload(&sign_key, &enc_key);
-        let keys = bpsec::key::KeySet::new(vec![sign_key, enc_key]);
-        let (consumed, raw, bibs, facts) = deferred_setup(&full, &keys);
+        let keys = KeySet::new(vec![sign_key, enc_key]);
+        let (headers, raw, bibs, facts) = deferred_setup(&full, &keys);
 
         assert_eq!(
             facts
@@ -1902,7 +1871,7 @@ mod deferred_payload_bib_tests {
         );
         let plaintext = payload_plaintext(&full, &keys);
         let verifiers =
-            payload_verifiers(&consumed, &keys, &raw.blocks, &bibs, plaintext.len() as u64);
+            payload_verifiers(&headers, &keys, &raw.blocks, &bibs, plaintext.len() as u64);
         assert_eq!(verifiers.len(), 1);
         for (_, mut verifier) in verifiers {
             for chunk in plaintext.chunks(4096) {
@@ -1920,14 +1889,14 @@ mod deferred_payload_bib_tests {
         let sign_key = sign_key();
         let enc_key = enc_key();
         let full = signed_then_encrypted_payload(&sign_key, &enc_key);
-        let keys = bpsec::key::KeySet::new(vec![sign_key, enc_key]);
-        let (consumed, raw, bibs, _) = deferred_setup(&full, &keys);
+        let keys = KeySet::new(vec![sign_key, enc_key]);
+        let (headers, raw, bibs, _) = deferred_setup(&full, &keys);
 
         let mut plaintext = payload_plaintext(&full, &keys).into_vec();
         let mid = plaintext.len() / 2;
         plaintext[mid] ^= 0xFF;
         let (_, mut verifier) =
-            payload_verifiers(&consumed, &keys, &raw.blocks, &bibs, plaintext.len() as u64)
+            payload_verifiers(&headers, &keys, &raw.blocks, &bibs, plaintext.len() as u64)
                 .pop()
                 .expect("one verifier");
         verifier.update(&plaintext);
@@ -1945,9 +1914,9 @@ mod deferred_payload_bib_tests {
         let sign_key = sign_key();
         let enc_key = enc_key();
         let full = signed_then_encrypted_payload(&sign_key, &enc_key);
-        let both = bpsec::key::KeySet::new(vec![sign_key.clone(), enc_key.clone()]);
+        let both = KeySet::new(vec![sign_key.clone(), enc_key.clone()]);
         let (_, raw, bibs, _) = deferred_setup(&full, &both);
-        let parsed = parse::parse(Bytes::copy_from_slice(&full)).unwrap();
+        let parsed = parse(Bytes::copy_from_slice(&full)).unwrap();
 
         let bcb_number = raw
             .blocks
@@ -1966,9 +1935,9 @@ mod deferred_payload_bib_tests {
             .get(&1)
             .expect("the payload's BIB operation");
 
-        let only_sign = bpsec::key::KeySet::new(vec![sign_key]);
-        let only_enc = bpsec::key::KeySet::new(vec![enc_key]);
-        let none = bpsec::key::KeySet::new(vec![]);
+        let only_sign = KeySet::new(vec![sign_key]);
+        let only_enc = KeySet::new(vec![enc_key]);
+        let none = KeySet::new(vec![]);
 
         decrypt
             .require_key(&only_enc, bcb_ops.source())
@@ -1996,7 +1965,7 @@ mod deferred_payload_bib_tests {
 
     // The payload's received data: its ciphertext, Hardy's encryptor
     // attaching the tag to it (RFC 9173 §4.4).
-    fn received_payload<'a>(raw: &hardy_bpv7::bundle::Bundle, full: &'a [u8]) -> &'a [u8] {
+    fn received_payload<'a>(raw: &Bundle, full: &'a [u8]) -> &'a [u8] {
         raw.blocks[&1]
             .payload(full)
             .expect("the full bundle holds the payload")
@@ -2011,27 +1980,27 @@ mod deferred_payload_bib_tests {
         let sign_key = sign_key();
         let enc_key = enc_key();
         let full = signed_then_encrypted_payload(&sign_key, &enc_key);
-        let keys = bpsec::key::KeySet::new(vec![sign_key, enc_key]);
+        let keys = KeySet::new(vec![sign_key, enc_key]);
         let parsed = parse_headers_only(&full);
-        let (consumed, raw, bibs, _) = deferred_setup(&full, &keys);
+        let (headers, raw, bibs, _) = deferred_setup(&full, &keys);
 
-        let mut decryptor = payload_decryptor(&consumed, &keys, &raw.blocks, &parsed.bcbs)
+        let mut decryptor = payload_decryptor(&headers, &keys, &raw.blocks, &parsed.bcbs)
             .expect("the decryption begins on the headers alone");
-        let received = received_payload(&raw, &full);
+        let ciphertext = received_payload(&raw, &full);
         assert_eq!(
             decryptor.plaintext_len(),
-            received.len() as u64 - 16,
+            ciphertext.len() as u64 - 16,
             "the attached tag is not plaintext"
         );
         let plaintext_len = decryptor.plaintext_len();
-        for run in received.chunks(4093) {
+        for run in ciphertext.chunks(4093) {
             decryptor.update(run);
         }
         let plaintext = decryptor.finish().expect("the payload decrypts");
         assert_eq!(plaintext.len() as u64, plaintext_len);
         assert_eq!(plaintext.as_ref(), payload_plaintext(&full, &keys).as_ref());
 
-        let verifiers = payload_verifiers(&consumed, &keys, &raw.blocks, &bibs, plaintext_len);
+        let verifiers = payload_verifiers(&headers, &keys, &raw.blocks, &bibs, plaintext_len);
         assert_eq!(verifiers.len(), 1);
         for (_, mut verifier) in verifiers {
             verifier.update(&plaintext);
@@ -2047,15 +2016,15 @@ mod deferred_payload_bib_tests {
     fn a_tampered_payload_fails_to_decrypt() {
         let enc_key = enc_key();
         let full = signed_then_encrypted_payload(&sign_key(), &enc_key);
-        let keys = bpsec::key::KeySet::new(vec![enc_key]);
+        let keys = KeySet::new(vec![enc_key]);
         let parsed = parse_headers_only(&full);
-        let mut received = received_payload(&parsed.bundle, &full).to_vec();
-        let mid = received.len() / 2;
-        received[mid] ^= 0xFF;
+        let mut ciphertext = received_payload(&parsed.bundle, &full).to_vec();
+        let mid = ciphertext.len() / 2;
+        ciphertext[mid] ^= 0xFF;
 
         let mut decryptor =
             payload_decryptor(&parsed.data, &keys, &parsed.bundle.blocks, &parsed.bcbs).unwrap();
-        decryptor.update(&received);
+        decryptor.update(&ciphertext);
         assert!(matches!(
             decryptor.finish(),
             Err(bpsec::Error::DecryptionFailed)
@@ -2067,21 +2036,21 @@ mod deferred_payload_bib_tests {
     fn a_payload_fed_short_or_long_fails_to_decrypt() {
         let enc_key = enc_key();
         let full = signed_then_encrypted_payload(&sign_key(), &enc_key);
-        let keys = bpsec::key::KeySet::new(vec![enc_key]);
+        let keys = KeySet::new(vec![enc_key]);
         let parsed = parse_headers_only(&full);
-        let received = received_payload(&parsed.bundle, &full);
+        let ciphertext = received_payload(&parsed.bundle, &full);
         let begin =
             || payload_decryptor(&parsed.data, &keys, &parsed.bundle.blocks, &parsed.bcbs).unwrap();
 
         let mut short = begin();
-        short.update(&received[..received.len() - 1]);
+        short.update(&ciphertext[..ciphertext.len() - 1]);
         assert!(matches!(
             short.finish(),
             Err(bpsec::Error::DecryptionFailed)
         ));
 
         let mut long = begin();
-        long.update(received);
+        long.update(ciphertext);
         long.update(&[0]);
         assert!(matches!(long.finish(), Err(bpsec::Error::DecryptionFailed)));
     }
@@ -2094,17 +2063,17 @@ mod deferred_payload_bib_tests {
         let sign_key = sign_key();
         let full = signed_then_encrypted_payload(&sign_key, &enc_key());
         let parsed = parse_headers_only(&full);
-        let begin = |keys: &bpsec::key::KeySet| {
+        let begin = |keys: &KeySet| {
             payload_decryptor(&parsed.data, keys, &parsed.bundle.blocks, &parsed.bcbs)
         };
 
         assert!(matches!(
-            begin(&bpsec::key::KeySet::new(vec![sign_key])),
+            begin(&KeySet::new(vec![sign_key])),
             Err(bpsec::Error::NoKey)
         ));
         let other = enc_key();
         assert!(matches!(
-            begin(&bpsec::key::KeySet::new(vec![other])),
+            begin(&KeySet::new(vec![other])),
             Err(bpsec::Error::DecryptionFailed)
         ));
     }
@@ -2115,7 +2084,7 @@ mod deferred_payload_bib_tests {
     fn the_decryptors_debug_shows_no_key() {
         let enc_key = direct_enc_key();
         let full = signed_then_encrypted_payload(&sign_key(), &enc_key);
-        let keys = bpsec::key::KeySet::new(vec![enc_key]);
+        let keys = KeySet::new(vec![enc_key]);
         let parsed = parse_headers_only(&full);
         let mut decryptor =
             payload_decryptor(&parsed.data, &keys, &parsed.bundle.blocks, &parsed.bcbs).unwrap();
@@ -2137,7 +2106,7 @@ mod deferred_payload_bib_tests {
     #[test]
     fn the_decryptor_is_send() {
         fn assert_send<T: Send>() {}
-        assert_send::<bpsec::bcb::Decryptor>();
+        assert_send::<Decryptor>();
     }
 
     // A primary-block target's integrity input is its canonical form, not
@@ -2146,28 +2115,27 @@ mod deferred_payload_bib_tests {
     #[test]
     fn a_primary_blocks_bib_does_not_stream() {
         let key = sign_key();
-        let (_, base) =
-            builder::Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
-                .with_payload(b"payload".as_slice().into())
-                .build(creation_timestamp::CreationTimestamp::now())
-                .unwrap();
+        let (_, base) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+            .with_payload(b"payload".as_slice().into())
+            .build(CreationTimestamp::now())
+            .unwrap();
         let (bytes, raw, _, _) = raw_parse_tuple(Bytes::copy_from_slice(&base)).unwrap();
-        let mut signer = bpsec::signer::Signer::new(&raw, &bytes);
+        let mut signer = Signer::new(&raw, &bytes);
         signer
             .sign_block(
                 0,
-                bpsec::signer::Context::HMAC_SHA2(bpsec::rfc9173::ScopeFlags::default()),
+                signer::Context::HMAC_SHA2(ScopeFlags::default()),
                 "ipn:2.1".parse().unwrap(),
                 &key,
             )
             .unwrap();
-        let signed = signer.rebuild().unwrap();
-        let parsed = parse::parse(Bytes::from(signed)).unwrap();
-        let block::BibCoverage::Some(bib) = parsed.bundle.blocks[&0].bib else {
+        let bytes = signer.rebuild().unwrap();
+        let parsed = parse(Bytes::from(bytes)).unwrap();
+        let BibCoverage::Some(bib) = parsed.bundle.blocks[&0].bib else {
             panic!("the primary is signed");
         };
         let ops = &parsed.bibs[&bib];
-        let keys = bpsec::key::KeySet::new(vec![key]);
+        let keys = KeySet::new(vec![key]);
         assert!(matches!(
             ops.operations()[&0].begin_verify(
                 &keys,
@@ -2187,24 +2155,14 @@ mod deferred_payload_bib_tests {
     }
 }
 
-// A bundle from ipn:1.3.1 whose `block_type` block its source signed then
-// encrypted, so the BIB over that block is encrypted too; with
-// `encrypt_payload` the payload is encrypted as well, and the structure
-// alone no longer shows which block the encrypted BIB covers. Returns the
-// keyless parse, the signed block's number and the encryption key.
-fn signed_then_encrypted(
-    block_type: block::Type,
-    encrypt_payload: bool,
-) -> (Parsed, u64, bpsec::key::Key) {
-    use bpsec::{encryptor, rfc9173::ScopeFlags, signer};
-    use core::num::NonZeroU8;
-    use hardy_bpv7::hop_info::HopInfo;
-    use hardy_cbor::encode::emit;
-
-    let source: eid::Eid = "ipn:1.3.1".parse().unwrap();
+// A bundle from ipn:1.3.1 whose `block_type` block its source signed, then
+// encrypted with its BIB; with `encrypt_payload` the payload too, so the
+// structure alone cannot show which block the encrypted BIB covers.
+fn signed_then_encrypted(block_type: block::Type, encrypt_payload: bool) -> (Parsed, u64, Key) {
+    let source: Eid = "ipn:1.3.1".parse().unwrap();
     let body = if block_type == block::Type::PreviousNode {
         // The source's node ID: a Previous Node names a node (§4.4.1).
-        emit(&"ipn:1.3.0".parse::<eid::Eid>().unwrap()).0
+        emit(&"ipn:1.3.0".parse::<Eid>().unwrap()).0
     } else if block_type == block::Type::BundleAge {
         emit(&5_000u64).0
     } else {
@@ -2214,14 +2172,14 @@ fn signed_then_encrypted(
         })
         .0
     };
-    let (_, data) = builder::Builder::new(source.clone(), "ipn:1.2.99".parse().unwrap())
+    let (_, data) = Builder::new(source.clone(), "ipn:1.2.99".parse().unwrap())
         .add_extension_block(block_type)
         .expect("add the per-hop block")
         .build(body.into())
         .with_payload(b"per-hop".as_slice().into())
-        .build(creation_timestamp::CreationTimestamp::now())
+        .build(CreationTimestamp::now())
         .unwrap();
-    let built = parse::parse(Bytes::from(data)).unwrap();
+    let built = parse(Bytes::from(data)).unwrap();
     let target = *built
         .bundle
         .blocks
@@ -2231,7 +2189,7 @@ fn signed_then_encrypted(
         .0;
     let (sign_key, enc_key) = generated_keys();
 
-    let mut signer = signer::Signer::new(&built.bundle, &built.data);
+    let mut signer = Signer::new(&built.bundle, &built.data);
     signer
         .sign_block(
             target,
@@ -2240,12 +2198,12 @@ fn signed_then_encrypted(
             &sign_key,
         )
         .expect("sign the per-hop block");
-    let signed = parse::parse(Bytes::from(signer.rebuild().expect("rebuild signed"))).unwrap();
+    let signed = parse(Bytes::from(signer.rebuild().expect("rebuild signed"))).unwrap();
     let flags = ScopeFlags {
         include_security_header: false,
         ..ScopeFlags::default()
     };
-    let mut encrypting = encryptor::Encryptor::new(&signed.bundle, &signed.data);
+    let mut encrypting = Encryptor::new(&signed.bundle, &signed.data);
     encrypting
         .encrypt_block(
             target,
@@ -2259,21 +2217,17 @@ fn signed_then_encrypted(
             .encrypt_block(1, encryptor::Context::AES_GCM(flags), source, &enc_key)
             .expect("encrypt the payload");
     }
-    let parsed = parse::parse(Bytes::from(
+    let parsed = parse(Bytes::from(
         encrypting.rebuild().expect("rebuild encrypted"),
     ))
     .unwrap();
     (parsed, target, enc_key)
 }
 
-// A bundle from ipn:1.3.1 with extension blocks of types 199 and 200,
-// neither carrying a CRC, as RFC 9173 §3.8.1 and §4.8.1 leave a target, and
-// a payload, whose source signed the blocks of `targets` into one BIB and
-// then encrypted them, so the BIB is encrypted with them: the keyless parse,
-// the targets' block numbers, and the signing and encryption keys.
-fn signed_together_then_encrypted(
-    targets: &[block::Type],
-) -> (Parsed, Vec<u64>, bpsec::key::Key, bpsec::key::Key) {
+// A bundle from ipn:1.3.1 with CRC-less blocks of types 199 and 200 (RFC 9173
+// §3.8.1, §4.8.1) and a payload, whose source signed the blocks of `targets`
+// into one BIB, then encrypted them and the BIB.
+fn signed_together_then_encrypted(targets: &[block::Type]) -> (Parsed, Vec<u64>, Key, Key) {
     let (sign_key, enc_key) = generated_keys();
     let (parsed, numbers) = signed_together_then_encrypted_with(targets, &sign_key, &enc_key);
     (parsed, numbers, sign_key, enc_key)
@@ -2283,25 +2237,23 @@ fn signed_together_then_encrypted(
 // with `enc_key`: the keyless parse and the targets' block numbers.
 fn signed_together_then_encrypted_with(
     targets: &[block::Type],
-    sign_key: &bpsec::key::Key,
-    enc_key: &bpsec::key::Key,
+    sign_key: &Key,
+    enc_key: &Key,
 ) -> (Parsed, Vec<u64>) {
-    use bpsec::{encryptor, rfc9173::ScopeFlags, signer};
-
-    let source: eid::Eid = "ipn:1.3.1".parse().unwrap();
-    let (_, data) = builder::Builder::new(source.clone(), "ipn:1.2.99".parse().unwrap())
+    let source: Eid = "ipn:1.3.1".parse().unwrap();
+    let (_, data) = Builder::new(source.clone(), "ipn:1.2.99".parse().unwrap())
         .add_extension_block(block::Type::Unrecognised(199))
         .unwrap()
-        .with_crc_type(crc::CrcType::None)
+        .with_crc_type(CrcType::None)
         .build(b"one".as_slice().into())
         .add_extension_block(block::Type::Unrecognised(200))
         .unwrap()
-        .with_crc_type(crc::CrcType::None)
+        .with_crc_type(CrcType::None)
         .build(b"two".as_slice().into())
         .with_payload(b"payload".as_slice().into())
-        .build(creation_timestamp::CreationTimestamp::now())
+        .build(CreationTimestamp::now())
         .unwrap();
-    let built = parse::parse(Bytes::from(data)).unwrap();
+    let built = parse(Bytes::from(data)).unwrap();
     let numbers: Vec<u64> = targets.iter().map(|&t| block_number(&built, t)).collect();
     // Without the security header in scope, the results share one BIB.
     let flags = ScopeFlags {
@@ -2309,7 +2261,7 @@ fn signed_together_then_encrypted_with(
         ..ScopeFlags::default()
     };
 
-    let mut signing = signer::Signer::new(&built.bundle, &built.data);
+    let mut signing = Signer::new(&built.bundle, &built.data);
     for &n in &numbers {
         signing
             .sign_block(
@@ -2320,8 +2272,8 @@ fn signed_together_then_encrypted_with(
             )
             .expect("sign the target");
     }
-    let signed = parse::parse(Bytes::from(signing.rebuild().expect("rebuild signed"))).unwrap();
-    let mut encrypting = encryptor::Encryptor::new(&signed.bundle, &signed.data);
+    let signed = parse(Bytes::from(signing.rebuild().expect("rebuild signed"))).unwrap();
+    let mut encrypting = Encryptor::new(&signed.bundle, &signed.data);
     for &n in &numbers {
         encrypting
             .encrypt_block(
@@ -2332,7 +2284,7 @@ fn signed_together_then_encrypted_with(
             )
             .expect("encrypt the target");
     }
-    let parsed = parse::parse(Bytes::from(
+    let parsed = parse(Bytes::from(
         encrypting.rebuild().expect("rebuild encrypted"),
     ))
     .unwrap();
@@ -2345,10 +2297,10 @@ fn signed_together_then_encrypted_with(
 fn accept_with(
     parsed: &Parsed,
     acceptors: &[u64],
-    keys: Vec<bpsec::key::Key>,
-) -> (Result<checks::Facts, Error>, bpsec::Decrypted) {
+    keys: Vec<Key>,
+) -> (Result<Facts, Error>, Decrypted) {
     let mut parsed = signed_then_encrypted_again(parsed);
-    let keys = bpsec::key::KeySet::new(keys);
+    let keys = KeySet::new(keys);
     let roles: HashMap<u64, Roles> = acceptors
         .iter()
         .map(|&n| (n, Roles::each(Role::Acceptor, SecurityServices::BOTH)))
@@ -2400,7 +2352,7 @@ fn accept_cannot_complete_a_block_coupled_to_a_corrupt_one() {
     let last = usize::try_from(parsed.bundle.blocks[&two].payload_range().end).unwrap() - 1;
     let mut data = parsed.data.to_vec();
     data[last] ^= 0x01;
-    let corrupt = parse::parse(Bytes::from(data)).unwrap();
+    let corrupt = parse(Bytes::from(data)).unwrap();
 
     let (facts, _) = accept_with(&corrupt, &[one, two], vec![sign_key, enc_key]);
     let facts = facts.expect("a failure is a fact");
@@ -2454,11 +2406,11 @@ fn accept_reports_what_it_holds_no_key_for() {
     let (one, two, bib) = (targets[0], targets[1], the_bib(&parsed));
 
     let (facts, _) = accept_with(&parsed, &[one, two], vec![enc_key]);
-    let unchecked: HashSet<(u64, u64)> =
+    let operations: HashSet<(u64, u64)> =
         found(&facts.expect("a missing key is a fact"), Checked::NoKey)
             .into_iter()
             .collect();
-    assert_eq!(unchecked, HashSet::from([(bib, one), (bib, two)]));
+    assert_eq!(operations, HashSet::from([(bib, one), (bib, two)]));
     let (facts, _) = accept_with(&parsed, &[one, two], vec![sign_key]);
     let incomplete: HashSet<u64> = facts
         .expect("a missing key is a fact")
@@ -2473,11 +2425,9 @@ fn accept_reports_what_it_holds_no_key_for() {
 // pass, a failure for another key, and a missing key are told apart.
 #[test]
 fn accept_checks_a_bib_on_the_primary_block() {
-    use bpsec::{rfc9173::ScopeFlags, signer};
-
     let (signing, rotated) = distinct_keys(32);
-    let built = per_hop_bundle(creation_timestamp::CreationTimestamp::now());
-    let mut signer = signer::Signer::new(&built.bundle, &built.data);
+    let built = per_hop_bundle(CreationTimestamp::now());
+    let mut signer = Signer::new(&built.bundle, &built.data);
     let key = hmac_key(&signing);
     signer
         .sign_block(
@@ -2487,21 +2437,21 @@ fn accept_checks_a_bib_on_the_primary_block() {
             &key,
         )
         .expect("sign the primary block");
-    let signed = parse::parse(Bytes::from(
+    let parsed = parse(Bytes::from(
         signer.rebuild().expect("rebuild the signed bundle"),
     ))
     .unwrap();
-    let bib = the_bib(&signed);
+    let bib = the_bib(&parsed);
 
-    let (facts, _) = accept_with(&signed, &[0], vec![hmac_key(&signing)]);
+    let (facts, _) = accept_with(&parsed, &[0], vec![hmac_key(&signing)]);
     let facts = facts.expect("the check passes");
     assert!(!facts.any(Checked::Failed) && !facts.any(Checked::NoKey));
-    let (facts, _) = accept_with(&signed, &[0], vec![hmac_key(&rotated)]);
+    let (facts, _) = accept_with(&parsed, &[0], vec![hmac_key(&rotated)]);
     assert_eq!(
         found(&facts.expect("a failure is a fact"), Checked::Failed),
         vec![(bib, 0)]
     );
-    let (facts, _) = accept_with(&signed, &[0], vec![]);
+    let (facts, _) = accept_with(&parsed, &[0], vec![]);
     assert_eq!(
         found(&facts.expect("a missing key is a fact"), Checked::NoKey),
         vec![(bib, 0)]
@@ -2545,7 +2495,7 @@ fn accept_reports_an_unsupported_operation() {
             &make_block(11, 3, 0, &make_unknown_context_asb(2)),
         ],
     );
-    let parsed = parse::parse(Bytes::from(extension)).unwrap();
+    let parsed = parse(Bytes::from(extension)).unwrap();
     let (facts, _) = accept_with(&parsed, &[2], vec![]);
     assert_eq!(
         found(
@@ -2559,7 +2509,7 @@ fn accept_reports_an_unsupported_operation() {
         &build_minimal_bundle(),
         &[&make_block(11, 2, 0, &make_unknown_context_asb(1))],
     );
-    let parsed = parse::parse(Bytes::from(payload)).unwrap();
+    let parsed = parse(Bytes::from(payload)).unwrap();
     let (facts, _) = accept_with(&parsed, &[1], vec![]);
     assert_eq!(
         found(
@@ -2619,13 +2569,10 @@ fn verify_reports_an_unsupported_operation_on_a_per_hop_block() {
             &built.data,
             &[&make_block(11, 9, 0, &make_unknown_context_asb(age))],
         );
-        (parse::parse(Bytes::from(data)).unwrap(), age)
+        (parse(Bytes::from(data)).unwrap(), age)
     };
 
-    for timestamp in [
-        creation_timestamp::CreationTimestamp::now(),
-        creation_timestamp::CreationTimestamp::default(),
-    ] {
+    for timestamp in [CreationTimestamp::now(), CreationTimestamp::default()] {
         let (mut parsed, age) = with_unsupported_bib(timestamp);
         let facts = verify_with(&mut parsed, vec![]).expect("an unsupported operation is a fact");
         assert_eq!(found(&facts, Checked::Unsupported), vec![(9, age)]);
@@ -2634,8 +2581,8 @@ fn verify_reports_an_unsupported_operation_on_a_per_hop_block() {
 
 // A signing key and an encryption key for ipn:1.3.1, the fixtures' security
 // source. Immaterial key values: generated per the no-literal-keys rule.
-fn generated_keys() -> (bpsec::key::Key, bpsec::key::Key) {
-    let sign_key = serde_json::from_value(serde_json::json!({
+fn generated_keys() -> (Key, Key) {
+    let sign_key = from_value(json!({
         "kid": "ipn:1.3.1",
         "kty": "oct",
         "alg": "HS256",
@@ -2643,7 +2590,7 @@ fn generated_keys() -> (bpsec::key::Key, bpsec::key::Key) {
         "k": rand_k(32)
     }))
     .unwrap();
-    let enc_key = serde_json::from_value(serde_json::json!({
+    let enc_key = from_value(json!({
         "kid": "ipn:1.3.1",
         "kty": "oct",
         "alg": "A128KW",
@@ -2658,12 +2605,11 @@ fn generated_keys() -> (bpsec::key::Key, bpsec::key::Key) {
 // A fresh parse of `parsed`'s bytes: a second pass starts from the bundle as
 // received, not from what an earlier pass stamped.
 fn signed_then_encrypted_again(parsed: &Parsed) -> Parsed {
-    parse::parse(parsed.data.clone()).unwrap()
+    parse(parsed.data.clone()).unwrap()
 }
 
-// The receiver's keyed pass over `parsed` with `keys`.
-fn verify_with(parsed: &mut Parsed, keys: Vec<bpsec::key::Key>) -> Result<checks::Facts, Error> {
-    common::verify_as_receiver(parsed, &bpsec::key::KeySet::new(keys), &HashSet::new())
+fn verify_with(parsed: &mut Parsed, keys: Vec<Key>) -> Result<Facts, Error> {
+    verify_as_receiver(parsed, &KeySet::new(keys), &HashSet::new())
 }
 
 fn encrypted_bib(parsed: &Parsed) -> u64 {
@@ -2725,9 +2671,9 @@ fn a_keyed_pass_proves_an_encrypted_bib_over_a_per_hop_block() {
     );
 
     let mut parsed = signed_then_encrypted_again(&parsed);
-    let facts = common::verify_as_receiver(
+    let facts = verify_as_receiver(
         &mut parsed,
-        &bpsec::key::KeySet::new(vec![enc_key]),
+        &KeySet::new(vec![enc_key]),
         &HashSet::from([1]),
     )
     .expect("the payload's acceptor reads the BIB and reports the operation");
@@ -2740,15 +2686,10 @@ fn a_keyed_pass_proves_an_encrypted_bib_over_a_per_hop_block() {
 // the previous hop's over the Hop Count, not the source's over its payload.
 #[test]
 fn a_per_hop_acceptor_reads_only_its_sources_encrypted_bibs() {
-    use bpsec::{encryptor, rfc9173::ScopeFlags, signer};
-    use core::num::NonZeroU8;
-    use hardy_bpv7::hop_info::HopInfo;
-    use hardy_cbor::encode::emit;
-
-    let source: eid::Eid = "ipn:1.3.1".parse().unwrap();
-    let previous: eid::Eid = "ipn:1.3.0".parse().unwrap();
+    let source: Eid = "ipn:1.3.1".parse().unwrap();
+    let previous: Eid = "ipn:1.3.0".parse().unwrap();
     let (sign_key, enc_key) = generated_keys();
-    let (_, data) = builder::Builder::new(source.clone(), "ipn:1.2.99".parse().unwrap())
+    let (_, data) = Builder::new(source.clone(), "ipn:1.2.99".parse().unwrap())
         .add_extension_block(block::Type::PreviousNode)
         .expect("add the Previous Node")
         .build(emit(&previous).0.into())
@@ -2763,15 +2704,15 @@ fn a_per_hop_acceptor_reads_only_its_sources_encrypted_bibs() {
             .into(),
         )
         .with_payload(b"per-hop".as_slice().into())
-        .build(creation_timestamp::CreationTimestamp::now())
+        .build(CreationTimestamp::now())
         .unwrap();
-    let built = parse::parse(Bytes::from(data)).unwrap();
+    let built = parse(Bytes::from(data)).unwrap();
     let previous_node = block_number(&built, block::Type::PreviousNode);
     let hop_count = block_number(&built, block::Type::HopCount);
 
     // The source signs its payload and encrypts it, its BIB with it, the
     // primary block in both scopes.
-    let mut signer = signer::Signer::new(&built.bundle, &built.data);
+    let mut signer = Signer::new(&built.bundle, &built.data);
     signer
         .sign_block(
             1,
@@ -2780,9 +2721,9 @@ fn a_per_hop_acceptor_reads_only_its_sources_encrypted_bibs() {
             &sign_key,
         )
         .expect("sign the payload");
-    let signed = parse::parse(Bytes::from(signer.rebuild().expect("rebuild signed"))).unwrap();
+    let signed = parse(Bytes::from(signer.rebuild().expect("rebuild signed"))).unwrap();
     let sources_bib = the_bib(&signed);
-    let mut encryptor = encryptor::Encryptor::new(&signed.bundle, &signed.data);
+    let mut encryptor = Encryptor::new(&signed.bundle, &signed.data);
     encryptor
         .encrypt_block(
             1,
@@ -2791,8 +2732,8 @@ fn a_per_hop_acceptor_reads_only_its_sources_encrypted_bibs() {
             &enc_key,
         )
         .expect("encrypt the payload");
-    let protected =
-        parse::parse(Bytes::from(encryptor.rebuild().expect("rebuild encrypted"))).unwrap();
+    let source_bundle =
+        parse(Bytes::from(encryptor.rebuild().expect("rebuild encrypted"))).unwrap();
 
     // The previous hop signs the Hop Count and encrypts it, its BIB with
     // it, and encrypts the Previous Node, each under a scope that leaves
@@ -2801,7 +2742,7 @@ fn a_per_hop_acceptor_reads_only_its_sources_encrypted_bibs() {
         include_primary_block: false,
         ..ScopeFlags::default()
     };
-    let mut signer = signer::Signer::new(&protected.bundle, &protected.data);
+    let mut signer = Signer::new(&source_bundle.bundle, &source_bundle.data);
     signer
         .sign_block(
             hop_count,
@@ -2810,8 +2751,8 @@ fn a_per_hop_acceptor_reads_only_its_sources_encrypted_bibs() {
             &sign_key,
         )
         .expect("sign the Hop Count");
-    let signed = parse::parse(Bytes::from(signer.rebuild().expect("rebuild signed"))).unwrap();
-    let mut encryptor = encryptor::Encryptor::new(&signed.bundle, &signed.data);
+    let signed = parse(Bytes::from(signer.rebuild().expect("rebuild signed"))).unwrap();
+    let mut encryptor = Encryptor::new(&signed.bundle, &signed.data);
     encryptor
         .encrypt_block(
             hop_count,
@@ -2828,7 +2769,7 @@ fn a_per_hop_acceptor_reads_only_its_sources_encrypted_bibs() {
             &enc_key,
         )
         .expect("encrypt the Previous Node");
-    let whole = parse::parse(Bytes::from(encryptor.rebuild().expect("rebuild encrypted"))).unwrap();
+    let whole = parse(Bytes::from(encryptor.rebuild().expect("rebuild encrypted"))).unwrap();
     let hop_counts_bib = *whole
         .bundle
         .blocks
@@ -2887,7 +2828,7 @@ fn as_fragment(parsed: &Parsed) -> Parsed {
         }))
         .expect("set the fragment info");
     let chunks = editor.rebuild().expect("rebuild the fragment");
-    parse::parse(Chunk::flatten_bytes(chunks, parsed.data.clone())).unwrap()
+    parse(Chunk::flatten_bytes(chunks, parsed.data.clone())).unwrap()
 }
 
 // A fragment of a bundle from ipn:1.3.1 with a per-hop `block_type` block,
@@ -2897,20 +2838,15 @@ fn fragment_with_protected_per_hop_block(
     block_type: block::Type,
     signed: bool,
     primary_excluded: bool,
-) -> (Parsed, u64, Vec<bpsec::key::Key>) {
-    use bpsec::{encryptor, rfc9173::ScopeFlags, signer};
-    use core::num::NonZeroU8;
-    use hardy_bpv7::hop_info::HopInfo;
-    use hardy_cbor::encode::emit;
-
+) -> (Parsed, u64, Vec<Key>) {
     let scope = ScopeFlags {
         include_primary_block: !primary_excluded,
         ..ScopeFlags::default()
     };
 
-    let source: eid::Eid = "ipn:1.3.1".parse().unwrap();
+    let source: Eid = "ipn:1.3.1".parse().unwrap();
     let body = if block_type == block::Type::PreviousNode {
-        emit(&"ipn:1.3.0".parse::<eid::Eid>().unwrap()).0
+        emit(&"ipn:1.3.0".parse::<Eid>().unwrap()).0
     } else if block_type == block::Type::BundleAge {
         emit(&5_000u64).0
     } else {
@@ -2920,17 +2856,17 @@ fn fragment_with_protected_per_hop_block(
         })
         .0
     };
-    let (_, data) = builder::Builder::new(source.clone(), "ipn:1.2.99".parse().unwrap())
+    let (_, data) = Builder::new(source.clone(), "ipn:1.2.99".parse().unwrap())
         .add_extension_block(block_type)
         .expect("add the per-hop block")
         .build(body.into())
         .with_payload(b"per-hop".as_slice().into())
-        .build(creation_timestamp::CreationTimestamp::now())
+        .build(CreationTimestamp::now())
         .unwrap();
-    let built = parse::parse(Bytes::from(data)).unwrap();
+    let built = parse(Bytes::from(data)).unwrap();
     let target = block_number(&built, block_type);
     let (sign_key, enc_key) = generated_keys();
-    let mut signer = signer::Signer::new(&built.bundle, &built.data);
+    let mut signer = Signer::new(&built.bundle, &built.data);
     signer
         .sign_block(
             1,
@@ -2939,23 +2875,22 @@ fn fragment_with_protected_per_hop_block(
             &sign_key,
         )
         .expect("sign the payload");
-    let signed_payload =
-        parse::parse(Bytes::from(signer.rebuild().expect("rebuild signed"))).unwrap();
-    let protected = if signed {
-        let mut signer = signer::Signer::new(&signed_payload.bundle, &signed_payload.data);
+    let signed_payload = parse(Bytes::from(signer.rebuild().expect("rebuild signed"))).unwrap();
+    let data = if signed {
+        let mut signer = Signer::new(&signed_payload.bundle, &signed_payload.data);
         signer
             .sign_block(target, signer::Context::HMAC_SHA2(scope), source, &sign_key)
             .expect("sign the per-hop block");
         signer.rebuild().expect("rebuild signed")
     } else {
-        let mut encryptor = encryptor::Encryptor::new(&signed_payload.bundle, &signed_payload.data);
+        let mut encryptor = Encryptor::new(&signed_payload.bundle, &signed_payload.data);
         encryptor
             .encrypt_block(target, encryptor::Context::AES_GCM(scope), source, &enc_key)
             .expect("encrypt the per-hop block");
         encryptor.rebuild().expect("rebuild encrypted")
     };
-    let protected = parse::parse(Bytes::from(protected)).unwrap();
-    (as_fragment(&protected), target, vec![sign_key, enc_key])
+    let parsed = parse(Bytes::from(data)).unwrap();
+    (as_fragment(&parsed), target, vec![sign_key, enc_key])
 }
 
 // On a fragment the per-hop blocks are checked (RFC 9171 §5.4), failing where
@@ -2981,7 +2916,7 @@ fn a_fragments_per_hop_blocks_are_checked_and_the_rest_deferred() {
                     .collect();
             let facts = fragment
                 .check(
-                    &bpsec::key::KeySet::new(keys),
+                    &KeySet::new(keys),
                     &roles,
                     Roles::each(Role::Verifier, SecurityServices::INTEGRITY),
                 )
@@ -3008,21 +2943,19 @@ fn a_fragments_per_hop_blocks_are_checked_and_the_rest_deferred() {
 // up, so a keyless check reports no missing key and decrypts nothing.
 #[test]
 fn a_fragments_operations_are_deferred_without_a_key() {
-    use bpsec::{encryptor, rfc9173::ScopeFlags, signer};
-
     // Block 199 signed in plaintext, and the payload encrypted.
-    let source: eid::Eid = "ipn:1.3.1".parse().unwrap();
-    let (_, data) = builder::Builder::new(source.clone(), "ipn:1.2.99".parse().unwrap())
+    let source: Eid = "ipn:1.3.1".parse().unwrap();
+    let (_, data) = Builder::new(source.clone(), "ipn:1.2.99".parse().unwrap())
         .add_extension_block(block::Type::Unrecognised(199))
         .unwrap()
         .build(b"one".as_slice().into())
         .with_payload(b"payload".as_slice().into())
-        .build(creation_timestamp::CreationTimestamp::now())
+        .build(CreationTimestamp::now())
         .unwrap();
-    let built = parse::parse(Bytes::from(data)).unwrap();
+    let built = parse(Bytes::from(data)).unwrap();
     let signed_block = block_number(&built, block::Type::Unrecognised(199));
     let (sign_key, enc_key) = generated_keys();
-    let mut signer = signer::Signer::new(&built.bundle, &built.data);
+    let mut signer = Signer::new(&built.bundle, &built.data);
     signer
         .sign_block(
             signed_block,
@@ -3031,8 +2964,8 @@ fn a_fragments_operations_are_deferred_without_a_key() {
             &sign_key,
         )
         .expect("sign the block");
-    let signed = parse::parse(Bytes::from(signer.rebuild().expect("rebuild signed"))).unwrap();
-    let mut encryptor = encryptor::Encryptor::new(&signed.bundle, &signed.data);
+    let signed = parse(Bytes::from(signer.rebuild().expect("rebuild signed"))).unwrap();
+    let mut encryptor = Encryptor::new(&signed.bundle, &signed.data);
     encryptor
         .encrypt_block(
             1,
@@ -3041,9 +2974,8 @@ fn a_fragments_operations_are_deferred_without_a_key() {
             &enc_key,
         )
         .expect("encrypt the payload");
-    let protected =
-        parse::parse(Bytes::from(encryptor.rebuild().expect("rebuild encrypted"))).unwrap();
-    let mut fragment = as_fragment(&protected);
+    let parsed = parse(Bytes::from(encryptor.rebuild().expect("rebuild encrypted"))).unwrap();
+    let mut fragment = as_fragment(&parsed);
     let bib = the_bib(&fragment);
     let bcb = block_number(&fragment, block::Type::BlockSecurity);
 
@@ -3057,9 +2989,9 @@ fn a_fragments_operations_are_deferred_without_a_key() {
             Roles::each(Role::Verifier, SecurityServices::INTEGRITY),
         )
         .expect("the check reports");
-    let mut deferred = vec![(bcb, 1), (bib, signed_block)];
-    deferred.sort_unstable();
-    assert_eq!(found(&facts, Checked::Deferred), deferred);
+    let mut expected = vec![(bcb, 1), (bib, signed_block)];
+    expected.sort_unstable();
+    assert_eq!(found(&facts, Checked::Deferred), expected);
     assert_eq!(facts.outcomes.len(), 2, "{:?}", facts.outcomes);
     assert!(facts.incomplete.is_empty());
     assert!(
@@ -3087,8 +3019,8 @@ fn rfc9173_a4_vector() -> Vec<u8> {
 
 // The RFC 9173 Appendix A.4 conformance keys, pinned together with the wire
 // capture: the vector can only be regenerated with these exact keys.
-fn rfc9173_a4_keys() -> bpsec::key::KeySet {
-    serde_json::from_value(serde_json::json!({
+fn rfc9173_a4_keys() -> KeySet {
+    from_value(json!({
         "keys": [
             {
                 "kid": "ipn:2.1",
@@ -3127,9 +3059,9 @@ fn corrupt_a4_bib(data: &mut [u8]) {
 fn a_corrupt_bib_under_a_shared_bcb_is_left_to_its_acceptor() {
     let mut data = rfc9173_a4_vector();
     corrupt_a4_bib(&mut data);
-    let mut parsed = parse::parse(Bytes::from(data)).unwrap();
+    let mut parsed = parse(Bytes::from(data)).unwrap();
 
-    let facts = common::verify_as_receiver(&mut parsed, &rfc9173_a4_keys(), &HashSet::new())
+    let facts = verify_as_receiver(&mut parsed, &rfc9173_a4_keys(), &HashSet::new())
         .expect("the corrupt BIB is not this node's to check");
     assert!(
         !parsed.decrypted.plaintext.contains_key(&3),
@@ -3140,14 +3072,10 @@ fn a_corrupt_bib_under_a_shared_bcb_is_left_to_its_acceptor() {
 
 // A bundle from ipn:1.3.1 whose payload its source signed then encrypted,
 // which encrypts the BIB over it too (RFC 9172 §3.9), with an encrypted
-// Bundle Age beside it when `encrypted_age` is set. Returns the keyless
-// parse and the keys for every operation.
-fn encrypted_payload_bib(encrypted_age: bool) -> (Parsed, Vec<bpsec::key::Key>) {
-    use bpsec::{encryptor, rfc9173::ScopeFlags, signer};
-    use hardy_cbor::encode::emit;
-
-    let source: eid::Eid = "ipn:1.3.1".parse().unwrap();
-    let mut building = builder::Builder::new(source.clone(), "ipn:1.2.99".parse().unwrap());
+// Bundle Age beside it when `encrypted_age` is set.
+fn encrypted_payload_bib(encrypted_age: bool) -> (Parsed, Vec<Key>) {
+    let source: Eid = "ipn:1.3.1".parse().unwrap();
+    let mut building = Builder::new(source.clone(), "ipn:1.2.99".parse().unwrap());
     if encrypted_age {
         building = building
             .add_extension_block(block::Type::BundleAge)
@@ -3156,12 +3084,12 @@ fn encrypted_payload_bib(encrypted_age: bool) -> (Parsed, Vec<bpsec::key::Key>) 
     }
     let (_, data) = building
         .with_payload(b"payload".as_slice().into())
-        .build(creation_timestamp::CreationTimestamp::now())
+        .build(CreationTimestamp::now())
         .unwrap();
-    let built = parse::parse(Bytes::from(data)).unwrap();
+    let built = parse(Bytes::from(data)).unwrap();
     let (sign_key, enc_key) = generated_keys();
 
-    let mut signer = signer::Signer::new(&built.bundle, &built.data);
+    let mut signer = Signer::new(&built.bundle, &built.data);
     signer
         .sign_block(
             1,
@@ -3170,12 +3098,12 @@ fn encrypted_payload_bib(encrypted_age: bool) -> (Parsed, Vec<bpsec::key::Key>) 
             &sign_key,
         )
         .expect("sign the payload");
-    let signed = parse::parse(Bytes::from(signer.rebuild().expect("rebuild signed"))).unwrap();
+    let signed = parse(Bytes::from(signer.rebuild().expect("rebuild signed"))).unwrap();
     let flags = ScopeFlags {
         include_security_header: false,
         ..ScopeFlags::default()
     };
-    let mut encrypting = encryptor::Encryptor::new(&signed.bundle, &signed.data);
+    let mut encrypting = Encryptor::new(&signed.bundle, &signed.data);
     encrypting
         .encrypt_block(
             1,
@@ -3195,7 +3123,7 @@ fn encrypted_payload_bib(encrypted_age: bool) -> (Parsed, Vec<bpsec::key::Key>) 
             .encrypt_block(age, encryptor::Context::AES_GCM(flags), source, &enc_key)
             .expect("encrypt the Bundle Age");
     }
-    let parsed = parse::parse(Bytes::from(
+    let parsed = parse(Bytes::from(
         encrypting.rebuild().expect("rebuild encrypted"),
     ))
     .unwrap();
@@ -3215,8 +3143,8 @@ fn an_encrypted_bib_is_decrypted_only_by_necessity() {
             .iter()
             .find(|(_, b)| b.block_type == block::Type::BlockIntegrity)
             .expect("the payload's BIB is present");
-        let keys = bpsec::key::KeySet::new(keys);
-        common::verify_as_receiver(&mut parsed, &keys, &HashSet::new())
+        let keys = KeySet::new(keys);
+        verify_as_receiver(&mut parsed, &keys, &HashSet::new())
             .unwrap_or_else(|e| panic!("encrypted_age {encrypted_age}: the bundle verifies: {e}"));
         assert!(
             !parsed.decrypted.plaintext.contains_key(&bib),
@@ -3224,12 +3152,12 @@ fn an_encrypted_bib_is_decrypted_only_by_necessity() {
         );
         assert_eq!(
             parsed.bundle.blocks[&1].bib,
-            block::BibCoverage::Maybe,
+            BibCoverage::Maybe,
             "encrypted_age {encrypted_age}: the payload's coverage stays unresolved"
         );
 
         let mut parsed = signed_then_encrypted_again(&parsed);
-        common::verify_as_receiver(&mut parsed, &keys, &HashSet::from([1])).unwrap_or_else(|e| {
+        verify_as_receiver(&mut parsed, &keys, &HashSet::from([1])).unwrap_or_else(|e| {
             panic!("encrypted_age {encrypted_age}: the payload's acceptor verifies: {e}")
         });
         assert!(
@@ -3238,7 +3166,7 @@ fn an_encrypted_bib_is_decrypted_only_by_necessity() {
         );
         assert_eq!(
             parsed.bundle.blocks[&1].bib,
-            block::BibCoverage::Some(bib),
+            BibCoverage::Some(bib),
             "encrypted_age {encrypted_age}: the coverage resolves once the BIB is read"
         );
     }
@@ -3246,24 +3174,19 @@ fn an_encrypted_bib_is_decrypted_only_by_necessity() {
 
 // A bundle from ipn:1.3.1 created at `timestamp`, carrying a Bundle Age
 // block (one without a creation time must) and a Hop Count block.
-fn per_hop_bundle(timestamp: creation_timestamp::CreationTimestamp) -> Parsed {
-    use core::num::NonZeroU8;
-    use hardy_bpv7::hop_info::HopInfo;
-    use hardy_cbor::encode::emit;
-
-    let (_, data) =
-        builder::Builder::new("ipn:1.3.1".parse().unwrap(), "ipn:1.2.99".parse().unwrap())
-            .add_extension_block(block::Type::BundleAge)
-            .unwrap()
-            .build(emit(&5_000u64).0.into())
-            .with_hop_count(&HopInfo {
-                limit: NonZeroU8::new(64).unwrap(),
-                count: 1,
-            })
-            .with_payload(b"vital".as_slice().into())
-            .build(timestamp)
-            .unwrap();
-    parse::parse(Bytes::from(data)).unwrap()
+fn per_hop_bundle(timestamp: CreationTimestamp) -> Parsed {
+    let (_, data) = Builder::new("ipn:1.3.1".parse().unwrap(), "ipn:1.2.99".parse().unwrap())
+        .add_extension_block(block::Type::BundleAge)
+        .unwrap()
+        .build(emit(&5_000u64).0.into())
+        .with_hop_count(&HopInfo {
+            limit: NonZeroU8::new(64).unwrap(),
+            count: 1,
+        })
+        .with_payload(b"vital".as_slice().into())
+        .build(timestamp)
+        .unwrap();
+    parse(Bytes::from(data)).unwrap()
 }
 
 fn block_number(parsed: &Parsed, block_type: block::Type) -> u64 {
@@ -3283,8 +3206,8 @@ fn distinct_keys(len: usize) -> (String, String) {
     (a, b)
 }
 
-fn hmac_key(k: &str) -> bpsec::key::Key {
-    serde_json::from_value(serde_json::json!({
+fn hmac_key(k: &str) -> Key {
+    from_value(json!({
         "kid": "ipn:1.3.1",
         "kty": "oct",
         "alg": "HS256",
@@ -3294,8 +3217,8 @@ fn hmac_key(k: &str) -> bpsec::key::Key {
     .unwrap()
 }
 
-fn aes_key(k: &str) -> bpsec::key::Key {
-    serde_json::from_value(serde_json::json!({
+fn aes_key(k: &str) -> Key {
+    from_value(json!({
         "kid": "ipn:1.3.1",
         "kty": "oct",
         "enc": "A128GCM",
@@ -3307,8 +3230,8 @@ fn aes_key(k: &str) -> bpsec::key::Key {
 
 // The receiver's keyed pass with `keys` over a fresh parse of `parsed`'s
 // bytes, dropped with what it decrypts.
-fn verify_keyed(parsed: &Parsed, keys: Vec<bpsec::key::Key>) -> Result<checks::Facts, Error> {
-    let mut parsed = parse::parse(parsed.data.clone()).unwrap();
+fn verify_keyed(parsed: &Parsed, keys: Vec<Key>) -> Result<Facts, Error> {
+    let mut parsed = parse(parsed.data.clone()).unwrap();
     verify_with(&mut parsed, keys)
 }
 
@@ -3317,13 +3240,11 @@ fn verify_keyed(parsed: &Parsed, keys: Vec<bpsec::key::Key>) -> Result<checks::F
 // can lose the target (RFC 9171 §4.1) is the caller's to decide.
 #[test]
 fn a_failed_check_on_any_target_is_a_fact() {
-    use bpsec::{rfc9173::ScopeFlags, signer};
-
     let (signing, rotated) = distinct_keys(32);
-    let built = per_hop_bundle(creation_timestamp::CreationTimestamp::now());
+    let built = per_hop_bundle(CreationTimestamp::now());
     let hop_count = block_number(&built, block::Type::HopCount);
-    let signed = |target: u64| {
-        let mut signer = signer::Signer::new(&built.bundle, &built.data);
+    let sign = |target: u64| {
+        let mut signer = Signer::new(&built.bundle, &built.data);
         let key = hmac_key(&signing);
         signer
             .sign_block(
@@ -3333,14 +3254,14 @@ fn a_failed_check_on_any_target_is_a_fact() {
                 &key,
             )
             .expect("sign the target");
-        parse::parse(Bytes::from(
+        parse(Bytes::from(
             signer.rebuild().expect("rebuild the signed bundle"),
         ))
         .unwrap()
     };
 
     for target in [0, 1, hop_count] {
-        let facts = verify_keyed(&signed(target), vec![hmac_key(&rotated)])
+        let facts = verify_keyed(&sign(target), vec![hmac_key(&rotated)])
             .expect("a failed check on block {target} is a fact");
         assert_eq!(found_targets(&facts, Checked::Failed), vec![target]);
     }
@@ -3351,13 +3272,11 @@ fn a_failed_check_on_any_target_is_a_fact() {
 // lose the block, its only expiry signal (RFC 9171 §4.4.2), is the caller's.
 #[test]
 fn the_bundle_ages_confidentiality_outcome_is_a_fact_whatever_the_clock() {
-    use bpsec::{encryptor, rfc9173::ScopeFlags};
-
     let (encrypting, rotated) = distinct_keys(16);
     let encrypted_age = |timestamp| {
         let built = per_hop_bundle(timestamp);
         let age = block_number(&built, block::Type::BundleAge);
-        let mut encryptor = encryptor::Encryptor::new(&built.bundle, &built.data);
+        let mut encryptor = Encryptor::new(&built.bundle, &built.data);
         let key = aes_key(&encrypting);
         encryptor
             .encrypt_block(
@@ -3367,17 +3286,14 @@ fn the_bundle_ages_confidentiality_outcome_is_a_fact_whatever_the_clock() {
                 &key,
             )
             .expect("encrypt the Bundle Age");
-        let parsed = parse::parse(Bytes::from(
+        let parsed = parse(Bytes::from(
             encryptor.rebuild().expect("rebuild the encrypted bundle"),
         ))
         .unwrap();
         (parsed, age)
     };
 
-    for timestamp in [
-        creation_timestamp::CreationTimestamp::default(),
-        creation_timestamp::CreationTimestamp::now(),
-    ] {
+    for timestamp in [CreationTimestamp::default(), CreationTimestamp::now()] {
         let (parsed, age) = encrypted_age(timestamp);
         let facts = verify_keyed(&parsed, vec![]).expect("a missing key is a fact");
         assert_eq!(found_targets(&facts, Checked::NoKey), vec![age]);
@@ -3391,13 +3307,11 @@ fn the_bundle_ages_confidentiality_outcome_is_a_fact_whatever_the_clock() {
 // node does not hold is a fact, whatever the clock.
 #[test]
 fn the_bundle_ages_integrity_outcome_is_a_fact_whatever_the_clock() {
-    use bpsec::{rfc9173::ScopeFlags, signer};
-
     let signing = rand_k(32);
     let signed_age = |timestamp| {
         let built = per_hop_bundle(timestamp);
         let age = block_number(&built, block::Type::BundleAge);
-        let mut signer = signer::Signer::new(&built.bundle, &built.data);
+        let mut signer = Signer::new(&built.bundle, &built.data);
         let key = hmac_key(&signing);
         signer
             .sign_block(
@@ -3407,17 +3321,14 @@ fn the_bundle_ages_integrity_outcome_is_a_fact_whatever_the_clock() {
                 &key,
             )
             .expect("sign the Bundle Age");
-        let parsed = parse::parse(Bytes::from(
+        let parsed = parse(Bytes::from(
             signer.rebuild().expect("rebuild the signed bundle"),
         ))
         .unwrap();
         (parsed, age)
     };
 
-    for timestamp in [
-        creation_timestamp::CreationTimestamp::default(),
-        creation_timestamp::CreationTimestamp::now(),
-    ] {
+    for timestamp in [CreationTimestamp::default(), CreationTimestamp::now()] {
         let (parsed, age) = signed_age(timestamp);
         let facts = verify_keyed(&parsed, vec![]).expect("a missing key is a fact");
         assert_eq!(found_targets(&facts, Checked::NoKey), vec![age]);
