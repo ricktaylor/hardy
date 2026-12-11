@@ -11,7 +11,7 @@ use crate::bpsec::rfc9173;
 use crate::{
     HashMap, block,
     bpsec::{Context, Error, key, parse},
-    crc, eid,
+    eid,
     reader::Reader,
 };
 /// A parsed BCB (Block Confidentiality Block) security operation.
@@ -93,7 +93,10 @@ impl Operation {
     }
 
     /// Decrypts the target block using the provided key source.
-    #[allow(unused_variables)]
+    ///
+    /// A target's CRC field, if present, is in neither the ciphertext nor
+    /// the AAD (RFC 9173 §4.7.1, §4.7.2).
+    #[cfg_attr(not(feature = "rfc9173"), allow(unused_variables))]
     pub fn decrypt<K>(
         &self,
         key_source: &K,
@@ -102,14 +105,6 @@ impl Operation {
     where
         K: key::KeySource + ?Sized,
     {
-        // RFC 9172 Section 3.9: CRC must be removed from BCB targets.
-        // Note: BCBs cannot target the primary block, so no block 0 exemption needed.
-        if let Some((target_block, _)) = args.blocks.block(args.target)
-            && !matches!(target_block.crc_type, crc::CrcType::None)
-        {
-            return Err(Error::CrcPresent);
-        }
-
         match self {
             #[cfg(feature = "rfc9173")]
             Self::AES_GCM(op) => op.decrypt(key_source, args),
@@ -129,7 +124,15 @@ impl Operation {
     /// caller-chosen context parameters) and on one parsed from a wire
     /// BCB — the method only inspects this operation's parameters and
     /// the bytes in `args.blocks`.
-    #[allow(unused_variables)]
+    ///
+    /// A target's CRC field, if present, is in neither the ciphertext nor
+    /// the AAD (RFC 9173 §4.7.1, §4.7.2). This does not remove it, as RFC
+    /// 9173 §4.8.1 has a security source do before encrypting: the
+    /// [`Encryptor`](crate::bpsec::encryptor::Encryptor) removes it first,
+    /// and [`remove_blocks`](crate::bpsec::edit::BPSecEditor::remove_blocks),
+    /// which re-encrypts a BIB with this after removing one of its targets,
+    /// keeps it (the BPSec PICS, note 12).
+    #[cfg_attr(not(feature = "rfc9173"), allow(unused_variables))]
     pub fn encrypt<K>(
         &self,
         key_source: &K,
@@ -138,13 +141,6 @@ impl Operation {
     where
         K: key::KeySource + ?Sized,
     {
-        // RFC 9172 Section 3.9: CRC must be removed from BCB targets.
-        if let Some((target_block, _)) = args.blocks.block(args.target)
-            && !matches!(target_block.crc_type, crc::CrcType::None)
-        {
-            return Err(Error::CrcPresent);
-        }
-
         match self {
             #[cfg(feature = "rfc9173")]
             Self::AES_GCM(op) => {

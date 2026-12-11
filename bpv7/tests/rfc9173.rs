@@ -5,14 +5,15 @@ use hardy_bpv7::{
     bpsec::{self, bcb, bib, edit::BPSecEditor, encryptor, key, rfc9173::ScopeFlags, signer},
     builder::Builder,
     checks,
+    crc::CrcType,
     creation_timestamp::CreationTimestamp,
-    editor::{self, Chunk, Editor},
+    editor::{Chunk, Editor},
     parse,
 };
 use std::collections::HashMap;
 
 mod common;
-use self::common::rand_k;
+use self::common::{rand_k, with_block_crc};
 // Helper function to count blocks of a specific type
 fn count_blocks_of_type(bundle: &Bundle, block_type: Type) -> usize {
     bundle
@@ -1257,12 +1258,12 @@ fn test_sign_primary_block_with_crc() {
         "Should have 1 BIB after signing primary block"
     );
 
-    // 5. RFC 9173 §3.8.1: signing removes the target's CRC — including the
-    // primary (RFC 9171 permits a primary with no CRC when a BIB targets it).
+    // The primary block is immutable (RFC 9171 §4.3.1), so signing leaves its
+    // CRC as it was built.
     let signed_primary = parsed.blocks.get(&0).expect("Primary block missing");
-    assert!(
-        matches!(signed_primary.crc_type, hardy_bpv7::crc::CrcType::None),
-        "Primary block CRC must be removed by signing (RFC 9173 §3.8.1)"
+    assert_eq!(
+        signed_primary.crc_type, primary.crc_type,
+        "signing the primary keeps its CRC"
     );
 
     // 6. Verify the signature
@@ -1386,6 +1387,74 @@ fn test_sign_removes_crc_from_target_block() {
         payload_cbor[0], 0x85,
         "Payload block CBOR should be array of 5 elements (0x85), got 0x{:02x}",
         payload_cbor[0]
+    );
+}
+
+// A target's CRC field is not in the IPPT (RFC 9173 §3.7), so a signed
+// payload re-encoded under a CRC-32C, as an implementation that keeps a
+// target's CRC emits it, verifies as one without.
+#[test]
+fn a_signed_target_that_carries_a_crc_verifies() {
+    let (_, bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+        .with_payload(b"a target with a CRC".as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+    let sign_key = hs256_key();
+    let (signed, signed_bytes) = signer::Signer::new(&raw_of(&bytes), &bytes)
+        .sign_block(
+            1,
+            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            "ipn:2.1".parse().unwrap(),
+            &sign_key,
+        )
+        .map_err(|(_, e)| e)
+        .expect("the payload signs")
+        .rebuild_bundle()
+        .expect("the signed bundle rebuilds");
+    let keys = key::KeySet::new(vec![sign_key]);
+    let (data, bundle, bcb_ops, bib_ops) =
+        validate_with_keys(&with_block_crc(&signed, &signed_bytes, 1), &keys)
+            .expect("the bundle verifies");
+    assert_eq!(bundle.blocks[&1].crc_type, CrcType::CRC32_CASTAGNOLI);
+    assert!(
+        verify_block(1, &bundle.blocks, &data, &bcb_ops, &bib_ops, &keys)
+            .expect("the payload's BIB verifies"),
+        "the payload is BIB-covered"
+    );
+}
+
+// A target's CRC field is in neither the ciphertext nor the AAD (RFC 9173
+// §4.7.1, §4.7.2), so an encrypted payload re-encoded under a CRC-32C, as an
+// implementation that keeps a target's CRC emits it, decrypts as one without.
+#[test]
+fn an_encrypted_target_that_carries_a_crc_decrypts() {
+    const PAYLOAD: &[u8] = b"a target with a CRC";
+    let (_, bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+        .with_payload(PAYLOAD.into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+    let enc_key = a128kw_key();
+    let (encrypted, encrypted_bytes) = encryptor::Encryptor::new(&raw_of(&bytes), &bytes)
+        .encrypt_block(
+            1,
+            encryptor::Context::AES_GCM(ScopeFlags::default()),
+            "ipn:2.1".parse().unwrap(),
+            &enc_key,
+        )
+        .map_err(|(_, e)| e)
+        .expect("the payload encrypts")
+        .rebuild_bundle()
+        .expect("the encrypted bundle rebuilds");
+    let keys = key::KeySet::new(vec![enc_key]);
+    let (data, bundle, bcb_ops, _) =
+        validate_with_keys(&with_block_crc(&encrypted, &encrypted_bytes, 1), &keys)
+            .expect("the bundle validates");
+    assert_eq!(bundle.blocks[&1].crc_type, CrcType::CRC32_CASTAGNOLI);
+    assert_eq!(
+        block_data(1, &bundle.blocks, &data, &bcb_ops, &keys)
+            .expect("the payload decrypts")
+            .as_ref(),
+        PAYLOAD
     );
 }
 
@@ -1653,11 +1722,22 @@ fn hs256_key() -> key::Key {
     .unwrap()
 }
 
-// One session, two sources: one signs the primary, which carries a CRC,
-// the other the payload under the default scope, whose IPPT includes the
-// primary. Every CRC goes before any IPPT is computed, so both verify in
-// whichever order the groups are built; the session repeats so that both
-// orders occur with near certainty (64 draws of the group order).
+fn a128kw_key() -> key::Key {
+    serde_json::from_value(serde_json::json!({
+        "kty": "oct",
+        "alg": "A128KW",
+        "enc": "A128GCM",
+        "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
+        "k": rand_k(16)
+    }))
+    .unwrap()
+}
+
+// One session, two sources: one signs the primary, which carries a CRC, the
+// other the payload under the default scope, whose IPPT includes the primary.
+// The primary keeps its CRC, so both verify whichever group is built first;
+// the session repeats so that both orders occur with near certainty (64
+// draws of the group order).
 #[test]
 fn two_groups_signing_a_crc_primary_verify_in_either_order() {
     let (_, bundle_bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
@@ -1709,12 +1789,11 @@ fn two_groups_signing_a_crc_primary_verify_in_either_order() {
     }
 }
 
-// Signing a primary that carries a CRC removes it (RFC 9173 §3.8.1), which
-// would break an operation already in the bundle whose scope includes the
-// primary: refused. Under a scope without the primary it is signed, and
-// both signatures verify.
+// Signing a primary that carries a CRC leaves the primary unchanged (RFC
+// 9171 §4.3.1), so an operation already in the bundle whose scope includes
+// the primary still verifies beside the new one, whatever that scope.
 #[test]
-fn signing_a_crc_primary_refused_over_a_primary_scoped_operation() {
+fn signing_a_crc_primary_keeps_a_primary_scoped_operation_valid() {
     let (_, bundle_bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
         .with_payload(b"later primary".as_slice().into())
         .build(CreationTimestamp::now())
@@ -1747,26 +1826,25 @@ fn signing_a_crc_primary_refused_over_a_primary_scoped_operation() {
             .map_err(|(_, e)| e)
     };
 
-    let (signed, signed_bytes) = sign_payload(ScopeFlags::default());
-    let hardy_bpv7::block::BibCoverage::Some(payload_bib) = signed.blocks[&1].bib else {
-        panic!("the payload is signed");
-    };
-    assert!(matches!(
-        sign_primary(&signed, &signed_bytes),
-        Err(signer::Error::Editor(editor::Error::PrimaryInSecurityScope(n))) if n == payload_bib
-    ));
-
-    let (signed, signed_bytes) = sign_payload(ScopeFlags {
-        include_primary_block: false,
-        ..ScopeFlags::default()
-    });
-    let both = sign_primary(&signed, &signed_bytes).expect("the primary is signed");
     let keys = key::KeySet::new(vec![sign_key.clone()]);
-    let (both, parsed, bcb_ops, bib_ops) =
-        validate_with_keys(&both, &keys).expect("the signed bundle validates");
-    for target in [0, 1] {
-        verify_block(target, &parsed.blocks, &both, &bcb_ops, &bib_ops, &keys)
-            .expect("each signature verifies");
+    for include_primary_block in [true, false] {
+        let (first, signed_bytes) = sign_payload(ScopeFlags {
+            include_primary_block,
+            ..ScopeFlags::default()
+        });
+        let both = sign_primary(&first, &signed_bytes).expect("the primary is signed");
+        let (both, parsed, bcb_ops, bib_ops) =
+            validate_with_keys(&both, &keys).expect("the signed bundle validates");
+        assert_eq!(parsed.primary.crc_type, raw.primary.crc_type);
+        for target in [0, 1] {
+            verify_block(target, &parsed.blocks, &both, &bcb_ops, &bib_ops, &keys).unwrap_or_else(
+                |e| {
+                    panic!(
+                        "block {target} verifies (primary in scope: {include_primary_block}): {e}"
+                    )
+                },
+            );
+        }
     }
 }
 

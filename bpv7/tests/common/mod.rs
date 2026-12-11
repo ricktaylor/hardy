@@ -8,7 +8,11 @@
 #![allow(dead_code)]
 
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
-use hardy_bpv7::eid::Eid;
+use hardy_bpv7::{
+    Bundle,
+    crc::{CrcType, Digest},
+    eid::Eid,
+};
 use hardy_cbor::{
     decode::skip_value,
     encode::{Bytes, Encoder, emit_array},
@@ -28,6 +32,32 @@ pub fn make_block(block_type: u64, block_number: u64, flags: u64, payload: &[u8]
         a.emit(&0u64); // CRC type: none
         a.emit(&Bytes(payload));
     })
+}
+
+// `bytes`, the wire form of `bundle`, with block `block_number` re-encoded
+// under a CRC-32C, as an implementation that keeps a target's CRC emits it
+// (RFC 9171 §4.2.2, §4.3.2).
+pub fn with_block_crc(bundle: &Bundle, bytes: &[u8], block_number: u64) -> Vec<u8> {
+    let crc_type = CrcType::CRC32_CASTAGNOLI;
+    let target = &bundle.blocks[&block_number];
+    let mut block = emit_array(Some(6), |a| {
+        a.emit(&target.block_type);
+        a.emit(&block_number);
+        a.emit(&target.flags);
+        a.emit(&crc_type);
+        a.emit(&Bytes(
+            target.payload(bytes).expect("the block is resident"),
+        ));
+        a.skip_value();
+    });
+    let mut digest = Digest::new(crc_type).expect("CRC-32C has a digest");
+    block.push(digest.cbor_head());
+    digest.push(&block);
+    digest.push_zeros();
+    block.extend_from_slice(&digest.finalize());
+    let start = usize::try_from(target.extent.start).unwrap();
+    let end = usize::try_from(target.extent.end).unwrap();
+    [&bytes[..start], &block, &bytes[end..]].concat()
 }
 
 // Byte offset one past the primary block of a serialised bundle.
