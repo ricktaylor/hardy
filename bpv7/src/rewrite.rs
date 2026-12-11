@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use crate::{
     Bundle, Error, HashMap, HashSet,
     bpsec::{self, edit::BPSecEditor},
-    editor::{Chunk, Editor},
+    editor::{Chunk, Editor, Error as EditorError},
 };
 /// Apply queued rewrites. Bulk-removes via
 /// [`BPSecEditor::remove_blocks`] (which handles cascading
@@ -34,10 +34,17 @@ use crate::{
 /// first, which parses and accepts those OperationSets and decrypts every
 /// covered BIB. The editor operations below only re-parse those same
 /// (already-accepted) OperationSets and re-decrypt those same BIBs with the
-/// same `key_source`, so on a validated bundle they cannot fail; an editor
-/// error here is an unreachable invariant violation (a logic bug), and is
-/// surfaced as a panic carrying the underlying error rather than a
-/// recoverable `Err`.
+/// same `key_source`, so on a validated bundle they cannot fail. Apart from
+/// the refusal under Errors, an editor error here is an unreachable
+/// invariant violation (a logic bug), and is surfaced as a panic carrying
+/// the underlying error rather than a recoverable `Err`.
+///
+/// # Errors
+///
+/// [`MissingBundleAge`](Error::MissingBundleAge) when `to_remove` names the
+/// Bundle Age block of a bundle without a creation time, which RFC 9171
+/// §4.4.2 requires: a target that failed to decrypt (RFC 9172 §5.1.1) can
+/// be that block, and the bundle cannot then be kept.
 #[allow(clippy::result_large_err)]
 pub fn apply_rewrites<'a>(
     data: &'a [u8],
@@ -82,9 +89,10 @@ pub fn apply_rewrites<'a>(
             .rebuild();
     }
 
-    // Re-serialising a bundle the editor just assembled cannot fail.
-    let (new_bundle, chunks) = editor
-        .rebuild_bundle()
-        .unwrap_or_else(|e| panic!("rebuild of a validated bundle cannot fail (logic bug): {e}"));
+    let (new_bundle, chunks) = match editor.rebuild_bundle() {
+        Ok(rebuilt) => rebuilt,
+        Err(EditorError::MissingBundleAge) => return Err(Error::MissingBundleAge),
+        Err(e) => panic!("rebuild of a validated bundle cannot fail (logic bug): {e}"),
+    };
     Ok(Some((new_bundle, chunks)))
 }

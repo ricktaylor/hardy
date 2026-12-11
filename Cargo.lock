@@ -2024,6 +2024,7 @@ dependencies = [
  "hardy-cbor",
  "hex-literal",
  "jiff",
+ "rand 0.10.4",
  "serde",
  "serde_json",
  "thiserror",

@@ -4,7 +4,10 @@ use core::{fmt, num::NonZeroU8, time::Duration};
 use hardy_cbor::encode::{Array, BytesHeader, Raw, emit, emit_array, try_emit_array};
 use thiserror::Error;
 
-use crate::{HashMap, block, bundle, crc, creation_timestamp, eid, error, hop_info, primary_block};
+use crate::{
+    HashMap, block, bundle, bundle_age::BundleAge, crc, creation_timestamp, eid, error, hop_info,
+    primary_block,
+};
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("Cannot add a primary block")]
@@ -146,6 +149,9 @@ impl<'a> Builder<'a> {
     /// `report_on_failure` clear on every block (RFC 9171 §4.2.3-4/-5),
     /// whatever the block templates asked for.
     ///
+    /// A bundle built without a creation time and without a Bundle Age block
+    /// gets one of age zero, as RFC 9171 §4.4.2 requires of it.
+    ///
     /// # Errors
     ///
     /// [`NoBlockData`](Error::NoBlockData) if no payload block was
@@ -168,6 +174,7 @@ impl<'a> Builder<'a> {
             lifetime: self.lifetime,
         };
 
+        add_missing_bundle_age(&primary, &mut self.extensions, self.crc_type);
         clear_forbidden_report_on_failure(&primary, &mut self.extensions, &mut self.payload);
 
         let mut blocks = HashMap::new();
@@ -222,7 +229,9 @@ impl<'a> Builder<'a> {
     /// payload bytes are ignored.
     ///
     /// Like [`build`](Self::build), an administrative record or null-source
-    /// bundle is built with `report_on_failure` clear on every block.
+    /// bundle is built with `report_on_failure` clear on every block, and a
+    /// bundle without a creation time and without a Bundle Age block gets
+    /// one of age zero.
     ///
     /// # Errors
     ///
@@ -248,6 +257,7 @@ impl<'a> Builder<'a> {
             lifetime: self.lifetime,
         };
 
+        add_missing_bundle_age(&primary, &mut self.extensions, self.crc_type);
         clear_forbidden_report_on_failure(&primary, &mut self.extensions, &mut self.payload);
 
         let (payload_flags, payload_crc_type) = if self.payload.data.is_some() {
@@ -500,6 +510,33 @@ fn clear_forbidden_report_on_failure<'a>(
             template.block.flags.report_on_failure = false;
         }
     }
+}
+
+// The block is flagged as `with_hop_count` flags its own, and
+// `clear_forbidden_report_on_failure`, which runs after this, clears
+// `report_on_failure` where the bundle forbids it.
+fn add_missing_bundle_age(
+    primary: &primary_block::PrimaryBlock,
+    extensions: &mut Vec<BlockTemplate<'_>>,
+    crc_type: crc::CrcType,
+) {
+    if !primary.requires_bundle_age()
+        || extensions
+            .iter()
+            .any(|template| template.block.block_type == block::Type::BundleAge)
+    {
+        return;
+    }
+    extensions.push(BlockTemplate::new(
+        block::Type::BundleAge,
+        block::Flags {
+            report_on_failure: true,
+            must_replicate: true,
+            ..Default::default()
+        },
+        crc_type,
+        Some(emit(&BundleAge::from(0)).0.into()),
+    ));
 }
 
 /// A builder for creating a new [`block::Block`].
