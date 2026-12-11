@@ -356,6 +356,18 @@ As `std` has `ParseIntError`, `Utf8Error`, `AddrParseError` rather than one shar
 
 ### C28 MUST propagate with `?` and convert between error types with `#[from]` or `map_err`, never by stringifying
 
+### C76 MUST NOT both write an error's source into its message and return it from `source()`
+
+The Rust error handling project group: an error that wraps another either returns it from `source()` or includes its message in its own, never both, so that a report walking the chain prints each cause once (L18). A variant with `#[source]`, `#[from]` or a field named `source` leaves that field out of its `#[error("…")]` message; `#[error(transparent)]` forwards both and is unaffected. A site that sends an error to a peer as text, such as a `tonic::Status` message, sends its message and logs the error with its causes at `debug!` (L18, L23). The change that takes a cause out of an error's message also changes every site that formats that error with `{}` or `to_string()` to record it as an error (L18) or keep it as a source, so that no log line loses the cause.
+
+**Do.** `#[error("cannot read the routes file")] Read(#[from] io::Error)`
+
+**Don't.** `#[error("cannot read the routes file: {0}")] Read(#[from] io::Error)`, which prints the `io::Error` twice in a report that walks `source()` without skipping a repeat, such as `anyhow`'s `{:#}`.
+
+**Exception.** Until Hardy's own `trace_expect` replaces that of `trace-err` (L12), an error that can reach `trace_expect` keeps its cause in its message, since `trace-err` prints the error with `Debug` and never walks `source()`.
+
+**Check.** From the repository root, `{ git diff --name-only --diff-filter=d "$(git merge-base origin/HEAD HEAD)" -- '*.rs'; git ls-files --others --exclude-standard -- '*.rs'; } | xargs -r rg -nUP '#\[error\("[^"]*\{(?:\d+|source)(?::[^}]*)?\}[^"]*"\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:struct\s+)?\w+\s*[({][^)}]*?(?:#\[(?:from|source)\]|\bsource\s*:)|#\[error\("[^"]*\{(\w+)(?::[^}]*)?\}[^"]*"\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:struct\s+)?\w+\s*\{[^}]*#\[(?:from|source)\]\s*(?:pub(?:\([^)]*\))?\s+)?\1\s*:'` prints nothing but a variant whose interpolated positional field is not its source.
+
 ### C29 SHOULD NOT call `.unwrap()` or `.expect()` on a fallible path in library code
 
 **Exceptions.** An invariant that guarantees success: `trace_expect(reason)` in `bpa` and plain `.expect(reason)` in `bpv7`, with the reason stating the invariant that holds (`"the payload block exists"`). Tests may unwrap freely.
@@ -532,15 +544,10 @@ Allocate inside `zeroize::Zeroizing` before any plaintext is written, so every e
 
 ## Logging
 
-### C47 MUST log through the `tracing` macros, not `println!` / `eprintln!`, in library or server code
+Levels, the events that must be logged, field names, and message shape: the [logging style guide](logging.md).
 
-Clippy's `print_stdout` and `print_stderr` name the macros to avoid. Record values as fields: `debug!(bundle_id = %id, "received")`, not `debug!("received {id}")`. The message names the event in the code's terms (C13, C67); no `successfully`, no exclamation mark, no trailing punctuation.
-
-**Check.** `git ls-files '*.rs' | xargs grep -nE '(trace|debug|info|warn|error)!\("[^"]*([Ss]uccessfully|[.!]")'` prints nothing for the files you changed.
-
-### C48 SHOULD keep log levels meaningful; don't log per-bundle at `info!` on hot paths
-
-`error!` is for faults that need attention; `debug!` and `trace!` are for diagnostics.
+<!-- C47 retired: replaced by L13, L20 and L24 -->
+<!-- C48 retired: replaced by L3 -->
 
 ### C49 MUST NOT let a secret reach `Display`, `Debug`, or a log
 
@@ -568,9 +575,10 @@ Placement, synchronisation, and assertions: the [test style guide](tests.md). Th
 - [ ] Are `use` statements in three ordered blocks, one nested `use` per crate, none inside a function, and every glob one of the four allowed? (C14, C15, C16, C18)
 - [ ] Is every item imported and written by name, every collision aliased `<Origin><Name>` or, for a role-named pair or two modules' `Error`/`Result`, written through its module, and every methods-only trait imported as `_`? (C19, C20, C52, C53)
 - [ ] Is visibility set at each definition, with plain `pub` inside private modules except a method on a type that escapes one, and every re-export at a module or crate root? (C22, C23, C24, C72)
-- [ ] Are errors `thiserror` enums with a lowercase `#[error]` message and a doc line per variant, and does no parser `panic!` on wire input? (C25, C30)
+- [ ] Are errors `thiserror` enums with a lowercase `#[error]` message and a doc line per variant, and does no parser `panic!` on wire input, and does no error both write its source into its message and return it from `source()`? (C25, C30, C76)
 - [ ] Is every `u64` read from the wire compared in `u64` and converted with `try_from`, never `as usize`? (C31)
 - [ ] Does every comment say something the code cannot, as a sentence about the present code, with `// SAFETY:` above each `unsafe` and each `TODO` naming its tracker? (C38, C54, C55, C57, C58, C67, C70)
 - [ ] Is every word in a comment std's, the owning crate's or the RFC's, with the crate's own terms defined where they are introduced and no metaphor or idiom? (C67, C74)
 - [ ] Is every MAC check constant-time, randomness from `SysRng`, key material in `Zeroizing`, and no secret in `Display`, `Debug`, or a log? (C44, C45, C46, C49)
+- [ ] For every `tracing` event or span touched, has the [logging style guide](logging.md) checklist been run?
 - [ ] For every test touched, has the [test style guide](tests.md) checklist been run?

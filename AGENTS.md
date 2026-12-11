@@ -42,6 +42,7 @@ Each guide is one rule per heading with a stable ID (`C19`, `T4`); cite the ID r
 | Guide | Read it when you are |
 |-------|----------------------|
 | [code.md](./docs/style_guides/code.md) | writing or changing Rust code |
+| [logging.md](./docs/style_guides/logging.md) | adding or changing a `tracing` event or span |
 | [tests.md](./docs/style_guides/tests.md) | writing or changing a test, fixture, or fuzz target |
 | [rustdoc.md](./docs/style_guides/rustdoc.md) | adding or editing `///` or `//!` documentation |
 | [design_docs.md](./docs/style_guides/design_docs.md) | writing a crate's `docs/design.md` |
@@ -83,6 +84,13 @@ The rule text lives only in its guide; this is an index.
 - **C60** MUST NOT write a comment about the task, the conversation, the author, or the tool
 - **C46** MUST NOT let plaintext key material transit an unzeroized buffer
 - **C49** MUST NOT let a secret reach `Display`, `Debug`, or a log
+- **L3** MUST log at `info!` only changes of node state, never one line per bundle
+- **L6** MUST log every bundle deletion with its `bundle.id` and the reason for it
+- **L13** MUST record values as fields, never interpolate them into the message
+- **L15** MUST record `bundle.id` on every event about one bundle
+- **L17** MUST record a domain value with `%` (`Display`), and use `?` (`Debug`) only at `trace!`
+- **L21** MUST keep an event on one line, and never log raw wire bytes
+- **L25** MUST log one change of state once in a process, from the layer that owns it
 - **T1** MUST NOT order two operations with a sleep or timing margin; synchronise on the event itself
 - **T3** MUST use `timeout()` only as a generous regression bound on an event-driven wait, and say so in a comment
 - **T5** MUST drive time-dependent behaviour on the paused clock
