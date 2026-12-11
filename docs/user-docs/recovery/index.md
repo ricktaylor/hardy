@@ -229,7 +229,7 @@ Then start the node with `--recover-store`. If the bundle's data is still in the
 
 Since metadata and bundle data live in separate stores, three inconsistent states are possible after a crash:
 
-**Metadata exists, bundle data missing** (data lost from the bundle store, or a crash part-way through one of the few deletions that remove the data before the metadata):
+**Metadata exists, bundle data missing** (data lost from the bundle store or deleted from it outside Hardy, or a crash part-way through reassembling a fragmented bundle):
 
 - The recovery walk does not find the bundle data.
 - The metadata entry stays unconfirmed.

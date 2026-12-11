@@ -253,6 +253,21 @@ impl Dispatcher {
         self.delete_bundle(bundle).await
     }
 
+    // A drop with no status report, claimed as `drop_bundle` claims, so a
+    // lost race with the reaper leaves the winner's resolution standing and
+    // the data to the winner.
+    #[cfg_attr(feature = "instrument", instrument(skip(self, bundle)))]
+    async fn silent_drop_bundle(&self, bundle: bundle::Bundle) {
+        if !self.store.tombstone_if(&bundle).await {
+            debug!(
+                "Silent drop of bundle {} lost the resolution race, ignored",
+                bundle.id()
+            );
+            return;
+        }
+        self.delete_bundle(bundle).await
+    }
+
     /// Park a claimed bundle for a future opportunity, closing the
     /// park-vs-poll window.
     ///
@@ -302,12 +317,15 @@ impl Dispatcher {
         self.store.watch_bundle(bundle).await
     }
 
+    // Deletes the data of a bundle whose resolution has already been claimed
+    // with `tombstone_if`. The claim comes first so that a crash between the
+    // two leaves unrecorded data, which is garbage, never a live record whose
+    // data is gone.
     #[cfg_attr(feature = "instrument", instrument(skip(self, bundle)))]
     async fn delete_bundle(&self, bundle: bundle::Bundle) {
         if let Some(storage_name) = &bundle.metadata.storage_name {
             self.store.delete_data(storage_name).await;
         }
-        self.store.tombstone_metadata(bundle.id()).await;
 
         metrics::gauge!("bpa.bundle.status", "state" => crate::otel_metrics::status_label(&bundle.status)).decrement(1.0);
     }
@@ -347,7 +365,7 @@ impl Dispatcher {
                 self.delete_bundle(bundle).await
             }
             OfferOutcome::Dropped(bundle, Some(reason)) => self.drop_bundle(bundle, reason).await,
-            OfferOutcome::Dropped(bundle, None) => self.delete_bundle(bundle).await,
+            OfferOutcome::Dropped(bundle, None) => self.silent_drop_bundle(bundle).await,
             OfferOutcome::Parked(bundle, parked, seen) => {
                 self.park_bundle(bundle, parked, &seen).await
             }

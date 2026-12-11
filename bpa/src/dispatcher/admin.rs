@@ -110,6 +110,16 @@ impl Dispatcher {
 
                 // Find a live service to notify
                 if let Some(service) = self.rib.find_service(&report.bundle_id.source) {
+                    // The report is consumed, so it is claimed before any
+                    // notification: a resolver that won the race has resolved
+                    // it, and no service hears of it twice.
+                    if !self.store.tombstone_if(&bundle).await {
+                        debug!(
+                            "Consumption of status report {} lost the resolution race, ignored",
+                            bundle.id()
+                        );
+                        return;
+                    }
                     if let Some(assertion) = report.received {
                         service
                             .on_status_notify(
@@ -155,7 +165,6 @@ impl Dispatcher {
                             .await;
                     }
 
-                    // Just delete the bundle, there's no required counters or reporting
                     self.delete_bundle(bundle).await;
                 } else {
                     // Park under the canonical registration EID — the exact

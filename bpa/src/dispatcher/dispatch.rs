@@ -157,7 +157,7 @@ impl Dispatcher {
                     self.drop_bundle(bundle, reason).await
                 } else {
                     debug!("Routing lookup indicates bundle should be dropped without reason");
-                    self.delete_bundle(bundle).await
+                    self.silent_drop_bundle(bundle).await
                 }
             }
             Some(routing::DispatchAction::AdminEndpoint) => {
