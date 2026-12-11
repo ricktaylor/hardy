@@ -619,8 +619,10 @@ impl PayloadTail {
             match self.phase {
                 TailPhase::Body => {
                     // `Body` is only entered with `body_remaining > 0`, so this
-                    // consumes at least one byte and makes progress.
-                    let take = self.body_remaining.min(bytes.len() as u64) as usize;
+                    // consumes at least one byte and makes progress. A
+                    // remainder beyond `usize` is longer than any slice.
+                    let take = usize::try_from(self.body_remaining)
+                        .map_or(bytes.len(), |remaining| remaining.min(bytes.len()));
                     if let Some(d) = self.digest.as_mut() {
                         d.push(&bytes[..take]);
                     }
@@ -1030,18 +1032,13 @@ impl BundleParser {
                 continue;
             }
 
-            // Body range recovered from the block index — no need for
-            // the parser to have stashed it separately.
-            let body = bib_block.payload_range();
-            let body_end = body.end as usize;
-            let mut o = body.start as usize;
-            // Bound the slice to the body: `OperationSet::from_cbor` uses
-            // `parse_sequence`, which requires `offset == data.len()` at
-            // completion (cbor series.rs:79). Handing it the whole bundle
-            // trips `AdditionalItems` once the OperationSet ends.
-            let ops: bpsec::bib::OperationSet =
-                parse_canonical(&data[..body_end], &mut o, "BIB operation set")?;
-            debug_assert_eq!(o, body_end);
+            // Body recovered from the block index — no need for the parser
+            // to have stashed it separately. A BIB precedes the payload
+            // block, so its body is in `data`.
+            let body = bib_block.payload(data).ok_or(CborError::TooBig)?;
+            let mut o = 0;
+            let ops: bpsec::bib::OperationSet = parse_canonical(body, &mut o, "BIB operation set")?;
+            debug_assert_eq!(o, body.len());
 
             // Per-OperationSet rules (including §2.6 duplicate-target
             // check via the already-stamped .bib fields). Single source
@@ -1305,10 +1302,11 @@ impl BundleParser {
 
             // Enforce the pre-payload bound: everything before the payload
             // body — every extension block and the payload block's header —
-            // must end within MAX_PRE_PAYLOAD_EXTENT (callers slice header
-            // extents as usize on the strength of this guarantee). Only the
-            // payload body may run past the bound, and the check fires from
-            // the declared lengths alone, before any body byte arrives.
+            // must end within MAX_PRE_PAYLOAD_EXTENT (callers convert header
+            // extents to usize with `try_from`, which this bound keeps from
+            // failing). Only the payload body may run past the bound, and the
+            // check fires from the declared lengths alone, before any body
+            // byte arrives.
             if is_payload {
                 let payload_data_start = block_start_u64.saturating_add(header.data_start);
                 if payload_data_start > Self::MAX_PRE_PAYLOAD_EXTENT {
@@ -1368,7 +1366,7 @@ impl BundleParser {
                 // An extension block's body is in the buffer. Consume CRC +
                 // trailing break and verify the CRC; a short trailer surfaces
                 // as NeedMoreData.
-                offset = body_end as usize;
+                offset = usize::try_from(body_end).map_err(|_| CborError::TooBig)?;
                 let (new_offset, crc_value_start) = try_consume_block_after_body(
                     data,
                     offset,
@@ -1406,11 +1404,13 @@ impl BundleParser {
             // and BCB-coverage on each block is known.
             let bcb_ops = match header.block_type {
                 block::Type::BlockSecurity => {
-                    let mut o = block_start + header.data_start as usize;
-                    let body_end = block_start + header.data_end as usize;
-                    // See the BIB call in `finish()` for the slice-bound
-                    // rationale — `parse_sequence` requires consuming the
-                    // whole input.
+                    let mut o = block_start
+                        + usize::try_from(header.data_start).map_err(|_| CborError::TooBig)?;
+                    let body_end = block_start
+                        + usize::try_from(header.data_end).map_err(|_| CborError::TooBig)?;
+                    // The slice ends at the body: `OperationSet::from_cbor`
+                    // uses `parse_sequence`, which must consume its whole
+                    // input.
                     Some(parse_canonical::<bpsec::bcb::OperationSet>(
                         &data[..body_end],
                         &mut o,
@@ -1696,13 +1696,13 @@ pub fn parse(data: Bytes) -> Result<Parsed, Error> {
     // before the parser returned `Ready`, and a `Partial` returned above; the
     // check below keeps the guarantee local to one-shot use.
     //
-    // `extent.end` is a u64 derived from an attacker-controlled byte-string
-    // length: it can exceed both the buffer and `usize` (on 32-bit targets).
-    // Do the buffer-bounds test in u64 space *before* any cast — casting first
-    // would truncate the high bits on 32-bit and could let a huge declared
-    // payload alias onto an in-bounds index, falsely accepting a truncated
-    // bundle. If the payload ends at or past the buffer end, the outer break
-    // can't be present, so the bundle was truncated.
+    // The outer bundle array is always indefinite-length (parse_start
+    // enforces 0x9F as the only legal first byte), so in a complete, valid
+    // bundle the outer 0xFF break sits at the payload block's end with
+    // nothing after it; if the §4.1 MAY-accept carve-out for
+    // definite-length outer arrays is ever implemented, this must be
+    // revisited. An end at or past the buffer's, `usize` or not, is a
+    // truncated bundle.
     let payload_end = parsed
         .bundle
         .blocks
@@ -1710,27 +1710,21 @@ pub fn parse(data: Bytes) -> Result<Parsed, Error> {
         .ok_or(Error::MissingPayload)?
         .extent
         .end;
-    let data_len = parsed.data.len() as u64;
-    if payload_end >= data_len {
-        let needed = payload_end.saturating_add(1).saturating_sub(data_len);
-        return Err(Error::InvalidCBOR(CborError::NeedMoreData(
-            usize::try_from(needed).unwrap_or(usize::MAX),
-        )));
+    match usize::try_from(payload_end)
+        .ok()
+        .and_then(|end| parsed.data.get(end..))
+    {
+        Some([0xFF]) => Ok(parsed),
+        Some([]) | None => {
+            let needed = payload_end
+                .saturating_add(1)
+                .saturating_sub(parsed.data.len() as u64);
+            Err(Error::InvalidCBOR(CborError::NeedMoreData(
+                usize::try_from(needed).unwrap_or(usize::MAX),
+            )))
+        }
+        Some(_) => Err(Error::AdditionalData),
     }
-
-    // payload_end < data_len <= usize::MAX, so the cast is lossless and the
-    // index is in bounds. The outer bundle array is always indefinite-length
-    // (parse_start enforces 0x9F as the only legal first byte), so in a
-    // complete, valid bundle the outer 0xFF break sits at payload_end with
-    // nothing after it. Checking the actual byte there is more robust than the
-    // old `data.len() - 1` arithmetic: if the §4.1 MAY-accept carve-out for
-    // definite-length outer arrays is ever implemented, this must be revisited.
-    let payload_end = payload_end as usize;
-    if parsed.data[payload_end] != 0xFF || payload_end + 1 != parsed.data.len() {
-        return Err(Error::AdditionalData);
-    }
-
-    Ok(parsed)
 }
 
 #[cfg(test)]
