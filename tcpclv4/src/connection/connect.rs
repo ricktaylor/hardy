@@ -329,7 +329,11 @@ impl Connector {
         self.spawn_session(
             session,
             ingest_rx,
-            Connection { tx, local_addr },
+            Connection {
+                tx,
+                local_addr,
+                transfer_mtu: peer_init.transfer_mru,
+            },
             *remote_addr,
             peer_init.node_id,
         )

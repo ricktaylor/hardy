@@ -325,7 +325,11 @@ impl ConnectionContext {
         self.registry
             .register_session(
                 self.sink.clone(),
-                Connection { tx, local_addr },
+                Connection {
+                    tx,
+                    local_addr,
+                    transfer_mtu: peer_init.transfer_mru,
+                },
                 remote_addr,
                 Origin::Accepted,
                 peer_init.node_id,
