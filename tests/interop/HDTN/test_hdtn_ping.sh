@@ -23,6 +23,8 @@ WORKSPACE_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
 # shellcheck source=../lib/wait.sh
 source "$SCRIPT_DIR/../lib/wait.sh"
+# shellcheck source=../lib/ping.sh
+source "$SCRIPT_DIR/../lib/ping.sh"
 
 # Configuration
 HARDY_NODE_NUM=1
@@ -183,6 +185,10 @@ log_info "Started HDTN container: ${HDTN_CONTAINER:0:12}"
 # step `break` out recording FAIL, so a peer-side failure falls through to the
 # summary instead of aborting the whole script.
 TEST1_RESULT="FAIL"
+TEST3_RESULT="FAIL"
+TEST4_RESULT="FAIL"
+# TEST 5 is skipped: HDTN generates no BPv7 status reports.
+TEST5_RESULT="SKIP"
 for _ in 1; do
     # Wait until HDTN is accepting TCPCLv4 connections (see lib/wait.sh).
     log_info "Waiting for HDTN to accept connections on port $TCPCLV4_PORT..."
@@ -228,6 +234,14 @@ for _ in 1; do
     else
         log_error "TEST 1 FAILED: Error during ping (exit code $EXIT_CODE)"
     fi
+
+    # TESTS 3 and 4: the same echo with 64 KiB and 1 MiB bundles.
+    size_sweep "$BP_BIN" \
+        "ipn:$HDTN_NODE_NUM.2047" \
+        "127.0.0.1:$TCPCLV4_PORT" \
+        --source "ipn:$HARDY_NODE_NUM.1"
+    TEST3_RESULT="${SWEEP_RESULTS[0]}"
+    TEST4_RESULT="${SWEEP_RESULTS[1]}"
 done
 
 # Stop HDTN for test 2
@@ -405,9 +419,13 @@ echo "============================================================"
 echo ""
 echo "  TEST 1 (Hardy pings HDTN): $TEST1_RESULT"
 echo "  TEST 2 (HDTN pings Hardy): $TEST2_RESULT"
+echo "  TEST 3 (Hardy pings HDTN, 64 KiB): $TEST3_RESULT"
+echo "  TEST 4 (Hardy pings HDTN, 1 MiB): $TEST4_RESULT"
+echo "  TEST 5 (HDTN reports delivery to Hardy): $TEST5_RESULT"
 echo ""
 
-if [ "$TEST1_RESULT" = "PASS" ] && [ "$TEST2_RESULT" = "PASS" ]; then
+if [ "$TEST1_RESULT" = "PASS" ] && [ "$TEST2_RESULT" = "PASS" ] \
+    && none_failed "$TEST3_RESULT" "$TEST4_RESULT" "$TEST5_RESULT"; then
     log_info "All interoperability tests passed"
     exit 0
 else

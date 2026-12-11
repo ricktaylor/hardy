@@ -26,6 +26,8 @@ MTCP_CLA_DIR="$INTEROP_DIR/mtcp"
 
 # shellcheck source=../lib/wait.sh
 source "$SCRIPT_DIR/../lib/wait.sh"
+# shellcheck source=../lib/ping.sh
+source "$SCRIPT_DIR/../lib/ping.sh"
 
 # Configuration
 HARDY_NODE_NUM=1
@@ -178,7 +180,8 @@ log_step "Starting ud3tn daemon with MTCP CL..."
 
 docker rm -f ud3tn-interop-test 2>/dev/null || true
 
-# -e: EID, -c: CLA options, -A/-P: AAP2 TCP host/port, -R: allow remote config
+# -e: EID, -c: CLA options, -A/-P: AAP2 TCP host/port, -R: allow remote config,
+# -r: generate the status reports a bundle requests (off by default)
 UD3TN_CONTAINER=$(docker run -d \
     --name ud3tn-interop-test \
     --network host \
@@ -187,7 +190,7 @@ UD3TN_CONTAINER=$(docker run -d \
     -c "mtcp:0.0.0.0,$UD3TN_MTCP_PORT" \
     -b 7 \
     -A 0.0.0.0 -P "$UD3TN_AAP2_PORT" \
-    -R)
+    -R -r)
 
 log_info "Started ud3tn container: ${UD3TN_CONTAINER:0:12}"
 
@@ -195,6 +198,9 @@ log_info "Started ud3tn container: ${UD3TN_CONTAINER:0:12}"
 # step `break` out recording FAIL, so a peer-side failure falls through to the
 # summary instead of aborting the whole script.
 TEST1_RESULT="FAIL"
+TEST3_RESULT="FAIL"
+TEST4_RESULT="FAIL"
+TEST5_RESULT="FAIL"
 for _ in 1; do
     # Wait until ud3tn is accepting MTCP connections (see lib/wait.sh).
     log_info "Waiting for ud3tn to accept connections on port $UD3TN_MTCP_PORT..."
@@ -213,10 +219,14 @@ for _ in 1; do
     # Uses two AAP2 connections (subscriber for recv, active for send)
     # because ud3tn's subscriber mode is receive-only.
     # Must send RESPONSE_STATUS_SUCCESS (1) after each received ADU.
+    # The payload is read with _receive_all and written with sendall because
+    # receive_adu and send_adu make a single recv/send call, which moves only
+    # part of a large payload.
     log_step "Starting echo agent on ipn:$UD3TN_NODE_NUM.7..."
     docker exec -d "$UD3TN_CONTAINER" \
         python3 -c "
 from ud3tn_utils.aap2 import AAP2TCPClient, BundleADU
+from ud3tn_utils.aap2.generated import aap2_pb2
 recv_client = AAP2TCPClient(('127.0.0.1', $UD3TN_AAP2_PORT))
 recv_client.connect()
 secret = recv_client.configure('7', subscribe=True)
@@ -231,9 +241,11 @@ while True:
         continue
     if t != 'adu':
         continue
-    adu, data = recv_client.receive_adu(msg.adu)
+    data = recv_client._receive_all(msg.adu.payload_length)
     recv_client.send_response_status(1)
-    send_client.send_adu(BundleADU(dst_eid=adu.src_eid, payload_length=len(data)), data)
+    reply = BundleADU(dst_eid=msg.adu.src_eid, payload_length=len(data))
+    send_client.send(aap2_pb2.AAPMessage(adu=reply))
+    send_client.socket.sendall(data)
     send_client.receive_response()
 " || log_warn "Echo agent exited"
 
@@ -290,6 +302,25 @@ EOF
     else
         log_error "TEST 1 FAILED: Error during ping (exit code $EXIT_CODE)"
     fi
+
+    # TESTS 3 and 4: the same echo with 64 KiB and 1 MiB bundles.
+    size_sweep "$BP_BIN" \
+        "ipn:$UD3TN_NODE_NUM.7" \
+        --cla "$CLA_BIN" \
+        --cla-args "--config $TEST_DIR/cla_ping.toml" \
+        --grpc-listen "[::1]:$HARDY_GRPC_PORT" \
+        --source "ipn:$HARDY_NODE_NUM.12345"
+    TEST3_RESULT="${SWEEP_RESULTS[0]}"
+    TEST4_RESULT="${SWEEP_RESULTS[1]}"
+
+    # TEST 5 (IOP-07): bp ping requests every status report on each ping.
+    delivery_report_test "$BP_BIN" \
+        "ipn:$UD3TN_NODE_NUM.7" \
+        --cla "$CLA_BIN" \
+        --cla-args "--config $TEST_DIR/cla_ping.toml" \
+        --grpc-listen "[::1]:$HARDY_GRPC_PORT" \
+        --source "ipn:$HARDY_NODE_NUM.12345"
+    TEST5_RESULT="$REPORT_RESULT"
 done
 
 # Stop ud3tn for test 2
@@ -455,9 +486,13 @@ echo "============================================================"
 echo ""
 echo "  TEST 1 (Hardy pings ud3tn via MTCP): $TEST1_RESULT"
 echo "  TEST 2 (ud3tn pings Hardy via MTCP): $TEST2_RESULT"
+echo "  TEST 3 (Hardy pings ud3tn via MTCP, 64 KiB): $TEST3_RESULT"
+echo "  TEST 4 (Hardy pings ud3tn via MTCP, 1 MiB): $TEST4_RESULT"
+echo "  TEST 5 (ud3tn reports delivery to Hardy): $TEST5_RESULT"
 echo ""
 
-if [ "$TEST1_RESULT" = "PASS" ] && [ "$TEST2_RESULT" = "PASS" ]; then
+if [ "$TEST1_RESULT" = "PASS" ] && [ "$TEST2_RESULT" = "PASS" ] \
+    && none_failed "$TEST3_RESULT" "$TEST4_RESULT" "$TEST5_RESULT"; then
     log_info "All ud3tn interoperability tests passed"
     exit 0
 else

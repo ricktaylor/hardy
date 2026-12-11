@@ -88,6 +88,10 @@ param set early_deletion true
 # Enable BPv7 by default for interop with Hardy (which only supports BPv7)
 param set api_send_bp7 true
 
+# API clients (echo_me) receive payloads over 1,000,000 B as a file by
+# default, which echo_me does not read; keep a 1 MiB payload in memory.
+param set api_deliver_max_memory_size 2000000
+
 # Convergence layer interfaces - only TCPCLv4 needed for Hardy interop
 interface add tcp0 tcp local_port=\$local_tcp_port
 

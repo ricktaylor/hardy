@@ -61,6 +61,7 @@ bp ping -v=debug ipn:2.0 192.168.1.10:4556
 | `-s, --size` | -- | Target bundle size in bytes |
 | `-w, --timeout` | -- | Total time limit for the session |
 | `-W, --wait` | -- | Time to wait for responses after last ping |
+| `--wait-for-delivery-reports` | -- | With `--count`, also wait for each ping's delivery status report |
 | `-q, --quiet` | -- | Only show summary statistics |
 | `-v, --verbose` | -- | Verbose output (`trace`, `debug`, `info`, `warn`, `error`) |
 | `-t, --ttl` | -- | Hop limit (like IP TTL) |

@@ -26,6 +26,8 @@ MTCP_CLA_DIR="$INTEROP_DIR/mtcp"
 
 # shellcheck source=../lib/wait.sh
 source "$SCRIPT_DIR/../lib/wait.sh"
+# shellcheck source=../lib/ping.sh
+source "$SCRIPT_DIR/../lib/ping.sh"
 
 # Configuration
 HARDY_NODE_NUM=1
@@ -194,6 +196,10 @@ log_info "Started ION container: ${ION_CONTAINER:0:12}"
 # step `break` out recording FAIL, so a peer-side failure falls through to the
 # summary instead of aborting the whole script.
 TEST1_RESULT="FAIL"
+# TESTS 3 and 4 are skipped: bpecho truncates echoes to 1024 B.
+TEST3_RESULT="SKIP"
+TEST4_RESULT="SKIP"
+TEST5_RESULT="FAIL"
 for _ in 1; do
     # Wait until ION is accepting STCP connections (see lib/wait.sh).
     log_info "Waiting for ION to accept connections on port $ION_STCP_PORT..."
@@ -253,6 +259,15 @@ EOF
     else
         log_error "TEST 1 FAILED: Error during ping (exit code $EXIT_CODE)"
     fi
+
+    # TEST 5 (IOP-07): bp ping requests every status report on each ping.
+    delivery_report_test "$BP_BIN" \
+        "ipn:$ION_NODE_NUM.7" \
+        --cla "$CLA_BIN" \
+        --cla-args "--config $TEST_DIR/cla_ping.toml" \
+        --grpc-listen "[::1]:$HARDY_GRPC_PORT" \
+        --source "ipn:$HARDY_NODE_NUM.12345"
+    TEST5_RESULT="$REPORT_RESULT"
 done
 
 # Stop ION for test 2
@@ -409,9 +424,13 @@ echo "============================================================"
 echo ""
 echo "  TEST 1 (Hardy pings ION via STCP): $TEST1_RESULT"
 echo "  TEST 2 (ION pings Hardy via STCP): $TEST2_RESULT"
+echo "  TEST 3 (Hardy pings ION via STCP, 64 KiB): $TEST3_RESULT"
+echo "  TEST 4 (Hardy pings ION via STCP, 1 MiB): $TEST4_RESULT"
+echo "  TEST 5 (ION reports delivery to Hardy): $TEST5_RESULT"
 echo ""
 
-if [ "$TEST1_RESULT" = "PASS" ] && [ "$TEST2_RESULT" = "PASS" ]; then
+if [ "$TEST1_RESULT" = "PASS" ] && [ "$TEST2_RESULT" = "PASS" ] \
+    && none_failed "$TEST3_RESULT" "$TEST4_RESULT" "$TEST5_RESULT"; then
     log_info "All ION interoperability tests passed"
     exit 0
 else
