@@ -188,7 +188,7 @@ Following RFC 9174 Section 3.2, session establishment proceeds through:
 1. **TCP Connection**: Active entity initiates, passive entity accepts
 2. **Contact Exchange**: Both peers send the 6-byte contact header ("dtn!" magic, version 4, flags)
 3. **TLS Negotiation**: If both peers indicated TLS support, perform TLS handshake
-4. **Session Initialization**: Exchange SESS_INIT messages with keepalive interval, segment/transfer MRU, and node ID
+4. **Session Initialization**: Exchange SESS_INIT messages with keepalive interval, segment/transfer MRU, and node ID. A peer's SESS_INIT announcing a Segment MRU or Transfer MRU of 0, which no segment or transfer fits, or a critical extension item ends the session with Contact Failure (RFC 9174 Sections 4.7 and 4.8)
 5. **Established**: Bidirectional bundle transfer via XFER_SEGMENT/XFER_ACK
 
 `contact-timeout` is one deadline over steps 2 to 4, taken once the TCP connection is established. RFC 9174 Section 4.1 bounds only the wait for the contact header; a timeout per step would let a peer renew the wait at every step and hold an accepted connection's permit for a multiple of the configured value.
