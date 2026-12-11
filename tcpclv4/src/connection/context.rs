@@ -269,18 +269,14 @@ impl ConnectionContext {
             .negotiate(peer_init.keepalive_interval)
             .get();
 
-        for i in &peer_init.session_extensions {
-            if i.item_flags.critical {
-                // No extension is supported, so a critical one ends the
-                // session.
-                return terminate(
-                    transport,
-                    SessionTermReasonCode::ContactFailure,
-                    Duration::from_secs(u64::from(keepalive_interval) * 2),
-                    &self.task_cancel_token,
-                )
-                .await;
-            }
+        if !session_init_acceptable(&peer_init) {
+            return terminate(
+                transport,
+                SessionTermReasonCode::ContactFailure,
+                Duration::from_secs(u64::from(keepalive_interval) * 2),
+                &self.task_cancel_token,
+            )
+            .await;
         }
 
         let (tx, rx) = channel(1);
@@ -378,6 +374,21 @@ impl ConnectionContext {
     }
 }
 
+/// Whether a peer's SESS_INIT can open a session.
+///
+/// RFC 9174 Section 4.7 ends the session with Contact Failure for an
+/// unacceptable Segment MRU or Transfer MRU, and Section 4.8 for a critical
+/// extension item the entity does not support. No segment or transfer fits an
+/// MRU of zero, and no extension item is supported.
+pub fn session_init_acceptable(peer_init: &SessionInitMessage) -> bool {
+    peer_init.segment_mru != 0
+        && peer_init.transfer_mru != 0
+        && !peer_init
+            .session_extensions
+            .iter()
+            .any(|item| item.item_flags.critical)
+}
+
 /// The configured MTU capped by the peer's segment MRU, clamped in u64 to the
 /// allocator's bound: `as usize` could truncate a large MRU to 0 and spin the
 /// segmentation loop on empty segments.
@@ -398,7 +409,7 @@ pub mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::session::tests::MockSink;
+    use crate::{codec::SessionTermMessage, session::tests::MockSink};
 
     // Shared with the connector tests (T17).
     pub fn test_context(tls: Option<Arc<Tls>>) -> ConnectionContext {
@@ -536,5 +547,45 @@ pub mod tests {
 
         client.write_all(&[0x05, 0x01, 0x04]).await.unwrap();
         contact.await.unwrap();
+    }
+
+    // RFC 9174 Section 4.7.
+    #[tokio::test]
+    async fn passive_terminates_a_peer_announcing_a_zero_mru() {
+        for (segment_mru, transfer_mru) in [(0, 0x4000), (0x4000, 0)] {
+            let (mut client, server, peer_addr) = socket_pair().await;
+            let contact = spawn(test_context(None).new_contact(server, peer_addr));
+
+            client.write_all(b"dtn!\x04\x00").await.unwrap();
+            let mut reply = [0u8; 6];
+            client.read_exact(&mut reply).await.unwrap();
+            let mut client = MessageCodec::new_framed(client, 16384);
+            client
+                .send(Message::SessionInit(SessionInitMessage {
+                    segment_mru,
+                    transfer_mru,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+
+            let Some(Ok(Message::SessionInit(_))) = client.next().await else {
+                panic!("expected the entity's SESS_INIT");
+            };
+            // A generous regression bound: without the refusal the session
+            // stays up and sends nothing more.
+            let term = timeout(Duration::from_secs(10), client.next())
+                .await
+                .expect("no SESS_TERM within the bound");
+            assert_eq!(
+                term.unwrap().unwrap(),
+                Message::SessionTerm(SessionTermMessage {
+                    reason_code: SessionTermReasonCode::ContactFailure,
+                    ..Default::default()
+                }),
+                "segment_mru {segment_mru}, transfer_mru {transfer_mru}"
+            );
+            contact.await.unwrap();
+        }
     }
 }

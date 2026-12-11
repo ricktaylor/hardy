@@ -30,7 +30,7 @@ use crate::{
     },
     connection::{
         Connection, Origin,
-        context::{ConnectionContext, negotiate_segment_mtu},
+        context::{ConnectionContext, negotiate_segment_mtu, session_init_acceptable},
     },
     session::{Error, Ingest, Session},
     tls::Tls,
@@ -278,19 +278,15 @@ impl Connector {
             .negotiate(peer_init.keepalive_interval)
             .get();
 
-        for i in &peer_init.session_extensions {
-            if i.item_flags.critical {
-                // No extension is supported, so a critical one ends the
-                // session.
-                terminate(
-                    transport,
-                    SessionTermReasonCode::ContactFailure,
-                    Duration::from_secs(u64::from(keepalive_interval) * 2),
-                    &self.context.task_cancel_token,
-                )
-                .await;
-                return Err(Error::InvalidProtocol);
-            }
+        if !session_init_acceptable(&peer_init) {
+            terminate(
+                transport,
+                SessionTermReasonCode::ContactFailure,
+                Duration::from_secs(u64::from(keepalive_interval) * 2),
+                &self.context.task_cancel_token,
+            )
+            .await;
+            return Err(Error::InvalidProtocol);
         }
 
         let (tx, rx) = mpsc::channel(1);
@@ -387,7 +383,7 @@ mod tests {
     use tokio::{net::TcpListener, spawn};
 
     use super::*;
-    use crate::connection::context::tests::test_context;
+    use crate::{codec::SessionTermMessage, connection::context::tests::test_context};
 
     // UT-TCP-02, RFC 9174 Section 4.3.
     #[tokio::test]
@@ -417,5 +413,54 @@ mod tests {
             Err(Error::InvalidProtocol)
         ));
         server.await.unwrap();
+    }
+
+    // RFC 9174 Section 4.7.
+    #[tokio::test]
+    async fn active_terminates_a_peer_announcing_a_zero_mru() {
+        for (segment_mru, transfer_mru) in [(0, 0x4000), (0x4000, 0)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut header = [0u8; 6];
+                stream.read_exact(&mut header).await.unwrap();
+                stream.write_all(b"dtn!\x04\x00").await.unwrap();
+                let mut peer = MessageCodec::new_framed(stream, 16384);
+                let Some(Ok(Message::SessionInit(_))) = peer.next().await else {
+                    panic!("expected the entity's SESS_INIT");
+                };
+                peer.send(Message::SessionInit(SessionInitMessage {
+                    segment_mru,
+                    transfer_mru,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+                // A generous regression bound: without the refusal the
+                // session stays up and sends nothing more.
+                timeout(Duration::from_secs(10), peer.next())
+                    .await
+                    .expect("no SESS_TERM within the bound")
+                    .unwrap()
+                    .unwrap()
+            });
+
+            let connector = Connector {
+                tasks: Arc::new(TaskPool::new()),
+                context: test_context(None),
+            };
+            let r = connector.connect(&addr).await;
+            assert_eq!(
+                server.await.unwrap(),
+                Message::SessionTerm(SessionTermMessage {
+                    reason_code: SessionTermReasonCode::ContactFailure,
+                    ..Default::default()
+                }),
+                "segment_mru {segment_mru}, transfer_mru {transfer_mru}"
+            );
+            assert!(matches!(r, Err(Error::InvalidProtocol)), "{r:?}");
+        }
     }
 }

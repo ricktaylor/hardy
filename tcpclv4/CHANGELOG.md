@@ -32,6 +32,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The unmaintained `rustls-pemfile` dependency (RUSTSEC-2025-0134): PEM certificates and keys are loaded through `rustls::pki_types::pem::PemObject`.
 
 ### Fixed
+- A peer whose SESS_INIT announces a Segment MRU or Transfer MRU of 0 is answered with SESS_TERM (reason "Contact Failure"), as RFC 9174 Section 4.7 has an entity do for an unacceptable MRU, and no session is established. A Segment MRU of 0 made the segmentation of the first bundle forwarded to the peer loop without end, queueing empty XFER_SEGMENTs.
 - A message that arrives over several reads is no longer copied on each read. The decoder copied the whole receive buffer before every attempt, so the copying for one segment grew with the square of its length; it now reads the buffered octets in place.
 - An extension item declaring more octets than its list has left is rejected (`codec::Error::InvalidExtensionLength`) as its two lengths are read, rather than once its value has arrived. The decoder asked for up to 65535 octets the list could never hold, so a peer could hold it waiting on a list it had already made invalid, past the segment MRU bound the list is checked against.
 - An inbound `XFER_SEGMENT` whose declared data length exceeds the local segment MRU is rejected as it is decoded (`codec::Error::SegmentTooLarge`), which ends the session, instead of the codec buffering the peer's stream until the declared length arrives. The declared length was also cast to `usize` before the comparison, so on a 32-bit target a length above 4 GiB was truncated and the framing desynchronised.
@@ -66,6 +67,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Raised the minimum supported Rust version (MSRV) to 1.95.
 
 ### Fixed
+- A peer whose SESS_INIT announces a Segment MRU or Transfer MRU of 0 is answered with SESS_TERM (reason "Contact Failure"), as RFC 9174 Section 4.7 has an entity do for an unacceptable MRU, and no session is established. A Segment MRU of 0 made the segmentation of the first bundle forwarded to the peer loop without end, queueing empty XFER_SEGMENTs.
 - Bound the connection-pool forward retry loop so a flapping peer (sessions that accept then fail while the pool stays above `max_idle`) can no longer wedge a forward indefinitely.
 - Use pointer identity (`Arc::ptr_eq`) when removing an emptied pool, so a concurrently re-created pool for the same peer is not erroneously dropped.
 

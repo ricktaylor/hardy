@@ -72,6 +72,7 @@ These scenarios verify RFC 9174 protocol logic. All are covered by interop testi
 | **Per-peer Transfer Permits (UT-TCP-10)** | Verify transfer permits are bounded per peer and go with the peer's last session. | `src/connection/mod.rs` | A bound of 2 with both permits held; a peer's last session ending with a permit in flight. | A third acquire is refused and another peer is unaffected; after the session ends the peer gets a fresh semaphore and the in-flight permit stays held. |
 | **Accepted Pools Stay Undialable (UT-TCP-11)** | Verify accepted sessions never make a pool dialable, including one that joins an existing pool. | `src/connection/mod.rs` | Two accepted sessions at one address, both busy, then a forward that may dial. | No dial lock for the address; the forward queues on a busy session instead of asking for a dial. |
 | **No Dial to an Accepted Pool's Address (UT-TCP-12)** | Verify `transmit` never dials an address that only accepted sessions reached. | `src/tcpclv4.rs` | An accepted session registers at a listening address and ends; then a forward to that address. | The transfer fails, and nothing connected to the address. |
+| **Zero MRU Refused (UT-TCP-13)** | Verify a peer announcing an MRU of zero gets no session (RFC 9174 Section 4.7). | `src/connection/context.rs`, `src/connection/connect.rs` | A peer's SESS_INIT with a Segment MRU of 0, then one with a Transfer MRU of 0, on each side. | SESS_TERM with Contact Failure; the dial fails with `InvalidProtocol`. |
 
 ## 6. Connection Scaling Tests
 

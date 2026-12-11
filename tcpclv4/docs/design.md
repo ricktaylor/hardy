@@ -181,7 +181,7 @@ Following RFC 9174 Section 3.2, session establishment proceeds through:
 1. **TCP Connection**: Active entity initiates, passive entity accepts
 2. **Contact Exchange**: Both peers send the 6-byte contact header ("dtn!" magic, version 4, flags)
 3. **TLS Negotiation**: If both peers indicated TLS support, perform TLS handshake
-4. **Session Initialization**: Exchange SESS_INIT messages with keepalive interval, segment/transfer MRU, and node ID
+4. **Session Initialization**: Exchange SESS_INIT messages with keepalive interval, segment/transfer MRU, and node ID. A peer's SESS_INIT announcing a Segment MRU or Transfer MRU of 0, which no segment or transfer fits, or a critical extension item ends the session with Contact Failure (RFC 9174 Sections 4.7 and 4.8)
 5. **Established**: Bidirectional bundle transfer via XFER_SEGMENT/XFER_ACK
 
 One task owns an established session from there: it registers the session with the connection registry, runs it, and unregisters it when it ends. On the dialling side `connect` returns once the session is registered, so a forward that dialled finds its own session. A caller that drops `connect` part-way leaves either no session, or one that is registered and unregisters itself when it ends.
