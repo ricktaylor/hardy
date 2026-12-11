@@ -5,7 +5,12 @@ use alloc::{
     vec::Vec,
 };
 
-use aes_kw::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, BlockSizeUser, KeyInit, consts::U16};
+use aes_kw::{
+    aes::{Aes128, Aes192, Aes256},
+    cipher::{
+        BlockCipherDecrypt, BlockCipherEncrypt, BlockSizeUser, KeyInit, KeySizeUser, consts::U16,
+    },
+};
 use zeroize::Zeroizing;
 
 use crate::bpsec::key::KeyAlgorithm;
@@ -55,11 +60,20 @@ impl KeyWrap {
         }
     }
 
+    /// The length in bytes of the key-encryption key the wrap takes.
+    pub fn key_size(self) -> usize {
+        match self {
+            Self::Aes128 => Aes128::key_size(),
+            Self::Aes192 => Aes192::key_size(),
+            Self::Aes256 => Aes256::key_size(),
+        }
+    }
+
     pub fn wrap_key(self, kek: &[u8], cek: &[u8]) -> Result<Vec<u8>, String> {
         match self {
-            Self::Aes128 => wrap::<aes_kw::aes::Aes128>(kek, cek),
-            Self::Aes192 => wrap::<aes_kw::aes::Aes192>(kek, cek),
-            Self::Aes256 => wrap::<aes_kw::aes::Aes256>(kek, cek),
+            Self::Aes128 => wrap::<Aes128>(kek, cek),
+            Self::Aes192 => wrap::<Aes192>(kek, cek),
+            Self::Aes256 => wrap::<Aes256>(kek, cek),
         }
     }
 
@@ -69,9 +83,9 @@ impl KeyWrap {
         wrapped_key: &[u8],
     ) -> Result<Zeroizing<Box<[u8]>>, String> {
         match self {
-            Self::Aes128 => unwrap::<aes_kw::aes::Aes128>(kek, wrapped_key),
-            Self::Aes192 => unwrap::<aes_kw::aes::Aes192>(kek, wrapped_key),
-            Self::Aes256 => unwrap::<aes_kw::aes::Aes256>(kek, wrapped_key),
+            Self::Aes128 => unwrap::<Aes128>(kek, wrapped_key),
+            Self::Aes192 => unwrap::<Aes192>(kek, wrapped_key),
+            Self::Aes256 => unwrap::<Aes256>(kek, wrapped_key),
         }
     }
 }

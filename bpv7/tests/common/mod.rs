@@ -8,12 +8,13 @@
 #![allow(dead_code)]
 
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
-use hardy_bpv7::eid::Eid;
+use hardy_bpv7::{bpsec::key::Key, eid::Eid};
 use hardy_cbor::{
     decode::skip_value,
     encode::{Bytes, Encoder, emit_array},
 };
 use rand::{TryRng, rngs::SysRng};
+use serde_json::from_value;
 
 // A generous CBOR nesting bound for skipping a primary block: a flat
 // array whose deepest members are EID and timestamp arrays.
@@ -75,4 +76,32 @@ pub fn rand_k(len: usize) -> String {
     let mut buf = vec![0u8; len];
     SysRng.try_fill_bytes(&mut buf).unwrap();
     BASE64_URL_SAFE_NO_PAD.encode(buf)
+}
+
+// A BCB-AES-GCM key-encryption key for `ipn:2.1`: A128KW wrapping an
+// A128GCM content-encryption key, its value generated.
+pub fn enc_key() -> Key {
+    from_value(serde_json::json!({
+        "kid": "ipn:2.1",
+        "kty": "oct",
+        "alg": "A128KW",
+        "enc": "A128GCM",
+        "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
+        "k": rand_k(16)
+    }))
+    .unwrap()
+}
+
+// A direct-mode A256GCM content-encryption key for `ipn:2.1`, its value
+// generated.
+pub fn direct_enc_key() -> Key {
+    from_value(serde_json::json!({
+        "kid": "ipn:2.1",
+        "kty": "oct",
+        "alg": "dir",
+        "enc": "A256GCM",
+        "key_ops": ["encrypt", "decrypt"],
+        "k": rand_k(32)
+    }))
+    .unwrap()
 }
