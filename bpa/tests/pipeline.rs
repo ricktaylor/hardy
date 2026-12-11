@@ -3097,9 +3097,10 @@ async fn assert_short_final_is_reported(short: Bytes, chunk: Option<usize>) {
     assert_rejected_with_one_report(&mut stream).await;
 }
 
-// Dispatches `stream`, a complete transfer of an invalid bundle, and asserts
-// the transfer is accepted, the bundle never delivered, and exactly one
-// status report leaves: reception and deletion asserted, the deletion citing
+// Dispatches `stream`, a complete transfer of an invalid bundle from
+// ipn:0.2.1, and asserts the transfer is accepted, the bundle never
+// delivered, and exactly one status report leaves, for its report-to, the
+// source: reception and deletion asserted, the deletion citing
 // `BlockUnintelligible`.
 async fn assert_rejected_with_one_report(stream: &mut SegmentReceiver) {
     use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
@@ -3129,6 +3130,8 @@ async fn assert_rejected_with_one_report(stream: &mut SegmentReceiver) {
         parsed.bundle.primary.flags.is_admin_record,
         "only the status report may leave the node"
     );
+    let source: Eid = "ipn:0.2.1".parse().unwrap();
+    assert_eq!(parsed.bundle.primary.destination, source);
     let body = parsed
         .bundle
         .blocks
@@ -3138,7 +3141,7 @@ async fn assert_rejected_with_one_report(stream: &mut SegmentReceiver) {
         .expect("report payload in bundle");
     let AdministrativeRecord::BundleStatusReport(status) =
         hardy_cbor::decode::parse(body).expect("report payload is an admin record");
-    assert_eq!(status.bundle_id.source, "ipn:0.2.1".parse::<Eid>().unwrap());
+    assert_eq!(status.bundle_id.source, source);
     assert!(status.received.is_some(), "reception asserted");
     assert!(status.deleted.is_some(), "deletion asserted");
     assert_eq!(status.reason, ReasonCode::BlockUnintelligible);
@@ -3154,6 +3157,161 @@ async fn assert_rejected_with_one_report(stream: &mut SegmentReceiver) {
         app_rx.is_empty(),
         "the invalid bundle must not be delivered"
     );
+}
+
+// A clockless bundle without the Bundle Age block RFC 9171 §4.4.2 requires
+// fails its parse after its primary block, which a CRC protects, has parsed:
+// the drop is reported from that primary block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parse_failure_after_a_protected_primary_block_is_reported() {
+    let ageless = clockless_ageless_bundle(
+        "ipn:0.2.1".parse().unwrap(),
+        "ipn:0.1.42".parse().unwrap(),
+        Flags {
+            receipt_report_requested: true,
+            delete_report_requested: true,
+            ..Default::default()
+        },
+    );
+    let mut stream = SegmentReceiver::new(&ageless, ageless.len());
+    assert_rejected_with_one_report(&mut stream).await;
+}
+
+// A Bundle Age block whose data is not an unsigned integer makes the bundle
+// malformed (RFC 9171 §5.6 Step 3): its parse fails after its primary block,
+// which a CRC protects, and the drop is reported from that primary block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_malformed_per_hop_block_under_a_protected_primary_block_is_reported() {
+    let (_, data) = Builder::new("ipn:0.2.1".parse().unwrap(), "ipn:0.1.42".parse().unwrap())
+        .with_flags(Flags {
+            receipt_report_requested: true,
+            delete_report_requested: true,
+            ..Default::default()
+        })
+        .add_extension_block(Type::BundleAge)
+        .unwrap()
+        .build(emit(&String::from("five seconds")).0.into())
+        .with_payload(Cow::Borrowed(b"malformed".as_slice()))
+        .build(CreationTimestamp::now())
+        .expect("Failed to build bundle");
+    let bundle = Bytes::from(data);
+    let mut stream = SegmentReceiver::new(&bundle, bundle.len());
+    assert_rejected_with_one_report(&mut stream).await;
+}
+
+// Splices `block` in between the primary block of `data` and its first
+// extension block.
+fn insert_after_primary(data: &[u8], block: &[u8]) -> Bytes {
+    let (_, primary_len) = skip_value(&data[1..], 16).expect("skip primary");
+    let primary_end = 1 + primary_len;
+    Bytes::from([&data[..primary_end], block, &data[primary_end..]].concat())
+}
+
+// A report-requesting bundle from ipn:0.2.1 whose creation time and 60-second
+// lifetime put its expiry an hour before it arrives.
+fn expired_reporting_builder() -> (Builder<'static>, CreationTimestamp) {
+    let past = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let timestamp = CreationTimestamp::from_parts(Some(DtnTime::saturating_from(past)), 1);
+    let builder = Builder::new("ipn:0.2.1".parse().unwrap(), "ipn:0.1.42".parse().unwrap())
+        .with_flags(Flags {
+            receipt_report_requested: true,
+            delete_report_requested: true,
+            ..Default::default()
+        })
+        .with_lifetime(Duration::from_secs(60));
+    (builder, timestamp)
+}
+
+// Dispatches `stream`, a complete transfer of a bundle already expired on
+// arrival that its header pass refuses, and asserts the transfer is accepted
+// and no report is made: an expired arrival is treated as never having
+// arrived, whatever its header pass found. The node has no route for a
+// report, so one would stay in the bundle store, where it is saved before the
+// dispatch returns.
+async fn assert_dropped_unreported(stream: &mut SegmentReceiver) {
+    let bundles = Arc::new(BundleMemStorage::new(None, None));
+    let node_ids = NodeIds::try_from(
+        [NodeId::Ipn(IpnNodeId {
+            allocator_id: 0,
+            node_number: 1,
+        })]
+        .as_slice(),
+    )
+    .unwrap();
+    let bpa = Bpa::builder()
+        .node_ids(node_ids)
+        .status_reports(true)
+        .bundle_storage(bundles.clone())
+        .build()
+        .await
+        .unwrap();
+    bpa.start(false).await;
+    let (cla, _forwarded_rx) = PipelineCla::new();
+    bpa.register_cla(
+        "test".to_string(),
+        cla.clone(),
+        None,
+        cla::ClaInit::default(),
+    )
+    .await
+    .unwrap();
+
+    // The timeout only bounds a regression.
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        cla.sink.get().unwrap().dispatch(None, None, stream),
+    )
+    .await
+    .expect("a complete transfer must not hang the ingress task");
+    assert!(
+        matches!(result, Ok(cla::Acceptance::Accepted)),
+        "an invalid bundle in a complete transfer is accepted and dropped: {result:?}"
+    );
+    assert_eq!(
+        stored_bundles(&bundles).await,
+        0,
+        "an expired arrival must produce no report"
+    );
+    bpa.shutdown().await;
+}
+
+// A clocked bundle already expired on arrival goes unreported when a block
+// fails to parse after its primary block, which a CRC protects: here a Bundle
+// Age whose data is not an unsigned integer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_bundle_with_a_malformed_block_is_unreported() {
+    let (builder, timestamp) = expired_reporting_builder();
+    let (_, data) = builder
+        .add_extension_block(Type::BundleAge)
+        .unwrap()
+        .build(emit(&String::from("five seconds")).0.into())
+        .with_payload(Cow::Borrowed(b"expired".as_slice()))
+        .build(timestamp)
+        .expect("Failed to build bundle");
+    let bundle = Bytes::from(data);
+    let mut stream = SegmentReceiver::new(&bundle, bundle.len());
+    assert_dropped_unreported(&mut stream).await;
+}
+
+// A clocked bundle already expired on arrival goes unreported when the header
+// pass refuses it for an unrecognised block flagged to delete the bundle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_bundle_with_an_unsupported_block_is_unreported() {
+    let (builder, timestamp) = expired_reporting_builder();
+    let (_, data) = builder
+        .with_payload(Cow::Borrowed(b"expired".as_slice()))
+        .build(timestamp)
+        .expect("Failed to build bundle");
+    let unknown = emit_array(Some(5), |a| {
+        a.emit(&999u64); // unrecognised block type
+        a.emit(&2u64); // block number
+        a.emit(&0x04u64); // flags: delete_bundle_on_failure
+        a.emit(&0u64); // CRC type: none
+        a.emit(&hardy_cbor::encode::Bytes(&[0xDE, 0xAD]));
+    });
+    let bundle = insert_after_primary(&data, &unknown);
+    let mut stream = SegmentReceiver::new(&bundle, bundle.len());
+    assert_dropped_unreported(&mut stream).await;
 }
 
 // A payload CRC mismatch is reported however the bundle arrives: whole in one
@@ -4653,8 +4811,9 @@ fn unprotected_primary_bundle() -> Bytes {
 
 // The Builder gives a clockless bundle the Bundle Age block RFC 9171 §4.4.2
 // requires of it, so the block is cut out of the encoded bundle.
-fn clockless_ageless_bundle(source: Eid, destination: Eid) -> Bytes {
+fn clockless_ageless_bundle(source: Eid, destination: Eid, flags: Flags) -> Bytes {
     let (bundle, data) = Builder::new(source, destination)
+        .with_flags(flags)
         .with_payload(Cow::Borrowed(b"no clock".as_slice()))
         .build(CreationTimestamp::new_sequential())
         .expect("Failed to build bundle");
@@ -5444,7 +5603,7 @@ async fn raw_originate_applies_the_admission_gates() {
 
     // Clockless without a Bundle Age block: malformed (RFC 9171 §4.4.2),
     // so its parse refuses it.
-    let mut data = clockless_ageless_bundle(source_eid.clone(), dest);
+    let mut data = clockless_ageless_bundle(source_eid.clone(), dest, Flags::default());
     let result = svc.sink.get().unwrap().send(&mut data).await;
     assert!(matches!(
         result,

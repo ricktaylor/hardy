@@ -857,6 +857,13 @@ impl BundleParser {
         }
     }
 
+    /// The primary block, once its CRC and the RFC 9171 §4.2.3 flag rules
+    /// have passed: from the push that parses it on, whether or not a later
+    /// block parses.
+    pub fn primary(&self) -> Option<&PrimaryBlock> {
+        self.bundle.as_ref().map(|bundle| &bundle.primary)
+    }
+
     /// Drains the parser into the final bundle index plus the BIB and
     /// BCB `OperationSet`s decoded along the way. Returning the
     /// OperationSets lets the keyed BPSec filter skip a full CBOR
@@ -883,35 +890,50 @@ impl BundleParser {
     /// structural checks `finish` runs are header-only, so this is sound; the
     /// payload body — and its CRC — are the streaming caller's to validate.
     ///
+    /// # Errors
+    ///
+    /// Every failure comes back with the bundle's [`PrimaryBlock`], whose
+    /// CRC and flags have passed, as [`primary`](Self::primary) returns it.
+    ///
     /// # Panics
     ///
     /// Panics if called before [`push`](Self::push) has returned a terminal
     /// [`ParserProgress::Ready`] or [`ParserProgress::Partial`] result.
-    pub fn finish(mut self, data: Bytes) -> Result<Parsed, Error> {
+    // The error carries the primary block by value, for a caller that
+    // reports the bundle.
+    #[allow(clippy::result_large_err)]
+    pub fn finish(mut self, data: Bytes) -> Result<Parsed, (PrimaryBlock, Error)> {
         assert!(
             matches!(self.state, State::Done | State::Partial),
             "finish called before parser reached a terminal state"
         );
         let bibs = if !self.bcbs.is_empty() || !self.pending_bibs.is_empty() {
-            self.validate_bpsec_structure(&data)?
+            self.validate_bpsec_structure(&data)
         } else {
-            HashMap::new()
+            Ok(HashMap::new())
         };
         let bundle = self
             .bundle
             .expect("terminal state guarantees self.bundle is populated");
+        let bibs = match bibs {
+            Ok(bibs) => bibs,
+            Err(error) => return Err((bundle.primary, error)),
+        };
 
         // RFC 9171 §4.4.2: a bundle whose creation time is zero MUST carry
         // a Bundle Age block, readable here or not.
         if !bundle.primary.id.timestamp.is_clocked()
             && !self.unique_types.contains(&block::Type::BundleAge)
         {
-            return Err(Error::MissingBundleAge);
+            return Err((bundle.primary, Error::MissingBundleAge));
         }
 
         // Decoded once BCB coverage is known: a BCB-covered block holds
         // ciphertext, for its acceptor to decode.
-        let per_hop = PerHopFields::from_blocks(&bundle.blocks, &data)?;
+        let per_hop = match PerHopFields::from_blocks(&bundle.blocks, &data) {
+            Ok(per_hop) => per_hop,
+            Err(error) => return Err((bundle.primary, error)),
+        };
         let classification = classify(&bundle.blocks, &self.bcbs, &bibs);
         Ok(Parsed {
             data,
@@ -1653,7 +1675,7 @@ pub fn parse(data: Bytes) -> Result<Parsed, Error> {
         ParserProgress::Ready(data) => data,
     };
 
-    let parsed = parser.finish(data)?;
+    let parsed = parser.finish(data).map_err(|(_, error)| error)?;
 
     // For one-shot parse(), enforce that the bundle is complete. The payload
     // tail already consumed the outer 0xFF and checked for trailing data

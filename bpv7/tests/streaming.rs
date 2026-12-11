@@ -100,6 +100,8 @@ fn a_headers_only_finish_applies_the_per_hop_rules() {
     // No creation time, and a payload block holding a 50 000-byte string.
     let primary = hex!("9f88070000820282010282028202018202820201820018281a000f4240");
     let payload_header = hex!("850101000059c350");
+    // The error carries the primary block, as `finish` returns it.
+    #[allow(clippy::result_large_err)]
     let finish = |blocks: &[&[u8]]| {
         let full = [
             &primary[..],
@@ -113,19 +115,58 @@ fn a_headers_only_finish_applies_the_per_hop_rules() {
         parser.finish(consumed)
     };
 
-    assert!(matches!(finish(&[]), Err(Error::MissingBundleAge)));
+    let Err((primary, Error::MissingBundleAge)) = finish(&[]) else {
+        panic!("a bundle without a creation time needs a Bundle Age block");
+    };
     let parsed = finish(&[&make_block(7, 2, 0, &emit(&300u64).0)])
         .expect("a Bundle Age block satisfies §4.4.2");
     assert_eq!(parsed.per_hop.bundle_age, Some(300.into()));
-    let Err(Error::MalformedBlock {
-        block_number: 2,
-        block_type: Type::BundleAge,
-        source,
-    }) = finish(&[&make_block(7, 2, 0, &[0x61, 0x78])])
+    assert_eq!(primary, parsed.bundle.primary);
+    let Err((
+        _,
+        Error::MalformedBlock {
+            block_number: 2,
+            block_type: Type::BundleAge,
+            source,
+        },
+    )) = finish(&[&make_block(7, 2, 0, &[0x61, 0x78])])
     else {
         panic!("a Bundle Age that is not an unsigned integer must be rejected");
     };
     assert!(matches!(*source, Error::InvalidCBOR(_)));
+}
+
+// The parser holds the primary block from the push that parses it, and keeps
+// it when a later block fails to parse.
+#[test]
+fn a_later_block_failure_keeps_the_primary_block() {
+    // No creation time, and a Bundle Age block: block 2, age 300.
+    let primary = hex!("9f88070000820282010282028202018202820201820018281a000f4240");
+    let age = make_block(7, 2, 0, &emit(&300u64).0);
+    let expected = parse::parse(Bytes::from(
+        [&primary[..], &age, &hex!("850101000041ab"), &[0xff]].concat(),
+    ))
+    .expect("the bundle parses")
+    .bundle
+    .primary;
+
+    let mut parser = BundleParser::default();
+    assert!(matches!(
+        parser.push(Bytes::copy_from_slice(&primary[..10])),
+        Ok(ParserProgress::NeedMore(_))
+    ));
+    assert_eq!(parser.primary(), None);
+    // Block number 0 is the primary block's (RFC 9171 §4.3.1).
+    let block = make_block(7, 0, 0, &emit(&300u64).0);
+    let Err(Error::InvalidField {
+        field: "block",
+        source,
+    }) = parser.push(Bytes::from([&primary[10..], &block[..]].concat()))
+    else {
+        panic!("a block numbered 0 must be rejected");
+    };
+    assert!(matches!(*source, Error::InvalidBlockNumber(0, _)));
+    assert_eq!(parser.primary(), Some(&expected));
 }
 
 // Draining the rest of the bundle through the tail completes it and verifies

@@ -25,7 +25,7 @@ fn drive_streamed(
                 if fed < full.len() {
                     return Err(hardy_bpv7::Error::AdditionalData);
                 }
-                return parser.finish(whole);
+                return parser.finish(whole).map_err(|(_, error)| error);
             }
             ParserProgress::Partial { consumed, mut tail } => {
                 // Drain the payload tail; a push after the completing one
@@ -43,7 +43,7 @@ fn drive_streamed(
                     complete,
                     "tail finished Done but push never reported complete"
                 );
-                return parser.finish(consumed);
+                return parser.finish(consumed).map_err(|(_, error)| error);
             }
         }
     }
