@@ -75,6 +75,12 @@ pub enum Error {
     #[error("Invalid AES-GCM IV length {0}, must be 8-16 bytes (RFC 9173 Section 4.3.1)")]
     InvalidIvLength(usize),
 
+    /// A wrapped key parameter whose length no AES key wrap produces.
+    #[error(
+        "invalid wrapped key length {0}, must be a multiple of 8 bytes and at least 24 (RFC 3394 Section 2)"
+    )]
+    InvalidWrappedKeyLength(usize),
+
     /// The security context requires the security context parameter with this
     /// id, and it is absent.
     #[error("Missing security context parameter id {0}")]

@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, vec, vec::Vec};
 
 use aes_kw::{
-    AesKw, IV_LEN,
+    AesKw,
     aes::{Aes128, Aes192, Aes256},
     cipher::{
         BlockCipherDecrypt, BlockCipherEncrypt, BlockSizeUser, InvalidLength, KeyInit, KeySizeUser,
@@ -19,10 +19,6 @@ pub enum Error {
     /// The key-encryption key is not the length its cipher takes.
     #[error("invalid key-encryption key length")]
     InvalidKekLength(#[from] InvalidLength),
-    /// The wrapped key holds fewer than two 64-bit blocks of key data
-    /// (RFC 3394 §2).
-    #[error("invalid wrapped key length {0}, must be at least 24 bytes (RFC 3394 Section 2)")]
-    InvalidWrappedKeyLength(usize),
     /// The key to wrap is not a whole number of 64-bit blocks, or the
     /// wrapped key fails the RFC 3394 integrity check.
     #[error(transparent)]
@@ -134,16 +130,9 @@ where
     C: BlockCipherDecrypt + BlockSizeUser<BlockSize = U16>,
     AesKw<C>: KeyInit,
 {
-    // RFC 3394 §2 requires at least two 64-bit blocks of key data, which wrap
-    // to three; aes-kw accepts none, and unwraps the RFC 3394 IV alone to an
-    // empty key under every KEK.
-    const MIN_WRAPPED_KEY_LEN: usize = 3 * IV_LEN;
-    if wrapped_key.len() < MIN_WRAPPED_KEY_LEN {
-        return Err(Error::InvalidWrappedKeyLength(wrapped_key.len()));
-    }
     let kw = AesKw::<C>::new_from_slice(kek)?;
     let mut buf: Zeroizing<Box<[u8]>> =
-        Zeroizing::new(vec![0u8; wrapped_key.len() - IV_LEN].into_boxed_slice());
+        Zeroizing::new(vec![0u8; wrapped_key.len().saturating_sub(8)].into_boxed_slice());
     kw.unwrap_key(wrapped_key, &mut buf)?;
     Ok(buf)
 }

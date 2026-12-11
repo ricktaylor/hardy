@@ -9,10 +9,11 @@ use hardy_cbor::{
     encode::{Array, BytesHeader, Encoder, ToCbor, emit},
 };
 use hmac::{KeyInit, Mac};
+use sha2::digest::OutputSizeUser as _;
 use zeroize::Zeroizing;
 
 use super::{
-    ScopeFlags, canonical_primary,
+    ScopeFlags, canonical_primary, decode_wrapped_key,
     key_wrap::{HeldKey, KeyWrap},
     mac_tag::MacTag,
     rand_bytes,
@@ -40,6 +41,19 @@ pub enum ShaVariant {
     HMAC_384_384,
     HMAC_512_512,
     Unrecognised(u64),
+}
+
+impl ShaVariant {
+    // The HMAC key's length in bytes, the HMAC's output (RFC 9173 §3.5),
+    // `None` for an unrecognised variant.
+    fn key_size(self) -> Option<usize> {
+        match self {
+            Self::HMAC_256_256 => Some(sha2::Sha256::output_size()),
+            Self::HMAC_384_384 => Some(sha2::Sha384::output_size()),
+            Self::HMAC_512_512 => Some(sha2::Sha512::output_size()),
+            Self::Unrecognised(_) => None,
+        }
+    }
 }
 
 impl ToCbor for ShaVariant {
@@ -88,7 +102,7 @@ impl Parameters {
                 1 => {
                     result.variant = hardy_cbor::decode::parse(parse::bounded_slice(data, range)?)?
                 }
-                2 => result.key = Some(parse::decode_box(range, data)?),
+                2 => result.key = Some(decode_wrapped_key(range, data)?),
                 3 => result.flags = hardy_cbor::decode::parse(parse::bounded_slice(data, range)?)?,
                 _ => return Err(Error::InvalidContextParameter(id)),
             }
@@ -554,6 +568,12 @@ impl Operation {
                 let hmac_key = key_wrap
                     .unwrap_key(kek, wrapped_key)
                     .map_err(|_| Error::IntegrityCheckFailed)?;
+                // RFC 9173 §3.5: an HMAC key is as long as the HMAC's output.
+                // An unwrapped key's length comes from the wire, so a wrong one
+                // fails the check, not an unusable key.
+                if Some(hmac_key.len()) != self.parameters.variant.key_size() {
+                    return Err(Error::IntegrityCheckFailed);
+                }
                 MacInner::new(self.parameters.variant, &hmac_key)?
             }
         };
@@ -675,7 +695,112 @@ mod tests {
     use alloc::vec;
 
     use super::*;
-    use crate::bpsec::key::{KeyAlgorithm, KeySet, Type};
+    use crate::{
+        bpsec::key::{KeyAlgorithm, KeySet, Type},
+        builder::Builder,
+        creation_timestamp::CreationTimestamp,
+        reader::PlainReader,
+    };
+
+    // RFC 9173 §3.5: an HMAC key is as long as the HMAC's output, so a
+    // wrapped key that unwraps to a shorter or a longer key fails the check,
+    // even where the tag was computed with that key.
+    #[test]
+    fn an_unwrapped_hmac_key_of_another_length_fails_the_check() {
+        let (_, bundle) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+            .with_payload(b"hmac key length".as_slice().into())
+            .build(CreationTimestamp::now())
+            .unwrap();
+        let parsed = crate::parse::parse(bundle.into()).unwrap();
+        let reader = PlainReader {
+            blocks: &parsed.bundle.blocks,
+            source_data: &parsed.data,
+        };
+        let source = "ipn:2.1".parse().unwrap();
+        let args = || bib::OperationArgs {
+            source: &source,
+            target: 1,
+            security_block: 2,
+            blocks: &reader,
+        };
+        let kek = rand_bytes::<16>().unwrap();
+        let random = rand_bytes::<64>().unwrap();
+        let verdicts = [
+            (
+                ShaVariant::HMAC_256_256,
+                KeyAlgorithm::HS256_A128KW,
+                &random[..],
+            ),
+            (
+                ShaVariant::HMAC_512_512,
+                KeyAlgorithm::HS512_A128KW,
+                &random[..32],
+            ),
+            (
+                ShaVariant::HMAC_512_512,
+                KeyAlgorithm::HS512_A128KW,
+                &random[..],
+            ),
+        ]
+        .map(|(variant, key_algorithm, hmac_key)| {
+            let keying = Keying {
+                variant,
+                key: &kek,
+                hmac_key: Some(Zeroizing::from(Box::from(hmac_key))),
+                wrapped_key: Some(KeyWrap::Aes128.wrap_key(&kek, hmac_key).unwrap().into()),
+            };
+            let operation = Operation::sign(&keying, ScopeFlags::NONE, args()).unwrap();
+            let keys = KeySet::new(vec![Key {
+                key_type: Type::octet_sequence(kek.clone()),
+                key_algorithm: Some(key_algorithm),
+                operations: Some(
+                    [key::Operation::UnwrapKey, key::Operation::Verify]
+                        .into_iter()
+                        .collect(),
+                ),
+                ..Key::default()
+            }]);
+            operation.verify(&keys, &args())
+        });
+        assert!(
+            matches!(
+                verdicts,
+                [
+                    Err(Error::IntegrityCheckFailed),
+                    Err(Error::IntegrityCheckFailed),
+                    Ok(()),
+                ]
+            ),
+            "{verdicts:?}"
+        );
+    }
+
+    // A wrapped key parameter is n + 1 64-bit blocks for n of at least two
+    // (RFC 3394 §2), or the parameters are refused at parse.
+    #[test]
+    fn parameters_reject_a_wrapped_key_no_key_wrap_produces() {
+        let verdicts = [
+            rand_bytes::<16>().unwrap(),
+            rand_bytes::<28>().unwrap(),
+            rand_bytes::<24>().unwrap(),
+        ]
+        .map(|wrapped_key| {
+            let data = emit(&hardy_cbor::encode::Bytes(&wrapped_key)).0;
+            let params: HashMap<u64, Range<usize>> = [(2, 0..data.len())].into_iter().collect();
+            Parameters::from_cbor(params, &data).map(|parameters| parameters.key)
+        });
+        assert!(
+            matches!(
+                verdicts,
+                [
+                    Err(Error::InvalidWrappedKeyLength(16)),
+                    Err(Error::InvalidWrappedKeyLength(28)),
+                    Ok(Some(ref key)),
+                ] if key.len() == 24
+            ),
+            "{verdicts:?}"
+        );
+    }
 
     // A variant this node does not implement makes a direct-mode operation
     // one it cannot process, whether or not the key source holds a key for

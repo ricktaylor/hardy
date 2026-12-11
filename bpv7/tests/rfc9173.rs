@@ -1089,6 +1089,32 @@ fn with_wrapped_key(bundle_bytes: &[u8], wrapped_key: &[u8]) -> Vec<u8> {
     .concat()
 }
 
+// The wrapped key length a parse refused, from the RFC 9173 parameters error
+// it reports under the BIB's operation set.
+fn refused_wrapped_key_length(verdict: &Result<(), hardy_bpv7::Error>) -> Option<usize> {
+    let Err(hardy_bpv7::Error::MalformedBlock { source, .. }) = verdict else {
+        return None;
+    };
+    let hardy_bpv7::Error::InvalidField {
+        field: "BIB operation set",
+        source,
+    } = source.as_ref()
+    else {
+        return None;
+    };
+    let hardy_bpv7::Error::InvalidBPSec(bpsec::Error::InvalidField {
+        field: "RFC9173 HMAC-SHA2 parameters",
+        source,
+    }) = source.as_ref()
+    else {
+        return None;
+    };
+    match source.as_ref() {
+        bpsec::Error::InvalidWrappedKeyLength(len) => Some(*len),
+        _ => None,
+    }
+}
+
 // RFC 3394 §2: a wrapped key holds at least two 64-bit blocks of key data.
 // The wrapping of none is the RFC 3394 IV alone, which unwraps to an empty
 // HMAC key under every KEK, so a BIB forged with it needs no key at all. The
@@ -1142,21 +1168,12 @@ fn test_wrapped_key_shorter_than_two_blocks() {
 
         validate_with_keys(&with_wrapped_key(&signed_bytes, &wrapped_key), &keys).map(|_| ())
     });
-    assert!(
-        matches!(
-            verdicts,
-            [
-                Err(hardy_bpv7::Error::InvalidBPSec(
-                    bpsec::Error::IntegrityCheckFailed
-                )),
-                Err(hardy_bpv7::Error::InvalidBPSec(
-                    bpsec::Error::IntegrityCheckFailed
-                )),
-                Ok(()),
-            ]
-        ),
+    assert_eq!(
+        verdicts.each_ref().map(refused_wrapped_key_length),
+        [Some(8), Some(16), None],
         "{verdicts:?}"
     );
+    assert!(verdicts[2].is_ok(), "{verdicts:?}");
 }
 
 #[test]

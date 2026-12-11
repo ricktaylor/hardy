@@ -22,7 +22,7 @@ use hardy_cbor::{
 use zeroize::Zeroizing;
 
 use super::{
-    ScopeFlags, canonical_primary,
+    ScopeFlags, canonical_primary, decode_wrapped_key,
     iv::Iv,
     key_wrap::{HeldKey, KeyWrap},
     rand_array, rand_bytes,
@@ -113,7 +113,7 @@ impl Parameters {
                         data, range,
                     )?)?)
                 }
-                3 => key = Some(parse::decode_box(range, data)?),
+                3 => key = Some(decode_wrapped_key(range, data)?),
                 4 => {
                     flags = Some(hardy_cbor::decode::parse(parse::bounded_slice(
                         data, range,
@@ -782,6 +782,38 @@ mod tests {
                     Err(Error::UnsupportedOperation),
                     Err(Error::UnsupportedOperation)
                 ]
+            ),
+            "{verdicts:?}"
+        );
+    }
+
+    // A wrapped key parameter is n + 1 64-bit blocks for n of at least two
+    // (RFC 3394 §2), or the parameters are refused at parse.
+    #[test]
+    fn parameters_reject_a_wrapped_key_no_key_wrap_produces() {
+        let iv =
+            hardy_cbor::encode::emit(&hardy_cbor::encode::Bytes(&rand_bytes::<12>().unwrap())).0;
+        let verdicts = [
+            rand_bytes::<16>().unwrap(),
+            rand_bytes::<28>().unwrap(),
+            rand_bytes::<24>().unwrap(),
+        ]
+        .map(|wrapped_key| {
+            let mut data = iv.clone();
+            data.extend(hardy_cbor::encode::emit(&hardy_cbor::encode::Bytes(&wrapped_key)).0);
+            let params: HashMap<u64, Range<usize>> = [(1, 0..iv.len()), (3, iv.len()..data.len())]
+                .into_iter()
+                .collect();
+            Parameters::from_cbor(params, &data).map(|parameters| parameters.key)
+        });
+        assert!(
+            matches!(
+                verdicts,
+                [
+                    Err(Error::InvalidWrappedKeyLength(16)),
+                    Err(Error::InvalidWrappedKeyLength(28)),
+                    Ok(Some(ref key)),
+                ] if key.len() == 24
             ),
             "{verdicts:?}"
         );
