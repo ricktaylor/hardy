@@ -430,7 +430,7 @@ impl Options {
 
         // Tcpclv4::connect returns once the session is registered, so the
         // peer adjacency is in the RIB by the time this does.
-        cla.connect(&peer)
+        cla.connect(peer)
             .await
             .map_err(|e| anyhow!("Failed to connect to {peer}: {e}"))
     }

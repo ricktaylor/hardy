@@ -1,6 +1,6 @@
-use core::{fmt::Debug, time::Duration};
+use core::time::Duration;
 
-use futures::{Sink, SinkExt, StreamExt};
+use futures::{SinkExt, StreamExt};
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -12,19 +12,37 @@ use crate::{
         self, Message, MessageRejectMessage, MessageRejectionReasonCode, SessionTermMessage,
         SessionTermReasonCode,
     },
-    session,
+    error::ConnectError,
 };
 
+/// RFC 9174 sets no limit on the messages a peer may send out of turn, and
+/// each draws a `MSG_REJECT`, so a phase is bounded in replies as in time.
+pub const MAX_UNEXPECTED_MESSAGES: usize = 8;
+
+/// A bidirectional, framed stream of TCPCLv4 [`Message`]s.
+///
+/// Blanket-implemented, so one bound stands where the `Stream` and `Sink`
+/// pair would otherwise be spelled out at every signature.
+pub trait Transport:
+    StreamExt<Item = Result<Message, codec::Error>> + SinkExt<Message, Error = codec::Error> + Unpin
+{
+}
+
+impl<T> Transport for T where
+    T: StreamExt<Item = Result<Message, codec::Error>>
+        + SinkExt<Message, Error = codec::Error>
+        + Unpin
+{
+}
+
+/// Sends SESS_TERM, waits out the peer's reply, then closes `transport`.
 #[cfg_attr(feature = "instrument", instrument(skip(transport, cancel_token)))]
-pub async fn terminate<T>(
+pub async fn terminate<T: Transport>(
     mut transport: T,
     reason_code: SessionTermReasonCode,
     reply_timeout: Duration,
     cancel_token: &CancellationToken,
-) where
-    T: StreamExt<Item = Result<Message, codec::Error>> + SinkExt<Message> + Unpin,
-    <T as Sink<Message>>::Error: Debug,
-{
+) {
     let msg = SessionTermMessage {
         reason_code,
         ..Default::default()
@@ -44,7 +62,7 @@ pub async fn terminate<T>(
         })
         .is_ok()
     {
-        loop {
+        for _ in 0..MAX_UNEXPECTED_MESSAGES {
             match next_with_deadline(&mut transport, deadline, cancel_token).await {
                 Err(e) => {
                     debug!("Failed to read next message: {e:?}");
@@ -92,14 +110,11 @@ pub async fn terminate<T>(
 }
 
 #[cfg_attr(feature = "instrument", instrument(skip(transport, cancel_token)))]
-pub async fn next_with_deadline<T>(
+pub async fn next_with_deadline<T: Transport>(
     transport: &mut T,
     deadline: Instant,
     cancel_token: &CancellationToken,
-) -> Result<Message, session::Error>
-where
-    T: StreamExt<Item = Result<Message, codec::Error>> + Unpin,
-{
+) -> Result<Message, ConnectError> {
     tokio::select! {
         r = timeout_at(deadline, transport.next()) => match r {
             Ok(Some(Ok(m))) => {
@@ -108,10 +123,10 @@ where
             Ok(Some(Err(e))) => {
                 Err(e.into())
             }
-            Ok(None) => Err(session::Error::PeerHangup),
-            Err(_) => Err(session::Error::PeerTimeout)
+            Ok(None) => Err(ConnectError::PeerHangup),
+            Err(_) => Err(ConnectError::Timeout)
         },
-        _ = cancel_token.cancelled() => Err(session::Error::ShuttingDown)
+        _ = cancel_token.cancelled() => Err(ConnectError::ShuttingDown)
     }
 }
 

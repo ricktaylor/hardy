@@ -1,10 +1,10 @@
 use core::{
+    error,
     fmt::{self, Debug, Formatter},
     time::Duration,
 };
 use std::{net::SocketAddr, num::NonZeroU64, sync::Arc};
 
-use futures::{SinkExt, StreamExt};
 use hardy_bpa::cla::{ClaAddress, Sink};
 use hardy_bpv7::eid::NodeId;
 use tokio::{
@@ -23,13 +23,13 @@ use tracing::{debug, warn};
 use crate::{
     ContactTimeout, KeepaliveInterval,
     codec::{
-        Error, Message, MessageCodec, MessageRejectMessage, MessageRejectionReasonCode,
+        Message, MessageCodec, MessageRejectMessage, MessageRejectionReasonCode,
         SessionInitMessage, SessionTermReasonCode,
     },
     connection::{Connection, ConnectionRegistry, Origin},
     session::Session,
     tls::Tls,
-    transport::{next_with_deadline, terminate},
+    transport::{MAX_UNEXPECTED_MESSAGES, Transport, next_with_deadline, terminate},
     writer::create_writer,
 };
 
@@ -64,7 +64,7 @@ impl Debug for ConnectionContext {
 
 impl ConnectionContext {
     pub fn contact_timeout_duration(&self) -> Duration {
-        Duration::from_secs(u64::from(self.contact_timeout.get()))
+        self.contact_timeout.into()
     }
 
     // RFC 9174 Section 4.2: the accepting side can serve TLS only with an
@@ -85,15 +85,6 @@ impl ConnectionContext {
 
     pub fn first_node_id(&self) -> Option<NodeId> {
         self.node_ids.first().cloned()
-    }
-
-    /// `None` for an interval of 0, which disables keepalives.
-    pub fn keepalive_as_duration(interval_secs: u16) -> Option<Duration> {
-        if interval_secs != 0 {
-            Some(Duration::from_secs(interval_secs as u64))
-        } else {
-            None
-        }
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
@@ -202,34 +193,55 @@ impl ConnectionContext {
         deadline: Instant,
         mut transport: T,
     ) where
-        T: StreamExt<Item = Result<Message, Error>>
-            + SinkExt<Message, Error = Error>
-            + Unpin
-            + Send
-            + 'static,
+        T: Transport + Send + 'static,
     {
-        let peer_init = loop {
-            match next_with_deadline(&mut transport, deadline, &self.task_cancel_token).await {
-                Err(e) => {
-                    debug!(%local_addr, %remote_addr, "Failed to receive SESS_INIT message: {e:?}");
-                    return;
-                }
-                Ok(Message::SessionInit(init)) => break init,
-                Ok(msg) => {
-                    debug!(%local_addr, %remote_addr, "Unexpected message while waiting for SESS_INIT: {msg:?}");
-
-                    if let Err(e) = transport
-                        .send(Message::Reject(MessageRejectMessage {
-                            reason_code: MessageRejectionReasonCode::Unexpected,
-                            rejected_message: msg.message_type() as u8,
-                        }))
-                        .await
-                    {
-                        debug!(%local_addr, %remote_addr, "Failed to send message: {e:?}");
+        let peer_init = 'peer_init: {
+            for _ in 0..MAX_UNEXPECTED_MESSAGES {
+                match next_with_deadline(&mut transport, deadline, &self.task_cancel_token).await {
+                    Err(e) => {
+                        debug!(
+                            local.addr = %local_addr,
+                            peer.addr = %ClaAddress::Tcp(remote_addr),
+                            error = &e as &dyn error::Error,
+                            "SESS_INIT not received"
+                        );
                         return;
                     }
+                    Ok(Message::SessionInit(init)) => break 'peer_init init,
+                    Ok(msg) => {
+                        debug!(
+                            local.addr = %local_addr,
+                            peer.addr = %ClaAddress::Tcp(remote_addr),
+                            tcpcl.message = ?msg.message_type(),
+                            "unexpected message rejected while waiting for SESS_INIT"
+                        );
+
+                        if let Err(e) = transport
+                            .send(Message::Reject(MessageRejectMessage {
+                                reason_code: MessageRejectionReasonCode::Unexpected,
+                                rejected_message: msg.message_type() as u8,
+                            }))
+                            .await
+                        {
+                            debug!(
+                                local.addr = %local_addr,
+                                peer.addr = %ClaAddress::Tcp(remote_addr),
+                                error = &e as &dyn error::Error,
+                                "MSG_REJECT not sent"
+                            );
+                            return;
+                        }
+                    }
                 }
-            };
+            }
+            metrics::counter!("tcpclv4.contacts.refused", "reason" => "unexpected_messages")
+                .increment(1);
+            debug!(
+                local.addr = %local_addr,
+                peer.addr = %ClaAddress::Tcp(remote_addr),
+                "contact refused after too many unexpected messages"
+            );
+            return;
         };
 
         let node_id = {
@@ -264,8 +276,7 @@ impl ConnectionContext {
         // SESS_INIT values.
         let keepalive_interval = self
             .keepalive_interval
-            .negotiate(peer_init.keepalive_interval)
-            .get();
+            .negotiate(peer_init.keepalive_interval);
 
         for i in &peer_init.session_extensions {
             if i.item_flags.critical {
@@ -274,7 +285,7 @@ impl ConnectionContext {
                 return terminate(
                     transport,
                     SessionTermReasonCode::ContactFailure,
-                    Duration::from_secs(u64::from(keepalive_interval) * 2),
+                    keepalive_interval.duration().unwrap_or_default() * 2,
                     &self.task_cancel_token,
                 )
                 .await;
@@ -285,7 +296,7 @@ impl ConnectionContext {
         let peer_node = peer_init.node_id.clone();
         let peer_addr = Some(ClaAddress::Tcp(remote_addr));
         let cancel_token = self.session_cancel_token.clone();
-        let keepalive_duration = Self::keepalive_as_duration(keepalive_interval);
+        let keepalive_duration = keepalive_interval.duration();
 
         // Split so the writer task can send keepalives while `dispatch()`
         // blocks the loop.
@@ -513,6 +524,49 @@ pub mod tests {
         assert_eq!(term, [0x05, 0x00, 0x02]);
 
         client.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+        contact.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn passive_gives_up_after_a_run_of_unexpected_messages() {
+        let (mut client, server, peer_addr) = socket_pair().await;
+        let contact = spawn(test_context(None).new_contact(server, peer_addr));
+
+        client.write_all(b"dtn!\x04\x00").await.unwrap();
+        let mut reply = [0u8; 6];
+        client.read_exact(&mut reply).await.unwrap();
+
+        // KEEPALIVE is valid only once the session is established.
+        client
+            .write_all(&[0x04; MAX_UNEXPECTED_MESSAGES + 1])
+            .await
+            .unwrap();
+        let mut rejects = Vec::new();
+        client.read_to_end(&mut rejects).await.unwrap();
+        // MSG_REJECT, Message Unexpected, the rejected message type.
+        assert_eq!(rejects, [0x06, 0x03, 0x04].repeat(MAX_UNEXPECTED_MESSAGES));
+        contact.await.unwrap();
+    }
+
+    // RFC 9174 Section 6.1.
+    #[tokio::test]
+    async fn a_sess_term_gives_up_after_a_run_of_unexpected_messages() {
+        let (mut client, server, peer_addr) = socket_pair().await;
+        let contact = spawn(test_context(None).new_contact(server, peer_addr));
+
+        // A version mismatch draws the SESS_TERM this waits out.
+        client.write_all(b"dtn!\x05\x00").await.unwrap();
+        let mut reply = [0u8; 9];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, *b"dtn!\x04\x00\x05\x00\x02");
+
+        client
+            .write_all(&[0x04; MAX_UNEXPECTED_MESSAGES + 1])
+            .await
+            .unwrap();
+        let mut rejects = Vec::new();
+        client.read_to_end(&mut rejects).await.unwrap();
+        assert_eq!(rejects, [0x06, 0x03, 0x04].repeat(MAX_UNEXPECTED_MESSAGES));
         contact.await.unwrap();
     }
 
