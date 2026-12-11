@@ -5,6 +5,11 @@ use metrics::Unit;
 // use. Called once at CLA startup.
 pub fn init() {
     metrics::describe_counter!(
+        "tcpclv4.contacts.refused",
+        Unit::Count,
+        "Contacts refused before a session was established (by reason)"
+    );
+    metrics::describe_counter!(
         "tcpclv4.session.established",
         Unit::Count,
         "TCPCLv4 sessions established"

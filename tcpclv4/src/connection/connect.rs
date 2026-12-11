@@ -1,4 +1,5 @@
 use core::{
+    error,
     fmt::{self, Debug, Formatter},
     time::Duration,
 };
@@ -34,7 +35,7 @@ use crate::{
     },
     session::{Error, Ingest, Session},
     tls::Tls,
-    transport::{next_with_deadline, terminate},
+    transport::{MAX_UNEXPECTED_MESSAGES, next_with_deadline, terminate},
     writer::create_writer,
 };
 
@@ -256,28 +257,54 @@ impl Connector {
 
         debug!(%local_addr, %remote_addr, "Reading SESS_INIT");
 
-        let peer_init = loop {
-            let msg = next_with_deadline(&mut transport, deadline, &self.context.task_cancel_token)
-                .await
-                .inspect_err(
-                    |e| debug!(%local_addr, %remote_addr, "Failed to receive SESS_INIT message: {e:?}"),
-                )?;
-            match msg {
-                Message::SessionInit(init) => break init,
-                msg => {
-                    debug!(%local_addr, %remote_addr, "Unexpected message while waiting for SESS_INIT: {msg:?}");
-
-                    transport
-                        .send(Message::Reject(MessageRejectMessage {
-                            reason_code: MessageRejectionReasonCode::Unexpected,
-                            rejected_message: msg.message_type() as u8,
-                        }))
+        let peer_init = 'peer_init: {
+            for _ in 0..MAX_UNEXPECTED_MESSAGES {
+                let msg =
+                    next_with_deadline(&mut transport, deadline, &self.context.task_cancel_token)
                         .await
-                        .inspect_err(
-                            |e| debug!(%local_addr, %remote_addr, "Failed to send message: {e:?}"),
-                        )?;
+                        .inspect_err(|e| {
+                            debug!(
+                                local.addr = %local_addr,
+                                peer.addr = %ClaAddress::Tcp(*remote_addr),
+                                error = e as &dyn error::Error,
+                                "SESS_INIT not received"
+                            )
+                        })?;
+                match msg {
+                    Message::SessionInit(init) => break 'peer_init init,
+                    msg => {
+                        debug!(
+                            local.addr = %local_addr,
+                            peer.addr = %ClaAddress::Tcp(*remote_addr),
+                            tcpcl.message = ?msg.message_type(),
+                            "unexpected message rejected while waiting for SESS_INIT"
+                        );
+
+                        transport
+                            .send(Message::Reject(MessageRejectMessage {
+                                reason_code: MessageRejectionReasonCode::Unexpected,
+                                rejected_message: msg.message_type() as u8,
+                            }))
+                            .await
+                            .inspect_err(|e| {
+                                debug!(
+                                    local.addr = %local_addr,
+                                    peer.addr = %ClaAddress::Tcp(*remote_addr),
+                                    error = e as &dyn error::Error,
+                                    "MSG_REJECT not sent"
+                                )
+                            })?;
+                    }
                 }
-            };
+            }
+            metrics::counter!("tcpclv4.contacts.refused", "reason" => "unexpected_messages")
+                .increment(1);
+            debug!(
+                local.addr = %local_addr,
+                peer.addr = %ClaAddress::Tcp(*remote_addr),
+                "contact refused after too many unexpected messages"
+            );
+            return Err(Error::InvalidProtocol);
         };
 
         debug!(%local_addr, %remote_addr, "Received SESS_INIT {peer_init:?}");
@@ -464,5 +491,49 @@ mod tests {
             Err(Error::PeerTimeout)
         ));
         assert_eq!(server.await.unwrap(), Duration::from_secs(2));
+    }
+    #[tokio::test]
+    async fn active_gives_up_after_a_run_of_unexpected_messages() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0u8; 6];
+            stream.read_exact(&mut header).await.unwrap();
+            stream.write_all(b"dtn!\x04\x00").await.unwrap();
+
+            // KEEPALIVE is valid only once the session is established.
+            stream
+                .write_all(&[0x04; MAX_UNEXPECTED_MESSAGES + 1])
+                .await
+                .unwrap();
+
+            let mut transport = MessageCodec::new_framed(stream, 16384);
+            assert!(matches!(
+                transport.next().await,
+                Some(Ok(Message::SessionInit(_)))
+            ));
+            for _ in 0..MAX_UNEXPECTED_MESSAGES {
+                assert_eq!(
+                    transport.next().await.unwrap().unwrap(),
+                    Message::Reject(MessageRejectMessage {
+                        reason_code: MessageRejectionReasonCode::Unexpected,
+                        rejected_message: 0x04,
+                    })
+                );
+            }
+            assert!(transport.next().await.is_none());
+        });
+
+        let connector = Connector {
+            tasks: Arc::new(TaskPool::new()),
+            context: test_context(None),
+        };
+        assert!(matches!(
+            connector.connect(&addr).await,
+            Err(Error::InvalidProtocol)
+        ));
+        server.await.unwrap();
     }
 }

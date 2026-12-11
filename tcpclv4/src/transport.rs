@@ -15,6 +15,10 @@ use crate::{
     session,
 };
 
+/// RFC 9174 sets no limit on the messages a peer may send out of turn, and
+/// each draws a `MSG_REJECT`, so a phase is bounded in replies as in time.
+pub const MAX_UNEXPECTED_MESSAGES: usize = 8;
+
 #[cfg_attr(feature = "instrument", instrument(skip(transport, cancel_token)))]
 pub async fn terminate<T>(
     mut transport: T,
@@ -44,7 +48,7 @@ pub async fn terminate<T>(
         })
         .is_ok()
     {
-        loop {
+        for _ in 0..MAX_UNEXPECTED_MESSAGES {
             match next_with_deadline(&mut transport, deadline, cancel_token).await {
                 Err(e) => {
                     debug!("Failed to read next message: {e:?}");
