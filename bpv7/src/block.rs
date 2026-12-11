@@ -485,6 +485,39 @@ fn bib_is_none(bib: &BibCoverage) -> bool {
     matches!(bib, BibCoverage::None)
 }
 
+/// The bundle's one extension block of a type (RFC 9171 §4.4), as this node
+/// holds it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ExtensionBlock<T> {
+    /// The bundle carries no such block.
+    #[default]
+    Absent,
+    /// A BCB covers the block, so its data is ciphertext until the BCB's
+    /// acceptor decrypts it.
+    Encrypted {
+        /// The block number of the BCB that covers the block.
+        bcb: u64,
+    },
+    /// The block's data, decoded.
+    Decoded(T),
+}
+
+impl<T> ExtensionBlock<T> {
+    /// The value of a [`Decoded`](Self::Decoded) block.
+    pub fn decoded(&self) -> Option<&T> {
+        match self {
+            Self::Decoded(value) => Some(value),
+            Self::Absent | Self::Encrypted { .. } => None,
+        }
+    }
+
+    /// Whether the bundle carries no such block.
+    pub fn is_absent(&self) -> bool {
+        matches!(self, Self::Absent)
+    }
+}
+
 /// Represents a generic BPv7 extension block within a bundle.
 ///
 /// This struct holds the common metadata for all blocks, such as the type, flags,

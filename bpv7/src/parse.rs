@@ -18,8 +18,8 @@ use hardy_cbor::decode::{Error as CborError, Head, Marker, Untagged, parse_exact
 use smallvec::SmallVec;
 
 use crate::{
-    bundle_age::BundleAge, eid::Eid, error::CaptureFieldErr, hop_info::HopInfo,
-    primary_block::PrimaryBlock, reader::PlainReader,
+    block::ExtensionBlock, bundle_age::BundleAge, eid::Eid, error::CaptureFieldErr,
+    hop_info::HopInfo, primary_block::PrimaryBlock, reader::PlainReader,
 };
 
 struct BlockHeader {
@@ -220,7 +220,7 @@ pub struct Parsed {
     pub bcbs: HashMap<u64, bpsec::bcb::OperationSet>,
     /// Decoded BIB OperationSets, keyed by BIB block number.
     pub bibs: HashMap<u64, bpsec::bib::OperationSet>,
-    /// The decoded per-hop blocks no BCB covers.
+    /// The per-hop blocks, decoded where no BCB covers them.
     pub per_hop: PerHopFields,
     /// The blocks this node can't process, classified by their flags in
     /// [`BundleParser::finish`], and the deletion one of them may demand
@@ -315,43 +315,47 @@ fn classify(
     classification
 }
 
-/// The values of a bundle's RFC 9171 §4.4 per-hop blocks: each the block's
-/// decoded data, or `None` when the bundle carries no such block or a BCB
-/// covers it, its data then being ciphertext for the BCB's acceptor to
-/// decrypt and [`decode`](Self::decode).
+/// A bundle's RFC 9171 §4.4 per-hop blocks: the Previous Node, Bundle Age
+/// and Hop Count blocks.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PerHopFields {
     /// The Previous Node block's node ID (§4.4.1).
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
+        serde(default, skip_serializing_if = "ExtensionBlock::is_absent")
     )]
-    pub previous_node: Option<Eid>,
+    pub previous_node: ExtensionBlock<Eid>,
     /// The Bundle Age block's age (§4.4.2).
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
+        serde(default, skip_serializing_if = "ExtensionBlock::is_absent")
     )]
-    pub bundle_age: Option<BundleAge>,
+    pub bundle_age: ExtensionBlock<BundleAge>,
     /// The Hop Count block's limit and count (§4.4.3).
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
+        serde(default, skip_serializing_if = "ExtensionBlock::is_absent")
     )]
-    pub hop_count: Option<HopInfo>,
+    pub hop_count: ExtensionBlock<HopInfo>,
 }
 
 impl PerHopFields {
-    /// Decodes the per-hop blocks among `blocks` that no BCB covers, from the
-    /// bytes `data` their extents index into. Data that does not decode as
-    /// §4.4 defines it makes the bundle malformed (RFC 9171 §5.6 Step 3):
+    /// Reads the per-hop blocks among `blocks`: one a BCB covers is
+    /// [`Encrypted`](ExtensionBlock::Encrypted), and the others are decoded from
+    /// the bytes `data` their extents index into. Data that does not decode
+    /// as §4.4 defines it makes the bundle malformed (RFC 9171 §5.6 Step 3):
     /// [`Error::MalformedBlock`].
     pub fn from_blocks(blocks: &HashMap<u64, block::Block>, data: &[u8]) -> Result<Self, Error> {
         let mut fields = Self::default();
-        for (&block_number, block) in blocks.iter().filter(|(_, block)| block.bcb.is_none()) {
-            if let Some(body) = block.payload(data) {
-                fields.decode_block(block_number, block, body)?;
+        for (&block_number, block) in blocks {
+            match block.bcb {
+                Some(bcb) => fields.set_encrypted(block.block_type, bcb),
+                None => {
+                    if let Some(body) = block.payload(data) {
+                        fields.decode_block(block_number, block, body)?;
+                    }
+                }
             }
         }
         Ok(fields)
@@ -378,8 +382,18 @@ impl PerHopFields {
             })
     }
 
+    fn set_encrypted(&mut self, block_type: block::Type, bcb: u64) {
+        match block_type {
+            block::Type::PreviousNode => self.previous_node = ExtensionBlock::Encrypted { bcb },
+            block::Type::BundleAge => self.bundle_age = ExtensionBlock::Encrypted { bcb },
+            block::Type::HopCount => self.hop_count = ExtensionBlock::Encrypted { bcb },
+            _ => {}
+        }
+    }
+
     /// Decodes `data` as a `block_type` block's data into its field, as RFC
-    /// 9171 §4.4 defines it: a Previous Node, Bundle Age or Hop Count block.
+    /// 9171 §4.4 defines it: a Previous Node, Bundle Age or Hop Count block,
+    /// which becomes [`Decoded`](ExtensionBlock::Decoded).
     /// A Previous Node's endpoint must be a node ID (§4.4.1), the EID of a
     /// singleton endpoint (§4.2.5.2): an ipn EID (§4.2.5.1.2) or a dtn EID
     /// whose demux does not begin with `~` (§4.2.5.1.1), but not the null
@@ -399,10 +413,10 @@ impl PerHopFields {
                         return Err(Error::InvalidPreviousNodeId(previous_node));
                     }
                 }
-                self.previous_node = Some(previous_node);
+                self.previous_node = ExtensionBlock::Decoded(previous_node);
             }
-            block::Type::BundleAge => self.bundle_age = Some(parse_exact(data)?),
-            block::Type::HopCount => self.hop_count = Some(parse_exact(data)?),
+            block::Type::BundleAge => self.bundle_age = ExtensionBlock::Decoded(parse_exact(data)?),
+            block::Type::HopCount => self.hop_count = ExtensionBlock::Decoded(parse_exact(data)?),
             _ => {}
         }
         Ok(())
@@ -868,8 +882,8 @@ impl BundleParser {
     /// BCB `OperationSet`s decoded along the way. Returning the
     /// OperationSets lets the keyed BPSec filter skip a full CBOR
     /// re-decode of every BIB/BCB body (see `bpv7/docs/TODO.md` M1).
-    /// Bundles with no BPSec return empty maps. The per-hop blocks no BCB
-    /// covers are decoded into [`Parsed::per_hop`], and one whose data does
+    /// Bundles with no BPSec return empty maps. The per-hop blocks are read
+    /// into [`Parsed::per_hop`], decoded where no BCB covers them, and one whose data does
     /// not decode as RFC 9171 §4.4 defines it makes the bundle malformed
     /// (§5.6 Step 3), as does a zero creation time without a Bundle Age
     /// block ([`Error::MissingBundleAge`], §4.4.2). The blocks this node
@@ -922,7 +936,7 @@ impl BundleParser {
 
         // RFC 9171 §4.4.2: a bundle whose creation time is zero MUST carry
         // a Bundle Age block, readable here or not.
-        if !bundle.primary.id.timestamp.is_clocked()
+        if bundle.primary.requires_bundle_age()
             && !self.unique_types.contains(&block::Type::BundleAge)
         {
             return Err((bundle.primary, Error::MissingBundleAge));

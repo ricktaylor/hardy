@@ -14,7 +14,7 @@ The pipeline turns untrusted wire bytes into a validated bundle while keeping th
 
 A bundle moves through four stages, lowest to highest. The lower three are pure bpv7 mechanism; policy sits above them in the consumer, primarily the BPA's keyed parse pipelines (`bpa/src/bundle/parse.rs`).
 
-1. **Structural parse** (`parse::parse`) — keyless. Decodes the CBOR into a `Bundle` (primary block plus a map of canonical blocks), the BPSec OperationSets, and the values of the Previous Node, Bundle Age and Hop Count blocks no BCB covers (`Parsed::per_hop`), rejecting one whose data does not decode (RFC 9171 §5.6 Step 3), and a bundle without a creation time that carries no Bundle Age block (§4.4.2). Having no keys, it cannot read the target list of a BCB-encrypted BIB, so it conservatively marks every block such a BIB *might* cover as "maybe covered": the BCB-covered blocks but a Previous Node or Bundle Age block (see *Eager "maybe" coverage*).
+1. **Structural parse** (`parse::parse`) — keyless. Decodes the CBOR into a `Bundle` (primary block plus a map of canonical blocks), the BPSec OperationSets, and the Previous Node, Bundle Age and Hop Count blocks (`Parsed::per_hop`): the value of each one no BCB covers, and the BCB that covers each of the others, rejecting one whose data does not decode (RFC 9171 §5.6 Step 3), and a bundle without a creation time that carries no Bundle Age block (§4.4.2). Having no keys, it cannot read the target list of a BCB-encrypted BIB, so it conservatively marks every block such a BIB *might* cover as "maybe covered": the BCB-covered blocks but a Previous Node or Bundle Age block (see *Eager "maybe" coverage*).
 2. **Keyless classification** (`Parsed::classification`, in `finish`) — §A: the blocks this node cannot process, `Type::Unrecognised` blocks (A1), BCBs (A2) and plaintext BIBs (A3) with an unsupported security operation, classified by their flags, with the deletion one of them may demand.
 3. **Keyed validation** (`checks`) — the §B–§C steps: the keyed decrypt/verify steps (§B, §C8, §C7), composed by `checks::verify`.
 4. **Rewrite application** (`rewrite::apply_rewrites`) — §E: applies block removals and canonical re-emits through the BPSec-aware editor cascade, returning the new wire bytes.
@@ -49,7 +49,7 @@ Verification (§C7) reads plaintext recovered earlier: encrypted BIB bodies from
 
 ### Extension-field decode (§D)
 
-A Previous Node, Bundle Age or Hop Count block's data is wire truth as far as RFC 9171 §4.4 defines it, so the parse decodes the plaintext ones into `Parsed::per_hop` beside the `Bundle`, and rejects data that does not decode. What the values mean, the hop limit, the expiry, the previous node to reflect to, is the consumer's; so is decoding a block §C8 decrypted, since the parse holds only ciphertext for it. `PerHopFields::decode`, the parse's decoder, decodes the plaintext.
+A Previous Node, Bundle Age or Hop Count block's data is wire truth as far as RFC 9171 §4.4 defines it, so the parse decodes the plaintext ones into `Parsed::per_hop` beside the `Bundle`, and rejects data that does not decode. For an encrypted one it records the BCB that covers it (`ExtensionBlock::Encrypted`). What the values mean, the hop limit, the expiry, the previous node to reflect to, is the consumer's; so is decoding a block §C8 decrypted, since the parse holds only ciphertext for it. `PerHopFields::decode`, the parse's decoder, decodes the plaintext.
 
 ### The keyless / keyed seam
 
