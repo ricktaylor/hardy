@@ -37,9 +37,9 @@ All 9 current Low-Level Requirements 3.1.1 to 3.1.10 derived from REQ-3 are **ve
 
 Each test exercises bidirectional bundle transfer: contact header exchange, SESS_INIT negotiation, XFER_SEGMENT/XFER_ACK data transfer, and session teardown. See [`PLAN-INTEROP-01`](../../tests/interop/docs/test_plan.md) for details.
 
-### Unit Tests (124 tests)
+### Unit Tests (125 tests)
 
-The crate has 124 unit tests in `src/` and 15 integration tests in `tests/config.rs`. The table maps the tests for the planned UT-TCP scenarios. The rest cover session pooling, the connection registry and its adjacencies, the writer task, the receive-side transfer state machine and the ingest task, TLS material, the builder, and the entity's dial path, none of which the plan lists as a scenario.
+The crate has 125 unit tests in `src/` and 15 integration tests in `tests/config.rs`. The table maps the tests for the planned UT-TCP scenarios. The rest cover session pooling, the connection registry and its adjacencies, the writer task, the receive-side transfer state machine and the ingest task, TLS material, the builder, and the entity's dial path, none of which the plan lists as a scenario.
 
 | Test ID | File | Tests | Scope |
 | :--- | :--- | :--- | :--- |
@@ -57,6 +57,7 @@ The crate has 124 unit tests in `src/` and 15 integration tests in `tests/config
 | UT-TCP-12 | `tcpclv4.rs` | 1 | `transmit` never dials an address only accepted sessions reached |
 | UT-TCP-13 | `connection/context.rs`, `connection/connect.rs` | 2 | A peer announcing a Segment MRU or Transfer MRU of 0 is terminated with Contact Failure, on the passive and the active side |
 | UT-TCP-14 | `connection/mod.rs`, `tcpclv4.rs` | 7 | `forward` refuses a bundle longer than the peer's Transfer MRU over a dialled and an accepted session; a session's `ConnectionTx` refuses it, idle, busy, or dialled by the transfer itself, and the session stays up; a bundle of exactly the limit delivered; the pool's limit the smallest of the sessions it holds |
+| UT-TCP-15 | `session.rs` | 1 | A peer's XFER_REFUSE, with each reason code but Completed and Retransmit, fails the transfer and leaves the session up |
 
 ### Fuzz Tests
 
@@ -65,7 +66,7 @@ The crate has 124 unit tests in `src/` and 15 integration tests in `tests/config
 | Passive (listener) | `fuzz_targets/passive.rs` | Implemented |
 | Active (connector) | `fuzz_targets/active.rs` | Implemented |
 
-**Totals:** 4 interop test suites, 124 unit tests, 15 integration tests, 2 fuzz targets.
+**Totals:** 4 interop test suites, 125 unit tests, 15 integration tests, 2 fuzz targets.
 
 ## 3. Coverage vs Plan
 
@@ -88,7 +89,7 @@ TCP-01 to TCP-10 are covered by interop testing (9) or fuzz testing (1), and TCP
 | TCP-12 | Dial Attempts | 3.1.1 | Unit (`tcpclv4::connect_gives_up_after_five_attempts`) |
 | TCP-13 | IPv6 Listening | 3.1.1 | Unit (`tcpclv4::a_session_runs_over_ipv6_loopback`), skipped where the host has no IPv6 loopback |
 
-### 3.2 Section 5 — Unit Tests (UT-TCP-01 to UT-TCP-14)
+### 3.2 Section 5 — Unit Tests (UT-TCP-01 to UT-TCP-15)
 
 | Test ID | Scenario | Source | Status |
 | :--- | :--- | :--- | :--- |
@@ -106,6 +107,7 @@ TCP-01 to TCP-10 are covered by interop testing (9) or fuzz testing (1), and TCP
 | UT-TCP-12 | No Dial to an Accepted Pool's Address | `src/tcpclv4.rs` | **Complete** (`tcpclv4::transmit_never_dials_an_address_only_accepted_sessions_reached`) |
 | UT-TCP-13 | Zero MRU Refused | `src/connection/context.rs`, `src/connection/connect.rs` | **Complete** (`context.rs::passive_terminates_a_peer_announcing_a_zero_mru`, `connect.rs::active_terminates_a_peer_announcing_a_zero_mru`) |
 | UT-TCP-14 | Peer Transfer MRU | `src/connection/mod.rs`, `src/tcpclv4.rs` | **Complete** (`connection::pool_transfer_mtu_is_the_smallest_of_its_sessions`, `tcpclv4::forward_refuses_a_bundle_over_the_peers_transfer_mru`, `tcpclv4::forward_refuses_a_bundle_over_the_transfer_mru_of_a_peer_that_dialled`, `connection::connection_tx_refuses_a_bundle_over_its_transfer_mtu`, `connection::forward_fails_a_bundle_over_the_sessions_transfer_mtu`, `connection::queued_bundle_over_the_sessions_transfer_mtu_fails`, `tcpclv4::transmit_fails_a_bundle_over_the_transfer_mru_of_the_session_it_dialled`) |
+| UT-TCP-15 | Peer Refusal | `src/session.rs` | **Complete** (`session::forward_to_peer_fails_a_refused_transfer_and_stays_up`) |
 
 The `config::Config` conversion and schema are covered by `tests/config.rs` (15 tests): each field that can fail reaches the builder (listener bind, trust anchor, CA directory, identity, client auth, required TLS without an identity, the transfer MRU as the declared receive limit); the builder mapping touches no file until `build()`; and, under the `serde` feature, the schema rules the library owns — kebab-case keys parsing into the exact value, a serialized config parsing back to itself, `keepalive-interval: null` refused, a lone identity half refused, out-of-range scalars refused, and unknown keys refused at every level.
 
@@ -179,4 +181,4 @@ Both targets achieve similar coverage (~48%) as they now exercise the full sessi
 
 ## 7. Conclusion
 
-The TCPCLv4 crate has 124 unit tests, 15 integration tests, 4 interop test suites, and 2 fuzz targets. The component scenarios TCP-01..10 are covered: 9 by interop testing against 4 independent implementations, and TCP-08 (protocol error handling) by adversarial fuzz testing; TCP-12 and TCP-13 are covered by unit tests. All 14 unit test scenarios are implemented. All 10 LLRs (3.1.1 through 3.1.10) are verified as Pass. The only remaining gap is the scaling tests (Full Activity scope).
+The TCPCLv4 crate has 125 unit tests, 15 integration tests, 4 interop test suites, and 2 fuzz targets. The component scenarios TCP-01..10 are covered: 9 by interop testing against 4 independent implementations, and TCP-08 (protocol error handling) by adversarial fuzz testing; TCP-12 and TCP-13 are covered by unit tests. All 15 unit test scenarios are implemented. All 10 LLRs (3.1.1 through 3.1.10) are verified as Pass. The only remaining gap is the scaling tests (Full Activity scope).

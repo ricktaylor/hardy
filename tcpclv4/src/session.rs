@@ -680,13 +680,12 @@ where
                 Some(TransferRefuseReasonCode::Retransmit) => {
                     continue;
                 }
-                Some(TransferRefuseReasonCode::NoResources) => {
-                    return Err(Error::LocalShutdown(
-                        SessionTermReasonCode::ResourceExhaustion,
-                    ));
-                }
-                _ => {
-                    return Err(Error::LocalShutdown(SessionTermReasonCode::Unknown));
+                // RFC 9174 Section 5.2.4: the refusal is passed up to the BPA
+                // as the transfer's outcome. A peer that is ending the session
+                // sends its own SESS_TERM.
+                Some(_) => {
+                    _ = result.send(TransferOutcome::Failed);
+                    return Ok(());
                 }
             }
         }
@@ -1095,6 +1094,40 @@ pub mod tests {
             "the later transfer's expectation must survive"
         );
         assert_eq!(session.acks[0].transfer_id, 8);
+    }
+
+    // RFC 9174 Section 5.2.4: an `Ok` keeps the session loop running.
+    #[tokio::test]
+    async fn forward_to_peer_fails_a_refused_transfer_and_stays_up() {
+        for reason_code in [
+            TransferRefuseReasonCode::Unknown,
+            TransferRefuseReasonCode::NoResources,
+            TransferRefuseReasonCode::NotAcceptable,
+            TransferRefuseReasonCode::ExtensionFailure,
+            TransferRefuseReasonCode::SessionTerminating,
+            TransferRefuseReasonCode::Unassigned(0x07),
+            TransferRefuseReasonCode::Private(0xF0),
+        ] {
+            let (writer_tx, _written) = stub_writer();
+            let reader = stream::iter([Ok(Message::TransferRefuse(TransferRefuseMessage {
+                transfer_id: 0,
+                reason_code,
+            }))])
+            .chain(stream::pending());
+            let (mut session, _ingest_rx) = test_session(reader, writer_tx, 1024, 1 << 20);
+            let (result, outcome) = oneshot::channel();
+
+            let r = session
+                .forward_to_peer(Bytes::from_static(b"bundle"), result)
+                .await;
+
+            assert!(matches!(r, Ok(())), "{reason_code:?}: {r:?}");
+            assert_eq!(
+                outcome.await,
+                Ok(TransferOutcome::Failed),
+                "{reason_code:?}"
+            );
+        }
     }
 
     fn ack(transfer_id: u64, start: bool, end: bool, len: u64) -> TransferAckMessage {
