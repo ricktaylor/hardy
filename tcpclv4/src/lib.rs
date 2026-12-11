@@ -30,8 +30,10 @@
 //!   [`KeepaliveInterval`]), so invalid values are rejected at
 //!   deserialization.
 
+use core::time::Duration;
+
 #[cfg(feature = "serde")]
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 mod codec;
 mod connection;
@@ -50,13 +52,26 @@ pub use self::error::Error;
 pub use self::tcpclv4::Tcpclv4;
 
 /// Seconds to wait for a peer's contact header, bounded so that a value
-/// outside RFC 9174 Section 4.2's recommendation (at most 60 seconds, and
+/// outside RFC 9174 Section 4.1's recommendation (at most 60 seconds, and
 /// never the instant timeout of zero) is unrepresentable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(Serialize, Deserialize),
+    serde(try_from = "u16", into = "u16")
+)]
 pub struct ContactTimeout(u16);
 
+/// The error of [`ContactTimeout::try_from`].
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContactTimeoutError {
+    /// The value is zero or above [`ContactTimeout::MAX`].
+    #[error("a contact timeout must be between 1 and 60 seconds (RFC 9174 Section 4.1)")]
+    OutOfRange,
+}
+
 impl ContactTimeout {
-    /// The RFC 9174 Section 4.2 recommended maximum: 60 seconds.
+    /// The RFC 9174 Section 4.1 recommended maximum: 60 seconds.
     pub const MAX: ContactTimeout = ContactTimeout(60);
 
     /// Creates a contact timeout; `None` when `seconds` is zero or above
@@ -75,30 +90,23 @@ impl ContactTimeout {
     }
 }
 
-#[cfg(feature = "serde")]
-impl Serialize for ContactTimeout {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        self.get().serialize(serializer)
+impl TryFrom<u16> for ContactTimeout {
+    type Error = ContactTimeoutError;
+
+    fn try_from(seconds: u16) -> Result<Self, Self::Error> {
+        Self::new(seconds).ok_or(ContactTimeoutError::OutOfRange)
     }
 }
 
-#[cfg(feature = "serde")]
-impl<'de> Deserialize<'de> for ContactTimeout {
-    /// Deserializes from whole seconds, rejecting values the type cannot
-    /// carry, so an invalid timeout fails at parse.
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let seconds = u16::deserialize(deserializer)?;
-        ContactTimeout::new(seconds).ok_or_else(|| {
-            serde::de::Error::custom(
-                "a contact timeout must be between 1 and 60 seconds (RFC 9174 Section 4.2)",
-            )
-        })
+impl From<ContactTimeout> for u16 {
+    fn from(timeout: ContactTimeout) -> Self {
+        timeout.0
+    }
+}
+
+impl From<ContactTimeout> for Duration {
+    fn from(timeout: ContactTimeout) -> Self {
+        Duration::from_secs(u64::from(timeout.0))
     }
 }
 
@@ -108,6 +116,7 @@ impl<'de> Deserialize<'de> for ContactTimeout {
 /// Section 4.7 encodes "KEEPALIVEs are disabled" as a zero interval on
 /// the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize), serde(transparent))]
 pub struct KeepaliveInterval(u16);
 
 impl KeepaliveInterval {
@@ -129,6 +138,15 @@ impl KeepaliveInterval {
         self.0 == 0
     }
 
+    /// The interval as a duration; `None` when keepalives are disabled.
+    pub const fn duration(self) -> Option<Duration> {
+        if self.0 == 0 {
+            None
+        } else {
+            Some(Duration::from_secs(self.0 as u64))
+        }
+    }
+
     /// Negotiates the session keepalive against the peer's SESS_INIT
     /// proposal: the minimum of the two (RFC 9174 Section 4.7), where
     /// disabled (zero, on either side) wins.
@@ -137,24 +155,34 @@ impl KeepaliveInterval {
     }
 }
 
-#[cfg(feature = "serde")]
-impl Serialize for KeepaliveInterval {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        self.get().serialize(serializer)
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[cfg(feature = "serde")]
-impl<'de> Deserialize<'de> for KeepaliveInterval {
-    /// Deserializes from whole seconds; every value is valid, with `0` as
-    /// the wire's disabled encoding.
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        Ok(KeepaliveInterval::new(u16::deserialize(deserializer)?))
+    // RFC 9174 Section 4.1: 60 seconds is the recommended maximum, so it is
+    // in; zero and 61 are out.
+    #[test]
+    fn contact_timeout_bounds() {
+        assert_eq!(ContactTimeout::new(60), Some(ContactTimeout::MAX));
+        assert_eq!(ContactTimeout::new(61), None);
+        assert_eq!(ContactTimeout::new(0), None);
+        assert_eq!(
+            ContactTimeout::try_from(0),
+            Err(ContactTimeoutError::OutOfRange)
+        );
+        assert_eq!(ContactTimeout::try_from(1).map(u16::from), Ok(1));
+        assert_eq!(u16::from(ContactTimeout::MAX), 60);
+        assert_eq!(Duration::from(ContactTimeout::MAX), Duration::from_secs(60));
+    }
+
+    // Zero is the wire's own "disabled" encoding (RFC 9174 Section 4.7),
+    // not an instant keepalive.
+    #[test]
+    fn keepalive_interval_zero_is_disabled() {
+        assert_eq!(KeepaliveInterval::DISABLED.duration(), None);
+        assert_eq!(
+            KeepaliveInterval::new(30).duration(),
+            Some(Duration::from_secs(30))
+        );
     }
 }
