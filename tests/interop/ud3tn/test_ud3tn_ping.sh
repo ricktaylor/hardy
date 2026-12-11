@@ -414,13 +414,16 @@ else
 
     sleep 2
 
-    # Run ping from ud3tn container using aap2_ping
+    # Run ping from ud3tn container using aap2_ping. The agent ID is a Private
+    # Use service number (RFC 9758 §9.3): Hardy's echo service gives no
+    # response to a source on 128, the first number of the range the echo
+    # service number will come from (draft-ietf-dtn-echo-service-00 §3.3.1).
     log_step "ud3tn pinging Hardy echo service at ipn:$HARDY_NODE_NUM.7..."
     PING_TIMEOUT=$((PING_COUNT * 2 + 10))
     PING_OUTPUT=$(timeout "${PING_TIMEOUT}s" docker exec "$UD3TN_CONTAINER" \
         python3 -m ud3tn_utils.aap2.bin.aap2_ping \
         --tcp 127.0.0.1 "$UD3TN_AAP2_PORT" \
-        --agentid 128 \
+        --agentid 12345 \
         --count "$PING_COUNT" \
         "ipn:$HARDY_NODE_NUM.7" \
         2>&1) || true
