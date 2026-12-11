@@ -135,17 +135,8 @@ impl Tcpclv4Builder {
 
     /// Keepalive interval proposed during session negotiation (RFC 9174 Section 5.1.1).
     ///
-    /// The negotiated value is the minimum of both peers' proposals. RFC 9174 recommends 30 to 600 seconds on shared networks, and values outside that range are accepted with a warning; zero ([`KeepaliveInterval::DISABLED`]) disables keepalives. Default: 60 seconds.
+    /// The negotiated value is the minimum of both peers' proposals. RFC 9174 recommends 30 to 600 seconds on shared networks, and [`build()`](Self::build) warns for a value outside that range; zero ([`KeepaliveInterval::DISABLED`]) disables keepalives. Default: 60 seconds.
     pub fn keepalive_interval(mut self, interval: KeepaliveInterval) -> Self {
-        if interval.is_disabled() {
-            debug!("Session keepalive disabled");
-        } else if interval.get() < 30 {
-            warn!(
-                "RFC9174 Section 5.1.1 specifies keepalive SHOULD be a minimum of 30 seconds for shared networks"
-            );
-        } else if interval.get() > 600 {
-            warn!("RFC9174 specifies keepalive SHOULD be a maximum of 600 seconds");
-        }
         self.keepalive_interval = interval;
         self
     }
@@ -170,6 +161,16 @@ impl Tcpclv4Builder {
     /// Returns an [`enum@Error`] when the TLS material fails to load, when a listener socket cannot be bound, or when listeners are combined with an identity-less required-TLS policy; a dial-only plaintext build cannot fail.
     pub fn build(self) -> Result<Tcpclv4> {
         otel_metrics::init();
+
+        if self.keepalive_interval.is_disabled() {
+            debug!("Session keepalive disabled");
+        } else if self.keepalive_interval.get() < 30 {
+            warn!(
+                "RFC9174 Section 5.1.1 specifies keepalive SHOULD be a minimum of 30 seconds for shared networks"
+            );
+        } else if self.keepalive_interval.get() > 600 {
+            warn!("RFC9174 specifies keepalive SHOULD be a maximum of 600 seconds");
+        }
 
         let tls = self.tls.map(TlsBuilder::build).transpose()?.map(Arc::new);
         if tls.is_none() {
