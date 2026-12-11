@@ -27,24 +27,28 @@
 //! Used by `dispatcher::ingress`; on a keyed failure returns the recoverable
 //! bundle so the caller can emit a status report.
 
-// The doors parse through `bundle::parse`; nothing calls this pass yet.
-#![allow(dead_code)]
-
-use core::{fmt, mem::take};
-use trace_err::*;
+use core::{
+    fmt::{self, Display, Formatter},
+    mem::take,
+};
 
 use bytes::{Bytes, BytesMut};
 use hardy_bpv7::{
-    Bundle as Bpv7Bundle, block,
+    Bundle as Bpv7Bundle,
+    block::{self, BibCoverage, Block},
     bpsec::{
-        self, Role, Roles, SecurityService, SecurityServices,
-        checks::{self, Checked},
+        self, Role, Roles, SecurityService, SecurityServices, bcb,
+        bib::{self, Verifier},
+        checks::{Checked, Facts},
+        key::{KeySet, KeySource},
     },
     eid::Eid,
-    parse::{self, PerHopFields},
+    parse::{BundleParser, Parsed, ParserProgress, PayloadTail, PerHopFields},
     status_report::ReasonCode,
 };
+use hardy_cbor::decode;
 use time::OffsetDateTime;
+use trace_err::*;
 use tracing::debug;
 
 use self::{
@@ -59,13 +63,9 @@ pub(crate) mod fate;
 pub(crate) mod payload;
 pub(crate) mod report;
 
-// ---------------------------------------------------------------------------
-// Shared helpers
-// ---------------------------------------------------------------------------
-
-// Whether `target` is a block of `block_type`: compared by encoding, so an
-// alias of the type counts.
-fn has_type(blocks: &HashMap<u64, block::Block>, target: u64, block_type: block::Type) -> bool {
+/// Returns whether `target` is a block of `block_type`: compared by encoding,
+/// so an alias of the type counts.
+fn has_type(blocks: &HashMap<u64, Block>, target: u64, block_type: block::Type) -> bool {
     blocks
         .get(&target)
         .is_some_and(|b| b.block_type == block_type)
@@ -90,7 +90,7 @@ pub fn extract_from_built(
 /// establish (the §A classification's `report_on_failure` flags), and the
 /// deletion reason `error` maps to.
 fn reported_drop(
-    parsed: parse::Parsed,
+    parsed: Parsed,
     error: &hardy_bpv7::Error,
 ) -> (Bpv7Bundle, ReportFacts, ReasonCode) {
     let facts = ReportFacts::unrecognised(&parsed.classification);
@@ -117,7 +117,7 @@ pub struct Headers {
     /// payload, unchecked, since RFC 9172 §3.9 forbids checking them
     /// against ciphertext and only the payload's acceptor, which decrypts
     /// it, checks them.
-    pub parsed: parse::Parsed,
+    pub parsed: Parsed,
     /// Unrecognised / unsupported blocks scheduled for removal, by a
     /// receiver's pass: CLA ingress drops them from the headers before the
     /// bundle is first stored. A source's pass schedules none.
@@ -154,12 +154,12 @@ pub struct Headers {
     /// payload was resident. A block-1 *BCB* (payload confidentiality) needs
     /// no deferral — it's decrypted at delivery via
     /// [`hardy_bpv7::bpsec::DecryptingReader`].
-    pub deferred_verifiers: Vec<(u64, bpsec::bib::Verifier)>,
+    pub deferred_verifiers: Vec<(u64, Verifier)>,
     /// The arrival's one key source, derived by the header pass.
     ///
     /// Every later stage that needs keys uses it instead of asking the key
     /// provider again.
-    pub keys: Box<dyn bpsec::key::KeySource>,
+    pub keys: Box<dyn KeySource>,
 }
 
 /// The reason a pass leaves a Hop Count block as received
@@ -198,8 +198,8 @@ pub enum HopCountKept {
     },
 }
 
-impl fmt::Display for HopCountKept {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for HopCountKept {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unsupported { security_block } => {
                 write!(
@@ -262,14 +262,14 @@ impl Headers {
 /// consults no keys, so it skips the provider round-trip, as the filter
 /// engine's passes do.
 fn keys_for(
-    bcb_ops: &HashMap<u64, bpsec::bcb::OperationSet>,
-    bib_ops: &HashMap<u64, bpsec::bib::OperationSet>,
+    bcb_ops: &HashMap<u64, bcb::OperationSet>,
+    bib_ops: &HashMap<u64, bib::OperationSet>,
     key_provider: &dyn KeyProvider,
     bundle: &Bpv7Bundle,
     data: &[u8],
-) -> Box<dyn bpsec::key::KeySource> {
+) -> Box<dyn KeySource> {
     if bcb_ops.is_empty() && bib_ops.is_empty() {
-        Box::new(bpsec::key::KeySet::EMPTY)
+        Box::new(KeySet::EMPTY)
     } else {
         key_provider.key_source(bundle, data)
     }
@@ -372,12 +372,11 @@ pub async fn parse_headers(
     max_size: u64,
     peek: usize,
     key_provider: &dyn KeyProvider,
-) -> Result<(Headers, Option<parse::PayloadTail>), HeaderFailure> {
-    let mut parser = parse::BundleParser::default();
-    // Drive the parser up to the header chain. The parse's `data` is the
-    // resident bytes (the whole bundle, or the `consumed` prefix of one
-    // still arriving); `tail` (if any) drains the rest back in
-    // `dispatcher::ingress`.
+) -> Result<(Headers, Option<PayloadTail>), HeaderFailure> {
+    let mut parser = BundleParser::default();
+    // The parse's `data` is the resident bytes (the whole bundle, or the
+    // `consumed` prefix of one still arriving); `tail`, if any, drains the
+    // rest in `dispatcher::ingress`.
     let mut arrival = Arrival {
         stream,
         total: 0,
@@ -388,15 +387,15 @@ pub async fn parse_headers(
         match parser.push(bytes) {
             // The stream ended inside the header region: with no parsed
             // headers there is no bundle id to report — the §4.1 discard.
-            Ok(parse::ParserProgress::NeedMore(n)) if last => {
+            Ok(ParserProgress::NeedMore(n)) if last => {
                 debug!("Truncated bundle: the stream ended inside its headers");
                 return Err(HeaderFailure::Invalid {
-                    error: hardy_cbor::decode::Error::NeedMoreData(n).into(),
+                    error: decode::Error::NeedMoreData(n).into(),
                     report: None,
                 });
             }
-            Ok(parse::ParserProgress::NeedMore(_)) => {}
-            Ok(parse::ParserProgress::Ready(whole)) => match parser.finish(whole) {
+            Ok(ParserProgress::NeedMore(_)) => {}
+            Ok(ParserProgress::Ready(whole)) => match parser.finish(whole) {
                 Ok(parsed) => {
                     break (await_final(&mut *arrival.stream, parsed, last).await?, None);
                 }
@@ -411,7 +410,7 @@ pub async fn parse_headers(
             // A `Partial` from the stream's last segment is never handed to
             // the payload drain, whose stream is exhausted; its headers
             // parsed, so the drop is reported.
-            Ok(parse::ParserProgress::Partial { consumed, tail }) if last => {
+            Ok(ParserProgress::Partial { consumed, tail }) if last => {
                 let parsed = match parser.finish(consumed) {
                     Ok(parsed) => parsed,
                     Err(e) => {
@@ -424,18 +423,16 @@ pub async fn parse_headers(
                 };
                 return Err(tail_rejected_at_final(tail, parsed));
             }
-            Ok(parse::ParserProgress::Partial { consumed, tail }) => {
-                match parser.finish(consumed) {
-                    Ok(parsed) => break (parsed, Some(tail)),
-                    Err(e) => {
-                        debug!("Bundle parse failed: {e}");
-                        return Err(HeaderFailure::Invalid {
-                            error: e,
-                            report: None,
-                        });
-                    }
+            Ok(ParserProgress::Partial { consumed, tail }) => match parser.finish(consumed) {
+                Ok(parsed) => break (parsed, Some(tail)),
+                Err(e) => {
+                    debug!("Bundle parse failed: {e}");
+                    return Err(HeaderFailure::Invalid {
+                        error: e,
+                        report: None,
+                    });
                 }
-            }
+            },
             Err(e) => {
                 debug!("Bundle structural parse failed: {e}");
                 return Err(HeaderFailure::Invalid {
@@ -449,10 +446,10 @@ pub async fn parse_headers(
     // The header chain declares the whole wire size, so the caller's bound
     // applies to the full bundle before a payload byte is drained or any
     // keyed work is spent on a bundle that will be refused.
-    let declared = parsed.bundle.encoded_len();
-    if declared > max_size {
+    let size = parsed.bundle.encoded_len();
+    if size > max_size {
         return Err(HeaderFailure::TooLarge {
-            size: declared,
+            size,
             max: max_size,
         });
     }
@@ -504,7 +501,7 @@ fn check_source_rules(bundle: &Bpv7Bundle) -> Result<(), SourceRule> {
             return Err(SourceRule::PreviousNode);
         }
         if (block.block_type == block::Type::BundleAge || block.block_type == block::Type::HopCount)
-            && (block.bcb.is_some() || block.bib != block::BibCoverage::None)
+            && (block.bcb.is_some() || block.bib != BibCoverage::None)
         {
             return Err(SourceRule::ProtectedPerHopBlock(number));
         }
@@ -521,9 +518,9 @@ fn check_source_rules(bundle: &Bpv7Bundle) -> Result<(), SourceRule> {
 #[allow(clippy::result_large_err)]
 async fn await_final(
     stream: &mut dyn Receiver<Segment>,
-    parsed: parse::Parsed,
+    parsed: Parsed,
     mut ended: bool,
-) -> Result<parse::Parsed, HeaderFailure> {
+) -> Result<Parsed, HeaderFailure> {
     while !ended {
         match stream.recv().await {
             Ok(Segment::Next(b)) if b.is_empty() => {}
@@ -578,10 +575,10 @@ impl Arrival<'_> {
     }
 }
 
-// A complete transfer whose payload block the tail did not accept — the
-// stream ended inside it, or a trailer check failed on the bytes that came —
-// reported as the payload drain reports the same failure.
-fn tail_rejected_at_final(tail: parse::PayloadTail, parsed: parse::Parsed) -> HeaderFailure {
+/// Reports a complete transfer whose payload block the tail did not accept —
+/// the stream ended inside it, or a trailer check failed on the bytes that
+/// came — as the payload drain reports the same failure.
+fn tail_rejected_at_final(tail: PayloadTail, parsed: Parsed) -> HeaderFailure {
     let error = tail
         .finish()
         .expect_err("a tail incomplete at `Final` is unfinished or failed");
@@ -595,7 +592,7 @@ fn tail_rejected_at_final(tail: parse::PayloadTail, parsed: parse::Parsed) -> He
 /// reads, and for a fragment past the payload's start, whose bytes are not
 /// the payload's prefix. The rule the header pass's hold and the filters'
 /// `payload_peek` share.
-pub fn peekable_payload(bundle: &Bpv7Bundle) -> Option<&block::Block> {
+pub fn peekable_payload(bundle: &Bpv7Bundle) -> Option<&Block> {
     let later_fragment = bundle
         .primary
         .id
@@ -611,9 +608,9 @@ pub fn peekable_payload(bundle: &Bpv7Bundle) -> Option<&block::Block> {
         .filter(|payload| payload.bcb.is_none())
 }
 
-// The header pass's result before keyed verification: the parse, its `data`
-// the resident bytes, and the payload tail still to drain, if any.
-type Resident = (parse::Parsed, Option<parse::PayloadTail>);
+/// The header pass's result before keyed verification: the parse, its `data`
+/// the resident bytes, and the payload tail still to drain, if any.
+type Resident = (Parsed, Option<PayloadTail>);
 
 /// Holds the payload peek: pulls segments until the payload's first `peek`
 /// bytes (all of it, if shorter) are resident, and returns them with the
@@ -626,8 +623,8 @@ type Resident = (parse::Parsed, Option<parse::PayloadTail>);
 #[allow(clippy::result_large_err)]
 async fn hold_peek(
     arrival: &mut Arrival<'_>,
-    mut parsed: parse::Parsed,
-    mut tail: parse::PayloadTail,
+    mut parsed: Parsed,
+    mut tail: PayloadTail,
     peek: usize,
 ) -> Result<Resident, HeaderFailure> {
     // A `Partial` has parsed the payload block's header, so its range is
@@ -712,9 +709,9 @@ async fn hold_peek(
 /// every attempt.
 #[allow(clippy::result_large_err)]
 fn verify_headers(
-    parsed: parse::Parsed,
+    parsed: Parsed,
     pass: Pass,
-    key_source: Box<dyn bpsec::key::KeySource>,
+    key_source: Box<dyn KeySource>,
 ) -> Result<Headers, (Bpv7Bundle, hardy_bpv7::Error, ReportFacts)> {
     // Assembled up front with empty facts; the verification closure fills
     // them in place (keeping `?` ergonomics — its borrow ends at the call),
@@ -730,7 +727,7 @@ fn verify_headers(
         keys: key_source,
     };
 
-    let verified = (|hv: &mut Headers| {
+    let result = (|hv: &mut Headers| {
         // §A, the parser's classification: its report_* facts stand from here,
         // so every later rejection, a block demanding deletion (RFC 9171 §5.6
         // Step 4 reports, then deletes) or a keyed failure, honours them.
@@ -915,7 +912,7 @@ fn verify_headers(
         }
 
         // The drain feeds these verifiers; a resident payload defers none.
-        let deferred: HashSet<u64> = facts
+        let payload_bibs: HashSet<u64> = facts
             .outcomes
             .iter()
             .filter(|o| o.checked == Checked::Deferred && o.target == 1)
@@ -930,7 +927,7 @@ fn verify_headers(
                 hv.parsed
                     .bibs
                     .iter()
-                    .filter(|(bib, _)| deferred.contains(bib))
+                    .filter(|(bib, _)| payload_bibs.contains(bib))
                     .map(|(&bib, ops)| (bib, ops)),
                 payload.data.end - payload.data.start,
                 false,
@@ -939,14 +936,14 @@ fn verify_headers(
         };
 
         if pass == Pass::Receiver {
-            let (accepted, kept) = accepted_per_hop(
+            let (per_hop_blocks, kept) = accepted_per_hop(
                 &hv.parsed.bundle.blocks,
                 &hv.to_remove,
                 &hv.parsed.decrypted.plaintext,
                 &hv.parsed.bibs,
                 &facts,
             );
-            hv.accepted = accepted
+            hv.accepted = per_hop_blocks
                 .into_iter()
                 .map(|n| (n, SecurityServices::BOTH))
                 .collect();
@@ -964,7 +961,7 @@ fn verify_headers(
         Ok::<_, hardy_bpv7::Error>(())
     })(&mut hv);
 
-    match verified {
+    match result {
         Ok(()) => Ok(hv),
         Err(e) => Err((hv.parsed.bundle, e, hv.report)),
     }
@@ -988,16 +985,16 @@ fn verify_headers(
 /// gate accepts the last with that BIB's other targets, where it accepts them
 /// all.
 fn accepted_per_hop<V>(
-    blocks: &HashMap<u64, block::Block>,
+    blocks: &HashMap<u64, Block>,
     to_remove: &HashSet<u64>,
     decrypted: &HashMap<u64, V>,
-    bib_ops: &HashMap<u64, bpsec::bib::OperationSet>,
-    facts: &checks::Facts,
+    bib_ops: &HashMap<u64, bib::OperationSet>,
+    facts: &Facts,
 ) -> (HashSet<u64>, Option<(u64, HopCountKept)>) {
-    let mut accepted = HashSet::new();
+    let mut per_hop_blocks = HashSet::new();
     let mut kept = None;
     for (&number, block) in blocks {
-        let protected = block.bcb.is_some() || block.bib != block::BibCoverage::None;
+        let protected = block.bcb.is_some() || block.bib != BibCoverage::None;
         if !protected || to_remove.contains(&number) {
             continue;
         }
@@ -1005,7 +1002,7 @@ fn accepted_per_hop<V>(
         if block.block_type == block::Type::PreviousNode
             || block.block_type == block::Type::BundleAge
         {
-            accepted.insert(number);
+            per_hop_blocks.insert(number);
         } else if block.block_type == block::Type::HopCount {
             if block.bcb.is_some() && !decrypted.contains_key(&number) {
                 continue;
@@ -1038,27 +1035,27 @@ fn accepted_per_hop<V>(
             {
                 continue;
             }
-            let coupled = match block.bib {
-                block::BibCoverage::Maybe => Some(HopCountKept::PossiblyCovered),
-                block::BibCoverage::Some(bib)
+            let reason = match block.bib {
+                BibCoverage::Maybe => Some(HopCountKept::PossiblyCovered),
+                BibCoverage::Some(bib)
                     if blocks.get(&bib).is_some_and(|b| b.bcb.is_some())
-                        && blocks.iter().any(|(&n, b)| {
-                            n != number && b.bib == block::BibCoverage::Some(bib)
-                        }) =>
+                        && blocks
+                            .iter()
+                            .any(|(&n, b)| n != number && b.bib == BibCoverage::Some(bib)) =>
                 {
                     Some(HopCountKept::SharesEncryptedBib { bib })
                 }
                 _ => None,
             };
-            match coupled {
+            match reason {
                 Some(reason) => kept = Some((number, reason)),
                 None => {
-                    accepted.insert(number);
+                    per_hop_blocks.insert(number);
                 }
             }
         }
     }
-    (accepted, kept)
+    (per_hop_blocks, kept)
 }
 
 /// Decodes the per-hop fields once §C8 has decrypted: the parse decoded the
@@ -1066,7 +1063,7 @@ fn accepted_per_hop<V>(
 /// plaintext.
 fn decode_decrypted<V: AsRef<[u8]>>(
     per_hop: &mut PerHopFields,
-    blocks: &HashMap<u64, block::Block>,
+    blocks: &HashMap<u64, Block>,
     decrypted: &HashMap<u64, V>,
 ) -> Result<(), hardy_bpv7::Error> {
     for (number, plaintext) in decrypted {
@@ -1084,19 +1081,28 @@ mod tests {
     use core::num::NonZeroU8;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    // `signer::Context` is named by its module: `Context` is the
-    // encryptor's.
+    // `ChannelReceiver` keeps the channel's receiver apart from the stream
+    // trait `Receiver`, in scope through `super::*`.
+    use hardy_async::channel::{Receiver as ChannelReceiver, bounded};
+    use hardy_bpv7::{
+        block::Flags,
+        builder::Builder,
+        bundle::FragmentInfo,
+        creation_timestamp::CreationTimestamp,
+        editor::{Chunk, Editor},
+        eid::Eid,
+        parse::parse,
+    };
     #[cfg(feature = "rfc9173")]
     use hardy_bpv7::{
         bpsec::{
-            encryptor::{Context, Encryptor},
-            key::{EncAlgorithm, Key, KeyAlgorithm, KeySet, Operation, Type},
+            encryptor::{self, Encryptor},
+            key::{self, EncAlgorithm, Key, KeyAlgorithm, KeySet, Operation},
             signer::{self, Signer},
         },
-        crc,
+        crc::CrcType,
         hop_info::HopInfo,
     };
-    use hardy_bpv7::{builder::Builder, creation_timestamp::CreationTimestamp, eid::Eid};
     use hardy_cbor::encode::{Encoder, emit};
     use hex_literal::hex;
     #[cfg(feature = "rfc9173")]
@@ -1116,7 +1122,7 @@ mod tests {
         let mut key_bytes = vec![0u8; 32];
         SysRng.try_fill_bytes(&mut key_bytes).unwrap();
         let key = Key {
-            key_type: Type::octet_sequence(key_bytes),
+            key_type: key::Type::octet_sequence(key_bytes),
             key_algorithm: None,
             enc_algorithm: Some(EncAlgorithm::A256GCM),
             operations: Some(
@@ -1135,12 +1141,12 @@ mod tests {
                 // decryption rather than the CRC.
                 .add_extension_block(block::Type::HopCount)
                 .unwrap()
-                .with_flags(block::Flags {
+                .with_flags(Flags {
                     report_on_failure: true,
                     must_replicate: true,
                     ..Default::default()
                 })
-                .with_crc_type(crc::CrcType::None)
+                .with_crc_type(CrcType::None)
                 .build(
                     emit(&HopInfo {
                         limit: NonZeroU8::new(64).unwrap(),
@@ -1163,7 +1169,7 @@ mod tests {
         encryptor
             .encrypt_block(
                 hop_block,
-                Context::AES_GCM(Default::default()),
+                encryptor::Context::AES_GCM(Default::default()),
                 "ipn:0.2.1".parse().unwrap(),
                 &key,
             )
@@ -1178,10 +1184,10 @@ mod tests {
     #[cfg(feature = "rfc9173")]
     #[tokio::test]
     async fn nokey_hop_count_passes_ingress_unread() {
-        let (encrypted, hop_block, _) = encrypted_hop_count_bundle();
+        let (data, hop_block, _) = encrypted_hop_count_bundle();
 
-        let (tx, mut rx) = hardy_async::channel::bounded(1);
-        tx.send(Segment::Final(encrypted.clone()))
+        let (tx, mut rx) = bounded(1);
+        tx.send(Segment::Final(data.clone()))
             .await
             .expect("channel open");
         let Ok((hv, ..)) =
@@ -1214,15 +1220,15 @@ mod tests {
     #[cfg(feature = "rfc9173")]
     fn protected_per_hop_block(
         block_type: block::Type,
-        flags: block::Flags,
+        flags: Flags,
         protection: Protection,
     ) -> (Bytes, u64) {
         let body = if block_type == block::Type::PreviousNode {
-            hardy_cbor::encode::emit(&"ipn:0.4.0".parse::<Eid>().unwrap()).0
+            emit(&"ipn:0.4.0".parse::<Eid>().unwrap()).0
         } else if block_type == block::Type::BundleAge {
-            hardy_cbor::encode::emit(&5_000u64).0
+            emit(&5_000u64).0
         } else {
-            hardy_cbor::encode::emit(&HopInfo {
+            emit(&HopInfo {
                 limit: NonZeroU8::new(64).unwrap(),
                 count: 1,
             })
@@ -1248,10 +1254,10 @@ mod tests {
         let mut k = vec![0u8; 32];
         SysRng.try_fill_bytes(&mut k).unwrap();
         let source: Eid = "ipn:0.2.1".parse().unwrap();
-        let protected = match protection {
+        let data = match protection {
             Protection::Signed => {
                 let key = Key {
-                    key_type: Type::octet_sequence(k),
+                    key_type: key::Type::octet_sequence(k),
                     key_algorithm: Some(KeyAlgorithm::HS256),
                     enc_algorithm: None,
                     operations: Some([Operation::Sign, Operation::Verify].into_iter().collect()),
@@ -1271,7 +1277,7 @@ mod tests {
             }
             Protection::Encrypted => {
                 let key = Key {
-                    key_type: Type::octet_sequence(k),
+                    key_type: key::Type::octet_sequence(k),
                     key_algorithm: None,
                     enc_algorithm: Some(EncAlgorithm::A256GCM),
                     operations: Some(
@@ -1284,12 +1290,17 @@ mod tests {
                 };
                 let mut encryptor = Encryptor::new(&built, &data);
                 encryptor
-                    .encrypt_block(number, Context::AES_GCM(Default::default()), source, &key)
+                    .encrypt_block(
+                        number,
+                        encryptor::Context::AES_GCM(Default::default()),
+                        source,
+                        &key,
+                    )
                     .expect("encrypt the block");
                 encryptor.rebuild().expect("rebuild the encrypted bundle")
             }
         };
-        (Bytes::from(protected), number)
+        (Bytes::from(data), number)
     }
 
     // A Previous Node or Bundle Age without its key is a failed acceptance
@@ -1305,7 +1316,7 @@ mod tests {
                 block::Type::HopCount,
             ] {
                 let (data, number) =
-                    protected_per_hop_block(block_type, block::Flags::default(), protection);
+                    protected_per_hop_block(block_type, Flags::default(), protection);
                 let Ok(hv) = header_pass(data, Pass::Receiver, &NullKeyProvider).await else {
                     panic!("a {protection:?} {block_type:?} without its key keeps the bundle");
                 };
@@ -1342,11 +1353,8 @@ mod tests {
     #[cfg(feature = "rfc9173")]
     #[tokio::test]
     async fn a_hop_count_under_a_bib_without_its_key_is_kept() {
-        let (data, number) = protected_per_hop_block(
-            block::Type::HopCount,
-            block::Flags::default(),
-            Protection::Signed,
-        );
+        let (data, number) =
+            protected_per_hop_block(block::Type::HopCount, Flags::default(), Protection::Signed);
         let Ok(hv) = header_pass(data, Pass::Receiver, &NullKeyProvider).await else {
             panic!("a signed Hop Count without its key keeps the bundle");
         };
@@ -1372,11 +1380,11 @@ mod tests {
     #[cfg(feature = "rfc9173")]
     #[tokio::test]
     async fn an_unaccepted_previous_node_reports_and_deletes_as_flagged() {
-        let report = block::Flags {
+        let report = Flags {
             report_on_failure: true,
             ..Default::default()
         };
-        let delete = block::Flags {
+        let delete = Flags {
             delete_bundle_on_failure: true,
             ..report.clone()
         };
@@ -1415,11 +1423,11 @@ mod tests {
     #[cfg(feature = "rfc9173")]
     #[tokio::test]
     async fn a_clocked_bundle_age_this_node_cannot_accept_is_replaced_whatever_its_flags() {
-        let report = block::Flags {
+        let report = Flags {
             report_on_failure: true,
             ..Default::default()
         };
-        let delete = block::Flags {
+        let delete = Flags {
             delete_bundle_on_failure: true,
             ..report.clone()
         };
@@ -1450,9 +1458,9 @@ mod tests {
     #[cfg(feature = "rfc9173")]
     #[tokio::test]
     async fn a_keyed_failure_keeps_the_block_facts() {
-        let (tampered, key, _) = tampered_signed_block(true, block::Type::HopCount);
-        let (tx, mut rx) = hardy_async::channel::bounded(1);
-        tx.send(Segment::Final(Bytes::from(tampered)))
+        let (data, key, _) = tampered_signed_block(true, block::Type::HopCount);
+        let (tx, mut rx) = bounded(1);
+        tx.send(Segment::Final(Bytes::from(data)))
             .await
             .expect("channel open");
         let keys = Keys(vec![key]);
@@ -1476,9 +1484,9 @@ mod tests {
     #[cfg(feature = "rfc9173")]
     #[tokio::test]
     async fn a_failed_bib_discards_its_target() {
-        let (tampered, key, signed_block) = tampered_signed_block(false, block::Type::HopCount);
-        let (tx, mut rx) = hardy_async::channel::bounded(1);
-        tx.send(Segment::Final(Bytes::from(tampered)))
+        let (data, key, signed_block) = tampered_signed_block(false, block::Type::HopCount);
+        let (tx, mut rx) = bounded(1);
+        tx.send(Segment::Final(Bytes::from(data)))
             .await
             .expect("channel open");
         let keys = Keys(vec![key]);
@@ -1514,7 +1522,7 @@ mod tests {
 
     // A bundle with an unrecognised block (type 999) carrying `flags`, and
     // that block's number.
-    fn with_unrecognised_block(flags: block::Flags) -> (Bytes, u64) {
+    fn with_unrecognised_block(flags: Flags) -> (Bytes, u64) {
         let (bundle, data) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
             .add_extension_block(block::Type::Unrecognised(999))
             .unwrap()
@@ -1537,7 +1545,7 @@ mod tests {
     // delete it, and schedules removing one flagged to delete itself.
     #[tokio::test]
     async fn a_source_carries_an_unprocessable_block_whatever_its_flags() {
-        let (delete_bundle, _) = with_unrecognised_block(block::Flags {
+        let (delete_bundle, _) = with_unrecognised_block(Flags {
             delete_bundle_on_failure: true,
             ..Default::default()
         });
@@ -1550,7 +1558,7 @@ mod tests {
         };
         assert!(hv.to_remove.is_empty());
 
-        let (delete_block, unknown) = with_unrecognised_block(block::Flags {
+        let (delete_block, unknown) = with_unrecognised_block(Flags {
             delete_block_on_failure: true,
             ..Default::default()
         });
@@ -1570,17 +1578,17 @@ mod tests {
     #[cfg(feature = "rfc9173")]
     #[tokio::test]
     async fn a_source_refuses_a_failed_check() {
-        let (tampered, key, signed_block) =
+        let (data, key, signed_block) =
             tampered_signed_block(false, block::Type::Unrecognised(999));
-        let tampered = Bytes::from(tampered);
-        let keys = |key: bpsec::key::Key| Keys(vec![key]);
+        let data = Bytes::from(data);
+        let keys = |key: Key| Keys(vec![key]);
 
-        let Ok(hv) = header_pass(tampered.clone(), Pass::Receiver, &keys(key.clone())).await else {
+        let Ok(hv) = header_pass(data.clone(), Pass::Receiver, &keys(key.clone())).await else {
             panic!("a receiver keeps the bundle");
         };
         assert!(hv.to_remove.contains(&signed_block));
         assert!(matches!(
-            header_pass(tampered, Pass::Source, &keys(key)).await,
+            header_pass(data, Pass::Source, &keys(key)).await,
             Err(HeaderFailure::Invalid {
                 error: hardy_bpv7::Error::InvalidBPSec(bpsec::Error::IntegrityCheckFailed),
                 ..
@@ -1593,20 +1601,20 @@ mod tests {
     #[cfg(feature = "rfc9173")]
     #[tokio::test]
     async fn a_source_refuses_a_protected_per_hop_block() {
-        let (encrypted, hop_block, _) = encrypted_hop_count_bundle();
+        let (data, hop_block, _) = encrypted_hop_count_bundle();
         assert!(
-            header_pass(encrypted.clone(), Pass::Receiver, &NullKeyProvider)
+            header_pass(data.clone(), Pass::Receiver, &NullKeyProvider)
                 .await
                 .is_ok()
         );
         assert!(matches!(
-            header_pass(encrypted, Pass::Source, &NullKeyProvider).await,
+            header_pass(data, Pass::Source, &NullKeyProvider).await,
             Err(HeaderFailure::SourceRule(SourceRule::ProtectedPerHopBlock(n))) if n == hop_block
         ));
 
-        let (signed, _, signed_block) = tampered_signed_block(false, block::Type::HopCount);
+        let (data, _, signed_block) = tampered_signed_block(false, block::Type::HopCount);
         assert!(matches!(
-            header_pass(Bytes::from(signed), Pass::Source, &NullKeyProvider).await,
+            header_pass(Bytes::from(data), Pass::Source, &NullKeyProvider).await,
             Err(HeaderFailure::SourceRule(SourceRule::ProtectedPerHopBlock(n))) if n == signed_block
         ));
     }
@@ -1618,11 +1626,7 @@ mod tests {
         let (_, data) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
             .add_extension_block(block::Type::PreviousNode)
             .unwrap()
-            .build(
-                hardy_cbor::encode::emit(&"ipn:9.0".parse::<Eid>().unwrap())
-                    .0
-                    .into(),
-            )
+            .build(emit(&"ipn:9.0".parse::<Eid>().unwrap()).0.into())
             .with_payload(b"payload".as_slice().into())
             .build(CreationTimestamp::now())
             .unwrap();
@@ -1642,26 +1646,13 @@ mod tests {
     // type 999 block, CRC-less (RFC 9173 §3.8.1) so that altering the
     // `signed` one fails its security check: the bytes, key and block number.
     #[cfg(feature = "rfc9173")]
-    fn tampered_signed_block(
-        delete_bundle: bool,
-        signed: block::Type,
-    ) -> (Vec<u8>, bpsec::key::Key, u64) {
-        use hardy_bpv7::{
-            bpsec::{
-                key::{Key, KeyAlgorithm, Operation, Type},
-                signer::{Context, Signer},
-            },
-            builder::Builder,
-            creation_timestamp::CreationTimestamp,
-        };
-        use rand::{TryRng, rngs::SysRng};
-
+    fn tampered_signed_block(delete_bundle: bool, signed: block::Type) -> (Vec<u8>, Key, u64) {
         // Immaterial key value: generated, and handed back for the verifying
         // key source.
         let mut k = vec![0u8; 32];
         SysRng.try_fill_bytes(&mut k).unwrap();
         let key = Key {
-            key_type: Type::octet_sequence(k),
+            key_type: key::Type::octet_sequence(k),
             key_algorithm: Some(KeyAlgorithm::HS256),
             enc_algorithm: None,
             operations: Some([Operation::Sign, Operation::Verify].into_iter().collect()),
@@ -1672,11 +1663,11 @@ mod tests {
         let (_, data) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
             .add_extension_block(block::Type::HopCount)
             .unwrap()
-            .with_flags(block::Flags {
+            .with_flags(Flags {
                 delete_bundle_on_failure: delete_bundle,
                 ..Default::default()
             })
-            .with_crc_type(crc::CrcType::None)
+            .with_crc_type(CrcType::None)
             .build(
                 emit(&HopInfo {
                     limit: NonZeroU8::new(64).unwrap(),
@@ -1687,16 +1678,16 @@ mod tests {
             )
             .add_extension_block(block::Type::Unrecognised(999))
             .unwrap()
-            .with_flags(block::Flags {
+            .with_flags(Flags {
                 report_on_failure: true,
                 ..Default::default()
             })
-            .with_crc_type(crc::CrcType::None)
+            .with_crc_type(CrcType::None)
             .build(b"unknown".as_slice().into())
             .with_payload(b"payload".as_slice().into())
             .build(CreationTimestamp::now())
             .unwrap();
-        let built = parse::parse(Bytes::from(data)).unwrap();
+        let built = parse(Bytes::from(data)).unwrap();
         let signed_block = *built
             .bundle
             .blocks
@@ -1708,7 +1699,7 @@ mod tests {
         signer
             .sign_block(
                 signed_block,
-                Context::HMAC_SHA2(Default::default()),
+                signer::Context::HMAC_SHA2(Default::default()),
                 "ipn:1.2".parse().unwrap(),
                 &key,
             )
@@ -1717,7 +1708,7 @@ mod tests {
 
         // Raise the data's last byte by one, a count of 1 or a character:
         // still valid CBOR, no longer what was signed.
-        let at = parse::parse(Bytes::copy_from_slice(&signed))
+        let at = parse(Bytes::copy_from_slice(&signed))
             .unwrap()
             .bundle
             .blocks
@@ -1726,9 +1717,9 @@ mod tests {
             .payload_range()
             .end as usize
             - 1;
-        let mut tampered = signed.to_vec();
-        tampered[at] += 1;
-        (tampered, key, signed_block)
+        let mut data = signed.to_vec();
+        data[at] += 1;
+        (data, key, signed_block)
     }
 
     // RFC 9172 §5.1.1 for a Hop Count whose ciphertext fails authentication:
@@ -1737,14 +1728,14 @@ mod tests {
     #[cfg(feature = "rfc9173")]
     #[tokio::test]
     async fn corrupt_hop_count_is_scheduled_for_removal() {
-        let (encrypted, hop_block, key) = encrypted_hop_count_bundle();
-        let target = parse::parse(encrypted.clone()).unwrap().bundle.blocks[&hop_block].clone();
+        let (data, hop_block, key) = encrypted_hop_count_bundle();
+        let target = parse(data.clone()).unwrap().bundle.blocks[&hop_block].clone();
         // Flip the last ciphertext byte: the GCM check fails.
         let last = usize::try_from(target.payload_range().end).unwrap() - 1;
-        let mut data = encrypted.to_vec();
+        let mut data = data.to_vec();
         data[last] ^= 0x01;
 
-        let (tx, mut rx) = hardy_async::channel::bounded(1);
+        let (tx, mut rx) = bounded(1);
         tx.send(Segment::Final(Bytes::from(data)))
             .await
             .expect("channel open");
@@ -1770,9 +1761,9 @@ mod tests {
     }
 
     // A bundle carrying a plaintext BIB, with `flags`, in an unrecognised
-    // security context (99), over its payload or, with `over_bundle_age`,
-    // over a Bundle Age block: the bytes, the BIB's number and its target's.
-    fn with_unsupported_bib(flags: block::Flags, over: Option<block::Type>) -> (Bytes, u64, u64) {
+    // security context (99), over its payload or over the `over` block: the
+    // bytes, the BIB's number and its target's.
+    fn with_unsupported_bib(flags: Flags, over: Option<block::Type>) -> (Bytes, u64, u64) {
         let target = if over.is_some() { 2 } else { 1 };
         let mut asb = Encoder::new();
         asb.emit_array(Some(1), |a| a.emit(&target));
@@ -1785,9 +1776,9 @@ mod tests {
         let mut builder = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap());
         if let Some(block_type) = over {
             let body = if block_type == block::Type::PreviousNode {
-                hardy_cbor::encode::emit(&"ipn:0.4.0".parse::<Eid>().unwrap()).0
+                emit(&"ipn:0.4.0".parse::<Eid>().unwrap()).0
             } else {
-                hardy_cbor::encode::emit(&5_000u64).0
+                emit(&5_000u64).0
             };
             builder = builder
                 .add_extension_block(block_type)
@@ -1820,12 +1811,12 @@ mod tests {
     #[tokio::test]
     async fn an_unsupported_bib_is_left_untouched_where_unaccepted() {
         for flags in [
-            block::Flags::default(),
-            block::Flags {
+            Flags::default(),
+            Flags {
                 delete_block_on_failure: true,
                 ..Default::default()
             },
-            block::Flags {
+            Flags {
                 delete_bundle_on_failure: true,
                 report_on_failure: true,
                 ..Default::default()
@@ -1850,7 +1841,7 @@ mod tests {
     #[tokio::test]
     async fn an_unsupported_bib_on_a_previous_node_meets_its_fate() {
         let over = Some(block::Type::PreviousNode);
-        let (data, bib, node) = with_unsupported_bib(block::Flags::default(), over);
+        let (data, bib, node) = with_unsupported_bib(Flags::default(), over);
         let Ok(hv) = header_pass(data, Pass::Receiver, &NullKeyProvider).await else {
             panic!("an unflagged BIB keeps the bundle");
         };
@@ -1861,7 +1852,7 @@ mod tests {
         );
         assert_eq!(reception_report_for(hv.report), ReceptionReport::Requested);
 
-        let discard = block::Flags {
+        let discard = Flags {
             delete_block_on_failure: true,
             ..Default::default()
         };
@@ -1871,7 +1862,7 @@ mod tests {
         };
         assert!(hv.to_remove.contains(&node) && hv.to_remove.contains(&bib));
 
-        let report = block::Flags {
+        let report = Flags {
             report_on_failure: true,
             ..Default::default()
         };
@@ -1884,7 +1875,7 @@ mod tests {
             ReceptionReport::Demanded(ReasonCode::UnknownSecurityOperation)
         );
 
-        let delete = block::Flags {
+        let delete = Flags {
             delete_bundle_on_failure: true,
             ..Default::default()
         };
@@ -1905,12 +1896,12 @@ mod tests {
     #[tokio::test]
     async fn an_unsupported_bib_on_a_clocked_bundle_age_is_no_failure() {
         for flags in [
-            block::Flags::default(),
-            block::Flags {
+            Flags::default(),
+            Flags {
                 delete_block_on_failure: true,
                 ..Default::default()
             },
-            block::Flags {
+            Flags {
                 delete_bundle_on_failure: true,
                 report_on_failure: true,
                 ..Default::default()
@@ -1946,8 +1937,8 @@ mod tests {
 
     // A stream carrying `segments`, whose producer has gone away once they
     // are drained.
-    async fn stream_of(segments: Vec<Segment>) -> hardy_async::channel::Receiver<Segment> {
-        let (tx, rx) = hardy_async::channel::bounded(segments.len());
+    async fn stream_of(segments: Vec<Segment>) -> ChannelReceiver<Segment> {
+        let (tx, rx) = bounded(segments.len());
         for segment in segments {
             tx.send(segment).await.expect("channel open");
         }
@@ -1961,13 +1952,9 @@ mod tests {
         let calls = AtomicUsize::new(0);
         struct Counting<'a>(&'a AtomicUsize);
         impl KeyProvider for Counting<'_> {
-            fn key_source(
-                &self,
-                _bundle: &Bpv7Bundle,
-                _data: &[u8],
-            ) -> Box<dyn bpsec::key::KeySource> {
+            fn key_source(&self, _bundle: &Bpv7Bundle, _data: &[u8]) -> Box<dyn KeySource> {
                 self.0.fetch_add(1, Ordering::Relaxed);
-                Box::new(bpsec::key::KeySet::EMPTY)
+                Box::new(KeySet::EMPTY)
             }
         }
         let provider = Counting(&calls);
@@ -2047,7 +2034,7 @@ mod tests {
         let (_, data) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
             .add_extension_block(block::Type::Unrecognised(999))
             .unwrap()
-            .with_flags(block::Flags {
+            .with_flags(Flags {
                 report_on_failure: true,
                 ..Default::default()
             })
@@ -2146,7 +2133,7 @@ mod tests {
     }
 
     // The segments a header pass left for the drain.
-    async fn left(rx: &mut hardy_async::channel::Receiver<Segment>) -> usize {
+    async fn left(rx: &mut ChannelReceiver<Segment>) -> usize {
         let mut n = 0;
         while rx.recv().await.is_ok() {
             n += 1;
@@ -2275,18 +2262,12 @@ mod tests {
     #[cfg(feature = "rfc9173")]
     #[tokio::test]
     async fn a_bcb_covered_payload_holds_no_peek() {
-        use hardy_bpv7::bpsec::{
-            encryptor::{Context, Encryptor},
-            key::{EncAlgorithm, Key, Operation, Type},
-        };
-        use rand::{TryRng, rngs::SysRng};
-
-        // Immaterial key value: the pass runs with `&NullKeyProvider`, so the key
-        // only has to encrypt; generated per the no-literal-keys rule.
+        // Immaterial key value: the pass runs with `&NullKeyProvider`, so the
+        // key only has to encrypt; generated per the no-literal-keys rule.
         let mut key_bytes = vec![0u8; 32];
         SysRng.try_fill_bytes(&mut key_bytes).unwrap();
         let key = Key {
-            key_type: Type::octet_sequence(key_bytes),
+            key_type: key::Type::octet_sequence(key_bytes),
             key_algorithm: None,
             enc_algorithm: Some(EncAlgorithm::A256GCM),
             operations: Some([Operation::Encrypt].into_iter().collect()),
@@ -2301,13 +2282,13 @@ mod tests {
         encryptor
             .encrypt_block(
                 1,
-                Context::AES_GCM(Default::default()),
+                encryptor::Context::AES_GCM(Default::default()),
                 "ipn:1.2".parse().unwrap(),
                 &key,
             )
             .expect("encrypt the payload");
         let encrypted = Bytes::from(encryptor.rebuild().expect("rebuild the encrypted bundle"));
-        let start = parse::parse(encrypted.clone()).unwrap().bundle.blocks[&1]
+        let start = parse(encrypted.clone()).unwrap().bundle.blocks[&1]
             .payload_range()
             .start as usize;
         let segments = segmented(&encrypted, start, 100);
@@ -2332,12 +2313,7 @@ mod tests {
     // `data` rebuilt as a fragment whose payload starts at `offset` of a
     // 4000-byte ADU.
     fn as_fragment(data: &Bytes, offset: u64) -> Bytes {
-        use hardy_bpv7::{
-            bundle::FragmentInfo,
-            editor::{Chunk, Editor},
-        };
-
-        let parsed = parse::parse(data.clone()).unwrap();
+        let parsed = parse(data.clone()).unwrap();
         let mut editor = Editor::new(&parsed.bundle, data);
         editor
             .set_fragment_info(Some(FragmentInfo {
@@ -2357,7 +2333,7 @@ mod tests {
         let (data, _) = peek_bundle();
         for (offset, holds) in [(0, true), (2000, false)] {
             let fragment = as_fragment(&data, offset);
-            let start = parse::parse(fragment.clone()).unwrap().bundle.blocks[&1]
+            let start = parse(fragment.clone()).unwrap().bundle.blocks[&1]
                 .payload_range()
                 .start as usize;
             let mut rx = stream_of(segmented(&fragment, start, 100)).await;
@@ -2459,7 +2435,7 @@ mod tests {
     // encrypted, which encrypts the BIB over it too (RFC 9172 §3.9): the
     // parse, with its op-sets decoded.
     #[cfg(feature = "rfc9173")]
-    fn signed_payload(sign_key: &Key, enc_key: Option<&Key>) -> parse::Parsed {
+    fn signed_payload(sign_key: &Key, enc_key: Option<&Key>) -> Parsed {
         let (built, data) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
             .with_payload(vec![0xAB; 2_000].as_slice().into())
             .build(CreationTimestamp::now())
@@ -2473,22 +2449,22 @@ mod tests {
                 sign_key,
             )
             .unwrap();
-        let signed = signer.rebuild().unwrap();
+        let data = signer.rebuild().unwrap();
         let Some(enc_key) = enc_key else {
-            return parse::parse(Bytes::from(signed)).unwrap();
+            return parse(Bytes::from(data)).unwrap();
         };
-        let signed = parse::parse(Bytes::from(signed)).unwrap();
+        let signed = parse(Bytes::from(data)).unwrap();
         let mut encryptor = Encryptor::new(&signed.bundle, &signed.data);
         encryptor
             .encrypt_block(
                 1,
-                Context::AES_GCM(Default::default()),
+                encryptor::Context::AES_GCM(Default::default()),
                 "ipn:1.2".parse().unwrap(),
                 enc_key,
             )
             .unwrap();
-        let encrypted = encryptor.rebuild().unwrap();
-        parse::parse(Bytes::from(encrypted)).unwrap()
+        let data = encryptor.rebuild().unwrap();
+        parse(Bytes::from(data)).unwrap()
     }
 
     // A generated key for `operations`, its value immaterial.
@@ -2501,7 +2477,7 @@ mod tests {
         let mut k = vec![0u8; 32];
         SysRng.try_fill_bytes(&mut k).unwrap();
         Key {
-            key_type: Type::octet_sequence(k),
+            key_type: key::Type::octet_sequence(k),
             key_algorithm: algorithm,
             enc_algorithm: enc,
             operations: Some(operations.into_iter().collect()),
@@ -2579,10 +2555,10 @@ mod tests {
 
         // An encrypted payload's BIBs are its acceptor's to check against
         // the plaintext: the header pass defers none.
-        let encrypted = signed_payload(&sign_key, Some(&enc_key));
+        let parsed = signed_payload(&sign_key, Some(&enc_key));
         let (sign_key, enc_key) = (sign_key.clone(), enc_key.clone());
         let hv = header_pass(
-            encrypted.data.clone(),
+            parsed.data.clone(),
             Pass::Receiver,
             &Keys(vec![sign_key, enc_key]),
         )
@@ -2594,19 +2570,19 @@ mod tests {
             "the ciphertext is never checked"
         );
 
-        let (data, bib, _) = with_unsupported_bib(block::Flags::default(), None);
-        let unsupported = parse::parse(data).unwrap();
-        assert!(unsupported.bibs.contains_key(&bib));
+        let (data, bib, _) = with_unsupported_bib(Flags::default(), None);
+        let parsed = parse(data).unwrap();
+        assert!(parsed.bibs.contains_key(&bib));
         let payload_len = {
-            let payload = &unsupported.bundle.blocks[&1];
+            let payload = &parsed.bundle.blocks[&1];
             payload.data.end - payload.data.start
         };
         assert!(
             begin_payload_verification(
-                &unsupported.data,
+                &parsed.data,
                 &keys,
-                &unsupported.bundle.blocks,
-                unsupported.bibs.iter().map(|(&bib, ops)| (bib, ops)),
+                &parsed.bundle.blocks,
+                parsed.bibs.iter().map(|(&bib, ops)| (bib, ops)),
                 payload_len,
                 false
             )
@@ -2636,8 +2612,8 @@ mod tests {
         };
         // The bundle as built, less its 1000 payload bytes, with the head
         // six bytes longer, plus the 8 GiB declared.
-        let declared = u64::try_from(data.len() - 1000 + 6).unwrap() + (8 << 30);
-        assert_eq!(size, declared, "the declared wire size is reported");
+        let expected = u64::try_from(data.len() - 1000 + 6).unwrap() + (8 << 30);
+        assert_eq!(size, expected, "the declared wire size is reported");
         assert!(size > u64::from(u32::MAX));
         assert_eq!(max, 1 << 20);
     }
