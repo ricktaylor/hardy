@@ -26,7 +26,7 @@ use crate::{
         Error, Message, MessageCodec, MessageRejectMessage, MessageRejectionReasonCode,
         SessionInitMessage, SessionTermReasonCode,
     },
-    connection::{Connection, ConnectionRegistry, Origin},
+    connection::{Connection, ConnectionRegistry, ConnectionTx, Origin},
     session::Session,
     tls::Tls,
     transport::{next_with_timeout, terminate},
@@ -322,9 +322,8 @@ impl ConnectionContext {
             .register_session(
                 self.sink.clone(),
                 Connection {
-                    tx,
+                    tx: ConnectionTx::new(tx, peer_init.transfer_mru),
                     local_addr,
-                    transfer_mtu: peer_init.transfer_mru,
                 },
                 remote_addr,
                 Origin::Accepted,

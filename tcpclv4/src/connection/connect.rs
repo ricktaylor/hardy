@@ -29,7 +29,7 @@ use crate::{
         SessionInitMessage, SessionTermReasonCode,
     },
     connection::{
-        Connection, Origin,
+        Connection, ConnectionTx, Origin,
         context::{ConnectionContext, negotiate_segment_mtu, session_init_acceptable},
     },
     session::{Error, Ingest, Session},
@@ -326,9 +326,8 @@ impl Connector {
             session,
             ingest_rx,
             Connection {
-                tx,
+                tx: ConnectionTx::new(tx, peer_init.transfer_mru),
                 local_addr,
-                transfer_mtu: peer_init.transfer_mru,
             },
             *remote_addr,
             peer_init.node_id,

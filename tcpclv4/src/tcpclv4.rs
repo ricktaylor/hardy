@@ -336,8 +336,8 @@ impl Cla for Tcpclv4 {
         };
 
         // RFC 9174 Section 4.6: a per-bundle error, as BIBE's for the BPA's
-        // cap, never `NoNeighbour`. With no session to the peer yet, its
-        // Transfer MRU is unknown and the bundle is accepted.
+        // cap, never `NoNeighbour`. With no session yet the bundle is accepted,
+        // and the transfer fails at the session's `ConnectionTx` instead.
         if let Some(transfer_mtu) = context.registry.transfer_mtu(remote_addr)
             && total_len > transfer_mtu
         {
@@ -485,7 +485,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::connection::{Connection, Origin};
+    use crate::connection::{Connection, ConnectionTx, Origin};
 
     struct MockSink;
 
@@ -862,6 +862,59 @@ mod tests {
         b.on_unregister().await;
     }
 
+    // RFC 9174 Section 4.6. The dialled session that left its dial lock has
+    // ended, so `forward` finds no pool and accepts the bundle: the transfer
+    // dials, then fails at the new session without a segment sent, and the
+    // session stays up for the BPA's next forward.
+    #[tokio::test]
+    async fn transmit_fails_a_bundle_over_the_transfer_mru_of_the_session_it_dialled() {
+        let (a, _a_sink, _a_events, _) = entity(1).await;
+        let (b, _b_sink, mut b_events, b_listen) = entity_with_small_mrus(2).await;
+        let context = a.connection_context().unwrap();
+        let (tx, _rx) = mpsc::channel(1);
+        let local_addr = SocketAddr::from(([127, 0, 0, 1], 1));
+        context
+            .registry
+            .register_session(
+                Arc::new(MockSink),
+                Connection {
+                    tx: ConnectionTx::new(tx, u64::MAX),
+                    local_addr,
+                },
+                b_listen,
+                Origin::Dialled,
+                None,
+            )
+            .await;
+        context
+            .registry
+            .unregister_session(&local_addr, &b_listen)
+            .await;
+
+        let outcome = transmit(
+            a.tasks.clone(),
+            &context,
+            b_listen,
+            Bytes::from_static(b"123456789"),
+        )
+        .await;
+        assert_eq!(outcome, TransferOutcome::Failed);
+        let Event::Add(_) = next_event(&mut b_events).await else {
+            panic!("expected an adjacency for A's session");
+        };
+
+        let r = forward_9_bytes(&a, b_listen).await.map(drop);
+        assert!(
+            matches!(r, Err(cla::Error::PayloadTooLarge { size: 9, max: 8 })),
+            "{r:?}"
+        );
+        // The first bundle B delivers is this one, not the refused one.
+        deliver(&a, b_listen, b"12345678", &mut b_events).await;
+
+        a.on_unregister().await;
+        b.on_unregister().await;
+    }
+
     // The sink parks the registration's `add_peer`, by which point the session
     // is already in its pool.
     #[tokio::test]
@@ -1010,9 +1063,8 @@ mod tests {
             .register_session(
                 Arc::new(MockSink),
                 Connection {
-                    tx,
+                    tx: ConnectionTx::new(tx, u64::MAX),
                     local_addr,
-                    transfer_mtu: u64::MAX,
                 },
                 address,
                 Origin::Accepted,

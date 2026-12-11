@@ -44,14 +44,57 @@ pub enum OnBusy {
     Queue,
 }
 
-pub type ConnectionTx = mpsc::Sender<(Bytes, oneshot::Sender<TransferOutcome>)>;
+/// The sender of a session's transfers, and the only way a bundle reaches the
+/// session, so no transfer longer than the session's Transfer MTU is sent.
+#[derive(Clone)]
+pub struct ConnectionTx {
+    tx: mpsc::Sender<(Bytes, oneshot::Sender<TransferOutcome>)>,
+    /// The session's Transfer MTU (RFC 9174 Section 4.7): the Transfer MRU the
+    /// peer announced in its SESS_INIT (Section 4.6).
+    transfer_mtu: u64,
+}
+
+/// Why [`ConnectionTx::send`] returned no transfer outcome.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SendError {
+    /// The bundle is longer than the session's Transfer MTU, so it was not
+    /// offered to the session (RFC 9174 Section 4.6).
+    #[error("the bundle is longer than the session's Transfer MTU")]
+    TooLarge,
+    /// The session has ended.
+    #[error("the session has ended")]
+    Closed,
+}
+
+impl ConnectionTx {
+    pub fn new(
+        tx: mpsc::Sender<(Bytes, oneshot::Sender<TransferOutcome>)>,
+        transfer_mtu: u64,
+    ) -> Self {
+        Self { tx, transfer_mtu }
+    }
+
+    pub fn transfer_mtu(&self) -> u64 {
+        self.transfer_mtu
+    }
+
+    /// Returns the outcome of the session's transfer of `bundle`.
+    pub async fn send(&self, bundle: Bytes) -> Result<TransferOutcome, SendError> {
+        if bundle.len() as u64 > self.transfer_mtu {
+            return Err(SendError::TooLarge);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send((bundle, tx))
+            .await
+            .map_err(|_| SendError::Closed)?;
+        rx.await.map_err(|_| SendError::Closed)
+    }
+}
 
 pub struct Connection {
     pub tx: ConnectionTx,
     pub local_addr: SocketAddr,
-    /// The session's Transfer MTU (RFC 9174 Section 4.7): the Transfer MRU the
-    /// peer announced in its SESS_INIT (Section 4.6).
-    pub transfer_mtu: u64,
 }
 
 struct ConnectionPoolInner {
@@ -66,12 +109,6 @@ struct ConnectionPoolInner {
     node: Option<NodeId>,
     /// Changed only under the registry's membership lock.
     advertised: bool,
-    /// The smallest Transfer MTU of the sessions that joined the pool, so a
-    /// bundle no longer than it fits whichever session carries it.
-    ///
-    /// Held until the pool empties, so it can refuse a bundle a remaining
-    /// session could carry, but never admits one too long for any of them.
-    transfer_mtu: u64,
 }
 
 struct ConnectionPool {
@@ -93,7 +130,6 @@ impl ConnectionPool {
         Self {
             inner: Mutex::new(ConnectionPoolInner {
                 active: HashMap::new(),
-                transfer_mtu: conn.transfer_mtu,
                 idle: vec![conn],
                 dialable: origin == Origin::Dialled,
                 node: None,
@@ -105,11 +141,18 @@ impl ConnectionPool {
         }
     }
 
-    fn transfer_mtu(&self) -> u64 {
-        self.inner
-            .lock()
-            .trace_expect("Failed to lock mutex")
-            .transfer_mtu
+    /// The smallest Transfer MTU of the pool's sessions, so a bundle no longer
+    /// than it fits whichever session carries it; `None` while the pool holds
+    /// no session.
+    fn transfer_mtu(&self) -> Option<u64> {
+        let inner = self.inner.lock().trace_expect("Failed to lock mutex");
+        inner
+            .idle
+            .iter()
+            .map(|conn| &conn.tx)
+            .chain(inner.active.values())
+            .map(ConnectionTx::transfer_mtu)
+            .min()
     }
 
     fn idle_count(&self) -> usize {
@@ -122,7 +165,6 @@ impl ConnectionPool {
 
     fn add(&self, conn: Connection, origin: Origin) {
         let mut inner = self.inner.lock().trace_expect("Failed to lock mutex");
-        inner.transfer_mtu = inner.transfer_mtu.min(conn.transfer_mtu);
         inner.idle.push(conn);
         inner.dialable |= origin == Origin::Dialled;
         metrics::gauge!("tcpclv4.pool.idle").increment(1.0);
@@ -236,35 +278,8 @@ impl ConnectionPool {
         const MAX_RETRIES: usize = 3;
         let mut retries = 0;
         loop {
-            while let Some(conn) = {
-                let mut inner = self.inner.lock().trace_expect("Failed to lock mutex");
-                let conn = inner.idle.pop();
-                if let Some(conn) = &conn {
-                    inner.active.insert(conn.local_addr, conn.tx.clone());
-                    metrics::gauge!("tcpclv4.pool.idle").decrement(1.0);
-                    metrics::counter!("tcpclv4.pool.reused").increment(1);
-                }
-                conn
-            } {
-                let (tx, rx) = oneshot::channel();
-                if conn.tx.send((bundle.clone(), tx)).await.is_ok() {
-                    if let Ok(r) = rx.await {
-                        let mut inner = self.inner.lock().trace_expect("Failed to lock mutex");
-                        inner.active.remove(&conn.local_addr);
-                        if inner.idle.len() + inner.active.len() < self.max_idle {
-                            inner.idle.push(conn);
-                            metrics::gauge!("tcpclv4.pool.idle").increment(1.0);
-                        }
-                        return Ok(r);
-                    }
-                    debug!("Connection failed to transfer bundle");
-                }
-
-                self.inner
-                    .lock()
-                    .trace_expect("Failed to lock mutex")
-                    .active
-                    .remove(&conn.local_addr);
+            if let Some(r) = self.send_on_idle(&bundle).await {
+                return Ok(r);
             }
 
             // Concurrent forwards may overshoot the bound; the idle-return
@@ -277,28 +292,8 @@ impl ConnectionPool {
                 return Err(bundle);
             }
 
-            while let Some((local_addr, conn_tx)) = {
-                self.inner
-                    .lock()
-                    .trace_expect("Failed to lock mutex")
-                    .active
-                    .iter()
-                    .choose(&mut rand::rng())
-                    .map(|(l, c)| (*l, c.clone()))
-            } {
-                let (tx, rx) = oneshot::channel();
-                if conn_tx.send((bundle.clone(), tx)).await.is_ok() {
-                    if let Ok(r) = rx.await {
-                        return Ok(r);
-                    }
-                    debug!("Connection failed to transfer bundle");
-                }
-
-                self.inner
-                    .lock()
-                    .trace_expect("Failed to lock mutex")
-                    .active
-                    .remove(&local_addr);
+            if let Some(r) = self.send_on_active(&bundle).await {
+                return Ok(r);
             }
 
             // Yield so the tasks that manage the pool get a chance to run.
@@ -308,6 +303,86 @@ impl ConnectionPool {
             }
             yield_now().await;
         }
+    }
+
+    /// Offers `bundle` to idle sessions until one returns a transfer outcome,
+    /// dropping each that has ended.
+    async fn send_on_idle(&self, bundle: &Bytes) -> Option<TransferOutcome> {
+        while let Some(conn) = {
+            let mut inner = self.inner.lock().trace_expect("Failed to lock mutex");
+            let conn = inner.idle.pop();
+            if let Some(conn) = &conn {
+                inner.active.insert(conn.local_addr, conn.tx.clone());
+                metrics::gauge!("tcpclv4.pool.idle").decrement(1.0);
+                metrics::counter!("tcpclv4.pool.reused").increment(1);
+            }
+            conn
+        } {
+            let r = match conn.tx.send(bundle.clone()).await {
+                Ok(r) => r,
+                // The session can carry other bundles.
+                Err(SendError::TooLarge) => self.too_large(bundle, &conn.tx),
+                Err(SendError::Closed) => {
+                    debug!("Connection failed to transfer bundle");
+                    self.inner
+                        .lock()
+                        .trace_expect("Failed to lock mutex")
+                        .active
+                        .remove(&conn.local_addr);
+                    continue;
+                }
+            };
+            let mut inner = self.inner.lock().trace_expect("Failed to lock mutex");
+            inner.active.remove(&conn.local_addr);
+            if inner.idle.len() + inner.active.len() < self.max_idle {
+                inner.idle.push(conn);
+                metrics::gauge!("tcpclv4.pool.idle").increment(1.0);
+            }
+            return Some(r);
+        }
+        None
+    }
+
+    /// Offers `bundle` to busy sessions, chosen at random, until one returns a
+    /// transfer outcome, dropping each that has ended.
+    async fn send_on_active(&self, bundle: &Bytes) -> Option<TransferOutcome> {
+        while let Some((local_addr, conn_tx)) = {
+            self.inner
+                .lock()
+                .trace_expect("Failed to lock mutex")
+                .active
+                .iter()
+                .choose(&mut rand::rng())
+                .map(|(l, c)| (*l, c.clone()))
+        } {
+            match conn_tx.send(bundle.clone()).await {
+                Ok(r) => return Some(r),
+                Err(SendError::TooLarge) => return Some(self.too_large(bundle, &conn_tx)),
+                Err(SendError::Closed) => {
+                    debug!("Connection failed to transfer bundle");
+                    self.inner
+                        .lock()
+                        .trace_expect("Failed to lock mutex")
+                        .active
+                        .remove(&local_addr);
+                }
+            }
+        }
+        None
+    }
+
+    /// The outcome of a transfer [`ConnectionTx::send`] refused as too large.
+    ///
+    /// `Failed` without offering the bundle to another session, as the pool's
+    /// sessions all reach one peer.
+    fn too_large(&self, bundle: &Bytes, conn_tx: &ConnectionTx) -> TransferOutcome {
+        debug!(
+            "Bundle of {} bytes exceeds the Transfer MTU of {} bytes of a session at {}",
+            bundle.len(),
+            conn_tx.transfer_mtu(),
+            self.remote_addr
+        );
+        TransferOutcome::Failed
     }
 }
 
@@ -405,12 +480,16 @@ impl ConnectionRegistry {
     }
 
     /// `None` while no session is registered at the address.
+    ///
+    /// Only for a refusal before a bundle is accepted: [`ConnectionTx::send`]
+    /// refuses a bundle longer than its own session's Transfer MTU whatever this
+    /// returned.
     pub fn transfer_mtu(&self, remote_addr: &SocketAddr) -> Option<u64> {
         self.pools
             .lock()
             .trace_expect("Failed to lock mutex")
             .get(remote_addr)
-            .map(|pool| pool.transfer_mtu())
+            .and_then(|pool| pool.transfer_mtu())
     }
 
     pub fn transfer_permits(&self, remote_addr: SocketAddr) -> Arc<Semaphore> {
@@ -652,7 +731,7 @@ mod tests {
     use hardy_bpv7::{bundle::Id, eid::IpnNodeId};
     use tokio::spawn;
     use tokio::{
-        sync::TryAcquireError,
+        sync::{TryAcquireError, mpsc::error::TryRecvError},
         time::{Duration, timeout},
     };
     // `Id` is the bundle ID; tracing's span ID is aliased.
@@ -828,12 +907,15 @@ mod tests {
     }
 
     fn conn(port: u16) -> (Connection, ConnectionRx) {
+        conn_with_mtu(port, u64::MAX)
+    }
+
+    fn conn_with_mtu(port: u16, transfer_mtu: u64) -> (Connection, ConnectionRx) {
         let (tx, rx) = mpsc::channel(1);
         (
             Connection {
-                tx,
+                tx: ConnectionTx::new(tx, transfer_mtu),
                 local_addr: addr(port),
-                transfer_mtu: u64::MAX,
             },
             rx,
         )
@@ -1040,14 +1122,94 @@ mod tests {
         assert_eq!(registry.transfer_mtu(&addr(4556)), None);
 
         for (port, transfer_mtu) in [(1, 100), (2, 50), (3, 80)] {
-            let (mut conn, _rx) = conn(port);
-            conn.transfer_mtu = transfer_mtu;
+            let (conn, _rx) = conn_with_mtu(port, transfer_mtu);
             registry
                 .register_session(Arc::new(MockSink), conn, addr(4556), Origin::Dialled, None)
                 .await;
         }
-
         assert_eq!(registry.transfer_mtu(&addr(4556)), Some(50));
+
+        // A busy session counts as much as an idle one.
+        make_busy(&registry.pools.lock().unwrap()[&addr(4556)]);
+        assert_eq!(registry.transfer_mtu(&addr(4556)), Some(50));
+
+        registry.unregister_session(&addr(2), &addr(4556)).await;
+        assert_eq!(registry.transfer_mtu(&addr(4556)), Some(80));
+    }
+
+    // RFC 9174 Section 4.6.
+    #[tokio::test]
+    async fn connection_tx_refuses_a_bundle_over_its_transfer_mtu() {
+        let (conn, mut rx) = conn_with_mtu(1, 8);
+
+        // A generous regression bound: a bundle offered to the session would
+        // wait for an outcome no one sends.
+        let r = timeout(
+            Duration::from_secs(10),
+            conn.tx.send(Bytes::from_static(b"123456789")),
+        )
+        .await
+        .expect("the bundle was offered to the session");
+
+        assert_eq!(r, Err(SendError::TooLarge));
+        assert_eq!(rx.try_recv().err(), Some(TryRecvError::Empty));
+    }
+
+    #[tokio::test]
+    async fn connection_tx_reports_a_session_that_ended() {
+        let (conn, rx) = conn(1);
+        drop(rx);
+
+        let r = conn.tx.send(Bytes::from_static(b"bundle")).await;
+
+        assert_eq!(r, Err(SendError::Closed));
+    }
+
+    // RFC 9174 Section 4.6: the session stays in the pool for the bundles it
+    // can carry, the next of exactly its Transfer MTU.
+    #[tokio::test]
+    async fn forward_fails_a_bundle_over_the_sessions_transfer_mtu() {
+        let registry = registry();
+        let (conn, mut rx) = conn_with_mtu(1, 8);
+        registry
+            .register_session(Arc::new(MockSink), conn, addr(4556), Origin::Dialled, None)
+            .await;
+
+        // A generous regression bound: a bundle offered to the session would
+        // wait for an outcome no one sends.
+        let r = timeout(
+            Duration::from_secs(10),
+            registry.forward(&addr(4556), Bytes::from_static(b"123456789"), OnBusy::Dial),
+        )
+        .await
+        .expect("the bundle was offered to the session");
+        assert_eq!(r, Ok(TransferOutcome::Failed));
+        assert_eq!(rx.try_recv().err(), Some(TryRecvError::Empty));
+
+        serve_completed(rx);
+        let r = registry
+            .forward(&addr(4556), Bytes::from_static(b"12345678"), OnBusy::Dial)
+            .await;
+        assert_eq!(r, Ok(TransferOutcome::Completed));
+    }
+
+    // RFC 9174 Section 4.6, on a session already carrying another transfer.
+    #[tokio::test]
+    async fn queued_bundle_over_the_sessions_transfer_mtu_fails() {
+        let (conn, _rx) = conn_with_mtu(1, 8);
+        let pool = ConnectionPool::new(conn, Origin::Accepted, Arc::new(MockSink), addr(4556), 6);
+        make_busy(&pool);
+
+        // A generous regression bound: a bundle offered to the session would
+        // wait for an outcome no one sends.
+        let r = timeout(
+            Duration::from_secs(10),
+            pool.try_send(Bytes::from_static(b"123456789"), OnBusy::Queue),
+        )
+        .await
+        .expect("the bundle was offered to the session");
+
+        assert_eq!(r, Ok(TransferOutcome::Failed));
     }
 
     // `add` is the path the constructor's check does not cover.
