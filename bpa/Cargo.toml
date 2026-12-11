@@ -11,6 +11,11 @@ categories = ["network-programming"]
 exclude = ["docs/"]
 description = "Bundle Processing Agent library implementing RFC 9171"
 
+# With its default features, docs.rs would show neither the serde impls nor
+# StoredBundle and StoredBundleRef.
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
 default = ["rfc9173", "tokio"]
 rfc9173 = ["hardy-bpv7/rfc9173"]
