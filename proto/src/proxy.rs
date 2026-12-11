@@ -1,7 +1,11 @@
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::{
+    num::{NonZeroU32, NonZeroUsize},
+    sync::atomic::{AtomicU32, Ordering},
+};
 use std::collections::HashMap;
 
-use hardy_async::sync::spin::Mutex;
+use hardy_async::{available_parallelism, sync::spin::Mutex};
+use tonic::{Status, Streaming};
 
 use super::*;
 
@@ -43,6 +47,25 @@ pub trait ProxyHandler: Send + Sync {
 /// returns immediately (reader is dead, no one to correlate the response).
 type PendingMap<R> =
     Arc<Mutex<Option<HashMap<u32, tokio::sync::oneshot::Sender<Result<R, tonic::Status>>>>>>;
+
+/// The default bound on the inbound requests one proxy handles at once: the
+/// available parallelism, which suits requests that are short or
+/// CPU-bound. A component whose inbound requests are long round trips it
+/// declares as lanes sizes its proxy with [`handlers_for_lanes`] instead.
+pub fn default_handlers() -> NonZeroUsize {
+    available_parallelism()
+}
+
+/// The bound on the inbound requests one proxy handles at once for a
+/// component declaring `lanes` concurrent ones (a service's delivery
+/// lanes, a CLA's forward lanes): enough handlers for that many to be in
+/// flight together, plus [`default_handlers`] more, so the component's
+/// other requests (status notifications, peer events) never queue behind
+/// its lanes. The sum, rather than the larger of the two, keeps those
+/// extra handlers whatever the lane count.
+pub fn handlers_for_lanes(lanes: NonZeroU32) -> NonZeroUsize {
+    default_handlers().saturating_add(usize::try_from(lanes.get()).unwrap_or(usize::MAX))
+}
 
 /// Writer half: reads from a channel and sends on the gRPC outbound stream.
 ///
@@ -105,6 +128,7 @@ where
         pending: PendingMap<R::Msg>,
         handler: Arc<dyn ProxyHandler<SMsg = S::Msg, RMsg = R::Msg>>,
         tasks: hardy_async::TaskPool,
+        handlers: NonZeroUsize,
     ) -> Self {
         Self {
             stream,
@@ -113,7 +137,7 @@ where
             handler,
             tasks,
             permits: Arc::new(tokio::sync::Semaphore::new(
-                hardy_async::available_parallelism().get(),
+                handlers.get().min(tokio::sync::Semaphore::MAX_PERMITS),
             )),
         }
     }
@@ -264,37 +288,16 @@ where
         }
     }
 
-    /// Synchronous receive-then-send for the pre-proxy handshake phase.
-    /// Used before `run()` is called, when the caller owns both halves directly.
-    pub async fn recv<F, Fut>(
-        channel_sender: &mut Sender<S>,
-        channel_receiver: &mut tonic::Streaming<R>,
-        f: F,
-    ) -> Result<(), tonic::Status>
-    where
-        F: FnOnce(R::Msg) -> Fut,
-        Fut: Future<Output = Result<S::Msg, tonic::Status>>,
-    {
-        let msg = channel_receiver
-            .message()
-            .await?
-            .ok_or(tonic::Status::unavailable("Server shut down"))?;
-
-        let msg_id = msg.msg_id();
-        let msg = f(msg.msg()?).await?;
-
-        channel_sender
-            .send(S::compose(msg_id, msg))
-            .await
-            .map_err(|e| tonic::Status::unavailable(format!("Server shut down: {e}")))
-    }
-
     /// Start the proxy.
     ///
     /// `side` selects the request-id parity for this end (see [`Side`]); the
-    /// two ends of a connection must pass opposite sides. The reader, writer,
-    /// and per-request handlers all run on one task pool. Call `shutdown()` to
-    /// cancel and drain them, or drop the proxy to cancel them.
+    /// two ends of a connection must pass opposite sides. `handlers` bounds
+    /// how many inbound requests are handled at once ([`default_handlers`],
+    /// or [`handlers_for_lanes`] for a component declaring lanes); further
+    /// requests wait for a handler without stalling the reader. The reader,
+    /// writer, and per-request handlers all run on one task pool. Call
+    /// `shutdown()` to cancel and drain them, or drop the proxy to cancel
+    /// them.
     ///
     /// After this call, use `call()` to send messages and await responses.
     pub fn run(
@@ -302,6 +305,7 @@ where
         channel_receiver: tonic::Streaming<R>,
         handler: Box<dyn ProxyHandler<SMsg = S::Msg, RMsg = R::Msg>>,
         side: Side,
+        handlers: NonZeroUsize,
     ) -> Self {
         let tasks = hardy_async::TaskPool::new();
         let (write_tx, write_rx) = tokio::sync::mpsc::channel(16);
@@ -318,6 +322,7 @@ where
             pending.clone(),
             Arc::from(handler),
             tasks.clone(),
+            handlers,
         );
         hardy_async::spawn!(tasks, "rpc_proxy_reader", async move { reader.run().await });
 
@@ -387,6 +392,65 @@ where
             return;
         }
         self.tasks.shutdown().await;
+    }
+}
+
+impl<T, R> RpcProxy<Result<T, Status>, R>
+where
+    R: RecvMsg + Send + 'static,
+    R::Msg: Send,
+    T: SendMsg + Send + 'static,
+    T::Msg: Send,
+{
+    /// Receives the client's registration and runs `f` on it, before the
+    /// session's proxy is started.
+    ///
+    /// Returns the message id and the reply, which the caller sends with
+    /// [`RpcProxy::reply`] once the proxy is running, so that the client never
+    /// receives the reply while the server still cannot call it. A
+    /// registration `f` rejects is relayed to the client as the stream's
+    /// terminal status.
+    ///
+    /// # Errors
+    ///
+    /// Returns the stream's error if the client's first message cannot be
+    /// read, `UNAVAILABLE` if the stream ends before it, or the status `f`
+    /// rejected the registration with.
+    pub async fn handshake<F, Fut>(
+        channel_sender: &mut Sender<Result<T, Status>>,
+        channel_receiver: &mut Streaming<R>,
+        f: F,
+    ) -> Result<(u32, T::Msg), Status>
+    where
+        F: FnOnce(R::Msg) -> Fut,
+        Fut: Future<Output = Result<T::Msg, Status>>,
+    {
+        let msg = channel_receiver
+            .message()
+            .await?
+            .ok_or(Status::unavailable("Server shut down"))?;
+
+        let msg_id = msg.msg_id();
+        match f(msg.msg()?).await {
+            Ok(reply) => Ok((msg_id, reply)),
+            Err(status) => {
+                // Best effort: a disconnected client cannot receive it.
+                let _ = channel_sender.send(Err(status.clone())).await;
+                Err(status)
+            }
+        }
+    }
+
+    /// Sends the reply to a [`RpcProxy::handshake`] through the running proxy.
+    ///
+    /// # Errors
+    ///
+    /// Returns `UNAVAILABLE` if the proxy's writer has already stopped.
+    pub async fn reply(&self, msg_id: u32, msg: T::Msg) -> Result<(), Status> {
+        self.write_tx
+            .send(Ok(T::compose(msg_id, msg)))
+            .await
+            .map_err(|e| Status::unavailable(format!("Server shut down: {e}")))
     }
 }
 

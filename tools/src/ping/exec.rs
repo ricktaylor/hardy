@@ -5,7 +5,10 @@ use std::sync::{
 
 use anyhow::anyhow;
 use hardy_async::{TaskPool, signal::listen_for_cancel};
-use hardy_bpa::bpa::{Bpa, BpaRegistration};
+use hardy_bpa::{
+    bpa::{Bpa, BpaRegistration},
+    lanes::Lanes,
+};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
@@ -101,9 +104,13 @@ async fn exec_inner(
     cancel_token: &CancellationToken,
     service: Arc<service::Service>,
 ) -> anyhow::Result<()> {
-    bpa.register_service(args.source.service().clone(), service.clone())
-        .await
-        .map_err(|e| anyhow!("Failed to register as {}: {e}", args.source))?;
+    bpa.register_service(
+        args.source.service().clone(),
+        service.clone(),
+        Lanes::Serial,
+    )
+    .await
+    .map_err(|e| anyhow!("Failed to register as {}: {e}", args.source))?;
 
     for seq_no in 0..args.count.unwrap_or(u32::MAX) {
         service.send(args, seq_no).await?;

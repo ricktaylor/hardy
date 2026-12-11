@@ -8,24 +8,48 @@ use core::{
     ops::Range,
     time::Duration,
 };
+use std::{
+    borrow::Cow,
+    collections::VecDeque,
+    env,
+    slice::from_ref,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread::available_parallelism,
+};
+
+use futures::future::pending;
+// Aliased: `ChannelSender`, beside the `stream::Sender` trait.
+use hardy_async::{
+    channel::{Sender as ChannelSender, bounded, unbounded},
+    sync::spin::Once,
+};
 #[cfg(feature = "rfc9173")]
-use hardy_bpa::bundle::{Bundle, BundleMetadata, BundleStatus};
+use hardy_bpa::bundle::{BundleMetadata, BundleStatus};
+#[cfg(feature = "rfc9173")]
+use hardy_bpa::keys::KeyProvider;
 use hardy_bpa::{
     Bytes, async_trait,
     bpa::{Bpa, BpaRegistration},
-    cla,
+    builder::BpaBuilder,
+    bundle::Bundle,
+    cla::{self, Acceptance, Cla, ClaAddress, ClaInit, ForwardBundleResult, Sink, TransferOutcome},
     filter::{
         Classifier, ClassifyContext, RewriteContext, Rewriter, Verdict, pack::FilterPack,
         slots::MetadataDelta,
     },
+    lanes::Lanes,
     node_ids::NodeIds,
+    policy::{EgressQueue, EgressQueueSet, FlowController, FlowControllerFactory},
     routing::{RouteAction, RoutingAgent, RoutingSink, StaticRoutingAgent},
-    services,
+    services::{self, Application, ApplicationSink, SendOptions, ServiceSink, StatusNotify},
     storage::{
         BundleMemStorage, BundleStorage, MetadataMemStorage, MetadataStorage, RecoveryResponse,
         Result as StorageResult,
     },
-    stream::{Receiver, Segment, Sender, buffer_stream},
+    stream::{Receiver, RecvError, Segment, Sender, buffer_stream},
 };
 // Aliased: this file names several crates' `Error`s.
 use hardy_bpv7::{
@@ -45,37 +69,37 @@ use hardy_bpv7::{
     reader::{Availability, Reader},
     status_report::{AdministrativeRecord, BundleStatusReport, ReasonCode, StatusAssertion},
 };
-// Aliased: the key type, beside the block `Type` imported above.
-#[cfg(feature = "rfc9173")]
-use hardy_bpa::keys::KeyProvider;
+// Aliased: `Bpv7Bundle`, beside hardy_bpa's `Bundle`, and the key `KeyType`,
+// beside the block `Type`.
 #[cfg(feature = "rfc9173")]
 use hardy_bpv7::{
+    Bundle as Bpv7Bundle,
     block::BibCoverage,
     bpsec::{
         Role, Roles, SecurityServices,
-        encryptor::{Context as EncryptContext, Encryptor},
+        encryptor::{self, Encryptor},
         key::{EncAlgorithm, Key, KeyAlgorithm, KeySet, KeySource, Operation, Type as KeyType},
         rfc9173::ScopeFlags,
         signer::{self, Signer},
     },
 };
+// Aliased: `cbor_parse` and `CborBytes`, beside hardy_bpv7's `parse` and
+// hardy_bpa's `Bytes`.
 use hardy_cbor::{
-    decode::skip_value,
-    encode::{Raw, emit, emit_array},
+    decode::{parse as cbor_parse, skip_value},
+    encode::{Bytes as CborBytes, Raw, emit, emit_array},
 };
 #[cfg(feature = "rfc9173")]
 use rand::{TryRng, rngs::SysRng};
-use std::{
-    borrow::Cow,
-    collections::VecDeque,
-    env,
-    slice::from_ref,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-    thread::available_parallelism,
+// Aliased: `TimeDuration`, beside `core::time::Duration`.
+use time::{Duration as TimeDuration, OffsetDateTime};
+use tokio::{
+    spawn,
+    time::{Instant, timeout},
 };
+
+#[cfg(feature = "rfc9173")]
+use crate::common::verify_all_bibs;
 
 mod common;
 
@@ -124,9 +148,7 @@ impl cla::Cla for PipelineCla {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Test Application — receives delivered bundles via a channel
-// ---------------------------------------------------------------------------
 
 struct TestApp {
     sink: hardy_async::sync::spin::Once<Box<dyn services::ApplicationSink>>,
@@ -179,9 +201,7 @@ impl services::Application for TestApp {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Inline Echo Service — swaps source/destination and sends back
-// ---------------------------------------------------------------------------
 
 struct EchoService {
     sink: hardy_async::sync::spin::Once<Box<dyn services::ServiceSink>>,
@@ -247,9 +267,7 @@ impl services::Service for EchoService {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Timed CLA — captures arrival time inside forward() for accurate benchmarking
-// ---------------------------------------------------------------------------
 
 struct TimedCla {
     sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
@@ -295,9 +313,7 @@ impl cla::Cla for TimedCla {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Helper: print system info for benchmark context
-// ---------------------------------------------------------------------------
 
 fn print_system_info() {
     use std::fs;
@@ -358,9 +374,7 @@ fn print_system_info() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // Helper: build a bundle as raw bytes
-// ---------------------------------------------------------------------------
 
 fn build_bundle(source: &Eid, destination: &Eid, payload: &[u8]) -> Bytes {
     let (_, data) = Builder::new(source.clone(), destination.clone())
@@ -370,9 +384,7 @@ fn build_bundle(source: &Eid, destination: &Eid, payload: &[u8]) -> Bytes {
     Bytes::from(data)
 }
 
-// ---------------------------------------------------------------------------
 // INT-BPA-01: App-to-CLA Routing
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_to_cla_routing() {
@@ -405,7 +417,7 @@ async fn app_to_cla_routing() {
     // Register an application to send from
     let (app, _app_rx) = TestApp::new();
     let source_eid = bpa
-        .register_application(Service::Ipn(42), app.clone())
+        .register_application(Service::Ipn(42), app.clone(), Lanes::Serial)
         .await
         .unwrap();
 
@@ -512,7 +524,7 @@ impl BundleStorage for SavedBundles {
 async fn stored_from(saved_rx: &flume::Receiver<Bytes>, source: &Eid) -> Parsed {
     loop {
         // Event-driven wait; the timeout only bounds a regression.
-        let data = tokio::time::timeout(tokio::time::Duration::from_secs(5), saved_rx.recv_async())
+        let data = timeout(Duration::from_secs(5), saved_rx.recv_async())
             .await
             .expect("timeout waiting for the stored bundle")
             .expect("channel closed");
@@ -550,7 +562,7 @@ struct FixedKeys(Vec<Key>);
 
 #[cfg(feature = "rfc9173")]
 impl KeyProvider for FixedKeys {
-    fn key_source(&self, _bundle: &hardy_bpv7::Bundle, _data: &[u8]) -> Box<dyn KeySource> {
+    fn key_source(&self, _bundle: &Bpv7Bundle, _data: &[u8]) -> Box<dyn KeySource> {
         Box::new(KeySet::new(self.0.clone()))
     }
 }
@@ -559,13 +571,13 @@ impl KeyProvider for FixedKeys {
 // the no-literal-keys rule.
 #[cfg(feature = "rfc9173")]
 fn generated_keys() -> (Key, Key) {
-    let generated = || {
+    let octet_sequence = || {
         let mut k = vec![0u8; 32];
         SysRng.try_fill_bytes(&mut k).unwrap();
         KeyType::octet_sequence(k)
     };
     let sign_key = Key {
-        key_type: generated(),
+        key_type: octet_sequence(),
         key_algorithm: Some(KeyAlgorithm::HS256),
         enc_algorithm: None,
         operations: Some([Operation::Sign, Operation::Verify].into_iter().collect()),
@@ -573,7 +585,7 @@ fn generated_keys() -> (Key, Key) {
         key_use: None,
     };
     let enc_key = Key {
-        key_type: generated(),
+        key_type: octet_sequence(),
         key_algorithm: None,
         enc_algorithm: Some(EncAlgorithm::A256GCM),
         operations: Some(
@@ -626,15 +638,15 @@ fn with_protected_per_hop_blocks(source: &Eid, dest: &Eid, previous: &Eid) -> (B
             &sign_key,
         )
         .expect("sign the Bundle Age");
-    let signed = parse(Bytes::from(
+    let bundle = parse(Bytes::from(
         signer.rebuild().expect("rebuild the signed bundle"),
     ))
     .unwrap();
-    let mut encryptor = Encryptor::new(&signed.bundle, &signed.data);
+    let mut encryptor = Encryptor::new(&bundle.bundle, &bundle.data);
     encryptor
         .encrypt_block(
             number(Type::PreviousNode),
-            EncryptContext::AES_GCM(Default::default()),
+            encryptor::Context::AES_GCM(Default::default()),
             previous.clone(),
             &enc_key,
         )
@@ -642,7 +654,7 @@ fn with_protected_per_hop_blocks(source: &Eid, dest: &Eid, previous: &Eid) -> (B
     encryptor
         .encrypt_block(
             number(Type::HopCount),
-            EncryptContext::AES_GCM(Default::default()),
+            encryptor::Context::AES_GCM(Default::default()),
             previous.clone(),
             &enc_key,
         )
@@ -664,16 +676,16 @@ async fn accepted_per_hop_blocks_are_stored_in_plaintext() {
 
     let (bpa, saved_rx, _) = keyed_node_receiving(keys, None, inbound).await;
 
-    let stored = stored_from(&saved_rx, &source).await;
+    let bundle = stored_from(&saved_rx, &source).await;
     assert!(
-        stored.bundle.blocks.values().all(|b| b.bcb.is_none()
+        bundle.bundle.blocks.values().all(|b| b.bcb.is_none()
             && b.bib == BibCoverage::None
             && !matches!(b.block_type, Type::BlockIntegrity | Type::BlockSecurity)),
         "every operation on the per-hop blocks is accepted"
     );
-    assert_eq!(stored.per_hop.previous_node, Some(previous));
-    assert_eq!(stored.per_hop.bundle_age.map(u64::from), Some(5_000));
-    assert_eq!(stored.per_hop.hop_count.map(|h| h.count), Some(1));
+    assert_eq!(bundle.per_hop.previous_node, Some(previous));
+    assert_eq!(bundle.per_hop.bundle_age.map(u64::from), Some(5_000));
+    assert_eq!(bundle.per_hop.hop_count.map(|h| h.count), Some(1));
 
     bpa.shutdown().await;
 }
@@ -706,7 +718,7 @@ fn unclocked_with_protected_bundle_age(signed: bool, altered: bool) -> (Bytes, K
         .expect("the Bundle Age is present")
         .0;
     let (sign_key, enc_key) = generated_keys();
-    let (protected, key) = if signed {
+    let (data, key) = if signed {
         let mut signer = Signer::new(&built, &data);
         signer
             .sign_block(
@@ -723,7 +735,7 @@ fn unclocked_with_protected_bundle_age(signed: bool, altered: bool) -> (Bytes, K
         encryptor
             .encrypt_block(
                 age,
-                EncryptContext::AES_GCM(Default::default()),
+                encryptor::Context::AES_GCM(Default::default()),
                 previous,
                 &enc_key,
             )
@@ -731,7 +743,7 @@ fn unclocked_with_protected_bundle_age(signed: bool, altered: bool) -> (Bytes, K
         let encrypted = encryptor.rebuild().expect("rebuild the encrypted bundle");
         (encrypted, enc_key)
     };
-    let mut inbound = Vec::from(protected);
+    let mut inbound = Vec::from(data);
     if altered {
         // The last byte of the block's data: the value changes, the CBOR
         // still decodes, and a ciphertext no longer authenticates.
@@ -847,10 +859,10 @@ async fn keyed_node_under(
         .as_slice(),
     )
     .unwrap();
-    let (saved, saved_rx, deleted_rx) = SavedBundles::with_deletions();
+    let (storage, saved_rx, deleted_rx) = SavedBundles::with_deletions();
     let mut builder = Bpa::builder()
         .node_ids(node_ids)
-        .bundle_storage(saved)
+        .bundle_storage(storage)
         .status_reports(true)
         .key_provider(Arc::new(FixedKeys(keys)));
     if let Some(metadata) = metadata {
@@ -901,15 +913,12 @@ async fn receive_in(cla: &PipelineCla, inbound: Bytes, segments: usize) {
     if let Some(Segment::Next(last)) = split.pop() {
         split.push(Segment::Final(last));
     }
-    let (tx, mut rx) = hardy_async::channel::bounded(1);
+    let (tx, mut rx) = bounded(1);
     // A gate that rejects the bundle returns before draining the rest,
     // which the producer then stops sending.
-    let producer = tokio::spawn(async move {
+    let handle = spawn(async move {
         for segment in split {
-            if hardy_async::channel::Sender::send(&tx, segment)
-                .await
-                .is_err()
-            {
+            if ChannelSender::send(&tx, segment).await.is_err() {
                 break;
             }
         }
@@ -924,7 +933,7 @@ async fn receive_in(cla: &PipelineCla, inbound: Bytes, segments: usize) {
         cla::Acceptance::Accepted
     );
     drop(rx);
-    producer.await.unwrap();
+    handle.await.unwrap();
 }
 
 // Announces `role` on every security operation each block of its types
@@ -1013,7 +1022,7 @@ fn with_roles(roles: &[(Type, Roles)]) -> Option<FilterPack> {
 async fn sent_status_report(sent_rx: &flume::Receiver<Bytes>) -> BundleStatusReport {
     loop {
         // Event-driven wait; the timeout only bounds a regression.
-        let sent = tokio::time::timeout(Duration::from_secs(5), sent_rx.recv_async())
+        let sent = timeout(Duration::from_secs(5), sent_rx.recv_async())
             .await
             .expect("timeout waiting for the status report")
             .expect("channel closed");
@@ -1025,7 +1034,7 @@ async fn sent_status_report(sent_rx: &flume::Receiver<Bytes>) -> BundleStatusRep
             .payload(&sent.data)
             .expect("the report's payload is resident");
         let AdministrativeRecord::BundleStatusReport(status) =
-            hardy_cbor::decode::parse(body).expect("the payload is an admin record");
+            cbor_parse(body).expect("the payload is an admin record");
         return status;
     }
 }
@@ -1118,8 +1127,8 @@ fn with_signed_block(
         vec![block]
     };
     let (sign_key, _) = generated_keys();
-    let signed = signed_by_source(&parsed, &targets, &sign_key);
-    (signed.data, block, sign_key)
+    let parsed = signed_by_source(&parsed, &targets, &sign_key);
+    (parsed.data, block, sign_key)
 }
 
 // A bundle whose source signed its type 199 block, and the payload too where
@@ -1158,7 +1167,7 @@ fn protected_block(
     } else {
         parsed
     };
-    let signed = if altered {
+    let bundle = if altered {
         // The block carries no CRC, so the altered block still parses and
         // the alteration reaches the security checks.
         let start = usize::try_from(signed.bundle.blocks[&block].payload_range().start).unwrap();
@@ -1168,12 +1177,12 @@ fn protected_block(
     } else {
         signed
     };
-    let mut encrypting = Encryptor::new(&signed.bundle, &signed.data);
+    let mut encrypting = Encryptor::new(&bundle.bundle, &bundle.data);
     for &n in &targets {
         encrypting
             .encrypt_block(
                 n,
-                EncryptContext::AES_GCM(shared_scope()),
+                encryptor::Context::AES_GCM(shared_scope()),
                 source.clone(),
                 &enc_key,
             )
@@ -1197,15 +1206,15 @@ async fn an_announced_block_is_stored_without_its_operations() {
     let (bpa, saved_rx, _) =
         keyed_node_receiving(keys, accepting(&[Type::Unrecognised(199)]), inbound).await;
 
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     assert!(
-        stored.bundle.blocks.values().all(|b| b.bcb.is_none()
+        bundle.bundle.blocks.values().all(|b| b.bcb.is_none()
             && b.bib == BibCoverage::None
             && !matches!(b.block_type, Type::BlockIntegrity | Type::BlockSecurity)),
         "every operation on the announced block is accepted"
     );
     assert_eq!(
-        stored.bundle.blocks[&block].payload(&stored.data),
+        bundle.bundle.blocks[&block].payload(&bundle.data),
         Some(b"announced".as_slice())
     );
     bpa.shutdown().await;
@@ -1222,13 +1231,13 @@ async fn an_announced_block_without_its_key_is_discarded() {
     let (bpa, saved_rx, _) =
         keyed_node_receiving(Vec::new(), accepting(&[Type::Unrecognised(199)]), inbound).await;
 
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     assert!(
-        !stored.bundle.blocks.contains_key(&block),
+        !bundle.bundle.blocks.contains_key(&block),
         "the block is discarded"
     );
     assert!(
-        stored.bundle.blocks.values().all(|b| b.bcb.is_none()),
+        bundle.bundle.blocks.values().all(|b| b.bcb.is_none()),
         "with its BCB"
     );
     bpa.shutdown().await;
@@ -1240,7 +1249,7 @@ async fn an_announced_block_without_its_key_is_discarded() {
 #[cfg(feature = "rfc9173")]
 #[tokio::test]
 async fn an_announced_block_without_a_security_operation_is_discarded() {
-    let (received, block) = with_block_199(
+    let (original, block) = with_block_199(
         REMOTE,
         BlockFlags {
             report_on_failure: true,
@@ -1255,13 +1264,13 @@ async fn an_announced_block_without_a_security_operation_is_discarded() {
             Type::Unrecognised(199),
             Roles::each(Role::Acceptor, SecurityServices::BOTH),
         )]),
-        received.data,
+        original.data,
     )
     .await;
 
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     assert!(
-        !stored.bundle.blocks.contains_key(&block),
+        !bundle.bundle.blocks.contains_key(&block),
         "the block is discarded"
     );
     let status = sent_status_report(&sent_rx).await;
@@ -1276,7 +1285,7 @@ async fn an_announced_block_without_a_security_operation_is_discarded() {
 #[cfg(feature = "rfc9173")]
 #[tokio::test]
 async fn an_announced_payload_without_a_security_operation_deletes_the_bundle() {
-    let (received, _) = with_block_199(
+    let (bundle, _) = with_block_199(
         REMOTE,
         BlockFlags::default(),
         Flags {
@@ -1291,7 +1300,7 @@ async fn an_announced_payload_without_a_security_operation_deletes_the_bundle() 
             Type::Payload,
             Roles::each(Role::Acceptor, SecurityServices::BOTH),
         )]),
-        received.data,
+        bundle.data,
     )
     .await;
 
@@ -1310,19 +1319,19 @@ async fn an_announced_payload_without_a_security_operation_deletes_the_bundle() 
 #[tokio::test]
 async fn an_announced_block_tied_to_the_payload_is_a_failed_acceptance() {
     let (inbound, block, keys) = with_protected_block(REMOTE, BlockFlags::default(), true, true);
-    let received = parse(inbound.clone()).unwrap();
+    let original = parse(inbound.clone()).unwrap();
 
     let (bpa, saved_rx, _) =
         keyed_node_receiving(keys, accepting(&[Type::Unrecognised(199)]), inbound).await;
 
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     assert_eq!(
-        stored.bundle.blocks[&block].payload(&stored.data),
-        received.bundle.blocks[&block].payload(&received.data),
+        bundle.bundle.blocks[&block].payload(&bundle.data),
+        original.bundle.blocks[&block].payload(&original.data),
         "the block stays as received"
     );
     assert!(
-        stored
+        bundle
             .bundle
             .blocks
             .values()
@@ -1330,7 +1339,7 @@ async fn an_announced_block_tied_to_the_payload_is_a_failed_acceptance() {
         "with the BIB"
     );
     assert!(
-        stored.bundle.blocks[&1].bcb.is_some(),
+        bundle.bundle.blocks[&1].bcb.is_some(),
         "the payload travels encrypted"
     );
     bpa.shutdown().await;
@@ -1349,18 +1358,18 @@ async fn an_announced_block_tied_to_an_announced_payload_is_accepted_with_it() {
 
         let (bpa, saved_rx, _, _) = keyed_node_receiving_in(keys, pack, inbound, segments).await;
 
-        let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+        let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
         assert!(
-            stored.bcbs.is_empty() && stored.bibs.is_empty(),
+            bundle.bcbs.is_empty() && bundle.bibs.is_empty(),
             "{segments} segments: every operation is accepted"
         );
         assert_eq!(
-            stored.bundle.blocks[&block].payload(&stored.data),
+            bundle.bundle.blocks[&block].payload(&bundle.data),
             Some(b"announced".as_slice()),
             "{segments} segments"
         );
         assert_eq!(
-            stored.bundle.blocks[&1].payload(&stored.data),
+            bundle.bundle.blocks[&1].payload(&bundle.data),
             Some(b"payload".as_slice()),
             "{segments} segments"
         );
@@ -1376,19 +1385,19 @@ async fn an_announced_block_tied_to_an_announced_payload_is_accepted_with_it() {
 async fn a_designated_block_this_node_verifies_travels_as_received() {
     let (inbound, block, key) =
         with_signed_block(REMOTE, BlockFlags::default(), false, Flags::default());
-    let received = parse(inbound.clone()).unwrap();
+    let original = parse(inbound.clone()).unwrap();
 
     let (bpa, saved_rx, _) =
         keyed_node_receiving(vec![key], verifying(&[Type::Unrecognised(199)]), inbound).await;
 
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     assert_eq!(
-        stored.bundle.blocks[&block].payload(&stored.data),
-        received.bundle.blocks[&block].payload(&received.data),
+        bundle.bundle.blocks[&block].payload(&bundle.data),
+        original.bundle.blocks[&block].payload(&original.data),
         "the block stays as received"
     );
     assert_eq!(
-        stored.bundle.blocks[&block].bib, received.bundle.blocks[&block].bib,
+        bundle.bundle.blocks[&block].bib, original.bundle.blocks[&block].bib,
         "under its BIB"
     );
     bpa.shutdown().await;
@@ -1413,13 +1422,13 @@ async fn a_designated_block_without_its_key_is_discarded() {
     let (bpa, saved_rx, sent_rx) =
         keyed_node_receiving(Vec::new(), verifying(&[Type::Unrecognised(199)]), inbound).await;
 
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     assert!(
-        !stored.bundle.blocks.contains_key(&block),
+        !bundle.bundle.blocks.contains_key(&block),
         "the block is discarded"
     );
     assert!(
-        stored
+        bundle
             .bundle
             .blocks
             .values()
@@ -1468,7 +1477,7 @@ async fn a_designated_block_without_its_key_deletes_the_bundle_its_flags_protect
 #[cfg(feature = "rfc9173")]
 #[tokio::test]
 async fn a_designated_block_without_an_integrity_operation_is_discarded() {
-    let (received, block) = with_block_199(
+    let (original, block) = with_block_199(
         REMOTE,
         BlockFlags {
             report_on_failure: true,
@@ -1483,13 +1492,13 @@ async fn a_designated_block_without_an_integrity_operation_is_discarded() {
             Type::Unrecognised(199),
             Roles::each(Role::Verifier, SecurityServices::INTEGRITY),
         )]),
-        received.data,
+        original.data,
     )
     .await;
 
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     assert!(
-        !stored.bundle.blocks.contains_key(&block),
+        !bundle.bundle.blocks.contains_key(&block),
         "the block is discarded"
     );
     let status = sent_status_report(&sent_rx).await;
@@ -1504,7 +1513,7 @@ async fn a_designated_block_without_an_integrity_operation_is_discarded() {
 #[cfg(feature = "rfc9173")]
 #[tokio::test]
 async fn a_designated_payload_without_an_integrity_operation_deletes_the_bundle() {
-    let (received, _) = with_block_199(
+    let (bundle, _) = with_block_199(
         REMOTE,
         BlockFlags::default(),
         Flags {
@@ -1519,7 +1528,7 @@ async fn a_designated_payload_without_an_integrity_operation_deletes_the_bundle(
             Type::Payload,
             Roles::each(Role::Verifier, SecurityServices::INTEGRITY),
         )]),
-        received.data,
+        bundle.data,
     )
     .await;
 
@@ -1537,7 +1546,7 @@ async fn a_designated_payload_without_an_integrity_operation_deletes_the_bundle(
 #[cfg(feature = "rfc9173")]
 #[tokio::test]
 async fn a_designated_block_in_an_unsupported_context_is_discarded_with_its_bib() {
-    let (received, block) = with_block_199(
+    let (original, block) = with_block_199(
         REMOTE,
         BlockFlags {
             report_on_failure: true,
@@ -1547,18 +1556,18 @@ async fn a_designated_block_in_an_unsupported_context_is_discarded_with_its_bib(
     );
     // A BIB with an unrecognised security context over the block, flagged
     // to report and to be discarded if it cannot be processed.
-    let inbound = splice_unrecognised_security_block(&received.data, 11, 7, block, 0x12);
+    let inbound = splice_unrecognised_security_block(&original.data, 11, 7, block, 0x12);
 
     let (bpa, saved_rx, sent_rx) =
         keyed_node_receiving(Vec::new(), verifying(&[Type::Unrecognised(199)]), inbound).await;
 
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     assert!(
-        !stored.bundle.blocks.contains_key(&block),
+        !bundle.bundle.blocks.contains_key(&block),
         "the block is discarded"
     );
     assert!(
-        !stored.bundle.blocks.contains_key(&7),
+        !bundle.bundle.blocks.contains_key(&7),
         "and the BIB with it"
     );
     let status = sent_status_report(&sent_rx).await;
@@ -1592,14 +1601,14 @@ async fn a_designated_block_this_node_accepts_is_verified_by_its_acceptance() {
 
     let (bpa, saved_rx, _) = keyed_node_receiving(keys, Some(pack), inbound).await;
 
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     assert_eq!(
-        stored.bundle.blocks[&block].payload(&stored.data),
+        bundle.bundle.blocks[&block].payload(&bundle.data),
         Some(b"announced".as_slice()),
         "the block is accepted"
     );
     assert!(
-        stored.bundle.blocks.values().all(|b| b.bcb.is_none()
+        bundle.bundle.blocks.values().all(|b| b.bcb.is_none()
             && b.bib == BibCoverage::None
             && !matches!(b.block_type, Type::BlockIntegrity | Type::BlockSecurity)),
         "without its operations"
@@ -1662,14 +1671,14 @@ async fn a_designated_payload_is_verified_as_it_streams() {
     )
     .await;
 
-    let stored = stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
     assert_eq!(
-        stored.bundle.blocks[&1].payload(&stored.data),
+        bundle.bundle.blocks[&1].payload(&bundle.data),
         Some(plaintext.as_slice()),
         "the payload is stored as received"
     );
     assert!(
-        stored
+        bundle
             .bundle
             .blocks
             .values()
@@ -1730,7 +1739,7 @@ fn with_blocks_signed_together() -> (Bytes, u64, u64, Vec<Key>) {
         encrypting
             .encrypt_block(
                 n,
-                EncryptContext::AES_GCM(scope.clone()),
+                encryptor::Context::AES_GCM(scope.clone()),
                 source.clone(),
                 &enc_key,
             )
@@ -1751,24 +1760,24 @@ fn with_blocks_signed_together() -> (Bytes, u64, u64, Vec<Key>) {
 #[tokio::test]
 async fn an_announced_block_tied_to_an_unannounced_block_is_a_failed_acceptance() {
     let (inbound, announced, other, keys) = with_blocks_signed_together();
-    let received = parse(inbound.clone()).unwrap();
+    let original = parse(inbound.clone()).unwrap();
 
     let (bpa, saved_rx, _) =
         keyed_node_receiving(keys, accepting(&[Type::Unrecognised(199)]), inbound).await;
 
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     assert_eq!(
-        stored.bundle.blocks[&announced].payload(&stored.data),
-        received.bundle.blocks[&announced].payload(&received.data),
+        bundle.bundle.blocks[&announced].payload(&bundle.data),
+        original.bundle.blocks[&announced].payload(&original.data),
         "the announced block stays as received"
     );
     assert!(
-        stored.bundle.blocks[&other].bcb.is_some(),
+        bundle.bundle.blocks[&other].bcb.is_some(),
         "the other block stays encrypted"
     );
     assert_eq!(
-        stored.bundle.blocks[&other].payload(&stored.data),
-        received.bundle.blocks[&other].payload(&received.data),
+        bundle.bundle.blocks[&other].payload(&bundle.data),
+        original.bundle.blocks[&other].payload(&original.data),
         "with its ciphertext"
     );
     bpa.shutdown().await;
@@ -1798,18 +1807,18 @@ async fn a_block_accepted_for_integrity_alone_fails_with_its_coupled_neighbour()
     )
     .await;
 
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     for (number, what) in [
         (integrity_only, "the integrity-only block"),
         (both, "its neighbour"),
     ] {
         assert!(
-            !stored.bundle.blocks.contains_key(&number),
+            !bundle.bundle.blocks.contains_key(&number),
             "{what} is discarded"
         );
     }
     assert!(
-        stored
+        bundle
             .bundle
             .blocks
             .values()
@@ -1861,14 +1870,14 @@ async fn a_relay_accepts_a_hop_count_sharing_a_plaintext_bib_with_the_payload() 
 
     let (bpa, saved_rx, _) = keyed_node_receiving(vec![sign_key], None, inbound).await;
 
-    let stored = stored_from(&saved_rx, &source).await;
+    let bundle = stored_from(&saved_rx, &source).await;
     assert_eq!(
-        stored.bundle.blocks[&hop_count].bib,
+        bundle.bundle.blocks[&hop_count].bib,
         BibCoverage::None,
         "the Hop Count's operation is accepted"
     );
     assert!(
-        matches!(stored.bundle.blocks[&1].bib, BibCoverage::Some(_)),
+        matches!(bundle.bundle.blocks[&1].bib, BibCoverage::Some(_)),
         "the payload's stays"
     );
     bpa.shutdown().await;
@@ -1939,7 +1948,7 @@ fn with_hop_count_signed_with(partner: Type) -> (Bytes, u64, u64, Key, Key) {
         encrypting
             .encrypt_block(
                 n,
-                EncryptContext::AES_GCM(scope.clone()),
+                encryptor::Context::AES_GCM(scope.clone()),
                 source.clone(),
                 &enc_key,
             )
@@ -1971,18 +1980,18 @@ async fn a_relay_accepting_the_payload_accepts_a_hop_count_tied_to_it() {
         )
         .await;
 
-        let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+        let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
         assert!(
-            stored.bcbs.is_empty() && stored.bibs.is_empty(),
+            bundle.bcbs.is_empty() && bundle.bibs.is_empty(),
             "{segments} segments: every operation is accepted"
         );
         assert_eq!(
-            stored.bundle.blocks[&1].payload(&stored.data),
+            bundle.bundle.blocks[&1].payload(&bundle.data),
             Some(b"payload".as_slice()),
             "{segments} segments"
         );
         assert!(
-            stored.bundle.blocks[&hop_count].bcb.is_none(),
+            bundle.bundle.blocks[&hop_count].bcb.is_none(),
             "{segments} segments: the Hop Count is stored in plaintext"
         );
         bpa.shutdown().await;
@@ -2005,10 +2014,10 @@ async fn a_relay_keeps_a_hop_count_it_cannot_check() {
     )
     .await;
 
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     assert!(
-        stored.bundle.blocks[&partner].bcb.is_some()
-            && stored
+        bundle.bundle.blocks[&partner].bcb.is_some()
+            && bundle
                 .bundle
                 .blocks
                 .values()
@@ -2016,7 +2025,7 @@ async fn a_relay_keeps_a_hop_count_it_cannot_check() {
         "the announced block stays as received, with the BIB"
     );
     assert!(
-        stored.bundle.blocks[&hop_count].bcb.is_some(),
+        bundle.bundle.blocks[&hop_count].bcb.is_some(),
         "the Hop Count stays as received"
     );
     bpa.shutdown().await;
@@ -2033,13 +2042,13 @@ async fn a_relay_removes_a_discard_flagged_block_with_its_shared_encrypted_bib()
         ..BlockFlags::default()
     };
     let (inbound, block, keys) = with_protected_block(REMOTE, flags, true, true);
-    let received = parse(inbound.clone()).unwrap();
+    let original = parse(inbound.clone()).unwrap();
 
     let (bpa, saved_rx, _) = keyed_node_receiving(keys, None, inbound.clone()).await;
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     assert!(
-        !stored.bundle.blocks.contains_key(&block)
-            && !stored
+        !bundle.bundle.blocks.contains_key(&block)
+            && !bundle
                 .bundle
                 .blocks
                 .values()
@@ -2047,17 +2056,17 @@ async fn a_relay_removes_a_discard_flagged_block_with_its_shared_encrypted_bib()
         "the block is removed with the BIB"
     );
     assert_eq!(
-        stored.bundle.blocks[&1].payload(&stored.data),
-        received.bundle.blocks[&1].payload(&received.data),
+        bundle.bundle.blocks[&1].payload(&bundle.data),
+        original.bundle.blocks[&1].payload(&original.data),
         "the payload keeps its ciphertext"
     );
     bpa.shutdown().await;
 
     let (bpa, saved_rx, _) = keyed_node_receiving(Vec::new(), None, inbound).await;
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     assert_eq!(
-        stored.bundle.blocks[&block].payload(&stored.data),
-        received.bundle.blocks[&block].payload(&received.data),
+        bundle.bundle.blocks[&block].payload(&bundle.data),
+        original.bundle.blocks[&block].payload(&original.data),
         "without the keys the block stays as received"
     );
     bpa.shutdown().await;
@@ -2071,29 +2080,29 @@ async fn a_relay_removes_a_discard_flagged_block_with_its_shared_encrypted_bib()
 async fn a_relay_discards_an_undecryptable_hop_count_with_its_encrypted_bib() {
     let (inbound, hop_count, partner, sign_key, enc_key) =
         with_hop_count_signed_with(Type::Unrecognised(199));
-    let received = parse(inbound.clone()).unwrap();
-    let bib = *received
+    let original = parse(inbound.clone()).unwrap();
+    let bib = *original
         .bundle
         .blocks
         .iter()
         .find(|(_, b)| b.block_type == Type::BlockIntegrity)
         .expect("one encrypted BIB covers both blocks")
         .0;
-    let last = usize::try_from(received.bundle.blocks[&hop_count].payload_range().end).unwrap() - 1;
-    let mut tampered = inbound.to_vec();
-    tampered[last] ^= 0x01;
+    let last = usize::try_from(original.bundle.blocks[&hop_count].payload_range().end).unwrap() - 1;
+    let mut inbound = inbound.to_vec();
+    inbound[last] ^= 0x01;
 
     let (bpa, saved_rx, _) =
-        keyed_node_receiving(vec![sign_key, enc_key], None, Bytes::from(tampered)).await;
+        keyed_node_receiving(vec![sign_key, enc_key], None, Bytes::from(inbound)).await;
 
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     assert!(
-        !stored.bundle.blocks.contains_key(&hop_count) && !stored.bundle.blocks.contains_key(&bib),
+        !bundle.bundle.blocks.contains_key(&hop_count) && !bundle.bundle.blocks.contains_key(&bib),
         "the Hop Count is discarded with its BIB"
     );
     assert_eq!(
-        stored.bundle.blocks[&partner].payload(&stored.data),
-        received.bundle.blocks[&partner].payload(&received.data),
+        bundle.bundle.blocks[&partner].payload(&bundle.data),
+        original.bundle.blocks[&partner].payload(&original.data),
         "the other block keeps its ciphertext"
     );
     bpa.shutdown().await;
@@ -2124,9 +2133,9 @@ async fn a_relay_leaves_a_hop_count_under_an_unsupported_bib() {
 
     let (bpa, saved_rx, _) = keyed_node_receiving(Vec::new(), None, inbound).await;
 
-    let stored = stored_from(&saved_rx, &source).await;
+    let bundle = stored_from(&saved_rx, &source).await;
     assert_eq!(
-        stored.bundle.blocks[&hop_count].bib,
+        bundle.bundle.blocks[&hop_count].bib,
         BibCoverage::Some(9),
         "the unsupported operation stays"
     );
@@ -2143,15 +2152,15 @@ async fn a_local_destination_accepts_every_operation() {
 
     let (bpa, saved_rx, _) = keyed_node_receiving(keys, None, inbound).await;
 
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     assert!(
-        stored.bundle.blocks.values().all(|b| b.bcb.is_none()
+        bundle.bundle.blocks.values().all(|b| b.bcb.is_none()
             && b.bib == BibCoverage::None
             && !matches!(b.block_type, Type::BlockIntegrity | Type::BlockSecurity)),
         "every operation is accepted"
     );
     assert_eq!(
-        stored.bundle.blocks[&block].payload(&stored.data),
+        bundle.bundle.blocks[&block].payload(&bundle.data),
         Some(b"announced".as_slice())
     );
     bpa.shutdown().await;
@@ -2168,18 +2177,18 @@ async fn a_local_destination_accepts_a_block_tied_to_the_payload() {
 
         let (bpa, saved_rx, _, _) = keyed_node_receiving_in(keys, None, inbound, segments).await;
 
-        let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+        let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
         assert!(
-            stored.bcbs.is_empty() && stored.bibs.is_empty(),
+            bundle.bcbs.is_empty() && bundle.bibs.is_empty(),
             "{segments} segments: every operation is accepted"
         );
         assert_eq!(
-            stored.bundle.blocks[&block].payload(&stored.data),
+            bundle.bundle.blocks[&block].payload(&bundle.data),
             Some(b"announced".as_slice()),
             "{segments} segments"
         );
         assert_eq!(
-            stored.bundle.blocks[&1].payload(&stored.data),
+            bundle.bundle.blocks[&1].payload(&bundle.data),
             Some(b"payload".as_slice()),
             "{segments} segments"
         );
@@ -2198,17 +2207,17 @@ async fn a_local_destination_checks_a_block_tied_to_the_payload() {
         let (inbound, block, keys) =
             protected_block(LOCAL, BlockFlags::default(), true, true, true);
         let (bpa, saved_rx, _, _) = keyed_node_receiving_in(keys, None, inbound, segments).await;
-        let stored = stored_from(&saved_rx, &source).await;
+        let bundle = stored_from(&saved_rx, &source).await;
         assert!(
-            !stored.bundle.blocks.contains_key(&block),
+            !bundle.bundle.blocks.contains_key(&block),
             "{segments} segments: the block is discarded"
         );
         assert!(
-            stored.bcbs.is_empty() && stored.bibs.is_empty(),
+            bundle.bcbs.is_empty() && bundle.bibs.is_empty(),
             "{segments} segments: with its operations"
         );
         assert_eq!(
-            stored.bundle.blocks[&1].payload(&stored.data),
+            bundle.bundle.blocks[&1].payload(&bundle.data),
             Some(b"payload".as_slice()),
             "{segments} segments"
         );
@@ -2277,24 +2286,24 @@ fn with_signed_primary(with_payload: bool) -> (Bytes, Key) {
 async fn an_announced_primary_blocks_bib_is_removed_leaving_the_primary_as_received() {
     for with_payload in [false, true] {
         let (inbound, key) = with_signed_primary(with_payload);
-        let received = parse(inbound.clone()).expect("the inbound bundle parses");
+        let original = parse(inbound.clone()).expect("the inbound bundle parses");
         let (bpa, saved_rx, _) =
             keyed_node_receiving(vec![key.clone()], accepting(&[Type::Primary]), inbound).await;
-        let stored = stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
+        let bundle = stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
         assert_eq!(
-            stored.bundle.blocks[&0].bib,
+            bundle.bundle.blocks[&0].bib,
             BibCoverage::None,
             "the primary block's BIB is removed (payload signed: {with_payload})"
         );
-        assert_ne!(stored.bundle.primary.crc_type, CrcType::None);
+        assert_ne!(bundle.bundle.primary.crc_type, CrcType::None);
         assert_eq!(
-            stored.bundle.blocks[&0].payload(&stored.data),
-            received.bundle.blocks[&0].payload(&received.data),
+            bundle.bundle.blocks[&0].payload(&bundle.data),
+            original.bundle.blocks[&0].payload(&original.data),
             "the primary is stored as received (payload signed: {with_payload})"
         );
-        let payload_signed = matches!(stored.bundle.blocks[&1].bib, BibCoverage::Some(_));
+        let payload_signed = matches!(bundle.bundle.blocks[&1].bib, BibCoverage::Some(_));
         assert_eq!(payload_signed, with_payload);
-        common::verify_all_bibs(&stored.data, &KeySet::new(vec![key]))
+        verify_all_bibs(&bundle.data, &KeySet::new(vec![key]))
             .expect("every remaining BIB verifies over the stored primary");
         bpa.shutdown().await;
     }
@@ -2314,7 +2323,7 @@ async fn an_announced_primary_block_without_its_key_deletes_the_bundle() {
     let (bpa, saved_rx, sent_rx) =
         keyed_node_receiving(Vec::new(), accepting(&[Type::Primary]), inbound).await;
     // Event-driven wait; the timeout only bounds a regression.
-    let sent = tokio::time::timeout(tokio::time::Duration::from_secs(5), sent_rx.recv_async())
+    let sent = timeout(Duration::from_secs(5), sent_rx.recv_async())
         .await
         .expect("timeout waiting for the deletion report")
         .expect("channel closed");
@@ -2323,7 +2332,7 @@ async fn an_announced_primary_block_without_its_key_deletes_the_bundle() {
         .payload(&report.data)
         .expect("the report's payload is resident");
     let AdministrativeRecord::BundleStatusReport(status) =
-        hardy_cbor::decode::parse(body).expect("the payload is an admin record");
+        cbor_parse(body).expect("the payload is an admin record");
     assert!(status.deleted.is_some(), "deletion asserted");
     assert_eq!(status.reason, ReasonCode::BlockUnsupported);
 
@@ -2353,10 +2362,10 @@ async fn scheduled_removal_leaves_before_storage() {
         node_number: 1,
     };
     let node_ids = NodeIds::try_from([NodeId::Ipn(node_id)].as_slice()).unwrap();
-    let (saved, saved_rx) = SavedBundles::new();
+    let (storage, saved_rx) = SavedBundles::new();
     let bpa = Bpa::builder()
         .node_ids(node_ids)
-        .bundle_storage(saved)
+        .bundle_storage(storage)
         .build()
         .await
         .unwrap();
@@ -2405,13 +2414,13 @@ async fn scheduled_removal_leaves_before_storage() {
             .dispatch(None, None, &mut inbound.clone())
             .await
             .unwrap(),
-        cla::Acceptance::Accepted,
+        Acceptance::Accepted,
         "an unknown deletable block is accepted, not refused"
     );
 
-    let stored = stored_from(&saved_rx, &source).await;
+    let bundle = stored_from(&saved_rx, &source).await;
     assert!(
-        stored
+        bundle
             .bundle
             .blocks
             .values()
@@ -2419,19 +2428,16 @@ async fn scheduled_removal_leaves_before_storage() {
         "the scheduled removal is applied before the bundle is stored"
     );
     assert!(
-        stored.bundle.blocks.contains_key(&1),
+        bundle.bundle.blocks.contains_key(&1),
         "the payload survives"
     );
 
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("timeout waiting for the forwarded bundle")
-    .expect("channel closed");
+    let data = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("timeout waiting for the forwarded bundle")
+        .expect("channel closed");
 
-    let Parsed { bundle: fwd, .. } = parse(forwarded).expect("forwarded bundle parses");
+    let Parsed { bundle: fwd, .. } = parse(data).expect("forwarded bundle parses");
     assert!(
         fwd.blocks
             .values()
@@ -2446,7 +2452,7 @@ async fn scheduled_removal_leaves_before_storage() {
 // A low-level (raw-bundle) service that captures each delivered bundle's
 // wire bytes.
 struct CapturingService {
-    sink: hardy_async::sync::spin::Once<Box<dyn services::ServiceSink>>,
+    sink: Once<Box<dyn ServiceSink>>,
     delivered_tx: flume::Sender<Bytes>,
 }
 
@@ -2455,7 +2461,7 @@ impl CapturingService {
         let (delivered_tx, rx) = flume::unbounded();
         (
             Arc::new(Self {
-                sink: hardy_async::sync::spin::Once::new(),
+                sink: Once::new(),
                 delivered_tx,
             }),
             rx,
@@ -2465,14 +2471,14 @@ impl CapturingService {
 
 #[async_trait]
 impl services::Service for CapturingService {
-    async fn on_register(&self, _endpoint: &Eid, sink: Box<dyn services::ServiceSink>) {
+    async fn on_register(&self, _endpoint: &Eid, sink: Box<dyn ServiceSink>) {
         self.sink.call_once(|| sink);
     }
     async fn on_unregister(&self) {}
     async fn on_deliver(
         &self,
         _bundle_id: &Id,
-        _expiry: time::OffsetDateTime,
+        _expiry: OffsetDateTime,
         total_len: u64,
         stream: &mut dyn Receiver<Segment>,
     ) -> services::Result<()> {
@@ -2484,9 +2490,9 @@ impl services::Service for CapturingService {
         &self,
         _bundle_id: &Id,
         _from: &Eid,
-        _kind: services::StatusNotify,
+        _kind: StatusNotify,
         _reason: ReasonCode,
-        _timestamp: Option<time::OffsetDateTime>,
+        _timestamp: Option<OffsetDateTime>,
     ) {
     }
 }
@@ -2501,11 +2507,11 @@ async fn scheduled_removal_leaves_the_record_describing_the_stored_bundle() {
         node_number: 1,
     };
     let node_ids = NodeIds::try_from([NodeId::Ipn(node_id)].as_slice()).unwrap();
-    let (saved, saved_rx) = SavedBundles::new();
+    let (storage, saved_rx) = SavedBundles::new();
     let records = Arc::new(MetadataMemStorage::new(None));
     let bpa = Bpa::builder()
         .node_ids(node_ids)
-        .bundle_storage(saved)
+        .bundle_storage(storage)
         .metadata_storage(records.clone())
         .build()
         .await
@@ -2539,7 +2545,7 @@ async fn scheduled_removal_leaves_the_record_describing_the_stored_bundle() {
         cla::Acceptance::Accepted
     );
 
-    let stored = stored_from(&saved_rx, &source).await;
+    let bundle = stored_from(&saved_rx, &source).await;
     let record = records
         .get(&id)
         .await
@@ -2554,7 +2560,7 @@ async fn scheduled_removal_leaves_the_record_describing_the_stored_bundle() {
         "the record's block map is the rebuilt one"
     );
     assert_eq!(
-        record.bpv7.blocks[&1].extent, stored.bundle.blocks[&1].extent,
+        record.bpv7.blocks[&1].extent, bundle.bundle.blocks[&1].extent,
         "the record locates the payload where the stored bytes hold it"
     );
 
@@ -2575,7 +2581,10 @@ async fn scheduled_removal_is_absent_at_delivery() {
     bpa.start(false).await;
 
     let (svc, delivered_rx) = CapturingService::new();
-    let endpoint = bpa.register_service(Service::Ipn(7), svc).await.unwrap();
+    let endpoint = bpa
+        .register_service(Service::Ipn(7), svc, Lanes::Serial)
+        .await
+        .unwrap();
 
     let (cla, _forwarded_rx) = PipelineCla::new();
     bpa.register_cla(
@@ -2594,17 +2603,17 @@ async fn scheduled_removal_is_absent_at_delivery() {
     let unknown = emit_array(Some(5), |a| {
         a.emit(&999u64);
         a.emit(&2u64);
-        a.emit(&0x10u64); // delete_block_on_failure
+        a.emit(&0x10u64); // Flags: `delete_block_on_failure`.
         a.emit(&0u64);
-        a.emit(&hardy_cbor::encode::Bytes(&[0xDE, 0xAD]));
+        a.emit(&CborBytes(&[0xDE, 0xAD]));
     });
     let (_, primary_len) = skip_value(&base[1..], 16).expect("skip primary");
     let insert = 1 + primary_len;
-    let mut modified = Vec::with_capacity(base.len() + unknown.len());
-    modified.extend_from_slice(&base[..insert]);
-    modified.extend_from_slice(&unknown);
-    modified.extend_from_slice(&base[insert..]);
-    let inbound = Bytes::from(modified);
+    let mut buf = Vec::with_capacity(base.len() + unknown.len());
+    buf.extend_from_slice(&base[..insert]);
+    buf.extend_from_slice(&unknown);
+    buf.extend_from_slice(&base[insert..]);
+    let inbound = Bytes::from(buf);
 
     assert_eq!(
         cla.sink
@@ -2613,18 +2622,15 @@ async fn scheduled_removal_is_absent_at_delivery() {
             .dispatch(None, None, &mut inbound.clone())
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
-    let delivered = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        delivered_rx.recv_async(),
-    )
-    .await
-    .expect("timeout waiting for the delivered bundle")
-    .expect("channel closed");
+    let data = timeout(Duration::from_secs(5), delivered_rx.recv_async())
+        .await
+        .expect("timeout waiting for the delivered bundle")
+        .expect("channel closed");
 
-    let Parsed { bundle: del, .. } = parse(delivered).expect("delivered bundle parses");
+    let Parsed { bundle: del, .. } = parse(data).expect("delivered bundle parses");
     assert!(
         del.blocks
             .values()
@@ -2641,20 +2647,20 @@ async fn scheduled_removal_is_absent_at_delivery() {
 // canonical block: the ingress gate schedules it for removal.
 fn with_deletable_unknown(base: &Bytes) -> Bytes {
     let unknown = emit_array(Some(5), |a| {
-        a.emit(&999u64); // unrecognised block type
-        a.emit(&2u64); // block number
-        a.emit(&0x10u64); // flags: delete_block_on_failure
-        a.emit(&0u64); // CRC type: none
-        a.emit(&hardy_cbor::encode::Bytes(&[0xDE, 0xAD]));
+        a.emit(&999u64); // Unrecognised block type.
+        a.emit(&2u64); // Block number.
+        a.emit(&0x10u64); // Flags: `delete_block_on_failure`.
+        a.emit(&0u64); // CRC type: none.
+        a.emit(&CborBytes(&[0xDE, 0xAD]));
     });
     assert_eq!(base[0], 0x9F, "bundle is an indefinite array");
     let (_, primary_len) = skip_value(&base[1..], 16).expect("skip primary");
     let insert = 1 + primary_len;
-    let mut modified = Vec::with_capacity(base.len() + unknown.len());
-    modified.extend_from_slice(&base[..insert]);
-    modified.extend_from_slice(&unknown);
-    modified.extend_from_slice(&base[insert..]);
-    Bytes::from(modified)
+    let mut buf = Vec::with_capacity(base.len() + unknown.len());
+    buf.extend_from_slice(&base[..insert]);
+    buf.extend_from_slice(&unknown);
+    buf.extend_from_slice(&base[insert..]);
+    Bytes::from(buf)
 }
 
 // Records whether it was handed a block scheduled for removal (type 999),
@@ -2695,13 +2701,13 @@ fn assert_insert_survives(data: Bytes) {
             .all(|b| b.block_type != Type::Unrecognised(999)),
         "the scheduled removal is applied"
     );
-    let inserted = out
+    let block = out
         .bundle
         .blocks
         .values()
         .find(|b| b.block_type == INSERTED)
         .expect("the Rewriter's insert survives the removal");
-    assert_eq!(inserted.payload(&out.data), Some(emit(&42u64).0.as_slice()));
+    assert_eq!(block.payload(&out.data), Some(emit(&42u64).0.as_slice()));
 }
 
 // Scheduled removals apply before the bundle is stored, ahead of the Egress
@@ -2746,7 +2752,7 @@ async fn scheduled_removal_precedes_the_egress_rewriters() {
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("peer".as_bytes().into()),
+            ClaAddress::Private("peer".as_bytes().into()),
             &[NodeId::Ipn(IpnNodeId {
                 allocator_id: 0,
                 node_number: 2,
@@ -2767,23 +2773,20 @@ async fn scheduled_removal_precedes_the_egress_rewriters() {
             .dispatch(None, None, &mut inbound.clone())
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("timeout waiting for the forwarded bundle")
-    .expect("channel closed");
+    let data = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("timeout waiting for the forwarded bundle")
+        .expect("channel closed");
 
     assert!(
         !saw_scheduled.load(Ordering::SeqCst),
         "the Rewriter never sees the scheduled block"
     );
-    assert_insert_survives(forwarded);
+    assert_insert_survives(data);
 
     bpa.shutdown().await;
 }
@@ -2817,16 +2820,14 @@ async fn scheduled_removal_precedes_the_deliver_chain() {
     bpa.start(false).await;
 
     let (svc, delivered_rx) = CapturingService::new();
-    let endpoint = bpa.register_service(Service::Ipn(7), svc).await.unwrap();
+    let endpoint = bpa
+        .register_service(Service::Ipn(7), svc, Lanes::Serial)
+        .await
+        .unwrap();
     let (cla, _forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
 
     let inbound = with_deletable_unknown(&build_bundle(
         &"ipn:0.9.1".parse().unwrap(),
@@ -2840,23 +2841,20 @@ async fn scheduled_removal_precedes_the_deliver_chain() {
             .dispatch(None, None, &mut inbound.clone())
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // Event-driven wait; the timeout only bounds a regression.
-    let delivered = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        delivered_rx.recv_async(),
-    )
-    .await
-    .expect("timeout waiting for the delivered bundle")
-    .expect("channel closed");
+    let data = timeout(Duration::from_secs(5), delivered_rx.recv_async())
+        .await
+        .expect("timeout waiting for the delivered bundle")
+        .expect("channel closed");
 
     assert!(
         !saw_scheduled.load(Ordering::SeqCst),
         "the Rewriter never sees the scheduled block"
     );
-    assert_insert_survives(delivered);
+    assert_insert_survives(data);
 
     bpa.shutdown().await;
 }
@@ -2875,7 +2873,9 @@ async fn echo_round_trip() {
     bpa.start(false).await;
 
     let echo = EchoService::new();
-    bpa.register_service(Service::Ipn(7), echo).await.unwrap();
+    bpa.register_service(Service::Ipn(7), echo, Lanes::Serial)
+        .await
+        .unwrap();
 
     let (cla, forwarded_rx) = PipelineCla::new();
     bpa.register_cla(
@@ -2887,7 +2887,7 @@ async fn echo_round_trip() {
     .await
     .unwrap();
 
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -2910,26 +2910,21 @@ async fn echo_round_trip() {
             .dispatch(Some(&remote_node), None, &mut inbound)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
-    // The echo service should reflect the bundle back:
-    // source=ipn:0.1.7 (echo), dest=ipn:0.2.1 (remote)
-    // BPA routes to CLA peer (ipn:0.2.*)
-    // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for echo reply")
-    .expect("Channel closed");
+    // The echo reply routes to the CLA peer for ipn:0.2.*. Event-driven
+    // wait; the timeout only bounds a regression.
+    let reply = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for echo reply")
+        .expect("Channel closed");
 
     // The reply is parsed structurally, with no keys.
     let Parsed {
         bundle: parsed_bundle,
         ..
-    } = parse(forwarded).expect("Failed to parse echo reply");
+    } = parse(reply).expect("Failed to parse echo reply");
 
     assert_eq!(
         parsed_bundle.primary.destination, remote_source,
@@ -2971,7 +2966,7 @@ async fn streamed_originate_setup_with(
 
     // The service only captures its sink; the test drives the sink itself.
     let svc = EchoService::new();
-    bpa.register_service(Service::Ipn(7), svc.clone())
+    bpa.register_service(Service::Ipn(7), svc.clone(), Lanes::Serial)
         .await
         .unwrap();
 
@@ -2985,7 +2980,7 @@ async fn streamed_originate_setup_with(
     .await
     .unwrap();
 
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -3013,7 +3008,7 @@ async fn service_streamed_originate_forwards() {
     // Two `Next` segments and a `Final`; the channel is sized to hold them
     // all so the producer side completes before the sink pulls.
     let third = data.len() / 3;
-    let (tx, mut rx) = hardy_async::channel::bounded(4);
+    let (tx, mut rx) = bounded(4);
     tx.send(Segment::Next(data.slice(..third))).await.unwrap();
     tx.send(Segment::Next(data.slice(third..2 * third)))
         .await
@@ -3033,15 +3028,12 @@ async fn service_streamed_originate_forwards() {
     assert_eq!(id.source, source_eid);
 
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for forwarded bundle")
-    .expect("Channel closed");
+    let bytes = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for forwarded bundle")
+        .expect("Channel closed");
 
-    let parsed = parse(forwarded).expect("Failed to parse forwarded bundle");
+    let parsed = parse(bytes).expect("Failed to parse forwarded bundle");
     assert_eq!(parsed.bundle.primary.id, id);
     assert_eq!(parsed.bundle.primary.destination, dest);
 
@@ -3057,27 +3049,20 @@ async fn service_streamed_cancel_stores_nothing() {
     let dest: Eid = "ipn:0.2.1".parse().unwrap();
     let data = build_bundle(&source_eid, &dest, b"cancelled");
 
-    let (tx, mut rx) = hardy_async::channel::bounded(4);
+    let (tx, mut rx) = bounded(4);
     tx.send(Segment::Next(data.slice(..data.len() / 2)))
         .await
         .unwrap();
-    drop(tx); // no Final — the producer aborts
+    drop(tx); // No `Final`: the producer aborts.
 
     let result = svc.sink.get().unwrap().send(&mut rx).await;
-    assert!(matches!(
-        result,
-        Err(hardy_bpa::services::Error::StreamCancelled)
-    ));
+    assert!(matches!(result, Err(services::Error::StreamCancelled)));
 
     // Nothing was originated: no forward may arrive.
     assert!(
-        // Event-driven wait; the timeout only bounds a regression.
-        tokio::time::timeout(
-            tokio::time::Duration::from_millis(500),
-            forwarded_rx.recv_async(),
-        )
-        .await
-        .is_err(),
+        timeout(Duration::from_millis(500), forwarded_rx.recv_async())
+            .await
+            .is_err(),
         "cancelled stream must not originate a bundle"
     );
 
@@ -3096,14 +3081,14 @@ async fn service_unregister_cancels_parked_send() {
 
     // One segment then a stall — the sender stays alive throughout, so only
     // registration teardown can end the stream.
-    let (tx, mut rx) = hardy_async::channel::bounded(2);
-    hardy_async::channel::Sender::send(&tx, Segment::Next(data.slice(..data.len() / 2)))
+    let (tx, mut rx) = bounded(2);
+    ChannelSender::send(&tx, Segment::Next(data.slice(..data.len() / 2)))
         .await
         .unwrap();
 
-    let parked = {
+    let handle = {
         let svc = svc.clone();
-        tokio::spawn(async move { svc.sink.get().unwrap().send(&mut rx).await })
+        spawn(async move { svc.sink.get().unwrap().send(&mut rx).await })
     };
 
     // The consumer enters the stream and parks on the second pull.
@@ -3113,14 +3098,11 @@ async fn service_unregister_cancels_parked_send() {
 
     svc.sink.get().unwrap().unregister().await;
 
-    let result = tokio::time::timeout(tokio::time::Duration::from_secs(5), parked)
+    let result = timeout(Duration::from_secs(5), handle)
         .await
         .expect("parked send was not woken by unregistration")
         .expect("task panicked");
-    assert!(matches!(
-        result,
-        Err(hardy_bpa::services::Error::StreamCancelled)
-    ));
+    assert!(matches!(result, Err(services::Error::StreamCancelled)));
     drop(tx);
 
     bpa.shutdown().await;
@@ -3131,8 +3113,8 @@ async fn service_unregister_cancels_parked_send() {
 // so it is stored and forwarded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn originate_raw_carries_the_bundle_as_built() {
-    let (saved, saved_rx) = SavedBundles::new();
-    let (bpa, svc, forwarded_rx, source_eid) = streamed_originate_setup_with(Some(saved)).await;
+    let (storage, saved_rx) = SavedBundles::new();
+    let (bpa, svc, forwarded_rx, source_eid) = streamed_originate_setup_with(Some(storage)).await;
 
     let dest: Eid = "ipn:0.2.1".parse().unwrap();
     let data = with_unknown_deletable_block(&build_bundle(&source_eid, &dest, b"originated"));
@@ -3140,9 +3122,9 @@ async fn originate_raw_carries_the_bundle_as_built() {
         .await
         .expect("origination admits the bundle");
 
-    let stored = stored_from(&saved_rx, &source_eid).await;
+    let bundle = stored_from(&saved_rx, &source_eid).await;
     assert!(
-        stored
+        bundle
             .bundle
             .blocks
             .values()
@@ -3151,14 +3133,11 @@ async fn originate_raw_carries_the_bundle_as_built() {
     );
 
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("timeout waiting for the forwarded bundle")
-    .expect("channel closed");
-    let forwarded = parse(forwarded).expect("the forwarded bundle parses");
+    let bytes = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("timeout waiting for the forwarded bundle")
+        .expect("channel closed");
+    let forwarded = parse(bytes).expect("the forwarded bundle parses");
     assert!(
         forwarded
             .bundle
@@ -3177,18 +3156,18 @@ async fn originate_raw_carries_the_bundle_as_built() {
 async fn service_streamed_send_rejects_spoofed_source() {
     let (bpa, svc, _forwarded_rx, _source_eid) = streamed_originate_setup().await;
 
-    let spoofed: Eid = "ipn:0.1.99".parse().unwrap();
+    let src: Eid = "ipn:0.1.99".parse().unwrap();
     let dest: Eid = "ipn:0.2.1".parse().unwrap();
-    let data = build_bundle(&spoofed, &dest, b"spoofed");
+    let data = build_bundle(&src, &dest, b"spoofed");
 
-    let (tx, mut rx) = hardy_async::channel::bounded(1);
+    let (tx, mut rx) = bounded(1);
     tx.send(Segment::Final(data)).await.unwrap();
     drop(tx);
 
     let result = svc.sink.get().unwrap().send(&mut rx).await;
     assert!(matches!(
         result,
-        Err(hardy_bpa::services::Error::InvalidDestination(_))
+        Err(services::Error::InvalidSource(source)) if source == src
     ));
 
     bpa.shutdown().await;
@@ -3196,7 +3175,7 @@ async fn service_streamed_send_rejects_spoofed_source() {
 
 // Sends `data` through the raw service door, returning its verdict.
 async fn originate_raw(svc: &EchoService, data: Bytes) -> services::Result<Id> {
-    let (tx, mut rx) = hardy_async::channel::bounded(1);
+    let (tx, mut rx) = bounded(1);
     tx.send(Segment::Final(data)).await.unwrap();
     drop(tx);
     svc.sink.get().unwrap().send(&mut rx).await
@@ -3209,7 +3188,7 @@ async fn originate_raw_and_forward(
     forwarded_rx: &flume::Receiver<Bytes>,
     data: Bytes,
 ) -> Parsed {
-    let (tx, mut rx) = hardy_async::channel::bounded(1);
+    let (tx, mut rx) = bounded(1);
     tx.send(Segment::Final(data)).await.unwrap();
     drop(tx);
     svc.sink
@@ -3219,14 +3198,14 @@ async fn originate_raw_and_forward(
         .await
         .expect("origination admits the bundle");
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
+    let bytes = tokio::time::timeout(
         tokio::time::Duration::from_secs(5),
         forwarded_rx.recv_async(),
     )
     .await
     .expect("timeout waiting for the forwarded bundle")
     .expect("channel closed");
-    parse(forwarded).expect("the forwarded bundle parses")
+    parse(bytes).expect("the forwarded bundle parses")
 }
 
 // Origination is not a hop: a bundle this node originates leaves with the
@@ -3295,18 +3274,18 @@ async fn service_streamed_send_refuses_a_protected_hop_count() {
     encryptor
         .encrypt_block(
             hop_count,
-            EncryptContext::AES_GCM(Default::default()),
+            encryptor::Context::AES_GCM(Default::default()),
             source_eid,
             &key,
         )
         .expect("encrypt the Hop Count block");
-    let encrypted = parse(Bytes::from(
+    let bundle = parse(Bytes::from(
         encryptor.rebuild().expect("rebuild the encrypted bundle"),
     ))
     .unwrap();
 
     assert!(matches!(
-        originate_raw(&svc, encrypted.data).await,
+        originate_raw(&svc, bundle.data).await,
         Err(services::Error::ProtectedPerHopBlock(n)) if n == hop_count
     ));
 
@@ -3349,7 +3328,7 @@ async fn local_delivery() {
     bpa.start(false).await;
 
     let (app, app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    bpa.register_application(Service::Ipn(42), app.clone(), Lanes::Serial)
         .await
         .unwrap();
 
@@ -3375,12 +3354,12 @@ async fn local_delivery() {
             .dispatch(None, None, &mut inbound)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     let (source, payload) =
         // Event-driven wait; the timeout only bounds a regression.
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), app_rx.recv_async())
+        timeout(Duration::from_secs(5), app_rx.recv_async())
             .await
             .expect("Timeout waiting for local delivery")
             .expect("Channel closed");
@@ -3416,7 +3395,7 @@ fn splice_unrecognised_security_block(
 ) -> Bytes {
     // ASB CBOR sequence: targets [target], context id 99, context flags 0
     // (no parameters), source EID, then one result list per target.
-    let result_val = [0x41u8, 0xAA]; // result value: bytes(0xAA)
+    let result_val = [0x41u8, 0xAA]; // Result value: bytes(0xAA).
     let source: Eid = "ipn:0.2.1".parse().unwrap();
     let mut asb = emit(&[target]).0;
     asb.extend(emit(&99u64).0);
@@ -3432,18 +3411,18 @@ fn splice_unrecognised_security_block(
         a.emit(&block_type);
         a.emit(&number);
         a.emit(&flags);
-        a.emit(&0u64); // CRC type: none
-        a.emit(&hardy_cbor::encode::Bytes(&asb));
+        a.emit(&0u64); // CRC type: none.
+        a.emit(&CborBytes(&asb));
     });
 
     assert_eq!(data[0], 0x9F, "Bundle should start with indefinite array");
     let (_, primary_len) = skip_value(&data[1..], 16).expect("Should skip primary block");
     let insert_pos = 1 + primary_len;
-    let mut modified = Vec::with_capacity(data.len() + bcb_block.len());
-    modified.extend_from_slice(&data[..insert_pos]);
-    modified.extend_from_slice(&bcb_block);
-    modified.extend_from_slice(&data[insert_pos..]);
-    modified.into()
+    let mut buf = Vec::with_capacity(data.len() + bcb_block.len());
+    buf.extend_from_slice(&data[..insert_pos]);
+    buf.extend_from_slice(&bcb_block);
+    buf.extend_from_slice(&data[insert_pos..]);
+    buf.into()
 }
 
 // An unsupported operation's flags are its acceptor's, so a relay neither
@@ -3510,7 +3489,7 @@ async fn a_relay_leaves_an_unknown_security_operation_unreported() {
             .dispatch(Some(&remote_node), None, &mut inbound)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // Two bundles come back out of the CLA in either order: the reception
@@ -3519,14 +3498,11 @@ async fn a_relay_leaves_an_unknown_security_operation_unreported() {
     let mut original = None;
     for _ in 0..2 {
         // Event-driven wait; the timeout only bounds a regression.
-        let forwarded = tokio::time::timeout(
-            tokio::time::Duration::from_secs(5),
-            forwarded_rx.recv_async(),
-        )
-        .await
-        .expect("Timeout waiting for forwarded bundle")
-        .expect("Channel closed");
-        let parsed = parse(forwarded).expect("Failed to parse forwarded");
+        let bytes = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+            .await
+            .expect("Timeout waiting for forwarded bundle")
+            .expect("Channel closed");
+        let parsed = parse(bytes).expect("Failed to parse forwarded");
         if parsed.bundle.primary.flags.is_admin_record {
             report = Some(parsed);
         } else {
@@ -3557,7 +3533,7 @@ async fn a_relay_leaves_an_unknown_security_operation_unreported() {
         .expect("Report has a payload block")
         .payload(&report.data)
         .expect("Report payload in bundle");
-    let record = hardy_cbor::decode::parse::<AdministrativeRecord>(body)
+    let record = cbor_parse::<AdministrativeRecord>(body)
         .expect("Report payload is an administrative record");
     let AdministrativeRecord::BundleStatusReport(status) = record;
     assert_eq!(status.reason, ReasonCode::NoAdditionalInformation);
@@ -3606,7 +3582,7 @@ async fn a_destination_deletes_a_bundle_whose_payload_it_cannot_accept() {
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("peer".as_bytes().into()),
+            ClaAddress::Private("peer".as_bytes().into()),
             from_ref(&remote_node),
         )
         .await
@@ -3632,11 +3608,11 @@ async fn a_destination_deletes_a_bundle_whose_payload_it_cannot_accept() {
             .dispatch(Some(&remote_node), None, &mut inbound)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // Event-driven wait; the timeout only bounds a regression.
-    let sent = tokio::time::timeout(
+    let sent = timeout(
         tokio::time::Duration::from_secs(5),
         forwarded_rx.recv_async(),
     )
@@ -3648,7 +3624,7 @@ async fn a_destination_deletes_a_bundle_whose_payload_it_cannot_accept() {
         .payload(&report.data)
         .expect("the report's payload is resident");
     let AdministrativeRecord::BundleStatusReport(status) =
-        hardy_cbor::decode::parse(body).expect("the payload is an admin record");
+        cbor_parse(body).expect("the payload is an admin record");
     assert!(status.deleted.is_some(), "deletion asserted");
     assert_eq!(status.reason, ReasonCode::BlockUnsupported);
     bpa.shutdown().await;
@@ -3669,10 +3645,10 @@ async fn a_destination_reports_an_unknown_security_operation_it_accepts() {
         .as_slice(),
     )
     .unwrap();
-    let (saved, saved_rx) = SavedBundles::new();
+    let (storage, saved_rx) = SavedBundles::new();
     let bpa = Bpa::builder()
         .node_ids(node_ids)
-        .bundle_storage(saved)
+        .bundle_storage(storage)
         .status_reports(true)
         .build()
         .await
@@ -3695,7 +3671,7 @@ async fn a_destination_reports_an_unknown_security_operation_it_accepts() {
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("peer".as_bytes().into()),
+            ClaAddress::Private("peer".as_bytes().into()),
             from_ref(&remote_node),
         )
         .await
@@ -3724,7 +3700,7 @@ async fn a_destination_reports_an_unknown_security_operation_it_accepts() {
     );
 
     // Event-driven wait; the timeout only bounds a regression.
-    let sent = tokio::time::timeout(
+    let sent = timeout(
         tokio::time::Duration::from_secs(5),
         forwarded_rx.recv_async(),
     )
@@ -3736,13 +3712,13 @@ async fn a_destination_reports_an_unknown_security_operation_it_accepts() {
         .payload(&report.data)
         .expect("the report's payload is resident");
     let AdministrativeRecord::BundleStatusReport(status) =
-        hardy_cbor::decode::parse(body).expect("the payload is an admin record");
+        cbor_parse(body).expect("the payload is an admin record");
     assert_eq!(status.reason, ReasonCode::UnknownSecurityOperation);
     assert!(status.deleted.is_none(), "the bundle is kept");
 
-    let stored = stored_from(&saved_rx, &remote_source).await;
+    let bundle = stored_from(&saved_rx, &remote_source).await;
     assert!(
-        !stored.bundle.blocks.contains_key(&2),
+        !bundle.bundle.blocks.contains_key(&2),
         "the covered block is discarded"
     );
     bpa.shutdown().await;
@@ -3765,7 +3741,7 @@ async fn cla_streamed_ingress_delivers() {
     bpa.start(false).await;
 
     let (app, app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    bpa.register_application(Service::Ipn(42), app.clone(), Lanes::Serial)
         .await
         .unwrap();
 
@@ -3786,17 +3762,15 @@ async fn cla_streamed_ingress_delivers() {
     // Three segments through a bounded channel with a spawned producer, so
     // the pull side is genuinely driving.
     let third = inbound.len() / 3;
-    let (tx, mut rx) = hardy_async::channel::bounded(1);
+    let (tx, mut rx) = bounded(1);
     let segments = vec![
         Segment::Next(inbound.slice(..third)),
         Segment::Next(inbound.slice(third..2 * third)),
         Segment::Final(inbound.slice(2 * third..)),
     ];
-    let producer = tokio::spawn(async move {
+    let handle = spawn(async move {
         for segment in segments {
-            hardy_async::channel::Sender::send(&tx, segment)
-                .await
-                .unwrap();
+            ChannelSender::send(&tx, segment).await.unwrap();
         }
     });
 
@@ -3809,11 +3783,11 @@ async fn cla_streamed_ingress_delivers() {
             .unwrap(),
         cla::Acceptance::Accepted
     );
-    producer.await.unwrap();
+    handle.await.unwrap();
 
     let (source, payload) =
         // Event-driven wait; the timeout only bounds a regression.
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), app_rx.recv_async())
+        timeout(Duration::from_secs(5), app_rx.recv_async())
             .await
             .expect("Timeout waiting for streamed delivery")
             .expect("Channel closed");
@@ -3853,14 +3827,14 @@ async fn cla_unregister_cancels_parked_stream() {
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
     let local_dest: Eid = "ipn:0.1.42".parse().unwrap();
     let inbound = build_bundle(&remote_source, &local_dest, b"parked");
-    let (tx, mut rx) = hardy_async::channel::bounded(2);
-    hardy_async::channel::Sender::send(&tx, Segment::Next(inbound.slice(..inbound.len() / 2)))
+    let (tx, mut rx) = bounded(2);
+    ChannelSender::send(&tx, Segment::Next(inbound.slice(..inbound.len() / 2)))
         .await
         .unwrap();
 
-    let parked = {
+    let handle = {
         let cla = cla.clone();
-        tokio::spawn(async move { cla.sink.get().unwrap().dispatch(None, None, &mut rx).await })
+        spawn(async move { cla.sink.get().unwrap().dispatch(None, None, &mut rx).await })
     };
 
     // The consumer enters the stream and parks on the second pull.
@@ -3873,11 +3847,11 @@ async fn cla_unregister_cancels_parked_stream() {
     // The parked pull must fail promptly — the assertion is event-driven;
     // the timeout only bounds a regression. The teardown is reported as the
     // disconnected registration, not a per-bundle refusal.
-    let result = tokio::time::timeout(tokio::time::Duration::from_secs(5), parked)
+    let result = timeout(Duration::from_secs(5), handle)
         .await
         .expect("parked stream was not woken by unregistration")
         .expect("task panicked");
-    assert!(matches!(result, Err(hardy_bpa::cla::Error::Disconnected)));
+    assert!(matches!(result, Err(cla::Error::Disconnected)));
     drop(tx);
 
     bpa.shutdown().await;
@@ -3898,37 +3872,32 @@ async fn cla_streamed_ingress_truncation_is_refused() {
     bpa.start(false).await;
 
     let (app, app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    bpa.register_application(Service::Ipn(42), app.clone(), Lanes::Serial)
         .await
         .unwrap();
 
     let (cla, _forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
 
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
     let local_dest: Eid = "ipn:0.1.42".parse().unwrap();
     let inbound = build_bundle(&remote_source, &local_dest, b"truncated");
 
-    let (tx, mut rx) = hardy_async::channel::bounded(4);
-    hardy_async::channel::Sender::send(&tx, Segment::Next(inbound.slice(..inbound.len() / 2)))
+    let (tx, mut rx) = bounded(4);
+    ChannelSender::send(&tx, Segment::Next(inbound.slice(..inbound.len() / 2)))
         .await
         .unwrap();
-    drop(tx); // no Final
+    drop(tx); // No `Final`.
 
     let result = cla.sink.get().unwrap().dispatch(None, None, &mut rx).await;
-    assert!(matches!(result, Ok(cla::Acceptance::Refused)));
+    assert!(matches!(result, Ok(Acceptance::Refused)));
 
     // Known test-guide deviation (quiet-window absence assert), tracked by the
     // pipeline de-flake pass in `bpa/docs/TODO.md`.
     assert!(
-        tokio::time::timeout(tokio::time::Duration::from_millis(500), app_rx.recv_async())
+        timeout(Duration::from_millis(500), app_rx.recv_async())
             .await
             .is_err(),
         "truncated stream must not deliver"
@@ -3955,7 +3924,7 @@ async fn abandoned_transfer_setup() -> (
     bpa.start(false).await;
 
     let (app, app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    bpa.register_application(Service::Ipn(42), app.clone(), Lanes::Serial)
         .await
         .unwrap();
 
@@ -3974,14 +3943,12 @@ async fn abandoned_transfer_setup() -> (
 
 // Sends `segments` (no `Final` among them), drops the producer, and returns
 // the sink's verdict.
-async fn dispatch_abandoned(cla: &PipelineCla, segments: Vec<Segment>) -> cla::Acceptance {
-    let (tx, mut rx) = hardy_async::channel::bounded(segments.len());
+async fn dispatch_abandoned(cla: &PipelineCla, segments: Vec<Segment>) -> Acceptance {
+    let (tx, mut rx) = bounded(segments.len());
     for segment in segments {
-        hardy_async::channel::Sender::send(&tx, segment)
-            .await
-            .unwrap();
+        ChannelSender::send(&tx, segment).await.unwrap();
     }
-    drop(tx); // no Final
+    drop(tx); // No `Final`.
 
     cla.sink
         .get()
@@ -4004,7 +3971,7 @@ async fn cla_complete_at_head_without_final_is_refused() {
 
     assert_eq!(
         dispatch_abandoned(&cla, vec![Segment::Next(inbound)]).await,
-        cla::Acceptance::Refused
+        Acceptance::Refused
     );
 
     // The completed shutdown is the barrier proving nothing was delivered.
@@ -4029,7 +3996,7 @@ async fn cla_segmented_without_final_is_refused() {
         .collect();
     assert_eq!(
         dispatch_abandoned(&cla, segments).await,
-        cla::Acceptance::Refused
+        Acceptance::Refused
     );
 
     // The completed shutdown is the barrier proving nothing was delivered.
@@ -4043,7 +4010,7 @@ async fn cla_segmented_without_final_is_refused() {
 // A `Receiver` that yields a fixed sequence of segments then reports the
 // producer is gone — mimics a CLA reassembling a transfer into segments.
 struct SegmentReceiver {
-    segments: Mutex<VecDeque<cla::Segment>>,
+    segments: Mutex<VecDeque<Segment>>,
 }
 
 impl SegmentReceiver {
@@ -4056,9 +4023,9 @@ impl SegmentReceiver {
             let end = (off + chunk).min(data.len());
             let piece = Bytes::copy_from_slice(&data[off..end]);
             segments.push_back(if end == data.len() {
-                cla::Segment::Final(piece)
+                Segment::Final(piece)
             } else {
-                cla::Segment::Next(piece)
+                Segment::Next(piece)
             });
             off = end;
         }
@@ -4075,13 +4042,9 @@ impl SegmentReceiver {
 }
 
 #[async_trait]
-impl Receiver<cla::Segment> for SegmentReceiver {
-    async fn recv(&mut self) -> Result<cla::Segment, hardy_bpa::stream::RecvError> {
-        self.segments
-            .lock()
-            .unwrap()
-            .pop_front()
-            .ok_or(hardy_bpa::stream::RecvError)
+impl Receiver<Segment> for SegmentReceiver {
+    async fn recv(&mut self) -> Result<Segment, RecvError> {
+        self.segments.lock().unwrap().pop_front().ok_or(RecvError)
     }
 }
 
@@ -4089,7 +4052,7 @@ impl Receiver<cla::Segment> for SegmentReceiver {
 // then parks forever, so a consumer that returns while it is parked provably
 // did not wait for the payload.
 struct ParkedReceiver {
-    segments: VecDeque<cla::Segment>,
+    segments: VecDeque<Segment>,
 }
 
 impl ParkedReceiver {
@@ -4100,18 +4063,18 @@ impl ParkedReceiver {
             segments: data
                 .chunks(chunk)
                 .take(count)
-                .map(|c| cla::Segment::Next(Bytes::copy_from_slice(c)))
+                .map(|c| Segment::Next(Bytes::copy_from_slice(c)))
                 .collect(),
         }
     }
 }
 
 #[async_trait]
-impl Receiver<cla::Segment> for ParkedReceiver {
-    async fn recv(&mut self) -> Result<cla::Segment, hardy_bpa::stream::RecvError> {
+impl Receiver<Segment> for ParkedReceiver {
+    async fn recv(&mut self) -> Result<Segment, RecvError> {
         match self.segments.pop_front() {
             Some(seg) => Ok(seg),
-            None => futures::future::pending().await,
+            None => pending().await,
         }
     }
 }
@@ -4129,7 +4092,7 @@ async fn segmented_payload_local_delivery() {
     bpa.start(false).await;
 
     let (app, app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    bpa.register_application(Service::Ipn(42), app.clone(), Lanes::Serial)
         .await
         .unwrap();
 
@@ -4157,12 +4120,12 @@ async fn segmented_payload_local_delivery() {
             .dispatch(None, None, &mut stream)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     let (source, delivered) =
         // Event-driven wait; the timeout only bounds a regression.
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), app_rx.recv_async())
+        timeout(Duration::from_secs(5), app_rx.recv_async())
             .await
             .expect("Timeout waiting for streamed local delivery")
             .expect("Channel closed");
@@ -4190,7 +4153,7 @@ async fn duplicate_arrival_never_awaits_the_payload() {
     bpa.start(false).await;
 
     let (app, app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    bpa.register_application(Service::Ipn(42), app.clone(), Lanes::Serial)
         .await
         .unwrap();
 
@@ -4220,10 +4183,10 @@ async fn duplicate_arrival_never_awaits_the_payload() {
             .dispatch(None, None, &mut stream)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
     // Event-driven wait; the timeout only bounds a regression.
-    tokio::time::timeout(tokio::time::Duration::from_secs(5), app_rx.recv_async())
+    timeout(Duration::from_secs(5), app_rx.recv_async())
         .await
         .expect("Timeout waiting for first delivery")
         .expect("Channel closed");
@@ -4232,7 +4195,7 @@ async fn duplicate_arrival_never_awaits_the_payload() {
     // settle the transfer without it. The timeout only bounds a regression: a
     // door that waits for the payload parks forever.
     let mut replay = ParkedReceiver::new(&inbound, 1000, 3);
-    let acceptance = tokio::time::timeout(
+    let acceptance = timeout(
         tokio::time::Duration::from_secs(5),
         cla.sink.get().unwrap().dispatch(None, None, &mut replay),
     )
@@ -4241,7 +4204,7 @@ async fn duplicate_arrival_never_awaits_the_payload() {
     .unwrap();
     assert_eq!(
         acceptance,
-        cla::Acceptance::Accepted,
+        Acceptance::Accepted,
         "a committed duplicate is acked so the peer stops resending"
     );
 
@@ -4253,7 +4216,7 @@ async fn duplicate_arrival_never_awaits_the_payload() {
 // A bundle whose creation time + lifetime is already in the past — expired on
 // arrival. Sent in segments, its payload streams as `Partial`.
 fn build_expired_bundle(source: &Eid, destination: &Eid, payload: &[u8]) -> Bytes {
-    let past = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let past = OffsetDateTime::now_utc() - TimeDuration::hours(1);
     let timestamp = CreationTimestamp::from_parts(Some(DtnTime::saturating_from(past)), 1);
     let (_, data) = Builder::new(source.clone(), destination.clone())
         .with_lifetime(Duration::from_secs(60))
@@ -4292,7 +4255,7 @@ async fn segmented_gate_drops_before_draining_payload() {
     bpa.start(false).await;
 
     let (app, app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    bpa.register_application(Service::Ipn(42), app.clone(), Lanes::Serial)
         .await
         .unwrap();
 
@@ -4312,11 +4275,11 @@ async fn segmented_gate_drops_before_draining_payload() {
     let payload = vec![0xA5_u8; 20_000];
 
     // Expired — gated on lifetime; the payload tail must stay un-pulled.
-    let expired = build_expired_bundle(&remote_source, &local_dest, &payload);
-    let mut stream = SegmentReceiver::new(&expired, 1000);
+    let bundle = build_expired_bundle(&remote_source, &local_dest, &payload);
+    let mut stream = SegmentReceiver::new(&bundle, 1000);
     assert_eq!(
         sink().dispatch(None, None, &mut stream).await.unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
     assert!(
         stream.remaining() > 0,
@@ -4324,11 +4287,11 @@ async fn segmented_gate_drops_before_draining_payload() {
     );
 
     // Hop-exhausted — gated on hop count; same expectation.
-    let hopped = build_hop_exhausted_bundle(&remote_source, &local_dest, &payload);
-    let mut stream = SegmentReceiver::new(&hopped, 1000);
+    let bundle = build_hop_exhausted_bundle(&remote_source, &local_dest, &payload);
+    let mut stream = SegmentReceiver::new(&bundle, 1000);
     assert_eq!(
         sink().dispatch(None, None, &mut stream).await.unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
     assert!(
         stream.remaining() > 0,
@@ -4342,7 +4305,7 @@ async fn segmented_gate_drops_before_draining_payload() {
     let mut stream = SegmentReceiver::new(&valid, 1000);
     assert_eq!(
         sink().dispatch(None, None, &mut stream).await.unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
     assert_eq!(
         stream.remaining(),
@@ -4352,7 +4315,7 @@ async fn segmented_gate_drops_before_draining_payload() {
 
     let (_src, delivered) =
         // Event-driven wait; the timeout only bounds a regression.
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), app_rx.recv_async())
+        timeout(Duration::from_secs(5), app_rx.recv_async())
             .await
             .expect("Timeout waiting for the valid control bundle")
             .expect("Channel closed");
@@ -4370,8 +4333,6 @@ async fn segmented_gate_drops_before_draining_payload() {
 // emits nothing, so that it cannot amplify traffic.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gate_reports_hop_exhaustion_but_not_expiry() {
-    use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
-
     let node_id = IpnNodeId {
         allocator_id: 0,
         node_number: 1,
@@ -4396,7 +4357,7 @@ async fn gate_reports_hop_exhaustion_but_not_expiry() {
     )
     .await
     .unwrap();
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -4440,14 +4401,14 @@ async fn gate_reports_hop_exhaustion_but_not_expiry() {
     // The single combined status report comes out of the CLA — reception and
     // deletion asserted in one record; the bundle itself must not be
     // forwarded. Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
+    let report = tokio::time::timeout(
         tokio::time::Duration::from_secs(5),
         forwarded_rx.recv_async(),
     )
     .await
     .expect("Timeout waiting for a status report")
     .expect("Channel closed");
-    let parsed = parse(forwarded).expect("Failed to parse forwarded bundle");
+    let parsed = parse(report).expect("Failed to parse forwarded bundle");
     assert!(
         parsed.bundle.primary.flags.is_admin_record,
         "only status reports may leave the node for a gated bundle"
@@ -4461,14 +4422,14 @@ async fn gate_reports_hop_exhaustion_but_not_expiry() {
         .payload(&parsed.data)
         .expect("report payload in bundle");
     let AdministrativeRecord::BundleStatusReport(status) =
-        hardy_cbor::decode::parse(body).expect("report payload is an admin record");
+        cbor_parse(body).expect("report payload is an admin record");
     assert_eq!(status.bundle_id.source, remote_source);
     assert!(status.received.is_some(), "reception asserted");
     assert!(status.deleted.is_some(), "deletion asserted");
     assert_eq!(status.reason, ReasonCode::HopLimitExceeded);
 
     // An already-expired arrival with the same report flags: total silence.
-    let past = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let past = OffsetDateTime::now_utc() - TimeDuration::hours(1);
     let timestamp = CreationTimestamp::from_parts(Some(DtnTime::saturating_from(past)), 1);
     let (_, data) = Builder::new(remote_source.clone(), dest)
         .with_flags(report_flags)
@@ -4484,7 +4445,7 @@ async fn gate_reports_hop_exhaustion_but_not_expiry() {
             .dispatch(Some(&remote_node), None, &mut inbound)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // The completed shutdown is the barrier proving the absence.
@@ -4500,8 +4461,6 @@ async fn gate_reports_hop_exhaustion_but_not_expiry() {
 // accepted, as resending cannot make the content valid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drain_failure_reports_reception_then_deletion() {
-    use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
-
     let node_id = IpnNodeId {
         allocator_id: 0,
         node_number: 1,
@@ -4518,15 +4477,10 @@ async fn drain_failure_reports_reception_then_deletion() {
     // A CLA with a peer for the remote node — the route for the reports
     // (report-to defaults to the source).
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -4541,11 +4495,9 @@ async fn drain_failure_reports_reception_then_deletion() {
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
     let dest: Eid = "ipn:0.2.99".parse().unwrap();
 
-    // A bundle fed in CLA-sized chunks: its payload block is incomplete when
-    // its header parses, so the bundle takes the `Partial` route and the
-    // payload streams through the validating drain. One
-    // corrupt byte deep in the payload body fails the payload CRC there —
-    // after the header pass admitted the bundle.
+    // In CLA-sized chunks the payload block is incomplete when the header
+    // parses, so the payload streams through the validating drain, where one
+    // corrupt byte deep in its body fails the CRC.
     let (_, data) = Builder::new(remote_source.clone(), dest)
         .with_flags(Flags {
             receipt_report_requested: true,
@@ -4556,7 +4508,8 @@ async fn drain_failure_reports_reception_then_deletion() {
         .build(CreationTimestamp::now())
         .unwrap();
     let mut data = data.into_vec();
-    let corrupt_at = data.len() - 100; // inside the payload body, before its CRC field
+    // Inside the payload body, before its CRC field.
+    let corrupt_at = data.len() - 100;
     data[corrupt_at] ^= 0xFF;
 
     let mut stream = SegmentReceiver::new(&data, 1000);
@@ -4567,21 +4520,21 @@ async fn drain_failure_reports_reception_then_deletion() {
             .dispatch(Some(&remote_node), None, &mut stream)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted,
+        Acceptance::Accepted,
         "a complete-but-corrupt transfer is accepted and terminated, never refused"
     );
 
     // The single combined status report comes out of the CLA — reception and
     // deletion asserted in one record; the bundle itself must not be
     // forwarded. Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
+    let report = timeout(
         tokio::time::Duration::from_secs(5),
         forwarded_rx.recv_async(),
     )
     .await
     .expect("Timeout waiting for a status report")
     .expect("Channel closed");
-    let parsed = parse(forwarded).expect("Failed to parse forwarded bundle");
+    let parsed = parse(report).expect("Failed to parse forwarded bundle");
     assert!(
         parsed.bundle.primary.flags.is_admin_record,
         "only status reports may leave the node for a drain-dropped bundle"
@@ -4595,7 +4548,7 @@ async fn drain_failure_reports_reception_then_deletion() {
         .payload(&parsed.data)
         .expect("report payload in bundle");
     let AdministrativeRecord::BundleStatusReport(status) =
-        hardy_cbor::decode::parse(body).expect("report payload is an admin record");
+        cbor_parse(body).expect("report payload is an admin record");
     assert_eq!(status.bundle_id.source, remote_source);
     assert!(status.received.is_some(), "reception asserted");
     assert!(status.deleted.is_some(), "deletion asserted");
@@ -4610,16 +4563,11 @@ async fn drain_failure_reports_reception_then_deletion() {
     );
 }
 
-// A keyed header-pass failure with a recoverable bundle id — here an
-// unrecognised extension block flagged `delete_bundle_on_failure`, fatal at
-// the §A classify — is reported exactly like a gate or drain drop: one
-// status report asserting both reception and deletion, citing
-// `BlockUnsupported` (§5.6 Step 4's delete-bundle case). The transfer is
-// accepted: the content cannot become valid by resending.
+// A header-pass failure with a recoverable bundle id is reported as a gate
+// or drain drop is, citing `BlockUnsupported` (RFC 9171 §5.6 Step 4); the
+// transfer is accepted, as resending cannot make the content valid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn header_failure_reports_reception_then_deletion() {
-    use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
-
     let node_id = IpnNodeId {
         allocator_id: 0,
         node_number: 1,
@@ -4644,7 +4592,7 @@ async fn header_failure_reports_reception_then_deletion() {
     )
     .await
     .unwrap();
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -4672,20 +4620,20 @@ async fn header_failure_reports_reception_then_deletion() {
         .build(CreationTimestamp::now())
         .unwrap();
     let unknown = emit_array(Some(5), |a| {
-        a.emit(&999u64); // unrecognised block type
-        a.emit(&2u64); // block number
-        a.emit(&0x04u64); // flags: delete_bundle_on_failure
-        a.emit(&0u64); // CRC type: none
-        a.emit(&hardy_cbor::encode::Bytes(&[0xDE, 0xAD]));
+        a.emit(&999u64); // Unrecognised block type.
+        a.emit(&2u64); // Block number.
+        a.emit(&0x04u64); // Flags: `delete_bundle_on_failure`.
+        a.emit(&0u64); // CRC type: none.
+        a.emit(&CborBytes(&[0xDE, 0xAD]));
     });
     assert_eq!(data[0], 0x9F, "bundle is an indefinite array");
     let (_, primary_len) = skip_value(&data[1..], 16).expect("skip primary");
     let insert = 1 + primary_len;
-    let mut modified = Vec::with_capacity(data.len() + unknown.len());
-    modified.extend_from_slice(&data[..insert]);
-    modified.extend_from_slice(&unknown);
-    modified.extend_from_slice(&data[insert..]);
-    let mut inbound = Bytes::from(modified);
+    let mut buf = Vec::with_capacity(data.len() + unknown.len());
+    buf.extend_from_slice(&data[..insert]);
+    buf.extend_from_slice(&unknown);
+    buf.extend_from_slice(&data[insert..]);
+    let mut inbound = Bytes::from(buf);
 
     assert_eq!(
         cla.sink
@@ -4694,21 +4642,18 @@ async fn header_failure_reports_reception_then_deletion() {
             .dispatch(Some(&remote_node), None, &mut inbound)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted,
+        Acceptance::Accepted,
         "a complete-but-unsupported bundle is accepted and terminated, never refused"
     );
 
     // The single combined status report comes out of the CLA — reception and
     // deletion asserted in one record; the bundle itself must not be
     // forwarded. Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for a status report")
-    .expect("Channel closed");
-    let parsed = parse(forwarded).expect("Failed to parse forwarded bundle");
+    let report = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for a status report")
+        .expect("Channel closed");
+    let parsed = parse(report).expect("Failed to parse forwarded bundle");
     assert!(
         parsed.bundle.primary.flags.is_admin_record,
         "only status reports may leave the node for a rejected bundle"
@@ -4722,7 +4667,7 @@ async fn header_failure_reports_reception_then_deletion() {
         .payload(&parsed.data)
         .expect("report payload in bundle");
     let AdministrativeRecord::BundleStatusReport(status) =
-        hardy_cbor::decode::parse(body).expect("report payload is an admin record");
+        cbor_parse(body).expect("report payload is an admin record");
     assert_eq!(status.bundle_id.source, remote_source);
     assert!(status.received.is_some(), "reception asserted");
     assert!(status.deleted.is_some(), "deletion asserted");
@@ -4742,8 +4687,6 @@ async fn header_failure_reports_reception_then_deletion() {
 // bundle never leaving the node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn step4_block_flag_report_survives_delete_bundle() {
-    use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
-
     let node_id = IpnNodeId {
         allocator_id: 0,
         node_number: 1,
@@ -4758,15 +4701,10 @@ async fn step4_block_flag_report_survives_delete_bundle() {
     bpa.start(false).await;
 
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -4782,24 +4720,24 @@ async fn step4_block_flag_report_survives_delete_bundle() {
     let dest: Eid = "ipn:0.2.99".parse().unwrap();
 
     // No bundle-level report flags; unrecognised block (type 999, block 2)
-    // flagged report_on_failure and delete_bundle_on_failure, spliced after
-    // the primary.
+    // flagged `report_on_failure` and `delete_bundle_on_failure`, spliced
+    // after the primary.
     let base = build_bundle(&remote_source, &dest, b"payload");
     let unknown = emit_array(Some(5), |a| {
-        a.emit(&999u64); // unrecognised block type
-        a.emit(&2u64); // block number
-        a.emit(&0x06u64); // flags: report_on_failure | delete_bundle_on_failure
-        a.emit(&0u64); // CRC type: none
-        a.emit(&hardy_cbor::encode::Bytes(&[0xDE, 0xAD]));
+        a.emit(&999u64); // Unrecognised block type.
+        a.emit(&2u64); // Block number.
+        a.emit(&0x06u64); // Flags: `report_on_failure | delete_bundle_on_failure`.
+        a.emit(&0u64); // CRC type: none.
+        a.emit(&CborBytes(&[0xDE, 0xAD]));
     });
     assert_eq!(base[0], 0x9F, "bundle is an indefinite array");
     let (_, primary_len) = skip_value(&base[1..], 16).expect("skip primary");
     let insert = 1 + primary_len;
-    let mut modified = Vec::with_capacity(base.len() + unknown.len());
-    modified.extend_from_slice(&base[..insert]);
-    modified.extend_from_slice(&unknown);
-    modified.extend_from_slice(&base[insert..]);
-    let mut inbound = Bytes::from(modified);
+    let mut buf = Vec::with_capacity(base.len() + unknown.len());
+    buf.extend_from_slice(&base[..insert]);
+    buf.extend_from_slice(&unknown);
+    buf.extend_from_slice(&base[insert..]);
+    let mut inbound = Bytes::from(buf);
 
     assert_eq!(
         cla.sink
@@ -4808,19 +4746,16 @@ async fn step4_block_flag_report_survives_delete_bundle() {
             .dispatch(Some(&remote_node), None, &mut inbound)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted,
+        Acceptance::Accepted,
         "a complete-but-unsupported bundle is accepted and terminated, never refused"
     );
 
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for the block-flag reception report")
-    .expect("Channel closed");
-    let parsed = parse(forwarded).expect("Failed to parse forwarded bundle");
+    let report = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for the block-flag reception report")
+        .expect("Channel closed");
+    let parsed = parse(report).expect("Failed to parse forwarded bundle");
     assert!(
         parsed.bundle.primary.flags.is_admin_record,
         "only the status report may leave the node"
@@ -4833,7 +4768,7 @@ async fn step4_block_flag_report_survives_delete_bundle() {
         .payload(&parsed.data)
         .expect("report payload in bundle");
     let AdministrativeRecord::BundleStatusReport(status) =
-        hardy_cbor::decode::parse(body).expect("report payload is an admin record");
+        cbor_parse(body).expect("report payload is an admin record");
     assert_eq!(status.bundle_id.source, remote_source);
     assert!(status.received.is_some(), "reception asserted");
     assert!(status.deleted.is_none(), "no deletion report was requested");
@@ -4847,16 +4782,11 @@ async fn step4_block_flag_report_survives_delete_bundle() {
     );
 }
 
-// A rejected bundle that requested only reception reporting (no deletion
-// reports) still carries the §5.6 Step-4 facts on its reception-only status
-// report: an unrecognised `report_on_failure` block sets the reception
-// reason to `BlockUnsupported`, and a hop-exhausted gate drop must not
-// squash it to `NoAdditionalInformation` — with no deletion asserted, the
-// record's one reason slot belongs to the reception assertion.
+// RFC 9171 §5.6 Step 4: with no deletion asserted, the record's one reason
+// belongs to the reception assertion, so a hop-exhausted gate drop must not
+// replace `BlockUnsupported` with `NoAdditionalInformation`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reception_only_reject_carries_step4_reason() {
-    use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
-
     let node_id = IpnNodeId {
         allocator_id: 0,
         node_number: 1,
@@ -4879,7 +4809,7 @@ async fn reception_only_reject_carries_step4_reason() {
     )
     .await
     .unwrap();
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -4910,20 +4840,20 @@ async fn reception_only_reject_carries_step4_reason() {
         .build(CreationTimestamp::now())
         .unwrap();
     let unknown = emit_array(Some(5), |a| {
-        a.emit(&999u64); // unrecognised block type
-        a.emit(&3u64); // block number
-        a.emit(&0x02u64); // flags: report_on_failure
-        a.emit(&0u64); // CRC type: none
-        a.emit(&hardy_cbor::encode::Bytes(&[0xDE, 0xAD]));
+        a.emit(&999u64); // Unrecognised block type.
+        a.emit(&3u64); // Block number.
+        a.emit(&0x02u64); // Flags: `report_on_failure`.
+        a.emit(&0u64); // CRC type: none.
+        a.emit(&CborBytes(&[0xDE, 0xAD]));
     });
     assert_eq!(data[0], 0x9F, "bundle is an indefinite array");
     let (_, primary_len) = skip_value(&data[1..], 16).expect("skip primary");
     let insert = 1 + primary_len;
-    let mut modified = Vec::with_capacity(data.len() + unknown.len());
-    modified.extend_from_slice(&data[..insert]);
-    modified.extend_from_slice(&unknown);
-    modified.extend_from_slice(&data[insert..]);
-    let mut inbound = Bytes::from(modified);
+    let mut buf = Vec::with_capacity(data.len() + unknown.len());
+    buf.extend_from_slice(&data[..insert]);
+    buf.extend_from_slice(&unknown);
+    buf.extend_from_slice(&data[insert..]);
+    let mut inbound = Bytes::from(buf);
 
     assert_eq!(
         cla.sink
@@ -4938,14 +4868,11 @@ async fn reception_only_reject_carries_step4_reason() {
     // One reception-only report: received asserted with the Step-4 reason,
     // no deletion asserted (deletion reports were not requested).
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for a status report")
-    .expect("Channel closed");
-    let parsed = parse(forwarded).expect("Failed to parse forwarded bundle");
+    let report = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for a status report")
+        .expect("Channel closed");
+    let parsed = parse(report).expect("Failed to parse forwarded bundle");
     assert!(parsed.bundle.primary.flags.is_admin_record);
     assert_eq!(parsed.bundle.primary.destination, remote_source);
     let body = parsed
@@ -4956,7 +4883,7 @@ async fn reception_only_reject_carries_step4_reason() {
         .payload(&parsed.data)
         .expect("report payload in bundle");
     let AdministrativeRecord::BundleStatusReport(status) =
-        hardy_cbor::decode::parse(body).expect("report payload is an admin record");
+        cbor_parse(body).expect("report payload is an admin record");
     assert!(status.received.is_some(), "reception asserted");
     assert!(
         status.deleted.is_none(),
@@ -4978,8 +4905,6 @@ async fn reception_only_reject_carries_step4_reason() {
 // no status reports.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn step4_block_flag_alone_forces_reception_report() {
-    use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
-
     let node_id = IpnNodeId {
         allocator_id: 0,
         node_number: 1,
@@ -4994,15 +4919,10 @@ async fn step4_block_flag_alone_forces_reception_report() {
     bpa.start(false).await;
 
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -5021,20 +4941,20 @@ async fn step4_block_flag_alone_forces_reception_report() {
     // block 2) flagged `report_on_failure`, spliced after the primary.
     let base = build_bundle(&remote_source, &dest, b"payload");
     let unknown = emit_array(Some(5), |a| {
-        a.emit(&999u64); // unrecognised block type
-        a.emit(&2u64); // block number
-        a.emit(&0x02u64); // flags: report_on_failure
-        a.emit(&0u64); // CRC type: none
-        a.emit(&hardy_cbor::encode::Bytes(&[0xDE, 0xAD]));
+        a.emit(&999u64); // Unrecognised block type.
+        a.emit(&2u64); // Block number.
+        a.emit(&0x02u64); // Flags: `report_on_failure`.
+        a.emit(&0u64); // CRC type: none.
+        a.emit(&CborBytes(&[0xDE, 0xAD]));
     });
     assert_eq!(base[0], 0x9F, "bundle is an indefinite array");
     let (_, primary_len) = skip_value(&base[1..], 16).expect("skip primary");
     let insert = 1 + primary_len;
-    let mut modified = Vec::with_capacity(base.len() + unknown.len());
-    modified.extend_from_slice(&base[..insert]);
-    modified.extend_from_slice(&unknown);
-    modified.extend_from_slice(&base[insert..]);
-    let mut inbound = Bytes::from(modified);
+    let mut buf = Vec::with_capacity(base.len() + unknown.len());
+    buf.extend_from_slice(&base[..insert]);
+    buf.extend_from_slice(&unknown);
+    buf.extend_from_slice(&base[insert..]);
+    let mut inbound = Bytes::from(buf);
 
     assert_eq!(
         cla.sink
@@ -5043,7 +4963,7 @@ async fn step4_block_flag_alone_forces_reception_report() {
             .dispatch(Some(&remote_node), None, &mut inbound)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // Two bundles leave the node in either order: the forced reception
@@ -5052,14 +4972,11 @@ async fn step4_block_flag_alone_forces_reception_report() {
     let mut original = None;
     for _ in 0..2 {
         // Event-driven wait; the timeout only bounds a regression.
-        let forwarded = tokio::time::timeout(
-            tokio::time::Duration::from_secs(5),
-            forwarded_rx.recv_async(),
-        )
-        .await
-        .expect("Timeout waiting for a forwarded bundle")
-        .expect("Channel closed");
-        let parsed = parse(forwarded).expect("Failed to parse forwarded bundle");
+        let data = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+            .await
+            .expect("Timeout waiting for a forwarded bundle")
+            .expect("Channel closed");
+        let parsed = parse(data).expect("Failed to parse forwarded bundle");
         if parsed.bundle.primary.flags.is_admin_record {
             report = Some(parsed);
         } else {
@@ -5089,7 +5006,7 @@ async fn step4_block_flag_alone_forces_reception_report() {
         .payload(&report.data)
         .expect("report payload in bundle");
     let AdministrativeRecord::BundleStatusReport(status) =
-        hardy_cbor::decode::parse(body).expect("report payload is an admin record");
+        cbor_parse(body).expect("report payload is an admin record");
     assert!(status.received.is_some(), "reception asserted");
     assert!(status.deleted.is_none(), "nothing was deleted");
     assert_eq!(status.reason, ReasonCode::BlockUnsupported);
@@ -5124,7 +5041,7 @@ async fn step4_forced_report_suppressed_for_null_report_to() {
     )
     .await
     .unwrap();
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -5145,20 +5062,20 @@ async fn step4_forced_report_suppressed_for_null_report_to() {
         .build(CreationTimestamp::now())
         .unwrap();
     let unknown = emit_array(Some(5), |a| {
-        a.emit(&999u64); // unrecognised block type
-        a.emit(&2u64); // block number
-        a.emit(&0x02u64); // flags: report_on_failure
-        a.emit(&0u64); // CRC type: none
-        a.emit(&hardy_cbor::encode::Bytes(&[0xDE, 0xAD]));
+        a.emit(&999u64); // Unrecognised block type.
+        a.emit(&2u64); // Block number.
+        a.emit(&0x02u64); // Flags: `report_on_failure`.
+        a.emit(&0u64); // CRC type: none.
+        a.emit(&CborBytes(&[0xDE, 0xAD]));
     });
     assert_eq!(data[0], 0x9F, "bundle is an indefinite array");
     let (_, primary_len) = skip_value(&data[1..], 16).expect("skip primary");
     let insert = 1 + primary_len;
-    let mut modified = Vec::with_capacity(data.len() + unknown.len());
-    modified.extend_from_slice(&data[..insert]);
-    modified.extend_from_slice(&unknown);
-    modified.extend_from_slice(&data[insert..]);
-    let mut inbound = Bytes::from(modified);
+    let mut buf = Vec::with_capacity(data.len() + unknown.len());
+    buf.extend_from_slice(&data[..insert]);
+    buf.extend_from_slice(&unknown);
+    buf.extend_from_slice(&data[insert..]);
+    let mut inbound = Bytes::from(buf);
 
     assert_eq!(
         cla.sink
@@ -5167,19 +5084,16 @@ async fn step4_forced_report_suppressed_for_null_report_to() {
             .dispatch(Some(&remote_node), None, &mut inbound)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // Only the original leaves the node.
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for the forwarded bundle")
-    .expect("Channel closed");
-    let parsed = parse(forwarded).expect("Failed to parse forwarded bundle");
+    let bytes = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for the forwarded bundle")
+        .expect("Channel closed");
+    let parsed = parse(bytes).expect("Failed to parse forwarded bundle");
     assert!(
         !parsed.bundle.primary.flags.is_admin_record,
         "no report may be addressed to the null endpoint"
@@ -5229,7 +5143,7 @@ async fn an_abandoned_short_transfer_is_refused_and_unreported() {
         .collect();
     assert_eq!(
         dispatch_abandoned(&cla, segments).await,
-        cla::Acceptance::Refused
+        Acceptance::Refused
     );
 
     // The completed shutdown is the barrier proving the absence.
@@ -5288,7 +5202,7 @@ async fn short_final_setup() -> (
         .unwrap();
     bpa.start(false).await;
     let (app, app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    bpa.register_application(Service::Ipn(42), app.clone(), Lanes::Serial)
         .await
         .unwrap();
     let (cla, forwarded_rx) = PipelineCla::new();
@@ -5308,7 +5222,7 @@ async fn short_final_setup() -> (
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("peer".as_bytes().into()),
+            ClaAddress::Private("peer".as_bytes().into()),
             from_ref(&remote_node),
         )
         .await
@@ -5327,29 +5241,27 @@ async fn assert_short_final_is_reported(short: Bytes, chunk: Option<usize>) {
 // it is accepted, never delivered, and reported once: reception and
 // deletion asserted, the deletion citing `BlockUnintelligible`.
 async fn assert_rejected_with_one_report(stream: &mut SegmentReceiver) {
-    use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
-
     let (bpa, _app, app_rx, cla, forwarded_rx) = short_final_setup().await;
 
     // The timeout only bounds a regression: a `Final` handed to the payload
     // drain after the header pass took it would await an exhausted stream.
-    let result = tokio::time::timeout(
+    let result = timeout(
         Duration::from_secs(5),
         cla.sink.get().unwrap().dispatch(None, None, stream),
     )
     .await
     .expect("a complete transfer must not hang the ingress task");
     assert!(
-        matches!(result, Ok(cla::Acceptance::Accepted)),
+        matches!(result, Ok(Acceptance::Accepted)),
         "an invalid bundle in a complete transfer is accepted and dropped: {result:?}"
     );
 
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+    let report = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
         .await
         .expect("Timeout waiting for the status report")
         .expect("Channel closed");
-    let parsed = parse(forwarded).expect("Failed to parse forwarded bundle");
+    let parsed = parse(report).expect("Failed to parse forwarded bundle");
     assert!(
         parsed.bundle.primary.flags.is_admin_record,
         "only the status report may leave the node"
@@ -5362,7 +5274,7 @@ async fn assert_rejected_with_one_report(stream: &mut SegmentReceiver) {
         .payload(&parsed.data)
         .expect("report payload in bundle");
     let AdministrativeRecord::BundleStatusReport(status) =
-        hardy_cbor::decode::parse(body).expect("report payload is an admin record");
+        cbor_parse(body).expect("report payload is an admin record");
     assert_eq!(status.bundle_id.source, "ipn:0.2.1".parse::<Eid>().unwrap());
     assert!(status.received.is_some(), "reception asserted");
     assert!(status.deleted.is_some(), "deletion asserted");
@@ -5396,8 +5308,8 @@ async fn a_payload_crc_mismatch_is_reported_however_it_arrives() {
 
     let mut stream = SegmentReceiver {
         segments: Mutex::new(VecDeque::from([
-            cla::Segment::Next(bad),
-            cla::Segment::Final(Bytes::new()),
+            Segment::Next(bad),
+            Segment::Final(Bytes::new()),
         ])),
     };
     assert_rejected_with_one_report(&mut stream).await;
@@ -5431,14 +5343,9 @@ async fn ingress_size_cap_refuses_oversized_bundle() {
             .unwrap();
         bpa.start(false).await;
         let (cla, _fwd) = PipelineCla::new();
-        bpa.register_cla(
-            "test".to_string(),
-            cla.clone(),
-            None,
-            cla::ClaInit::default(),
-        )
-        .await
-        .unwrap();
+        bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+            .await
+            .unwrap();
         let mut stream = SegmentReceiver::new(&inbound, 1000);
         assert_eq!(
             cla.sink
@@ -5447,7 +5354,7 @@ async fn ingress_size_cap_refuses_oversized_bundle() {
                 .dispatch(None, None, &mut stream)
                 .await
                 .unwrap(),
-            cla::Acceptance::Refused,
+            Acceptance::Refused,
             "header-phase over-cap must be refused"
         );
         bpa.shutdown().await;
@@ -5465,24 +5372,19 @@ async fn ingress_size_cap_refuses_oversized_bundle() {
             .unwrap();
         bpa.start(false).await;
         let (cla, _fwd) = PipelineCla::new();
-        bpa.register_cla(
-            "test".to_string(),
-            cla.clone(),
-            None,
-            cla::ClaInit::default(),
-        )
-        .await
-        .unwrap();
+        bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+            .await
+            .unwrap();
         let mut stream = ParkedReceiver::new(&inbound, 1000, 3);
         assert_eq!(
-            tokio::time::timeout(
-                tokio::time::Duration::from_secs(5),
+            timeout(
+                Duration::from_secs(5),
                 cla.sink.get().unwrap().dispatch(None, None, &mut stream)
             )
             .await
             .expect("Timeout: the declared over-cap refusal must not wait for the payload")
             .unwrap(),
-            cla::Acceptance::Refused,
+            Acceptance::Refused,
             "declared over-cap must be refused pre-drain"
         );
         bpa.shutdown().await;
@@ -5505,14 +5407,9 @@ async fn ingress_disposes_of_a_payload_declared_to_u64_max() {
     let bpa = Bpa::builder().node_ids(node_ids).build().await.unwrap();
     bpa.start(false).await;
     let (cla, _fwd) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
 
     // The payload block becomes a CRC-32 header (`86 01 01 04 02 5b` and an
     // 8-byte length) whose extent ends at exactly `u64::MAX`:
@@ -5529,23 +5426,23 @@ async fn ingress_disposes_of_a_payload_declared_to_u64_max() {
         .extent
         .start;
     let len = u64::MAX - block_start - 19;
-    let mut crafted = good[..usize::try_from(block_start).unwrap()].to_vec();
-    crafted.extend_from_slice(&[0x86, 0x01, 0x01, 0x04, 0x02, 0x5b]);
-    crafted.extend_from_slice(&len.to_be_bytes());
+    let mut headers = good[..usize::try_from(block_start).unwrap()].to_vec();
+    headers.extend_from_slice(&[0x86, 0x01, 0x01, 0x04, 0x02, 0x5b]);
+    headers.extend_from_slice(&len.to_be_bytes());
 
     // The headers arrive whole and the source then parks forever, so a door
     // that admitted the declaration would wait on the payload. The timeout
     // only bounds a regression.
-    let mut stream = ParkedReceiver::new(&crafted, crafted.len(), 1);
+    let mut stream = ParkedReceiver::new(&headers, headers.len(), 1);
     assert_eq!(
-        tokio::time::timeout(
-            tokio::time::Duration::from_secs(5),
+        timeout(
+            Duration::from_secs(5),
             cla.sink.get().unwrap().dispatch(None, None, &mut stream)
         )
         .await
         .expect("Timeout: the rejection must not wait for the payload")
         .unwrap(),
-        cla::Acceptance::Accepted,
+        Acceptance::Accepted,
     );
 
     bpa.shutdown().await;
@@ -5609,18 +5506,18 @@ async fn throughput() {
                 .dispatch(None, None, &mut bundle)
                 .await
                 .unwrap(),
-            cla::Acceptance::Accepted
+            Acceptance::Accepted
         );
         // Event-driven wait; the timeout only bounds a regression.
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), arrival_rx.recv_async())
+        timeout(Duration::from_secs(5), arrival_rx.recv_async())
             .await
             .unwrap_or_else(|_| panic!("Timeout waiting for warmup bundle {i}"))
             .unwrap();
     }
 
-    // Measure — serial dispatch+receive to avoid backpressure and duplicate issues.
-    // Each bundle is dispatched and received before the next is sent.
-    let start = tokio::time::Instant::now();
+    // Each bundle is dispatched and received before the next is sent, which
+    // avoids backpressure and duplicate issues.
+    let start = Instant::now();
     let mut last_arrival = start;
     for (i, mut bundle) in test_bundles.into_iter().enumerate() {
         assert_eq!(
@@ -5630,21 +5527,21 @@ async fn throughput() {
                 .dispatch(None, None, &mut bundle)
                 .await
                 .unwrap(),
-            cla::Acceptance::Accepted
+            Acceptance::Accepted
         );
         last_arrival =
             // Event-driven wait; the timeout only bounds a regression.
-            tokio::time::timeout(tokio::time::Duration::from_secs(5), arrival_rx.recv_async())
+            timeout(Duration::from_secs(5), arrival_rx.recv_async())
                 .await
                 .unwrap_or_else(|_| {
                     panic!("Timeout waiting for throughput bundle {i} (of {count})")
                 })
                 .unwrap();
     }
-    let elapsed = last_arrival - start;
+    let duration = last_arrival - start;
 
-    let bundles_per_sec = count as f64 / elapsed.as_secs_f64();
-    eprintln!("Throughput: {count} bundles in {elapsed:.2?} = {bundles_per_sec:.0} bundles/sec",);
+    let bundles_per_sec = count as f64 / duration.as_secs_f64();
+    eprintln!("Throughput: {count} bundles in {duration:.2?} = {bundles_per_sec:.0} bundles/sec",);
 
     // REQ-13 (>1000 bundles/sec, in memory) is measured by the criterion
     // benchmark, not gated: a wall-clock gate here fails under build load.
@@ -5713,10 +5610,10 @@ async fn forwarding_latency() {
                 .dispatch(None, None, &mut bundle)
                 .await
                 .unwrap(),
-            cla::Acceptance::Accepted
+            Acceptance::Accepted
         );
         // Event-driven wait; the timeout only bounds a regression.
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), arrival_rx.recv_async())
+        timeout(Duration::from_secs(5), arrival_rx.recv_async())
             .await
             .unwrap_or_else(|_| panic!("Timeout waiting for warmup bundle {i}"))
             .unwrap();
@@ -5727,7 +5624,7 @@ async fn forwarding_latency() {
     let mut latencies = Vec::with_capacity(count);
 
     for (i, mut bundle) in test_bundles.into_iter().enumerate() {
-        let dispatched = tokio::time::Instant::now();
+        let start = Instant::now();
         assert_eq!(
             cla.sink
                 .get()
@@ -5735,15 +5632,15 @@ async fn forwarding_latency() {
                 .dispatch(None, None, &mut bundle)
                 .await
                 .unwrap(),
-            cla::Acceptance::Accepted
+            Acceptance::Accepted
         );
-        let arrived =
+        let arrival =
             // Event-driven wait; the timeout only bounds a regression.
-            tokio::time::timeout(tokio::time::Duration::from_secs(5), arrival_rx.recv_async())
+            timeout(Duration::from_secs(5), arrival_rx.recv_async())
                 .await
                 .unwrap_or_else(|_| panic!("Timeout waiting for bundle {i} (of {count})"))
                 .unwrap();
-        latencies.push(arrived - dispatched);
+        latencies.push(arrival - start);
     }
 
     latencies.sort();
@@ -5824,7 +5721,7 @@ async fn egress_filter_sees_consistent_extents() {
     .await
     .unwrap();
 
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -5840,7 +5737,7 @@ async fn egress_filter_sees_consistent_extents() {
     // rewrite inserts one after the Rewriter's insert.
     let (app, _app_rx) = TestApp::new();
     let source = bpa
-        .register_application(Service::Ipn(42), app.clone())
+        .register_application(Service::Ipn(42), app.clone(), Lanes::Serial)
         .await
         .unwrap();
     app.sink
@@ -5856,13 +5753,10 @@ async fn egress_filter_sees_consistent_extents() {
         .unwrap();
 
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for forwarded bundle")
-    .expect("Channel closed");
+    let data = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for forwarded bundle")
+        .expect("Channel closed");
 
     assert_eq!(
         *mismatch.lock().unwrap(),
@@ -5870,7 +5764,7 @@ async fn egress_filter_sees_consistent_extents() {
         "Egress filter saw an inconsistent (bundle, data) pair"
     );
 
-    let out = parse(forwarded).expect("the transmitted bundle parses");
+    let out = parse(data).expect("the transmitted bundle parses");
     let block = |block_type: Type| {
         out.bundle
             .blocks
@@ -5934,14 +5828,9 @@ async fn classifier_route_key_drives_the_lookup() {
 
     // A peer exists for ipn:0.2 only; ipn:0.3 has no route.
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -5950,14 +5839,14 @@ async fn classifier_route_key_drives_the_lookup() {
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("peer".as_bytes().into()),
+            ClaAddress::Private("peer".as_bytes().into()),
             &[remote_node],
         )
         .await
         .unwrap();
 
     let (app, _app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    bpa.register_application(Service::Ipn(42), app.clone(), Lanes::Serial)
         .await
         .unwrap();
     app.sink
@@ -5973,13 +5862,10 @@ async fn classifier_route_key_drives_the_lookup() {
         .unwrap();
 
     // Event-driven wait; the timeout only bounds a regression.
-    tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for the keyed bundle to forward")
-    .expect("Channel closed");
+    timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for the keyed bundle to forward")
+        .expect("Channel closed");
 
     bpa.shutdown().await;
 }
@@ -6053,7 +5939,7 @@ async fn a_keyed_local_destination_waits_for_its_key_route() {
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("peer".as_bytes().into()),
+            ClaAddress::Private("peer".as_bytes().into()),
             &[NodeId::Ipn(IpnNodeId {
                 allocator_id: 0,
                 node_number: 2,
@@ -6063,14 +5949,11 @@ async fn a_keyed_local_destination_waits_for_its_key_route() {
         .unwrap();
 
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout: the keyed bundle must wait for its key's route")
-    .expect("Channel closed");
-    let parsed = parse(forwarded).expect("Failed to parse forwarded bundle");
+    let bytes = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout: the keyed bundle must wait for its key's route")
+        .expect("Channel closed");
+    let parsed = parse(bytes).expect("Failed to parse forwarded bundle");
     assert_eq!(parsed.bundle.primary.id, bundle.primary.id);
 
     bpa.shutdown().await;
@@ -6079,9 +5962,9 @@ async fn a_keyed_local_destination_waits_for_its_key_route() {
 // Failing Application — always returns `Err` from `on_deliver`.
 
 struct FailingApp {
-    sink: hardy_async::sync::spin::Once<Box<dyn services::ApplicationSink>>,
-    // Fires once on_deliver completes (after constructing the Err), so a
-    // waiter observes the point at which the dispatcher's Err-handling
+    sink: Once<Box<dyn ApplicationSink>>,
+    // Fires once `on_deliver` completes, after constructing the `Err`, so a
+    // waiter observes the point at which the dispatcher's `Err`-handling
     // branch is about to run rather than the point at which it started.
     completed_tx: flume::Sender<()>,
 }
@@ -6091,7 +5974,7 @@ impl FailingApp {
         let (tx, rx) = flume::bounded(16);
         (
             Arc::new(Self {
-                sink: hardy_async::sync::spin::Once::new(),
+                sink: Once::new(),
                 completed_tx: tx,
             }),
             rx,
@@ -6100,8 +5983,8 @@ impl FailingApp {
 }
 
 #[async_trait]
-impl services::Application for FailingApp {
-    async fn on_register(&self, _source: &Eid, sink: Box<dyn services::ApplicationSink>) {
+impl Application for FailingApp {
+    async fn on_register(&self, _source: &Eid, sink: Box<dyn ApplicationSink>) {
         self.sink.call_once(|| sink);
     }
 
@@ -6110,7 +5993,7 @@ impl services::Application for FailingApp {
     async fn on_deliver(
         &self,
         _bundle_id: &Id,
-        _expiry: time::OffsetDateTime,
+        _expiry: OffsetDateTime,
         _ack_requested: bool,
         _total_len: u64,
         _stream: &mut dyn Receiver<Segment>,
@@ -6124,9 +6007,9 @@ impl services::Application for FailingApp {
         &self,
         _bundle_id: &Id,
         _from: &Eid,
-        _kind: services::StatusNotify,
+        _kind: StatusNotify,
         _reason: ReasonCode,
-        _timestamp: Option<time::OffsetDateTime>,
+        _timestamp: Option<OffsetDateTime>,
     ) {
     }
 }
@@ -6142,13 +6025,13 @@ async fn dispatcher_handles_on_deliver_err() {
     bpa.start(false).await;
 
     let (sender, _sender_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(43), sender.clone())
+    bpa.register_application(Service::Ipn(43), sender.clone(), Lanes::Serial)
         .await
         .unwrap();
 
     let (failing, completed_rx) = FailingApp::new();
     let receiver_eid = bpa
-        .register_application(Service::Ipn(42), failing.clone())
+        .register_application(Service::Ipn(42), failing.clone(), Lanes::Serial)
         .await
         .unwrap();
 
@@ -6167,7 +6050,7 @@ async fn dispatcher_handles_on_deliver_err() {
 
     // The failing receiver rejects the bundle from within `on_deliver`.
     // Event-driven wait; the timeout only bounds a regression.
-    tokio::time::timeout(
+    timeout(
         tokio::time::Duration::from_secs(5),
         completed_rx.recv_async(),
     )
@@ -6180,12 +6063,12 @@ async fn dispatcher_handles_on_deliver_err() {
     // before or after this registration's `WaitingForService` poll.
     failing.sink.get().unwrap().unregister().await;
     let (receiver, received_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), receiver.clone())
+    bpa.register_application(Service::Ipn(42), receiver.clone(), Lanes::Serial)
         .await
         .unwrap();
 
     // Event-driven wait; the timeout only bounds a regression.
-    let (_source, payload) = tokio::time::timeout(
+    let (_source, payload) = timeout(
         tokio::time::Duration::from_secs(5),
         received_rx.recv_async(),
     )
@@ -6200,7 +6083,7 @@ async fn dispatcher_handles_on_deliver_err() {
 // A CLA that answers Accepted for the first N offers and Sent afterwards,
 // reporting every offered bundle id to the test.
 struct DeferringCla {
-    sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
+    sink: Once<Box<dyn Sink>>,
     offers_tx: flume::Sender<Id>,
     remaining_accepts: AtomicUsize,
 }
@@ -6210,7 +6093,7 @@ impl DeferringCla {
         let (tx, rx) = flume::bounded(16);
         (
             Arc::new(Self {
-                sink: hardy_async::sync::spin::Once::new(),
+                sink: Once::new(),
                 offers_tx: tx,
                 remaining_accepts: AtomicUsize::new(accepts),
             }),
@@ -6218,16 +6101,16 @@ impl DeferringCla {
         )
     }
 
-    fn sink(&self) -> &dyn cla::Sink {
+    fn sink(&self) -> &dyn Sink {
         self.sink.get().unwrap().as_ref()
     }
 }
 
 #[async_trait]
-impl cla::Cla for DeferringCla {
+impl Cla for DeferringCla {
     async fn on_register(
         &self,
-        sink: Box<dyn cla::Sink>,
+        sink: Box<dyn Sink>,
         _node_ids: &[NodeId],
         _max_bundle_size: Option<NonZeroU64>,
     ) {
@@ -6239,20 +6122,20 @@ impl cla::Cla for DeferringCla {
     async fn forward(
         &self,
         _lane: Option<u32>,
-        _cla_addr: &cla::ClaAddress,
+        _cla_addr: &ClaAddress,
         bundle_id: &Id,
         _total_len: u64,
-        _stream: &mut dyn Receiver<cla::Segment>,
-    ) -> cla::Result<cla::ForwardBundleResult> {
+        _stream: &mut dyn Receiver<Segment>,
+    ) -> cla::Result<ForwardBundleResult> {
         let _ = self.offers_tx.send(bundle_id.clone());
         if self
             .remaining_accepts
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok()
         {
-            Ok(cla::ForwardBundleResult::Accepted)
+            Ok(ForwardBundleResult::Accepted)
         } else {
-            Ok(cla::ForwardBundleResult::Sent)
+            Ok(ForwardBundleResult::Sent)
         }
     }
 }
@@ -6261,7 +6144,7 @@ impl cla::Cla for DeferringCla {
 async fn deferring_setup(
     accepts: usize,
     peer_node_number: u32,
-) -> (hardy_bpa::bpa::Bpa, Arc<DeferringCla>, flume::Receiver<Id>) {
+) -> (Bpa, Arc<DeferringCla>, flume::Receiver<Id>) {
     let node_ids = NodeIds::try_from(
         [NodeId::Ipn(IpnNodeId {
             allocator_id: 0,
@@ -6284,7 +6167,7 @@ async fn deferring_setup(
     .unwrap();
     cla.sink()
         .add_peer(
-            cla::ClaAddress::Private(format!("peer-{peer_node_number}").into_bytes().into()),
+            ClaAddress::Private(format!("peer-{peer_node_number}").into_bytes().into()),
             &[NodeId::Ipn(IpnNodeId {
                 allocator_id: 0,
                 node_number: peer_node_number,
@@ -6298,7 +6181,7 @@ async fn deferring_setup(
 
 async fn expect_offer(rx: &flume::Receiver<Id>) -> Id {
     // Event-driven wait; the timeout only bounds a regression.
-    tokio::time::timeout(tokio::time::Duration::from_secs(5), rx.recv_async())
+    timeout(Duration::from_secs(5), rx.recv_async())
         .await
         .expect("Timeout waiting for CLA offer")
         .expect("Channel closed")
@@ -6308,7 +6191,7 @@ async fn expect_offer(rx: &flume::Receiver<Id>) -> Id {
 // pipeline de-flake pass in `bpa/docs/TODO.md`.
 async fn expect_no_offer(rx: &flume::Receiver<Id>) {
     assert!(
-        tokio::time::timeout(tokio::time::Duration::from_secs(1), rx.recv_async())
+        timeout(Duration::from_secs(1), rx.recv_async())
             .await
             .is_err(),
         "Unexpected CLA offer"
@@ -6342,7 +6225,7 @@ async fn deferred_outcome_failed_redispatches() {
 
     let id = expect_offer(&offers_rx).await;
     cla.sink()
-        .transfer_outcome(&id, cla::TransferOutcome::Failed)
+        .transfer_outcome(&id, TransferOutcome::Failed)
         .await
         .unwrap();
 
@@ -6378,13 +6261,13 @@ async fn deferred_outcome_completed_resolves() {
 
     let id = expect_offer(&offers_rx).await;
     cla.sink()
-        .transfer_outcome(&id, cla::TransferOutcome::Completed)
+        .transfer_outcome(&id, TransferOutcome::Completed)
         .await
         .unwrap();
 
     // A late duplicate outcome is ignored, not honoured twice.
     cla.sink()
-        .transfer_outcome(&id, cla::TransferOutcome::Failed)
+        .transfer_outcome(&id, TransferOutcome::Failed)
         .await
         .unwrap();
     expect_no_offer(&offers_rx).await;
@@ -6393,7 +6276,7 @@ async fn deferred_outcome_completed_resolves() {
     // bundle is dropped as a duplicate rather than re-forwarded.
     assert_eq!(
         cla.sink().dispatch(None, None, &mut data).await.unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
     expect_no_offer(&offers_rx).await;
 
@@ -6422,12 +6305,12 @@ async fn deferred_outcome_peer_removal_resolves_unknown() {
             )
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     let id = expect_offer(&offers_rx).await;
 
-    let peer_addr = cla::ClaAddress::Private("peer-2".as_bytes().into());
+    let peer_addr = ClaAddress::Private("peer-2".as_bytes().into());
     let peer_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -6435,7 +6318,7 @@ async fn deferred_outcome_peer_removal_resolves_unknown() {
     assert!(cla.sink().remove_peer(&peer_addr).await.unwrap());
     assert!(
         cla.sink()
-            .add_peer(peer_addr, core::slice::from_ref(&peer_node))
+            .add_peer(peer_addr, from_ref(&peer_node))
             .await
             .unwrap()
     );
@@ -6470,7 +6353,7 @@ async fn deferred_outcome_ignores_wrong_cla() {
     cla_b
         .sink()
         .add_peer(
-            cla::ClaAddress::Private("peer-b".as_bytes().into()),
+            ClaAddress::Private("peer-b".as_bytes().into()),
             &[NodeId::Ipn(IpnNodeId {
                 allocator_id: 0,
                 node_number: 4,
@@ -6493,7 +6376,7 @@ async fn deferred_outcome_ignores_wrong_cla() {
             )
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     let id = expect_offer(&offers_a).await;
@@ -6506,14 +6389,14 @@ async fn deferred_outcome_ignores_wrong_cla() {
     };
     cla_b
         .sink()
-        .transfer_outcome(&unknown, cla::TransferOutcome::Completed)
+        .transfer_outcome(&unknown, TransferOutcome::Completed)
         .await
         .unwrap();
 
     // CLA B does not own the transfer's peer: its outcome is ignored.
     cla_b
         .sink()
-        .transfer_outcome(&id, cla::TransferOutcome::Completed)
+        .transfer_outcome(&id, TransferOutcome::Completed)
         .await
         .unwrap();
     expect_no_offer(&offers_a).await;
@@ -6521,7 +6404,7 @@ async fn deferred_outcome_ignores_wrong_cla() {
     // The owning CLA's outcome is still honoured.
     cla_a
         .sink()
-        .transfer_outcome(&id, cla::TransferOutcome::Failed)
+        .transfer_outcome(&id, TransferOutcome::Failed)
         .await
         .unwrap();
     let id2 = expect_offer(&offers_a).await;
@@ -6538,7 +6421,7 @@ async fn deferred_outcome_ignores_wrong_cla() {
 // synchronously with its `failure`; every later offer is answered Sent, and
 // every offer is recorded.
 struct BlockingCla {
-    sink: hardy_async::sync::spin::Once<Box<dyn cla::Sink>>,
+    sink: Once<Box<dyn Sink>>,
     offered_tx: flume::Sender<Id>,
     release_rx: flume::Receiver<()>,
     first: AtomicBool,
@@ -6556,7 +6439,7 @@ impl BlockingCla {
         let (release_tx, release_rx) = flume::bounded(1);
         (
             Arc::new(Self {
-                sink: hardy_async::sync::spin::Once::new(),
+                sink: Once::new(),
                 offered_tx,
                 release_rx,
                 first: AtomicBool::new(true),
@@ -6569,10 +6452,10 @@ impl BlockingCla {
 }
 
 #[async_trait]
-impl cla::Cla for BlockingCla {
+impl Cla for BlockingCla {
     async fn on_register(
         &self,
-        sink: Box<dyn cla::Sink>,
+        sink: Box<dyn Sink>,
         _node_ids: &[NodeId],
         _max_bundle_size: Option<NonZeroU64>,
     ) {
@@ -6584,17 +6467,17 @@ impl cla::Cla for BlockingCla {
     async fn forward(
         &self,
         _lane: Option<u32>,
-        _cla_addr: &cla::ClaAddress,
+        _cla_addr: &ClaAddress,
         bundle_id: &Id,
         _total_len: u64,
         _stream: &mut dyn Receiver<Segment>,
-    ) -> cla::Result<cla::ForwardBundleResult> {
+    ) -> cla::Result<ForwardBundleResult> {
         let _ = self.offered_tx.send_async(bundle_id.clone()).await;
         if self.first.swap(false, Ordering::SeqCst) {
             let _ = self.release_rx.recv_async().await;
             return Err((self.failure)());
         }
-        Ok(cla::ForwardBundleResult::Sent)
+        Ok(ForwardBundleResult::Sent)
     }
 }
 
@@ -6611,7 +6494,7 @@ async fn forward_failure_park_recheck_redispatches() {
         "blocking".to_string(),
         cla.clone(),
         None,
-        cla::ClaInit::default(),
+        ClaInit::default(),
     )
     .await
     .unwrap();
@@ -6623,14 +6506,14 @@ async fn forward_failure_park_recheck_redispatches() {
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("peer-a".as_bytes().into()),
+            ClaAddress::Private("peer-a".as_bytes().into()),
             from_ref(&remote_node),
         )
         .await
         .unwrap();
 
     let (app, _app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(90), app.clone())
+    bpa.register_application(Service::Ipn(90), app.clone(), Lanes::Serial)
         .await
         .unwrap();
     let id = app
@@ -6646,14 +6529,13 @@ async fn forward_failure_park_recheck_redispatches() {
         .await
         .unwrap();
 
-    // The transfer is in flight, held open by the CLA...
-    // (every timeout below only bounds a regression)
-    let offered =
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), offered_rx.recv_async())
-            .await
-            .expect("Timeout waiting for the first offer")
-            .unwrap();
-    assert_eq!(offered, id);
+    // The CLA holds the transfer open. Every timeout in this test only bounds
+    // a regression.
+    let offer = timeout(Duration::from_secs(5), offered_rx.recv_async())
+        .await
+        .expect("Timeout waiting for the first offer")
+        .unwrap();
+    assert_eq!(offer, id);
 
     // A second peer for the same node appears; its route event polls Waiting
     // bundles and cannot see this one.
@@ -6661,7 +6543,7 @@ async fn forward_failure_park_recheck_redispatches() {
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("peer-b".as_bytes().into()),
+            ClaAddress::Private("peer-b".as_bytes().into()),
             from_ref(&remote_node),
         )
         .await
@@ -6670,12 +6552,11 @@ async fn forward_failure_park_recheck_redispatches() {
     // The synchronous failure parks the bundle, and the park detects the
     // mid-flight routing change and re-dispatches.
     release_tx.send(()).expect("CLA gone");
-    let offered =
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), offered_rx.recv_async())
-            .await
-            .expect("The park's recheck must re-dispatch the bundle")
-            .unwrap();
-    assert_eq!(offered, id);
+    let offer = timeout(Duration::from_secs(5), offered_rx.recv_async())
+        .await
+        .expect("The park's recheck must re-dispatch the bundle")
+        .unwrap();
+    assert_eq!(offer, id);
 
     bpa.shutdown().await;
 }
@@ -6732,14 +6613,14 @@ async fn transfer_in_flight(failure: fn() -> cla::Error) -> InFlight {
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("peer-a".as_bytes().into()),
+            ClaAddress::Private("peer-a".as_bytes().into()),
             from_ref(&remote_node),
         )
         .await
         .unwrap();
 
     let (app, _app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(91), app.clone())
+    bpa.register_application(Service::Ipn(91), app.clone(), Lanes::Serial)
         .await
         .unwrap();
     let id = app
@@ -6755,13 +6636,12 @@ async fn transfer_in_flight(failure: fn() -> cla::Error) -> InFlight {
         .await
         .unwrap();
 
-    // the timeout only bounds a regression
-    let offered =
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), offered_rx.recv_async())
-            .await
-            .expect("Timeout waiting for the offer")
-            .unwrap();
-    assert_eq!(offered, id);
+    // The timeout only bounds a regression.
+    let offer = timeout(Duration::from_secs(5), offered_rx.recv_async())
+        .await
+        .expect("Timeout waiting for the offer")
+        .unwrap();
+    assert_eq!(offer, id);
     InFlight {
         bpa,
         metadata_store,
@@ -6795,7 +6675,7 @@ async fn assert_failure_never_resurrects(failure: fn() -> cla::Error) {
         "a resolved bundle was resurrected by a failed transfer"
     );
     assert!(offered_rx.is_empty(), "a resolved bundle was offered again");
-    let (live_tx, live_rx) = hardy_async::channel::bounded(4);
+    let (live_tx, live_rx) = bounded(4);
     metadata_store.poll_waiting(&live_tx).await.unwrap();
     drop(live_tx);
     assert!(
@@ -6843,9 +6723,9 @@ async fn cancelled_transfer_yields_to_a_live_status_change() {
 
 // Feeds `data` to the BPA through the CLA sink as one `Final` segment.
 async fn dispatch_inbound(cla: &PipelineCla, data: Bytes) {
-    let (tx, mut rx) = hardy_async::channel::bounded(1);
-    let producer = tokio::spawn(async move {
-        hardy_async::channel::Sender::send(&tx, Segment::Final(data))
+    let (tx, mut rx) = bounded(1);
+    let handle = spawn(async move {
+        ChannelSender::send(&tx, Segment::Final(data))
             .await
             .unwrap();
     });
@@ -6856,15 +6736,15 @@ async fn dispatch_inbound(cla: &PipelineCla, data: Bytes) {
             .dispatch(None, None, &mut rx)
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
-    producer.await.unwrap();
+    handle.await.unwrap();
 }
 
 // Builds a strict-or-relaxed BPA around a local application at ipn:0.1.42,
 // returning the delivery channel.
 async fn gate_fixture(
-    configure: impl FnOnce(hardy_bpa::builder::BpaBuilder) -> hardy_bpa::builder::BpaBuilder,
+    configure: impl FnOnce(BpaBuilder) -> BpaBuilder,
 ) -> (Bpa, Arc<PipelineCla>, flume::Receiver<(Eid, Bytes)>) {
     let node_ids = NodeIds::try_from(
         [NodeId::Ipn(IpnNodeId {
@@ -6881,7 +6761,7 @@ async fn gate_fixture(
     bpa.start(false).await;
 
     let (app, app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    bpa.register_application(Service::Ipn(42), app.clone(), Lanes::Serial)
         .await
         .unwrap();
 
@@ -6900,7 +6780,7 @@ async fn gate_fixture(
 
 fn unprotected_primary_bundle() -> Bytes {
     let (_, data) = Builder::new("ipn:0.2.1".parse().unwrap(), "ipn:0.1.42".parse().unwrap())
-        .with_crc_type(hardy_bpv7::crc::CrcType::None)
+        .with_crc_type(CrcType::None)
         .with_payload(Cow::Borrowed(b"no integrity".as_slice()))
         .build(CreationTimestamp::now())
         .expect("Failed to build bundle");
@@ -6951,11 +6831,10 @@ async fn relaxed_gate_admits_unprotected_primary_block() {
     dispatch_inbound(&cla, unprotected_primary_bundle()).await;
 
     // Event-driven wait; the timeout only bounds a regression.
-    let (_, payload) =
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), app_rx.recv_async())
-            .await
-            .expect("Timeout waiting for delivery")
-            .expect("Channel closed");
+    let (_, payload) = timeout(Duration::from_secs(5), app_rx.recv_async())
+        .await
+        .expect("Timeout waiting for delivery")
+        .expect("Channel closed");
     assert_eq!(payload.as_ref(), b"no integrity");
 
     bpa.shutdown().await;
@@ -6966,8 +6845,6 @@ async fn relaxed_gate_admits_unprotected_primary_block() {
 // the bundle reaches the CLA through it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_out_of_range_queue_is_clamped_to_queue_0() {
-    use hardy_bpa::policy;
-
     // One queue, every bundle assigned to queue 1; reports the queue each
     // bundle is forwarded from.
     struct OutOfRangePolicy {
@@ -6975,32 +6852,29 @@ async fn an_out_of_range_queue_is_clamped_to_queue_0() {
     }
 
     struct OutOfRangeController {
-        queue: Arc<dyn policy::EgressQueue>,
+        queue: Arc<dyn EgressQueue>,
         queue_tx: flume::Sender<u32>,
     }
 
     #[async_trait]
-    impl policy::FlowController for OutOfRangeController {
+    impl FlowController for OutOfRangeController {
         fn queue_for(&self) -> u32 {
             1
         }
 
-        async fn forward(&self, queue: u32, bundle: hardy_bpa::bundle::Bundle) {
+        async fn forward(&self, queue: u32, bundle: Bundle) {
             let _ = self.queue_tx.send(queue);
             self.queue.forward(bundle).await
         }
     }
 
     #[async_trait]
-    impl policy::FlowControllerFactory for OutOfRangePolicy {
+    impl FlowControllerFactory for OutOfRangePolicy {
         fn queue_count(&self) -> NonZeroU32 {
             NonZeroU32::MIN
         }
 
-        async fn new_controller(
-            &self,
-            queues: policy::EgressQueueSet,
-        ) -> Arc<dyn policy::FlowController> {
+        async fn new_controller(&self, queues: EgressQueueSet) -> Arc<dyn FlowController> {
             Arc::new(OutOfRangeController {
                 queue: queues.next_free,
                 queue_tx: self.queue_tx.clone(),
@@ -7017,7 +6891,7 @@ async fn an_out_of_range_queue_is_clamped_to_queue_0() {
         "test".to_string(),
         cla.clone(),
         Some(Arc::new(OutOfRangePolicy { queue_tx })),
-        cla::ClaInit::default(),
+        ClaInit::default(),
     )
     .await
     .unwrap();
@@ -7029,14 +6903,14 @@ async fn an_out_of_range_queue_is_clamped_to_queue_0() {
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("peer".as_bytes().into()),
+            ClaAddress::Private("peer".as_bytes().into()),
             from_ref(&remote_node),
         )
         .await
         .unwrap();
 
     let (app, _app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(91), app.clone())
+    bpa.register_application(Service::Ipn(91), app.clone(), Lanes::Serial)
         .await
         .unwrap();
     let id = app
@@ -7052,15 +6926,15 @@ async fn an_out_of_range_queue_is_clamped_to_queue_0() {
         .await
         .unwrap();
 
-    // the timeout only bounds a regression
-    let forwarded = tokio::time::timeout(
+    // The timeout only bounds a regression.
+    let data = timeout(
         tokio::time::Duration::from_secs(5),
         forwarded_rx.recv_async(),
     )
     .await
     .expect("Timeout waiting for the forward")
     .unwrap();
-    assert_eq!(parse(forwarded).unwrap().bundle.primary.id, id);
+    assert_eq!(parse(data).unwrap().bundle.primary.id, id);
     assert_eq!(queue_rx.try_recv(), Ok(0), "forwarded from queue 0");
 
     bpa.shutdown().await;
@@ -7071,38 +6945,33 @@ async fn an_out_of_range_queue_is_clamped_to_queue_0() {
 // The policy's controller construction parks to hold the add mid-flight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn peer_removed_mid_construction_is_withdrawn() {
-    use hardy_bpa::policy;
-
     struct ParkedPolicy {
         entered_tx: flume::Sender<()>,
         release_rx: flume::Receiver<()>,
     }
 
     struct DefaultController {
-        queue: Arc<dyn policy::EgressQueue>,
+        queue: Arc<dyn EgressQueue>,
     }
 
     #[async_trait]
-    impl policy::FlowController for DefaultController {
+    impl FlowController for DefaultController {
         fn queue_for(&self) -> u32 {
             0
         }
 
-        async fn forward(&self, _queue: u32, bundle: hardy_bpa::bundle::Bundle) {
+        async fn forward(&self, _queue: u32, bundle: Bundle) {
             self.queue.forward(bundle).await
         }
     }
 
     #[async_trait]
-    impl policy::FlowControllerFactory for ParkedPolicy {
+    impl FlowControllerFactory for ParkedPolicy {
         fn queue_count(&self) -> NonZeroU32 {
             NonZeroU32::MIN
         }
 
-        async fn new_controller(
-            &self,
-            queues: policy::EgressQueueSet,
-        ) -> Arc<dyn policy::FlowController> {
+        async fn new_controller(&self, queues: EgressQueueSet) -> Arc<dyn FlowController> {
             let _ = self.entered_tx.send(());
             // Parked until the test drops the release sender; the peer is
             // mid-construction for exactly this window.
@@ -7131,12 +7000,12 @@ async fn peer_removed_mid_construction_is_withdrawn() {
             entered_tx,
             release_rx,
         })),
-        cla::ClaInit::default(),
+        ClaInit::default(),
     )
     .await
     .unwrap();
 
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -7147,7 +7016,7 @@ async fn peer_removed_mid_construction_is_withdrawn() {
         let cla = cla.clone();
         let peer_addr = peer_addr.clone();
         let remote_node = remote_node.clone();
-        tokio::spawn(async move {
+        spawn(async move {
             cla.sink
                 .get()
                 .unwrap()
@@ -7156,7 +7025,7 @@ async fn peer_removed_mid_construction_is_withdrawn() {
         })
     };
     // Event-driven wait; the timeout only bounds a regression.
-    tokio::time::timeout(tokio::time::Duration::from_secs(5), entered_rx.recv_async())
+    timeout(Duration::from_secs(5), entered_rx.recv_async())
         .await
         .expect("Timeout waiting for controller construction to start")
         .expect("Policy gone");
@@ -7215,15 +7084,10 @@ async fn early_route_drop_never_awaits_the_payload() {
     // A peer for the report route (report-to defaults to the source), plus
     // Drop routes: reasoned for one destination, silent for another.
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -7249,7 +7113,7 @@ async fn early_route_drop_never_awaits_the_payload() {
     .unwrap();
 
     let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
-    let oversized = |dest: &str| {
+    let bundle = |dest: &str| {
         let (_, data) = Builder::new(remote_source.clone(), dest.parse().unwrap())
             .with_flags(Flags {
                 receipt_report_requested: true,
@@ -7265,11 +7129,11 @@ async fn early_route_drop_never_awaits_the_payload() {
     // Reasoned Drop: the payload source parks forever, so the verdict
     // returning at all proves the decision never awaited the drain. The
     // timeout only bounds a regression.
-    let data = oversized("ipn:0.9.99");
+    let data = bundle("ipn:0.9.99");
     let mut stream = ParkedReceiver::new(&data, 1000, 3);
     assert_eq!(
-        tokio::time::timeout(
-            tokio::time::Duration::from_secs(5),
+        timeout(
+            Duration::from_secs(5),
             cla.sink
                 .get()
                 .unwrap()
@@ -7278,18 +7142,15 @@ async fn early_route_drop_never_awaits_the_payload() {
         .await
         .expect("Timeout: the route drop must not wait for the payload")
         .unwrap(),
-        cla::Acceptance::Accepted,
+        Acceptance::Accepted,
         "a route-dropped bundle is accepted and terminated, never refused"
     );
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for the status report")
-    .expect("Channel closed");
-    let parsed = parse(forwarded).expect("Failed to parse forwarded bundle");
+    let report = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for the status report")
+        .expect("Channel closed");
+    let parsed = parse(report).expect("Failed to parse forwarded bundle");
     assert!(parsed.bundle.primary.flags.is_admin_record);
     assert_eq!(parsed.bundle.primary.destination, remote_source);
     let body = parsed
@@ -7300,17 +7161,17 @@ async fn early_route_drop_never_awaits_the_payload() {
         .payload(&parsed.data)
         .expect("report payload in bundle");
     let AdministrativeRecord::BundleStatusReport(status) =
-        hardy_cbor::decode::parse(body).expect("report payload is an admin record");
+        cbor_parse(body).expect("report payload is an admin record");
     assert!(status.received.is_some(), "reception asserted");
     assert!(status.deleted.is_some(), "deletion asserted");
     assert_eq!(status.reason, ReasonCode::NoKnownRouteToDestinationFromHere);
 
     // Silent Drop: accepted while the source is parked, no report at all.
-    let data = oversized("ipn:0.9.98");
+    let data = bundle("ipn:0.9.98");
     let mut stream = ParkedReceiver::new(&data, 1000, 3);
     assert_eq!(
-        tokio::time::timeout(
-            tokio::time::Duration::from_secs(5),
+        timeout(
+            Duration::from_secs(5),
             cla.sink
                 .get()
                 .unwrap()
@@ -7319,7 +7180,7 @@ async fn early_route_drop_never_awaits_the_payload() {
         .await
         .expect("Timeout: the silent route drop must not wait for the payload")
         .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // The completed shutdown is the barrier proving the absence.
@@ -7333,7 +7194,7 @@ async fn early_route_drop_never_awaits_the_payload() {
 // A routing agent that hands its sink to the test, which installs and
 // withdraws routes at chosen moments.
 struct SinkAgent {
-    sink: hardy_async::sync::spin::Once<Box<dyn RoutingSink>>,
+    sink: Once<Box<dyn RoutingSink>>,
 }
 
 #[async_trait]
@@ -7364,20 +7225,15 @@ async fn a_route_changed_during_the_drain_is_decided_again() {
     // Two CLAs with one peer each: ipn:0.2 behind the first, ipn:0.4 behind
     // the second.
     let (old_cla, old_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "old".to_string(),
-        old_cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("old".to_string(), old_cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
     old_cla
         .sink
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("old".as_bytes().into()),
+            ClaAddress::Private("old".as_bytes().into()),
             &[NodeId::Ipn(IpnNodeId {
                 allocator_id: 0,
                 node_number: 2,
@@ -7386,20 +7242,15 @@ async fn a_route_changed_during_the_drain_is_decided_again() {
         .await
         .unwrap();
     let (new_cla, new_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "new".to_string(),
-        new_cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("new".to_string(), new_cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
     new_cla
         .sink
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("new".as_bytes().into()),
+            ClaAddress::Private("new".as_bytes().into()),
             &[NodeId::Ipn(IpnNodeId {
                 allocator_id: 0,
                 node_number: 4,
@@ -7408,9 +7259,7 @@ async fn a_route_changed_during_the_drain_is_decided_again() {
         .await
         .unwrap();
 
-    let agent = Arc::new(SinkAgent {
-        sink: hardy_async::sync::spin::Once::new(),
-    });
+    let agent = Arc::new(SinkAgent { sink: Once::new() });
     bpa.register_routing_agent("swap".to_string(), agent.clone())
         .await
         .unwrap();
@@ -7431,13 +7280,12 @@ async fn a_route_changed_during_the_drain_is_decided_again() {
     let data = Bytes::from(data);
     let start = usize::try_from(bundle.blocks[&1].payload_range().start).unwrap();
 
-    // Each send on the one-slot channel completes only once the previous
-    // segment has been pulled. The header pass takes the head alone (no
-    // filter declares a peek), so the drain pulling the first payload
-    // segment proves the gate's lookup is done.
-    let (tx, mut rx) = hardy_async::channel::bounded(1);
+    // A send on the capacity-1 channel completes once the previous segment is
+    // pulled. With no filter declaring a peek, the header pass takes the head
+    // alone, so a pull of the first payload segment proves the lookup done.
+    let (tx, mut rx) = bounded(1);
     let arrival = old_cla.clone();
-    let dispatch = tokio::spawn(async move {
+    let handle = spawn(async move {
         arrival
             .sink
             .get()
@@ -7474,20 +7322,20 @@ async fn a_route_changed_during_the_drain_is_decided_again() {
 
     // The timeout only bounds a regression.
     assert_eq!(
-        tokio::time::timeout(tokio::time::Duration::from_secs(5), dispatch)
+        timeout(Duration::from_secs(5), handle)
             .await
             .expect("Timeout waiting for the arrival to settle")
             .unwrap()
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(tokio::time::Duration::from_secs(5), new_rx.recv_async())
+    let bytes = timeout(Duration::from_secs(5), new_rx.recv_async())
         .await
         .expect("Timeout: the bundle must leave by the route in force at the commit")
         .expect("Channel closed");
-    let parsed = parse(forwarded).expect("Failed to parse forwarded bundle");
+    let parsed = parse(bytes).expect("Failed to parse forwarded bundle");
     assert_eq!(parsed.bundle.primary.id, bundle.primary.id);
 
     // The completed shutdown is the barrier proving the absence.
@@ -7498,14 +7346,14 @@ async fn a_route_changed_during_the_drain_is_decided_again() {
 // An application whose status notifications stay pending until the test
 // releases them, announcing each as it begins.
 struct BlockingNotifyApp {
-    sink: hardy_async::sync::spin::Once<Box<dyn services::ApplicationSink>>,
+    sink: Once<Box<dyn ApplicationSink>>,
     entered_tx: flume::Sender<()>,
     release_rx: flume::Receiver<()>,
 }
 
 #[async_trait]
-impl services::Application for BlockingNotifyApp {
-    async fn on_register(&self, _source: &Eid, sink: Box<dyn services::ApplicationSink>) {
+impl Application for BlockingNotifyApp {
+    async fn on_register(&self, _source: &Eid, sink: Box<dyn ApplicationSink>) {
         self.sink.call_once(|| sink);
     }
 
@@ -7514,7 +7362,7 @@ impl services::Application for BlockingNotifyApp {
     async fn on_deliver(
         &self,
         _bundle_id: &Id,
-        _expiry: time::OffsetDateTime,
+        _expiry: OffsetDateTime,
         _ack_requested: bool,
         _total_len: u64,
         _stream: &mut dyn Receiver<Segment>,
@@ -7526,9 +7374,9 @@ impl services::Application for BlockingNotifyApp {
         &self,
         _bundle_id: &Id,
         _from: &Eid,
-        _kind: services::StatusNotify,
+        _kind: StatusNotify,
         _reason: ReasonCode,
-        _timestamp: Option<time::OffsetDateTime>,
+        _timestamp: Option<OffsetDateTime>,
     ) {
         let _ = self.entered_tx.send(());
         let _ = self.release_rx.recv_async().await;
@@ -7556,22 +7404,18 @@ async fn an_admin_record_does_not_hold_the_arriving_cla() {
     bpa.register_application(
         Service::Ipn(42),
         Arc::new(BlockingNotifyApp {
-            sink: hardy_async::sync::spin::Once::new(),
+            sink: Once::new(),
             entered_tx,
             release_rx,
         }),
+        Lanes::Serial,
     )
     .await
     .unwrap();
     let (cla, _forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
 
     // A delivery report, from a remote node's admin endpoint to ours, about
     // a bundle the application sent.
@@ -7597,8 +7441,8 @@ async fn an_admin_record_does_not_hold_the_arriving_cla() {
 
     // The timeout only bounds a regression.
     assert_eq!(
-        tokio::time::timeout(
-            tokio::time::Duration::from_secs(5),
+        timeout(
+            Duration::from_secs(5),
             cla.sink
                 .get()
                 .unwrap()
@@ -7607,11 +7451,11 @@ async fn an_admin_record_does_not_hold_the_arriving_cla() {
         .await
         .expect("Timeout: the admin record must not hold the arriving CLA")
         .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
 
     // Event-driven wait; the timeout only bounds a regression.
-    tokio::time::timeout(tokio::time::Duration::from_secs(5), entered_rx.recv_async())
+    timeout(Duration::from_secs(5), entered_rx.recv_async())
         .await
         .expect("Timeout waiting for the status notification")
         .expect("Channel closed");
@@ -7660,8 +7504,8 @@ async fn originate_route_drop_never_awaits_the_payload() {
     // bounds a regression.
     let data = oversized("ipn:0.9.99");
     let mut stream = ParkedReceiver::new(&data, 1000, 3);
-    let result = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
+    let result = timeout(
+        Duration::from_secs(5),
         svc.sink.get().unwrap().send(&mut stream),
     )
     .await
@@ -7677,8 +7521,8 @@ async fn originate_route_drop_never_awaits_the_payload() {
     // drops silently.
     let data = oversized("ipn:0.9.98");
     let mut stream = ParkedReceiver::new(&data, 1000, 3);
-    let result = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
+    let result = timeout(
+        Duration::from_secs(5),
         svc.sink.get().unwrap().send(&mut stream),
     )
     .await
@@ -7700,7 +7544,7 @@ async fn originate_route_drop_never_awaits_the_payload() {
 async fn adu_originate_refuses_a_zero_lifetime() {
     let (bpa, _svc, forwarded_rx, _) = streamed_originate_setup().await;
     let (app, _app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    bpa.register_application(Service::Ipn(42), app.clone(), Lanes::Serial)
         .await
         .unwrap();
 
@@ -7723,8 +7567,8 @@ async fn adu_originate_refuses_a_zero_lifetime() {
     // The streamed door, the same refusal before the payload is pulled: the
     // source pends forever if pulled. The timeout only bounds a regression.
     let mut stream = ParkedReceiver::new(b"expired", 7, 0);
-    let result = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
+    let result = timeout(
+        Duration::from_secs(5),
         app.sink.get().unwrap().send_streamed(
             "ipn:0.2.1".parse().unwrap(),
             7,
@@ -7852,17 +7696,11 @@ async fn raw_originate_duplicate_surfaces_to_the_caller() {
         .expect("first send admits");
 
     // Event-driven wait; the timeout only bounds a regression.
-    let forwarded = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for forwarded bundle")
-    .expect("Channel closed");
-    assert_eq!(
-        parse(forwarded).expect("parse forwarded").bundle.primary.id,
-        id
-    );
+    let bytes = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for forwarded bundle")
+        .expect("Channel closed");
+    assert_eq!(parse(bytes).expect("parse forwarded").bundle.primary.id, id);
 
     let mut second = data;
     let result = svc.sink.get().unwrap().send(&mut second).await;
@@ -7893,20 +7731,17 @@ async fn raw_originate_duplicate_never_awaits_the_payload() {
         .await
         .expect("first send admits");
     // Event-driven wait; the timeout only bounds a regression.
-    tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        forwarded_rx.recv_async(),
-    )
-    .await
-    .expect("Timeout waiting for forwarded bundle")
-    .expect("Channel closed");
+    timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+        .await
+        .expect("Timeout waiting for forwarded bundle")
+        .expect("Channel closed");
 
     // The duplicate must surface from the gate probe, not from an insert that
     // waited on the whole payload. The timeout only bounds a regression: a
     // door that waits for the payload parks forever.
     let mut replay = ParkedReceiver::new(&data, 1000, 3);
-    let result = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
+    let result = timeout(
+        Duration::from_secs(5),
         svc.sink.get().unwrap().send(&mut replay),
     )
     .await
@@ -7947,23 +7782,18 @@ async fn restart_setup(
         .unwrap();
     bpa.start(false).await;
     let svc = EchoService::new();
-    bpa.register_service(Service::Ipn(7), svc.clone())
+    bpa.register_service(Service::Ipn(7), svc.clone(), Lanes::Serial)
         .await
         .unwrap();
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
     cla.sink
         .get()
         .unwrap()
         .add_peer(
-            cla::ClaAddress::Private("peer".as_bytes().into()),
+            ClaAddress::Private("peer".as_bytes().into()),
             &[NodeId::Ipn(IpnNodeId {
                 allocator_id: 0,
                 node_number: 2,
@@ -7976,7 +7806,7 @@ async fn restart_setup(
 
 // The number of bundles `bundles` holds.
 async fn stored_bundles(bundles: &BundleMemStorage) -> usize {
-    let (tx, rx) = hardy_async::channel::unbounded();
+    let (tx, rx) = unbounded();
     bundles.recover(&tx).await.unwrap();
     drop(tx);
     let mut count = 0;
@@ -8006,7 +7836,7 @@ async fn a_duplicate_after_a_restart_is_refused_at_the_insert() {
             .dispatch(None, None, &mut arrival.clone())
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
     svc.sink
         .get()
@@ -8015,13 +7845,10 @@ async fn a_duplicate_after_a_restart_is_refused_at_the_insert() {
         .await
         .expect("the first raw send admits");
     for _ in 0..2 {
-        tokio::time::timeout(
-            tokio::time::Duration::from_secs(5),
-            forwarded_rx.recv_async(),
-        )
-        .await
-        .expect("Timeout waiting for a first-life forward")
-        .expect("Channel closed");
+        timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+            .await
+            .expect("Timeout waiting for a pre-restart forward")
+            .expect("Channel closed");
     }
     bpa.shutdown().await;
 
@@ -8035,7 +7862,7 @@ async fn a_duplicate_after_a_restart_is_refused_at_the_insert() {
             .dispatch(None, None, &mut arrival.clone())
             .await
             .unwrap(),
-        cla::Acceptance::Accepted
+        Acceptance::Accepted
     );
     let result = svc.sink.get().unwrap().send(&mut raw.clone()).await;
     assert!(matches!(result, Err(services::Error::DuplicateBundle)));
@@ -8072,11 +7899,11 @@ async fn oversized_originate_refuses_before_the_payload() {
     bpa.start(false).await;
 
     let svc = EchoService::new();
-    bpa.register_service(Service::Ipn(7), svc.clone())
+    bpa.register_service(Service::Ipn(7), svc.clone(), Lanes::Serial)
         .await
         .unwrap();
     let (app, _app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    bpa.register_application(Service::Ipn(42), app.clone(), Lanes::Serial)
         .await
         .unwrap();
 
@@ -8087,8 +7914,8 @@ async fn oversized_originate_refuses_before_the_payload() {
         .build(CreationTimestamp::now())
         .expect("Failed to build bundle");
     let mut stream = ParkedReceiver::new(&data, 1000, 3);
-    let result = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
+    let result = timeout(
+        Duration::from_secs(5),
         svc.sink.get().unwrap().send(&mut stream),
     )
     .await
@@ -8105,8 +7932,8 @@ async fn oversized_originate_refuses_before_the_payload() {
     // regression.
     let payload = vec![0u8; 50_000];
     let mut stream = ParkedReceiver::new(&payload, 1000, 3);
-    let result = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
+    let result = timeout(
+        Duration::from_secs(5),
         app.sink.get().unwrap().send_streamed(
             "ipn:0.2.1".parse().unwrap(),
             50_000,
@@ -8151,7 +7978,7 @@ async fn adu_originate_refuses_headers_over_the_cap() {
 
     let (app, _app_rx) = TestApp::new();
     let source = bpa
-        .register_application(Service::Ipn(42), app.clone())
+        .register_application(Service::Ipn(42), app.clone(), Lanes::Serial)
         .await
         .unwrap();
     let destination: Eid = "ipn:0.2.1".parse().unwrap();
@@ -8180,8 +8007,8 @@ async fn adu_originate_refuses_headers_over_the_cap() {
 
     // The timeout only bounds a regression.
     let mut stream = ParkedReceiver::new(&payload, 1000, 0);
-    let result = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
+    let result = timeout(
+        Duration::from_secs(5),
         app.sink
             .get()
             .unwrap()
@@ -8209,14 +8036,14 @@ async fn adu_originate_refuses_headers_over_the_cap() {
 #[tokio::test]
 async fn configured_endpoints_activate_at_start() {
     struct ProbeCla {
-        registered: hardy_async::sync::spin::Once<()>,
+        registered: Once<()>,
     }
 
     #[async_trait]
-    impl cla::Cla for ProbeCla {
+    impl Cla for ProbeCla {
         async fn on_register(
             &self,
-            _sink: Box<dyn cla::Sink>,
+            _sink: Box<dyn Sink>,
             _node_ids: &[NodeId],
             _max_bundle_size: Option<NonZeroU64>,
         ) {
@@ -8228,20 +8055,20 @@ async fn configured_endpoints_activate_at_start() {
         async fn forward(
             &self,
             _lane: Option<u32>,
-            _cla_addr: &cla::ClaAddress,
+            _cla_addr: &ClaAddress,
             _bundle_id: &Id,
             _total_len: u64,
             _stream: &mut dyn Receiver<Segment>,
-        ) -> cla::Result<cla::ForwardBundleResult> {
-            Ok(cla::ForwardBundleResult::Sent)
+        ) -> cla::Result<ForwardBundleResult> {
+            Ok(ForwardBundleResult::Sent)
         }
     }
 
     let probe = Arc::new(ProbeCla {
-        registered: hardy_async::sync::spin::Once::new(),
+        registered: Once::new(),
     });
     let bpa = Bpa::builder()
-        .cla("probe", probe.clone(), None, cla::ClaInit::default())
+        .cla("probe", probe.clone(), None, ClaInit::default())
         .build()
         .await
         .unwrap();
@@ -8278,20 +8105,15 @@ async fn app_send_streamed_matches_whole_buffer_send() {
     bpa.start(false).await;
 
     let (app, _app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    bpa.register_application(Service::Ipn(42), app.clone(), Lanes::Serial)
         .await
         .unwrap();
 
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -8306,8 +8128,7 @@ async fn app_send_streamed_matches_whole_buffer_send() {
     let dest: Eid = "ipn:0.2.1".parse().unwrap();
     let payload = vec![0xB7_u8; 9000];
 
-    // Streamed: several Next segments and a Final.
-    let (tx, mut rx) = hardy_async::channel::bounded(8);
+    let (tx, mut rx) = bounded(8);
     for chunk in payload.chunks(2000) {
         tx.send(Segment::Next(Bytes::copy_from_slice(chunk)))
             .await
@@ -8343,19 +8164,16 @@ async fn app_send_streamed_matches_whole_buffer_send() {
         .expect("whole-buffer send failed");
 
     // Event-driven waits; the timeouts only bound a regression.
-    let mut parsed = Vec::new();
+    let mut bundles = Vec::new();
     for _ in 0..2 {
-        let forwarded = tokio::time::timeout(
-            tokio::time::Duration::from_secs(5),
-            forwarded_rx.recv_async(),
-        )
-        .await
-        .expect("Timeout waiting for forwarded bundle")
-        .expect("Channel closed");
-        parsed.push(parse(forwarded).expect("forwarded bundle parses"));
+        let data = timeout(Duration::from_secs(5), forwarded_rx.recv_async())
+            .await
+            .expect("Timeout waiting for forwarded bundle")
+            .expect("Channel closed");
+        bundles.push(parse(data).expect("forwarded bundle parses"));
     }
-    parsed.sort_by_key(|p| p.bundle.primary.id != streamed_id);
-    let (streamed, buffered) = (&parsed[0], &parsed[1]);
+    bundles.sort_by_key(|p| p.bundle.primary.id != streamed_id);
+    let (streamed, buffered) = (&bundles[0], &bundles[1]);
 
     assert_eq!(streamed.bundle.primary.id, streamed_id);
     assert_eq!(buffered.bundle.primary.id, buffered_id);
@@ -8399,19 +8217,14 @@ async fn app_send_streamed_producer_drop_cancels() {
     bpa.start(false).await;
 
     let (app, _app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    bpa.register_application(Service::Ipn(42), app.clone(), Lanes::Serial)
         .await
         .unwrap();
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -8423,11 +8236,11 @@ async fn app_send_streamed_producer_drop_cancels() {
         .await
         .unwrap();
 
-    let (tx, mut rx) = hardy_async::channel::bounded(2);
+    let (tx, mut rx) = bounded(2);
     tx.send(Segment::Next(Bytes::from(vec![0u8; 1000])))
         .await
         .unwrap();
-    drop(tx); // no Final — the producer aborts
+    drop(tx); // No `Final`: the producer aborts.
 
     let result = app
         .sink
@@ -8468,19 +8281,14 @@ async fn app_send_streamed_enforces_the_declared_length() {
     bpa.start(false).await;
 
     let (app, _app_rx) = TestApp::new();
-    bpa.register_application(Service::Ipn(42), app.clone())
+    bpa.register_application(Service::Ipn(42), app.clone(), Lanes::Serial)
         .await
         .unwrap();
     let (cla, forwarded_rx) = PipelineCla::new();
-    bpa.register_cla(
-        "test".to_string(),
-        cla.clone(),
-        None,
-        cla::ClaInit::default(),
-    )
-    .await
-    .unwrap();
-    let peer_addr = cla::ClaAddress::Private("peer".as_bytes().into());
+    bpa.register_cla("test".to_string(), cla.clone(), None, ClaInit::default())
+        .await
+        .unwrap();
+    let peer_addr = ClaAddress::Private("peer".as_bytes().into());
     let remote_node = NodeId::Ipn(IpnNodeId {
         allocator_id: 0,
         node_number: 2,
@@ -8494,7 +8302,7 @@ async fn app_send_streamed_enforces_the_declared_length() {
     let dest: Eid = "ipn:0.2.1".parse().unwrap();
 
     // Overrun: 2000 bytes against a declaration of 1000.
-    let (tx, mut rx) = hardy_async::channel::bounded(2);
+    let (tx, mut rx) = bounded(2);
     tx.send(Segment::Final(Bytes::from(vec![0u8; 2000])))
         .await
         .unwrap();
@@ -8511,7 +8319,7 @@ async fn app_send_streamed_enforces_the_declared_length() {
     ));
 
     // Underrun: 1000 bytes against a declaration of 2000.
-    let (tx, mut rx) = hardy_async::channel::bounded(2);
+    let (tx, mut rx) = bounded(2);
     tx.send(Segment::Final(Bytes::from(vec![0u8; 1000])))
         .await
         .unwrap();
@@ -8534,8 +8342,8 @@ async fn app_send_streamed_enforces_the_declared_length() {
     // pulled: `u64::MAX` would otherwise overflow the built bundle's extents.
     // The timeout only bounds a regression.
     let mut stream = ParkedReceiver::new(&[], 1, 0);
-    let result = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
+    let result = timeout(
+        Duration::from_secs(5),
         app.sink.get().unwrap().send_streamed(
             dest,
             u64::MAX,
@@ -8564,7 +8372,7 @@ async fn app_send_streamed_default_buffers_and_delegates() {
     struct RecordingSink(flume::Sender<Bytes>);
 
     #[async_trait]
-    impl services::ApplicationSink for RecordingSink {
+    impl ApplicationSink for RecordingSink {
         async fn unregister(&self) {}
 
         async fn send(
@@ -8572,7 +8380,7 @@ async fn app_send_streamed_default_buffers_and_delegates() {
             _destination: Eid,
             data: Bytes,
             _lifetime: Duration,
-            _options: Option<services::SendOptions>,
+            _options: Option<SendOptions>,
         ) -> services::Result<Id> {
             self.0.send(data).unwrap();
             Ok(Id::default())
@@ -8584,7 +8392,7 @@ async fn app_send_streamed_default_buffers_and_delegates() {
 
     // A clean stream is buffered whole and handed to `send`.
     let payload = vec![0x11_u8; 3000];
-    let (seg_tx, mut rx) = hardy_async::channel::bounded(4);
+    let (seg_tx, mut rx) = bounded(4);
     for chunk in payload.chunks(1024) {
         seg_tx
             .send(Segment::Next(Bytes::copy_from_slice(chunk)))
@@ -8593,7 +8401,7 @@ async fn app_send_streamed_default_buffers_and_delegates() {
     }
     seg_tx.send(Segment::Final(Bytes::new())).await.unwrap();
     drop(seg_tx);
-    services::ApplicationSink::send_streamed(
+    ApplicationSink::send_streamed(
         &sink,
         "ipn:0.2.1".parse().unwrap(),
         payload.len() as u64,
@@ -8606,13 +8414,13 @@ async fn app_send_streamed_default_buffers_and_delegates() {
     assert_eq!(sent_rx.recv().unwrap().as_ref(), payload.as_slice());
 
     // The declared-length contract holds before `send` is ever called.
-    let (seg_tx, mut rx) = hardy_async::channel::bounded(2);
+    let (seg_tx, mut rx) = bounded(2);
     seg_tx
         .send(Segment::Final(Bytes::from(vec![0u8; 100])))
         .await
         .unwrap();
     drop(seg_tx);
-    let result = services::ApplicationSink::send_streamed(
+    let result = ApplicationSink::send_streamed(
         &sink,
         "ipn:0.2.1".parse().unwrap(),
         500,
@@ -8700,7 +8508,7 @@ fn protected_payload(
         encryptor
             .encrypt_block(
                 1,
-                EncryptContext::AES_GCM(ScopeFlags::default()),
+                encryptor::Context::AES_GCM(ScopeFlags::default()),
                 source,
                 &enc_key,
             )
@@ -8732,7 +8540,7 @@ fn nothing_left_from(
 async fn forwarded_from(sent_rx: &flume::Receiver<Bytes>, source: &Eid) -> Parsed {
     loop {
         // Event-driven wait; the timeout only bounds a regression.
-        let sent = tokio::time::timeout(Duration::from_secs(5), sent_rx.recv_async())
+        let sent = timeout(Duration::from_secs(5), sent_rx.recv_async())
             .await
             .expect("timeout waiting for the forwarded bundle")
             .expect("channel closed");
@@ -8742,7 +8550,7 @@ async fn forwarded_from(sent_rx: &flume::Receiver<Bytes>, source: &Eid) -> Parse
                 .payload(&sent.data)
                 .expect("the report's payload is resident");
             let AdministrativeRecord::BundleStatusReport(status) =
-                hardy_cbor::decode::parse(body).expect("the payload is an admin record");
+                cbor_parse(body).expect("the payload is an admin record");
             assert!(
                 status.deleted.is_none(),
                 "the bundle was deleted, {:?}, not forwarded",
@@ -8776,15 +8584,15 @@ async fn a_local_destination_stores_an_accepted_payload_in_plaintext() {
             let (inbound, plaintext, keys) = with_protected_payload(LOCAL, signed, encrypted);
             let (bpa, saved_rx, _, _) =
                 keyed_node_receiving_in(keys, None, inbound, segments).await;
-            let stored = stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
+            let bundle = stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
             assert_eq!(
-                stored.bundle.blocks[&1].payload(&stored.data),
+                bundle.bundle.blocks[&1].payload(&bundle.data),
                 Some(plaintext.as_slice()),
                 "{case}"
             );
-            assert!(stored.bcbs.is_empty() && stored.bibs.is_empty(), "{case}");
+            assert!(bundle.bcbs.is_empty() && bundle.bibs.is_empty(), "{case}");
             assert_eq!(
-                stored.bundle.blocks[&1].crc_type,
+                bundle.bundle.blocks[&1].crc_type,
                 CrcType::CRC32_CASTAGNOLI,
                 "{case}"
             );
@@ -8805,15 +8613,15 @@ async fn a_relay_accepts_an_announced_payload() {
             let (inbound, plaintext, keys) = with_protected_payload(REMOTE, signed, encrypted);
             let (bpa, saved_rx, _, _) =
                 keyed_node_receiving_in(keys, accepting(&[Type::Payload]), inbound, segments).await;
-            let stored = stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
+            let bundle = stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
             assert_eq!(
-                stored.bundle.blocks[&1].payload(&stored.data),
+                bundle.bundle.blocks[&1].payload(&bundle.data),
                 Some(plaintext.as_slice()),
                 "{case}"
             );
-            assert!(stored.bcbs.is_empty() && stored.bibs.is_empty(), "{case}");
+            assert!(bundle.bcbs.is_empty() && bundle.bibs.is_empty(), "{case}");
             assert_eq!(
-                stored.bundle.blocks[&1].crc_type,
+                bundle.bundle.blocks[&1].crc_type,
                 CrcType::CRC32_CASTAGNOLI,
                 "{case}"
             );
@@ -8833,8 +8641,8 @@ async fn a_relay_leaves_an_announced_fragment_payload_as_received() {
 
     let (bpa, saved_rx, _) =
         keyed_node_receiving(keys, accepting(&[Type::Payload]), fragment.clone()).await;
-    let stored = stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
-    assert_eq!(stored.data, fragment, "stored byte for byte as received");
+    let bundle = stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
+    assert_eq!(bundle.data, fragment, "stored byte for byte as received");
     bpa.shutdown().await;
 }
 
@@ -8849,9 +8657,9 @@ async fn a_designated_hop_count_this_node_cannot_check_is_still_kept() {
     let (bpa, saved_rx, _) =
         keyed_node_receiving(vec![enc_key], verifying(&[Type::HopCount]), inbound).await;
 
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     assert!(
-        stored.bundle.blocks[&hop_count].bcb.is_some(),
+        bundle.bundle.blocks[&hop_count].bcb.is_some(),
         "the Hop Count stays as received"
     );
     bpa.shutdown().await;
@@ -8864,7 +8672,7 @@ async fn a_designated_hop_count_this_node_cannot_check_is_still_kept() {
 #[tokio::test]
 async fn a_designated_block_stays_as_its_failed_acceptance_leaves_it() {
     let (inbound, block, keys) = with_protected_block(REMOTE, BlockFlags::default(), true, true);
-    let received = parse(inbound.clone()).unwrap();
+    let original = parse(inbound.clone()).unwrap();
     let mut pack = FilterPack::new("test");
     pack.ingress_classifier(
         "accepts",
@@ -8883,14 +8691,14 @@ async fn a_designated_block_stays_as_its_failed_acceptance_leaves_it() {
 
     let (bpa, saved_rx, _) = keyed_node_receiving(keys, Some(pack), inbound).await;
 
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     assert_eq!(
-        stored.bundle.blocks[&block].payload(&stored.data),
-        received.bundle.blocks[&block].payload(&received.data),
+        bundle.bundle.blocks[&block].payload(&bundle.data),
+        original.bundle.blocks[&block].payload(&original.data),
         "the block stays as received"
     );
     assert!(
-        stored.bundle.blocks[&1].bcb.is_some(),
+        bundle.bundle.blocks[&1].bcb.is_some(),
         "the payload travels encrypted"
     );
     bpa.shutdown().await;
@@ -8926,23 +8734,23 @@ async fn a_block_accepted_for_confidentiality_keeps_its_bib_in_plaintext() {
         )
         .await;
 
-        let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
-        let accepted = &stored.bundle.blocks[&block];
+        let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+        let target = &bundle.bundle.blocks[&block];
         assert_eq!(
-            accepted.payload(&stored.data),
+            target.payload(&bundle.data),
             Some(b"announced".as_slice()),
             "the block is stored in plaintext, {case}"
         );
-        assert!(accepted.bcb.is_none(), "without its BCB, {case}");
-        let BibCoverage::Some(bib) = accepted.bib else {
+        assert!(target.bcb.is_none(), "without its BCB, {case}");
+        let BibCoverage::Some(bib) = target.bib else {
             panic!("the BIB over it stays, {case}");
         };
         assert!(
-            stored.bundle.blocks[&bib].bcb.is_none(),
+            bundle.bundle.blocks[&bib].bcb.is_none(),
             "in plaintext, {case}"
         );
         assert!(
-            stored
+            bundle
                 .bundle
                 .blocks
                 .values()
@@ -8979,9 +8787,9 @@ async fn a_block_accepted_for_integrity_while_encrypted_is_a_failed_acceptance()
     )
     .await;
 
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     assert!(
-        !stored.bundle.blocks.contains_key(&block),
+        !bundle.bundle.blocks.contains_key(&block),
         "the block is discarded"
     );
     let status = sent_status_report(&sent_rx).await;
@@ -9006,14 +8814,14 @@ async fn a_block_accepted_for_integrity_is_stored_without_its_bib() {
     )
     .await;
 
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     assert_eq!(
-        stored.bundle.blocks[&block].payload(&stored.data),
+        bundle.bundle.blocks[&block].payload(&bundle.data),
         Some(b"announced".as_slice()),
         "the block stays"
     );
     assert!(
-        stored
+        bundle
             .bundle
             .blocks
             .values()
@@ -9049,9 +8857,9 @@ async fn a_service_announced_that_the_block_does_not_carry_is_missing() {
     )
     .await;
 
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     assert!(
-        !stored.bundle.blocks.contains_key(&block),
+        !bundle.bundle.blocks.contains_key(&block),
         "the block is discarded"
     );
     let status = sent_status_report(&sent_rx).await;
@@ -9067,7 +8875,7 @@ async fn a_service_announced_that_the_block_does_not_carry_is_missing() {
 #[tokio::test]
 async fn a_block_verified_for_confidentiality_travels_as_received() {
     let (inbound, block, keys) = with_protected_block(REMOTE, BlockFlags::default(), true, false);
-    let received = parse(inbound.clone()).unwrap();
+    let original = parse(inbound.clone()).unwrap();
 
     let (bpa, saved_rx, _) = keyed_node_receiving(
         keys,
@@ -9079,13 +8887,13 @@ async fn a_block_verified_for_confidentiality_travels_as_received() {
     )
     .await;
 
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     assert!(
-        stored.bundle.blocks[&block].bcb.is_some(),
+        bundle.bundle.blocks[&block].bcb.is_some(),
         "the block stays encrypted"
     );
     assert_eq!(
-        stored.data, received.data,
+        bundle.data, original.data,
         "stored byte for byte as received"
     );
     bpa.shutdown().await;
@@ -9117,9 +8925,9 @@ async fn a_block_verified_for_confidentiality_without_its_key_is_discarded() {
     )
     .await;
 
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     assert!(
-        !stored.bundle.blocks.contains_key(&block),
+        !bundle.bundle.blocks.contains_key(&block),
         "the block is discarded"
     );
     let status = sent_status_report(&sent_rx).await;
@@ -9135,7 +8943,7 @@ async fn a_block_verified_for_confidentiality_without_its_key_is_discarded() {
 #[tokio::test]
 async fn a_block_whose_ciphertext_does_not_authenticate_is_discarded() {
     let (inbound, block, keys) = with_protected_block(REMOTE, BlockFlags::default(), true, false);
-    let corrupted = with_byte_flipped(&inbound, block);
+    let inbound = with_byte_flipped(&inbound, block);
 
     let (bpa, saved_rx, _) = keyed_node_receiving(
         keys,
@@ -9143,17 +8951,17 @@ async fn a_block_whose_ciphertext_does_not_authenticate_is_discarded() {
             Type::Unrecognised(199),
             Roles::each(Role::Verifier, SecurityServices::CONFIDENTIALITY),
         )]),
-        corrupted,
+        inbound,
     )
     .await;
 
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     assert!(
-        !stored.bundle.blocks.contains_key(&block),
+        !bundle.bundle.blocks.contains_key(&block),
         "the block is discarded"
     );
     assert!(
-        stored
+        bundle
             .bundle
             .blocks
             .values()
@@ -9182,10 +8990,10 @@ async fn a_payload_verified_for_confidentiality_is_stored_as_received() {
     )
     .await;
 
-    let stored = stored_from(&saved_rx, &source).await;
-    assert_eq!(stored.data, inbound, "stored byte for byte as received");
-    let forwarded = forwarded_from(&sent_rx, &source).await;
-    assert_eq!(forwarded.bundle.primary.id, stored.bundle.primary.id);
+    let bundle = stored_from(&saved_rx, &source).await;
+    assert_eq!(bundle.data, inbound, "stored byte for byte as received");
+    let outbound = forwarded_from(&sent_rx, &source).await;
+    assert_eq!(outbound.bundle.primary.id, bundle.bundle.primary.id);
     bpa.shutdown().await;
 }
 
@@ -9208,10 +9016,10 @@ async fn a_payload_verified_for_confidentiality_that_arrives_whole_is_stored_as_
     )
     .await;
 
-    let stored = stored_from(&saved_rx, &source).await;
-    assert_eq!(stored.data, inbound, "stored byte for byte as received");
-    let forwarded = forwarded_from(&sent_rx, &source).await;
-    assert_eq!(forwarded.bundle.primary.id, stored.bundle.primary.id);
+    let bundle = stored_from(&saved_rx, &source).await;
+    assert_eq!(bundle.data, inbound, "stored byte for byte as received");
+    let outbound = forwarded_from(&sent_rx, &source).await;
+    assert_eq!(outbound.bundle.primary.id, bundle.bundle.primary.id);
     bpa.shutdown().await;
 }
 
@@ -9247,7 +9055,7 @@ async fn a_payload_verified_for_confidentiality_without_its_key_deletes_the_bund
 #[tokio::test]
 async fn a_payload_whose_ciphertext_does_not_authenticate_deletes_the_bundle() {
     let (inbound, _, keys) = with_protected_crcless_payload(REMOTE, true, true);
-    let corrupted = with_byte_flipped(&inbound, 1);
+    let inbound = with_byte_flipped(&inbound, 1);
 
     let (bpa, saved_rx, _, sent_rx) = keyed_node_receiving_in(
         vec![keys[1].clone()],
@@ -9255,7 +9063,7 @@ async fn a_payload_whose_ciphertext_does_not_authenticate_deletes_the_bundle() {
             Type::Payload,
             Roles::each(Role::Verifier, SecurityServices::CONFIDENTIALITY),
         )]),
-        corrupted,
+        inbound,
         3,
     )
     .await;
@@ -9289,10 +9097,10 @@ async fn a_payload_accepted_for_confidentiality_keeps_its_bib() {
     )
     .await;
 
-    let stored = stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
-    let payload = &stored.bundle.blocks[&1];
+    let bundle = stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
+    let payload = &bundle.bundle.blocks[&1];
     assert_eq!(
-        payload.payload(&stored.data),
+        payload.payload(&bundle.data),
         Some(plaintext.as_slice()),
         "the payload is stored in plaintext"
     );
@@ -9300,7 +9108,7 @@ async fn a_payload_accepted_for_confidentiality_keeps_its_bib() {
     let BibCoverage::Some(bib) = payload.bib else {
         panic!("the BIB over it stays");
     };
-    assert!(stored.bundle.blocks[&bib].bcb.is_none(), "in plaintext");
+    assert!(bundle.bundle.blocks[&bib].bcb.is_none(), "in plaintext");
     bpa.shutdown().await;
 }
 
@@ -9326,10 +9134,10 @@ async fn an_acceptor_of_confidentiality_may_verify_integrity_too() {
         inbound,
     )
     .await;
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
-    let accepted = &stored.bundle.blocks[&block];
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let target = &bundle.bundle.blocks[&block];
     assert!(
-        accepted.bcb.is_none() && matches!(accepted.bib, BibCoverage::Some(_)),
+        target.bcb.is_none() && matches!(target.bib, BibCoverage::Some(_)),
         "decrypted, verified, the BIB staying"
     );
     bpa.shutdown().await;
@@ -9341,9 +9149,9 @@ async fn an_acceptor_of_confidentiality_may_verify_integrity_too() {
         inbound,
     )
     .await;
-    let stored = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
+    let bundle = stored_from(&saved_rx, &"ipn:0.9.1".parse().unwrap()).await;
     assert!(
-        !stored.bundle.blocks.contains_key(&block),
+        !bundle.bundle.blocks.contains_key(&block),
         "unverifiable without the signing key, the block is discarded"
     );
     let status = sent_status_report(&sent_rx).await;
@@ -9362,8 +9170,8 @@ async fn a_relay_leaves_a_designated_fragment_payload_as_received() {
 
     let (bpa, saved_rx, _) =
         keyed_node_receiving(Vec::new(), verifying(&[Type::Payload]), fragment.clone()).await;
-    let stored = stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
-    assert_eq!(stored.data, fragment, "stored byte for byte as received");
+    let bundle = stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
+    assert_eq!(bundle.data, fragment, "stored byte for byte as received");
     bpa.shutdown().await;
 }
 
@@ -9418,9 +9226,9 @@ async fn a_local_destination_deletes_a_payload_that_fails_its_check() {
             let inbound = if tamper {
                 let parsed = parse(inbound.clone()).unwrap();
                 let data = parsed.bundle.blocks[&1].payload_range();
-                let mut tampered = inbound.to_vec();
-                tampered[usize::try_from(data.start).unwrap() + 100] ^= 0xFF;
-                Bytes::from(tampered)
+                let mut inbound = inbound.to_vec();
+                inbound[usize::try_from(data.start).unwrap() + 100] ^= 0xFF;
+                Bytes::from(inbound)
             } else {
                 keys[0] = generated_keys().0;
                 inbound
@@ -9468,29 +9276,29 @@ fn with_protected_payload_and_previous_node(previous_node_scope: ScopeFlags) -> 
             &sign_key,
         )
         .unwrap();
-    let signed = parse(Bytes::from(signer.rebuild().unwrap())).unwrap();
-    let mut encryptor = Encryptor::new(&signed.bundle, &signed.data);
+    let parsed = parse(Bytes::from(signer.rebuild().unwrap())).unwrap();
+    let mut encryptor = Encryptor::new(&parsed.bundle, &parsed.data);
     encryptor
         .encrypt_block(
             1,
-            EncryptContext::AES_GCM(ScopeFlags::default()),
+            encryptor::Context::AES_GCM(ScopeFlags::default()),
             source,
             &enc_key,
         )
         .unwrap();
-    let encrypted = parse(Bytes::from(encryptor.rebuild().unwrap())).unwrap();
-    let previous_node = *encrypted
+    let parsed = parse(Bytes::from(encryptor.rebuild().unwrap())).unwrap();
+    let previous_node = *parsed
         .bundle
         .blocks
         .iter()
         .find(|(_, b)| b.block_type == Type::PreviousNode)
         .expect("the Previous Node is present")
         .0;
-    let mut encryptor = Encryptor::new(&encrypted.bundle, &encrypted.data);
+    let mut encryptor = Encryptor::new(&parsed.bundle, &parsed.data);
     encryptor
         .encrypt_block(
             previous_node,
-            EncryptContext::AES_GCM(previous_node_scope),
+            encryptor::Context::AES_GCM(previous_node_scope),
             previous,
             &enc_key,
         )
@@ -9551,10 +9359,10 @@ async fn a_local_destination_accepts_a_block_signed_with_the_payload() {
     for segments in [1, 3] {
         let (inbound, block, keys) = with_block_signed_with_the_payload();
         let (bpa, saved_rx, _, _) = keyed_node_receiving_in(keys, None, inbound, segments).await;
-        let stored = stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
-        assert!(stored.bibs.is_empty(), "{segments} segments");
+        let bundle = stored_from(&saved_rx, &"ipn:0.2.1".parse().unwrap()).await;
+        assert!(bundle.bibs.is_empty(), "{segments} segments");
         assert_eq!(
-            stored.bundle.blocks[&block].payload(&stored.data),
+            bundle.bundle.blocks[&block].payload(&bundle.data),
             Some(b"signed".as_slice()),
             "{segments} segments"
         );
@@ -9572,9 +9380,9 @@ async fn a_local_destination_checks_a_payload_bib_the_gate_decrypted() {
     for segments in [1, 3] {
         let (inbound, keys) = with_protected_payload_and_previous_node(ScopeFlags::default());
         let (bpa, saved_rx, _, _) = keyed_node_receiving_in(keys, None, inbound, segments).await;
-        let stored = stored_from(&saved_rx, &source).await;
+        let bundle = stored_from(&saved_rx, &source).await;
         assert!(
-            stored.bcbs.is_empty() && stored.bibs.is_empty(),
+            bundle.bcbs.is_empty() && bundle.bibs.is_empty(),
             "{segments} segments: every operation is accepted"
         );
         bpa.shutdown().await;
@@ -9644,9 +9452,9 @@ fn fragments(data: &Bytes, cut: usize) -> (Bytes, Bytes) {
 #[cfg(feature = "rfc9173")]
 async fn stored_whole_from(saved_rx: &flume::Receiver<Bytes>, source: &Eid) -> Parsed {
     loop {
-        let stored = stored_from(saved_rx, source).await;
-        if stored.bundle.primary.id.fragment_info.is_none() {
-            return stored;
+        let bundle = stored_from(saved_rx, source).await;
+        if bundle.bundle.primary.id.fragment_info.is_none() {
+            return bundle;
         }
     }
 }
@@ -9770,7 +9578,7 @@ impl MetadataStorage for FragmentParks {
 #[cfg(feature = "rfc9173")]
 async fn parked(parked_rx: &flume::Receiver<Id>) -> Id {
     // Event-driven wait; the timeout only bounds a regression.
-    tokio::time::timeout(Duration::from_secs(5), parked_rx.recv_async())
+    timeout(Duration::from_secs(5), parked_rx.recv_async())
         .await
         .expect("timeout waiting for the park")
         .expect("channel closed")
@@ -9856,7 +9664,12 @@ fn with_protected_per_hop_block(
     } else {
         let mut encryptor = Encryptor::new(&built, &data);
         encryptor
-            .encrypt_block(number, EncryptContext::AES_GCM(scope), previous, &enc_key)
+            .encrypt_block(
+                number,
+                encryptor::Context::AES_GCM(scope),
+                previous,
+                &enc_key,
+            )
             .expect("encrypt the block");
         let encrypted = encryptor.rebuild().expect("rebuild the encrypted bundle");
         (Bytes::from(encrypted), enc_key)
@@ -9936,13 +9749,13 @@ async fn a_relay_leaves_a_fragments_plaintext_payload_bib_unchecked() {
     for segments in [1, 3] {
         let (bpa, saved_rx, _, sent_rx) =
             keyed_node_receiving_in(keys.clone(), None, fragment.clone(), segments).await;
-        let stored = stored_from(&saved_rx, &source).await;
+        let bundle = stored_from(&saved_rx, &source).await;
         assert_eq!(
-            stored.data, fragment,
+            bundle.data, fragment,
             "{segments} segments: stored as received"
         );
-        let forwarded = forwarded_from(&sent_rx, &source).await;
-        assert_eq!(forwarded.bundle.primary.id, stored.bundle.primary.id);
+        let outbound = forwarded_from(&sent_rx, &source).await;
+        assert_eq!(outbound.bundle.primary.id, bundle.bundle.primary.id);
         bpa.shutdown().await;
     }
 }
@@ -9968,23 +9781,23 @@ async fn a_destination_verifies_a_signed_payload_once_reassembled() {
     assert!(parked(&parked_rx).await.fragment_info.is_some());
     receive_in(&cla, second, 3).await;
 
-    let reassembled = stored_whole_from(&saved_rx, &source).await;
+    let whole = stored_whole_from(&saved_rx, &source).await;
     assert_eq!(
-        reassembled.bundle.blocks[&1].payload(&reassembled.data),
+        whole.bundle.blocks[&1].payload(&whole.data),
         Some(plaintext.as_slice())
     );
     assert_eq!(
-        reassembled.bibs.len(),
+        whole.bibs.len(),
         1,
         "the whole carries fragment 0's BIB over the payload"
     );
-    let accepted = stored_whole_from(&saved_rx, &source).await;
+    let whole = stored_whole_from(&saved_rx, &source).await;
     assert_eq!(
-        accepted.bundle.blocks[&1].payload(&accepted.data),
+        whole.bundle.blocks[&1].payload(&whole.data),
         Some(plaintext.as_slice())
     );
     assert!(
-        accepted.bibs.is_empty() && accepted.bcbs.is_empty(),
+        whole.bibs.is_empty() && whole.bcbs.is_empty(),
         "the destination accepted the whole's operation"
     );
     bpa.shutdown().await;
@@ -10001,7 +9814,7 @@ async fn a_tampered_fragment_fails_the_check_over_the_reassembled_payload() {
     let (first, second) = fragments(&inbound, 4000);
     // The last byte of the second fragment's payload: the value changes,
     // and the fragment, carrying no CRC, still parses.
-    let tampered = {
+    let second = {
         let parsed = parse(second).unwrap();
         let mut data = parsed.data.to_vec();
         let last = usize::try_from(parsed.bundle.blocks[&1].payload_range().end).unwrap() - 1;
@@ -10013,7 +9826,7 @@ async fn a_tampered_fragment_fails_the_check_over_the_reassembled_payload() {
 
     receive_in(&cla, first, 1).await;
     parked(&parked_rx).await;
-    receive_in(&cla, tampered, 1).await;
+    receive_in(&cla, second, 1).await;
 
     assert_eq!(
         deletion_reason(&sent_rx).await,
@@ -10039,22 +9852,22 @@ async fn a_destination_decrypts_an_encrypted_payload_once_reassembled() {
     parked(&parked_rx).await;
     receive_in(&cla, second, 3).await;
 
-    let reassembled = stored_whole_from(&saved_rx, &source).await;
+    let whole = stored_whole_from(&saved_rx, &source).await;
     assert!(
-        !reassembled.bcbs.is_empty() && reassembled.bundle.blocks[&1].bcb.is_some(),
+        !whole.bcbs.is_empty() && whole.bundle.blocks[&1].bcb.is_some(),
         "the whole carries fragment 0's BCB over the payload"
     );
     assert_ne!(
-        reassembled.bundle.blocks[&1].payload(&reassembled.data),
+        whole.bundle.blocks[&1].payload(&whole.data),
         Some(plaintext.as_slice()),
         "the restored payload is the ciphertext"
     );
-    let accepted = stored_whole_from(&saved_rx, &source).await;
+    let whole = stored_whole_from(&saved_rx, &source).await;
     assert_eq!(
-        accepted.bundle.blocks[&1].payload(&accepted.data),
+        whole.bundle.blocks[&1].payload(&whole.data),
         Some(plaintext.as_slice())
     );
-    assert!(accepted.bibs.is_empty() && accepted.bcbs.is_empty());
+    assert!(whole.bibs.is_empty() && whole.bcbs.is_empty());
     bpa.shutdown().await;
 }
 
@@ -10083,10 +9896,10 @@ async fn a_fragments_per_hop_blocks_are_accepted_as_any_bundles() {
         let keys = if held { vec![key] } else { Vec::new() };
         let (bpa, saved_rx, sent_rx) = keyed_node_receiving(keys, None, fragment).await;
 
-        let stored = stored_from(&saved_rx, &source).await;
-        assert!(stored.bundle.primary.id.fragment_info.is_some(), "{case}");
-        assert!(stored.bibs.is_empty() && stored.bcbs.is_empty(), "{case}");
-        let block = stored
+        let bundle = stored_from(&saved_rx, &source).await;
+        assert!(bundle.bundle.primary.id.fragment_info.is_some(), "{case}");
+        assert!(bundle.bibs.is_empty() && bundle.bcbs.is_empty(), "{case}");
+        let block = bundle
             .bundle
             .blocks
             .values()
@@ -10094,9 +9907,9 @@ async fn a_fragments_per_hop_blocks_are_accepted_as_any_bundles() {
         if accepted {
             let value = block
                 .expect("the accepted block stays")
-                .payload(&stored.data)
+                .payload(&bundle.data)
                 .expect("the block is resident");
-            let received: Vec<u8> = if block_type == Type::PreviousNode {
+            let expected: Vec<u8> = if block_type == Type::PreviousNode {
                 emit(&"ipn:0.2.0".parse::<Eid>().unwrap()).0
             } else if block_type == Type::BundleAge {
                 emit(&5_000u64).0
@@ -10107,13 +9920,13 @@ async fn a_fragments_per_hop_blocks_are_accepted_as_any_bundles() {
                 })
                 .0
             };
-            assert_eq!(value, received.as_slice(), "{case}");
+            assert_eq!(value, expected.as_slice(), "{case}");
         } else {
             assert!(block.is_none(), "{case}: the block is discarded");
         }
-        let forwarded = forwarded_from(&sent_rx, &source).await;
+        let outbound = forwarded_from(&sent_rx, &source).await;
         assert_eq!(
-            forwarded.bundle.primary.id, stored.bundle.primary.id,
+            outbound.bundle.primary.id, bundle.bundle.primary.id,
             "{case}"
         );
         bpa.shutdown().await;
@@ -10131,8 +9944,8 @@ async fn a_fragments_source_bib_is_not_read_on_a_per_hop_blocks_account() {
         include_primary_block: false,
         ..ScopeFlags::default()
     });
-    let received = parse(inbound.clone()).unwrap();
-    let bib = *received
+    let original = parse(inbound.clone()).unwrap();
+    let bib = *original
         .bundle
         .blocks
         .iter()
@@ -10142,9 +9955,9 @@ async fn a_fragments_source_bib_is_not_read_on_a_per_hop_blocks_account() {
     let fragment = as_fragment(inbound);
     let (bpa, saved_rx, _) = keyed_node_receiving(keys, None, fragment).await;
 
-    let stored = stored_from(&saved_rx, &source).await;
-    assert!(stored.bundle.primary.id.fragment_info.is_some());
-    let previous_node = stored
+    let bundle = stored_from(&saved_rx, &source).await;
+    assert!(bundle.bundle.primary.id.fragment_info.is_some());
+    let previous_node = bundle
         .bundle
         .blocks
         .values()
@@ -10155,11 +9968,11 @@ async fn a_fragments_source_bib_is_not_read_on_a_per_hop_blocks_account() {
         "the Previous Node is stored in plaintext"
     );
     assert!(
-        stored.bundle.blocks[&bib].bcb.is_some(),
+        bundle.bundle.blocks[&bib].bcb.is_some(),
         "the source's BIB stays encrypted in the fragment"
     );
     assert!(
-        stored.bundle.blocks[&1].bcb.is_some(),
+        bundle.bundle.blocks[&1].bcb.is_some(),
         "the payload stays encrypted in the fragment"
     );
     bpa.shutdown().await;
@@ -10181,35 +9994,34 @@ async fn a_relay_forwards_a_fragment_with_its_per_hop_blocks_replaced() {
         fragment,
         "stored as received"
     );
-    let forwarded = forwarded_from(&sent_rx, &source).await;
-    assert!(forwarded.bundle.primary.id.fragment_info.is_some());
+    let bundle = forwarded_from(&sent_rx, &source).await;
+    assert!(bundle.bundle.primary.id.fragment_info.is_some());
     let block = |block_type: Type| {
-        forwarded
+        bundle
             .bundle
             .blocks
             .values()
             .find(|b| b.block_type == block_type)
             .expect("the block is present")
-            .payload(&forwarded.data)
+            .payload(&bundle.data)
             .expect("the block is resident")
     };
-    let previous_node: Eid =
-        hardy_cbor::decode::parse(block(Type::PreviousNode)).expect("a node ID");
+    let previous_node: Eid = cbor_parse(block(Type::PreviousNode)).expect("a node ID");
     assert_eq!(
         previous_node,
         "ipn:0.1.0".parse().unwrap(),
         "the Previous Node names this node"
     );
-    let age: u64 = hardy_cbor::decode::parse(block(Type::BundleAge)).expect("an age");
+    let age: u64 = cbor_parse(block(Type::BundleAge)).expect("an age");
     assert!(age >= 5_000, "the Bundle Age advanced: {age}");
-    let hops: HopInfo = hardy_cbor::decode::parse(block(Type::HopCount)).expect("a hop count");
+    let hops: HopInfo = cbor_parse(block(Type::HopCount)).expect("a hop count");
     assert_eq!(hops.count, 2, "the Hop Count incremented");
     assert_eq!(
-        forwarded.bundle.blocks[&1].payload(&forwarded.data),
+        bundle.bundle.blocks[&1].payload(&bundle.data),
         Some(plaintext.as_slice())
     );
     assert!(
-        matches!(forwarded.bundle.blocks[&1].bib, BibCoverage::Some(_)),
+        matches!(bundle.bundle.blocks[&1].bib, BibCoverage::Some(_)),
         "the payload's BIB travels"
     );
     bpa.shutdown().await;
@@ -10231,11 +10043,11 @@ async fn an_unclocked_fragment_passes_the_gate_to_reassembly() {
     parked(&parked_rx).await;
     receive_in(&cla, second, 1).await;
 
-    let reassembled = stored_whole_from(&saved_rx, &source).await;
-    assert!(!reassembled.bundle.primary.id.timestamp.is_clocked());
-    assert!(reassembled.per_hop.bundle_age.is_some());
+    let whole = stored_whole_from(&saved_rx, &source).await;
+    assert!(!whole.bundle.primary.id.timestamp.is_clocked());
+    assert!(whole.per_hop.bundle_age.is_some());
     assert_eq!(
-        reassembled.bundle.blocks[&1].payload(&reassembled.data),
+        whole.bundle.blocks[&1].payload(&whole.data),
         Some(plaintext.as_slice())
     );
     bpa.shutdown().await;
@@ -10291,16 +10103,16 @@ async fn a_classifier_claims_a_transit_fragment_set_for_reassembly() {
     parked(&parked_rx).await;
     receive_in(&cla, second, 1).await;
 
-    let forwarded = forwarded_from(&sent_rx, &source).await;
+    let whole = forwarded_from(&sent_rx, &source).await;
     assert!(
-        forwarded.bundle.primary.id.fragment_info.is_none(),
+        whole.bundle.primary.id.fragment_info.is_none(),
         "the whole is forwarded"
     );
     assert_eq!(
-        forwarded.bundle.blocks[&1].payload(&forwarded.data),
+        whole.bundle.blocks[&1].payload(&whole.data),
         Some(plaintext.as_slice())
     );
-    assert_eq!(forwarded.bibs.len(), 1, "a relay accepts nothing");
+    assert_eq!(whole.bibs.len(), 1, "a relay accepts nothing");
     bpa.shutdown().await;
 }
 

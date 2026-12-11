@@ -1,7 +1,7 @@
-use core::num::{NonZeroU32, NonZeroU64};
+use core::num::NonZeroU64;
 
 use super::*;
-use proto::cla::*;
+use proto::{cla::*, lanes::declared};
 
 type ClaSink = Arc<dyn hardy_bpa::cla::Sink>;
 
@@ -286,7 +286,7 @@ async fn run_cla_session(
     });
 
     // Wait for the client's registration message and process it
-    let result = RpcProxy::recv(&mut channel_sender, &mut channel_receiver, |msg| async {
+    let result = RpcProxy::handshake(&mut channel_sender, &mut channel_receiver, |msg| async {
         match msg {
             cla_to_bpa::Msg::Register(request) => {
                 let address_type =
@@ -308,15 +308,7 @@ async fn run_cla_session(
                     }
                     declared => declared.and_then(NonZeroU64::new),
                 };
-                // Same shape for the lane declaration: absent = no limit.
-                let lane_count = match request.lane_count {
-                    Some(0) => {
-                        return Err(tonic::Status::invalid_argument(
-                            "lane_count 0 is invalid; omit the field to declare no limit",
-                        ));
-                    }
-                    declared => declared.and_then(NonZeroU32::new),
-                };
+                let lanes = declared(request.lanes)?;
                 let node_ids = bpa
                     .register_cla(
                         request.name,
@@ -324,7 +316,7 @@ async fn run_cla_session(
                         None,
                         hardy_bpa::cla::ClaInit {
                             address_type,
-                            lane_count,
+                            lanes,
                             max_bundle_size,
                         },
                     )
@@ -358,15 +350,30 @@ async fn run_cla_session(
     })
     .await;
 
-    if let Err(e) = result {
-        warn!("CLA registration failed: {e}");
-        return;
-    }
+    let (msg_id, reply) = match result {
+        Ok(handshake) => handshake,
+        Err(e) => {
+            warn!("CLA registration failed: {e}");
+            return;
+        }
+    };
 
-    // Start the proxy for ongoing communication
+    // The proxy is running before the client receives the registration
+    // reply, so a call the BPA makes once registration completes always
+    // finds it.
     let handler = Box::new(Handler { cla: cla.clone() });
-    cla.proxy
-        .call_once(|| RpcProxy::run(channel_sender, channel_receiver, handler, Side::Server));
+    let proxy = cla.proxy.call_once(|| {
+        RpcProxy::run(
+            channel_sender,
+            channel_receiver,
+            handler,
+            Side::Server,
+            default_handlers(),
+        )
+    });
+    if let Err(e) = proxy.reply(msg_id, reply).await {
+        warn!("CLA registration reply failed: {e}");
+    }
 }
 
 /// Create a new CLA gRPC service.
