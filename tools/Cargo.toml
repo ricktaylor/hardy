@@ -36,7 +36,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "time", "process"] }
 tokio-util = "0.7"
 time = { version = "0.3", features = ["parsing"] }
 rand = "0.10"
-tracing = { version = "0.1", default-features = false }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = "0.3"
 trace-err = "1"
 

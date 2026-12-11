@@ -653,6 +653,7 @@ storage:
         let Err(err) = Config::load(Some(path)) else {
             panic!("expected a parse error");
         };
+        let Error::ConfigRead(err) = err;
         let err = err.to_string();
         assert!(err.contains("this-field-does-not-exist"), "{err}");
 
@@ -663,6 +664,7 @@ storage:
         let Err(err) = Config::load(Some(path)) else {
             panic!("expected a parse error");
         };
+        let Error::ConfigRead(err) = err;
         let err = err.to_string();
         assert!(err.contains("lru-capactiy"), "{err}");
     }
@@ -782,6 +784,7 @@ admin-endpoints:
         let Err(err) = Config::load(Some(path)) else {
             panic!("expected a parse error");
         };
+        let Error::ConfigRead(err) = err;
         let err = err.to_string();
         assert!(err.contains("listeners"), "{err}");
     }
@@ -803,6 +806,7 @@ admin-endpoints:
         let Err(err) = Config::load(Some(path)) else {
             panic!("expected a parse error");
         };
+        let Error::ConfigRead(err) = err;
         let err = err.to_string();
         assert!(err.contains("keepalive"), "{err}");
     }

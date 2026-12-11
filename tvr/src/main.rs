@@ -4,7 +4,7 @@ use anyhow::Context;
 use clap::Parser;
 use hardy_async::TaskPool;
 use hardy_bpa::bpa::BpaRegistration;
-use hardy_bpv7::{ErrorReport, eid::NodeIdList};
+use hardy_bpv7::eid::NodeIdList;
 use tracing::{error, info};
 
 use self::contact_plan::{load_at_startup, reload_on_change};
@@ -54,7 +54,7 @@ async fn main() -> anyhow::Result<()> {
 
     inner_main(config)
         .await
-        .inspect_err(|e| error!(error = %ErrorReport(e.as_ref()), "TVR agent failed"))
+        .inspect_err(|e| error!(error = &**e, "TVR agent failed"))
 }
 
 async fn inner_main(config: config::Config) -> anyhow::Result<()> {

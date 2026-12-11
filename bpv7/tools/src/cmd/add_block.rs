@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context;
 use hardy_bpv7::{
     block,
     bpsec::key::KeySet,
@@ -95,8 +96,8 @@ impl Command {
 
         // Structural parse + keyed BPSec validation in one pass
         // (see `cmd::parse_with_keys` for the stage list).
-        let parse::Parsed { data, bundle, .. } = parse_with_keys(data, &key_store)
-            .map_err(|e| anyhow::anyhow!("Failed to parse bundle: {e}"))?;
+        let parse::Parsed { data, bundle, .. } =
+            parse_with_keys(data, &key_store).context("Failed to parse bundle")?;
 
         // Get block payload (BlockBuilder::with_data wants Cow<[u8]>,
         // so collapse to Vec<u8> here whichever source we picked).
@@ -122,9 +123,10 @@ impl Command {
                 // User explicitly requested --force, so replace the existing block
                 editor
                     .insert_block(block_type)
-                    .map_err(|(_, e)| anyhow::anyhow!("Failed to insert block: {e}"))?
+                    .map_err(|(_, e)| e)
+                    .context("Failed to insert block")?
             }
-            Err((_, e)) => return Err(anyhow::anyhow!("Failed to add block: {e}")),
+            Err((_, e)) => return Err(e).context("Failed to add block"),
         };
 
         // Set flags if provided
@@ -144,9 +146,7 @@ impl Command {
         // Set block data and rebuild
         let editor = block_builder.with_data(block_data.into()).rebuild();
 
-        let chunks = editor
-            .rebuild()
-            .map_err(|e| anyhow::anyhow!("Failed to rebuild bundle: {e}"))?;
+        let chunks = editor.rebuild().context("Failed to rebuild bundle")?;
 
         let out = Chunk::flatten_bytes(chunks, data);
         self.output.write_all(&out)

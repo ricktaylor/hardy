@@ -1,3 +1,4 @@
+use anyhow::Context;
 use bytes::Bytes;
 use core::fmt;
 use std::{
@@ -25,11 +26,12 @@ impl Input {
                 let mut buffer = Vec::new();
                 BufReader::new(stdin())
                     .read_to_end(&mut buffer)
-                    .map_err(|e| anyhow::anyhow!("Failed to read from stdin: {e}"))?;
+                    .context("Failed to read from stdin")?;
                 buffer
             }
-            Self::Path(f) => fs::read(f)
-                .map_err(|e| anyhow::anyhow!("Failed to read from '{}': {e}", f.display()))?,
+            Self::Path(f) => {
+                fs::read(f).with_context(|| format!("Failed to read from '{}'", f.display()))?
+            }
         };
         Ok(Bytes::from(vec))
     }
@@ -69,14 +71,15 @@ pub struct Output(Option<PathBuf>);
 impl Output {
     pub fn write_all(&self, buf: &[u8]) -> anyhow::Result<()> {
         match &self.0 {
-            Some(f) => BufWriter::new(fs::File::create(f).map_err(|e| {
-                anyhow::anyhow!("Failed to open output file '{}': {e}", f.display())
-            })?)
+            Some(f) => BufWriter::new(
+                fs::File::create(f)
+                    .with_context(|| format!("Failed to open output file '{}'", f.display()))?,
+            )
             .write_all(buf)
-            .map_err(|e| anyhow::anyhow!("Failed to write to output file '{}': {e}", f.display())),
+            .with_context(|| format!("Failed to write to output file '{}'", f.display())),
             None => BufWriter::new(stdout())
                 .write_all(buf)
-                .map_err(|e| anyhow::anyhow!("Failed to write to stdout: {e}")),
+                .context("Failed to write to stdout"),
         }
     }
 
@@ -87,18 +90,17 @@ impl Output {
     pub fn append_str<T: AsRef<str>>(&self, buf: T) -> anyhow::Result<()> {
         let buf = buf.as_ref().as_bytes();
         match &self.0 {
-            Some(f) => {
-                BufWriter::new(fs::OpenOptions::new().append(true).open(f).map_err(|e| {
-                    anyhow::anyhow!("Failed to open output file '{}': {e}", f.display())
-                })?)
-                .write_all(buf)
-                .map_err(|e| {
-                    anyhow::anyhow!("Failed to write to output file '{}': {e}", f.display())
-                })
-            }
+            Some(f) => BufWriter::new(
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(f)
+                    .with_context(|| format!("Failed to open output file '{}'", f.display()))?,
+            )
+            .write_all(buf)
+            .with_context(|| format!("Failed to write to output file '{}'", f.display())),
             None => BufWriter::new(stdout())
                 .write_all(buf)
-                .map_err(|e| anyhow::anyhow!("Failed to write to stdout: {e}")),
+                .context("Failed to write to stdout"),
         }
     }
 }

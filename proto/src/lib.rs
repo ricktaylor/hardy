@@ -28,13 +28,9 @@ use std::sync::{Arc, Weak};
 
 use hardy_async::sync::spin::Mutex;
 use hardy_bpa::async_trait;
-use hardy_bpv7::{ErrorReport, eid};
+use hardy_bpv7::eid;
 use tonic::Status;
-use tracing::{
-    debug,
-    field::{DisplayValue, display},
-    info, trace, warn,
-};
+use tracing::{debug, info, trace, warn};
 
 pub(crate) mod proto;
 pub(crate) mod proxy;
@@ -117,14 +113,6 @@ pub(crate) enum RegistrationError {
 /// bytes; the field records it with `?`, which escapes control characters.
 pub(crate) fn peer_message(status: &Status) -> &str {
     truncate(status.message())
-}
-
-/// A gRPC status's source and its causes, as the `error` field records them.
-///
-/// `tonic::Status`'s own `Display` writes its source through `Debug`, so an
-/// event records the status through its parts.
-pub(crate) fn status_cause(status: &Status) -> Option<DisplayValue<ErrorReport<'_>>> {
-    Error::source(status).map(|source| display(ErrorReport(source)))
 }
 
 /// Returns `text` cut to at most [`MAX_PEER_TEXT`] bytes, at a character

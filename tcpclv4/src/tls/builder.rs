@@ -1,12 +1,12 @@
 // Construction of [`Tls`]: certificate and key loading via rustls's own
 // PEM API and CA-directory scanning.
+use std::error;
 use std::{
     fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use hardy_bpv7::ErrorReport;
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
@@ -334,7 +334,7 @@ impl TlsBuilder {
             {
                 Ok(parsed) => parsed,
                 Err(e) => {
-                    debug!(path = %file_path.display(), error = %ErrorReport(&e), "file skipped, not a PEM certificate");
+                    debug!(path = %file_path.display(), error = &e as &dyn error::Error, "file skipped, not a PEM certificate");
                     continue;
                 }
             };

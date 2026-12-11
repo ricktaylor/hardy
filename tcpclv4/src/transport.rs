@@ -1,7 +1,6 @@
 use core::{error::Error, time::Duration};
 
 use futures::{Sink, SinkExt, StreamExt};
-use hardy_bpv7::ErrorReport;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 #[cfg(feature = "instrument")]
@@ -37,14 +36,14 @@ pub async fn terminate<T>(
         .send(Message::SessionTerm(msg))
         .await
         .inspect_err(|e| {
-            debug!(error = %ErrorReport(e), "SESS_TERM send failed");
+            debug!(error = e as &dyn Error, "SESS_TERM send failed");
         })
         .is_ok()
     {
         loop {
             match next_with_timeout(&mut transport, reply_timeout, cancel_token).await {
                 Err(e) => {
-                    debug!(error = %ErrorReport(&e), "SESS_TERM reply not received");
+                    debug!(error = &e as &dyn Error, "SESS_TERM reply not received");
                     break;
                 }
                 Ok(Message::SessionTerm(mut msg)) => {
@@ -56,7 +55,7 @@ pub async fn terminate<T>(
                             .send(Message::SessionTerm(msg))
                             .await
                             .unwrap_or_else(|e| {
-                                debug!(error = %ErrorReport(&e), "SESS_TERM reply send failed");
+                                debug!(error = &e as &dyn Error, "SESS_TERM reply send failed");
                             });
                     } else if msg != expected_reply {
                         debug!(
@@ -76,7 +75,7 @@ pub async fn terminate<T>(
                         }))
                         .await
                     {
-                        debug!(error = %ErrorReport(&e), "MSG_REJECT send failed");
+                        debug!(error = &e as &dyn Error, "MSG_REJECT send failed");
                         break;
                     }
                 }
@@ -85,7 +84,7 @@ pub async fn terminate<T>(
     }
 
     transport.close().await.unwrap_or_else(|e| {
-        trace!(error = %ErrorReport(&e), "transport close failed");
+        trace!(error = &e as &dyn Error, "transport close failed");
     })
 }
 

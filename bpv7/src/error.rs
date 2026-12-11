@@ -117,7 +117,7 @@ pub enum Error {
     InvalidCBOR(hardy_cbor::decode::Error),
 
     /// A generic error for when parsing a specific field fails.
-    #[error("Failed to parse {field}: {source}")]
+    #[error("Failed to parse {field}")]
     InvalidField {
         /// The name of the field that failed to parse.
         field: &'static str,

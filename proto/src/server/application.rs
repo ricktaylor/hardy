@@ -1,4 +1,5 @@
-use hardy_bpv7::ErrorReport;
+use std::error::Error;
+
 use tracing::{Instrument as _, Span, field, info_span};
 
 use super::*;
@@ -74,7 +75,7 @@ impl Application {
             })
             .map_err(|e| {
                 // The error goes to the peer, which this node cannot see (L23).
-                debug!(error = %ErrorReport(&e), "bundle send refused");
+                debug!(error = &e as &dyn Error, "bundle send refused");
                 tonic::Status::from_error(e.into())
             })
     }
@@ -180,7 +181,7 @@ impl hardy_bpa::services::Application for Application {
                 );
             }
             Err(e) => {
-                debug!(bundle.id = %bundle_id, error = %ErrorReport(&e), "status notification refused by service");
+                debug!(bundle.id = %bundle_id, error = &e as &dyn Error, "status notification refused by service");
             }
         }
     }
@@ -315,7 +316,7 @@ async fn run_application_session(
     .await;
 
     if let Err(e) = result {
-        debug!(grpc.code = %e.code(), grpc.message = ?peer_message(&e), error = status_cause(&e), "gRPC registration refused");
+        debug!(grpc.code = %e.code(), grpc.message = ?peer_message(&e), error = Error::source(&e), "gRPC registration refused");
         return;
     }
 

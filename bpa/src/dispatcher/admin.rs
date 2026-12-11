@@ -1,5 +1,7 @@
+use core::error;
+
 use super::*;
-use hardy_bpv7::{ErrorReport, status_report::AdministrativeRecord};
+use hardy_bpv7::status_report::AdministrativeRecord;
 
 impl Dispatcher {
     #[cfg_attr(feature = "instrument", instrument(skip_all,fields(bundle.id = %bundle.id())))]
@@ -71,7 +73,7 @@ impl Dispatcher {
                 return;
             }
             Err(e) => {
-                debug!(bundle.id = %bundle.id(), error = %ErrorReport(&e), "administrative record payload unreadable");
+                debug!(bundle.id = %bundle.id(), error = &e as &dyn error::Error, "administrative record payload unreadable");
                 return self
                     .drop_bundle(bundle, ReasonCode::BlockUnintelligible)
                     .await;
@@ -83,7 +85,7 @@ impl Dispatcher {
         // bytes after it (a smuggling vector) with `parse_exact`, not `parse`.
         match hardy_cbor::decode::parse_exact(data.as_ref()) {
             Err(e) => {
-                debug!(bundle.id = %bundle.id(), error = %ErrorReport(&e), "administrative record does not decode");
+                debug!(bundle.id = %bundle.id(), error = &e as &dyn error::Error, "administrative record does not decode");
                 metrics::counter!("bpa.admin_record.unknown").increment(1);
                 self.drop_bundle(bundle, ReasonCode::BlockUnintelligible)
                     .await

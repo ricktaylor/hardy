@@ -2,12 +2,13 @@ use core::{
     fmt::{self, Debug, Formatter},
     time::Duration,
 };
+use std::error;
 use std::{net::SocketAddr, sync::Arc};
 
 use futures::{SinkExt, Stream, StreamExt};
 use hardy_async::TaskPool;
 use hardy_bpa::cla::ClaAddress;
-use hardy_bpv7::{ErrorReport, eid::NodeId};
+use hardy_bpv7::eid::NodeId;
 use rustls::pki_types::ServerName;
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
@@ -83,12 +84,12 @@ impl Connector {
             debug!("TCP connection not established within the contact timeout");
             Error::PeerTimeout
         })?
-        .inspect_err(|e| debug!(error = %ErrorReport(e), "TCP connection failed"))?;
+        .inspect_err(|e| debug!(error = e as &dyn error::Error, "TCP connection failed"))?;
 
         // Small messages must not wait on Nagle's algorithm.
         stream
             .set_nodelay(true)
-            .inspect_err(|e| debug!(error = %ErrorReport(e), "TCP_NODELAY not set"))
+            .inspect_err(|e| debug!(error = e as &dyn error::Error, "TCP_NODELAY not set"))
             .ok();
 
         let local_addr = stream
@@ -99,7 +100,9 @@ impl Connector {
         stream
             .write_all(&self.context.dialing_contact_header())
             .await
-            .inspect_err(|e| debug!(error = %ErrorReport(e), "contact header send failed"))?;
+            .inspect_err(|e| {
+                debug!(error = e as &dyn error::Error, "contact header send failed")
+            })?;
 
         let mut buffer = [0u8; 6];
         timeout(
@@ -109,7 +112,7 @@ impl Connector {
         .await
         .map_err(|_| Error::PeerTimeout)
         .inspect_err(|_| debug!("contact header not received within the contact timeout"))?
-        .inspect_err(|e| debug!(error = %ErrorReport(e), "contact header read failed"))?;
+        .inspect_err(|e| debug!(error = e as &dyn error::Error, "contact header read failed"))?;
 
         if buffer[0..4] != *b"dtn!" {
             debug!("contact header refused, bad magic");
@@ -127,9 +130,12 @@ impl Connector {
             if buffer[4] == 3 {
                 trace!("TCPCLv3 SHUTDOWN sending");
 
-                stream.write_all(&[0x45, 0x01]).await.inspect_err(
-                    |e| debug!(error = %ErrorReport(e), "TCPCLv3 SHUTDOWN send failed"),
-                )?;
+                stream.write_all(&[0x45, 0x01]).await.inspect_err(|e| {
+                    debug!(
+                        error = e as &dyn error::Error,
+                        "TCPCLv3 SHUTDOWN send failed"
+                    )
+                })?;
                 stream.shutdown().await?;
             } else {
                 terminate(
@@ -194,12 +200,18 @@ impl Connector {
     ) -> Result<(), Error> {
         let server_name = if let Some(configured_name) = tls_config.server_name() {
             ServerName::try_from(configured_name.to_string()).map_err(|e| {
-                error!(error = %ErrorReport(&e), "TLS server name in the configuration is not valid");
+                error!(
+                    error = &e as &dyn error::Error,
+                    "TLS server name in the configuration is not valid"
+                );
                 Error::InvalidProtocol
             })?
         } else if remote_addr.ip().is_loopback() {
             ServerName::try_from("localhost").map_err(|e| {
-                error!(error = %ErrorReport(&e), "TLS server name is not valid");
+                error!(
+                    error = &e as &dyn error::Error,
+                    "TLS server name is not valid"
+                );
                 Error::InvalidProtocol
             })?
         } else {
@@ -251,7 +263,7 @@ impl Connector {
                 ..Default::default()
             }))
             .await
-            .inspect_err(|e| debug!(error = %ErrorReport(e), "SESS_INIT send failed"))?;
+            .inspect_err(|e| debug!(error = e as &dyn error::Error, "SESS_INIT send failed"))?;
 
         trace!("SESS_INIT reading");
 
@@ -262,7 +274,7 @@ impl Connector {
                 &self.context.task_cancel_token,
             )
             .await
-            .inspect_err(|e| debug!(error = %ErrorReport(e), "SESS_INIT not received"))?
+            .inspect_err(|e| debug!(error = e as &dyn error::Error, "SESS_INIT not received"))?
             {
                 Message::SessionInit(init) => break init,
                 msg => {
@@ -274,9 +286,9 @@ impl Connector {
                             rejected_message: msg.message_type() as u8,
                         }))
                         .await
-                        .inspect_err(
-                            |e| debug!(error = %ErrorReport(e), "MSG_REJECT send failed"),
-                        )?;
+                        .inspect_err(|e| {
+                            debug!(error = e as &dyn error::Error, "MSG_REJECT send failed")
+                        })?;
                 }
             };
         };

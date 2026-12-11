@@ -2,7 +2,6 @@ use std::{path::PathBuf, process::ExitCode};
 
 use clap::Parser;
 use hardy_async::{TaskPool, signal::listen_for_cancel};
-use hardy_bpv7::ErrorReport;
 use tracing::{error, info};
 
 use self::{config::Config, server::Tcpclv4Server};
@@ -62,7 +61,7 @@ async fn main() -> ExitCode {
         Err(e) => {
             // The log level comes from the configuration, so no subscriber
             // exists yet to report this through.
-            eprintln!("{}", ErrorReport(e.as_ref()));
+            eprintln!("{e:#}");
             return ExitCode::FAILURE;
         }
     };
@@ -90,7 +89,7 @@ async fn main() -> ExitCode {
     let code = match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            error!(error = %ErrorReport(e.as_ref()), "TCPCLv4 server failed");
+            error!(error = &*e, "TCPCLv4 server failed");
             ExitCode::FAILURE
         }
     };

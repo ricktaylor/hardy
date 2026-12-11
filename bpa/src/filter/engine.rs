@@ -22,7 +22,6 @@
 use core::{error::Error, mem::take};
 
 use hardy_bpv7::{
-    ErrorReport,
     bpsec::{
         DecryptingReader, bcb,
         key::{KeySet, KeySource},
@@ -121,7 +120,7 @@ fn check_verifiers(
 // success path pays for no diagnostics.
 #[cold]
 fn rewriter_failed(label: &str, what: &str, e: impl Error + 'static) -> ! {
-    error!(filter = %label, filter.failure = what, error = %ErrorReport(&e), "rewriter failed");
+    error!(filter = %label, filter.failure = what, error = &e as &dyn Error, "rewriter failed");
     panic!("Rewriter '{label}' {what}: {e}")
 }
 
@@ -131,7 +130,11 @@ fn rewriter_failed(label: &str, what: &str, e: impl Error + 'static) -> ! {
 // Logged, then the panic that aborts the process.
 #[cold]
 fn output_undecodable(hook: &str, e: impl Error + 'static) -> ! {
-    error!(filter.hook = hook, error = %ErrorReport(&e), "filter chain output does not decode");
+    error!(
+        filter.hook = hook,
+        error = &e as &dyn Error,
+        "filter chain output does not decode"
+    );
     panic!("The {hook} chain's bytes do not decode: {e}")
 }
 

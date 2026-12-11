@@ -12,10 +12,7 @@ use hardy_bpa::{
     bpa::BpaRegistration,
     cla::{ClaAddressType, ClaInit},
 };
-use hardy_bpv7::{
-    ErrorReport,
-    eid::{NodeId, NodeIdList},
-};
+use hardy_bpv7::eid::{NodeId, NodeIdList};
 use std::sync::Arc;
 use tracing::{debug, error, info, warn};
 
@@ -54,7 +51,7 @@ async fn main() -> anyhow::Result<()> {
 
     inner_main(config)
         .await
-        .inspect_err(|e| error!(error = %ErrorReport(e.as_ref()), "MTCP CLA failed"))
+        .inspect_err(|e| error!(error = &**e, "MTCP CLA failed"))
 }
 
 async fn inner_main(config: config::Config) -> anyhow::Result<()> {

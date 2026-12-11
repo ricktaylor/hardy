@@ -29,7 +29,7 @@ tokio = { version = "1", features = ["macros", "time", "net", "io-util", "rt-mul
 tokio-util = { version = "0.7", features = ["codec"] }
 futures = "0.3"
 clap = { version = "4", features = ["derive"] }
-tracing = { version = "0.1", default-features = false }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

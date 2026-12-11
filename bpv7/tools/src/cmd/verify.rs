@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context;
 use hardy_bpv7::bpsec::key::KeySet;
 #[derive(Parser, Debug)]
 #[command(
@@ -37,11 +38,10 @@ impl Command {
             bundle,
             bibs: bib_ops,
             ..
-        } = parse_with_keys(data, &key_store)
-            .map_err(|e| anyhow::anyhow!("Failed to verify block: {e}"))?;
+        } = parse_with_keys(data, &key_store).context("Failed to verify block")?;
 
         if verify_block(self.block, &bundle.blocks, &data, &bib_ops, &key_store)
-            .map_err(|e| anyhow::anyhow!("Cannot verify block {}: {e}", self.block))?
+            .with_context(|| format!("Cannot verify block {}", self.block))?
         {
             Ok(())
         } else {

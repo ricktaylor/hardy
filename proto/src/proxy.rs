@@ -1,5 +1,6 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::collections::HashMap;
+use std::error::Error;
 
 use hardy_async::sync::spin::Mutex;
 use tracing::{Instrument as _, Span};
@@ -145,9 +146,9 @@ where
                         match &self.side {
                             // A server cannot tell a client that has finished
                             // from one that failed.
-                            Side::Server => debug!(grpc.code = %e.code(), grpc.message = ?peer_message(&e), error = status_cause(&e), "gRPC stream lost"),
+                            Side::Server => debug!(grpc.code = %e.code(), grpc.message = ?peer_message(&e), error = Error::source(&e), "gRPC stream lost"),
                             Side::Client { grpc_addr } => {
-                                warn!(grpc.addr = %grpc_addr, grpc.code = %e.code(), grpc.message = ?peer_message(&e), error = status_cause(&e), "gRPC stream lost");
+                                warn!(grpc.addr = %grpc_addr, grpc.code = %e.code(), grpc.message = ?peer_message(&e), error = Error::source(&e), "gRPC stream lost");
                             }
                         }
                         break;
@@ -194,7 +195,7 @@ where
         let req = match msg.msg() {
             Ok(req) => req,
             Err(status) => {
-                debug!(grpc.code = %status.code(), grpc.message = ?peer_message(&status), error = status_cause(&status), "gRPC peer sent an error status as a request");
+                debug!(grpc.code = %status.code(), grpc.message = ?peer_message(&status), error = Error::source(&status), "gRPC peer sent an error status as a request");
                 return;
             }
         };

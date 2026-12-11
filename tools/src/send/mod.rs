@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, anyhow};
+use anyhow::Context;
 use clap::{Parser, ValueEnum};
 use hardy_async::{TaskPool, signal::listen_for_cancel};
 use hardy_bpa::{
@@ -173,12 +173,12 @@ impl Command {
             let mut payload = Vec::new();
             stdin()
                 .read_to_end(&mut payload)
-                .map_err(|e| anyhow!("Failed to read standard input: {e}"))?;
+                .context("Failed to read standard input")?;
             return Ok(payload.into());
         }
 
         Ok(read(path)
-            .map_err(|e| anyhow!("Failed to read '{}': {e}", path.display()))?
+            .with_context(|| format!("Failed to read '{}'", path.display()))?
             .into())
     }
 
@@ -292,7 +292,7 @@ async fn send(
         // That is this node's own verdict, not the peer's, so it leaves the
         // peer's handling of such a bundle untested and is an error here.
         let Error::Dropped(reason) = e else {
-            return Err(anyhow!("Failed to send: {e}"));
+            return Err(e).context("Failed to send");
         };
         println!("Dropped{}", Reason(reason));
         eprintln!("{}", args.never_left());
@@ -331,7 +331,10 @@ async fn send(
 
 #[cfg(test)]
 mod tests {
-    use std::iter::empty;
+    use std::{
+        io::{self, ErrorKind},
+        iter::empty,
+    };
 
     use clap::Parser as _;
 
@@ -469,12 +472,11 @@ mod tests {
     // line is where the mistake was made.
     #[test]
     fn a_payload_file_that_cannot_be_read_is_named() {
-        assert!(
-            command(&["-f", "no-such-payload"])
-                .payload()
-                .unwrap_err()
-                .to_string()
-                .starts_with("Failed to read 'no-such-payload': ")
+        let error = command(&["-f", "no-such-payload"]).payload().unwrap_err();
+        assert_eq!(error.to_string(), "Failed to read 'no-such-payload'");
+        assert_eq!(
+            error.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(ErrorKind::NotFound)
         );
     }
 

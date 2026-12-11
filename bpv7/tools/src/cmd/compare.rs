@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context;
 #[derive(Parser, Debug)]
 #[command(
     about = "Compare two bundles for semantic equivalence",
@@ -20,8 +21,8 @@ impl Command {
         let data_a = self.bundle_a.read_all()?;
         let data_b = self.bundle_b.read_all()?;
 
-        let diffs = crate::compare::compare_bundles(&data_a, &data_b)
-            .map_err(|e| anyhow::anyhow!("Failed to parse bundle: {e}"))?;
+        let diffs =
+            crate::compare::compare_bundles(&data_a, &data_b).context("Failed to parse bundle")?;
 
         if diffs.is_empty() {
             println!("Bundles are semantically equivalent.");

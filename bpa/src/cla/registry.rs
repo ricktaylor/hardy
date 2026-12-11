@@ -1,11 +1,9 @@
+use core::error::Error;
 use core::num::NonZeroU32;
 
 use futures::{FutureExt, select_biased};
 use hardy_async::{sync::spin::Mutex, time::sleep};
-use hardy_bpv7::{
-    ErrorReport,
-    eid::{Eid, NodeId, NodeIdList},
-};
+use hardy_bpv7::eid::{Eid, NodeId, NodeIdList};
 use time::OffsetDateTime;
 
 use super::{
@@ -269,7 +267,7 @@ impl ClaRegistry {
                 )
                 .await
             {
-                error!(cla = %name, error = %ErrorReport(&e), "configured CLA not registered");
+                error!(cla = %name, error = &e as &dyn Error, "configured CLA not registered");
             }
         }
     }

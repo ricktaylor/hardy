@@ -15,7 +15,7 @@ pub enum Error {
     /// Binding a passive listening element's socket failed at
     /// `Tcpclv4Builder::build`, so port conflicts and missing privileges
     /// surface as construction errors instead of background-task logs.
-    #[error("failed to bind the listener on '{address}': {source}")]
+    #[error("failed to bind the listener on '{address}'")]
     BindListener {
         address: SocketAddr,
         #[source]
@@ -37,12 +37,12 @@ pub enum Error {
 
     /// A TLS error surfaced at the crate boundary: loading or validating
     /// the TLS material built by `tls::Tls::builder()`.
-    #[error("tls error: {0}")]
+    #[error("tls error")]
     Tls(#[from] tls::Error),
 
     /// A session error surfaced at the crate boundary: how a session, or
     /// the establishment of one (for example a dial from
     /// `Tcpclv4::connect`), ended.
-    #[error("session error: {0}")]
+    #[error("session error")]
     Session(#[from] session::Error),
 }

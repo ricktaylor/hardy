@@ -1,7 +1,8 @@
 use alloc::sync::Arc;
+use core::error::Error;
 
 use hardy_bpv7::{
-    ErrorReport, block::BibCoverage, bpsec::bcb::OperationSet, crc::CrcType, eid::NodeId,
+    block::BibCoverage, bpsec::bcb::OperationSet, crc::CrcType, eid::NodeId,
     status_report::ReasonCode,
 };
 use tracing::debug;
@@ -180,7 +181,7 @@ impl Dispatcher {
                         debug!(
                             bundle.id = %bundle.primary.id,
                             reason = ?reason,
-                            error = %ErrorReport(&error),
+                            error = &error as &dyn Error,
                             "bundle deleted, invalid"
                         );
                         // Complete but invalid, with a recoverable id: the
@@ -199,7 +200,10 @@ impl Dispatcher {
                         reason
                     }
                     None => {
-                        debug!(error = %ErrorReport(&error), "bundle discarded, headers do not parse");
+                        debug!(
+                            error = &error as &dyn Error,
+                            "bundle discarded, headers do not parse"
+                        );
                         ReasonCode::BlockUnintelligible
                     }
                 };
@@ -376,7 +380,7 @@ impl Dispatcher {
                 debug!(
                     bundle.id = %bundle.id(),
                     reason = ?reason,
-                    error = %ErrorReport(&failure),
+                    error = &failure as &dyn Error,
                     "bundle deleted, payload rejected"
                 );
                 count_received_dropped(&reason);

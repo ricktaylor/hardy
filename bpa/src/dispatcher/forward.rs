@@ -1,5 +1,6 @@
+use core::error;
+
 use hardy_bpv7::{
-    ErrorReport,
     // `EditorError` keeps bpv7's editor error apart from this crate's
     // `Error`, in scope through the parent module.
     editor::Error as EditorError,
@@ -130,7 +131,7 @@ impl Dispatcher {
                 );
             }
             Err(PerHopRefusal::Covered(e)) => {
-                debug!(bundle.id = %bundle.id(), error = %ErrorReport(&e), "extension block update failed, bundle waiting for a route");
+                debug!(bundle.id = %bundle.id(), error = &e as &dyn error::Error, "extension block update failed, bundle waiting for a route");
                 return OfferOutcome::Parked(bundle, bundle::BundleStatus::Waiting, seen);
             }
         };
@@ -168,7 +169,7 @@ impl Dispatcher {
                 debug!(
                     bundle.id = %bundle.id(),
                     peer.addr = %cla_addr,
-                    error = %ErrorReport(&e),
+                    error = &e as &dyn error::Error,
                     "bundle forward failed, bundle waiting for a route"
                 );
 
@@ -358,7 +359,7 @@ impl Dispatcher {
                     )
                     .rebuild(),
                 Err((editor, e)) => {
-                    debug!(bundle.id = %bundle.id(), error = %ErrorReport(&e), "hop count block left unchanged");
+                    debug!(bundle.id = %bundle.id(), error = &e as &dyn error::Error, "hop count block left unchanged");
                     editor
                 }
             };

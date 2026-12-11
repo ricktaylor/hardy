@@ -27,7 +27,7 @@ hardy-async = { version = "0.2", path = "../async", features = ["signal"] }
 hardy-otel = { version = "0.2", path = "../otel", optional = true }
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4", features = ["derive"] }
-tracing = { version = "0.1", default-features = false }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

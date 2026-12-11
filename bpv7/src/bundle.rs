@@ -373,7 +373,7 @@ pub mod id {
         BadBase64(base64::DecodeError),
 
         /// A field within the decoded CBOR data is invalid.
-        #[error("Failed to decode {field}: {source}")]
+        #[error("Failed to decode {field}")]
         InvalidField {
             field: &'static str,
             source: Box<Error>,

@@ -1,4 +1,5 @@
 use core::time::Duration;
+use std::error;
 use std::{
     collections::VecDeque,
     io::{self, ErrorKind},
@@ -7,7 +8,7 @@ use std::{
 
 use futures::{Stream, StreamExt as _};
 use hardy_bpa::cla::{Acceptance, ClaAddress, Sink, TransferOutcome};
-use hardy_bpv7::{ErrorReport, eid::NodeId};
+use hardy_bpv7::eid::NodeId;
 use tokio::{
     spawn,
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
@@ -225,7 +226,7 @@ async fn run_ingest(
                             peer.addr = peer_addr.as_ref().map(display),
                             peer.node = peer_node.as_ref().map(display),
                             transfer.id = ack.transfer_id,
-                            error = %ErrorReport(&e),
+                            error = &e as &dyn error::Error,
                             "bundle dispatch to the BPA failed"
                         );
                         cancel_token.cancel();
@@ -937,7 +938,7 @@ where
                     peer.addr = peer_addr,
                     peer.node = peer_node,
                     tcpcl.reason = ?SessionTermReasonCode::ResourceExhaustion,
-                    error = %ErrorReport(&e),
+                    error = &e as &dyn error::Error,
                     "session closed"
                 );
                 self.shutdown(SessionTermReasonCode::ResourceExhaustion)
@@ -948,7 +949,7 @@ where
                     peer.addr = peer_addr,
                     peer.node = peer_node,
                     tcpcl.reason = ?SessionTermReasonCode::Unknown,
-                    error = %ErrorReport(codec_error),
+                    error = codec_error as &dyn error::Error,
                     "session closed, peer sent an invalid message"
                 );
                 self.shutdown(SessionTermReasonCode::Unknown).await;
@@ -960,16 +961,26 @@ where
                 if self.origin == Origin::Dialled =>
             {
                 if loss_level(self.established_at.elapsed()) == Level::WARN {
-                    warn!(peer.addr = peer_addr, peer.node = peer_node, error = %ErrorReport(&e), "session lost");
+                    warn!(
+                        peer.addr = peer_addr,
+                        peer.node = peer_node,
+                        error = &e as &dyn error::Error,
+                        "session lost"
+                    );
                 } else {
-                    debug!(peer.addr = peer_addr, peer.node = peer_node, error = %ErrorReport(&e), "session lost");
+                    debug!(
+                        peer.addr = peer_addr,
+                        peer.node = peer_node,
+                        error = &e as &dyn error::Error,
+                        "session lost"
+                    );
                 }
             }
             e @ (Error::WriterClosed | Error::Io(_) | Error::PeerHangup) => {
                 debug!(
                     peer.addr = peer_addr,
                     peer.node = peer_node,
-                    error = %ErrorReport(&e),
+                    error = &e as &dyn error::Error,
                     "session ended without SESS_TERM"
                 );
             }
@@ -981,7 +992,7 @@ where
                     peer.addr = peer_addr,
                     peer.node = peer_node,
                     tcpcl.reason = ?SessionTermReasonCode::Unknown,
-                    error = %ErrorReport(&e),
+                    error = &e as &dyn error::Error,
                     "session closed"
                 );
                 self.shutdown(SessionTermReasonCode::Unknown).await;
@@ -995,7 +1006,7 @@ where
         } = self;
         drop(ingest_tx);
         if let Err(e) = ingest.await {
-            error!(error = %ErrorReport(&e), "ingest task failed");
+            error!(error = &e as &dyn error::Error, "ingest task failed");
         }
         writer.close().await;
     }

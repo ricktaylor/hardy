@@ -1,3 +1,4 @@
+use anyhow::Context;
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex, OnceLock},
@@ -351,7 +352,7 @@ impl Service {
         let id = sink
             .send(&mut hardy_bpa::Bytes::from(bundle_bytes))
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to send bundle: {e}"))?;
+            .context("Failed to send bundle")?;
 
         {
             let mut state = self.state.lock().trace_expect("Failed to lock state mutex");

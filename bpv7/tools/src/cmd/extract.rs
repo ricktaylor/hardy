@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context;
 use hardy_bpv7::bpsec::{DecryptingReader, key::KeySet};
 #[derive(Parser, Debug)]
 #[command(
@@ -37,12 +38,11 @@ impl Command {
             bundle,
             bcbs: bcb_ops,
             ..
-        } = parse_with_keys(data, &key_store)
-            .map_err(|e| anyhow::anyhow!("Failed to parse bundle: {e}"))?;
+        } = parse_with_keys(data, &key_store).context("Failed to parse bundle")?;
 
         let payload = DecryptingReader::new(&bundle.blocks, &data, &bcb_ops, &key_store)
             .into_block_data(self.block)
-            .map_err(|e| anyhow::anyhow!("Failed to decrypt block: {e}"))?
+            .context("Failed to decrypt block")?
             .ok_or_else(|| anyhow::anyhow!("Block {} is not resident", self.block))?;
 
         self.output.write_all(payload.as_ref())

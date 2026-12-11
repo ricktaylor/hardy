@@ -15,7 +15,6 @@ use hardy_bpa::{
     routing::{RouteAction, StaticRoutingAgent},
 };
 use hardy_bpv7::{
-    ErrorReport,
     eid::{self, Eid, IpnNodeId, NodeId, Service},
     status_report::ReasonCode,
 };
@@ -334,7 +333,8 @@ impl Options {
                 .bundle_age_required(!self.lax_rfc9171)
                 .build()
                 .await
-                .map_err(|e| anyhow!("Failed to build BPA: {e}"))?,
+                .map_err(anyhow::Error::from_boxed)
+                .context("Failed to build BPA")?,
         );
 
         // The command has no store of its own to hold a bundle in until a
@@ -394,7 +394,7 @@ impl Options {
                 )])),
             )
             .await
-            .map_err(|e| anyhow!("Failed to route {destination}: {e}"))?;
+            .with_context(|| format!("Failed to route {destination}"))?;
         }
 
         Ok(child)
@@ -419,21 +419,17 @@ impl Options {
             builder = builder.tls(Tls::builder().ca_certs(ca_certs.clone()).required(true));
         }
 
-        let cla = Arc::new(
-            builder
-                .build()
-                .map_err(|e| anyhow!("Failed to create CLA 'tcpclv4': {e}"))?,
-        );
+        let cla = Arc::new(builder.build().context("Failed to create CLA 'tcpclv4'")?);
 
         bpa.register_cla("tcpclv4".to_string(), cla.clone(), None, cla.cla_init())
             .await
-            .map_err(|e| anyhow!("Failed to start CLA 'tcpclv4': {e}"))?;
+            .context("Failed to start CLA 'tcpclv4'")?;
 
         // Tcpclv4::connect returns once the session is registered, so the
         // peer adjacency is in the RIB by the time this does.
         cla.connect(&peer)
             .await
-            .map_err(|e| anyhow!("Failed to connect to {peer}: {e}"))
+            .with_context(|| format!("Failed to connect to {peer}"))
     }
 
     async fn spawn_cla(
@@ -447,11 +443,12 @@ impl Options {
             services: vec!["cla".to_string()],
         };
         let server = GrpcServer::new(&config, bpa.clone())
-            .map_err(|e| anyhow!("Failed to create gRPC server: {e}"))?;
+            .map_err(anyhow::Error::from_boxed)
+            .context("Failed to create gRPC server")?;
         let cancel = tasks.cancel_token().clone();
         hardy_async::spawn!(tasks, "grpc_server", async move {
             if let Err(e) = server.serve(cancel).await {
-                tracing::error!(error = %ErrorReport(&*e), "gRPC server stopped");
+                tracing::error!(error = &*e, "gRPC server stopped");
             }
         });
 
@@ -471,7 +468,7 @@ impl Options {
         let mut child = command
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| anyhow!("Failed to start CLA process '{}': {e}", path.display()))?;
+            .with_context(|| format!("Failed to start CLA process '{}'", path.display()))?;
 
         // The CLA registers over gRPC and its add_peer creates the forward
         // entries, both after the process starts, so there is nothing to

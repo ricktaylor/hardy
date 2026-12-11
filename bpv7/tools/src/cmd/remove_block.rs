@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context;
 use hardy_bpv7::{
     bpsec::key::KeySet,
     editor::{Chunk, Editor},
@@ -38,18 +39,14 @@ impl Command {
         // (see `cmd::parse_with_keys` for the stage list).
         let parse::Parsed {
             data, bundle: raw, ..
-        } = parse_with_keys(data, &key_store)
-            .map_err(|e| anyhow::anyhow!("Failed to parse bundle: {e}"))?;
+        } = parse_with_keys(data, &key_store).context("Failed to parse bundle")?;
 
         let editor = Editor::new(&raw, &data)
             .remove_block(self.block_number)
-            .map_err(|(_, e)| {
-                anyhow::anyhow!("Failed to remove block {}: {e}", self.block_number)
-            })?;
+            .map_err(|(_, e)| e)
+            .with_context(|| format!("Failed to remove block {}", self.block_number))?;
 
-        let chunks = editor
-            .rebuild()
-            .map_err(|e| anyhow::anyhow!("Failed to rebuild bundle: {e}"))?;
+        let chunks = editor.rebuild().context("Failed to rebuild bundle")?;
 
         let out = Chunk::flatten_bytes(chunks, data);
         self.output.write_all(&out)

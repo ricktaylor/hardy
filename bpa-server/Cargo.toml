@@ -53,7 +53,7 @@ jiff = { version = "1", default-features = false, features = ["std", "serde"], o
 serde = { version = "1", features = ["derive"] }
 directories = "6"
 clap = { version = "4", features = ["derive"] }
-tracing = { version = "0.1", default-features = false }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 trace-err = "1"
 chumsky = "0.14"

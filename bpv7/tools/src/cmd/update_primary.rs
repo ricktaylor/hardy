@@ -1,3 +1,4 @@
+use anyhow::Context;
 use core::time::Duration;
 
 use hardy_bpv7::{
@@ -83,8 +84,7 @@ impl Command {
         // (see `cmd::parse_with_keys` for the stage list).
         let parse::Parsed {
             data, bundle: raw, ..
-        } = parse_with_keys(data, &key_store)
-            .map_err(|e| anyhow::anyhow!("Failed to parse bundle: {e}"))?;
+        } = parse_with_keys(data, &key_store).context("Failed to parse bundle")?;
 
         let mut editor = Editor::new(&raw, &data);
 
@@ -92,54 +92,59 @@ impl Command {
         if let Some(lifetime) = self.lifetime {
             editor = editor
                 .with_lifetime(lifetime)
-                .map_err(|(_, e)| anyhow::anyhow!("Failed to update lifetime: {e}"))?;
+                .map_err(|(_, e)| e)
+                .context("Failed to update lifetime")?;
         }
 
         // Reset timestamp if requested
         if self.reset_timestamp {
             editor = editor
                 .with_timestamp(CreationTimestamp::now())
-                .map_err(|(_, e)| anyhow::anyhow!("Failed to update timestamp: {e}"))?;
+                .map_err(|(_, e)| e)
+                .context("Failed to update timestamp")?;
         }
 
         // Update source if provided
         if let Some(source) = self.source {
             editor = editor
                 .with_source(source)
-                .map_err(|(_, e)| anyhow::anyhow!("Failed to update source: {e}"))?;
+                .map_err(|(_, e)| e)
+                .context("Failed to update source")?;
         }
 
         // Update destination if provided
         if let Some(destination) = self.destination {
             editor = editor
                 .with_destination(destination)
-                .map_err(|(_, e)| anyhow::anyhow!("Failed to update destination: {e}"))?;
+                .map_err(|(_, e)| e)
+                .context("Failed to update destination")?;
         }
 
         // Update report-to if provided
         if let Some(report_to) = self.report_to {
             editor = editor
                 .with_report_to(report_to)
-                .map_err(|(_, e)| anyhow::anyhow!("Failed to update report-to: {e}"))?;
+                .map_err(|(_, e)| e)
+                .context("Failed to update report-to")?;
         }
 
         // Update flags if provided
         if let Some(new_flags) = flags::ArgBundleFlags::to_bundle_flags(&self.flags) {
             editor = editor
                 .with_bundle_flags(new_flags)
-                .map_err(|(_, e)| anyhow::anyhow!("Failed to update flags: {e}"))?;
+                .map_err(|(_, e)| e)
+                .context("Failed to update flags")?;
         }
 
         // Update CRC type if provided
         if let Some(crc_type) = self.crc_type {
             editor = editor
                 .with_bundle_crc_type(crc_type.into())
-                .map_err(|(_, e)| anyhow::anyhow!("Failed to update CRC type: {e}"))?;
+                .map_err(|(_, e)| e)
+                .context("Failed to update CRC type")?;
         }
 
-        let chunks = editor
-            .rebuild()
-            .map_err(|e| anyhow::anyhow!("Failed to rebuild bundle: {e}"))?;
+        let chunks = editor.rebuild().context("Failed to rebuild bundle")?;
 
         let out = Chunk::flatten_bytes(chunks, data);
         self.output.write_all(&out)

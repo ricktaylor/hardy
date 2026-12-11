@@ -8,7 +8,7 @@
 
 use std::{collections::HashMap, io::ErrorKind, sync::Arc};
 
-use anyhow::Context;
+use anyhow::{Context, Error};
 use hardy_async::TaskPool;
 use hardy_bpa::{
     bpa::Bpa,
@@ -17,7 +17,6 @@ use hardy_bpa::{
     routing::RoutingAgent,
     storage::{BundleMemStorage, BundleStorage, MetadataMemStorage, MetadataStorage},
 };
-use hardy_bpv7::ErrorReport;
 #[cfg(feature = "echo")]
 use hardy_echo_service::EchoService;
 #[cfg(feature = "file-cla")]
@@ -276,12 +275,14 @@ impl BpaServer {
                     Some((Arc::new(cla) as Arc<dyn Cla>, init))
                 }
                 #[cfg(feature = "file-cla")]
-                ClaType::File(file) => Some((
-                    Arc::new(FileCla::new(&file).map_err(|e| {
-                        anyhow::anyhow!("Failed to create CLA '{}': {e}", cla_config.name)
-                    })?) as Arc<dyn Cla>,
-                    ClaInit::default(),
-                )),
+                ClaType::File(file) => {
+                    Some((
+                        Arc::new(FileCla::new(&file).with_context(|| {
+                            format!("Failed to create CLA '{}'", cla_config.name)
+                        })?) as Arc<dyn Cla>,
+                        ClaInit::default(),
+                    ))
+                }
                 ClaType::Other { cla_type, .. } => {
                     warn!(
                         cla = %cla_config.name,
@@ -311,7 +312,7 @@ impl BpaServer {
             builder = builder.cla(cla_config.name, cla, egress_policy, init);
         }
 
-        let bpa = Arc::new(builder.build().await.map_err(anyhow::Error::from_boxed)?);
+        let bpa = Arc::new(builder.build().await.map_err(Error::from_boxed)?);
 
         Ok(Self {
             bpa,
@@ -332,11 +333,12 @@ impl BpaServer {
         #[cfg(feature = "grpc")]
         if let Some(grpc_config) = &self.grpc_config {
             let server = GrpcServer::new(grpc_config, self.bpa.clone())
-                .map_err(|e| anyhow::anyhow!("Failed to create gRPC server: {e}"))?;
+                .map_err(Error::from_boxed)
+                .context("Failed to create gRPC server")?;
             let cancel = self.tasks.cancel_token().clone();
             hardy_async::spawn!(self.tasks, "grpc_server", async move {
                 if let Err(e) = server.serve(cancel).await {
-                    error!(error = %ErrorReport(&*e), "gRPC server stopped");
+                    error!(error = &*e, "gRPC server stopped");
                 }
             });
         }

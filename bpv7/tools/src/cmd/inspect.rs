@@ -1,3 +1,4 @@
+use anyhow::Context;
 use core::time::Duration;
 use std::collections::HashMap;
 
@@ -63,8 +64,7 @@ impl Command {
             bundle: raw,
             bcbs: bcb_ops,
             bibs: bib_ops,
-        } = parse_with_keys(bundle_data, &key_store)
-            .map_err(|e| anyhow::anyhow!("Failed to parse bundle: {e}"))?;
+        } = parse_with_keys(bundle_data, &key_store).context("Failed to parse bundle")?;
 
         // Section A diagnostics — OR of the block-kind and security-kind
         // report facts. (Errors propagate from parse_with_keys; here we
@@ -79,7 +79,7 @@ impl Command {
         // this: JSON serializes the fields, markdown reads them in its
         // block walk (see `dump_block`).
         let ext = extension_fields(&bundle_data, &raw.blocks)
-            .map_err(|e| anyhow::anyhow!("Failed to decode extension fields: {e}"))?;
+            .context("Failed to decode extension fields")?;
 
         match self.format {
             OutputFormat::Markdown => dump_markdown(
@@ -213,7 +213,7 @@ fn dump_json(
     } else {
         serde_json::to_string(&bundle)
     }
-    .map_err(|e| anyhow::anyhow!("Failed to serialize bundle: {e}"))?;
+    .context("Failed to serialize bundle")?;
     json.push('\n');
 
     output.write_all(json.as_bytes())
@@ -455,7 +455,7 @@ fn dump_block(
     } else {
         Some(
             block_data
-                .map_err(|e| anyhow::anyhow!("Failed to get block data: {e}"))?
+                .context("Failed to get block data")?
                 .ok_or_else(|| anyhow::anyhow!("Block {block_number} is not resident"))?,
         )
     };

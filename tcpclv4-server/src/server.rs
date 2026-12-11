@@ -7,7 +7,7 @@ use hardy_bpa::{
     bpa::BpaRegistration,
     cla::{self, ClaAddress},
 };
-use hardy_bpv7::{ErrorReport, eid::NodeIdList};
+use hardy_bpv7::eid::NodeIdList;
 use hardy_proto::client::RemoteBpa;
 use hardy_tcpclv4::Tcpclv4;
 use tokio::{
@@ -35,9 +35,9 @@ impl DialFailures {
         self.0 = self.0.saturating_add(1);
         let addr = addr.map(display);
         if self.0 == 1 {
-            warn!(peer.host = %peer, peer.addr = addr, error = %ErrorReport(error), "peer unreachable");
+            warn!(peer.host = %peer, peer.addr = addr, error = error as &dyn Error, "peer unreachable");
         } else {
-            debug!(peer.host = %peer, peer.addr = addr, error = %ErrorReport(error), "peer still unreachable");
+            debug!(peer.host = %peer, peer.addr = addr, error = error as &dyn Error, "peer still unreachable");
         }
     }
 
@@ -193,7 +193,7 @@ impl Tcpclv4Server {
 
 #[cfg(test)]
 mod tests {
-    use core::fmt::Debug;
+    use core::{error::Error, fmt::Debug, iter::successors};
     // The std `TcpListener` is aliased beside tokio's.
     use std::{
         io::ErrorKind,
@@ -469,13 +469,28 @@ mod tests {
 
     struct MessageVisitor(String);
 
-    // Records the message, then each field as ` name=value`.
+    // Records the message, then each field as ` name=value`, and an error's
+    // causes as ` name.sources=[…]`, as the `fmt` layer does.
     impl Visit for MessageVisitor {
         fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
             if field.name() == "message" {
                 self.0.insert_str(0, &format!("{value:?}"));
             } else {
                 self.0.push_str(&format!(" {}={value:?}", field.name()));
+            }
+        }
+
+        fn record_error(&mut self, field: &Field, value: &(dyn Error + 'static)) {
+            self.0.push_str(&format!(" {}={value}", field.name()));
+            let sources: Vec<String> = successors(value.source(), |&cause| cause.source())
+                .map(|cause| cause.to_string())
+                .collect();
+            if !sources.is_empty() {
+                self.0.push_str(&format!(
+                    " {}.sources=[{}]",
+                    field.name(),
+                    sources.join(", ")
+                ));
             }
         }
     }
@@ -547,7 +562,7 @@ mod tests {
                 (
                     Level::WARN,
                     format!(
-                        "peer unreachable peer.host={relay_address} peer.addr=tcp:{relay_address} error=session error: transport I/O failed: early eof"
+                        "peer unreachable peer.host={relay_address} peer.addr=tcp:{relay_address} error=session error error.sources=[transport I/O failed, early eof]"
                     )
                 ),
                 (

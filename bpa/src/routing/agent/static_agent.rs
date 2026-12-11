@@ -1,5 +1,7 @@
+use core::error::Error;
+
 use hardy_async::sync::spin;
-use hardy_bpv7::{ErrorReport, eid::NodeId};
+use hardy_bpv7::eid::NodeId;
 use hardy_eid_patterns::EidPattern;
 use tracing::warn;
 
@@ -45,7 +47,7 @@ impl RoutingAgent for StaticRoutingAgent {
                 .add_route(pattern.clone(), action.clone(), *priority)
                 .await
             {
-                warn!(route = %pattern, route.action = %action, error = %ErrorReport(&e), "static route refused");
+                warn!(route = %pattern, route.action = %action, error = &e as &dyn Error, "static route refused");
             }
         }
         self.sink.call_once(|| sink);

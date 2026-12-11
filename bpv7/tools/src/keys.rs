@@ -1,3 +1,4 @@
+use anyhow::Context;
 use hardy_bpv7::bpsec::key::{Key, KeySet};
 
 #[derive(Debug, serde::Deserialize)]
@@ -41,8 +42,7 @@ impl TryFrom<KeySetLoaderArgs> for KeySet {
             source.to_string()
         } else {
             // Source is a file path
-            std::fs::read_to_string(source)
-                .map_err(|e| anyhow::anyhow!("Failed to read key file: {e}"))?
+            std::fs::read_to_string(source).context("Failed to read key file")?
         };
 
         // Parse into the enum
@@ -96,11 +96,9 @@ impl KeyInput {
             let key_content = if raw_key_str.trim_ascii_start().starts_with('{') {
                 raw_key_str
             } else {
-                std::fs::read_to_string(&raw_key_str)
-                    .map_err(|e| anyhow::anyhow!("Failed to read key file: {e}"))?
+                std::fs::read_to_string(&raw_key_str).context("Failed to read key file")?
             };
-            let key: Key = serde_json::from_str(&key_content)
-                .map_err(|e| anyhow::anyhow!("Failed to parse key: {e}"))?;
+            let key: Key = serde_json::from_str(&key_content).context("Failed to parse key")?;
             let keyset = KeySet::new(vec![key.clone()]);
             Ok((keyset, key))
         } else if let Some(keyset_input) = self.keyset_input {

@@ -1,3 +1,4 @@
+use anyhow::Context;
 use core::{num::NonZeroU8, time::Duration};
 
 use hardy_bpv7::{builder::Builder, creation_timestamp::CreationTimestamp, eid::Eid};
@@ -109,7 +110,7 @@ impl Command {
             &builder
                 .with_payload(payload_data.into())
                 .build(CreationTimestamp::now())
-                .map_err(|e| anyhow::anyhow!("Failed to build bundle: {e}"))?
+                .context("Failed to build bundle")?
                 .1,
         )
     }

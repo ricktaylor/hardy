@@ -1,8 +1,8 @@
 use std::{path::PathBuf, process::ExitCode};
 
+use anyhow::Error;
 use clap::Parser;
 use hardy_async::TaskPool;
-use hardy_bpv7::ErrorReport;
 use tracing::{error, info};
 
 use self::{config::Config, server::BpaServer};
@@ -76,7 +76,7 @@ async fn main() -> ExitCode {
         Err(e) => {
             // The log level comes from the configuration, so no subscriber
             // exists yet to report this through.
-            eprintln!("{}", ErrorReport(&e));
+            eprintln!("{:#}", Error::new(e));
             return ExitCode::FAILURE;
         }
     };
@@ -94,7 +94,7 @@ async fn main() -> ExitCode {
     let code = match run(args.upgrade_storage, args.recover_storage, config).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            error!(error = %ErrorReport(e.as_ref()), "BPA server failed");
+            error!(error = &*e, "BPA server failed");
             ExitCode::FAILURE
         }
     };

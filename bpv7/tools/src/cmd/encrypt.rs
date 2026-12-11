@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context;
 use hardy_bpv7::{bpsec::encryptor::Encryptor, eid::Eid};
 mod rfc9173 {
     use super::*;
@@ -95,8 +96,7 @@ impl Command {
         // (see `cmd::parse_with_keys` for the stage list).
         let parse::Parsed {
             data, bundle: raw, ..
-        } = parse_with_keys(data, &key_store)
-            .map_err(|e| anyhow::anyhow!("Failed to parse bundle: {e}"))?;
+        } = parse_with_keys(data, &key_store).context("Failed to parse bundle")?;
 
         let encryptor = Encryptor::new(&raw, &data)
             .encrypt_block(
@@ -107,11 +107,10 @@ impl Command {
                 self.source.unwrap_or_else(|| raw.primary.id.source.clone()),
                 &key,
             )
-            .map_err(|(_, e)| anyhow::anyhow!("Failed to encrypt block: {e}"))?;
+            .map_err(|(_, e)| e)
+            .context("Failed to encrypt block")?;
 
-        let data = encryptor
-            .rebuild()
-            .map_err(|e| anyhow::anyhow!("Failed to rebuild bundle: {e}"))?;
+        let data = encryptor.rebuild().context("Failed to rebuild bundle")?;
 
         self.output.write_all(&data)
     }
