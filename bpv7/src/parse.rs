@@ -5,9 +5,10 @@ convenience over it. Both yield a [`Parsed`] — the authoritative byte
 buffer, the structural [`Bundle`], the decoded BPSec OperationSets, the
 values of the per-hop blocks, the classification of the blocks this node
 cannot process ([`Parsed::classification`], by their flags) and the
-arrival's plaintext cache, empty until a keyed pass fills it. Keyed BPSec
-validation is layered on top by composing [`crate::checks`] and
-[`crate::rewrite`].
+arrival's plaintext cache, empty until the keyed BPSec check fills it. The
+keyed check is a method on `Parsed` ([`Parsed::check`], defined in
+[`bpsec::checks`], with the `bpsec` feature); rewrites
+are applied through [`rewrite`].
 
 [RFC 9171]: https://www.rfc-editor.org/rfc/rfc9171.html
 */
@@ -19,8 +20,14 @@ use hardy_cbor::decode::{Error as CborError, Head, Marker, Untagged, parse_exact
 use smallvec::SmallVec;
 
 use crate::{
-    bundle_age::BundleAge, eid::Eid, error::CaptureFieldErr, hop_info::HopInfo,
-    primary_block::PrimaryBlock, reader::PlainReader,
+    block::{Block, Type},
+    bpsec::{Decrypted, bcb, bib},
+    bundle_age::BundleAge,
+    eid::Eid,
+    error::CaptureFieldErr,
+    hop_info::HopInfo,
+    primary_block::PrimaryBlock,
+    reader::PlainReader,
 };
 
 struct BlockHeader {
@@ -176,9 +183,9 @@ pub struct Classification {
     pub unrecognised_deletable: SmallVec<[u64; 4]>,
     /// Plaintext BIB blocks with an unsupported security operation, flagged
     /// `delete_block_on_failure`. The caller decides whether to honour the
-    /// request (schedule them for removal). A plaintext BIB with an
-    /// unsupported security operation, listed here or not, is one the keyed
-    /// checks cannot check.
+    /// request (schedule them for removal). [`Parsed::check`] checks no
+    /// plaintext BIB with an unsupported security operation, listed here or
+    /// not.
     pub bib_deletable: SmallVec<[u64; 4]>,
     /// At least one unrecognised (non-security) block had
     /// `report_on_failure` set.
@@ -202,10 +209,12 @@ pub struct Classification {
 /// `Bytes` buffer the parser owns (the source of truth that the
 /// returned `Bundle::blocks` extent/data offsets index into), its
 /// decoded BPSec OperationSet maps (BCBs and BIBs, keyed by block
-/// number), its [`PerHopFields`], its plaintext cache
+/// number), its [`PerHopFields`] and its plaintext cache
 /// ([`decrypted`](Self::decrypted)) and the classification of the blocks
 /// this node can't process ([`classification`](Self::classification)).
-/// Returned by [`BundleParser::finish`] and [`parse()`].
+/// Returned by [`BundleParser::finish`] and [`parse()`]. The keyed BPSec
+/// check is its method [`check`](Self::check), defined in
+/// [`bpsec::checks`].
 ///
 /// Slice with `&parsed.data[block.payload_range()]` (or `block.extent`)
 /// using [`data`](Self::data) rather than a separate copy of the input —
@@ -228,11 +237,12 @@ pub struct Parsed {
     /// [`BundleParser::finish`], and the deletion one of them may demand
     /// ([`Classification::delete_bundle`]), which the caller takes.
     pub classification: Classification,
-    /// The arrival's plaintext cache ([`bpsec::Decrypted`]): what a keyed
-    /// pass decrypted, by block number, and the blocks whose decrypt failed
-    /// for any reason other than a missing key. Empty from the parse; a
-    /// [`DecryptingReader`](bpsec::DecryptingReader) over the parse is seeded
-    /// from it, so no block is decrypted twice.
+    /// The arrival's plaintext cache ([`bpsec::Decrypted`]): what the keyed
+    /// check decrypted, by block number, and the blocks whose decrypt failed
+    /// for any reason other than a missing key. Empty from the parse;
+    /// [`check`](Self::check), with the `bpsec` feature, fills it and reads
+    /// it, and a [`DecryptingReader`](bpsec::DecryptingReader) over the parse
+    /// is seeded from it, so no block is decrypted twice.
     pub decrypted: bpsec::Decrypted,
 }
 
@@ -242,9 +252,9 @@ pub struct Parsed {
 /// lowest-numbered such block's, so it does not depend on the maps'
 /// iteration order.
 fn classify(
-    blocks: &HashMap<u64, block::Block>,
-    bcbs: &HashMap<u64, bpsec::bcb::OperationSet>,
-    bibs: &HashMap<u64, bpsec::bib::OperationSet>,
+    blocks: &HashMap<u64, Block>,
+    bcbs: &HashMap<u64, bcb::OperationSet>,
+    bibs: &HashMap<u64, bib::OperationSet>,
 ) -> Classification {
     let mut out = Classification::default();
     // The lowest-numbered block of the current kind that demands the
@@ -256,7 +266,7 @@ fn classify(
     // A1 — unrecognised blocks.
     let mut deletes = None;
     for (&block_number, block) in blocks {
-        if !matches!(block.block_type, block::Type::Unrecognised(_)) {
+        if !matches!(block.block_type, Type::Unrecognised(_)) {
             continue;
         }
         if block.flags.report_on_failure {
@@ -354,7 +364,7 @@ impl PerHopFields {
     /// Decodes the per-hop blocks among `blocks` that no BCB covers, from the
     /// bytes `data` their extents index into. Data that does not decode as
     /// §4.4 defines it makes the bundle malformed (RFC 9171 §5.6 Step 3).
-    pub fn from_blocks(blocks: &HashMap<u64, block::Block>, data: &[u8]) -> Result<Self, Error> {
+    pub fn from_blocks(blocks: &HashMap<u64, Block>, data: &[u8]) -> Result<Self, Error> {
         let mut fields = Self::default();
         for block in blocks.values().filter(|block| block.bcb.is_none()) {
             if let Some(body) = block.payload(data) {
@@ -376,9 +386,9 @@ impl PerHopFields {
     /// endpoint of these schemes fails with [`Error::InvalidPreviousNodeId`],
     /// and one of an unrecognised scheme passes, its singleton rule being
     /// unknown here. Any other type's data is opaque, and left alone.
-    pub fn decode(&mut self, block_type: block::Type, data: &[u8]) -> Result<(), Error> {
+    pub fn decode(&mut self, block_type: Type, data: &[u8]) -> Result<(), Error> {
         match block_type {
-            block::Type::PreviousNode => {
+            Type::PreviousNode => {
                 let previous_node: Eid = parse_exact(data)?;
                 match &previous_node {
                     Eid::LegacyIpn { .. } | Eid::Ipn { .. } | Eid::Unknown { .. } => {}
@@ -389,8 +399,8 @@ impl PerHopFields {
                 }
                 self.previous_node = Some(previous_node);
             }
-            block::Type::BundleAge => self.bundle_age = Some(parse_exact(data)?),
-            block::Type::HopCount => self.hop_count = Some(parse_exact(data)?),
+            Type::BundleAge => self.bundle_age = Some(parse_exact(data)?),
+            Type::HopCount => self.hop_count = Some(parse_exact(data)?),
             _ => {}
         }
         Ok(())
@@ -710,7 +720,7 @@ pub struct BundleParser {
     /// during the streaming walk: a type already in the set is a
     /// duplicate. `finish` reads the Bundle Age's presence from it
     /// (§4.4.2).
-    unique_types: HashSet<block::Type>,
+    unique_types: HashSet<Type>,
 
     /// Block numbers of every BIB encountered, recorded in walk
     /// order. BIBs are NOT parsed inline because a BIB may itself be
@@ -892,7 +902,7 @@ impl BundleParser {
         // RFC 9171 §4.4.2: a bundle whose creation time is zero MUST carry
         // a Bundle Age block, readable here or not.
         if !bundle.primary.id.timestamp.is_clocked()
-            && !self.unique_types.contains(&block::Type::BundleAge)
+            && !self.unique_types.contains(&Type::BundleAge)
         {
             return Err(Error::MissingBundleAge);
         }
@@ -908,7 +918,7 @@ impl BundleParser {
             bibs,
             per_hop,
             classification,
-            decrypted: bpsec::Decrypted::default(),
+            decrypted: Decrypted::default(),
         })
     }
 
@@ -1032,15 +1042,10 @@ impl BundleParser {
         // and `bpsec::edit::remove_encryption` does exactly this for one
         // target), and a non-conformant sender. An edit to such a block
         // breaks the hidden signature, which fails closed at the downstream
-        // key-holder. A Previous Node or Bundle Age block is never marked:
-        // no valid bundle has an encrypted BIB over one, since only the
-        // forwarder that inserted the block can source an operation on it,
-        // and RFC 9172 §3.9 forbids it a BIB and then a BCB on one target. A
-        // reader without the BIB's key so treats either as covered by none;
-        // a keyed one that decrypts such a BIB stamps the coverage, and the
-        // operation it reveals is the caller's policy. The Hop Count is
-        // marked, since a signature on a count no node has incremented can
-        // stand (its increment is a SHOULD, RFC 9171 §4.4.3).
+        // key-holder. A Previous Node or Bundle Age block is never marked, as
+        // no valid bundle has an encrypted BIB over one (see
+        // `Checked::Conflicting`); the Hop Count is marked, since its
+        // increment is a SHOULD (RFC 9171 §4.4.3).
         if has_undecryptable_bibs {
             for block in bundle.blocks.values_mut() {
                 // Compared by encoding, so an alias of either type counts.
