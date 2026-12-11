@@ -5,7 +5,6 @@ use core::{
 };
 use std::{net::SocketAddr, num::NonZeroU64, sync::Arc};
 
-use futures::{SinkExt, StreamExt};
 use hardy_bpa::cla::{ClaAddress, Sink};
 use hardy_bpv7::eid::NodeId;
 use tokio::{
@@ -24,13 +23,13 @@ use tracing::{debug, warn};
 use crate::{
     ContactTimeout, KeepaliveInterval,
     codec::{
-        Error, Message, MessageCodec, MessageRejectMessage, MessageRejectionReasonCode,
+        Message, MessageCodec, MessageRejectMessage, MessageRejectionReasonCode,
         SessionInitMessage, SessionTermReasonCode,
     },
     connection::{Connection, ConnectionRegistry, Origin},
     session::Session,
     tls::Tls,
-    transport::{MAX_UNEXPECTED_MESSAGES, next_with_deadline, terminate},
+    transport::{MAX_UNEXPECTED_MESSAGES, Transport, next_with_deadline, terminate},
     writer::create_writer,
 };
 
@@ -194,11 +193,7 @@ impl ConnectionContext {
         deadline: Instant,
         mut transport: T,
     ) where
-        T: StreamExt<Item = Result<Message, Error>>
-            + SinkExt<Message, Error = Error>
-            + Unpin
-            + Send
-            + 'static,
+        T: Transport + Send + 'static,
     {
         let peer_init = 'peer_init: {
             for _ in 0..MAX_UNEXPECTED_MESSAGES {
