@@ -7,12 +7,7 @@
 # Directions that are known to fail, keyed "<peer> TEST <n>", with the reason.
 # A listed direction that starts passing is also unexpected, so the list
 # cannot go stale.
-KNOWN_FAILURES=(
-    # DTNME rejects any payload block that carries a CRC
-    # (BP7_PayloadBlockProcessor.cc), and the Hardy echo service builds its
-    # replies with CRC32C.
-    "DTNME TEST 2"
-)
+KNOWN_FAILURES=()
 
 # One row per direction: name|test|description|result|verdict.
 declare -a DIRECTIONS
