@@ -52,7 +52,7 @@ and dots. For example:
 | Key | Valid Values | Default | Description |
 |-----|-------------|---------|-------------|
 | `admin-endpoints` | String or list of EID strings | Random IPN EID | The node's administrative endpoints, at most one per scheme (`ipn:[A.]B.0` or `dtn://node/`); all other node IDs derive from these. `node-ids` is accepted as an alias. |
-| `log-level` | `trace`, `debug`, `info`, `warn`, `error` | `info` | Logging verbosity. Also settable via `--log-level` CLI argument. |
+| `log-level` | `trace`, `debug`, `info`, `warn`, `error` | `info` | Logging verbosity. |
 | `status-reports` | `true`, `false` | `false` | Whether to generate and dispatch bundle status reports. See warning below. |
 | `processing-pool-size` | Positive integer | 4 &times; CPU cores | Maximum concurrent bundle processing tasks. |
 | `poll-channel-depth` | Positive integer | `16` | Depth of the internal channel used for polling for new bundles. |
