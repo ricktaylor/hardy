@@ -7,22 +7,22 @@
 | Level | Question it answers | Reader | Examples |
 |-------|---------------------|--------|----------|
 | `error` | What does an operator have to fix now? | operator, alerting | a storage write failed; the gRPC server stopped; a routes file was refused and no routes are installed |
-| `warn` | What is degraded, while the node keeps running? | operator | a session this node dialled was lost; a routes file was refused and the previous routes kept; a peer is unreachable |
+| `warn` | What is degraded, while the node keeps running? | operator | a routes file was refused and the previous routes kept; a peer is unreachable; a remote CLA sent an unexpected gRPC message |
 | `info` | What state is the node in? | operator | started; ready; stopping, and each component stopped; peer added or removed; CLA registered; recovery finished |
-| `debug` | What happened to this bundle or this session? | developer, operator diagnosing | bundle received, forwarded, stored, deleted; session established or closed; contact header refused; transfer refused |
+| `debug` | What happened to this bundle or this session? | developer, operator diagnosing | bundle received, forwarded, stored, deleted; session established, closed or lost; contact header refused; transfer refused |
 | `trace` | How did the code get there? | developer | a task exited; a frame was written; a message was decoded |
 
 ### L1 MUST log at `error!` only a fault that stops the node doing something it has to do, and that needs an operator to act
 
 The OpenTelemetry log data model defines ERROR as "something went wrong". An operator alerts on `error!`, so an `error!` that needs no action is an alert nobody can act on. A failure the node recovers from by itself, or one caused by a peer's input, is not an `error!`.
 
-**Do.** `error!(path = %dir.display(), error = &*e, "bundle storage write failed")`
+**Do.** `error!(path = %path.display(), line, error = &e as &dyn Error, "static routes refused, no routes installed")`
 
 **Don't.** `error!("connect called before on_register!")` for a programming fault that no operator can fix. Return the error (`Error::Disconnected`) and let the caller decide; the log line goes.
 
 ### L2 MUST log at `warn!` a condition in which the node degrades but continues
 
-OpenTelemetry WARN: "not an error but is likely more important than an informational event". Typical cases: a session this node dialled lost without a clean termination, a configuration or routes file refused with the previous one kept, a peer unreachable, storage nearing capacity, a setting that is valid but removes a guarantee an operator would otherwise assume (no TLS, certificate verification off, storage that does not survive a restart). Such a setting is warned once per start, by the component that applies it.
+OpenTelemetry WARN: "not an error but is likely more important than an informational event". Typical cases: a configuration or routes file refused with the previous one kept, a peer unreachable, a remote CLA, service or routing agent connected over gRPC that breaks the protocol, such as by an unexpected message, which in the operator's own deployment is a bug or a version mismatch they can fix, storage nearing capacity, a setting that is valid but removes a guarantee an operator would otherwise assume (no TLS, certificate verification off, storage that does not survive a restart). Such a setting is warned once per start, by the component that applies it.
 
 ### L3 MUST log at `info!` only changes of node state, never one line per bundle
 
@@ -56,13 +56,13 @@ The deletion is logged at `debug!`. A local fault behind it is logged once, wher
 
 **Don't.** A bundle deleted for `LifetimeExpired` that appears in the node's log only as `Reporting bundle deletion to ipn:2628.0`.
 
-### L7 MUST log a session coming up, closing, and being lost, with `peer.addr` and `peer.node`
+### L7 MUST log a session coming up, closing, and being lost at `debug!`, with `peer.addr` and `peer.node`
 
-Project rule. The CLA logs a session coming up, and closing by a TCPCLv4 `SESS_TERM` or by local shutdown, at `debug!`; the BPA's `peer added` and `peer removed` lines carry the change at `info!` (L25). A session lost without `SESS_TERM` (an I/O error, the peer process ending) is `warn!` under L2 on the node that dialled it, because bundles for that peer now wait in storage, unless the session was lost less than 30 seconds after it came up, which is `debug!` because the peer is reconnecting in a loop (L22); it is `debug!` on the node that accepted it, because a listener cannot tell a client that has finished from one that failed. A keepalive timeout is `warn!` on either side. A transfer cut off by the loss, and a protocol violation that ends the session, are part of this event, recorded in its `error`, not separate L11 events.
+Project rule. The CLA logs a session coming up, closing by a TCPCLv4 `SESS_TERM` or by local shutdown, and being lost without `SESS_TERM` (an I/O error, the peer process ending, a keepalive timeout), at `debug!` on both sides, with the cause of a loss in `error`; the BPA's `peer added` and `peer removed` lines carry the change at `info!` (L25). A lost session is nothing an operator can act on, because the peer is outside their control. A transfer cut off by the loss, and a protocol violation that ends the session, are part of this event, recorded in its `error`, not separate L11 events.
 
-**Do.** `warn!(peer.addr = %addr, peer.node = %NodeIdList(&node_ids), error = &e as &dyn Error, "session lost")` in a session this node dialled.
+**Do.** `debug!(peer.addr = %addr, peer.node = %NodeIdList(&node_ids), error = &e as &dyn Error, "session lost")`
 
-**Don't.** A lost session to the node's only next hop that appears only at `debug!` as `Peer hung up, ending session`; a `warn!` for every command-line client that disconnects from a listener.
+**Don't.** A `warn!` for every command-line client that disconnects from a listener, or for every peer that restarts.
 
 ### L8 MUST log start-up in order, ending in one ready line, and every step of shutdown at `info!`
 
@@ -82,17 +82,19 @@ Project rule. What the node does instead sets the level: keeps the previous file
 
 **Do.** `warn!(path = %path.display(), line, error = &e as &dyn Error, "static routes refused, previous routes kept")`
 
-### L11 MUST log a refused contact header, a refused transfer, or a protocol violation by a peer at `debug!`, with the peer
+### L11 MUST log a refused contact header, a refused transfer, or a protocol violation by a peer at `debug!`, with the peer, and count it
 
-Project rule, after the OWASP entry for input validation failures. A refused transfer is one ended by `XFER_REFUSE` or by the peer while the session stays up; a transfer cut off because the session was lost, and a violation that ends the session, are L7. These events are frequent on a public listener, so they stay at `debug!`. The CLA logs them, as the layer that knows the peer's address; a bundle the BPA refuses after the CLA has handed it over is logged by the BPA with `bundle.id`, without the peer.
+Project rule, after the OWASP entry for input validation failures. A refused transfer is one ended by `XFER_REFUSE` or by the peer while the session stays up; a transfer cut off because the session was lost, and a violation that ends the session, are L7. These events are frequent on a public listener, so they stay at `debug!`, and at the default `info` level only a metric shows an operator a peer that keeps sending malformed contact headers: each event also increments a counter, as `hardy-tcpclv4` counts `tcpclv4.transfers.refused`, and the first change that logs an event its crate does not yet count adds the counter, as with `NodeIdList` (L14). L11 covers the peers of a convergence layer; a remote CLA, service or routing agent connected over gRPC is part of the operator's own deployment, and its protocol violation is a `warn!` (L2). The CLA logs them, as the layer that knows the peer's address; a bundle the BPA refuses after the CLA has handed it over is logged by the BPA with `bundle.id`, without the peer.
 
 **Do.** `debug!(peer.addr = %addr, "contact header refused, bad magic")`
 
 **Don't.** A malformed contact header, or a transfer refused mid-session, that leaves no line at any level.
 
-### L12 MUST log a fatal error once, through `error!` in `main`, with its context, and exit by returning from `main`
+### L12 MUST log a fatal error once: through `error!` in `main`, which then returns, or through `trace_expect` on a storage error or a broken invariant
 
 Project rule. The site that fails adds its context to the error (`anyhow::Context::context`) and returns it; `main` logs it once with its causes (L18), drops the `hardy-otel` guard so the event is exported, and returns `ExitCode::FAILURE`. An error returned from `main` and printed by the runtime has no timestamp and bypasses the subscriber; `std::process::exit` at the failing site skips the guard's flush. A configuration that fails to load is the one fatal error that comes before the subscriber, whose level the configuration sets: `main` writes it to standard error once with its causes (L18), as `eprintln!("{e:#}")` of an `anyhow::Error`, which writes each cause after `: `, and returns `ExitCode::FAILURE`.
+
+On a storage error, or an invariant that does not hold, the process stops through `trace_expect`, and the site that calls it logs nothing (L23). The `trace_expect` of the `trace-err` 1.0 crate writes `error!(target: "expect", "{location}: {msg}: {e:?}")`, which interpolates the error with `Debug`, against L13, L17 and L18, and never walks `source()`, so Hardy replaces it with its own, which records the error as L18 says and then panics ([#961](https://github.com/ricktaylor/hardy/issues/961)). Until that lands, C76 does not take the cause out of the message of an error that can reach `trace_expect`, since the abort line would lose it.
 
 **Don't.** `Error: No DTN node ID configured`, printed when a built-in service named `echo` needs a `dtn` node ID, without naming the service or the missing scheme.
 
@@ -218,7 +220,9 @@ info!(peer.host = %host, peer.addr = %addr, "peer reachable");
 
 ### L23 MUST either log a failure where it is handled or return it, not both
 
-Project rule. A failure logged at every layer it passes through appears as several faults. The layer that decides what to do about it logs it, with the context it has. A returned error carries what the log needs: its own message says what failed, and its cause is returned from `source()` (C76), where the subscriber records it (L18). An error sent to a peer, rather than returned to a local caller, is also logged at `debug!`.
+Project rule. A failure logged at every layer it passes through appears as several faults. The layer that decides what to do about it logs it, with the context it has. A returned error carries what the log needs: its own message says what failed, and its cause is returned from `source()` (C76), where the subscriber records it (L18). An error sent to a peer, rather than returned to a local caller, is also logged at `debug!`. A storage backend logs nothing: it returns an error that carries what it knows, such as the step that failed and the path, with the OS error as its source, as `postgres-storage`'s `UnreadableError` names the record and the column, and the storage trait's `Box<dyn Error>` passes that error to the BPA unchanged, so the one line the BPA writes holds everything the backend knew.
+
+**Don't.** `error!` in `localdisk-storage` for a write that fails, followed by the same failure returned and logged again by the BPA as it stops the node: one fault, two `error!` lines.
 
 ## Output
 
@@ -232,14 +236,14 @@ Project rule. A failure logged at every layer it passes through appears as sever
 
 ### L25 MUST log one change of state once in a process, from the layer that owns it
 
-Project rule. A change seen by two layers in one process, such as a TCPCLv4 session that makes the BPA add a peer, is two lines for one change (L3). The BPA owns the node's state (peers, registrations, routes, storage) and logs it at the level L3 sets; a CLA owns its sessions and logs their lifecycle at `debug!`, raising only what the BPA cannot know, the cause of a loss, under L7. Two processes each log their own view: a remote CLA logs that it registered, and the BPA logs that a CLA registered.
+Project rule. A change seen by two layers in one process, such as a TCPCLv4 session that makes the BPA add a peer, is two lines for one change (L3). The BPA owns the node's state (peers, registrations, routes, storage) and logs it at the level L3 sets; a CLA owns its sessions and logs their lifecycle at `debug!` (L7). Two processes each log their own view: a remote CLA logs that it registered, and the BPA logs that a CLA registered.
 
 **Don't.** `session established` at `info!` from `hardy-tcpclv4`, followed by `peer added` at `info!` from `hardy-bpa`, for one session.
 
 ## Checklist
 
 - [ ] Is every `error!` a fault an operator has to act on, every `warn!` a degradation, every `info!` a change of node state logged once by the layer that owns it, and every per-bundle line at `debug!` or below? (L1, L2, L3, L4, L5, L25)
-- [ ] Does every bundle deletion, session change, start-up and shutdown step, recovery, refused configuration, refused transfer, and fatal error produce a line at the level its rule sets? (L6, L7, L8, L9, L10, L11, L12)
+- [ ] Does every bundle deletion, session change, start-up and shutdown step, recovery, refused configuration, refused transfer, and fatal error produce a line at the level its rule sets, and every L11 event a count? (L6, L7, L8, L9, L10, L11, L12)
 - [ ] Is every value a field named from the vocabulary or under one of its prefixes, every bundle event carrying `bundle.id`, every peer named by address and node ID, every value recorded with `%`, and every error with its causes? (L13, L14, L15, L16, L17, L18)
 - [ ] Does session or request context come from a span, passed into spawned tasks, with every `info!` and higher event carrying its own identifying fields? (L19)
 - [ ] Is every message a constant, single-line string, with no raw wire bytes, each repeated failure logged once at its level and then at `debug!` until it recovers, and each failure logged once where it is handled? (L20, L21, L22, L23)
