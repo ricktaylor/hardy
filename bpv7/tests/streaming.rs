@@ -8,7 +8,7 @@
 use bytes::Bytes;
 use hardy_bpv7::{
     Error,
-    block::Type,
+    block::{ExtensionBlock, Type},
     builder,
     crc::{self, CrcType},
     creation_timestamp, parse,
@@ -120,7 +120,10 @@ fn a_headers_only_finish_applies_the_per_hop_rules() {
     };
     let parsed = finish(&[&make_block(7, 2, 0, &emit(&300u64).0)])
         .expect("a Bundle Age block satisfies §4.4.2");
-    assert_eq!(parsed.per_hop.bundle_age, Some(300.into()));
+    assert_eq!(
+        parsed.per_hop.bundle_age,
+        ExtensionBlock::Decoded(300.into())
+    );
     assert_eq!(primary, parsed.bundle.primary);
     let Err((
         _,

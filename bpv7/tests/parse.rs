@@ -8,7 +8,7 @@ use core::{iter::repeat_n, num::NonZeroU8};
 use bytes::Bytes;
 use hardy_bpv7::{
     Error,
-    block::{self, Type},
+    block::{self, ExtensionBlock, Type},
     builder::{self, Builder},
     bundle, crc,
     creation_timestamp::{self, CreationTimestamp},
@@ -958,9 +958,9 @@ fn the_parse_decodes_the_per_hop_blocks() {
     assert_eq!(
         parsed.per_hop,
         PerHopFields {
-            previous_node: Some(previous_node),
-            bundle_age: Some(1_500.into()),
-            hop_count: Some(hop_count),
+            previous_node: ExtensionBlock::Decoded(previous_node),
+            bundle_age: ExtensionBlock::Decoded(1_500.into()),
+            hop_count: ExtensionBlock::Decoded(hop_count),
         }
     );
 }
@@ -1065,7 +1065,7 @@ fn a_previous_node_naming_a_service_is_accepted() {
         let data = insert_after_primary(&build_minimal_bundle(), &[&block]);
         assert_eq!(
             parse(Bytes::from(data)).unwrap().per_hop.previous_node,
-            Some(previous_node)
+            ExtensionBlock::Decoded(previous_node)
         );
     }
 }
@@ -1091,20 +1091,47 @@ fn a_bundle_without_a_creation_time_needs_a_bundle_age() {
     bundle_with(&[&bundle_age]).expect("a Bundle Age block satisfies §4.4.2");
     let bcb = make_block(12, 2, 0, &make_unknown_context_asb(3));
     let parsed = bundle_with(&[&bcb, &bundle_age]).expect("an unreadable one does too");
-    assert_eq!(parsed.per_hop.bundle_age, None);
+    assert_eq!(
+        parsed.per_hop.bundle_age,
+        ExtensionBlock::Encrypted { bcb: 2 }
+    );
 }
 
 // A per-hop block a BCB covers holds ciphertext, which the parse does not
-// decode: its acceptor decodes the plaintext. Under a BCB, the Hop Count body
-// `a_malformed_per_hop_block_is_rejected` rejects parses, and has no value.
+// decode: it names the BCB, whose acceptor decodes the plaintext. Under a BCB,
+// the Hop Count body `a_malformed_per_hop_block_is_rejected` rejects parses.
 #[test]
 fn a_bcb_covered_per_hop_block_is_not_decoded() {
-    let hop_count = make_block(10, 3, 0, &[0x82, 0x00, 0x00]);
     let bcb = make_block(12, 2, 0, &make_unknown_context_asb(3));
-    let data = insert_after_primary(&build_minimal_bundle(), &[&bcb, &hop_count]);
-    let parsed = parse(Bytes::from(data)).expect("the ciphertext is not decoded");
-    assert_eq!(parsed.bundle.blocks[&3].bcb, Some(2));
-    assert_eq!(parsed.per_hop.hop_count, None);
+    for (block_type, per_hop) in [
+        (
+            6,
+            PerHopFields {
+                previous_node: ExtensionBlock::Encrypted { bcb: 2 },
+                ..PerHopFields::default()
+            },
+        ),
+        (
+            7,
+            PerHopFields {
+                bundle_age: ExtensionBlock::Encrypted { bcb: 2 },
+                ..PerHopFields::default()
+            },
+        ),
+        (
+            10,
+            PerHopFields {
+                hop_count: ExtensionBlock::Encrypted { bcb: 2 },
+                ..PerHopFields::default()
+            },
+        ),
+    ] {
+        let block = make_block(block_type, 3, 0, &[0x82, 0x00, 0x00]);
+        let data = insert_after_primary(&build_minimal_bundle(), &[&bcb, &block]);
+        let parsed = parse(Bytes::from(data)).expect("the ciphertext is not decoded");
+        assert_eq!(parsed.bundle.blocks[&3].bcb, Some(2));
+        assert_eq!(parsed.per_hop, per_hop);
+    }
 }
 
 // Beside a BIB the parse cannot decrypt, a BCB-covered Hop Count may be under
