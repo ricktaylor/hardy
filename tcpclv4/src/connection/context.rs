@@ -132,6 +132,8 @@ impl ConnectionContext {
 
         if buffer[0..4] != *b"dtn!" {
             debug!("contact header refused, bad magic");
+            metrics::counter!("tcpclv4.contact_headers.refused", "reason" => "bad_magic")
+                .increment(1);
             return;
         }
 
@@ -152,6 +154,8 @@ impl ConnectionContext {
                 tcpcl.version = buffer[4],
                 "contact header refused, unsupported version"
             );
+            metrics::counter!("tcpclv4.contact_headers.refused", "reason" => "unsupported_version")
+                .increment(1);
 
             return terminate(
                 MessageCodec::new_framed(stream, self.segment_mru.get()),
@@ -180,6 +184,8 @@ impl ConnectionContext {
             debug!("TLS requested by peer, not offered, no TLS identity configured");
         } else if self.tls.as_ref().is_some_and(|tls| tls.is_required()) {
             debug!("contact header refused, TLS required and not requested by peer");
+            metrics::counter!("tcpclv4.contact_headers.refused", "reason" => "tls_required")
+                .increment(1);
             return terminate(
                 MessageCodec::new_framed(stream, self.segment_mru.get()),
                 SessionTermReasonCode::ContactFailure,
@@ -229,6 +235,8 @@ impl ConnectionContext {
                 Ok(Message::SessionInit(init)) => break init,
                 Ok(msg) => {
                     debug!(tcpcl.message = ?msg.message_type(), "message rejected, SESS_INIT expected");
+                    metrics::counter!("tcpclv4.messages.rejected", "reason" => "unexpected")
+                        .increment(1);
 
                     if let Err(e) = transport
                         .send(Message::Reject(MessageRejectMessage {
@@ -288,6 +296,8 @@ impl ConnectionContext {
                     tcpcl.extension = i.item_type,
                     "SESS_INIT refused, unsupported critical extension"
                 );
+                metrics::counter!("tcpclv4.session.refused", "reason" => "critical_extension")
+                    .increment(1);
                 return terminate(
                     transport,
                     SessionTermReasonCode::ContactFailure,
@@ -339,7 +349,6 @@ impl ConnectionContext {
             self.sink.clone(),
             peer_node,
             peer_addr,
-            Origin::Accepted,
             keepalive_duration,
             negotiate_segment_mtu(segment_mtu, peer_init.segment_mru),
             usize::try_from(self.transfer_mru.get()).unwrap_or(usize::MAX),

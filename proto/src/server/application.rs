@@ -133,10 +133,13 @@ impl hardy_bpa::services::Application for Application {
             .await?
         {
             app_to_bpa::Msg::Receive(_) => Ok(()),
-            msg => Err(hardy_bpa::services::Error::Internal(
-                tonic::Status::internal(format!("Unexpected response: {}", variant_name(&msg)))
-                    .into(),
-            )),
+            msg => {
+                warn!(grpc.msg_type = %variant_name(&msg), "unexpected gRPC response");
+                Err(hardy_bpa::services::Error::Internal(
+                    tonic::Status::internal(format!("Unexpected response: {}", variant_name(&msg)))
+                        .into(),
+                ))
+            }
         }
     }
 
@@ -174,7 +177,7 @@ impl hardy_bpa::services::Application for Application {
         {
             Ok(app_to_bpa::Msg::StatusNotify(_)) => {}
             Ok(msg) => {
-                debug!(
+                warn!(
                     bundle.id = %bundle_id,
                     grpc.msg_type = %variant_name(&msg),
                     "unexpected gRPC response to status notification"
@@ -307,10 +310,13 @@ async fn run_application_session(
 
                 Ok(bpa_to_app::Msg::Register(RegisterResponse { endpoint_id }))
             }
-            _ => Err(tonic::Status::internal(format!(
-                "Unexpected response: {}",
-                variant_name(&msg)
-            ))),
+            _ => {
+                warn!(grpc.msg_type = %variant_name(&msg), "unexpected gRPC message, registration expected");
+                Err(tonic::Status::internal(format!(
+                    "Unexpected response: {}",
+                    variant_name(&msg)
+                )))
+            }
         }
     })
     .await;

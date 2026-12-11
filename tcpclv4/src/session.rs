@@ -12,14 +12,14 @@ use hardy_bpv7::eid::NodeId;
 use tokio::{
     spawn,
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
-    time::{Instant, timeout},
+    time::timeout,
 };
 use tokio_util::{
     bytes::{Bytes, BytesMut},
     sync::CancellationToken,
 };
 use trace_err::*;
-use tracing::{Instrument as _, Level, debug, error, field::display, trace, warn};
+use tracing::{Instrument as _, debug, error, field::display, trace, warn};
 #[cfg(feature = "instrument")]
 use tracing::{Span, instrument};
 
@@ -29,7 +29,6 @@ use crate::{
         SessionTermMessage, SessionTermReasonCode, TransferAckMessage, TransferRefuseMessage,
         TransferRefuseReasonCode, TransferSegmentMessage, TransferSegmentMessageFlags,
     },
-    connection::Origin,
     writer::{SendError, WriterHandle},
 };
 
@@ -283,9 +282,6 @@ where
     sink: Arc<dyn Sink>,
     peer_node: Option<NodeId>,
     peer_addr: Option<ClaAddress>,
-    // Only the side that dialled a session logs its loss at warn.
-    origin: Origin,
-    established_at: Instant,
     keepalive_interval: Option<Duration>,
     segment_mtu: usize,
     transfer_mru: usize,
@@ -314,7 +310,6 @@ where
         sink: Arc<dyn Sink>,
         peer_node: Option<NodeId>,
         peer_addr: Option<ClaAddress>,
-        origin: Origin,
         keepalive_interval: Option<Duration>,
         segment_mtu: usize,
         transfer_mru: usize,
@@ -332,8 +327,6 @@ where
                 sink,
                 peer_node,
                 peer_addr,
-                origin,
-                established_at: Instant::now(),
                 keepalive_interval,
                 segment_mtu,
                 transfer_mru,
@@ -356,6 +349,14 @@ where
         reason_code: MessageRejectionReasonCode,
         rejected_message: u8,
     ) -> Result<(), Error> {
+        metrics::counter!("tcpclv4.messages.rejected", "reason" => match reason_code {
+            MessageRejectionReasonCode::UnknownType => "unknown_type",
+            MessageRejectionReasonCode::Unsupported => "unsupported",
+            MessageRejectionReasonCode::Unexpected => "unexpected",
+            MessageRejectionReasonCode::Unassigned(_) => "unassigned",
+            MessageRejectionReasonCode::Private(_) => "private",
+        })
+        .increment(1);
         // `SendError` converts into the outcome, so `?` cannot skip the closed
         // case.
         self.writer
@@ -416,6 +417,7 @@ where
                 tcpcl.transfer_mru = self.transfer_mru,
                 "transfer refused, larger than the transfer MRU"
             );
+            metrics::counter!("tcpclv4.transfers.mru_refused").increment(1);
             self.writer
                 .send(Message::TransferRefuse(TransferRefuseMessage {
                     transfer_id: msg.transfer_id,
@@ -916,7 +918,7 @@ where
                 self.on_terminate(session_term_message).await;
             }
             Error::LocalShutdown(SessionTermReasonCode::IdleTimeout) => {
-                warn!(
+                debug!(
                     peer.addr = peer_addr,
                     peer.node = peer_node,
                     tcpcl.reason = ?SessionTermReasonCode::IdleTimeout,
@@ -954,34 +956,13 @@ where
                 );
                 self.shutdown(SessionTermReasonCode::Unknown).await;
             }
-            // The BPA logs the peer's removal, and the side that dialled logs
-            // the cause. A listener cannot tell a client that has finished
-            // from one that failed.
-            e @ (Error::WriterClosed | Error::Io(_) | Error::PeerHangup)
-                if self.origin == Origin::Dialled =>
-            {
-                if loss_level(self.established_at.elapsed()) == Level::WARN {
-                    warn!(
-                        peer.addr = peer_addr,
-                        peer.node = peer_node,
-                        error = &e as &dyn error::Error,
-                        "session lost"
-                    );
-                } else {
-                    debug!(
-                        peer.addr = peer_addr,
-                        peer.node = peer_node,
-                        error = &e as &dyn error::Error,
-                        "session lost"
-                    );
-                }
-            }
+            // The BPA logs the peer's removal at info.
             e @ (Error::WriterClosed | Error::Io(_) | Error::PeerHangup) => {
                 debug!(
                     peer.addr = peer_addr,
                     peer.node = peer_node,
                     error = &e as &dyn error::Error,
-                    "session ended without SESS_TERM"
+                    "session lost"
                 );
             }
             e @ (Error::PeerTimeout
@@ -1009,20 +990,6 @@ where
             error!(error = &e as &dyn error::Error, "ingest task failed");
         }
         writer.close().await;
-    }
-}
-
-/// The time a dialled session lasts before its loss is a change of state
-/// rather than one turn of a reconnect loop (L7).
-const RECONNECT_LOOP_WINDOW: Duration = Duration::from_secs(30);
-
-/// The level at which the loss of a dialled session that `lasted` this long
-/// is logged.
-fn loss_level(lasted: Duration) -> Level {
-    if lasted < RECONNECT_LOOP_WINDOW {
-        Level::DEBUG
-    } else {
-        Level::WARN
     }
 }
 
@@ -1130,7 +1097,6 @@ pub mod tests {
             MockSink::new(false, None),
             None,
             None,
-            Origin::Accepted,
             None,
             segment_mtu,
             transfer_mru,
@@ -1181,12 +1147,6 @@ pub mod tests {
     }
 
     // Stale expectations would desynchronise the acknowledgment matcher.
-    #[test]
-    fn a_dialled_session_lost_within_the_window_is_logged_at_debug() {
-        assert_eq!(loss_level(Duration::from_secs(29)), Level::DEBUG);
-        assert_eq!(loss_level(Duration::from_secs(30)), Level::WARN);
-    }
-
     #[tokio::test]
     async fn refuse_clears_all_expectations_for_refused_transfer() {
         let (writer_tx, _writer_rx) = mpsc::channel(16);

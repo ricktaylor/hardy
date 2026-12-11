@@ -29,7 +29,7 @@ pub enum Error {
     ReservedStatusReportReason,
 
     /// Error resulting from a failure to parse a field within the status report.
-    #[error("Failed to parse {field}")]
+    #[error("Failed to parse {field}: {source}")]
     InvalidField {
         field: &'static str,
         source: Box<Error>,

@@ -222,10 +222,13 @@ async fn run_routing_session(
                     node_ids,
                 }))
             }
-            _ => Err(tonic::Status::internal(format!(
-                "Unexpected response: {}",
-                variant_name(&msg)
-            ))),
+            _ => {
+                warn!(grpc.msg_type = %variant_name(&msg), "unexpected gRPC message, registration expected");
+                Err(tonic::Status::internal(format!(
+                    "Unexpected response: {}",
+                    variant_name(&msg)
+                )))
+            }
         }
     })
     .await;

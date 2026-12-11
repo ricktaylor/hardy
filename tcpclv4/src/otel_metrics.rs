@@ -59,4 +59,24 @@ pub fn init() {
         Unit::Count,
         "Connections reused from the idle pool"
     );
+    metrics::describe_counter!(
+        "tcpclv4.contact_headers.refused",
+        Unit::Count,
+        "Contact headers refused (by reason)"
+    );
+    metrics::describe_counter!(
+        "tcpclv4.session.refused",
+        Unit::Count,
+        "SESS_INIT messages refused (by reason)"
+    );
+    metrics::describe_counter!(
+        "tcpclv4.messages.rejected",
+        Unit::Count,
+        "Peer messages rejected with MSG_REJECT (by reason)"
+    );
+    metrics::describe_counter!(
+        "tcpclv4.transfers.mru_refused",
+        Unit::Count,
+        "Transfers refused for exceeding the transfer MRU"
+    );
 }

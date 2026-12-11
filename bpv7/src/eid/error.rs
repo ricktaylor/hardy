@@ -24,7 +24,7 @@ pub enum Error {
     #[error("Parse error: {0}")]
     ParseError(String),
 
-    #[error("Failed to parse {field}")]
+    #[error("Failed to parse {field}: {source}")]
     InvalidField {
         field: &'static str,
         source: Box<Error>,

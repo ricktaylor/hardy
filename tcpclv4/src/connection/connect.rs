@@ -116,6 +116,8 @@ impl Connector {
 
         if buffer[0..4] != *b"dtn!" {
             debug!("contact header refused, bad magic");
+            metrics::counter!("tcpclv4.contact_headers.refused", "reason" => "bad_magic")
+                .increment(1);
             return Err(Error::InvalidProtocol);
         }
 
@@ -126,6 +128,8 @@ impl Connector {
                 tcpcl.version = buffer[4],
                 "contact header refused, unsupported version"
             );
+            metrics::counter!("tcpclv4.contact_headers.refused", "reason" => "unsupported_version")
+                .increment(1);
 
             if buffer[4] == 3 {
                 trace!("TCPCLv3 SHUTDOWN sending");
@@ -168,6 +172,8 @@ impl Connector {
             .is_some_and(|tls| tls.is_required())
         {
             debug!("contact header refused, TLS required and not offered by peer");
+            metrics::counter!("tcpclv4.contact_headers.refused", "reason" => "tls_required")
+                .increment(1);
             terminate(
                 MessageCodec::new_framed(stream, self.context.segment_mru.get()),
                 SessionTermReasonCode::ContactFailure,
@@ -279,6 +285,8 @@ impl Connector {
                 Message::SessionInit(init) => break init,
                 msg => {
                     debug!(tcpcl.message = ?msg.message_type(), "message rejected, SESS_INIT expected");
+                    metrics::counter!("tcpclv4.messages.rejected", "reason" => "unexpected")
+                        .increment(1);
 
                     transport
                         .send(Message::Reject(MessageRejectMessage {
@@ -318,6 +326,8 @@ impl Connector {
                     tcpcl.extension = i.item_type,
                     "SESS_INIT refused, unsupported critical extension"
                 );
+                metrics::counter!("tcpclv4.session.refused", "reason" => "critical_extension")
+                    .increment(1);
                 terminate(
                     transport,
                     SessionTermReasonCode::ContactFailure,
@@ -348,7 +358,6 @@ impl Connector {
             self.context.sink.clone(),
             peer_node,
             peer_addr,
-            Origin::Dialled,
             keepalive_duration,
             negotiate_segment_mtu(segment_mtu, peer_init.segment_mru),
             // Clamped to the allocator's bound in u64, so the accumulation

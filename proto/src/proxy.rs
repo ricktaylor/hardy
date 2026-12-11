@@ -195,7 +195,7 @@ where
         let req = match msg.msg() {
             Ok(req) => req,
             Err(status) => {
-                debug!(grpc.code = %status.code(), grpc.message = ?peer_message(&status), error = Error::source(&status), "gRPC peer sent an error status as a request");
+                warn!(grpc.code = %status.code(), grpc.message = ?peer_message(&status), error = Error::source(&status), "gRPC peer sent an error status as a request");
                 return;
             }
         };

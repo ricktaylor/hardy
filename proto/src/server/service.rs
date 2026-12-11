@@ -108,10 +108,13 @@ impl hardy_bpa::services::Service for LowLevelService {
             .await?
         {
             service_to_bpa::Msg::Receive(_) => Ok(()),
-            msg => Err(hardy_bpa::services::Error::Internal(
-                tonic::Status::internal(format!("Unexpected response: {}", variant_name(&msg)))
-                    .into(),
-            )),
+            msg => {
+                warn!(grpc.msg_type = %variant_name(&msg), "unexpected gRPC response");
+                Err(hardy_bpa::services::Error::Internal(
+                    tonic::Status::internal(format!("Unexpected response: {}", variant_name(&msg)))
+                        .into(),
+                ))
+            }
         }
     }
 
@@ -149,7 +152,7 @@ impl hardy_bpa::services::Service for LowLevelService {
         {
             Ok(service_to_bpa::Msg::StatusNotify(_)) => {}
             Ok(msg) => {
-                debug!(
+                warn!(
                     bundle.id = %bundle_id,
                     grpc.msg_type = %variant_name(&msg),
                     "unexpected gRPC response to status notification"
@@ -285,10 +288,13 @@ async fn run_service_session(
                     endpoint_id,
                 }))
             }
-            _ => Err(tonic::Status::internal(format!(
-                "Unexpected response: {}",
-                variant_name(&msg)
-            ))),
+            _ => {
+                warn!(grpc.msg_type = %variant_name(&msg), "unexpected gRPC message, registration expected");
+                Err(tonic::Status::internal(format!(
+                    "Unexpected response: {}",
+                    variant_name(&msg)
+                )))
+            }
         }
     })
     .await;

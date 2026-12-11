@@ -202,10 +202,13 @@ impl hardy_bpa::cla::Cla for Cla {
                     Ok(hardy_bpa::cla::ForwardBundleResult::Accepted)
                 }
             },
-            msg => Err(hardy_bpa::cla::Error::Internal(
-                tonic::Status::internal(format!("Unexpected response: {}", variant_name(&msg)))
-                    .into(),
-            )),
+            msg => {
+                warn!(grpc.msg_type = %variant_name(&msg), "unexpected gRPC response");
+                Err(hardy_bpa::cla::Error::Internal(
+                    tonic::Status::internal(format!("Unexpected response: {}", variant_name(&msg)))
+                        .into(),
+                ))
+            }
         }
     }
 }
@@ -370,10 +373,13 @@ async fn run_cla_session(
                         .map(NonZeroU64::get),
                 }))
             }
-            _ => Err(tonic::Status::internal(format!(
-                "Unexpected response: {}",
-                variant_name(&msg)
-            ))),
+            _ => {
+                warn!(grpc.msg_type = %variant_name(&msg), "unexpected gRPC message, registration expected");
+                Err(tonic::Status::internal(format!(
+                    "Unexpected response: {}",
+                    variant_name(&msg)
+                )))
+            }
         }
     })
     .await;
