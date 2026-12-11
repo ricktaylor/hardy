@@ -364,6 +364,8 @@ The Rust error handling project group: an error that wraps another either return
 
 **Don't.** `#[error("cannot read the routes file: {0}")] Read(#[from] io::Error)`, which prints the `io::Error` twice in a report that walks `source()` without skipping a repeat, such as `anyhow`'s `{:#}`.
 
+**Exception.** Until Hardy's own `trace_expect` replaces that of `trace-err` (L12), an error that can reach `trace_expect` keeps its cause in its message, since `trace-err` prints the error with `Debug` and never walks `source()`.
+
 **Check.** From the repository root, `{ git diff --name-only --diff-filter=d "$(git merge-base origin/HEAD HEAD)" -- '*.rs'; git ls-files --others --exclude-standard -- '*.rs'; } | xargs -r rg -nUP '#\[error\("[^"]*\{(?:\d+|source)(?::[^}]*)?\}[^"]*"\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:struct\s+)?\w+\s*[({][^)}]*?(?:#\[(?:from|source)\]|\bsource\s*:)|#\[error\("[^"]*\{(\w+)(?::[^}]*)?\}[^"]*"\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:struct\s+)?\w+\s*\{[^}]*#\[(?:from|source)\]\s*(?:pub(?:\([^)]*\))?\s+)?\1\s*:'` prints nothing but a variant whose interpolated positional field is not its source.
 
 ### C29 SHOULD NOT call `.unwrap()` or `.expect()` on a fallible path in library code
