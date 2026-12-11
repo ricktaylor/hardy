@@ -36,15 +36,115 @@ use bytes::{Bytes, BytesMut};
 use hardy_bpv7::{
     Bundle as Bpv7Bundle, block, bpsec, bundle_age, checks, parse, status_report::ReasonCode,
 };
+use hardy_cbor::decode::parse_exact;
 use time::OffsetDateTime;
 use tracing::debug;
 
 use super::{ExtensionFields, expiry};
-use crate::{HashMap, HashSet, cla::Segment, stream::Receiver};
+use crate::{HashMap, HashSet, cla::Segment, keys::KeyProvider, stream::Receiver};
 
 // ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
+
+/// Verify that `data` matches the wire envelope of an already-parsed `bundle`
+/// (`0x9F ... 0xFF` outer array, exact `encoded_len`, and in-bounds block
+/// extents) without re-parsing CBOR headers or recomputing payload CRCs.
+pub(crate) fn verify_wire_envelope(
+    bundle: &Bpv7Bundle,
+    data: &[u8],
+) -> Result<(), hardy_bpv7::Error> {
+    let payload = bundle
+        .blocks
+        .get(&1)
+        .ok_or(hardy_bpv7::Error::MissingPayload)?;
+    let expected_len = payload
+        .extent
+        .end
+        .checked_add(1)
+        .ok_or(hardy_bpv7::Error::Altered)?;
+    let actual_len = data.len() as u64;
+    if actual_len < expected_len {
+        let shortfall = usize::try_from(expected_len - actual_len).unwrap_or(usize::MAX);
+        return Err(hardy_cbor::decode::Error::NeedMoreData(shortfall).into());
+    }
+    if actual_len > expected_len {
+        return Err(hardy_bpv7::Error::AdditionalData);
+    }
+    if data.first() != Some(&0x9F) || data.last() != Some(&0xFF) {
+        return Err(hardy_bpv7::Error::Altered);
+    }
+    for block in bundle.blocks.values() {
+        let valid = block.extent.start >= 1
+            && block.extent.start <= block.extent.end
+            && block.extent.end < expected_len
+            && block.data.start <= block.data.end
+            && block
+                .extent
+                .start
+                .checked_add(block.data.end)
+                .is_some_and(|end| end <= block.extent.end);
+        if !valid {
+            return Err(hardy_bpv7::Error::Altered);
+        }
+    }
+    Ok(())
+}
+
+/// Decode only the BCB `OperationSet` blocks from `bundle` and `data`, avoiding
+/// a full-bundle re-parse. Returns an empty map with zero CBOR decoding when
+/// the bundle contains no `BlockSecurity` blocks.
+pub(crate) fn decode_bcbs(
+    bundle: &Bpv7Bundle,
+    data: &[u8],
+) -> Result<HashMap<u64, bpsec::bcb::OperationSet>, hardy_bpv7::Error> {
+    if !bundle
+        .blocks
+        .values()
+        .any(|block| matches!(block.block_type, block::Type::BlockSecurity))
+    {
+        return Ok(HashMap::new());
+    }
+
+    let mut bcbs = HashMap::new();
+    for (number, block) in &bundle.blocks {
+        if matches!(block.block_type, block::Type::BlockSecurity) {
+            let payload = block.payload(data).ok_or(hardy_bpv7::Error::Altered)?;
+            bcbs.insert(*number, parse_exact(payload)?);
+        }
+    }
+    Ok(bcbs)
+}
+
+/// Extract block 1's plaintext payload from an already-parsed `bundle` and its
+/// complete wire buffer `data`, slicing zero-copy when unencrypted and only
+/// decoding BCB blocks + running `DecryptingReader` when block 1 is covered.
+pub(crate) fn extract_payload_data(
+    bundle: &Bpv7Bundle,
+    data: Bytes,
+    key_provider: &dyn KeyProvider,
+) -> Result<Bytes, hardy_bpv7::Error> {
+    verify_wire_envelope(bundle, &data)?;
+
+    let block1 = bundle
+        .blocks
+        .get(&1)
+        .ok_or(hardy_bpv7::Error::MissingPayload)?;
+    if block1.bcb.is_none() {
+        let slice = block1.payload(&data).ok_or(hardy_bpv7::Error::Altered)?;
+        return Ok(data.slice_ref(slice));
+    }
+
+    let bcbs = decode_bcbs(bundle, &data)?;
+    let key_source = key_provider.key_source(bundle, &data);
+    match bpsec::DecryptingReader::new(&bundle.blocks, &data, &bcbs, &*key_source)
+        .into_block_data(1)
+        .and_then(|p| p.ok_or(hardy_bpv7::Error::Altered))?
+    {
+        block::Payload::Borrowed(s) => Ok(data.slice_ref(s)),
+        block::Payload::Decrypted(d) => Ok(Bytes::from_owner(d)),
+    }
+}
 
 /// Extract the well-known extension-block fields from freshly-built `Builder`
 /// output — a structural `Bundle` plus its wire bytes — so any PreviousNode /
@@ -894,15 +994,19 @@ mod tests {
     use core::num::NonZeroU8;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
+    use hardy_bpv7::{
+        bpsec::key::{KeySet, KeySource},
+        builder::Builder,
+        creation_timestamp::CreationTimestamp,
+    };
     #[cfg(feature = "rfc9173")]
     use hardy_bpv7::{
         bpsec::{
             encryptor::{Context, Encryptor},
-            key::{EncAlgorithm, Key, KeySet, KeySource, Operation, Type},
+            key::{EncAlgorithm, Key, Operation, Type},
         },
         hop_info::HopInfo,
     };
-    use hardy_bpv7::{builder::Builder, creation_timestamp::CreationTimestamp};
     use hex_literal::hex;
     #[cfg(feature = "rfc9173")]
     use rand::{TryRng, rngs::SysRng};
@@ -1815,5 +1919,128 @@ mod tests {
         assert_eq!(size, declared, "the declared wire size is reported");
         assert!(size > u64::from(u32::MAX));
         assert_eq!(max, 1 << 20);
+    }
+
+    #[test]
+    fn verify_wire_envelope_checks_framing_and_bounds() {
+        let (bundle, data) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+            .with_payload(b"envelope-check".as_slice().into())
+            .build(CreationTimestamp::now())
+            .unwrap();
+
+        assert!(verify_wire_envelope(&bundle, &data).is_ok());
+
+        // Truncated by 1 byte -> NeedMoreData(1).
+        assert!(matches!(
+            verify_wire_envelope(&bundle, &data[..data.len() - 1]),
+            Err(hardy_bpv7::Error::InvalidCBOR(
+                hardy_cbor::decode::Error::NeedMoreData(1)
+            ))
+        ));
+
+        // Trailing byte -> AdditionalData.
+        let mut extra = data.to_vec();
+        extra.push(0x00);
+        assert!(matches!(
+            verify_wire_envelope(&bundle, &extra),
+            Err(hardy_bpv7::Error::AdditionalData)
+        ));
+
+        // Corrupt outer array break -> Altered.
+        let mut bad_tail = data.to_vec();
+        *bad_tail.last_mut().unwrap() = 0x00;
+        assert!(matches!(
+            verify_wire_envelope(&bundle, &bad_tail),
+            Err(hardy_bpv7::Error::Altered)
+        ));
+
+        // Out-of-bounds block extent -> Altered.
+        let mut bad_bundle = bundle.clone();
+        bad_bundle.blocks.get_mut(&0).unwrap().extent.end = data.len() as u64;
+        assert!(matches!(
+            verify_wire_envelope(&bad_bundle, &data),
+            Err(hardy_bpv7::Error::Altered)
+        ));
+    }
+
+    #[test]
+    fn extract_payload_data_skips_keys_for_plaintext() {
+        struct CountingProvider(AtomicUsize);
+        impl KeyProvider for CountingProvider {
+            fn key_source(&self, _bundle: &Bpv7Bundle, _data: &[u8]) -> Box<dyn KeySource> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Box::new(KeySet::EMPTY)
+            }
+        }
+
+        let (bundle, data) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+            .with_payload(b"plaintext-fast-path".as_slice().into())
+            .build(CreationTimestamp::now())
+            .unwrap();
+
+        let provider = CountingProvider(AtomicUsize::new(0));
+        let bcbs = decode_bcbs(&bundle, &data).unwrap();
+        assert!(bcbs.is_empty());
+
+        let payload = extract_payload_data(&bundle, Bytes::from(data), &provider).unwrap();
+        assert_eq!(payload.as_ref(), b"plaintext-fast-path");
+        assert_eq!(
+            provider.0.load(Ordering::Relaxed),
+            0,
+            "unencrypted payloads must not consult KeyProvider"
+        );
+    }
+
+    #[cfg(feature = "rfc9173")]
+    #[test]
+    fn extract_payload_data_decrypts_bcb_covered_payload() {
+        struct CountingFixedProvider(AtomicUsize, Key);
+        impl KeyProvider for CountingFixedProvider {
+            fn key_source(&self, _bundle: &Bpv7Bundle, _data: &[u8]) -> Box<dyn KeySource> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Box::new(KeySet::new(vec![self.1.clone()]))
+            }
+        }
+
+        // Immaterial key value generated per the no-literal-keys rule.
+        let mut raw_key = vec![0u8; 32];
+        SysRng.try_fill_bytes(&mut raw_key).unwrap();
+        let key = Key {
+            key_type: Type::octet_sequence(raw_key),
+            key_algorithm: None,
+            enc_algorithm: Some(EncAlgorithm::A256GCM),
+            operations: Some(
+                [Operation::Encrypt, Operation::Decrypt]
+                    .into_iter()
+                    .collect(),
+            ),
+            id: None,
+            key_use: None,
+        };
+
+        let (built, data) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+            .with_payload(b"encrypted-payload".as_slice().into())
+            .build(CreationTimestamp::now())
+            .unwrap();
+        let encrypted = Encryptor::new(&built, &data)
+            .encrypt_block(
+                1,
+                Context::AES_GCM(Default::default()),
+                "ipn:1.2".parse().unwrap(),
+                &key,
+            )
+            .map_err(|(_, e)| e)
+            .unwrap()
+            .rebuild()
+            .unwrap();
+        let parsed = parse::parse(Bytes::from(encrypted)).unwrap();
+
+        let bcbs = decode_bcbs(&parsed.bundle, &parsed.data).unwrap();
+        assert_eq!(bcbs.len(), 1);
+
+        let provider = CountingFixedProvider(AtomicUsize::new(0), key);
+        let payload = extract_payload_data(&parsed.bundle, parsed.data.clone(), &provider).unwrap();
+        assert_eq!(payload.as_ref(), b"encrypted-payload");
+        assert_eq!(provider.0.load(Ordering::Relaxed), 1);
     }
 }

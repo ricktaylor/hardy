@@ -1,5 +1,7 @@
-use super::*;
 use hardy_bpv7::status_report::AdministrativeRecord;
+
+use super::*;
+use crate::bundle::parse::extract_payload_data;
 
 impl Dispatcher {
     #[cfg_attr(feature = "instrument", instrument(skip_all,fields(bundle.id = %bundle.id())))]
@@ -21,38 +23,10 @@ impl Dispatcher {
             return;
         };
 
-        // KeyProvider needs a &Bundle; do the structural
-        // re-parse + key lookup + block_data inline. Scope it as a match
-        // expression so the parse OperationSets (which contain
-        // `Rc<…>` and are therefore `!Send`) are dropped at the arm
-        // boundary, before any `.await` in this async fn. Consume `data`
-        // into the parse and work from the authoritative buffer it
-        // returns (the streaming path concatenates pushes), converting
-        // the payload to an owned `Bytes` before the arm ends.
-        let payload_result = match hardy_bpv7::parse::parse(data) {
-            Ok(hardy_bpv7::parse::Parsed {
-                data: buf,
-                bundle: raw,
-                bcbs: bcb_ops,
-                ..
-            }) => {
-                let key_source = self.key_source(&raw, &buf);
-                match hardy_bpv7::bpsec::DecryptingReader::new(
-                    &raw.blocks,
-                    &buf,
-                    &bcb_ops,
-                    &*key_source,
-                )
-                .into_block_data(1)
-                .and_then(|p| p.ok_or(hardy_bpv7::Error::Altered))
-                {
-                    Ok(hardy_bpv7::block::Payload::Borrowed(s)) => Ok(buf.slice_ref(s)),
-                    Ok(hardy_bpv7::block::Payload::Decrypted(d)) => Ok(Bytes::from_owner(d)),
-                    Err(e) => Err(e),
-                }
-            }
-            Err(e) => Err(e),
-        };
+        // Extract (and if BCB-covered, decrypt) block 1's payload without
+        // re-parsing the full bundle. `extract_payload_data` drops any `!Send`
+        // BCB decode products before returning `Bytes`.
+        let payload_result = extract_payload_data(&bundle.bpv7, data, &*self.key_provider);
 
         let data = match payload_result {
             Err(hardy_bpv7::Error::InvalidBPSec(hardy_bpv7::bpsec::Error::NoKey)) => {
