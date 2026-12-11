@@ -85,17 +85,9 @@ impl Tcpclv4 {
         Tcpclv4Builder::new()
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        contact_timeout: ContactTimeout,
-        keepalive_interval: KeepaliveInterval,
+        builder: Tcpclv4Builder,
         listeners: Vec<TcpListener>,
-        connection_rate_limit: NonZeroU32,
-        segment_mru: NonZeroU64,
-        transfer_mru: NonZeroU64,
-        max_idle_connections: usize,
-        max_outstanding_transfers: NonZeroUsize,
-        max_accepted_connections: NonZeroUsize,
         tls: Option<Arc<Tls>>,
     ) -> Self {
         let listen_addresses = listeners
@@ -107,25 +99,28 @@ impl Tcpclv4 {
             })
             .collect();
         Self {
-            contact_timeout,
-            keepalive_interval,
+            contact_timeout: builder.contact_timeout,
+            keepalive_interval: builder.keepalive_interval,
             listeners: Mutex::new(listeners),
-            connection_rate_limit,
-            segment_mru,
-            transfer_mru,
-            max_idle_connections,
-            max_outstanding_transfers,
-            max_accepted_connections,
+            connection_rate_limit: builder.connection_rate_limit,
+            segment_mru: builder.segment_mru,
+            transfer_mru: builder.transfer_mru,
+            max_idle_connections: builder.max_idle_connections,
+            max_outstanding_transfers: builder.max_outstanding_transfers,
+            max_accepted_connections: builder.max_accepted_connections,
             // `Semaphore::new` panics above `MAX_PERMITS`, and a limit that
             // high never binds.
             connection_permits: Arc::new(Semaphore::new(
-                max_accepted_connections.get().min(Semaphore::MAX_PERMITS),
+                builder
+                    .max_accepted_connections
+                    .get()
+                    .min(Semaphore::MAX_PERMITS),
             )),
             listen_addresses,
             tls,
             registry: Arc::new(ConnectionRegistry::new(
-                max_idle_connections,
-                max_outstanding_transfers,
+                builder.max_idle_connections,
+                builder.max_outstanding_transfers,
             )),
             session_cancel_token: CancellationToken::new(),
             inner: Once::new(),
