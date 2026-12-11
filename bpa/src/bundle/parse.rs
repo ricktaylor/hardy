@@ -328,7 +328,7 @@ impl HeaderVerify {
     /// checkpoints agree), or a Hop Count block has reached its limit. Computed
     /// straight off the parsed primary + extracted extension fields, so the
     /// streaming gate can run it before the payload is drained.
-    pub fn gate_reason(&self, received_at: OffsetDateTime) -> Option<ReasonCode> {
+    pub fn admission_reason(&self, received_at: OffsetDateTime) -> Option<ReasonCode> {
         if expiry(&self.bundle.primary, self.extensions.age, received_at)
             <= OffsetDateTime::now_utc()
         {

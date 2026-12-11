@@ -33,7 +33,7 @@ The following requirements are also verified by existing tests in this crate tha
 
 | LLR ID | Description | Verified By |
 | ----- | ----- | ----- |
-| [**1.2.1**](../../docs/requirements.md#bundle-pipeline-12) | Rejected bundles are never stored. | `early_route_drop_never_awaits_the_payload`, `duplicate_arrival_never_awaits_the_payload`, `gate_reports_hop_exhaustion_but_not_expiry` |
+| [**1.2.1**](../../docs/requirements.md#bundle-pipeline-12) | Rejected bundles are never stored. | `early_route_drop_never_awaits_the_payload`, `duplicate_arrival_never_awaits_the_payload`, `admission_reports_hop_exhaustion_but_not_expiry` |
 | [**1.2.2**](../../docs/requirements.md#bundle-pipeline-12) | Truncated or oversized bundles refused without a report. | `cla_streamed_ingress_truncation_is_refused`, `an_abandoned_short_transfer_is_refused_and_unreported`, `ingress_size_cap_refuses_oversized_bundle` |
 | [**1.2.3**](../../docs/requirements.md#bundle-pipeline-12) | Combined reception and deletion report on rejection. | `header_failure_reports_reception_then_deletion`, `drain_failure_reports_reception_then_deletion`, `step4_block_flag_alone_forces_reception_report` |
 | [**1.2.5**](../../docs/requirements.md#bundle-pipeline-12) | Expiry in storage deletes with a report. | `src/dispatcher/forward.rs::expired_queued_bundle_is_never_offered`; `tests/on_deliver.rs::deferred_delivery_expires_honestly`, `expiry_mid_delivery_resolves_once` |

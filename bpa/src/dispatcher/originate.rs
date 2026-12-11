@@ -299,11 +299,11 @@ impl Dispatcher {
         // Builder cannot make a hop-exhausted bundle, checks lifetime alone.
         // Nothing is stored yet — a rejection is purely an error to the
         // caller.
-        if let Some(reason) = hv.gate_reason(metadata.received_at()) {
+        if let Some(reason) = hv.admission_reason(metadata.received_at()) {
             count_originated_dropped(&reason);
             return Err(Error::Dropped(Some(reason)));
         }
-        if let Some(reason) = self.rfc9171_gate_reason(&hv) {
+        if let Some(reason) = self.rfc9171_admission_reason(&hv) {
             count_originated_dropped(&reason);
             return Err(Error::Dropped(Some(reason)));
         }
@@ -482,7 +482,7 @@ impl Dispatcher {
 
     // The gate decisions for an originated record: the Originate chain on
     // the resident prefix (the headers and any held peek), then the route
-    // lookup — the decision of record, mirroring `decide_at_gate` at CLA
+    // lookup — the decision of record, mirroring `decide_admission` at CLA
     // ingress. Runs before the payload spools; an `Err` returns with nothing
     // spooled or persisted, so a rejected bundle never awaits its payload
     // past the peek.

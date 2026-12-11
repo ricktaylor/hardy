@@ -46,7 +46,7 @@ The evidence base for the taxonomy. Every processing point in the in→out pipel
 | Structural header parse, canonical enforcement (`parse_headers`) | read (reject) | no — spec |
 | Keyed header verify: BIB verify, BCB decrypt for extraction, NoKey liveness | read (reject) | keys already via KeyProvider/KeySource |
 | Extension fields → metadata wire cache | write (meta) | no |
-| Pre-drain gate: lifetime / hop exhaustion (`gate_reason`) + the config-gated RFC 9171 checks (`rfc9171_gate_reason`) | read (reject) | no — spec/config |
+| Pre-drain gate: lifetime / hop exhaustion (`admission_reason`) + the config-gated RFC 9171 checks (`rfc9171_admission_reason`) | read (reject) | no — spec/config |
 | Early duplicate probe (`seen_recently` — a recently committed id settles before any filter or route work; reception is still reported) | read (reject) | no |
 | **★ Ingress hook** — registered Verifiers ∥, then Classifiers | read + annotate (delta) | **yes — the hook** (headers + metadata, no payload) |
 | Route lookup at the gate — the decision of record (an explicit Drop route rejects before the drain) | read (reject) | already — RoutingAgent |
@@ -60,7 +60,7 @@ The evidence base for the taxonomy. Every processing point in the in→out pipel
 | Processing point | R/W | Pluggable? |
 |---|---|---|
 | Streamed build via `Builder::build_stream` (the payload CRC computed as the payload flows), or the raw door's header pass (`parse_headers` — the same parser and keyed header verify as CLA ingress; a security boundary) | write (create) / read (reject) | already — Service trait |
-| Raw-door admission: source check, fragment rejection, lifetime / hop exhaustion (`gate_reason`) + the config-gated RFC 9171 checks (`rfc9171_gate_reason`), early duplicate probe | read (reject) | no — spec/config |
+| Raw-door admission: source check, fragment rejection, lifetime / hop exhaustion (`admission_reason`) + the config-gated RFC 9171 checks (`rfc9171_admission_reason`), early duplicate probe | read (reject) | no — spec/config |
 | **★ Originate hook** — registered Verifiers ∥, then Classifiers | read + annotate (delta) | **yes — the hook** (pre-spool, pre-store, on the resident prefix with the declared peek held, at the raw and ADU doors alike; a Drop returns its reason to the originating service) |
 | Route lookup at the door — the decision of record (an explicit Drop route rejects to the caller) | read (reject) | already — RoutingAgent |
 | Spool (`Store::save_stream`; the raw door's `ValidatingReceiver` settles the stream verdict) | write (accumulate), read (reject) | no |
