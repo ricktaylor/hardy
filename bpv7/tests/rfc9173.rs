@@ -5,17 +5,15 @@ use hardy_bpv7::{
     bpsec::{self, bcb, bib, edit::BPSecEditor, encryptor, key, rfc9173::ScopeFlags, signer},
     builder::Builder,
     checks,
-    crc::{CrcType, Digest},
+    crc::CrcType,
     creation_timestamp::CreationTimestamp,
     editor::{Chunk, Editor},
     parse,
 };
-// The CBOR byte-string wrapper is aliased beside `bytes::Bytes`.
-use hardy_cbor::encode::{Bytes as CborBytes, emit_array};
 use std::collections::HashMap;
 
 mod common;
-use self::common::rand_k;
+use self::common::{rand_k, with_block_crc};
 // Helper function to count blocks of a specific type
 fn count_blocks_of_type(bundle: &Bundle, block_type: Type) -> usize {
     bundle
@@ -1392,41 +1390,17 @@ fn test_sign_removes_crc_from_target_block() {
     );
 }
 
-// `bundle` with its payload block re-encoded under a CRC-32C, as an
-// implementation that keeps a target's CRC emits it (RFC 9171 §4.3.1).
-fn with_payload_crc(bundle: &[u8]) -> Vec<u8> {
-    let raw = raw_of(bundle);
-    let payload = &raw.blocks[&1];
-    let mut block = emit_array(Some(6), |a| {
-        a.emit(&1u64);
-        a.emit(&1u64);
-        a.emit(&payload.flags);
-        a.emit(&2u64);
-        a.emit(&CborBytes(payload.payload(bundle).expect("resident")));
-        a.emit(&CborBytes(&[0; 4]));
-    });
-    let mut digest = Digest::new(CrcType::CRC32_CASTAGNOLI).unwrap();
-    digest.push(&block);
-    let crc = digest.finalize();
-    let crc_at = block.len() - crc.len();
-    block[crc_at..].copy_from_slice(&crc);
-    let start = usize::try_from(payload.extent.start).unwrap();
-    let end = usize::try_from(payload.extent.end).unwrap();
-    [&bundle[..start], block.as_slice(), &bundle[end..]].concat()
-}
-
-// A target's CRC is in neither the IPPT (RFC 9173 §3.7) nor the AAD (§4.7),
-// so a target that carries one verifies and decrypts as one that does not.
+// A target's CRC field is not in the IPPT (RFC 9173 §3.7), so a signed
+// payload re-encoded under a CRC-32C, as an implementation that keeps a
+// target's CRC emits it, verifies as one without.
 #[test]
-fn a_target_that_carries_a_crc_verifies_and_decrypts() {
-    const PAYLOAD: &[u8] = b"a target with a CRC";
-    let (_, bundle_bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
-        .with_payload(PAYLOAD.into())
+fn a_signed_target_that_carries_a_crc_verifies() {
+    let (_, bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+        .with_payload(b"a target with a CRC".as_slice().into())
         .build(CreationTimestamp::now())
         .unwrap();
-
     let sign_key = hs256_key();
-    let signed = signer::Signer::new(&raw_of(&bundle_bytes), &bundle_bytes)
+    let (signed, signed_bytes) = signer::Signer::new(&raw_of(&bytes), &bytes)
         .sign_block(
             1,
             signer::Context::HMAC_SHA2(ScopeFlags::default()),
@@ -1435,47 +1409,50 @@ fn a_target_that_carries_a_crc_verifies_and_decrypts() {
         )
         .map_err(|(_, e)| e)
         .expect("the payload signs")
-        .rebuild()
+        .rebuild_bundle()
         .expect("the signed bundle rebuilds");
     let keys = key::KeySet::new(vec![sign_key]);
     let (data, bundle, bcb_ops, bib_ops) =
-        validate_with_keys(&with_payload_crc(&signed), &keys).expect("the bundle verifies");
+        validate_with_keys(&with_block_crc(&signed, &signed_bytes, 1), &keys)
+            .expect("the bundle verifies");
     assert_eq!(bundle.blocks[&1].crc_type, CrcType::CRC32_CASTAGNOLI);
     assert!(
-        verify_block(1, &bundle.blocks, &data, &bcb_ops, &bib_ops, &keys).unwrap(),
-        "the payload's BIB verifies"
+        verify_block(1, &bundle.blocks, &data, &bcb_ops, &bib_ops, &keys)
+            .expect("the payload's BIB verifies"),
+        "the payload is BIB-covered"
     );
+}
 
-    let enc_key: key::Key = serde_json::from_value(serde_json::json!({
-        "kty": "oct",
-        "alg": "A128KW",
-        "enc": "A128GCM",
-        "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
-        "k": rand_k(16)
-    }))
-    .unwrap();
-    let flags = ScopeFlags {
-        include_security_header: false,
-        ..ScopeFlags::default()
-    };
-    let encrypted = encryptor::Encryptor::new(&raw_of(&bundle_bytes), &bundle_bytes)
+// A target's CRC field is in neither the ciphertext nor the AAD (RFC 9173
+// §4.7.1, §4.7.2), so an encrypted payload re-encoded under a CRC-32C, as an
+// implementation that keeps a target's CRC emits it, decrypts as one without.
+#[test]
+fn an_encrypted_target_that_carries_a_crc_decrypts() {
+    const PAYLOAD: &[u8] = b"a target with a CRC";
+    let (_, bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+        .with_payload(PAYLOAD.into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+    let enc_key = a128kw_key();
+    let (encrypted, encrypted_bytes) = encryptor::Encryptor::new(&raw_of(&bytes), &bytes)
         .encrypt_block(
             1,
-            encryptor::Context::AES_GCM(flags),
+            encryptor::Context::AES_GCM(ScopeFlags::default()),
             "ipn:2.1".parse().unwrap(),
             &enc_key,
         )
         .map_err(|(_, e)| e)
         .expect("the payload encrypts")
-        .rebuild()
+        .rebuild_bundle()
         .expect("the encrypted bundle rebuilds");
     let keys = key::KeySet::new(vec![enc_key]);
     let (data, bundle, bcb_ops, _) =
-        validate_with_keys(&with_payload_crc(&encrypted), &keys).expect("the bundle decrypts");
+        validate_with_keys(&with_block_crc(&encrypted, &encrypted_bytes, 1), &keys)
+            .expect("the bundle validates");
     assert_eq!(bundle.blocks[&1].crc_type, CrcType::CRC32_CASTAGNOLI);
     assert_eq!(
         block_data(1, &bundle.blocks, &data, &bcb_ops, &keys)
-            .unwrap()
+            .expect("the payload decrypts")
             .as_ref(),
         PAYLOAD
     );
@@ -1741,6 +1718,17 @@ fn hs256_key() -> key::Key {
         "alg": "HS256",
         "key_ops": ["sign", "verify"],
         "k": rand_k(32)
+    }))
+    .unwrap()
+}
+
+fn a128kw_key() -> key::Key {
+    serde_json::from_value(serde_json::json!({
+        "kty": "oct",
+        "alg": "A128KW",
+        "enc": "A128GCM",
+        "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
+        "k": rand_k(16)
     }))
     .unwrap()
 }

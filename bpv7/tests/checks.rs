@@ -347,6 +347,9 @@ fn classify_reports_the_facts_with_the_delete_verdict() {
 // BIB-HMAC-SHA2) and serde (for JWK deserialisation).
 #[cfg(all(feature = "rfc9173", feature = "serde"))]
 mod cascade_reencryption_tests {
+    use hardy_bpv7::crc::CrcType;
+
+    use super::common::with_block_crc;
     use super::*;
 
     // Fresh per call: a test binds the key once and passes it to every
@@ -559,6 +562,40 @@ mod cascade_reencryption_tests {
         // so success here is the payload BIB authenticating after the cascade.
         let _ = parse_full_for_test(&new_data, &keys)
             .unwrap_or_else(|error| panic!("Re-parse after cascade failed: {error}"));
+    }
+
+    // An encrypted BIB that carries a CRC, as an implementation that keeps a
+    // target's CRC emits it, is re-encrypted by the cascade with its CRC
+    // kept: the CRC field is in neither the ciphertext nor the AAD (RFC 9173
+    // §4.7.1, §4.7.2).
+    #[test]
+    fn cascade_reencrypts_a_bib_that_carries_a_crc() {
+        let sign_k = sign_key();
+        let enc_k = enc_key();
+        let keys = bpsec::key::KeySet::new(vec![sign_k.clone(), enc_k.clone()]);
+        let signed = sign(&build_with_unknown_block(), &[1, 2], &sign_k);
+        let (encrypted_bytes, encrypted, _, _) =
+            raw_parse_tuple(Bytes::copy_from_slice(&encrypt(&signed, 1, &enc_k))).expect("parse");
+        let bib = find_bib(&encrypted).expect("BIB present");
+        let bytes = with_block_crc(&encrypted, &encrypted_bytes, bib);
+
+        let (new_bundle, chunks) = match parse_full_for_test(&bytes, &keys) {
+            Ok((bundle, Some(chunks))) => (bundle, chunks),
+            Ok((_, None)) => panic!("the unknown block triggers the cascade"),
+            Err(error) => panic!("the cascade fails: {error}"),
+        };
+        assert!(
+            !new_bundle.blocks.contains_key(&2),
+            "the unknown block is dropped"
+        );
+        let new_bib = find_bib(&new_bundle).expect("the BIB survives over the payload");
+        assert_eq!(
+            new_bundle.blocks[&new_bib].crc_type,
+            CrcType::CRC32_CASTAGNOLI
+        );
+        let new_bytes = editor::Chunk::flatten(chunks, &bytes);
+        parse_full_for_test(&new_bytes, &keys)
+            .unwrap_or_else(|error| panic!("the re-encrypted BIB decrypts and verifies: {error}"));
     }
 
     // When the dropped target leaves the BIB empty, the cascade drops the BIB
@@ -1007,8 +1044,13 @@ mod cascade_reencryption_tests {
 // payload as it streams.
 #[cfg(all(feature = "rfc9173", feature = "serde"))]
 mod deferred_payload_bib_tests {
+    use hardy_bpv7::{
+        crc::CrcType,
+        parse::{BundleParser, ParserProgress},
+    };
+
+    use super::common::with_block_crc;
     use super::*;
-    use hardy_bpv7::parse::{BundleParser, ParserProgress};
 
     fn sign_key() -> bpsec::key::Key {
         serde_json::from_value(serde_json::json!({
@@ -1024,7 +1066,7 @@ mod deferred_payload_bib_tests {
     // A bundle whose payload (block 1) is signed under a BIB and is far larger
     // than any sane parser chunk, so the streaming parser must report `Partial`
     // before the payload body is resident.
-    fn signed_large_payload(key: &bpsec::key::Key) -> Box<[u8]> {
+    fn signed_large_payload(key: &bpsec::key::Key) -> (Bundle, Box<[u8]>) {
         let (_, base) =
             builder::Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
                 .with_payload(vec![0xAB_u8; 50_000].as_slice().into())
@@ -1040,7 +1082,7 @@ mod deferred_payload_bib_tests {
             )
             .map_err(|(_, e)| e)
             .unwrap()
-            .rebuild()
+            .rebuild_bundle()
             .unwrap()
     }
 
@@ -1048,7 +1090,7 @@ mod deferred_payload_bib_tests {
     // from the same binding.
     fn signed_payload_and_keys() -> (Box<[u8]>, bpsec::key::KeySet) {
         let key = sign_key();
-        let full = signed_large_payload(&key);
+        let (_, full) = signed_large_payload(&key);
         (full, bpsec::key::KeySet::new(vec![key]))
     }
 
@@ -1183,6 +1225,34 @@ mod deferred_payload_bib_tests {
             verifier.update(chunk);
         }
         verifier.finish().expect("streamed payload BIB verifies");
+    }
+
+    // A streamed payload that carries a CRC, as an implementation that keeps
+    // a target's CRC emits it, verifies as one without: its CRC field is not
+    // in the IPPT (RFC 9173 §3.7).
+    #[test]
+    fn payload_bib_with_a_crc_verifies_incrementally() {
+        let key = sign_key();
+        let (signed, signed_bytes) = signed_large_payload(&key);
+        let keys = bpsec::key::KeySet::new(vec![key]);
+        let full = with_block_crc(&signed, &signed_bytes, 1);
+        let (consumed, raw, facts) = deferred_setup(&full, &keys);
+        assert_eq!(raw.blocks[&1].crc_type, CrcType::CRC32_CASTAGNOLI);
+
+        let (_, mut verifier) =
+            checks::begin_payload_verification(&consumed, &keys, &raw.blocks, &facts.deferred_bibs)
+                .expect("the payload's verifier begins")
+                .pop()
+                .expect("the payload's BIB is deferred");
+        let data_range = raw.blocks[&1].payload_range();
+        let start = usize::try_from(data_range.start).unwrap();
+        let end = usize::try_from(data_range.end).unwrap();
+        for chunk in full[start..end].chunks(7) {
+            verifier.update(chunk);
+        }
+        verifier
+            .finish()
+            .expect("the streamed payload's BIB verifies");
     }
 
     // A tampered streamed byte fails at finish() with IntegrityCheckFailed —

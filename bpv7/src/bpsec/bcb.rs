@@ -93,7 +93,10 @@ impl Operation {
     }
 
     /// Decrypts the target block using the provided key source.
-    #[allow(unused_variables)]
+    ///
+    /// A target's CRC field, if present, is in neither the ciphertext nor
+    /// the AAD (RFC 9173 §4.7.1, §4.7.2).
+    #[cfg_attr(not(feature = "rfc9173"), allow(unused_variables))]
     pub fn decrypt<K>(
         &self,
         key_source: &K,
@@ -121,7 +124,15 @@ impl Operation {
     /// caller-chosen context parameters) and on one parsed from a wire
     /// BCB — the method only inspects this operation's parameters and
     /// the bytes in `args.blocks`.
-    #[allow(unused_variables)]
+    ///
+    /// A target's CRC field, if present, is in neither the ciphertext nor
+    /// the AAD (RFC 9173 §4.7.1, §4.7.2). This does not remove it, as RFC
+    /// 9173 §4.8.1 has a security source do before encrypting: the
+    /// [`Encryptor`](crate::bpsec::encryptor::Encryptor) removes it first,
+    /// and [`remove_blocks`](crate::bpsec::edit::BPSecEditor::remove_blocks),
+    /// which re-encrypts a BIB with this after removing one of its targets,
+    /// keeps it (the BPSec PICS, note 12).
+    #[cfg_attr(not(feature = "rfc9173"), allow(unused_variables))]
     pub fn encrypt<K>(
         &self,
         key_source: &K,
