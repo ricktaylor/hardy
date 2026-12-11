@@ -6,7 +6,7 @@ PostgreSQL-based storage implementing **`MetadataStorage` only**.
 
 - **Async-native operation.** All I/O is non-blocking. No blocking database calls on async paths, no thread offloading required.
 
-- **Correct concurrency.** Leverage PostgreSQL's MVCC instead of application-level write serialization. Multiple BPA instances can share the same database safely.
+- **Correct concurrency.** Leverage PostgreSQL's MVCC instead of application-level write serialization. A database holds one node's store: the schema has no node column, and two nodes using one database at once is not safe today.
 
 - **Metadata-only footprint.** No bundle payload data: the one `BYTEA` column holds the serialised metadata record. The `metadata` table is compact and cache-friendly; all poll queries are single-table scans over typed columns and partial indexes.
 
