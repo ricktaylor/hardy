@@ -257,6 +257,14 @@ impl ClaRegistry {
         }
     }
 
+    pub fn prepare_forward(
+        &self,
+        peer_id: u32,
+        next_hop: Eid,
+    ) -> Option<(storage::channel::Sender, bundle::BundleStatus)> {
+        self.peers.prepare_forward(peer_id, next_hop)
+    }
+
     // Err(bundle) deliberately hands ownership back to the caller; boxing
     // the bundle to shrink the Err variant would tax every call site.
     #[allow(clippy::result_large_err)]
@@ -267,6 +275,11 @@ impl ClaRegistry {
         bundle: bundle::Bundle,
     ) -> core::result::Result<(), bundle::Bundle> {
         self.peers.forward(peer_id, next_hop, bundle).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_peer_channels_idle(&self) {
+        self.peers.wait_channels_idle().await;
     }
 
     pub async fn shutdown(&self) {

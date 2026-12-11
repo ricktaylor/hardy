@@ -21,7 +21,7 @@ use crate::{
     },
     cla::{Acceptance, ClaAddress, Segment},
     filter::ChainOutcome,
-    otel_metrics::{reason_label, status_label},
+    otel_metrics::reason_label,
     routing::{Decision, DispatchAction},
     stream::{ConcatError, Receiver},
 };
@@ -390,10 +390,11 @@ impl Dispatcher {
         self.report_bundle_reception(&bundle.bpv7, bundle.metadata.received_at(), report, None)
             .await;
 
-        // `insert_metadata` is the authoritative atomic dup check: the gate's
-        // advisory `seen_recently` probe only sees committed records, so duplicate
-        // copies racing in concurrently both spool and settle here — the
-        // loser is dropped and never dispatched.
+        // `admit_and_dispatch` inserts once with the resolved queue/park status
+        // and runs the authoritative atomic duplicate check: the gate's
+        // advisory `seen_recently` probe only sees committed records, so
+        // duplicate copies racing in concurrently both spool and settle here —
+        // the loser is dropped and never dispatched.
         //
         // A duplicate *invalid* bundle (rejected before reaching here) isn't
         // deduplicated — a replay re-parses and may re-report. Accepted, not fixed:
@@ -403,7 +404,7 @@ impl Dispatcher {
         // resend then means "report lost, please re-report"), so that design must
         // own the semantics. Ledgered in bpa/docs/TODO.md ("Tombstone-on-reject
         // suppression").
-        if !self.store.insert_metadata(&bundle).await {
+        if self.admit_and_dispatch(bundle, decision).await.is_err() {
             // Bundle with matching id already exists in the metadata store.
             metrics::counter!("bpa.bundle.received.duplicate").increment(1);
             // The spool saved this copy's data; the duplicate loses it.
@@ -411,19 +412,6 @@ impl Dispatcher {
             return Received::Disposed;
         }
 
-        // Account the admitted bundle in the status gauge.
-        metrics::gauge!("bpa.bundle.status", "state" => status_label(&bundle.status))
-            .increment(1.0);
-
-        // Execute the gate's routing decision of record, made again if the
-        // table changed during the drain. Fresh arrivals do not transit the
-        // dispatch queue (`DispatchPending` belongs to the re-dispatch paths:
-        // parks, polls, sweeps, restart, transfer outcomes), except the
-        // admin-endpoint and fragment arms (see `execute_admitted`). A crash
-        // between the insert above and this execution recovers through
-        // restart's `Dispatching` arm, which re-dispatches with a fresh
-        // lookup.
-        self.execute_admitted(bundle, decision).await;
         Received::Dispatched
     }
 

@@ -108,6 +108,20 @@ impl SweepGate {
             },
         )
     }
+    async fn gate_forward_pending(&self, status: &BundleStatus) {
+        if matches!(status, BundleStatus::ForwardPending { .. })
+            && self.fp_armed.swap(false, Ordering::AcqRel)
+        {
+            let _ = self.fp_entered_tx.send(());
+            let _ = self.fp_release_rx.recv_async().await;
+        }
+    }
+
+    fn notify_forward_pending(&self, committed: bool, bundle_id: &Id, status: &BundleStatus) {
+        if committed && matches!(status, BundleStatus::ForwardPending { .. }) {
+            let _ = self.fp_notify_tx.send(bundle_id.clone());
+        }
+    }
 }
 
 #[async_trait]
@@ -117,7 +131,10 @@ impl MetadataStorage for SweepGate {
     }
 
     async fn insert(&self, bundle: &Bundle) -> storage::Result<bool> {
-        self.inner.insert(bundle).await
+        self.gate_forward_pending(&bundle.status).await;
+        let inserted = self.inner.insert(bundle).await?;
+        self.notify_forward_pending(inserted, bundle.id(), &bundle.status);
+        Ok(inserted)
     }
 
     async fn swap_status(
@@ -126,16 +143,9 @@ impl MetadataStorage for SweepGate {
         expected: &BundleStatus,
         status: &BundleStatus,
     ) -> storage::Result<bool> {
-        if matches!(status, BundleStatus::ForwardPending { .. })
-            && self.fp_armed.swap(false, Ordering::AcqRel)
-        {
-            let _ = self.fp_entered_tx.send(());
-            let _ = self.fp_release_rx.recv_async().await;
-        }
+        self.gate_forward_pending(status).await;
         let swapped = self.inner.swap_status(bundle_id, expected, status).await?;
-        if swapped && matches!(status, BundleStatus::ForwardPending { .. }) {
-            let _ = self.fp_notify_tx.send(bundle_id.clone());
-        }
+        self.notify_forward_pending(swapped, bundle_id, status);
         Ok(swapped)
     }
 

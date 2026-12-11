@@ -95,14 +95,7 @@ impl Peer {
         tx
     }
 
-    // Err(bundle) deliberately hands ownership back to the caller; boxing
-    // the bundle to shrink the Err variant would tax every call site.
-    #[allow(clippy::result_large_err)]
-    pub async fn forward(
-        &self,
-        next_hop: Eid,
-        bundle: bundle::Bundle,
-    ) -> core::result::Result<(), bundle::Bundle> {
+    fn select_queue(&self, next_hop: Eid) -> (&storage::channel::Sender, bundle::BundleStatus) {
         // The per-peer controller owns the queue assignment; nothing on
         // this path touches shared policy state.
         let queue = self.controller.queue_for();
@@ -125,6 +118,29 @@ impl Peer {
             queue: *q,
             next_hop,
         };
+        (queue, status)
+    }
+
+    // Return the selected egress channel and target `ForwardPending` status
+    // if the queue is still open, so admission can insert once with the target
+    // status before enqueueing.
+    fn prepare_forward(
+        &self,
+        next_hop: Eid,
+    ) -> Option<(storage::channel::Sender, bundle::BundleStatus)> {
+        let (queue, status) = self.select_queue(next_hop);
+        (!queue.is_closing()).then(|| (queue.clone(), status))
+    }
+
+    // Err(bundle) deliberately hands ownership back to the caller; boxing
+    // the bundle to shrink the Err variant would tax every call site.
+    #[allow(clippy::result_large_err)]
+    pub async fn forward(
+        &self,
+        next_hop: Eid,
+        bundle: bundle::Bundle,
+    ) -> core::result::Result<(), bundle::Bundle> {
+        let (queue, status) = self.select_queue(next_hop);
 
         match queue.send_to(bundle, status).await {
             Ok(_) => Ok(()),
@@ -191,6 +207,18 @@ impl PeerTable {
         }
     }
 
+    pub fn prepare_forward(
+        &self,
+        peer_id: u32,
+        next_hop: Eid,
+    ) -> Option<(storage::channel::Sender, bundle::BundleStatus)> {
+        // Release the spin read lock before invoking the pluggable flow
+        // controller inside `peer.prepare_forward`.
+        let peer = self.inner.read().peers.get(&peer_id).cloned()?;
+
+        peer.prepare_forward(next_hop)
+    }
+
     // Err(bundle) deliberately hands ownership back to the caller; boxing
     // the bundle to shrink the Err variant would tax every call site.
     #[allow(clippy::result_large_err)]
@@ -206,6 +234,20 @@ impl PeerTable {
         };
 
         peer.forward(next_hop, bundle).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_channels_idle(&self) {
+        let queues: Vec<storage::channel::Sender> = self
+            .inner
+            .read()
+            .peers
+            .values()
+            .flat_map(|peer| peer.queues.iter().cloned())
+            .collect();
+        for queue in queues {
+            queue.wait_idle().await;
+        }
     }
 }
 
