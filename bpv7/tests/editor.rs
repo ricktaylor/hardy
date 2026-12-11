@@ -1469,10 +1469,10 @@ fn push_block_rejects_singleton_duplicates_by_wire_code() {
     ));
 }
 
-// `insert_block` is the third caller-supplied-type door: reserved aliases
-// must be refused there too, and the replace-by-type match must compare
-// canonical types (an alias must replace the block it aliases, never
-// allocate a duplicate the receiving parser rejects).
+// `insert_block` is the third method that takes a caller-supplied type:
+// reserved aliases must be refused there too, and the replace-by-type match
+// must compare canonical types (an alias must replace the block it aliases,
+// never allocate a duplicate the receiving parser rejects).
 #[test]
 fn insert_block_rejects_reserved_wire_codes() {
     let (bundle, data) = make_bundle();
@@ -1586,10 +1586,11 @@ fn insert_block_replaces_via_alias_not_duplicates() {
     );
 }
 
-// The primary-block refusal at the Builder door compares canonically too:
-// `Unrecognised(0)` encodes as type code 0 and must not bypass the variant
-// it aliases. (The builder deliberately permits security blocks and
-// duplicates — it is the test-crafting door — so only code 0 is refused.)
+// The primary-block refusal in `Builder::add_extension_block` compares
+// canonically too: `Unrecognised(0)` encodes as type code 0 and must not
+// bypass the variant it aliases. (The builder deliberately permits security
+// blocks and duplicates — it is the test-crafting interface — so only code 0
+// is refused.)
 #[test]
 fn add_extension_block_rejects_wire_code_zero() {
     let r = builder::Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
@@ -2027,7 +2028,7 @@ fn extension_editor_inserts_reach_the_owners_rebuild() {
     assert_eq!(new_bundle.blocks.len(), reparsed.blocks.len());
 }
 
-// The handle gates on the owner's current coverage: once the owner removes the
+// The handle checks the owner's current coverage: once the owner removes the
 // BIB, its target's parsed stamp still names the BIB, but the editor's coverage
 // record frees it, so the handle may replace it.
 #[test]
@@ -2053,7 +2054,7 @@ fn extension_editor_gates_on_the_owners_current_coverage() {
     );
 }
 
-// A refused edit, from the handle's gates or from the owner's editor, leaves
+// A refused edit, from the handle's checks or from the owner's editor, leaves
 // the owner's editor as it was: the owner's earlier edit and the handle's
 // later one both reach the rebuild.
 #[test]
@@ -2548,7 +2549,7 @@ fn insert_block_replace_strips_bib_coverage_like_update_block() {
             .into(),
         )
         .rebuild();
-    // Replace the signed hop count via the replace-by-type door.
+    // Replace the signed hop count by type.
     let (rebuilt, chunks) = editor
         .rebuild_bundle()
         .expect("rebuild the replaced bundle");
@@ -3312,9 +3313,9 @@ fn update_block_after_update_reads_the_current_coverage() {
 }
 
 // A BIB removed outright leaves its target's template untouched, so once a
-// pushed block holds the BIB's number, each door that edits the target must
-// read its current coverage; the stale stamp would strip the target from the
-// pushed block's body.
+// pushed block holds the BIB's number, each method that edits the target
+// must read its current coverage; the stale stamp would strip the target
+// from the pushed block's body.
 #[test]
 fn a_removed_bibs_target_reads_its_current_coverage() {
     let (signed, signed_bytes, hop, bib, _) = make_signed_hop_count(false, primary_excluded());

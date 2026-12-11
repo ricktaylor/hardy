@@ -49,7 +49,7 @@ The storage subsystem provides persistent and cached storage for bundles, coordi
 
 ## Store Coordinator
 
-The `Store` struct is the central coordinator for all storage operations. It holds references to both storage backends — a configured bundle backend is usually wrapped in the `CachedBundleStorage` LRU decorator, which owns the bundle-data cache — manages the reaper cache and the recently-committed id cache behind the input gates' advisory duplicate probe, and coordinates recovery.
+The `Store` struct is the central coordinator for all storage operations. It holds references to both storage backends — a configured bundle backend is usually wrapped in the `CachedBundleStorage` LRU decorator, which owns the bundle-data cache — manages the reaper cache and the recently-committed id cache behind the admission checks' advisory duplicate probe, and coordinates recovery.
 
 **Lock Strategy:**
 
@@ -61,7 +61,7 @@ The `Store` struct is the central coordinator for all storage operations. It hol
 
 The storage subsystem defines two core traits that backends must implement. See rustdoc for full API details.
 
-**A storage call succeeds or the node stops.** A backend recovers from a transient failure inside the call and panics on one it cannot recover from, so nothing above it handles a storage failure. A load is no exception: its stream never fails, and yields exactly the bytes saved. A call that must succeed or panic needs no `Result`, so the target traits return their values directly. The traits still return `Result`, and the `Store` stands in for the backend's panic: it logs an `Err` and aborts the process, so the contract already holds above the `Store` ([refactor_plan.md](refactor_plan.md) removes the `Result`).
+**A storage call succeeds or the node stops.** A backend recovers from a transient failure inside the call and returns one it cannot recover from as an error, and the BPA stops the process on any storage error ([Failures](#failures)). Nothing above the `Store` handles a storage failure. A load is no exception: the stream `Store::load` returns never fails, and yields exactly the bytes saved.
 
 ### BundleStorage
 
@@ -94,7 +94,7 @@ The trait is passed as `&dyn Sender<T>` rather than as a method-level generic pa
 
 Hardy already uses the name `Sink` for a structurally different pattern: the long-lived, multi-method back-channels that CLAs, Services, and RoutingAgents receive when they register with the BPA. A `cla::Sink` lives for the duration of the registration and exposes several methods (forward, dispatch, error reporting). Reusing `Sink` for the storage abstraction would invite confusion between the two patterns even though their architectural intent — decouple the trait from the underlying transport — is the same.
 
-`Sender<T>` mirrors [`hardy_async::channel::Sender`](../../async/src/channel.rs) deliberately: the trait is the abstract version of the same role at the channel layer (one async `send`, ownership-recovering error on disconnect), and most implementors wrap exactly such a channel. The name pairs with the `Receiver<T>` pull-side trait beside it in `crate::stream` — the same Sender/Receiver split as `hardy_async::channel`, at the trait level — through which the input doors pull bundle `Segment`s into the BPA.
+`Sender<T>` mirrors [`hardy_async::channel::Sender`](../../async/src/channel.rs) deliberately: the trait is the abstract version of the same role at the channel layer (one async `send`, ownership-recovering error on disconnect), and most implementors wrap exactly such a channel. The name pairs with the `Receiver<T>` pull-side trait beside it in `crate::stream` — the same Sender/Receiver split as `hardy_async::channel`, at the trait level — through which reception pulls bundle `Segment`s into the BPA.
 
 #### Connection to streaming chunks
 
@@ -257,7 +257,7 @@ The reaper runs as a background task with the following behavior:
 3. **Expire** all bundles past their lifetime via `drop_bundle()`, except in-flight hand-offs (`ForwardAckPending`, `DeliveryAckPending`), which cannot be recalled and resolve their expiry when the hand-off does
 4. **Refill** cache from storage when depleted
 
-The hand-off exemption keeps the BPA from reporting what it cannot make true. Work handed to an external party cannot be recalled, so a bundle that expires while a service consumes it in `on_deliver` reports *delivered*, not "deleted: lifetime expired", and a transfer the CLA completes is not reported deleted. Expiry is enforced at checkpoints instead: dispatch checks before acting on a bundle, and forwarding and delivery check before claiming a queued bundle and again once its data has loaded, resolving an expired bundle themselves, so a hand-off never commences for an already-expired bundle. Reaping only the parked statuses (`Waiting`, `WaitingForService`) was rejected: `AduFragment` and backpressured `*Pending` queues are unbounded pauses too, and reaping a queued status is always truthful under the claim-CAS discipline. The refill skips the hand-off statuses, so a held-open hand-off cannot spin it; their exits re-arm the watch.
+The hand-off exemption keeps the BPA from reporting what it cannot make true. Work handed to an external party cannot be recalled, so a bundle that expires while a service consumes it in `on_deliver` reports *delivered*, not "deleted: lifetime expired", and a transfer the CLA completes is not reported deleted. Expiry is enforced at checkpoints instead: dispatch checks before acting on a bundle, and forwarding and delivery check before claiming a queued bundle and again once its data has loaded, resolving an expired bundle themselves, so a hand-off never commences for an already-expired bundle. Reaping only the retained statuses (`Waiting`, `WaitingForService`) was rejected: `AduFragment` and backpressured `*Pending` queues are unbounded pauses too, and reaping a queued status is always truthful under the claim-CAS discipline. The refill skips the hand-off statuses, so a held-open hand-off cannot spin it; their exits re-arm the watch.
 
 The reaper uses `select_biased!` to prioritize shutdown handling. See `Reaper::run()` in `src/storage/reaper.rs` for implementation.
 

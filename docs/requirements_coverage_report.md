@@ -209,7 +209,7 @@ Implementing crate: `bpa`. Tests are in `bpa/tests/pipeline.rs` unless another f
 
 | LLR | Description | Status | Evidence |
 | :--- | :--- | :--- | :--- |
-| **1.2.1** | Rejected bundles are never stored | Done | `early_route_drop_never_awaits_the_payload`, `duplicate_arrival_never_awaits_the_payload`, `gate_reports_hop_exhaustion_but_not_expiry` |
+| **1.2.1** | Rejected bundles are never stored | Done | `early_route_drop_never_awaits_the_payload`, `duplicate_arrival_never_awaits_the_payload`, `admission_reports_hop_exhaustion_but_not_expiry` |
 | **1.2.2** | Truncated or oversized bundles refused without a report | Done | `cla_streamed_ingress_truncation_is_refused`, `an_abandoned_short_transfer_is_refused_and_unreported`, `ingress_size_cap_refuses_oversized_bundle` |
 | **1.2.3** | Combined reception and deletion report on rejection | Done | `header_failure_reports_reception_then_deletion`, `drain_failure_reports_reception_then_deletion`, `step4_block_flag_alone_forces_reception_report` |
 | **1.2.4** | Forwarding and delivery reports | Not Tested | Implemented in `src/dispatcher/report.rs`; no test asserts the forwarded or delivered assertion |
@@ -347,7 +347,7 @@ Implementing crates: `bpa`, `bpa-server`. [bpa coverage report](../bpa/docs/test
 | **6.1.8** | Reflect bundle back to previous node on per-bundle basis | Done | bpa coverage report |
 | **6.1.9** | Prioritise routing rules to avoid misconfiguration | Done | bpa coverage report |
 | **6.1.10** | Equal Cost Multi-Path (ECMP) for same-priority CLAs | Done | bpa coverage report |
-| **6.1.17** | No route means wait, not drop | Done | `tests/pipeline.rs::forward_failure_park_recheck_redispatches`, `a_keyed_local_destination_waits_for_its_key_route`; storage harness META-06, META-14 |
+| **6.1.17** | No route means wait, not drop | Done | `tests/pipeline.rs::forward_failure_retention_recheck_redispatches`, `a_keyed_local_destination_waits_for_its_key_route`; storage harness META-06, META-14 |
 | **6.1.18** | Routing agent API, in-process and gRPC | Done | `proto` `rte_cli_01..03`; [tvr coverage](../tvr/docs/test_coverage_report.md) |
 | **6.1.19** | Static routes reloaded on file change | Done | `bpa-server/tests/test_static_routes.sh` TEST 2, TEST 6 |
 | **6.1.20** | Malformed routes file keeps existing routes | Done | `bpa-server/src/static_routes/agent.rs::a_reload_that_fails_to_parse_keeps_the_routes`; `bpa-server/tests/test_static_routes.sh` TEST 4 |

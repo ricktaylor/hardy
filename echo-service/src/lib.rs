@@ -62,7 +62,7 @@ impl EchoService {
             return Ok(());
         };
 
-        // A malformed bundle is a permanent failure: an error would park it
+        // A malformed bundle is a permanent failure: an error would retain it
         // for a retry that cannot succeed. Only a failed send is transient.
         let Ok(Parsed { data, bundle, .. }) =
             parse(data).inspect_err(|e| debug!("Failed to parse incoming bundle: {e:?}"))

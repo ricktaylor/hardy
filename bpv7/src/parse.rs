@@ -1096,7 +1096,7 @@ impl BundleParser {
         // informational and "the textual representation rules" on conflict,
         // so the self-describing CBOR tag (0xD9D9F7) is rejected here too.
         //
-        // This is the first gate every datagram crosses, so under
+        // This is the first check run on every datagram, so under
         // adversarial traffic each malformed packet is rejected here: the
         // classification works from the single byte and the error variants
         // carry no owned data, keeping the reject path free of heap

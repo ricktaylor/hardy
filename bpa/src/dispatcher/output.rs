@@ -1,6 +1,6 @@
-//! The output doors' hold on a stored bundle: [`pull_headers`] pulls the load
-//! stream until the bytes held reach the payload's data, and any declared
-//! peek of the payload after it, and the
+//! The per-attempt header rewrites' hold on a stored bundle: [`pull_headers`]
+//! pulls the load stream until the bytes held reach the payload's data, and
+//! any declared peek of the payload after it, and the
 //! [`LoadedBundle`] it returns replays the stored bundle from its first byte,
 //! as stored or under [`RebuiltHeaders`](crate::rebuilt_headers::RebuiltHeaders).
 //! The payload is the last block (RFC 9171 §4.1), so every block the output
@@ -12,9 +12,9 @@ use core::ops::Range;
 use super::*;
 use crate::{bundle::arrival::peekable_payload, stream::RecvError};
 
-/// A stored bundle as the egress door holds it: `resident`, a prefix of the
-/// stored bundle that reaches the payload's data, and the rest of the load
-/// stream, until its `Final` is pulled.
+/// A stored bundle as the per-attempt header rewrite holds it: `resident`, a
+/// prefix of the stored bundle that reaches the payload's data, and the rest
+/// of the load stream, until its `Final` is pulled.
 ///
 /// As a [`Receiver`] it yields the stored bundle from its first byte: the
 /// resident prefix as one segment, then the rest of the load stream.
@@ -57,7 +57,7 @@ impl Receiver<Segment> for LoadedBundle {
 /// # Panics
 ///
 /// Panics if the stream ends before the bytes held reach that far: the store
-/// holds only bundles validated at a door or built by the BPA, so a short
+/// holds only bundles validated at reception or built by the BPA, so a short
 /// load is storage corruption.
 pub async fn pull_headers(
     bundle: &Bpv7Bundle,

@@ -22,16 +22,16 @@ impl Dispatcher {
             return;
         }
 
-        // The claim key and every park in the offer use the canonical
+        // The claim key and every retention in the offer use the canonical
         // registration EID stored at construction — the exact key
         // `poll_service_waiting` matches on re-registration. The bundle's
         // own destination can be a different Eid variant for the same
         // endpoint (e.g. LegacyIpn vs Ipn) and would never match.
         let service_eid = service.eid().clone();
 
-        // Snapshot the routing table before the claim: the parks in the
-        // offer re-check it to close the park-vs-poll window (see
-        // park_bundle).
+        // Snapshot the routing table before the claim: the retentions in the
+        // offer re-check it to close the retain-vs-poll window (see
+        // retain_bundle).
         let seen = self.rib.table_snapshot();
 
         // Delivery commits at the claim, which the reaper defers, so a bundle
@@ -82,7 +82,7 @@ impl Dispatcher {
     /// registered.
     ///
     /// Returns `None` when the load dropped the bundle, or when the service is
-    /// unregistering, the bundle then parked for its next registration. The
+    /// unregistering, the bundle then retained for its next registration. The
     /// unregister sweep never moves this claim, so a service that began
     /// unregistering during the load shows only through its cancellation;
     /// offered anyway, an in-process service could see `on_deliver` after
@@ -98,11 +98,11 @@ impl Dispatcher {
         let (bundle, stream) = self.load_or_drop(bundle).await?;
         let loaded_bundle = pull_headers(&bundle.bpv7, stream, self.filters.deliver.peek).await;
         if service.cancel.is_cancelled() {
-            debug!("Service unregistered during the load, parking the bundle");
+            debug!("Service unregistered during the load, retaining the bundle");
             let status = bundle::BundleStatus::WaitingForService {
                 service: service_eid.clone(),
             };
-            self.park_bundle(bundle, status, seen).await;
+            self.retain_bundle(bundle, status, seen).await;
             return None;
         }
         Some((bundle, loaded_bundle))
@@ -182,11 +182,11 @@ impl Dispatcher {
 
         if let Err(e) = delivery_result {
             debug!("Service delivery deferred: {e}");
-            // Park under the registration EID for the next registration; the
-            // park re-checks the routing snapshot, so a service that
+            // Retain under the registration EID for the next registration; the
+            // retention re-checks the routing snapshot, so a service that
             // (re-)registered while this delivery was in flight re-dispatches
-            // the bundle instead of stranding it (see park_bundle).
-            return OfferOutcome::Parked(
+            // the bundle instead of stranding it (see retain_bundle).
+            return OfferOutcome::Retained(
                 bundle,
                 bundle::BundleStatus::WaitingForService {
                     service: service_eid,
@@ -389,7 +389,7 @@ mod tests {
             .unwrap();
         bpa.start(false).await;
 
-        // The record, parked for service 9 as stored.
+        // The record, retained for service 9 as stored.
         let storage_name = bundle_store.save(data.clone()).await.unwrap();
         let mut record = bundle::Bundle::new(
             bpv7,
@@ -401,7 +401,7 @@ mod tests {
         };
         assert!(metadata_store.insert(&record).await.unwrap());
 
-        // Registration polls the park and offers the record.
+        // Registration polls the retained record and offers it.
         let (delivered_tx, delivered_rx) = unbounded();
         bpa.register_application(
             ServiceId::Ipn(9),

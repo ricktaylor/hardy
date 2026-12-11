@@ -29,7 +29,7 @@ graph LR
 
 ### Processing blocks
 
-- **Ingest** — drive `Sink::dispatch(peer_node, peer_addr, &mut dyn Receiver<Segment>)` from the CLA, stream bytes through the parser, the pre-drain gate, and the Ingress filter chain (a single pass — there is no late ingress pass, see [filter_subsystem_design.md](filter_subsystem_design.md)), run the route lookup (the routing decision of record), spool through `Store::save()`, write the metadata record once, and execute the routing decision, decided again if the table changed during the spool (the admin-endpoint and fragment arms queue for the dispatch pool). (See [streaming_pipeline_design.md](streaming_pipeline_design.md) §5 for the chunked ingress flow.)
+- **Ingest** — drive `Sink::dispatch(peer_node, peer_addr, &mut dyn Receiver<Segment>)` from the CLA, stream bytes through the parser, the admission checks, and the Ingress filter chain (a single pass — there is no late ingress pass, see [filter_subsystem_design.md](filter_subsystem_design.md)), run the route lookup (the routing decision of record), spool through `Store::save()`, write the metadata record once, and execute the routing decision, decided again if the table changed during the spool (the admin-endpoint and fragment arms queue for the dispatch pool). (See [streaming_pipeline_design.md](streaming_pipeline_design.md) §5 for the chunked ingress flow.)
 - **Originate** — receive from local service, run originate filters, checkpoint to storage
 - **Dispatch** — RIB lookup, fan-out to deliver/admin/reassemble/wait queues. For forwarding, enqueues to a per-peer queue
 - **EgressController** — consumer of per-peer queue. Classifies bundles, rate-limits and reorders by traffic class (HTB scheduling), enqueues to a per-peer CLA queue
@@ -42,19 +42,19 @@ graph LR
 
 **Active queues** have continuous consumers with storage-backed hybrid channels (fast in-memory path with storage-backed slow path for backpressure):
 
-- **Dispatch** (`DispatchPending`, claimed to `Dispatching` on dequeue) — MPSC. Multiple producers (status reports, and the re-dispatch paths — gated queue sweeps, parks, transfer outcomes and cancelled transfers, restart); fresh CLA arrivals, reassembled bundles, and local originations execute their gate routing decision on the arriving task, transiting it only for the admin-endpoint and fragment arms. Single receiver task that spawns work into a `BoundedTaskPool` for concurrent processing
+- **Dispatch** (`DispatchPending`, claimed to `Dispatching` on dequeue) — MPSC. Multiple producers (status reports, and the re-dispatch paths — gated queue sweeps, retentions, transfer outcomes and cancelled transfers, restart); fresh CLA arrivals, reassembled bundles, and local originations execute their admission checks' routing decision on the arriving task, transiting it only for the admin-endpoint and fragment arms. Single receiver task that spawns work into a `BoundedTaskPool` for concurrent processing
 - **Egress** (`ForwardPending { peer, queue }`) — MPSC per peer per policy queue. Any dispatch worker can produce. A single poller per queue feeds the CLA; the peer's pollers share its effective lanes, keeping at most that many forwards in flight (one for a CLA declaring no lanes; otherwise its declaration bounded by the egress seat cap)
 - **Deliver** (`DeliverPending { service }`) — MPSC per registered service, the local analogue of a peer's egress queue. Any dispatch worker can produce. A single consumer per service claims each bundle to `DeliveryAckPending` and offers it via `on_deliver`, keeping up to the service's effective lanes of deliveries in flight (its registration hint, one by default, bounded by the delivery seat cap)
 
 **Gated queues** are structurally the same as active queues — ordered, storage-backed — but their consumer blocks on a side-channel signal. The consumer only polls when the signal indicates conditions have changed and draining may be productive:
 
 - **Waiting** (`Waiting`) — sweeps all bundles on RIB change (`poll_waiting_notify`). Semantics: "I tried to route and there was nowhere to go"
-- **WaitingForService** (`WaitingForService { service }`) — sweeps bundles matching a specific service EID on service re-registration. The local analogue of Waiting: used for any bundle whose local destination service is not registered — dispatch or a delivery exit found no service, the service unregistered, or restart re-parked a pending delivery — including status reports awaiting their originating service
+- **WaitingForService** (`WaitingForService { service }`) — sweeps bundles matching a specific service EID on service re-registration. The local analogue of Waiting: used for any bundle whose local destination service is not registered — dispatch or a delivery exit found no service, the service unregistered, or restart retained a pending delivery again — including status reports awaiting their originating service
 
 **Other states** that are not queues in the current implementation:
 
 - **AduFragment** (`AduFragment { source, timestamp }`) — fragment accumulator. No consumer; completion detected when a new fragment completes the set
-- **ForwardAckPending** (`ForwardAckPending { peer }`) and **DeliveryAckPending** (`DeliveryAckPending { service }`) — hand-off holding states: offered to a CLA or a service and retained until the hand-off resolves (see [design.md](design.md#deferred-cla-transfer-outcomes)). No consumer, and the reaper defers them; restart re-parks them as `Waiting` / `WaitingForService`, and peer loss resets `ForwardAckPending` to `Waiting`
+- **ForwardAckPending** (`ForwardAckPending { peer }`) and **DeliveryAckPending** (`DeliveryAckPending { service }`) — hand-off holding states: offered to a CLA or a service and retained until the hand-off resolves (see [design.md](design.md#deferred-cla-transfer-outcomes)). No consumer, and the reaper defers them; restart retains them again as `Waiting` / `WaitingForService`, and peer loss resets `ForwardAckPending` to `Waiting`
 - **New** (`New`) — the default status of a record under construction, never persisted: ingress and origination write a single `Dispatching` record once the Ingress or Originate chain has run, so a crash before that write leaves bundle data with no metadata, which restart recovers as an orphan
 
 ### Peer loss
@@ -69,7 +69,7 @@ The pipeline follows a map/reduce pattern over durable queues:
 
 - **Map:** Dispatch fans out bundles by routing decision
 - **Reduce:** Per-peer egress queues converge dispatch workers onto a single CLA
-- **Backpressure:** When reduce cannot accept work, bundles park in gated queues until conditions change
+- **Backpressure:** When reduce cannot accept work, bundles are retained in gated queues until conditions change
 - **Durability:** Queue state survives crashes. Recovery is re-reading queue assignments and resuming
 
 All queues should be **priority-ordered** — not FIFO. High-priority bundles should be dispatched, forwarded, and re-routed before low-priority ones. This applies to active queues, gated queues, and egress queues equally.
@@ -101,7 +101,7 @@ trait MetadataStorage {
 
 Bundle CRUD owns the data, keyed by `Bundle::Id`. Queue operations own the ordering and assignment, keyed by a `u32` queue ID. The queue ID is opaque to the storage implementation — all semantics (which queue is Dispatch, which are ephemeral, the durability threshold) live in the BPA layer above. `dequeue` returns the full `Bundle` (which contains its own ID) to avoid a separate round-trip. This replaces the current per-status query methods with generic queue primitives.
 
-`requeue` is the per-bundle conditional form of `move_queue`: it moves `id` from `from` to `to` only if the bundle is still assigned to `from`, returning whether it moved. It is the arbiter for resolutions that race the sweeps and the reaper — a deferred transfer outcome claims its bundle out of the parking queue with it, and a lost claim means the bundle was already swept, expired, or resolved by a duplicate. Today's status-based `MetadataStorage::swap_status` is this primitive expressed against the current status-as-queue model and maps onto `requeue` directly.
+`requeue` is the per-bundle conditional form of `move_queue`: it moves `id` from `from` to `to` only if the bundle is still assigned to `from`, returning whether it moved. It is the arbiter for resolutions that race the sweeps and the reaper — a deferred transfer outcome claims its bundle out of the retention queue with it, and a lost claim means the bundle was already swept, expired, or resolved by a duplicate. Today's status-based `MetadataStorage::swap_status` is this primitive expressed against the current status-as-queue model and maps onto `requeue` directly.
 
 The pull-based `dequeue` also subsumes the interim poller in `storage::channel`. Today the hybrid channel bridges the push-based `poll_pending(&dyn Sender)` to its in-memory buffer with an intermediate channel and a forwarding task spawned per drain cycle, plus a cancel-token race so a send parked on a full buffer cannot stall shutdown. Under `dequeue` the poller becomes a plain pull loop — `while let Some(bundle) = dequeue(queue).await { ... }` — where each await is a clean cancellation point, eliminating the per-cycle channel allocation, the spawned task, and the cancel race together. This scaffolding is intentionally left in place until the redesign lands rather than optimised in the interim.
 
@@ -141,12 +141,12 @@ A processing block that has dequeued a bundle's metadata claims it first, and on
 - **Expired** — dropped as `LifetimeExpired`, with its data. The reaper defers a claimed hand-off, so the processing block resolves the expiry itself; had the reaper acted first, its tombstone would have failed the claim. No duplicate report
 - **Not expired, data missing** — genuine storage failure (`DepletedStorage`). The processing block sends a deletion status report with the appropriate reason code
 
-Both drops are conditional on the claimed status, so where a sweep moved the claimed bundle on during the load (a peer removal resetting `ForwardAckPending` to `Waiting`), the drop loses and the sweep's resolution stands. The hand-off itself is not a status-conditioned write, so a successful load re-checks before it, once the bundle's headers are resident: forwarding confirms the claim still stands and otherwise leaves the bundle to the sweep, and delivery, whose claim the unregister sweep never moves, checks that the service has not begun unregistering and otherwise parks the bundle as `WaitingForService` (a departing registration's consumer also claims none of the copies still buffered in its queue, leaving their bundles to the sweep or to the next registration). This leaves the window between the claim and the hand-off that the claim has always had; it does not close it.
+Both drops are conditional on the claimed status, so where a sweep moved the claimed bundle on during the load (a peer removal resetting `ForwardAckPending` to `Waiting`), the drop loses and the sweep's resolution stands. The hand-off itself is not a status-conditioned write, so a successful load re-checks before it, once the bundle's headers are resident: forwarding confirms the claim still stands and otherwise leaves the bundle to the sweep, and delivery, whose claim the unregister sweep never moves, checks that the service has not begun unregistering and otherwise retains the bundle as `WaitingForService` (a departing registration's consumer also claims none of the copies still buffered in its queue, leaving their bundles to the sweep or to the next registration). This leaves the window between the claim and the hand-off that the claim has always had; it does not close it.
 
 This pattern works because:
 
 - The status-conditioned writes are the coordination point — no locks needed, the claim and the reaper's tombstone cannot both succeed
-- Whichever succeeds reports: the reaper for a bundle still queued or parked, the processing block for a bundle it has claimed
+- Whichever succeeds reports: the reaper for a bundle still queued or retained, the processing block for a bundle it has claimed
 - Processing blocks handle `load() → None` in one place (`load_or_drop`, used by `forward.rs` and `deliver.rs` after their claims, and by `admin.rs` on a bundle still in `Dispatching`, where the reaper may also drop it and the conditional tombstone keeps that to one report)
 
 In a distributed architecture, the reaper becomes a storage-level maintenance job per storage shard, independent of processing nodes. The same status-conditioned coordination applies.
@@ -176,7 +176,7 @@ Created at BPA construction time via `QueueFactory::create(DurableQueue)`, which
 **Ephemeral queues** (ID >= threshold) — allocated dynamically:
 
 - Per-peer egress queues, active, priority-ordered. Created when a peer connects on a CLA, destroyed when the peer disconnects
-- Per-peer transfer-ack parking queues ([design.md](design.md#deferred-cla-transfer-outcomes)) — bundles accepted by a deferred-outcome CLA, held until the out-of-band outcome arrives. No receiver: resolved by a conditional move out of the parking queue (delivered → into the Tombstone queue; failed → `requeue` to Dispatch), so an outcome racing the peer-loss sweep or the reaper loses the claim; swept to Waiting on peer loss and restart like any ephemeral queue
+- Per-peer transfer-ack retention queues ([design.md](design.md#deferred-cla-transfer-outcomes)) — bundles accepted by a deferred-outcome CLA, held until the out-of-band outcome arrives. No receiver: resolved by a conditional move out of the retention queue (delivered → into the Tombstone queue; failed → `requeue` to Dispatch), so an outcome racing the peer-loss sweep or the reaper loses the claim; swept to Waiting on peer loss and restart like any ephemeral queue
 
 Allocated via `QueueFactory::allocate()`, which returns `(Sender, Receiver, u32)` — the `u32` is the assigned queue ID. The factory manages IDs above the durable threshold:
 
@@ -276,7 +276,7 @@ This covers a race window during peer removal. Three safety nets ensure no bundl
 2. **`SendError::Closed`** — catches bundles mid-flight between routing decision and enqueue
 3. **CLA send failure** — catches bundles already dequeued and in the memory channel when the peer drops
 
-The caller handles `SendError::Closed` by re-parking the bundle in the Waiting queue.
+The caller handles `SendError::Closed` by retaining the bundle again in the Waiting queue.
 
 The existing `storage::channel::Sender` (the BPA's current hybrid-channel implementation, pre-streaming-refactor) is close to the target design. The main changes are:
 
@@ -300,7 +300,7 @@ All classification, filtering, routing, and scheduling logic lives in processing
 
 ### Flow labels and classification
 
-> **Being superseded.** The filter-writable `flow_label` field (`WritableMetadata`) has been removed from the code: the write path is now the classification seam owned by [`filter_subsystem_design.md`](filter_subsystem_design.md) ("`MetadataDelta` and the traffic class"), and the label the egress policy consumes (ECMP, HTB-style queue selection — both still in scope) will be derived from classification when the policy tranche lands ([`policy_subsystem_redesign.md`](policy_subsystem_redesign.md)). This section's own principle survives in sharpened form — filters assign, the pipeline consumes. The text below is retained until the policy tranche applies the recorded amendments.
+> **Being superseded.** The filter-writable `flow_label` field (`WritableMetadata`) has been removed from the code: the write path is now the classification delta owned by [`filter_subsystem_design.md`](filter_subsystem_design.md) ("`MetadataDelta` and the traffic class"), and the label the egress policy consumes (ECMP, HTB-style queue selection — both still in scope) will be derived from classification when the policy tranche lands ([`policy_subsystem_redesign.md`](policy_subsystem_redesign.md)). This section's own principle survives in sharpened form — filters assign, the pipeline consumes. The text below is retained until the policy tranche applies the recorded amendments.
 
 The `flow_label` (`Option<u32>` in `WritableMetadata`) was a traffic class tag set by ingress/originate filters. It carries no scheduling semantics itself — it is a label like "Blue" or "Green" traffic. All policy decisions are derived from it by classification lookups at different points in the pipeline.
 

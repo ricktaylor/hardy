@@ -157,7 +157,8 @@ fn block_data<'a>(
 fn rfc9173_appendix_a_1() {
     // RFC 9173 Appendix A.1.4's final bundle with the Bundle Age block RFC 9173
     // erratum 9291 adds (RFC 9171 §4.4.2), which no result covers, so every
-    // result is the RFC's. Its primary has no CRC; the BPA's gate checks that.
+    // result is the RFC's. Its primary has no CRC; the BPA checks that in its
+    // admission checks.
     let data = hex_literal::hex!(
         "9f88070000820282010282028202018202820201820018281a000f4240850b0200
                 005856810101018202820201828201078203008181820158403bdc69b3a34a2b5d3a
@@ -185,7 +186,8 @@ fn rfc9173_appendix_a_1() {
 fn rfc9173_appendix_a_2() {
     // RFC 9173 Appendix A.2.4's final bundle with the Bundle Age block RFC 9173
     // erratum 9291 adds (RFC 9171 §4.4.2), which no result covers, so every
-    // result is the RFC's. Its primary has no CRC; the BPA's gate checks that.
+    // result is the RFC's. Its primary has no CRC; the BPA checks that in its
+    // admission checks.
     let data = hex_literal::hex!(
         "9f88070000820282010282028202018202820201820018281a000f4240850c0201
                 0058508101020182028202018482014c5477656c7665313231323132820201820358
@@ -339,7 +341,8 @@ fn rfc9173_appendix_a_3() {
 fn rfc9173_appendix_a_4() {
     // RFC 9173 Appendix A.4.5's final bundle with the Bundle Age block RFC 9173
     // erratum 9291 adds (RFC 9171 §4.4.2), which no result covers, so every
-    // result is the RFC's. Its primary has no CRC; the BPA's gate checks that.
+    // result is the RFC's. Its primary has no CRC; the BPA checks that in its
+    // admission checks.
     let data = hex_literal::hex!(
         "9f88070000820282010282028202018202820201820018281a000f4240850b0300
                 005846438ed6208eb1c1ffb94d952175167df0902902064a2983910c4fb2340790bf

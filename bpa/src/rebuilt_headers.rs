@@ -295,8 +295,8 @@ mod tests {
         assert_eq!(out, expected.as_ref());
     }
 
-    // The editor sees only the bytes up to the payload, as the ingress gate
-    // holds them, and the payload streams on behind the rebuilt headers.
+    // The editor sees only the bytes up to the payload, as the admission
+    // checks hold them, and the payload streams on behind the rebuilt headers.
     #[tokio::test]
     async fn only_the_headers_need_be_resident() {
         let (bundle, data) = bundle(300);

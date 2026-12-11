@@ -162,8 +162,7 @@ impl BpaBuilder {
         self
     }
 
-    /// Sets the maximum size, in bytes, of a single bundle at any ingress
-    /// door.
+    /// Sets the maximum size, in bytes, of a single bundle at any reception.
     ///
     /// A received or originated bundle accumulates in memory until it is
     /// stored, so this bound stops a runaway or hostile producer growing BPA
@@ -255,10 +254,10 @@ impl BpaBuilder {
     }
 
     /// Sets whether the primary block must carry integrity protection (a CRC,
-    /// or BIB coverage): the pre-drain gate refuses a bundle that arrives
-    /// without it, and the egress door one that would leave without it.
-    /// RFC 9171 §4.3.1; strict by default. Disable for interoperability with
-    /// peers that add neither.
+    /// or BIB coverage): the admission checks refuse a bundle that arrives
+    /// without it, and the per-attempt header rewrite one that would leave
+    /// without it. RFC 9171 §4.3.1; strict by default. Disable for
+    /// interoperability with peers that add neither.
     pub fn primary_block_integrity(mut self, enabled: bool) -> Self {
         self.primary_block_integrity = enabled;
         self

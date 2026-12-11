@@ -105,9 +105,9 @@ The `service-priority` configuration controls where service routes sit in the pr
 
 ### Default-to-Wait Behaviour
 
-When no route matches a bundle's destination, the bundle waits for a future opportunity rather than being dropped. A destination on one of this node's own service EIDs with no registered service parks as `BundleStatus::WaitingForService`, recovered by `poll_service_waiting()` when a service registers on that EID; any other destination parks as `BundleStatus::Waiting`, re-dispatched by `poll_waiting()` when the route table changes.
+When no route matches a bundle's destination, the bundle waits for a future opportunity rather than being dropped. A destination on one of this node's own service EIDs with no registered service is retained as `BundleStatus::WaitingForService`, recovered by `poll_service_waiting()` when a service registers on that EID; any other destination is retained as `BundleStatus::Waiting`, re-dispatched by `poll_waiting()` when the route table changes.
 
-A park cannot miss a route change that lands while the bundle is in flight, invisible to that change's poll. A forward or delivery attempt takes a `RibSnapshot` as it begins (`Rib::table_snapshot`; every RIB mutation publishes a fresh table, so identity is the change test), and `Dispatcher::park_bundle`, after winning the park, re-dispatches the bundle once if `Rib::table_changed_since` that snapshot. The re-check is loop-free: one re-dispatch per park, never a spin.
+A retention cannot miss a route change that lands while the bundle is in flight, invisible to that change's poll. A forward or delivery attempt takes a `RibSnapshot` as it begins (`Rib::table_snapshot`; every RIB mutation publishes a fresh table, so identity is the change test), and `Dispatcher::retain_bundle`, after winning the retention, re-dispatches the bundle once if `Rib::table_changed_since` that snapshot. The re-check is loop-free: one re-dispatch per retention, never a spin.
 
 Operators who want specific service ranges to be rejected rather than deferred can configure explicit `Drop` rules via static routes or TVR contact plans at a priority that will be checked before the (absent) service route.
 
@@ -227,13 +227,13 @@ A `Via` whose next-hop resolves to a **terminal** action (`Drop`, `Deliver`, `Ad
 The bundle status tracks where a bundle is in the processing pipeline. See the `BundleStatus` rustdoc (`bpa/src/bundle/status.rs`) for complete state transition details and [Storage Subsystem Design](storage_subsystem_design.md#crash-recovery) for crash recovery semantics.
 
 ```
-              │ arrival: Ingress chain at the pre-drain gate (in memory)
+              │ arrival: Ingress chain in the admission checks (in memory)
               │ single insert — the first persisted status
               ▼
        ┌─────────────┐
        │ Dispatching │
        └──────┬──────┘
-              │ Rib::decide() — at the gate for fresh arrivals (again at the commit if the table changed), in process_bundle() on re-dispatch
+              │ Rib::decide() — in the admission checks for fresh arrivals (again at the commit if the table changed), in process_bundle() on re-dispatch
               │
     ┌─────────┼─────────┬──────────┐
     ▼         ▼         ▼          ▼
@@ -284,9 +284,9 @@ See also: the `BundleStatus` rustdoc (`bpa/src/bundle/status.rs`) for detailed s
 1. INGRESS
    Bundle arrives via tcpclv4
    Destination: ipn:200.42
-   Ingress chain at the pre-drain gate (in memory); the single insert persists it as Dispatching
+   Ingress chain in the admission checks (in memory); the single insert persists it as Dispatching
 
-2. ROUTE LOOKUP (at the pre-drain gate; the commit executes it, deciding
+2. ROUTE LOOKUP (in the admission checks; the commit executes it, deciding
    again if the table changed during the drain)
    Rib::decide() searches unified table:
    - priority 0: no match (admin endpoints, CLA peers)

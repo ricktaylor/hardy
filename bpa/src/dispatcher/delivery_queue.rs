@@ -1,6 +1,6 @@
 //! A registered service's delivery queue: the per-service channel, its
 //! consumer draining into the service's delivery lanes, and the
-//! re-registration poll of bundles parked waiting for the service.
+//! re-registration poll of bundles retained waiting for the service.
 
 use futures::join;
 // Aliased: `Receiver` from `super::*` is the stream trait.

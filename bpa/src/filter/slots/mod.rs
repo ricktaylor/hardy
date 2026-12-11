@@ -184,23 +184,23 @@ pub struct MetadataDelta {
     /// 9171 §5.9 requires of it, and a relay forwards it. `Some(true)`
     /// reassembles here a fragment the route would forward, the whole then
     /// routed as any bundle; `Some(false)` declines a fragment addressed
-    /// here, which is then dropped at the gate and reported, since a raw
-    /// fragment is never delivered and cannot usefully forward. Every
-    /// fragment of a bundle gets the same answer only where the decision is
-    /// derived from what every fragment shares, the primary block's fields,
-    /// and never from a fragment's own offset or the extension blocks that
-    /// travel in fragment 0 alone: a Classifier that answers differently
-    /// for two fragments of one bundle splits it, some forwarded and the
-    /// rest held until they expire.
+    /// here, which is then dropped in the admission checks and reported,
+    /// since a raw fragment is never delivered and cannot usefully forward.
+    /// Every fragment of a bundle gets the same answer only where the
+    /// decision is derived from what every fragment shares, the primary
+    /// block's fields, and never from a fragment's own offset or the
+    /// extension blocks that travel in fragment 0 alone: a Classifier that
+    /// answers differently for two fragments of one bundle splits it, some
+    /// forwarded and the rest held until they expire.
     pub reassemble: Option<bool>,
     /// This node's security roles on the blocks, by block number: on each
     /// block's BCB operation (confidentiality) and BIB operation
     /// (integrity), whether this node is the operation's verifier or its
     /// acceptor (RFC 9172 §1.4), as a matter of its policy.
     ///
-    /// As the acceptor of an operation (RFC 9172 §5.1.1, §5.1.2) the gate
-    /// decrypts a block accepted for confidentiality and verifies one
-    /// accepted for integrity, and the bundle is stored without the
+    /// As the acceptor of an operation (RFC 9172 §5.1.1, §5.1.2) the
+    /// admission checks decrypt a block accepted for confidentiality and
+    /// verify one accepted for integrity, and the bundle is stored without the
     /// accepted operations; the BIB over a block accepted for
     /// confidentiality alone stays, in plaintext, checked where this node
     /// holds its key. Accepting a block's BCB operation takes with it the
@@ -245,8 +245,8 @@ pub struct MetadataDelta {
     ///
     /// Every role announced on a fragment is ignored: a fragment's
     /// operations are accepted or verified after reassembly, when the whole
-    /// bundle crosses this gate (RFC 9172 §5.2); so is anything at the
-    /// Originate hook, since a source accepts nothing. Announcements
+    /// bundle passes the admission checks (RFC 9172 §5.2); so is anything at
+    /// the Originate hook, since a source accepts nothing. Announcements
     /// accumulate across the Ingress chain, one Classifier unable to withdraw
     /// another's, the acceptor's role outranking the verifier's on one
     /// operation, and serve the arrival only: they are never persisted. None

@@ -2,8 +2,8 @@
 //! them: the `ForwardPending`/`ForwardAckPending` resets inside the RIB
 //! withdrawal run once no new send can re-enter the queue, so a concurrent
 //! forward holding a pre-withdrawal RIB snapshot either lands before the
-//! sweep (and is swept) or bounces off the closed queue (and is parked
-//! back to `Waiting` by its caller) — never stranded in `ForwardPending`
+//! sweep (and is swept) or bounces off the closed queue (and is retained
+//! in `Waiting` by its caller) — never stranded in `ForwardPending`
 //! on a dead peer.
 
 use core::num::{NonZeroU64, NonZeroUsize};
@@ -434,7 +434,7 @@ async fn racing_forward_is_not_stranded_by_unregister() {
     // Bundle A occupies the egress consumer: it is claimed out of the queue
     // and parked inside the CLA's forward.
     let (a_id, mut a_data) = build_bundle("ipn:0.2.1", "ipn:0.3.1");
-    // Routing happens at the ingress gate and the forward executes on the
+    // Routing happens in the admission checks and the forward executes on the
     // dispatching task, so a dispatch whose transfer stalls must not be
     // awaited inline: spawn it, as a real CLA session task would.
     let a_dispatch = {

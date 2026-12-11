@@ -48,7 +48,7 @@ An alternative would be to connect to a running BPA via an API — for `bp send`
 
 The embedded approach trades code reuse for operational simplicity. It needs nothing configured on the peer beyond the convergence layer any peer already exposes, and it is the same command whether the peer is `hardy-bpa-server`, another implementation, or a node reached through an external CLA binary.
 
-The embedded BPA has no store, so neither subcommand can hold a bundle until a route appears: anything unroutable is dropped at the originate door by a catch-all route with reason 6.
+The embedded BPA has no store, so neither subcommand can hold a bundle until a route appears: anything unroutable is dropped at origination by a catch-all route with reason 6.
 
 ### `bp send`
 
@@ -56,7 +56,7 @@ The embedded BPA has no store, so neither subcommand can hold a bundle until a r
 
 The `Application` trait rather than `Service` is the right level here. The BPA parses administrative records itself and hands the application typed status notifications, and `bp send` needs nothing from a bundle beyond those and a delivered payload.
 
-The payload is read before the runtime is built. `--payload` carries text from the command line, `--file` a path, and `--file -` standard input; both doors are blocking reads, and standard input waits on whoever is writing it, so reading the payload first keeps a runtime, a BPA and a connection to the peer from being held open while an operator has not finished typing.
+The payload is read before the runtime is built. `--payload` carries text from the command line, `--file` a path, and `--file -` standard input; reading a file and reading standard input both block, and standard input waits on whoever is writing it, so reading the payload first keeps a runtime, a BPA and a connection to the peer from being held open while an operator has not finished typing.
 
 The command ends on the first event that decides the bundle's fate: a delivery or deletion report for the bundle it sent, or any bundle delivered to its source endpoint, which is what an echo service sends back. Nothing correlates that bundle with the one sent — the payload is the operator's and an echo is not required to reflect anything identifying — so a bundle that arrives at the source endpoint for some other reason ends the wait too. Reception and forwarding reports are printed but do not end the wait, since more are expected.
 
@@ -69,7 +69,7 @@ The exit status answers the question the command is run to ask, which is what th
 | `2` | The bundle never left this node, or the peer could not be reached. |
 | `130` | Ctrl+C arrived before the bundle's fate was known. |
 
-The distinction between `1` and `2` is what makes the status worth reading. A bundle this command's own BPA drops at the door, or deletes and reports to itself, has not been offered to the peer at all, so it says nothing about what the peer would have done with it — reporting that as `1` would let a peer-forwarding check pass without the bundle ever reaching the wire. Both cases therefore exit `2` and say on standard error that the bundle never left this node.
+The distinction between `1` and `2` is what makes the status worth reading. A bundle this command's own BPA drops at origination, or deletes and reports to itself, has not been offered to the peer at all, so it says nothing about what the peer would have done with it — reporting that as `1` would let a peer-forwarding check pass without the bundle ever reaching the wire. Both cases therefore exit `2` and say on standard error that the bundle never left this node.
 
 Each report line carries two times and at most one reason code. The elapsed time is measured at this end, from the send to the report arriving, so it needs no clock agreement with the reporting node; the node's own status time is printed beside it as the node gave it, since RFC 9171 does not require two nodes to agree on the time, and the gap between two of a node's own times is the delay at that node rather than the round trip. The reason code is shown against a deletion alone: Section 6.1.1 carries one reason code for the whole report and Table 1 lists reasons a bundle was deleted, so a reception asserted in the same report as a deletion would otherwise read as having failed for the deletion's reason.
 

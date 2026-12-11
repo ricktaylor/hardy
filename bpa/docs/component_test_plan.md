@@ -91,8 +91,8 @@ The unit testing strategy focuses on isolating complex logic from the async runt
 
 | Test ID | Scenario | Procedure | Expected Result |
 | :--- | :--- | :--- | :--- |
-| **INT-BPA-05** | **`on_deliver` returns `Err`** | 1. Register an application whose `on_deliver` fails.<br>2. Originate a bundle to it from a second application.<br>3. Unregister the failing application and register a working one on the same service id. | The failed delivery parks the bundle `WaitingForService` rather than reporting it delivered and deleting it; the working receiver gets it re-delivered, payload intact. |
-| **INT-BPA-18** | **Unregistration during a delivery's load** | 1. Register a service; hold its claimed delivery's data load in storage.<br>2. Unregister the service, then release the load.<br>3. Register a service on the same id. | The departing service is never handed the bundle; it parks as `WaitingForService` and the next registration is delivered it, once (`bpa/tests/delivery_queue.rs`). |
+| **INT-BPA-05** | **`on_deliver` returns `Err`** | 1. Register an application whose `on_deliver` fails.<br>2. Originate a bundle to it from a second application.<br>3. Unregister the failing application and register a working one on the same service id. | The failed delivery retains the bundle as `WaitingForService` rather than reporting it delivered and deleting it; the working receiver gets it re-delivered, payload intact. |
+| **INT-BPA-18** | **Unregistration during a delivery's load** | 1. Register a service; hold its claimed delivery's data load in storage.<br>2. Unregister the service, then release the load.<br>3. Register a service on the same id. | The departing service is never handed the bundle; it is retained as `WaitingForService` and the next registration is delivered it, once (`bpa/tests/delivery_queue.rs`). |
 
 ### Suite F: Deferred CLA Transfer Outcomes
 
@@ -106,9 +106,9 @@ The unit testing strategy focuses on isolating complex logic from the async runt
 | **INT-BPA-10** | **Outcome from a CLA that does not own the transfer** | 1–2. As INT-BPA-07, with a second CLA holding its own peer.<br>3. Report an outcome for a bundle id the BPA has never seen, then the transfer's outcome from the second CLA, then `Failed` from the owning CLA. | The unknown-id and non-owner outcomes are ignored without error; the owner's outcome is honoured and the bundle is re-offered to the owner alone. |
 | **INT-BPA-11** | **Expiry mid-transfer** | 1. Forward a short-lifetime, deletion-report-requesting bundle to a CLA that answers `Accepted` and holds the transfer past expiry.<br>2. Report the outcome `Completed`, or `Failed`.<br>3. With a reaper cache of two, hold two never-resolved transfers ahead of a reapable bundle. | The reaper defers the bundle while the CLA owns the transfer, and the outcome resolves it exactly once: `Completed` reports the bundle forwarded (`NoAdditionalInformation`) with no deletion asserted, never `LifetimeExpired`; `Failed` re-enters dispatch, whose expiry checkpoint drops it as `LifetimeExpired`. Deferred transfers never starve the reaper: the reapable bundle is still reaped and reported. |
 
-### Suite G: Streamed Doors
+### Suite G: Streamed Entry Points
 
-*Objective: the streamed service and CLA doors behave as their whole-buffer forms, and a stream that ends early is cancelled or refused (`bpa/tests/pipeline.rs`).*
+*Objective: the streamed service and CLA entry points behave as their whole-buffer forms, and a stream that ends early is cancelled or refused (`bpa/tests/pipeline.rs`).*
 
 | Test ID | Scenario | Procedure | Expected Result |
 | :--- | :--- | :--- | :--- |
@@ -158,5 +158,5 @@ The unit testing strategy focuses on isolating complex logic from the async runt
  | ----- | ----- | ----- |
 | **Unit** | `cargo test` | Status Reports, Route Lookup |
 | **Fuzz** | `cargo fuzz` | Pipeline Stability, Deadlocks |
-| **Benchmark** | `cargo bench` | Throughput (REQ-13), measured; nothing gates on it |
+| **Benchmark** | `cargo bench` | Throughput (REQ-13), measured, never asserted |
 | **Integration** | `bash` + `tools/ping` | Full Stack Data Flow |

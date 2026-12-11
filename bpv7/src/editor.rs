@@ -976,8 +976,8 @@ impl<'a> Editor<'a> {
     ///
     /// [`update_block`](Self::update_block) removes the edited block from
     /// every BIB and BCB target list, since an edit invalidates the
-    /// operations computed over its data. This door keeps them, for a caller
-    /// restoring the data they were computed over: reassembly, which
+    /// operations computed over its data. This method keeps them, for a
+    /// caller restoring the data they were computed over: reassembly, which
     /// restores the payload a fragmenter split (RFC 9171 §5.8), fragment 0
     /// carrying the operations over the whole (RFC 9172 §5.2), for the
     /// reassembled bundle's receiver to check. The caller is responsible for

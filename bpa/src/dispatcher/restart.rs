@@ -17,8 +17,8 @@ impl Dispatcher {
             return;
         };
         // INTERIM BUFFERING: restart re-parses the whole stored bundle. Its
-        // load never fails, and the bundle was bounded at the door it entered
-        // by, so the gather neither caps nor errs.
+        // load never fails, and the bundle was bounded at the reception it
+        // entered by, so the gather neither caps nor errs.
         let mut data = concat_stream(&mut *stream, usize::MAX)
             .await
             .trace_expect("A stored bundle's load ends in its Final");
@@ -82,12 +82,13 @@ impl Dispatcher {
                     // outcome can never arrive (outcome-unknown) — so transfer
                     // checkpoints reset to Waiting. Service registrations do
                     // not survive a restart either: queued and in-flight
-                    // deliveries re-park as WaitingForService, recovered when
-                    // the service (re-)registers. The reset is a conditional
-                    // swap from the recovery read: registration is gated until
-                    // recovery completes, but a checkpoint that has somehow
-                    // moved on is live state this reset must not stomp.
-                    let parked = match &bundle.status {
+                    // deliveries are retained again as WaitingForService,
+                    // recovered when the service (re-)registers. The reset is
+                    // a conditional swap from the recovery read: registration
+                    // is gated until recovery completes, but a checkpoint that
+                    // has somehow moved on is live state this reset must not
+                    // stomp.
+                    let status = match &bundle.status {
                         bundle::BundleStatus::DeliverPending { service }
                         | bundle::BundleStatus::DeliveryAckPending { service } => {
                             bundle::BundleStatus::WaitingForService {
@@ -98,7 +99,7 @@ impl Dispatcher {
                     };
                     let mut bundle = bundle;
                     metrics::gauge!("bpa.bundle.status", "state" => crate::otel_metrics::status_label(&bundle.status)).increment(1.0);
-                    if !self.store.swap_status(&mut bundle, &parked).await {
+                    if !self.store.swap_status(&mut bundle, &status).await {
                         debug!("Recovered checkpoint moved on, leaving it be");
                     }
                 }
@@ -424,7 +425,7 @@ mod tests {
         let data_store = Arc::new(BundleMemStorage::new(None, None));
 
         // Seed the stores as an unclean stop would leave them: bundle data
-        // present, metadata parked in ForwardAckPending via a now-stale peer
+        // present, metadata retained in ForwardAckPending via a now-stale peer
         let (_, data) = hardy_bpv7::builder::Builder::new(
             "ipn:0.3.1".parse().unwrap(),
             "ipn:0.2.99".parse().unwrap(),
@@ -560,7 +561,7 @@ mod tests {
         bpa.start(true).await;
 
         // A route to the destination: the recovered bundle is dispatched to
-        // it, whether recovery raced ahead of the peer (parked Waiting, then
+        // it, whether recovery raced ahead of the peer (retained in Waiting, then
         // re-dispatched on the route event) or found it in place.
         let (offers_tx, offers_rx) = flume::bounded(16);
         let cla = Arc::new(RecordingCla {
@@ -644,10 +645,10 @@ mod tests {
 
     // Channel statuses never outlive their channel: queued (DeliverPending)
     // and in-flight (DeliveryAckPending) deliveries found at restart are
-    // re-parked as WaitingForService, and the service's (re-)registration
+    // retained again as WaitingForService, and the service's (re-)registration
     // delivers both.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn restart_reparks_delivery_statuses() {
+    async fn restart_retains_delivery_statuses() {
         let metadata_store = Arc::new(RecoverableMem(MetadataMemStorage::new(None)));
         let data_store = Arc::new(BundleMemStorage::new(None, None));
 
@@ -704,7 +705,7 @@ mod tests {
             .unwrap();
         bpa.start(true).await;
 
-        // start(true) awaits recovery to completion, so both re-parks are
+        // start(true) awaits recovery to completion, so both retentions are
         // visible the moment it returns — no wait is involved.
         for id in &ids {
             assert_eq!(
@@ -717,7 +718,7 @@ mod tests {
                 bundle::BundleStatus::WaitingForService {
                     service: service_eid.clone()
                 },
-                "start(true) resolves only after recovery re-parked the delivery"
+                "start(true) resolves only after recovery retained the delivery again"
             );
         }
 
@@ -749,7 +750,7 @@ mod tests {
         }
         got.sort();
         ids.sort();
-        assert_eq!(got, ids, "Both re-parked bundles must be delivered");
+        assert_eq!(got, ids, "Both retained bundles must be delivered");
 
         bpa.shutdown().await;
     }

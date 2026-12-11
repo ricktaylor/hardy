@@ -543,7 +543,7 @@ mod tests {
     }
 
     // A deterministic failure must not spin dispatch → forward → fail, so a
-    // synchronous per-transfer failure parks the bundle until the next
+    // synchronous per-transfer failure retains the bundle until the next
     // routing or link event.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn failed_forward_does_not_retry_inline() {

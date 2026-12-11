@@ -128,8 +128,8 @@ impl Dispatcher {
         bundle: bundle::Bundle,
         cla_registry: &cla::registry::ClaRegistry,
     ) {
-        // The decision carries the table it was made against: the parks
-        // re-check it to close the park-vs-poll window (see park_bundle). A
+        // The decision carries the table it was made against: the retentions
+        // re-check it to close the retain-vs-poll window (see retain_bundle). A
         // Forward result names the peer, whose egress queue carries the
         // adjacency.
         let decision = self.rib.decide(&bundle.bpv7, &bundle.metadata);
@@ -137,18 +137,18 @@ impl Dispatcher {
             .await
     }
 
-    // Execute an input door's routing decision of record, after the
-    // metadata insert, on the door's task. The decision was made at the
-    // pre-drain gate, so it is made again if the table changed during the
+    // Execute a reception's routing decision of record, after the metadata
+    // insert, on the reception's task. The decision was made in the
+    // admission checks, so it is made again if the table changed during the
     // drain: a route withdrawn meanwhile must not carry the bundle. That
     // narrows the window to the one dispatch always has, from here to the
     // hand-off, without closing it. The arms whose cost scales with
     // embedder callbacks or the payload — the admin endpoint, and a
     // fragment's reassembly, which may complete the ADU — go through the
-    // dispatch queue to the processing pool, so the door's caller (a CLA
-    // session awaiting its acknowledgement) waits on nothing heavier than a
-    // status swap and a queue push. The queue send never awaits a pool
-    // permit, so this is safe from pool tasks too.
+    // dispatch queue to the processing pool, so the entry point's caller (a
+    // CLA session awaiting its acknowledgement) waits on nothing heavier
+    // than a status swap and a queue push. The queue send never awaits a
+    // pool permit, so this is safe from pool tasks too.
     pub(super) async fn execute_admitted(
         &self,
         bundle: bundle::Bundle,
@@ -173,8 +173,8 @@ impl Dispatcher {
 
     // Execute a routing decision. Shared by `process_bundle` (which routes
     // at dispatch: the re-dispatch, poll, sweep, and recovery paths) and
-    // `execute_admitted` (the input doors' decision of record). A decision
-    // that proves stale at the hand-off lands in a failure arm whose park
+    // `execute_admitted` (the receptions' decision of record). A decision
+    // that proves stale at the hand-off lands in a failure arm whose retention
     // re-checks the table it was made against and re-enters dispatch; one
     // the hand-off accepts stands, so callers keep the window between the
     // decision and this call short.
@@ -185,7 +185,7 @@ impl Dispatcher {
         cla_registry: &cla::registry::ClaRegistry,
     ) {
         // A fragment this node reassembles is held, whatever its route, until
-        // the whole is rebuilt and re-enters at a door, where its security
+        // the whole is rebuilt and re-enters at reception, where its security
         // operations are processed (RFC 9172 §5.2) and it is routed anew.
         let fragment = bundle.id().fragment_info.is_some();
         let reassembles = fragment && self.reassembles(&bundle, &decision);
@@ -216,18 +216,19 @@ impl Dispatcher {
             }
             Some(routing::DispatchAction::Deliver(_)) if fragment => {
                 // A Classifier declined to reassemble it, and a raw fragment
-                // is never delivered: dropped, as the ingress gate drops one.
+                // is never delivered: dropped, as the admission checks drop
+                // one.
                 debug!("A fragment declined for reassembly cannot be delivered; dropped");
                 self.drop_bundle(bundle, ReasonCode::NoAdditionalInformation)
                     .await
             }
             Some(routing::DispatchAction::Deliver(service)) => {
                 if let Err(bundle) = service.deliver(bundle).await {
-                    // The service unregistered after the RIB lookup: park under
-                    // its canonical registration EID, the exact key the
+                    // The service unregistered after the RIB lookup: retain it
+                    // under its canonical registration EID, the exact key the
                     // re-registration poll matches.
-                    debug!("Service delivery queue closed, parking bundle");
-                    self.park_bundle(
+                    debug!("Service delivery queue closed, retaining bundle");
+                    self.retain_bundle(
                         bundle,
                         bundle::BundleStatus::WaitingForService {
                             service: service.eid().clone(),
@@ -245,7 +246,7 @@ impl Dispatcher {
                     // event re-dispatches it, rather than leaving it stranded
                     // in Dispatching/ForwardPending until lifetime expiry.
                     debug!("CLA forward failed, returning bundle to Waiting");
-                    self.park_bundle(bundle, bundle::BundleStatus::Waiting, &seen)
+                    self.retain_bundle(bundle, bundle::BundleStatus::Waiting, &seen)
                         .await
                 }
             }
@@ -261,7 +262,7 @@ impl Dispatcher {
                     Some(service) => bundle::BundleStatus::WaitingForService { service },
                     None => bundle::BundleStatus::Waiting,
                 };
-                self.park_bundle(bundle, status, &seen).await
+                self.retain_bundle(bundle, status, &seen).await
             }
         }
     }

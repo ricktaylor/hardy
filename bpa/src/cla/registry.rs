@@ -375,7 +375,7 @@ impl ClaRegistry {
             // entries: the ForwardPending/ForwardAckPending sweeps inside
             // remove_forward must run once no new send can re-enter the
             // queue (mirrors remove_peer). A send that lands after the
-            // close bounces and is parked back to Waiting by its caller.
+            // close bounces and is retained in Waiting by its caller.
             self.peers.remove(peer_id).await;
             for node_id in node_ids {
                 self.rib.remove_forward(node_id, peer_id).await;

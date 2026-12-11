@@ -9,7 +9,7 @@ use crate::bundle::arrival::{
 };
 
 impl Dispatcher {
-    // The cheap universal gates, checked before any report is built:
+    // The cheap universal checks, run before any report is built:
     // reporting enabled (off by default, §5.1), and a real report-to
     // endpoint — a null report-to requests nothing, and is reachable on the
     // §5.6 Step-4 block-flag path where no bundle-level request exists.

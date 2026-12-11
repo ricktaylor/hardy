@@ -74,7 +74,8 @@ pub(super) fn begin_payload_verification<'a>(
 /// no BCB covers.
 ///
 /// The key is resolved, and the additional authenticated data built, here;
-/// the gate has already reported a missing key (`Parsed::check`).
+/// the admission checks have already reported a missing key
+/// (`Parsed::check`).
 pub fn begin_payload_decryption(
     parsed: &Parsed,
     keys: &dyn KeySource,
@@ -106,9 +107,9 @@ pub fn begin_payload_decryption(
 /// the data of one received in plaintext.
 ///
 /// If `strict`, for the payload's acceptor, every operation begins, the
-/// gate having reported a missing key and an unsupported operation, which
-/// `Parsed::check` records; otherwise, for a verifier, an operation this node
-/// holds no key for or cannot process is passed over.
+/// admission checks having reported a missing key and an unsupported
+/// operation, which `Parsed::check` records; otherwise, for a verifier, an
+/// operation this node holds no key for or cannot process is passed over.
 pub fn begin_payload_verifiers(
     parsed: &Parsed,
     keys: &dyn KeySource,

@@ -57,7 +57,7 @@ pub struct Config {
     /// flight, whatever lane count it declares.
     pub delivery_lane_cap: NonZeroU32,
     pub max_bundle_size: Option<NonZeroU64>,
-    /// Pre-drain gate: require primary-block integrity protection
+    /// Admission checks: require primary-block integrity protection
     /// (RFC 9171 §4.3.1).
     pub primary_block_integrity: bool,
     /// Peers whose next hop requires legacy 2-element IPN EID encoding in
@@ -79,9 +79,9 @@ enum OfferOutcome {
     /// Terminal failure: drop with the reason (reported), or delete
     /// silently when the filter gave none.
     Dropped(bundle::Bundle, Option<ReasonCode>),
-    /// Park for a future opportunity, closing the park-vs-poll window
+    /// Retain for a future opportunity, closing the retain-vs-poll window
     /// against the routing snapshot captured when the flight began.
-    Parked(bundle::Bundle, bundle::BundleStatus, routing::RibSnapshot),
+    Retained(bundle::Bundle, bundle::BundleStatus, routing::RibSnapshot),
     /// Deliberate detach: the CLA owns the transfer (`Accepted`) and
     /// resolves the claim later via `transfer_outcome`.
     Detached(bundle::Bundle),
@@ -200,7 +200,7 @@ impl Dispatcher {
 
     // The cap as an in-memory accumulation bound: the wire cap, which the
     // construction-time clamp guarantees fits a `usize`.
-    // TODO: interim seam — the streaming pipeline derives the whole-bundle
+    // TODO: interim method — the streaming pipeline derives the whole-bundle
     // length in the u64 domain and spools payloads to storage, removing this
     // usize-domain bound entirely (see docs/streaming_pipeline_design.md).
     fn max_bundle_size_mem(&self) -> usize {
@@ -282,28 +282,28 @@ impl Dispatcher {
         self.delete_bundle(bundle).await
     }
 
-    /// Park a claimed bundle for a future opportunity, closing the
-    /// park-vs-poll window.
+    /// Retain a claimed bundle for a future opportunity, closing the
+    /// retain-vs-poll window.
     ///
-    /// The park is a conditional swap: the reaper or a sweep can resolve the
-    /// bundle at any await, and a park must never resurrect a tombstone. On
+    /// The retention is a conditional swap: the reaper or a sweep can resolve the
+    /// bundle at any await, and a retention must never resurrect a tombstone. On
     /// a win, if the route table changed while the bundle was in flight
     /// (`seen` is captured when the flight begins), the event's poll took
-    /// its snapshot before this park was visible and cannot have seen the
+    /// its snapshot before this retention was visible and cannot have seen the
     /// bundle — so re-enter dispatch once instead of sleeping. Re-dispatch
     /// only fires when the table actually changed, so a deterministic
-    /// failure cannot spin; and a racing poll that *did* see the park
+    /// failure cannot spin; and a racing poll that *did* see the retention
     /// arbitrates through the claim-back CAS, so exactly one side proceeds.
     ///
     /// A re-dispatch discards the in-hand copy and re-enters from the
     /// persisted representation ([`reenter_dispatch`](Self::reenter_dispatch)).
-    pub async fn park_bundle(
+    pub async fn retain_bundle(
         &self,
         mut bundle: bundle::Bundle,
-        parked: bundle::BundleStatus,
+        status: bundle::BundleStatus,
         seen: &routing::RibSnapshot,
     ) {
-        if !self.store.swap_status(&mut bundle, &parked).await {
+        if !self.store.swap_status(&mut bundle, &status).await {
             debug!("Bundle already resolved, dropping duplicate copy");
             return;
         }
@@ -314,16 +314,16 @@ impl Dispatcher {
                 .swap_status(&mut bundle, &bundle::BundleStatus::Dispatching)
                 .await
         {
-            debug!("Routing changed mid-flight, re-dispatching parked bundle");
+            debug!("Routing changed mid-flight, re-dispatching retained bundle");
             return self.reenter_dispatch(bundle.id()).await;
         }
 
         self.store.watch_bundle(bundle).await
     }
 
-    /// Re-enters dispatch for a parked bundle the caller has just re-claimed
+    /// Re-enters dispatch for a retained bundle the caller has just re-claimed
     /// into `Dispatching`, from its persisted record rather than the copy in
-    /// memory: parks persist status only, and the delivery door's failure exit
+    /// memory: retentions persist status only, and the delivery's failure exit
     /// hands in a bundle whose block index is the attempt's rebuild (the
     /// Deliver Rewriters' edits), whose extents no longer index the stored
     /// bytes.
@@ -354,7 +354,7 @@ impl Dispatcher {
             OfferOutcome::Completed(bundle) => {
                 // The terminal claim is a conditional tombstone: a
                 // concurrent resolver (a peer sweep mid-transfer, a restart
-                // re-park) may have got there first, and losing the claim
+                // retention) may have got there first, and losing the claim
                 // means its resolution has gone out — this one stays silent
                 // rather than contradict it.
                 if !self.store.tombstone_if(&bundle).await {
@@ -383,14 +383,14 @@ impl Dispatcher {
             }
             OfferOutcome::Dropped(bundle, Some(reason)) => self.drop_bundle(bundle, reason).await,
             OfferOutcome::Dropped(bundle, None) => self.delete_bundle(bundle).await,
-            OfferOutcome::Parked(bundle, parked, seen) => {
-                self.park_bundle(bundle, parked, &seen).await
+            OfferOutcome::Retained(bundle, status, seen) => {
+                self.retain_bundle(bundle, status, &seen).await
             }
             OfferOutcome::Detached(bundle) => {
                 // The counterparty owns the hand-off and resolves the claim
                 // later (`transfer_outcome`). The watch stays armed even
                 // though the expiry pass defers this status: if a peer
-                // sweep parks the bundle before its expiry, the live entry
+                // sweep retains the bundle before its expiry, the live entry
                 // still reaps it promptly.
                 self.store.watch_bundle(bundle).await
             }
@@ -492,7 +492,7 @@ fn edit_received<'a>(
 ) -> Result<Editor<'a>, Bpv7Error> {
     let bundle = &parsed.bundle;
     // The editor reads the arrival's keys and the plaintext its header pass
-    // and gate decrypted, so nothing is decrypted twice.
+    // and admission checks decrypted, so nothing is decrypted twice.
     let mut editor = editor
         .with_key_source(keys)
         .with_decrypted(&parsed.decrypted);
@@ -580,8 +580,8 @@ fn refused_removal(error: &editor::Error) -> Option<u64> {
 /// Removing the BCB operation removes with it, all or none, those on the
 /// encrypted BIB over the block and on that BIB's other targets
 /// (RFC 9172 §3.9); one an earlier acceptance already removed is left as it
-/// is. Every refusal is of an operation the header pass or the gate checked,
-/// so it is a BPA bug, and fatal.
+/// is. Every refusal is of an operation checked in the header pass or the
+/// admission checks, so it is a BPA bug, and fatal.
 fn accept_operations(
     editor: &mut Editor<'_>,
     number: u64,
@@ -614,7 +614,7 @@ fn taken_already(error: &editor::Error) -> bool {
     )
 }
 
-/// Returns the storage name of a bundle an output door loads.
+/// Returns the storage name of a bundle a per-attempt header rewrite loads.
 fn stored_name(bundle: &bundle::Bundle) -> &str {
     bundle
         .metadata

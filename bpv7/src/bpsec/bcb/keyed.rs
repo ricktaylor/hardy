@@ -24,9 +24,10 @@ use crate::{
 /// That includes keyed state the context cannot avoid: see the
 /// per-context decryptor's documentation for what it holds and how it is
 /// zeroized. Under BCB-AES-GCM it collects the ciphertext and decrypts it
-/// whole at [`finish`](Self::finish); an incremental AES-GCM, which checks
-/// the tag in constant time before releasing any plaintext, can replace
-/// that without changing this interface.
+/// whole at [`finish`](Self::finish). An incremental AES-GCM would return
+/// plaintext from [`update`](Self::update), which changes this interface,
+/// and that plaintext is unauthenticated until `finish` checks the tag, so
+/// a consumer commits none of it before then.
 #[allow(clippy::upper_case_acronyms)]
 #[allow(non_camel_case_types)]
 #[derive(Debug)]

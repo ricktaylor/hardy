@@ -159,10 +159,10 @@ pub trait MetadataStorage: Send + Sync {
 
     /// Resets all bundles with status `BundleStatus::DeliverPending { service }`
     /// to `WaitingForService { service }`: the service has unregistered, so its
-    /// queued deliveries re-park to await the next registration (the local
-    /// analogue of [`reset_peer_queue`](Self::reset_peer_queue)). In-flight
-    /// deliveries (`DeliveryAckPending`) are untouched — they resolve
-    /// themselves. Returns the number of bundles reset.
+    /// queued deliveries are retained again to await the next registration
+    /// (the local analogue of [`reset_peer_queue`](Self::reset_peer_queue)).
+    /// In-flight deliveries (`DeliveryAckPending`) are untouched — they
+    /// resolve themselves. Returns the number of bundles reset.
     async fn reset_service_queue(&self, service: &Eid) -> Result<u64>;
 
     /// Pushes live bundles, ordered by expiry ascending, to `stream`, until

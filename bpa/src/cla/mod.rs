@@ -35,7 +35,7 @@ pub enum Error {
     #[error("The bundle stream was cancelled before completion")]
     StreamCancelled,
 
-    /// The bundle exceeds a size limit. Raised at the ingress door when
+    /// The bundle exceeds a size limit. Raised at reception when
     /// a received stream grows past the BPA's `max_bundle_size`, and by
     /// transport-backed sinks (e.g. gRPC) when a pre-flight size check
     /// fails, instead of letting the oversized message break the
@@ -182,7 +182,7 @@ impl core::fmt::Display for ClaAddress {
 /// convergence layers that learn their peer's acceptance later: returning
 /// early frees the egress lane while that acknowledgement is in flight, so
 /// a session can pipeline many transfers concurrently. This deferred
-/// callback is the pipelining seam — a `forward` that awaited the final
+/// callback is what allows pipelining — a `forward` that awaited the final
 /// outcome would serialize every lane on a wire round-trip. Local delivery
 /// has no analogue of `Accepted` because `on_deliver` completes in-process,
 /// with no round-trip to wait out.
@@ -406,7 +406,7 @@ pub trait Cla: Send + Sync {
     ///
     /// An `Err` reports a transfer that did not complete:
     /// [`Error::StreamCancelled`] re-enters the bundle into dispatch at once,
-    /// and any other error parks it until the next routing or link event.
+    /// and any other error retains it until the next routing or link event.
     async fn forward(
         &self,
         lane: Option<u32>,

@@ -23,10 +23,10 @@ pub enum ReassemblyResult {
     NotReady,
     /// All fragments arrived and the ADU was successfully reassembled.
     /// `received_at` is the earliest arrival time across the fragment set: the
-    /// ADU has been arriving since its first fragment, and the ingress gate's
-    /// expiry estimate for no-clock sources (creation = received_at − age)
-    /// under-ages the bundle by the whole reassembly window if the reassembled
-    /// bundle carries a later fragment's arrival time.
+    /// ADU has been arriving since its first fragment, and the admission
+    /// checks' expiry estimate for no-clock sources (creation = received_at −
+    /// age) under-ages the bundle by the whole reassembly window if the
+    /// reassembled bundle carries a later fragment's arrival time.
     /// `origin` is the provenance of that earliest-arriving fragment, carried
     /// onto the reassembled bundle for the same reason.
     Done {
@@ -70,7 +70,7 @@ impl Store {
         for (bundle_id, storage_name, _) in fragments.adus.values() {
             self.delete_data(storage_name).await;
             self.tombstone_metadata(bundle_id).await;
-            // Only the polled siblings were parked to AduFragment; the trigger
+            // Only the polled siblings were retained as AduFragment; the trigger
             // fragment (the one completing the set) is still in its own status,
             // so decrement its own gauge label, not AduFragment's.
             let state = if bundle_id == bundle.id() {
@@ -285,8 +285,8 @@ impl Store {
                 debug!("Fragment 0 extends beyond total ADU length: {}", first.0);
                 return None;
             }
-            // The record's extent was validated against these bytes at the
-            // door, so one beyond them is a BPA bug or storage corruption,
+            // The record's extent was validated against these bytes at
+            // reception, so one beyond them is a BPA bug or storage corruption,
             // and fatal.
             let payload = old_data
                 .get(range)
@@ -326,7 +326,7 @@ impl Store {
             };
 
             let data = self.load_whole(storage_name).await?;
-            // The extent was validated against these bytes at the door.
+            // The extent was validated against these bytes at reception.
             let adu = data
                 .get(range)
                 .trace_expect("A stored fragment's payload extent lies within its bytes");
@@ -383,7 +383,8 @@ impl Store {
 
     // INTERIM BUFFERING: reassembly merges whole fragments, so it gathers each
     // stored load into one buffer. A stored bundle was bounded and validated
-    // at a door and its load never fails, so the gather neither caps nor errs.
+    // at reception and its load never fails, so the gather neither caps nor
+    // errs.
     async fn load_whole(&self, storage_name: &str) -> Option<Bytes> {
         let mut stream = self.load(storage_name).await?;
         Some(

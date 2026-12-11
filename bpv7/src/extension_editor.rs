@@ -5,7 +5,7 @@
 //! a borrow it never exposes, and the owner rebuilds the bundle once the
 //! handle is gone. Some owner privileges are absent by construction — there
 //! are no primary-field setters and no way to add or manage a BIB or BCB —
-//! and the target gates refuse the rest at call time with a typed
+//! and checks on the target refuse the rest at call time with a typed
 //! [`Error`](enum@Error): the primary and payload blocks, the reserved block
 //! types, and security blocks as targets. A caller's no-match path is an
 //! `Err`, never a review convention. Editing a block under existing BPSec
@@ -16,7 +16,7 @@
 //!
 //! Blocks inserted through this editor are valid targets for its own
 //! `replace`/`remove`: a fresh insert is by definition an uncovered
-//! extension block, so every gate above still holds.
+//! extension block, so every check above still holds.
 //!
 //! An edit that would make a malformed bundle is refused at call time instead
 //! of failing at the owner's rebuild or at the receiver's decoders. What the
@@ -55,8 +55,8 @@ use crate::{
 #[derive(Debug, Error)]
 pub enum Error {
     /// The operation names a block kind outside the extension scope: the
-    /// payload and primary blocks are never editable here, and BIB/BCB
-    /// are the BPSec seams' monopoly.
+    /// payload and primary blocks are never editable here, and only BPSec
+    /// edits BIB/BCB.
     #[error("An ExtensionEditor cannot edit {0:?} blocks")]
     ReservedType(Type),
 

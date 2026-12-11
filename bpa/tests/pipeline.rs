@@ -914,7 +914,7 @@ async fn receive_in(cla: &PipelineCla, inbound: Bytes, segments: usize) {
         split.push(Segment::Final(last));
     }
     let (tx, mut rx) = bounded(1);
-    // A gate that rejects the bundle returns before draining the rest,
+    // An admission rejection returns before draining the rest,
     // which the producer then stops sending.
     let handle = spawn(async move {
         for segment in split {
@@ -1196,8 +1196,8 @@ fn protected_block(
 }
 
 // An announced block's BCB, the BCB over its encrypted BIB, and its BIB
-// operation are processed and removed at the gate, before the bundle is
-// first stored.
+// operation are processed and removed in the admission checks, before the
+// bundle is first stored.
 #[cfg(feature = "rfc9173")]
 #[tokio::test]
 async fn an_announced_block_is_stored_without_its_operations() {
@@ -2352,7 +2352,7 @@ async fn an_announced_primary_block_without_its_key_deletes_the_bundle() {
     );
 }
 
-// A block the ingress gate schedules for §E removal, an unrecognised block
+// A block the admission checks schedule for §E removal, an unrecognised block
 // flagged `delete_block_on_failure`, leaves the bundle before it is first
 // stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2635,7 +2635,7 @@ async fn scheduled_removal_is_absent_at_delivery() {
         del.blocks
             .values()
             .all(|b| b.block_type != Type::Unrecognised(999)),
-        "the deferred removal is applied at the deliver door"
+        "the deferred removal is applied at delivery"
     );
     assert!(del.blocks.contains_key(&1), "the payload survives");
 
@@ -2644,7 +2644,7 @@ async fn scheduled_removal_is_absent_at_delivery() {
 
 // Splices an unrecognised block (type 999, block 2) flagged
 // `delete_block_on_failure` between `base`'s primary and its first
-// canonical block: the ingress gate schedules it for removal.
+// canonical block: the admission checks schedule it for removal.
 fn with_deletable_unknown(base: &Bytes) -> Bytes {
     let unknown = emit_array(Some(5), |a| {
         a.emit(&999u64); // Unrecognised block type.
@@ -3108,7 +3108,7 @@ async fn service_unregister_cancels_parked_send() {
     bpa.shutdown().await;
 }
 
-// The raw service door carries a bundle as its service built it: a block
+// A raw originate carries a bundle as its service built it: a block
 // CLA ingress would remove is the receiving nodes' to handle by its flags,
 // so it is stored and forwarded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3173,7 +3173,7 @@ async fn service_streamed_send_rejects_spoofed_source() {
     bpa.shutdown().await;
 }
 
-// Sends `data` through the raw service door, returning its verdict.
+// Sends `data` as a raw originate, returning its verdict.
 async fn originate_raw(svc: &EchoService, data: Bytes) -> services::Result<Id> {
     let (tx, mut rx) = bounded(1);
     tx.send(Segment::Final(data)).await.unwrap();
@@ -3181,7 +3181,7 @@ async fn originate_raw(svc: &EchoService, data: Bytes) -> services::Result<Id> {
     svc.sink.get().unwrap().send(&mut rx).await
 }
 
-// Sends `data` through the raw service door and returns the bundle the
+// Sends `data` as a raw originate and returns the bundle the
 // CLA forwards: origination admitted it.
 async fn originate_raw_and_forward(
     svc: &EchoService,
@@ -3906,7 +3906,7 @@ async fn cla_streamed_ingress_truncation_is_refused() {
     bpa.shutdown().await;
 }
 
-// A CLA-door node with an application on ipn:0.1.42, for the abandoned
+// A CLA-reception node with an application on ipn:0.1.42, for the abandoned
 // transfer tests: the BPA, the application's delivery receiver, and the CLA.
 async fn abandoned_transfer_setup() -> (
     Bpa,
@@ -4140,7 +4140,7 @@ async fn segmented_payload_local_delivery() {
 }
 
 // The first copy is committed, and tombstoned once delivered, so the
-// replay's duplicate probe fires at the ingress gate while its payload
+// replay's duplicate probe fires in the admission checks while its payload
 // source is still parked, and the transfer is acked without spooling a byte.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn duplicate_arrival_never_awaits_the_payload() {
@@ -4173,8 +4173,8 @@ async fn duplicate_arrival_never_awaits_the_payload() {
     let inbound = build_bundle(&remote_source, &local_dest, &payload);
 
     // The original, delivered whole, commits its record and enters its id in
-    // the gates' recently-committed cache; delivery tombstones the record, but
-    // the probe answers from the cached id.
+    // the admission checks' recently-committed cache; delivery tombstones the
+    // record, but the probe answers from the cached id.
     let mut stream = SegmentReceiver::new(&inbound, 1000);
     assert_eq!(
         cla.sink
@@ -4191,9 +4191,9 @@ async fn duplicate_arrival_never_awaits_the_payload() {
         .expect("Timeout waiting for first delivery")
         .expect("Channel closed");
 
-    // The replay's payload parks forever, so the gate's duplicate probe must
-    // settle the transfer without it. The timeout only bounds a regression: a
-    // door that waits for the payload parks forever.
+    // The replay's payload parks forever, so the admission checks' duplicate
+    // probe must settle the transfer without it. The timeout only bounds a
+    // regression: a reception that waits for the payload parks forever.
     let mut replay = ParkedReceiver::new(&inbound, 1000, 3);
     let acceptance = timeout(
         tokio::time::Duration::from_secs(5),
@@ -4241,11 +4241,11 @@ fn build_hop_exhausted_bundle(source: &Eid, destination: &Eid, payload: &[u8]) -
     Bytes::from(data)
 }
 
-// The RFC 9171 §5.4 early-reject gate drops a bundle that fails a
+// The RFC 9171 §5.4 early-reject admission checks drop a bundle that fails a
 // header-only check before its payload tail is drained, so the CLA never
 // spools a gigantic invalid payload.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn segmented_gate_drops_before_draining_payload() {
+async fn segmented_admission_drops_before_draining_payload() {
     let node_id = IpnNodeId {
         allocator_id: 0,
         node_number: 1,
@@ -4274,7 +4274,7 @@ async fn segmented_gate_drops_before_draining_payload() {
     let local_dest: Eid = "ipn:0.1.42".parse().unwrap();
     let payload = vec![0xA5_u8; 20_000];
 
-    // Expired — gated on lifetime; the payload tail must stay un-pulled.
+    // Expired — dropped on lifetime; the payload tail must stay un-pulled.
     let bundle = build_expired_bundle(&remote_source, &local_dest, &payload);
     let mut stream = SegmentReceiver::new(&bundle, 1000);
     assert_eq!(
@@ -4286,7 +4286,7 @@ async fn segmented_gate_drops_before_draining_payload() {
         "expired bundle must be dropped before the payload tail is drained"
     );
 
-    // Hop-exhausted — gated on hop count; same expectation.
+    // Hop-exhausted — dropped on hop count; same expectation.
     let bundle = build_hop_exhausted_bundle(&remote_source, &local_dest, &payload);
     let mut stream = SegmentReceiver::new(&bundle, 1000);
     assert_eq!(
@@ -4298,9 +4298,9 @@ async fn segmented_gate_drops_before_draining_payload() {
         "hop-exhausted bundle must be dropped before the payload tail is drained"
     );
 
-    // Control: a valid bundle of the same size passes the gate, drains fully,
-    // and delivers, so the gated bundles' un-pulled segments are the gate at
-    // work, not a stalled stream.
+    // Control: a valid bundle of the same size passes the admission checks,
+    // drains fully, and delivers, so the dropped bundles' un-pulled segments
+    // are the admission checks at work, not a stalled stream.
     let valid = build_bundle(&remote_source, &local_dest, &payload);
     let mut stream = SegmentReceiver::new(&valid, 1000);
     assert_eq!(
@@ -4322,7 +4322,7 @@ async fn segmented_gate_drops_before_draining_payload() {
     assert_eq!(delivered.as_ref(), payload.as_slice());
     assert!(
         app_rx.is_empty(),
-        "neither gated bundle should have been delivered"
+        "neither dropped bundle should have been delivered"
     );
 
     bpa.shutdown().await;
@@ -4332,7 +4332,7 @@ async fn segmented_gate_drops_before_draining_payload() {
 // §6.1.1 record; an expired arrival is treated as if it never arrived and
 // emits nothing, so that it cannot amplify traffic.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gate_reports_hop_exhaustion_but_not_expiry() {
+async fn admission_reports_hop_exhaustion_but_not_expiry() {
     let node_id = IpnNodeId {
         allocator_id: 0,
         node_number: 1,
@@ -4411,7 +4411,7 @@ async fn gate_reports_hop_exhaustion_but_not_expiry() {
     let parsed = parse(report).expect("Failed to parse forwarded bundle");
     assert!(
         parsed.bundle.primary.flags.is_admin_record,
-        "only status reports may leave the node for a gated bundle"
+        "only status reports may leave the node for a bundle the admission checks drop"
     );
     assert_eq!(parsed.bundle.primary.destination, remote_source);
     let body = parsed
@@ -4457,8 +4457,8 @@ async fn gate_reports_hop_exhaustion_but_not_expiry() {
 }
 
 // A CRC mismatch the drain's `ValidatingReceiver` detects after the header
-// pass is reported as a gate drop is (RFC 9171 §5.6, §5.10); the transfer is
-// accepted, as resending cannot make the content valid.
+// pass is reported as an admission drop is (RFC 9171 §5.6, §5.10); the
+// transfer is accepted, as resending cannot make the content valid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drain_failure_reports_reception_then_deletion() {
     let node_id = IpnNodeId {
@@ -4496,7 +4496,7 @@ async fn drain_failure_reports_reception_then_deletion() {
     let dest: Eid = "ipn:0.2.99".parse().unwrap();
 
     // In CLA-sized chunks the payload block is incomplete when the header
-    // parses, so the payload streams through the validating drain, where one
+    // parses, so the payload streams through payload validation, where one
     // corrupt byte deep in its body fails the CRC.
     let (_, data) = Builder::new(remote_source.clone(), dest)
         .with_flags(Flags {
@@ -4563,9 +4563,10 @@ async fn drain_failure_reports_reception_then_deletion() {
     );
 }
 
-// A header-pass failure with a recoverable bundle id is reported as a gate
-// or drain drop is, citing `BlockUnsupported` (RFC 9171 §5.6 Step 4); the
-// transfer is accepted, as resending cannot make the content valid.
+// A header-pass failure with a recoverable bundle id is reported as an
+// admission or drain drop is, citing `BlockUnsupported` (RFC 9171
+// §5.6 Step 4); the transfer is accepted, as resending cannot make the
+// content valid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn header_failure_reports_reception_then_deletion() {
     let node_id = IpnNodeId {
@@ -4783,8 +4784,8 @@ async fn step4_block_flag_report_survives_delete_bundle() {
 }
 
 // RFC 9171 §5.6 Step 4: with no deletion asserted, the record's one reason
-// belongs to the reception assertion, so a hop-exhausted gate drop must not
-// replace `BlockUnsupported` with `NoAdditionalInformation`.
+// belongs to the reception assertion, so a hop-exhausted admission drop
+// must not replace `BlockUnsupported` with `NoAdditionalInformation`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reception_only_reject_carries_step4_reason() {
     let node_id = IpnNodeId {
@@ -5430,9 +5431,9 @@ async fn ingress_disposes_of_a_payload_declared_to_u64_max() {
     headers.extend_from_slice(&[0x86, 0x01, 0x01, 0x04, 0x02, 0x5b]);
     headers.extend_from_slice(&len.to_be_bytes());
 
-    // The headers arrive whole and the source then parks forever, so a door
-    // that admitted the declaration would wait on the payload. The timeout
-    // only bounds a regression.
+    // The headers arrive whole and the source then parks forever, so a
+    // reception that admitted the declaration would wait on the payload. The
+    // timeout only bounds a regression.
     let mut stream = ParkedReceiver::new(&headers, headers.len(), 1);
     assert_eq!(
         timeout(
@@ -5544,8 +5545,9 @@ async fn throughput() {
     eprintln!("Throughput: {count} bundles in {duration:.2?} = {bundles_per_sec:.0} bundles/sec",);
 
     // REQ-13 (>1000 bundles/sec, in memory) is measured by the criterion
-    // benchmark, not gated: a wall-clock gate here fails under build load.
-    // This test pins that every bundle arrives, and reports the rate.
+    // benchmark, not asserted: a wall-clock assertion here fails under
+    // build load. This test pins that every bundle arrives, and reports the
+    // rate.
 
     // `bpa.shutdown()` is not called: 1000 ForwardPending bundles in metadata
     // make the internal poller re-poll indefinitely during shutdown. The BPA
@@ -5817,7 +5819,7 @@ impl Classifier for KeyingClassifier {
 }
 
 // A Classifier-written `route_key` persists in the record's metadata and
-// drives the RIB lookup. Without it the unrouted bundle parks Waiting
+// drives the RIB lookup. Without it the unrouted bundle is retained in Waiting
 // forever, so the forward event is the proof.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn classifier_route_key_drives_the_lookup() {
@@ -5884,7 +5886,7 @@ impl Classifier for LocalKeyingClassifier {
     }
 }
 
-// A bundle parks under the inputs its lookup walked: one keyed onto a
+// A bundle is retained under the inputs its lookup walked: one keyed onto a
 // foreign EID waits for a route to its key, not for its destination's
 // service.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5918,7 +5920,7 @@ async fn a_keyed_local_destination_waits_for_its_key_route() {
     .unwrap();
 
     // A fresh arrival executes its routing decision before the CLA's
-    // dispatch returns, so the bundle has parked once it does: nothing
+    // dispatch returns, so the bundle has been retained once it does: nothing
     // routes its key yet.
     let (bundle, data) = Builder::new("ipn:0.3.1".parse().unwrap(), "ipn:0.1.77".parse().unwrap())
         .with_payload(Cow::Borrowed(b"Keyed away".as_slice()))
@@ -6058,8 +6060,8 @@ async fn dispatcher_handles_on_deliver_err() {
     .expect("dispatcher must call on_deliver")
     .unwrap();
 
-    // No quiesce is needed: the failed delivery's park re-checks the routing
-    // snapshot, so the bundle reaches the new receiver whether the park lands
+    // No quiesce is needed: the failed delivery's retention re-checks the routing
+    // snapshot, so the bundle reaches the new receiver whether the retention lands
     // before or after this registration's `WaitingForService` poll.
     failing.sink.get().unwrap().unregister().await;
     let (receiver, received_rx) = TestApp::new();
@@ -6073,7 +6075,7 @@ async fn dispatcher_handles_on_deliver_err() {
         received_rx.recv_async(),
     )
     .await
-    .expect("parked bundle must be re-delivered on re-registration")
+    .expect("retained bundle must be re-delivered on re-registration")
     .unwrap();
     assert_eq!(payload, Bytes::from_static(b"payload"));
 
@@ -6428,7 +6430,7 @@ struct BlockingCla {
     failure: fn() -> cla::Error,
 }
 
-// A synchronous failure that parks the bundle: any error but a cancellation.
+// A synchronous failure that retains the bundle: any error but a cancellation.
 fn transfer_failed() -> cla::Error {
     cla::Error::Internal("the transfer failed".into())
 }
@@ -6482,10 +6484,10 @@ impl Cla for BlockingCla {
 }
 
 // The route event's poll cannot see the bundle, claimed ForwardAckPending,
-// so the second offer can only come from the failure's park re-checking the
+// so the second offer can only come from the failure's retention re-checking the
 // routing snapshot captured when the transfer began.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn forward_failure_park_recheck_redispatches() {
+async fn forward_failure_retention_recheck_redispatches() {
     let bpa = Bpa::builder().build().await.unwrap();
     bpa.start(false).await;
 
@@ -6549,12 +6551,12 @@ async fn forward_failure_park_recheck_redispatches() {
         .await
         .unwrap();
 
-    // The synchronous failure parks the bundle, and the park detects the
+    // The synchronous failure retains the bundle, and the retention detects the
     // mid-flight routing change and re-dispatches.
     release_tx.send(()).expect("CLA gone");
     let offer = timeout(Duration::from_secs(5), offered_rx.recv_async())
         .await
-        .expect("The park's recheck must re-dispatch the bundle")
+        .expect("The retention's recheck must re-dispatch the bundle")
         .unwrap();
     assert_eq!(offer, id);
 
@@ -6562,7 +6564,7 @@ async fn forward_failure_park_recheck_redispatches() {
 }
 
 // A synchronous forward failure must not resurrect a bundle that was
-// resolved while its transfer was in flight: the failure's Waiting park is
+// resolved while its transfer was in flight: the failure's Waiting retention is
 // conditional and loses against the terminal claim.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forward_failure_never_resurrects_resolved_bundle() {
@@ -6664,7 +6666,7 @@ async fn assert_failure_never_resurrects(failure: fn() -> cla::Error) {
     // reaper's terminal claim would leave it (delete wins every race).
     metadata_store.tombstone(&id).await.unwrap();
 
-    // The failure's claim (the park, or the cancellation's re-claim) must lose
+    // The failure's claim (the retention, or the cancellation's re-claim) must lose
     // against the tombstone. `shutdown` joins the egress pollers and the
     // dispatch pool, so the resolution has fully run when it returns.
     release_tx.send(()).expect("CLA gone");
@@ -6719,7 +6721,7 @@ async fn cancelled_transfer_yields_to_a_live_status_change() {
     assert!(offered_rx.is_empty(), "the bundle was offered again");
 }
 
-// The config-gated RFC 9171 validity check at the pre-drain gate.
+// The config-gated RFC 9171 validity check among the admission checks.
 
 // Feeds `data` to the BPA through the CLA sink as one `Final` segment.
 async fn dispatch_inbound(cla: &PipelineCla, data: Bytes) {
@@ -6743,7 +6745,7 @@ async fn dispatch_inbound(cla: &PipelineCla, data: Bytes) {
 
 // Builds a strict-or-relaxed BPA around a local application at ipn:0.1.42,
 // returning the delivery channel.
-async fn gate_fixture(
+async fn admission_fixture(
     configure: impl FnOnce(BpaBuilder) -> BpaBuilder,
 ) -> (Bpa, Arc<PipelineCla>, flume::Receiver<(Eid, Bytes)>) {
     let node_ids = NodeIds::try_from(
@@ -6806,10 +6808,10 @@ fn clockless_ageless_bundle(source: Eid, destination: Eid) -> Bytes {
 }
 
 // RFC 9171 §4.3.1: with the default strict config, a primary block with
-// neither CRC nor BIB coverage is rejected at the pre-drain gate.
+// neither CRC nor BIB coverage is rejected in the admission checks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gate_rejects_unprotected_primary_block() {
-    let (bpa, cla, app_rx) = gate_fixture(|b| b).await;
+async fn admission_rejects_unprotected_primary_block() {
+    let (bpa, cla, app_rx) = admission_fixture(|b| b).await;
 
     dispatch_inbound(&cla, unprotected_primary_bundle()).await;
 
@@ -6818,15 +6820,15 @@ async fn gate_rejects_unprotected_primary_block() {
     bpa.shutdown().await;
     assert!(
         app_rx.is_empty(),
-        "an unprotected primary block must be rejected at the gate"
+        "an unprotected primary block must be rejected in the admission checks"
     );
 }
 
 // `primary_block_integrity(false)` relaxes the §4.3.1 check: the same
 // bundle is admitted and delivered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn relaxed_gate_admits_unprotected_primary_block() {
-    let (bpa, cla, app_rx) = gate_fixture(|b| b.primary_block_integrity(false)).await;
+async fn relaxed_admission_admits_unprotected_primary_block() {
+    let (bpa, cla, app_rx) = admission_fixture(|b| b.primary_block_integrity(false)).await;
 
     dispatch_inbound(&cla, unprotected_primary_bundle()).await;
 
@@ -7063,8 +7065,8 @@ async fn peer_removed_mid_construction_is_withdrawn() {
     bpa.shutdown().await;
 }
 
-// A Drop route rejects the bundle at the ingress gate before its payload is
-// drained. A reasoned Drop reports as any gated drop, with the combined
+// A Drop route rejects the bundle in the admission checks before its payload
+// is drained. A reasoned Drop reports as any admission drop, with the combined
 // reception and deletion record; a silent Drop sends no report at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn early_route_drop_never_awaits_the_payload() {
@@ -7206,9 +7208,9 @@ impl RoutingAgent for SinkAgent {
     async fn on_unregister(&self) {}
 }
 
-// The gate decides again at the commit when the table changed during the
-// drain, so a route withdrawn while the payload is still arriving does not
-// carry the bundle.
+// The admission checks' routing decision is made again at the commit when
+// the table changed during the drain, so a route withdrawn while the payload
+// is still arriving does not carry the bundle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_route_changed_during_the_drain_is_decided_again() {
     let node_ids = NodeIds::try_from(
@@ -7301,8 +7303,8 @@ async fn a_route_changed_during_the_drain_is_decided_again() {
         .await
         .unwrap();
 
-    // The gate decided on the old route; move it to the new peer while the
-    // payload is still arriving.
+    // The admission checks decided on the old route; move it to the new
+    // peer while the payload is still arriving.
     assert!(
         routes
             .add_route("ipn:0.3.*".parse().unwrap(), new_via, 1)
@@ -7464,10 +7466,10 @@ async fn an_admin_record_does_not_hold_the_arriving_cla() {
     bpa.shutdown().await;
 }
 
-// The originate door: the validation split, routing, and the error surface.
+// Originate reception: the validation split, routing, and the error surface.
 
-// Unlike the CLA gate, the originate door never sends a status report,
-// whatever the report flags: the error return is the originator's
+// Unlike the CLA admission checks, originate reception never sends a status
+// report, whatever the report flags: the error return is the originator's
 // notification, so even a silent Drop route surfaces as `Dropped(None)`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn originate_route_drop_never_awaits_the_payload() {
@@ -7517,8 +7519,8 @@ async fn originate_route_drop_never_awaits_the_payload() {
         )))
     ));
 
-    // Silent Drop: the originator still gets an error where the CLA gate
-    // drops silently.
+    // Silent Drop: the originator still gets an error where the CLA admission
+    // checks drop silently.
     let data = oversized("ipn:0.9.98");
     let mut stream = ParkedReceiver::new(&data, 1000, 3);
     let result = timeout(
@@ -7537,9 +7539,9 @@ async fn originate_route_drop_never_awaits_the_payload() {
     );
 }
 
-// The ADU doors refuse a bundle that expires at creation, as the raw door's
-// admission gate does: a zero lifetime surfaces as `Dropped(LifetimeExpired)`
-// with nothing admitted, whole-buffer or streamed.
+// ADU originate reception refuses a bundle that expires at creation, as the
+// raw originate admission checks do: a zero lifetime surfaces as
+// `Dropped(LifetimeExpired)` with nothing admitted, whole-buffer or streamed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adu_originate_refuses_a_zero_lifetime() {
     let (bpa, _svc, forwarded_rx, _) = streamed_originate_setup().await;
@@ -7564,8 +7566,9 @@ async fn adu_originate_refuses_a_zero_lifetime() {
         Err(services::Error::Dropped(Some(ReasonCode::LifetimeExpired)))
     ));
 
-    // The streamed door, the same refusal before the payload is pulled: the
-    // source pends forever if pulled. The timeout only bounds a regression.
+    // The streamed originate, the same refusal before the payload is
+    // pulled: the source pends forever if pulled. The timeout only bounds a
+    // regression.
     let mut stream = ParkedReceiver::new(b"expired", 7, 0);
     let result = timeout(
         Duration::from_secs(5),
@@ -7589,12 +7592,12 @@ async fn adu_originate_refuses_a_zero_lifetime() {
     assert!(forwarded_rx.is_empty(), "nothing was admitted");
 }
 
-// The raw door carries the validation the ADU door does not: the hop
+// A raw originate carries the validation an ADU originate does not: the hop
 // admission check and RFC 9171's config-gated validity check, each
 // surfacing as `Dropped(reason)`, and the parse's refusal of a clockless
 // bundle without a Bundle Age block, as `InvalidBundle`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn raw_originate_applies_the_admission_gates() {
+async fn raw_originate_applies_the_admission_checks() {
     let (bpa, svc, forwarded_rx, source_eid) = streamed_originate_setup().await;
     let dest: Eid = "ipn:0.2.1".parse().unwrap();
 
@@ -7650,7 +7653,7 @@ async fn raw_originate_rejects_a_fragment() {
 
     // A valid bundle rewritten as a self-declared fragment: the editor sets
     // the fragment flag from `fragment_info` and re-emits canonical bytes, so
-    // only the fragment can trip the door.
+    // only the fragment can trip the admission checks.
     let (_, data) = Builder::new(source_eid, dest)
         .with_payload(Cow::Borrowed(b"a piece of an adu".as_slice()))
         .build(CreationTimestamp::now())
@@ -7677,7 +7680,7 @@ async fn raw_originate_rejects_a_fragment() {
 }
 
 // A duplicate raw send surfaces `DuplicateBundle` to the caller — service
-// bundles carry service-authored ids, so the door cannot retry for them —
+// bundles carry service-authored ids, so reception cannot retry for them —
 // and the first copy is unaffected: forwarded exactly once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raw_originate_duplicate_surfaces_to_the_caller() {
@@ -7711,7 +7714,7 @@ async fn raw_originate_duplicate_surfaces_to_the_caller() {
     assert!(forwarded_rx.is_empty(), "the duplicate must not forward");
 }
 
-// Once the first send commits, a replay through the raw door is refused
+// Once the first send commits, a replayed raw originate is refused
 // while its payload source is still parked: the caller's stream is never
 // drained for a bundle the node already holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7736,9 +7739,9 @@ async fn raw_originate_duplicate_never_awaits_the_payload() {
         .expect("Timeout waiting for forwarded bundle")
         .expect("Channel closed");
 
-    // The duplicate must surface from the gate probe, not from an insert that
-    // waited on the whole payload. The timeout only bounds a regression: a
-    // door that waits for the payload parks forever.
+    // The duplicate must surface from the admission probe, not from an
+    // insert that waited on the whole payload. The timeout only bounds a
+    // regression: a reception that waits for the payload parks forever.
     let mut replay = ParkedReceiver::new(&data, 1000, 3);
     let result = timeout(
         Duration::from_secs(5),
@@ -7878,7 +7881,7 @@ async fn a_duplicate_after_a_restart_is_refused_at_the_insert() {
 }
 
 // Both payload sources park after their first segments, so a refusal that
-// returns at all proves the door never drained the payload; each reports a
+// returns at all proves reception never drained the payload; each reports a
 // declared size rather than a count of bytes taken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oversized_originate_refuses_before_the_payload() {
@@ -8086,7 +8089,7 @@ async fn configured_endpoints_activate_at_start() {
     bpa.shutdown().await;
 }
 
-// The streamed ADU door, `ApplicationSink::send_streamed`.
+// The streamed ADU originate, `ApplicationSink::send_streamed`.
 
 // The ids differ only by creation timestamp; the streamed form parses
 // canonically, so the CRC computed as the payload streams is the CRC a
@@ -9370,12 +9373,12 @@ async fn a_local_destination_accepts_a_block_signed_with_the_payload() {
     }
 }
 
-// The gate decrypts the BIB over the payload as the payload's acceptor, and
-// checks it against the plaintext all the same: a BIB that fails under
-// another key deletes the bundle.
+// The admission checks decrypt the BIB over the payload as the payload's
+// acceptor, and check it against the plaintext all the same: a BIB that
+// fails under another key deletes the bundle.
 #[cfg(feature = "rfc9173")]
 #[tokio::test]
-async fn a_local_destination_checks_a_payload_bib_the_gate_decrypted() {
+async fn a_local_destination_checks_a_payload_bib_admission_decrypted() {
     let source: Eid = "ipn:0.2.1".parse().unwrap();
     for segments in [1, 3] {
         let (inbound, keys) = with_protected_payload_and_previous_node(ScopeFlags::default());
@@ -9459,31 +9462,31 @@ async fn stored_whole_from(saved_rx: &flume::Receiver<Bytes>, source: &Eid) -> P
     }
 }
 
-// Metadata storage that reports every fragment parked for reassembly: each
+// Metadata storage that reports every fragment retained for reassembly: each
 // successful swap into `AduFragment`, by bundle id.
 #[cfg(feature = "rfc9173")]
-struct FragmentParks {
+struct FragmentRetentions {
     inner: MetadataMemStorage,
-    parked_tx: flume::Sender<Id>,
+    retained_tx: flume::Sender<Id>,
 }
 
 #[cfg(feature = "rfc9173")]
-impl FragmentParks {
+impl FragmentRetentions {
     fn new() -> (Arc<Self>, flume::Receiver<Id>) {
-        let (parked_tx, parked_rx) = flume::unbounded();
+        let (retained_tx, retained_rx) = flume::unbounded();
         (
             Arc::new(Self {
                 inner: MetadataMemStorage::new(None),
-                parked_tx,
+                retained_tx,
             }),
-            parked_rx,
+            retained_rx,
         )
     }
 }
 
 #[cfg(feature = "rfc9173")]
 #[async_trait]
-impl MetadataStorage for FragmentParks {
+impl MetadataStorage for FragmentRetentions {
     async fn get(&self, bundle_id: &Id) -> StorageResult<Option<Bundle>> {
         self.inner.get(bundle_id).await
     }
@@ -9500,7 +9503,7 @@ impl MetadataStorage for FragmentParks {
     ) -> StorageResult<bool> {
         let swapped = self.inner.swap_status(bundle_id, expected, status).await?;
         if swapped && matches!(status, BundleStatus::AduFragment { .. }) {
-            let _ = self.parked_tx.send(bundle_id.clone());
+            let _ = self.retained_tx.send(bundle_id.clone());
         }
         Ok(swapped)
     }
@@ -9574,13 +9577,13 @@ impl MetadataStorage for FragmentParks {
     }
 }
 
-// The next fragment parked for reassembly.
+// The next fragment retained for reassembly.
 #[cfg(feature = "rfc9173")]
-async fn parked(parked_rx: &flume::Receiver<Id>) -> Id {
+async fn retained(retained_rx: &flume::Receiver<Id>) -> Id {
     // Event-driven wait; the timeout only bounds a regression.
-    timeout(Duration::from_secs(5), parked_rx.recv_async())
+    timeout(Duration::from_secs(5), retained_rx.recv_async())
         .await
-        .expect("timeout waiting for the park")
+        .expect("timeout waiting for the retention")
         .expect("channel closed")
 }
 
@@ -9762,15 +9765,15 @@ async fn a_relay_leaves_a_fragments_plaintext_payload_bib_unchecked() {
 
 // RFC 9172 §5.2: the reassembled bundle keeps fragment 0's BIB over the
 // restored payload and is stored without it once the check passes.
-// Fragment 1 is received once fragment 0 is parked for reassembly.
+// Fragment 1 is received once fragment 0 is retained for reassembly.
 #[cfg(feature = "rfc9173")]
 #[tokio::test]
 async fn a_destination_verifies_a_signed_payload_once_reassembled() {
     let (inbound, plaintext, keys) = with_protected_payload(LOCAL, true, false);
     let source: Eid = "ipn:0.2.1".parse().unwrap();
     let (first, second) = fragments(&inbound, 4000);
-    let (parks, parked_rx) = FragmentParks::new();
-    let (bpa, cla, saved_rx, _, _) = keyed_node(keys, None, Some(parks)).await;
+    let (retentions, retained_rx) = FragmentRetentions::new();
+    let (bpa, cla, saved_rx, _, _) = keyed_node(keys, None, Some(retentions)).await;
 
     receive_in(&cla, first.clone(), 1).await;
     assert_eq!(
@@ -9778,7 +9781,7 @@ async fn a_destination_verifies_a_signed_payload_once_reassembled() {
         first,
         "fragment 0 is stored as received"
     );
-    assert!(parked(&parked_rx).await.fragment_info.is_some());
+    assert!(retained(&retained_rx).await.fragment_info.is_some());
     receive_in(&cla, second, 3).await;
 
     let whole = stored_whole_from(&saved_rx, &source).await;
@@ -9804,7 +9807,7 @@ async fn a_destination_verifies_a_signed_payload_once_reassembled() {
 }
 
 // A fragment tampered in transit fails the check the destination makes over
-// the reassembled whole: the bundle is deleted at the door it re-enters,
+// the reassembled whole: the bundle is deleted as it re-enters reception,
 // "Failed security operation", and nothing of it is left in storage.
 #[cfg(feature = "rfc9173")]
 #[tokio::test]
@@ -9821,11 +9824,11 @@ async fn a_tampered_fragment_fails_the_check_over_the_reassembled_payload() {
         data[last] ^= 0x01;
         Bytes::from(data)
     };
-    let (parks, parked_rx) = FragmentParks::new();
-    let (bpa, cla, saved_rx, deleted_rx, sent_rx) = keyed_node(keys, None, Some(parks)).await;
+    let (retentions, retained_rx) = FragmentRetentions::new();
+    let (bpa, cla, saved_rx, deleted_rx, sent_rx) = keyed_node(keys, None, Some(retentions)).await;
 
     receive_in(&cla, first, 1).await;
-    parked(&parked_rx).await;
+    retained(&retained_rx).await;
     receive_in(&cla, second, 1).await;
 
     assert_eq!(
@@ -9845,11 +9848,11 @@ async fn a_destination_decrypts_an_encrypted_payload_once_reassembled() {
     let (inbound, plaintext, keys) = with_protected_payload(LOCAL, true, true);
     let source: Eid = "ipn:0.2.1".parse().unwrap();
     let (first, second) = fragments(&inbound, 4000);
-    let (parks, parked_rx) = FragmentParks::new();
-    let (bpa, cla, saved_rx, _, _) = keyed_node(keys, None, Some(parks)).await;
+    let (retentions, retained_rx) = FragmentRetentions::new();
+    let (bpa, cla, saved_rx, _, _) = keyed_node(keys, None, Some(retentions)).await;
 
     receive_in(&cla, first, 1).await;
-    parked(&parked_rx).await;
+    retained(&retained_rx).await;
     receive_in(&cla, second, 3).await;
 
     let whole = stored_whole_from(&saved_rx, &source).await;
@@ -10027,20 +10030,20 @@ async fn a_relay_forwards_a_fragment_with_its_per_hop_blocks_replaced() {
     bpa.shutdown().await;
 }
 
-// A fragment without a creation time passes the lifetime gate on its Bundle
-// Age, under no operation, to reassembly: the whole, with fragment 0's
-// Bundle Age as received, is stored.
+// A fragment without a creation time passes the lifetime admission check on
+// its Bundle Age, under no operation, to reassembly: the whole, with
+// fragment 0's Bundle Age as received, is stored.
 #[cfg(feature = "rfc9173")]
 #[tokio::test]
-async fn an_unclocked_fragment_passes_the_gate_to_reassembly() {
+async fn an_unclocked_fragment_passes_admission_to_reassembly() {
     let (inbound, plaintext) = unclocked_with_bundle_age();
     let source: Eid = "ipn:0.9.1".parse().unwrap();
     let (first, second) = fragments(&inbound, 4000);
-    let (parks, parked_rx) = FragmentParks::new();
-    let (bpa, cla, saved_rx, _, _) = keyed_node(Vec::new(), None, Some(parks)).await;
+    let (retentions, retained_rx) = FragmentRetentions::new();
+    let (bpa, cla, saved_rx, _, _) = keyed_node(Vec::new(), None, Some(retentions)).await;
 
     receive_in(&cla, first, 1).await;
-    parked(&parked_rx).await;
+    retained(&retained_rx).await;
     receive_in(&cla, second, 1).await;
 
     let whole = stored_whole_from(&saved_rx, &source).await;
@@ -10054,7 +10057,7 @@ async fn an_unclocked_fragment_passes_the_gate_to_reassembly() {
 }
 
 // An ADU over the size cap is never rebuilt: the whole would be held in
-// memory only to be refused by the cap at the door. Each fragment is
+// memory only to be refused by the cap at reception. Each fragment is
 // dropped as it arrives, reported as "Depleted storage".
 #[cfg(feature = "rfc9173")]
 #[tokio::test]
@@ -10096,11 +10099,12 @@ async fn a_classifier_claims_a_transit_fragment_set_for_reassembly() {
     let (inbound, plaintext, keys) = with_protected_payload(REMOTE, true, false);
     let source: Eid = "ipn:0.2.1".parse().unwrap();
     let (first, second) = fragments(&inbound, 4000);
-    let (parks, parked_rx) = FragmentParks::new();
-    let (bpa, cla, _, _, sent_rx) = keyed_node(keys, reassembling(Some(true)), Some(parks)).await;
+    let (retentions, retained_rx) = FragmentRetentions::new();
+    let (bpa, cla, _, _, sent_rx) =
+        keyed_node(keys, reassembling(Some(true)), Some(retentions)).await;
 
     receive_in(&cla, first, 1).await;
-    parked(&parked_rx).await;
+    retained(&retained_rx).await;
     receive_in(&cla, second, 1).await;
 
     let whole = forwarded_from(&sent_rx, &source).await;
@@ -10117,8 +10121,8 @@ async fn a_classifier_claims_a_transit_fragment_set_for_reassembly() {
 }
 
 // A Classifier declines to reassemble a fragment addressed here: it is
-// dropped at the gate and reported, and nothing is stored, since a raw
-// fragment is never delivered.
+// dropped in the admission checks and reported, and nothing is stored,
+// since a raw fragment is never delivered.
 #[cfg(feature = "rfc9173")]
 #[tokio::test]
 async fn a_classifier_declines_a_fragment_addressed_here() {

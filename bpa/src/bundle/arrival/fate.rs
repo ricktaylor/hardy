@@ -1,6 +1,6 @@
 //! A failure's fate (RFC 9172 §5.1.1, §5.1.2) a pass over an arrival
-//! applies to what it finds, and the gate's one pass over the blocks the
-//! Ingress chain announced.
+//! applies to what it finds, and the admission checks' one pass over the
+//! blocks the Ingress chain announced.
 
 use hardy_bpv7::{
     Bundle as Bpv7Bundle,
@@ -57,7 +57,7 @@ pub(super) struct Findings {
 }
 
 /// Decides a failure's fate (RFC 9172 §5.1.1, §5.1.2), for the header pass
-/// and the gate's acceptance alike.
+/// and the admission checks' acceptance alike.
 ///
 /// A target whose operation failed (Failed security operation, 15), that is
 /// under an integrity operation no valid bundle carries (Conflicting security
@@ -196,8 +196,8 @@ fn demands_report(bundle: &Bpv7Bundle, set: &HashSet<u64>) -> bool {
         })
 }
 
-/// The reason the gate's acceptance or verification of the blocks the Ingress
-/// chain announced deletes the bundle.
+/// The reason the admission checks' acceptance or verification of the blocks
+/// the Ingress chain announced deletes the bundle.
 #[derive(Debug, thiserror::Error)]
 pub enum Rejected {
     /// A fatal fate: an announced block the bundle cannot lose that this node
@@ -276,8 +276,8 @@ fn fate_with_missing(
     Ok(fate)
 }
 
-/// The outcome the gate's pass over the blocks the Ingress chain announced
-/// leaves for the ingress rewrite and the reception report.
+/// The outcome the admission checks' pass over the blocks the Ingress chain
+/// announced leaves for the ingress rewrite and the reception report.
 #[derive(Debug, Default)]
 pub struct Announced {
     /// The announced blocks whose operations this node accepted, with the
@@ -294,9 +294,9 @@ pub struct Announced {
     pub verify_payload_ciphertext: bool,
 }
 
-/// The gate's one pass over the blocks the Ingress chain announced, in this
-/// node's `roles` on each (RFC 9172 §5.1.1, §5.1.2), before anything is
-/// spooled: as an acceptor, [`Parsed::check`]
+/// The admission checks' one pass over the blocks the Ingress chain
+/// announced, in this node's `roles` on each (RFC 9172 §5.1.1, §5.1.2),
+/// before anything is spooled: as an acceptor, [`Parsed::check`]
 /// processes the operations it accepts, and as a verifier, a role a node
 /// that is not the acceptor "MAY attempt" and one announced is expected to
 /// fill, it checks what it verifies, a block's ciphertext here, its

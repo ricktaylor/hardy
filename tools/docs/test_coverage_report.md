@@ -27,7 +27,7 @@ Four inline tests cover `bp send`'s report resolution, nine what its arguments r
 
 ### `bp send` Integration Tests
 
-Test file: [`tools/tests/send.rs`](../tests/send.rs) — 8 tests running the `bp` binary against one in-process peer node it dials over TCPCLv4: a deletion report from the next hop (reason 6, exit status 1), a delivery report from a destination that sends nothing back, a reply ending a wait asked for without any report, a send without reports, a destination the command cannot route, dropped at the originate door (exit status 2, since the bundle never left this node, with the `--via` hint on standard error), a payload read from standard input with `--file -`, a wait that expires with nothing to report (exit status 0), and a deleting hop whose reception and deletion share one report, where only the deletion carries the reason code and both lines carry the node's own status time.
+Test file: [`tools/tests/send.rs`](../tests/send.rs) — 8 tests running the `bp` binary against one in-process peer node it dials over TCPCLv4: a deletion report from the next hop (reason 6, exit status 1), a delivery report from a destination that sends nothing back, a reply ending a wait asked for without any report, a send without reports, a destination the command cannot route, dropped at origination (exit status 2, since the bundle never left this node, with the `--via` hint on standard error), a payload read from standard input with `--file -`, a wait that expires with nothing to report (exit status 0), and a deleting hop whose reception and deletion share one report, where only the deletion carries the reason code and both lines carry the node's own status time.
 
 ### CLI Integration Tests
 

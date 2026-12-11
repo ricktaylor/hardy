@@ -1,14 +1,14 @@
-//! The originate doors: bundles entering the pipeline from local
+//! Originate reception: bundles entering the pipeline from local
 //! applications and services.
 //!
-//! Two doors with one admission stage. The ADU door
+//! Two receptions with one admission stage. ADU originate reception
 //! ([`originate`](Dispatcher::originate)) builds the bundle
 //! itself, so it performs no validation — the `Builder` emits valid bundles
-//! by construction. The raw door
+//! by construction. Raw originate reception
 //! ([`originate_raw`](Dispatcher::originate_raw))
 //! is a security boundary: service-provided bytes run the same strict
 //! parser and keyed header verification as CLA ingress. Both merge at
-//! [`originate_admit`](Dispatcher::originate_admit) — the gate decisions
+//! [`originate_admit`](Dispatcher::originate_admit) — the admission decisions
 //! (Originate chain, then the route lookup as the decision of record)
 //! settled ahead of the spool, one metadata write, and the routing
 //! decision executed as at CLA ingress. Every rejection is a
@@ -52,7 +52,7 @@ use crate::{
 };
 
 /// Count an origination refused with a reason code, labelled by it. Every
-/// such refusal at the originate doors increments this counter exactly once;
+/// such refusal at originate reception increments this counter exactly once;
 /// a new refusal site calls this rather than respelling the counter name and
 /// label vocabulary.
 fn count_originated_dropped(reason: &ReasonCode) {
@@ -61,8 +61,8 @@ fn count_originated_dropped(reason: &ReasonCode) {
 }
 
 impl Dispatcher {
-    /// Originate a bundle around a resident application payload (the ADU
-    /// door).
+    /// Originate a bundle around a resident application payload (ADU
+    /// originate reception).
     ///
     /// Pure sugar over [`originate_streamed`](Self::originate_streamed): a
     /// resident payload is a one-segment stream (`Bytes` is a
@@ -89,7 +89,7 @@ impl Dispatcher {
     }
 
     /// Originate a bundle around an application payload supplied as a
-    /// segment stream (the streamed ADU door).
+    /// segment stream (streamed ADU originate reception).
     ///
     /// The stream must deliver exactly `total_len` payload bytes — the
     /// declaration frames the wire form before the first pull — and an
@@ -194,18 +194,19 @@ impl Dispatcher {
         };
 
         // A zero lifetime expires at creation: refused before a payload byte
-        // is pulled, as the raw door's admission gate refuses an expired
+        // is pulled, as the raw-originate admission checks refuse an expired
         // bundle. The Builder cannot make a hop-exhausted bundle, so lifetime
-        // is the one admission check this door needs.
+        // is the one admission check this reception needs.
         if record.has_expired() {
             count_originated_dropped(&ReasonCode::LifetimeExpired);
             return Err(Error::Dropped(Some(ReasonCode::LifetimeExpired)));
         }
 
-        // The Originate chain's payload peek, held before the gate as the raw
-        // door's header pass holds it: the app's first payload bytes join the
-        // prefix the gate reads. A bundle the shared stage refuses by size
-        // pulls nothing, and an Originate chain with no peek declared holds nothing.
+        // The Originate chain's payload peek, held before the admission
+        // checks as raw originate reception's header pass holds it: the app's
+        // first payload bytes join the prefix the admission checks read. A
+        // bundle the shared stage refuses by size pulls nothing, and an
+        // Originate chain with no peek declared holds nothing.
         let admissible = record.bpv7.encoded_len() <= self.max_bundle_size_wire();
         let peek = if admissible {
             self.filters.originate.peek
@@ -225,16 +226,16 @@ impl Dispatcher {
         .await
     }
 
-    /// Originate a service-built bundle from a segment stream (the raw
-    /// door, for the low-level `Service` trait).
+    /// Originate a service-built bundle from a segment stream (raw
+    /// originate reception, for the low-level `Service` trait).
     ///
-    /// This is a security boundary — services are not trusted — so the raw
-    /// door carries all the validation the ADU door doesn't: the stream
-    /// runs the same strict parser and keyed header verification as CLA
-    /// ingress (non-canonical input is rejected, never rewritten; the
-    /// bytes are stored and forwarded as received), the source must match
-    /// the registered endpoint, a fragment is rejected outright
-    /// ([`FragmentedBundle`](Error::FragmentedBundle) —
+    /// This is a security boundary — services are not trusted — so raw
+    /// originate reception carries all the validation ADU originate
+    /// reception doesn't: the stream runs the same strict parser and keyed
+    /// header verification as CLA ingress (non-canonical input is rejected,
+    /// never rewritten; the bytes are stored and forwarded as received), the
+    /// source must match the registered endpoint, a fragment is rejected
+    /// outright ([`FragmentedBundle`](Error::FragmentedBundle) —
     /// fragmentation is a forwarding-time action, never a source-time
     /// one), and the lifetime/hop admission and config-gated RFC 9171
     /// validity checks apply at the same pre-drain
@@ -293,7 +294,7 @@ impl Dispatcher {
         // Fragmentation is a forwarding-time action (RFC 9171 §5.8): a
         // source never emits fragments, and admitting one would let a
         // service fabricate pieces of an ADU it never sent whole. A header
-        // fact, settled before the gates with nothing spooled.
+        // fact, settled before the admission checks with nothing spooled.
         if hv.parsed.bundle.primary.id.fragment_info.is_some() {
             return Err(Error::FragmentedBundle);
         }
@@ -302,15 +303,15 @@ impl Dispatcher {
 
         // Lifetime/hop admission and the config-gated RFC 9171 validity
         // check, at the same pre-drain seat as CLA ingress: parse-validated
-        // service bytes can trip any of them, where the ADU door, whose
-        // Builder cannot make a hop-exhausted bundle, checks lifetime alone.
-        // Nothing is stored yet — a rejection is purely an error to the
-        // caller.
-        if let Some(reason) = hv.gate_reason(metadata.received_at()) {
+        // service bytes can trip any of them, where ADU originate reception,
+        // whose Builder cannot make a hop-exhausted bundle, checks lifetime
+        // alone. Nothing is stored yet — a rejection is purely an error to
+        // the caller.
+        if let Some(reason) = hv.admission_reason(metadata.received_at()) {
             count_originated_dropped(&reason);
             return Err(Error::Dropped(Some(reason)));
         }
-        if let Some(reason) = self.rfc9171_gate_reason(&hv) {
+        if let Some(reason) = self.rfc9171_admission_reason(&hv) {
             count_originated_dropped(&reason);
             return Err(Error::Dropped(Some(reason)));
         }
@@ -351,17 +352,17 @@ impl Dispatcher {
             status: BundleStatus::Dispatching,
         };
 
-        // Early duplicate probe, before the decorator and the gate
+        // Early duplicate probe, before the decorator and the admission
         // decisions: raw bytes are externally shaped, so a replay here is
         // incoming-duplicate traffic exactly as at CLA ingress, settled for
         // the price of a cache lookup without consuming the caller's
-        // stream. The ADU doors carry no probe — their ids are freshly
-        // generated, and a collision settles at insert_metadata's atomic
-        // refusal. Advisory only: copies racing in concurrently, ids past
-        // the cache's horizon, and a cold cache after restart all settle
-        // at that same refusal.
+        // stream. ADU originate reception carries no probe — its ids are
+        // freshly generated, and a collision settles at insert_metadata's
+        // atomic refusal. Advisory only: copies racing in concurrently, ids
+        // past the cache's horizon, and a cold cache after restart all
+        // settle at that same refusal.
         if self.store.seen_recently(record.id()) {
-            debug!("Duplicate bundle detected at the originate gate");
+            debug!("Duplicate bundle detected in the originate admission checks");
             return Err(Error::DuplicateBundle);
         }
 
@@ -389,9 +390,10 @@ impl Dispatcher {
                     ValidationFailure::IntegrityFailed { .. } => {
                         Error::InvalidBundle(BpsecError::IntegrityCheckFailed.into())
                     }
-                    // A source accepts nothing, so its door decrypts nothing.
+                    // A source accepts nothing, so its reception decrypts
+                    // nothing.
                     ValidationFailure::DecryptionFailed => {
-                        unreachable!("the originate door decrypts no payload")
+                        unreachable!("originate reception decrypts no payload")
                     }
                 }
             })
@@ -399,22 +401,24 @@ impl Dispatcher {
         .await
     }
 
-    // The shared admission stage where the originate doors merge: the gate
-    // decisions (Originate chain, then the route lookup — the decision of
-    // record) settle first, the spool follows, the door's stream verdict
-    // settles against the save, and the admitted record is written once and
-    // its routing decision executed through `execute_admitted`, as for a
-    // fresh CLA arrival. Only the admin-endpoint arm transits the dispatch
-    // queue (no origination is a fragment: the raw door rejects one, and the
-    // Builder cannot make one); a crash between the insert and the execution
-    // recovers through restart's `Dispatching` arm.
+    // The shared admission stage where both originate receptions merge: the
+    // admission decisions (Originate chain, then the route lookup — the
+    // decision of record) settle first, the spool follows, the reception's
+    // stream verdict settles against the save, and the admitted record is
+    // written once and its routing decision executed through
+    // `execute_admitted`, as for a fresh CLA arrival. Only the admin-endpoint
+    // arm transits the dispatch queue (no origination is a fragment: raw
+    // originate reception rejects one, and the Builder cannot make one); a
+    // crash between the insert and the execution recovers through restart's
+    // `Dispatching` arm.
     //
-    // `stream` is the door's whole-bundle byte source (`head` included);
-    // `settle` maps the door's post-drain verdict — a `ValidatingReceiver`'s
-    // `finish` at the raw door, a `BuiltReceiver`'s length verdict at the
-    // ADU door — to the caller's error surface. Each decorator fails the
-    // pull that meets a rejecting verdict, so a rejected stream is never
-    // committed, and the metadata write follows the verdict.
+    // `stream` is the reception's whole-bundle byte source (`head` included);
+    // `settle` maps the reception's post-drain verdict — a
+    // `ValidatingReceiver`'s `finish` at raw originate reception, a
+    // `BuiltReceiver`'s length verdict at ADU originate reception — to the
+    // caller's error surface. Each decorator fails the pull that meets a
+    // rejecting verdict, so a rejected stream is never committed, and the
+    // metadata write follows the verdict.
     async fn originate_admit<S, F>(
         &self,
         bundle: Bundle,
@@ -427,7 +431,7 @@ impl Dispatcher {
         S: Receiver<Segment>,
         F: FnOnce(S) -> Result<(), Error>,
     {
-        // The declared wire size bounds both doors before a byte spools.
+        // The declared wire size bounds both receptions before a byte spools.
         // The comparison stays in u64: the declaration may exceed this
         // target's address space.
         let declared = bundle.bpv7.encoded_len();
@@ -440,26 +444,27 @@ impl Dispatcher {
             });
         }
 
-        // The gate decisions settle before a byte spools, so a rejection
+        // The admission decisions settle before a byte spools, so a rejection
         // returns here with nothing spooled, never awaiting the payload.
-        let (mut bundle, decision) = self.decide_at_originate_gate(bundle, head, bcbs)?;
+        let (mut bundle, decision) = self.decide_originate_admission(bundle, head, bcbs)?;
 
         // Drain the whole wire form into the store, bounded by
         // `max_bundle_size` as the defensive backstop.
         let max_size = self.max_bundle_size_mem();
         let outcome = self.store.save(&mut stream, max_size).await;
 
-        // Each door's decorator fails the pull that meets a rejecting verdict,
-        // the stream's `Final` included, so the drain never commits a stream
-        // its verdict rejects.
+        // Each reception's decorator fails the pull that meets a rejecting
+        // verdict, the stream's `Final` included, so the drain never commits
+        // a stream its verdict rejects.
         let (storage_name, data_len) = match settle(stream) {
             Ok(()) => match outcome {
                 Ok(save) => save,
-                // The door's decorator saw a clean stream, so a drain
+                // The reception's decorator saw a clean stream, so a drain
                 // failure is the transport's: the producer went away. The
                 // drain's defensive bound cannot trip here: the declared
-                // wire size was bounded before the gate, and both doors'
-                // decorators end the stream at the declaration.
+                // wire size was bounded before the admission checks, and
+                // both receptions' decorators end the stream at the
+                // declaration.
                 Err(ConcatError::Cancelled) => return Err(Error::StreamCancelled),
                 Err(ConcatError::TooLarge { size, max }) => {
                     return Err(Error::PayloadTooLarge {
@@ -479,7 +484,7 @@ impl Dispatcher {
 
         // `insert_metadata` is the authoritative atomic duplicate check;
         // the duplicate loses its staged data and `DuplicateBundle`
-        // surfaces to the door's caller.
+        // surfaces to the originate's caller.
         if !self.store.insert_metadata(&bundle).await {
             if let Some(storage_name) = &bundle.metadata.storage_name {
                 self.store.delete_data(storage_name).await;
@@ -501,13 +506,13 @@ impl Dispatcher {
         Ok(bundle_id)
     }
 
-    // The gate decisions for an originated record: the Originate chain on
+    // The admission decisions for an originated record: the Originate chain on
     // the resident prefix (the headers and any held peek), then the route
-    // lookup — the decision of record, mirroring `decide_at_gate` at CLA
+    // lookup — the decision of record, mirroring `decide_admission` at CLA
     // ingress. Runs before the payload spools; an `Err` returns with nothing
     // spooled or persisted, so a rejected bundle never awaits its payload
     // past the peek.
-    fn decide_at_originate_gate(
+    fn decide_originate_admission(
         &self,
         mut bundle: Bundle,
         head: Bytes,
@@ -532,17 +537,18 @@ impl Dispatcher {
             return Err(Error::Dropped(reason));
         }
 
-        // Route at the door — the decision of record for this origination,
-        // carrying the table it was made against: the commit decides again
-        // if the table changed during the drain. An explicit Drop route
-        // rejects here — doomed traffic is never persisted — and the
-        // originator always gets an error: even a reasonless (silent) Drop
-        // surfaces as `Dropped(None)`, where the CLA gate drops silently.
+        // Route in the admission checks — the decision of record for this
+        // origination, carrying the table it was made against: the commit
+        // decides again if the table changed during the drain. An explicit
+        // Drop route rejects here — doomed traffic is never persisted — and
+        // the originator always gets an error: even a reasonless (silent)
+        // Drop surfaces as `Dropped(None)`, where the CLA admission checks
+        // drop silently.
         let decision = self.rib.decide(&bundle.bpv7, &bundle.metadata);
         if let Some(DispatchAction::Drop(reason)) = decision.action {
             let label = reason.unwrap_or(ReasonCode::NoAdditionalInformation);
             count_originated_dropped(&label);
-            debug!("Route lookup drops the bundle at the originate door: {label:?}");
+            debug!("Route lookup drops the bundle in the originate admission checks: {label:?}");
             return Err(Error::Dropped(reason));
         }
 
@@ -552,8 +558,8 @@ impl Dispatcher {
 
 // Why a [`BuiltReceiver`]'s stream ended early: the caller's payload did
 // not honour the declared length. Recorded rather than smuggled through
-// `RecvError`, so the door maps it to the caller's error surface after the
-// spool settles.
+// `RecvError`, so ADU originate reception maps it to the caller's error
+// surface after the spool settles.
 #[derive(Debug)]
 enum LengthViolation {
     // The payload ran past the declaration; `size` is the count at the
@@ -579,7 +585,7 @@ impl LengthViolation {
     }
 }
 
-// The build-side twin of the ingress door's validating decorator: presents
+// The build-side twin of CLA reception's validating decorator: presents
 // a [`Builder::build_stream`] output — the wire prefix, the caller's
 // payload stream, and the trailer continuation — as one
 // `Receiver<Segment>` carrying the whole wire form, ready to drain through
@@ -637,8 +643,8 @@ impl<'a> BuiltReceiver<'a> {
     // Holds the payload peek: pulls the caller's stream until the payload's
     // first `peek` bytes (all of it, if shorter) have arrived, each absorbed
     // as `recv` absorbs it, and joins them to the prefix, which is still
-    // yielded first. Returns the resident head the gate reads. A violation
-    // ends the hold with it, and a producer gone away with `None`.
+    // yielded first. Returns the resident head the admission checks read. A
+    // violation ends the hold with it, and a producer gone away with `None`.
     async fn hold(&mut self, peek: usize) -> Result<Bytes, Option<LengthViolation>> {
         let prefix = self.prefix.take().unwrap_or_default();
         let target = (peek as u64).min(self.declared);
@@ -796,10 +802,10 @@ mod tests {
         assert!(rx.into_violation().is_none());
     }
 
-    // A held peek joins the prefix and is yielded with it: the gate reads
-    // the payload's first bytes, and the drain still carries the whole wire
-    // form, byte-identical to the resident build. Holding pulls only the
-    // segments the peek needs.
+    // A held peek joins the prefix and is yielded with it: the admission
+    // checks read the payload's first bytes, and the drain still carries the
+    // whole wire form, byte-identical to the resident build. Holding pulls
+    // only the segments the peek needs.
     #[tokio::test]
     async fn a_held_peek_leads_the_whole_wire_form() {
         let payload: Vec<u8> = (0..PAYLOAD as u32).map(|i| i as u8).collect();
