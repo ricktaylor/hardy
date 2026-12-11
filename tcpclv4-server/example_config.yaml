@@ -34,6 +34,12 @@
   # The maximum number of transfers accepted but not yet resolved with an outcome, per peer (zero is rejected).
   #max-outstanding-transfers: 16
 
+  # A hard cap on the connections accepted from peers at once, across every
+  # listener. At the limit a listener stops accepting, so further peers wait
+  # in the kernel backlog. Connections this node dials are not counted (zero
+  # is rejected).
+  #max-accepted-connections: 256
+
   # The maximum incoming connection rate (connections per second).
   #connection-rate-limit: 64
 

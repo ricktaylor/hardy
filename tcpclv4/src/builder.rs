@@ -25,6 +25,7 @@ pub struct Tcpclv4Builder {
     transfer_mru: NonZeroU64,
     max_idle_connections: usize,
     max_outstanding_transfers: NonZeroUsize,
+    max_accepted_connections: NonZeroUsize,
     connection_rate_limit: NonZeroU32,
     contact_timeout: ContactTimeout,
     keepalive_interval: KeepaliveInterval,
@@ -42,6 +43,7 @@ impl Tcpclv4Builder {
     const DEFAULT_TRANSFER_MRU: NonZeroU64 = NonZeroU64::new(0x4000_0000).unwrap();
     const DEFAULT_MAX_IDLE_CONNECTIONS: usize = 6;
     const DEFAULT_MAX_OUTSTANDING_TRANSFERS: NonZeroUsize = NonZeroUsize::new(16).unwrap();
+    const DEFAULT_MAX_ACCEPTED_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
     const DEFAULT_CONNECTION_RATE_LIMIT: NonZeroU32 = NonZeroU32::new(64).unwrap();
     const DEFAULT_CONTACT_TIMEOUT: ContactTimeout = ContactTimeout::new(15).unwrap();
     const DEFAULT_KEEPALIVE_INTERVAL: KeepaliveInterval = KeepaliveInterval::new(60);
@@ -53,6 +55,7 @@ impl Tcpclv4Builder {
             transfer_mru: Self::DEFAULT_TRANSFER_MRU,
             max_idle_connections: Self::DEFAULT_MAX_IDLE_CONNECTIONS,
             max_outstanding_transfers: Self::DEFAULT_MAX_OUTSTANDING_TRANSFERS,
+            max_accepted_connections: Self::DEFAULT_MAX_ACCEPTED_CONNECTIONS,
             connection_rate_limit: Self::DEFAULT_CONNECTION_RATE_LIMIT,
             contact_timeout: Self::DEFAULT_CONTACT_TIMEOUT,
             keepalive_interval: Self::DEFAULT_KEEPALIVE_INTERVAL,
@@ -102,6 +105,14 @@ impl Tcpclv4Builder {
     /// Bounds the bundles held in memory by in-flight and queued transfers to each peer; at the limit, further forwards to that peer are held unanswered, which is the flow control back to the BPA. Default: 16.
     pub fn max_outstanding_transfers(mut self, limit: NonZeroUsize) -> Self {
         self.max_outstanding_transfers = limit;
+        self
+    }
+
+    /// Connections accepted from peers at once, across every listener.
+    ///
+    /// A permit is taken once a connection is accepted and held for the length of its session, so at the limit a listener holds one further connection and stops accepting, leaving the rest in the kernel's backlog rather than each holding a task, a socket and a reassembly buffer. Only accepted connections are counted; a connection this entity dialled is pooled per remote address under the soft cap of [`max_idle_connections`](Self::max_idle_connections). Default: 256, which stays under the 1024 descriptor soft limit common on Unix and admits some 42 Hardy peers each dialling a full pool of 6.
+    pub fn max_accepted_connections(mut self, limit: NonZeroUsize) -> Self {
+        self.max_accepted_connections = limit;
         self
     }
 
@@ -198,6 +209,7 @@ impl Tcpclv4Builder {
             self.transfer_mru,
             self.max_idle_connections,
             self.max_outstanding_transfers,
+            self.max_accepted_connections,
             tls,
         ))
     }
@@ -206,6 +218,7 @@ impl Tcpclv4Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
 
     // Every default matches its defining const, no listener exists
     // until one is added, and a plaintext build cannot fail.
@@ -218,6 +231,10 @@ mod tests {
         assert_eq!(
             builder.max_idle_connections,
             Tcpclv4Builder::DEFAULT_MAX_IDLE_CONNECTIONS
+        );
+        assert_eq!(
+            builder.max_accepted_connections,
+            Tcpclv4Builder::DEFAULT_MAX_ACCEPTED_CONNECTIONS
         );
         assert_eq!(
             builder.connection_rate_limit,
@@ -235,6 +252,20 @@ mod tests {
         builder
             .build()
             .expect("a dial-only plaintext build cannot fail");
+    }
+
+    // `tests/config.rs` cannot see the private field, so the mapping is
+    // proved here.
+    #[test]
+    fn max_accepted_connections_reaches_the_builder() {
+        let builder = Tcpclv4Builder::from(Config {
+            max_accepted_connections: NonZeroUsize::new(2),
+            ..Default::default()
+        });
+        assert_eq!(
+            builder.max_accepted_connections,
+            NonZeroUsize::new(2).unwrap()
+        );
     }
 
     // listen_default() is sugar for the IANA-registered address, kept

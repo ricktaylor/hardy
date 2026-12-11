@@ -60,6 +60,11 @@ pub struct Config {
     /// to each peer.
     pub max_outstanding_transfers: Option<NonZeroUsize>,
 
+    /// Connections accepted from peers at once, across every listener.
+    /// Only accepted connections are counted; a dialled one falls under
+    /// `max_idle_connections`.
+    pub max_accepted_connections: Option<NonZeroUsize>,
+
     /// Inbound connections accepted per second.
     pub connection_rate_limit: Option<NonZeroU32>,
 
@@ -175,6 +180,9 @@ impl From<Config> for Tcpclv4Builder {
         }
         if let Some(limit) = config.max_outstanding_transfers {
             builder = builder.max_outstanding_transfers(limit);
+        }
+        if let Some(limit) = config.max_accepted_connections {
+            builder = builder.max_accepted_connections(limit);
         }
         if let Some(rate) = config.connection_rate_limit {
             builder = builder.connection_rate_limit(rate);

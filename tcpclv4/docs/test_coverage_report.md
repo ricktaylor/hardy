@@ -37,9 +37,9 @@ All 9 current Low-Level Requirements 3.1.1 to 3.1.10 derived from REQ-3 are **ve
 
 Each test exercises bidirectional bundle transfer: contact header exchange, SESS_INIT negotiation, XFER_SEGMENT/XFER_ACK data transfer, and session teardown. See [`PLAN-INTEROP-01`](../../tests/interop/docs/test_plan.md) for details.
 
-### Unit Tests (119 tests)
+### Unit Tests (122 tests)
 
-The crate has 119 unit tests in `src/` and 15 integration tests in `tests/config.rs`. The table maps the tests for the planned UT-TCP scenarios. The rest cover session pooling, the connection registry and its adjacencies, the writer task, the receive-side transfer state machine and the ingest task, TLS material, the builder, the entity's dial path, the TLS handshake and the SESS_TERM reply under the contact deadline, none of which the plan lists as a scenario.
+The crate has 122 unit tests in `src/` and 15 integration tests in `tests/config.rs`. The table maps the tests for the planned UT-TCP scenarios. The rest cover session pooling, the connection registry and its adjacencies, the writer task, the receive-side transfer state machine and the ingest task, TLS material, the builder, the entity's dial path, the TLS handshake and the SESS_TERM reply under the contact deadline, none of which the plan lists as a scenario.
 
 | Test ID | File | Tests | Scope |
 | :--- | :--- | :--- | :--- |
@@ -63,7 +63,7 @@ The crate has 119 unit tests in `src/` and 15 integration tests in `tests/config
 | Passive (listener) | `fuzz_targets/passive.rs` | Implemented |
 | Active (connector) | `fuzz_targets/active.rs` | Implemented |
 
-**Totals:** 4 interop test suites, 119 unit tests, 15 integration tests, 2 fuzz targets.
+**Totals:** 4 interop test suites, 122 unit tests, 15 integration tests, 2 fuzz targets.
 
 ## 3. Coverage vs Plan
 
@@ -175,4 +175,4 @@ Both targets achieve similar coverage (~48%) as they now exercise the full sessi
 
 ## 7. Conclusion
 
-The TCPCLv4 crate has 119 unit tests, 15 integration tests, 4 interop test suites, and 2 fuzz targets. The component scenarios TCP-01..10 are covered: 9 by interop testing against 4 independent implementations, and TCP-08 (protocol error handling) by adversarial fuzz testing; TCP-12 and TCP-13 are covered by unit tests. All 12 unit test scenarios are implemented. All 10 LLRs (3.1.1 through 3.1.10) are verified as Pass. The only remaining gap is the scaling tests (Full Activity scope).
+The TCPCLv4 crate has 122 unit tests, 15 integration tests, 4 interop test suites, and 2 fuzz targets. The component scenarios TCP-01..10 are covered: 9 by interop testing against 4 independent implementations, and TCP-08 (protocol error handling) by adversarial fuzz testing; TCP-12 and TCP-13 are covered by unit tests. All 12 unit test scenarios are implemented. All 10 LLRs (3.1.1 through 3.1.10) are verified as Pass. The only remaining gap is the scaling tests (Full Activity scope).

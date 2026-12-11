@@ -6,8 +6,9 @@ use core::{
 use std::{io::ErrorKind, net::TcpListener as StdTcpListener, sync::Arc};
 
 use hardy_async::TaskPool;
-use tokio::{net::TcpListener, time::sleep};
+use tokio::{net::TcpListener, sync::Semaphore, time::sleep};
 use tower::{ServiceBuilder, ServiceExt as _, service_fn};
+use trace_err::*;
 #[cfg(feature = "instrument")]
 use tracing::instrument;
 use tracing::{debug, error, info};
@@ -21,6 +22,7 @@ const ACCEPT_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 pub struct Listener {
     pub connection_rate_limit: NonZeroU32,
+    pub connection_permits: Arc<Semaphore>,
     pub context: ConnectionContext,
 }
 
@@ -101,11 +103,23 @@ impl Listener {
                 }
             };
 
+            // A permit is held for the length of a session, so at the limit
+            // this connection waits here and the rest in the kernel's backlog.
+            let Some(permit) = cancel_token
+                .run_until_cancelled(self.connection_permits.clone().acquire_owned())
+                .await
+                .transpose()
+                .trace_expect("Connection permit semaphore closed")
+            else {
+                break;
+            };
+
             debug!(%remote_addr, "New TCP connection");
             // The contact runs in its own task, so a slow one does not delay
             // the next accept.
             let context = self.context.clone();
             hardy_async::spawn!(tasks, "passive_session_task", async move {
+                let _permit = permit;
                 context.new_contact(stream, remote_addr).await
             });
         }

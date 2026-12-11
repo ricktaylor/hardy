@@ -111,7 +111,8 @@ impl ConnectionContext {
         // RFC 9174 Section 4.1 bounds the wait for the contact header from
         // the established connection. The same deadline covers the TLS
         // handshake and SESS_INIT, which the RFC leaves unbounded, so a
-        // peer cannot renew the wait at every step.
+        // peer cannot renew the wait at every step and hold its connection
+        // permit for a multiple of the configured timeout.
         let deadline = Instant::now() + self.contact_timeout_duration();
 
         let mut buffer = [0u8; 6];
@@ -355,7 +356,7 @@ impl ConnectionContext {
             .trace_expect("TLS server config not available");
 
         // Under the contact deadline: a peer that stalls mid-handshake would
-        // otherwise hold the connection open indefinitely.
+        // otherwise hold its connection permit indefinitely.
         let tls_stream = match timeout_at(deadline, acceptor.accept(stream)).await {
             Err(_) => {
                 debug!(%local_addr, %remote_addr, "TLS handshake timed out");
