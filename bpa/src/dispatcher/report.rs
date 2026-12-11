@@ -1,6 +1,7 @@
 use super::*;
-use hardy_bpv7::status_report::{
-    AdministrativeRecord, BundleStatusReport, ReasonCode, StatusAssertion,
+use hardy_bpv7::{
+    primary_block::PrimaryBlock,
+    status_report::{AdministrativeRecord, BundleStatusReport, ReasonCode, StatusAssertion},
 };
 
 use crate::bundle::parse::ReceptionReport;
@@ -10,8 +11,8 @@ impl Dispatcher {
     // reporting enabled (off by default, §5.1), and a real report-to
     // endpoint — a null report-to requests nothing, and is reachable on the
     // §5.6 Step-4 block-flag path where no bundle-level request exists.
-    fn reportable(&self, bundle: &hardy_bpv7::Bundle) -> bool {
-        self.status_reports && !bundle.primary.report_to.is_null()
+    fn reportable(&self, primary: &PrimaryBlock) -> bool {
+        self.status_reports && !primary.report_to.is_null()
     }
 
     /// Report a bundle's reception and, for a rejected bundle, its deletion —
@@ -25,22 +26,23 @@ impl Dispatcher {
     /// `deletion` reason adds the §5.10 assertion and takes over the
     /// record's one reason-code slot: the deletion is the material event.
     ///
-    /// Takes the parsed primary parts directly: a rejected bundle never
-    /// becomes a `bundle::Bundle` record.
-    #[cfg_attr(feature = "instrument", instrument(skip(self, bundle),fields(bundle.id = %bundle.primary.id)))]
+    /// Takes the primary block alone: a rejected bundle never becomes a
+    /// `bundle::Bundle` record, and one whose later blocks fail to parse has
+    /// no other parts.
+    #[cfg_attr(feature = "instrument", instrument(skip(self, primary),fields(bundle.id = %primary.id)))]
     pub(super) async fn report_bundle_reception(
         &self,
-        bundle: &hardy_bpv7::Bundle,
+        primary: &PrimaryBlock,
         received_at: time::OffsetDateTime,
         reception: ReceptionReport,
         deletion: Option<ReasonCode>,
     ) {
-        debug!("Bundle {} received", bundle.primary.id);
+        debug!("Bundle {} received", primary.id);
 
-        if !self.reportable(bundle) {
+        if !self.reportable(primary) {
             return;
         }
-        let flags = &bundle.primary.flags;
+        let flags = &primary.flags;
         let received = flags.receipt_report_requested || reception.demanded();
         let deletion = if flags.delete_report_requested {
             deletion
@@ -51,10 +53,7 @@ impl Dispatcher {
             return;
         }
 
-        debug!(
-            "Reporting bundle reception to {}",
-            &bundle.primary.report_to
-        );
+        debug!("Reporting bundle reception to {}", &primary.report_to);
         if received {
             metrics::counter!("bpa.status_report.sent", "type" => "reception").increment(1);
         }
@@ -65,7 +64,7 @@ impl Dispatcher {
         self.dispatch_status_report(
             hardy_cbor::encode::emit(&AdministrativeRecord::BundleStatusReport(
                 BundleStatusReport {
-                    bundle_id: bundle.primary.id.clone(),
+                    bundle_id: primary.id.clone(),
                     received: received
                         .then(|| StatusAssertion(flags.report_status_time.then_some(received_at))),
                     deleted: deletion.map(|_| {
@@ -78,7 +77,7 @@ impl Dispatcher {
                 },
             ))
             .0,
-            &bundle.primary.report_to,
+            &primary.report_to,
         )
         .await
     }
@@ -88,7 +87,7 @@ impl Dispatcher {
         debug!("Bundle {} forwarded", bundle.id());
 
         // Check if a report is requested
-        if self.reportable(&bundle.bpv7) && bundle.primary().flags.forward_report_requested {
+        if self.reportable(bundle.primary()) && bundle.primary().flags.forward_report_requested {
             debug!(
                 "Reporting bundle as forwarded to {}",
                 &bundle.primary().report_to
@@ -121,7 +120,7 @@ impl Dispatcher {
         debug!("Bundle {} delivered", bundle.id());
 
         // Check if a report is requested
-        if self.reportable(&bundle.bpv7) && bundle.primary().flags.delivery_report_requested {
+        if self.reportable(bundle.primary()) && bundle.primary().flags.delivery_report_requested {
             debug!(
                 "Reporting bundle delivery to {}",
                 &bundle.primary().report_to
@@ -153,7 +152,7 @@ impl Dispatcher {
     #[cfg_attr(feature = "instrument", instrument(skip(self, bundle),fields(bundle.id = %bundle.id())))]
     pub async fn report_bundle_deletion(&self, bundle: &bundle::Bundle, reason: ReasonCode) {
         // Check if a report is requested
-        if self.reportable(&bundle.bpv7) && bundle.primary().flags.delete_report_requested {
+        if self.reportable(bundle.primary()) && bundle.primary().flags.delete_report_requested {
             debug!(
                 "Reporting bundle deletion to {}",
                 &bundle.primary().report_to

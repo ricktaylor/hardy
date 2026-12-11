@@ -146,9 +146,10 @@ impl Dispatcher {
         // keyed header verification — both in `bundle::parse`, before a payload
         // still arriving is spooled. `Err` carries an optional recoverable bundle to
         // report before dropping (reporting stays here — we own the machinery);
-        // a structural failure, or a stream that ended inside the headers,
-        // carries none. The pass holds the Ingress chain's payload peek: none
-        // for an empty chain.
+        // a structural failure carries one only after a primary block a CRC
+        // protects, and a stream that ended inside the headers carries none.
+        // The pass holds the Ingress chain's payload peek: none for an empty
+        // chain.
         let (hv, headers, tail, bcb_ops) = match parse_headers(
             stream,
             self.max_bundle_size_wire(),
@@ -172,15 +173,27 @@ impl Dispatcher {
             }
             Err(HeaderFailure::Invalid { report, .. }) => {
                 let reason = match report {
-                    Some((bundle, reception, reason)) => {
-                        // Complete but invalid, with a recoverable id: the
-                        // drop is reported like the sibling gate and drain
-                        // drops (RFC 9171 §5.6/§5.10). A structural failure,
-                        // or a stream that ended inside the headers (`None`),
-                        // has no id to report: the §4.1 discard, outside the
-                        // reception state machine.
+                    // A bundle whose clocked primary block shows it already
+                    // expired is treated as never having arrived, as the
+                    // admission check below treats one.
+                    Some((primary, ..))
+                        if primary.id.timestamp.is_clocked() && metadata.has_expired(&primary) =>
+                    {
+                        debug!("Bundle arrived already expired; dropped");
+                        ReasonCode::LifetimeExpired
+                    }
+                    Some((primary, reception, reason)) => {
+                        // Complete but invalid, with a primary block to name
+                        // it: the drop is reported like the admission and
+                        // drain drops (RFC 9171 §5.6/§5.10). `None` is the
+                        // §4.1 discard, outside the reception state machine:
+                        // a primary block that never parsed names no bundle,
+                        // one without a CRC is not trusted to name it once a
+                        // later block fails, and a stream that ended inside
+                        // the headers is discarded unreported, the transfer
+                        // itself accepted (`Received::Disposed`).
                         self.report_bundle_reception(
-                            &bundle,
+                            &primary,
                             metadata.received_at(),
                             reception,
                             Some(reason),
@@ -223,7 +236,7 @@ impl Dispatcher {
                 return Received::Disposed;
             }
             self.report_bundle_reception(
-                &hv.bundle,
+                &hv.bundle.primary,
                 metadata.received_at(),
                 hv.report,
                 Some(reason),
@@ -239,7 +252,7 @@ impl Dispatcher {
         if let Some(reason) = self.rfc9171_gate_reason(&hv) {
             count_received_dropped(&reason);
             self.report_bundle_reception(
-                &hv.bundle,
+                &hv.bundle.primary,
                 metadata.received_at(),
                 hv.report,
                 Some(reason),
@@ -361,7 +374,7 @@ impl Dispatcher {
                 debug!("Streamed payload rejected: {failure}");
                 count_received_dropped(&reason);
                 self.report_bundle_reception(
-                    &bundle.bpv7,
+                    bundle.primary(),
                     bundle.metadata.received_at(),
                     report,
                     Some(reason),
@@ -387,8 +400,13 @@ impl Dispatcher {
         // check: RFC 9171 §5.6 reports on reception, so a replayed/duplicate
         // bundle is still reported as received. (The Ingress chain already ran
         // at the pre-drain gate; a chain drop reported itself there.)
-        self.report_bundle_reception(&bundle.bpv7, bundle.metadata.received_at(), report, None)
-            .await;
+        self.report_bundle_reception(
+            bundle.primary(),
+            bundle.metadata.received_at(),
+            report,
+            None,
+        )
+        .await;
 
         // `insert_metadata` is the authoritative atomic dup check: the gate's
         // advisory `seen_recently` probe only sees committed records, so duplicate
@@ -450,8 +468,13 @@ impl Dispatcher {
         if self.store.seen_recently(bundle.id()) {
             debug!("Duplicate bundle detected at the ingress gate");
             metrics::counter!("bpa.bundle.received.duplicate").increment(1);
-            self.report_bundle_reception(&bundle.bpv7, bundle.metadata.received_at(), report, None)
-                .await;
+            self.report_bundle_reception(
+                bundle.primary(),
+                bundle.metadata.received_at(),
+                report,
+                None,
+            )
+            .await;
             return None;
         }
 
@@ -471,7 +494,7 @@ impl Dispatcher {
                     let label = reason.unwrap_or(ReasonCode::NoAdditionalInformation);
                     count_received_dropped(&label);
                     self.report_bundle_reception(
-                        &bundle.bpv7,
+                        bundle.primary(),
                         bundle.metadata.received_at(),
                         report,
                         reason,
@@ -503,7 +526,7 @@ impl Dispatcher {
                 Some(reason) => {
                     debug!("Route lookup drops the bundle at the ingress gate: {reason:?}");
                     self.report_bundle_reception(
-                        &bundle.bpv7,
+                        bundle.primary(),
                         bundle.metadata.received_at(),
                         report,
                         Some(reason),

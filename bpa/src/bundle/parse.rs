@@ -27,14 +27,16 @@
 //!   metadata and are applied per attempt at the output doors, ahead of each
 //!   door's filter chain, where the BPSec cascade for a BCB-covered BIB
 //!   whose target list shrinks runs. Used by
-//!   `dispatcher::ingress`; on a keyed failure returns the recoverable bundle
-//!   so the caller can emit a status report.
+//!   `dispatcher::ingress`; on a keyed failure, or a parse failure after a
+//!   primary block with a CRC, returns the primary block so the caller can
+//!   emit a status report.
 
 use core::mem::take;
 
 use bytes::{Bytes, BytesMut};
 use hardy_bpv7::{
-    Bundle as Bpv7Bundle, block, bpsec, bundle_age, checks, parse, status_report::ReasonCode,
+    Bundle as Bpv7Bundle, block, bpsec, bundle_age, checks, crc::CrcType, parse,
+    primary_block::PrimaryBlock, status_report::ReasonCode,
 };
 use time::OffsetDateTime;
 use tracing::debug;
@@ -154,13 +156,13 @@ pub fn reception_report_for(
 }
 
 // The report for a header-pass rejection that precedes the keyed header
-// verification: the parsed bundle, the reception facts its own blocks
+// verification: the parsed primary block, the reception facts its own blocks
 // establish (the §A classification's `report_on_failure` flags), and the
 // deletion reason `error` maps to.
 fn reported_drop(
     parsed: parse::Parsed,
     error: &hardy_bpv7::Error,
-) -> (Bpv7Bundle, ReceptionReport, ReasonCode) {
+) -> (PrimaryBlock, ReceptionReport, ReasonCode) {
     let (classification, _) = checks::classify_unsupported_and_verdict(
         &parsed.bundle.blocks,
         &parsed.bcbs,
@@ -168,10 +170,29 @@ fn reported_drop(
         &[],
     );
     (
-        parsed.bundle,
+        parsed.bundle.primary,
         reception_report_for(&classification, false),
         status_report_reason_for(error),
     )
+}
+
+// The report for a parse failure after the primary block parsed. Only a CRC
+// vouches for the primary block then: the blocks that failed to parse may
+// hold the BIB over it, so one without a CRC is not trusted to name the
+// bundle or its report-to, and the failure is the §4.1 discard.
+fn parse_failure_report(
+    primary: Option<&PrimaryBlock>,
+    error: &hardy_bpv7::Error,
+) -> Option<(PrimaryBlock, ReceptionReport, ReasonCode)> {
+    primary
+        .filter(|primary| primary.crc_type != CrcType::None)
+        .map(|primary| {
+            (
+                primary.clone(),
+                ReceptionReport::Requested,
+                status_report_reason_for(error),
+            )
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -350,8 +371,8 @@ where
 /// must be refused ([`TooLarge`](Self::TooLarge)) — while
 /// [`Invalid`](Self::Invalid) is an internal drop: the transfer itself
 /// completed, the content is just not a valid bundle.
-// The recoverable bundle rides the cold error path by value — the same
-// trade recorded by the `result_large_err` allow on `parse_headers`.
+// The primary block rides the cold error path by value — the same trade
+// recorded by the `result_large_err` allow on `parse_headers`.
 #[allow(clippy::large_enum_variant)]
 pub enum HeaderFailure {
     /// The producer went away before the bundle completed.
@@ -364,14 +385,14 @@ pub enum HeaderFailure {
     TooLarge { size: u64, max: u64 },
     /// Structural or keyed-validation failure. `error` is the parse or
     /// verification failure itself (the originate door surfaces it to the
-    /// caller); `report` carries the recoverable bundle, the reception facts
+    /// caller); `report` carries the primary block, the reception facts
     /// established before the failure, and the status-report reason when the
-    /// bundle id survived — the CLA ingress door reports the drop with it,
-    /// reception then deletion, the deletion citing the reason (RFC 9171
-    /// §5.6/§5.10).
+    /// primary block names the bundle — the CLA ingress door reports the drop
+    /// with it, reception then deletion, the deletion citing the reason (RFC
+    /// 9171 §5.6/§5.10).
     Invalid {
         error: hardy_bpv7::Error,
-        report: Option<(Bpv7Bundle, ReceptionReport, ReasonCode)>,
+        report: Option<(PrimaryBlock, ReceptionReport, ReasonCode)>,
     },
 }
 
@@ -447,12 +468,10 @@ where
                         None,
                     );
                 }
-                Err(e) => {
+                Err((primary, e)) => {
                     debug!("Bundle parse failed: {e}");
-                    return Err(HeaderFailure::Invalid {
-                        error: e,
-                        report: None,
-                    });
+                    let report = parse_failure_report(Some(&primary), &e);
+                    return Err(HeaderFailure::Invalid { error: e, report });
                 }
             },
             // A `Partial` from the stream's last segment is never handed to
@@ -461,12 +480,10 @@ where
             Ok(parse::ParserProgress::Partial { consumed, tail }) if last => {
                 let parsed = match parser.finish(consumed) {
                     Ok(parsed) => parsed,
-                    Err(e) => {
+                    Err((primary, e)) => {
                         debug!("Bundle parse failed: {e}");
-                        return Err(HeaderFailure::Invalid {
-                            error: e,
-                            report: None,
-                        });
+                        let report = parse_failure_report(Some(&primary), &e);
+                        return Err(HeaderFailure::Invalid { error: e, report });
                     }
                 };
                 return Err(tail_rejected_at_final(tail, parsed));
@@ -474,21 +491,17 @@ where
             Ok(parse::ParserProgress::Partial { consumed, tail }) => {
                 match parser.finish(consumed.clone()) {
                     Ok(parsed) => break (parsed, consumed, Some(tail)),
-                    Err(e) => {
+                    Err((primary, e)) => {
                         debug!("Bundle parse failed: {e}");
-                        return Err(HeaderFailure::Invalid {
-                            error: e,
-                            report: None,
-                        });
+                        let report = parse_failure_report(Some(&primary), &e);
+                        return Err(HeaderFailure::Invalid { error: e, report });
                     }
                 }
             }
             Err(e) => {
                 debug!("Bundle structural parse failed: {e}");
-                return Err(HeaderFailure::Invalid {
-                    error: e,
-                    report: None,
-                });
+                let report = parse_failure_report(parser.primary(), &e);
+                return Err(HeaderFailure::Invalid { error: e, report });
             }
         }
     };
@@ -532,7 +545,7 @@ where
             let reason = status_report_reason_for(&error);
             Err(HeaderFailure::Invalid {
                 error,
-                report: Some((bundle, reception, reason)),
+                report: Some((bundle.primary, reception, reason)),
             })
         }
     }
@@ -1378,9 +1391,86 @@ mod tests {
             panic!("trailing bytes must reject the bundle with a report");
         };
         assert_eq!(
-            reported.primary.id, bundle.primary.id,
+            reported.id, bundle.primary.id,
             "the report names the bundle"
         );
+        assert_eq!(reason, ReasonCode::BlockUnintelligible);
+    }
+
+    // A clockless bundle under `crc_type`, its Bundle Age block cut out.
+    fn ageless_bundle(crc_type: CrcType) -> (Bpv7Bundle, Bytes) {
+        let (bundle, data) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+            .with_crc_type(crc_type)
+            .with_payload(b"no clock".as_slice().into())
+            .build(CreationTimestamp::new_sequential())
+            .unwrap();
+        let extent = &bundle
+            .blocks
+            .values()
+            .find(|block| block.block_type == block::Type::BundleAge)
+            .expect("the Builder adds a Bundle Age block")
+            .extent;
+        let start = usize::try_from(extent.start).unwrap();
+        let end = usize::try_from(extent.end).unwrap();
+        let data = Bytes::from([&data[..start], &data[end..]].concat());
+        (bundle, data)
+    }
+
+    // A parse failure after the primary block is reported from it when a CRC
+    // protects it, and not otherwise.
+    #[tokio::test]
+    async fn a_parse_failure_is_reported_only_under_a_primary_crc() {
+        let (bundle, data) = ageless_bundle(CrcType::CRC32_CASTAGNOLI);
+        let mut rx = stream_of(vec![Segment::Final(data)]).await;
+        let Err(HeaderFailure::Invalid {
+            error: hardy_bpv7::Error::MissingBundleAge,
+            report: Some((primary, reception, reason)),
+        }) = parse_headers(&mut rx, 1 << 20, 0, bpsec::no_keys).await
+        else {
+            panic!("a clockless bundle without a Bundle Age block must be reported");
+        };
+        assert_eq!(primary, bundle.primary);
+        assert_eq!(reception, ReceptionReport::Requested);
+        assert_eq!(reason, ReasonCode::BlockUnintelligible);
+
+        let (_, data) = ageless_bundle(CrcType::None);
+        let mut rx = stream_of(vec![Segment::Final(data)]).await;
+        assert!(matches!(
+            parse_headers(&mut rx, 1 << 20, 0, bpsec::no_keys).await,
+            Err(HeaderFailure::Invalid {
+                error: hardy_bpv7::Error::MissingBundleAge,
+                report: None,
+            })
+        ));
+    }
+
+    // A block that fails to parse after a primary block with a CRC is reported
+    // from the primary block the parser holds.
+    #[tokio::test]
+    async fn a_block_failure_after_a_protected_primary_block_is_reported() {
+        let (bundle, data) = small_bundle();
+        let primary_end = usize::try_from(bundle.blocks[&0].extent.end).unwrap();
+        // A Bundle Age block numbered 0, the primary block's number (RFC 9171
+        // §4.3.1).
+        let block = hex!("85070000004100");
+        let data = Bytes::from([&data[..primary_end], &block, &data[primary_end..]].concat());
+        let mut rx = stream_of(vec![Segment::Final(data)]).await;
+        let Err(HeaderFailure::Invalid {
+            error:
+                hardy_bpv7::Error::InvalidField {
+                    field: "block",
+                    source,
+                },
+            report: Some((primary, _, reason)),
+        }) = parse_headers(&mut rx, 1 << 20, 0, bpsec::no_keys).await
+        else {
+            panic!("a misnumbered block after a protected primary block must be reported");
+        };
+        assert!(matches!(
+            *source,
+            hardy_bpv7::Error::InvalidBlockNumber(0, _)
+        ));
+        assert_eq!(primary, bundle.primary);
         assert_eq!(reason, ReasonCode::BlockUnintelligible);
     }
 
