@@ -34,12 +34,11 @@ fn reparse(
     (data, bundle, bibs)
 }
 
-// Signing the primary block must remove its CRC before generating the IPPT
-// (RFC 9173 §3.8.1 — the target's CRC MUST be removed; no primary exemption),
-// and the resulting signature must verify (sign and verify compute the IPPT over
-// the same CRC-removed canonical primary).
+// Signing the primary block leaves its CRC as it stands, the primary being
+// immutable (RFC 9171 §4.3.1), and the signature verifies over the primary
+// exactly as received: its bytes are unchanged.
 #[test]
-fn sign_primary_removes_crc_and_verifies() {
+fn sign_primary_keeps_its_crc_and_verifies() {
     let (_bundle, bundle_bytes) =
         Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
             .with_payload(b"sign-primary test".as_slice().into())
@@ -87,11 +86,14 @@ fn sign_primary_removes_crc_and_verifies() {
     .expect("signed primary bundle must verify");
     assert!(deferred.is_empty(), "a complete buffer defers nothing");
 
-    // §3.8.1: the primary's CRC must have been removed before signing.
     assert_eq!(
-        signed.blocks[&0].crc_type,
-        crc::CrcType::None,
-        "signing the primary must remove its CRC (RFC 9173 §3.8.1)"
+        signed.blocks[&0].crc_type, raw.blocks[&0].crc_type,
+        "signing the primary keeps its CRC"
+    );
+    assert_eq!(
+        signed.blocks[&0].payload(&data),
+        raw.blocks[&0].payload(&bundle_bytes),
+        "the primary's bytes are unchanged"
     );
     assert!(matches!(signed.blocks[&0].bib, block::BibCoverage::Some(_)));
 }

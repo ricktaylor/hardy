@@ -8,7 +8,7 @@ use thiserror::Error;
 #[cfg(feature = "rfc9173")]
 use crate::bpsec::rfc9173;
 use crate::{
-    HashMap, HashSet, block,
+    HashMap, block,
     bpsec::{self, bib, key},
     builder, bundle, crc,
     editor::{self, Chunk, Editor},
@@ -106,15 +106,14 @@ impl<'a> Signer<'a> {
     /// same `&Key`, not merely an equal one) share one BIB when the context
     /// lets them (see [`Context::can_share`]); otherwise each gets its own.
     ///
+    /// A primary-block target keeps its CRC, so an operation already in the
+    /// bundle whose scope includes the primary keeps verifying: the primary
+    /// is immutable (RFC 9171 §4.3.1).
+    ///
     /// # Errors
     ///
-    /// Besides the target checks, signing a primary block that carries a CRC
-    /// removes it (RFC 9173 §3.8.1), changing the primary's bytes, so it is
-    /// refused with
-    /// [`PrimaryInSecurityScope`](editor::Error::PrimaryInSecurityScope)
-    /// while an operation already in the bundle has the primary in its
-    /// scope. On error, returns the signer along with the error so it can
-    /// be reused for recovery.
+    /// On error, returns the signer along with the error so it can be
+    /// reused for recovery.
     #[allow(clippy::result_large_err)]
     pub fn sign_block(
         mut self,
@@ -151,17 +150,6 @@ impl<'a> Signer<'a> {
 
         if self.templates.contains_key(&block_number) {
             return Err((self, Error::AlreadySigned(block_number)));
-        }
-
-        if block_number == 0
-            && !matches!(self.original.primary.crc_type, crc::CrcType::None)
-            && let Some(security_block) = Editor::new(self.original, self.source_data)
-                .primary_scoped_operation(&HashSet::new())
-        {
-            return Err((
-                self,
-                editor::Error::PrimaryInSecurityScope(security_block).into(),
-            ));
         }
 
         self.templates.insert(
@@ -225,42 +213,23 @@ impl<'a> Signer<'a> {
 
         let mut editor = Editor::new(self.original, self.source_data);
 
-        /* RFC 9173, Section 3.8.1 states:
-         * Prior to the generation of the IPPT, if a Cyclic Redundancy Check
-         * (CRC) value is present for the target block of the BIB, then that
-         * CRC value MUST be removed from the target block.  This involves
-         * both removing the CRC value from the target block and setting the
-         * CRC type field of the target block to "no CRC is present."
-         *
-         * Every group's CRCs go before any group's IPPT is computed: a
-         * primary-block target's CRC is part of every other target's IPPT
-         * whose scope includes the primary. */
-        for target in groups.values().flat_map(|(_, targets)| targets) {
+        // RFC 9173 §3.8.1 has the source remove a target's CRC before
+        // computing its IPPT. The primary block keeps its CRC: it is
+        // immutable (RFC 9171 §4.3.1), and its CRC is part of the canonical
+        // form (RFC 9172 §4) that every operation whose scope includes the
+        // primary covers.
+        for &target in groups.values().flat_map(|(_, targets)| targets) {
             let target_block = self
                 .original
                 .blocks
-                .get(target)
+                .get(&target)
                 .expect("Missing target block");
-            if !matches!(target_block.crc_type, crc::CrcType::None) {
-                // The rule applies to every target, including the primary
-                // (RFC 9171 permits the primary to carry no CRC when a BIB
-                // targets it).
-                if *target == 0 {
-                    // Re-emit the primary canonically with no CRC and
-                    // register the bytes, so the IPPT (which reads the
-                    // primary via `block(0)`) and the rebuilt bundle agree
-                    // on the CRC-removed form.
-                    let mut primary = self.original.primary.clone();
-                    primary.crc_type = crc::CrcType::None;
-                    let canonical = primary.emit().map_err(editor::Error::from)?;
-                    editor.set_canonical_primary(primary, canonical.into());
-                } else {
-                    editor = editor
-                        .update_block_inner(*target)
-                        .map_err(|(_, e)| e)?
-                        .with_crc_type(crc::CrcType::None)
-                        .rebuild();
-                }
+            if target != 0 && !matches!(target_block.crc_type, crc::CrcType::None) {
+                editor = editor
+                    .update_block_inner(target)
+                    .map_err(|(_, e)| e)?
+                    .with_crc_type(crc::CrcType::None)
+                    .rebuild();
             }
         }
 

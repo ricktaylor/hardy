@@ -658,15 +658,17 @@ fn remove_integrity_releases_the_primary() {
 }
 
 // Removing the BIB through `BPSecEditor::remove_blocks` releases the
-// primary block too, with no key: the BIB is not encrypted.
+// primary block too, with no key: the BIB is not encrypted. The primary
+// keeps the CRC it was built with, which signing left in place.
 #[test]
 fn removing_the_bib_releases_the_primary() {
     let (bundle, data, _, bib, _) = make_signed_hop_count(true, shared(false));
     let new_dest: eid::Eid = "ipn:9.0".parse().unwrap();
-    assert_eq!(
-        bundle.primary.crc_type,
+    let crc_type = bundle.primary.crc_type;
+    assert_ne!(
+        crc_type,
         crc::CrcType::None,
-        "precondition: signing the primary strips its CRC"
+        "precondition: signing the primary keeps its CRC"
     );
 
     let (edited, removed) = Editor::new(&bundle, &data)
@@ -680,8 +682,7 @@ fn removing_the_bib_releases_the_primary() {
         .expect("rebuild the edited bundle");
     let edited = reparse(&edited);
     assert_eq!(edited.primary.destination, new_dest);
-    // RFC 9171 §4.3.1: a primary no BIB targets carries a CRC.
-    assert_eq!(edited.primary.crc_type, crc::CrcType::CRC32_CASTAGNOLI);
+    assert_eq!(edited.primary.crc_type, crc_type);
 }
 
 // A primary edit is refused while an operation on another target has the
@@ -923,29 +924,100 @@ fn an_encrypted_bib_refuses_primary_edits() {
     ));
 }
 
-// `remove_integrity(0)` restores the primary's CRC, which would break the
-// Hop Count's operation under the same BIB, whose scope includes the
-// primary: refused before any edit, so the editor comes back with the
-// primary still signed.
+// `remove_integrity(0)` leaves the primary block as it stands, so the Hop
+// Count's operation under the same BIB, whose scope includes the primary,
+// still verifies once the primary's operation is gone.
 #[test]
-fn remove_integrity_refused_while_another_operation_scopes_the_primary() {
-    let (bundle, data, _, bib, _) = make_signed_hop_count(true, shared(true));
-    let Err((editor, Error::PrimaryInSecurityScope(n))) =
-        Editor::new(&bundle, &data).remove_integrity(0)
-    else {
-        panic!("remove_integrity(0) is refused");
-    };
-    assert_eq!(n, bib);
-    assert!(matches!(
-        editor.with_destination("ipn:9.0".parse().unwrap()),
-        Err((_, Error::PrimaryBlockHasBib))
-    ));
+fn remove_integrity_on_the_primary_keeps_another_scope_valid() {
+    let (bundle, data, hop_count, bib, key) = make_signed_hop_count(true, shared(true));
+    let (edited_bundle, chunks) = ok(Editor::new(&bundle, &data).remove_integrity(0))
+        .rebuild_bundle()
+        .expect("rebuild the edited bundle");
+    let new_data = Chunk::flatten(chunks, &data);
+    assert_eq!(edited_bundle.primary.crc_type, bundle.primary.crc_type);
+    assert_eq!(edited_bundle.blocks[&0].bib, block::BibCoverage::None);
+    assert_eq!(
+        edited_bundle.blocks[&hop_count].bib,
+        block::BibCoverage::Some(bib)
+    );
+    let parse::Parsed {
+        data: new_data,
+        bundle: new_bundle,
+        bibs,
+        ..
+    } = parse::parse(Bytes::copy_from_slice(&new_data)).expect("parse the edited bundle");
+    let deferred = checks::verify_all_bibs(
+        &new_data,
+        &key::KeySet::new(vec![key]),
+        &new_bundle.blocks,
+        &bibs,
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .expect("the Hop Count's operation verifies over the unchanged primary");
+    assert!(deferred.is_empty(), "every target is resident");
 }
 
-// `remove_blocks` retains the BIB over the primary block while another
-// operation's scope includes the primary, and does not report it removed.
+// A primary created without a CRC, as RFC 9171 §4.3.1 allows while a BIB
+// targets it, stays without one once that BIB goes, by `remove_integrity(0)`
+// or `remove_blocks`: no edit changes the primary block.
 #[test]
-fn remove_blocks_retains_the_primary_bib_under_another_scope() {
+fn a_crcless_primary_stays_crcless_once_its_bib_goes() {
+    let (_, data) = builder::Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
+        .with_crc_type(crc::CrcType::None)
+        .with_payload("Hello".as_bytes().into())
+        .build(creation_timestamp::CreationTimestamp::now())
+        .unwrap();
+    let bundle = reparse(&data);
+    let key: key::Key = serde_json::from_value(serde_json::json!({
+        "kty": "oct",
+        "alg": "HS256",
+        "key_ops": ["sign", "verify"],
+        "k": rand_k(32)
+    }))
+    .unwrap();
+    let signed_bytes = signer::Signer::new(&bundle, &data)
+        .sign_block(
+            0,
+            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            "ipn:2.1".parse().unwrap(),
+            &key,
+        )
+        .map_err(|(_, e)| e)
+        .expect("sign the primary")
+        .rebuild()
+        .expect("rebuild signed");
+    let bundle = reparse(&signed_bytes);
+    assert_eq!(bundle.primary.crc_type, crc::CrcType::None);
+    let block::BibCoverage::Some(bib) = bundle.blocks[&0].bib else {
+        panic!("the primary is signed");
+    };
+
+    let by_integrity = ok(Editor::new(&bundle, &signed_bytes).remove_integrity(0));
+    let (by_blocks, removed) = Editor::new(&bundle, &signed_bytes)
+        .remove_blocks(HashSet::from([bib]), &key::KeySet::new(Vec::new()))
+        .map_err(|(_, e)| e)
+        .expect("remove_blocks");
+    assert_eq!(removed, HashSet::from([bib]));
+    for (how, editor) in [
+        ("remove_integrity", by_integrity),
+        ("remove_blocks", by_blocks),
+    ] {
+        let new_data = editor
+            .rebuild()
+            .map(|c| Chunk::flatten(c, &signed_bytes))
+            .expect("rebuild the edited bundle");
+        let new_bundle = reparse(&new_data);
+        assert_eq!(new_bundle.blocks[&0].bib, block::BibCoverage::None, "{how}");
+        assert_eq!(new_bundle.primary.crc_type, crc::CrcType::None, "{how}");
+    }
+}
+
+// `remove_blocks` removes the BIB over the primary block though another
+// operation's scope includes the primary: the primary is left as it
+// stands, so that operation still verifies.
+#[test]
+fn remove_blocks_removes_the_primary_bib_under_another_scope() {
     let (bundle, data) = make_bundle();
     let key: key::Key = serde_json::from_value(serde_json::json!({
         "kty": "oct",
@@ -988,11 +1060,33 @@ fn remove_blocks_retains_the_primary_bib_under_another_scope() {
         .remove_blocks(HashSet::from([primary_bib]), &key::KeySet::new(Vec::new()))
         .map_err(|(_, e)| e)
         .expect("remove_blocks");
-    assert!(removed.is_empty(), "the BIB over the primary is retained");
-    assert!(matches!(
-        editor.with_destination("ipn:9.0".parse().unwrap()),
-        Err((_, Error::PrimaryBlockHasBib))
-    ));
+    assert_eq!(removed, HashSet::from([primary_bib]));
+    let new_data = editor
+        .rebuild()
+        .map(|c| Chunk::flatten(c, &signed_bytes))
+        .expect("rebuild the edited bundle");
+    let parse::Parsed {
+        data: new_data,
+        bundle: edited_bundle,
+        bibs,
+        ..
+    } = parse::parse(Bytes::copy_from_slice(&new_data)).expect("parse the edited bundle");
+    assert_eq!(edited_bundle.primary.crc_type, signed.primary.crc_type);
+    assert_eq!(edited_bundle.blocks[&0].bib, block::BibCoverage::None);
+    assert_eq!(
+        edited_bundle.blocks[&1].bib,
+        block::BibCoverage::Some(payload_bib)
+    );
+    let deferred = checks::verify_all_bibs(
+        &new_data,
+        &key::KeySet::new(vec![key]),
+        &edited_bundle.blocks,
+        &bibs,
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .expect("the payload's operation verifies over the unchanged primary");
+    assert!(deferred.is_empty(), "every target is resident");
 }
 
 // Fragment info is exempt: no BIB or BCB is added to a fragment (RFC 9172

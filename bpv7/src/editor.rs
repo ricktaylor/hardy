@@ -836,31 +836,6 @@ impl<'a> Editor<'a> {
         self.bcb_overrides.insert(target_block, Some(bcb_block));
     }
 
-    /// Replace the primary block with a caller-supplied canonical encoding.
-    ///
-    /// Used by `Signer` for RFC 9173 Section 3.8.1 CRC removal: `primary` is
-    /// the CRC-stripped `PrimaryBlock` used on rebuild, and `data` is its
-    /// canonical encoding, served by `block(0)` so the IPPT and the rebuilt
-    /// bundle agree on the CRC-removed form. Bypasses the BIB-protection
-    /// check — the caller is adding that very BIB.
-    #[cfg(feature = "bpsec")]
-    pub(crate) fn set_canonical_primary(
-        &mut self,
-        primary: primary_block::PrimaryBlock,
-        data: Cow<'a, [u8]>,
-    ) {
-        self.blocks.insert(
-            0,
-            BlockTemplate::Update(builder::BlockTemplate::new(
-                block::Type::Primary,
-                block::Flags::default(),
-                crc::CrcType::None,
-                Some(data),
-            )),
-        );
-        self.primary = Some(primary);
-    }
-
     /// Update an existing block without automatic security target removal.
     ///
     /// This is for internal use by encryptor/signer which need to update blocks
