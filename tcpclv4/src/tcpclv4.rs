@@ -335,6 +335,18 @@ impl Cla for Tcpclv4 {
             return Ok(ForwardBundleResult::NoNeighbour);
         };
 
+        // RFC 9174 Section 4.6: a per-bundle error, as BIBE's for the BPA's
+        // cap, never `NoNeighbour`. With no session to the peer yet, its
+        // Transfer MRU is unknown and the bundle is accepted.
+        if let Some(transfer_mtu) = context.registry.transfer_mtu(remote_addr)
+            && total_len > transfer_mtu
+        {
+            return Err(cla::Error::PayloadTooLarge {
+                size: total_len,
+                max: transfer_mtu,
+            });
+        }
+
         let bundle = buffer_stream(stream, total_len).await?;
 
         debug!("Forwarding bundle to TCPCLv4 peer at {remote_addr}");
@@ -603,17 +615,32 @@ mod tests {
         })
     }
 
-    // A registered entity for `node` listening on an ephemeral loopback
-    // port, with its sink's claims, its event stream and its listen address.
-    async fn entity(
-        node: u32,
-    ) -> (
+    // A registered entity, with its sink's claims, its event stream and its
+    // listen address.
+    type Entity = (
         Tcpclv4,
         Arc<RecordingSink>,
         UnboundedReceiver<Event>,
         SocketAddr,
-    ) {
-        let cla = Tcpclv4::builder()
+    );
+
+    // An entity for `node` listening on an ephemeral loopback port.
+    async fn entity(node: u32) -> Entity {
+        register(Tcpclv4::builder(), node).await
+    }
+
+    // An `entity` announcing a Transfer MRU of 8 bytes and a Segment MRU of 4,
+    // so a bundle that fits takes two segments and the two SESS_INIT fields
+    // cannot be mistaken for each other.
+    async fn entity_with_small_mrus(node: u32) -> Entity {
+        let builder = Tcpclv4::builder()
+            .transfer_mru(NonZeroU64::new(8).unwrap())
+            .segment_mru(NonZeroU64::new(4).unwrap());
+        register(builder, node).await
+    }
+
+    async fn register(builder: Tcpclv4Builder, node: u32) -> Entity {
+        let cla = builder
             .listen("127.0.0.1:0".parse().unwrap())
             .build()
             .unwrap();
@@ -776,6 +803,65 @@ mod tests {
         b.on_unregister().await;
     }
 
+    async fn forward_9_bytes(cla: &Tcpclv4, to: SocketAddr) -> cla::Result<ForwardBundleResult> {
+        cla.forward(
+            None,
+            &ClaAddress::Tcp(to),
+            &Id::default(),
+            9,
+            &mut Bytes::from_static(b"123456789"),
+        )
+        .await
+    }
+
+    // RFC 9174 Section 4.6, over a session A dialled to B.
+    #[tokio::test]
+    async fn forward_refuses_a_bundle_over_the_peers_transfer_mru() {
+        let (a, _a_sink, _a_events, _) = entity(1).await;
+        let (b, _b_sink, mut b_events, b_listen) = entity_with_small_mrus(2).await;
+
+        a.connect(&b_listen).await.unwrap();
+        let Event::Add(_) = next_event(&mut b_events).await else {
+            panic!("expected an adjacency for A's session");
+        };
+
+        deliver(&a, b_listen, b"12345678", &mut b_events).await;
+        let r = forward_9_bytes(&a, b_listen).await.map(drop);
+        assert!(
+            matches!(r, Err(cla::Error::PayloadTooLarge { size: 9, max: 8 })),
+            "{r:?}"
+        );
+
+        a.on_unregister().await;
+        b.on_unregister().await;
+    }
+
+    // RFC 9174 Section 4.6, over a session A dialled to B, forwarding from B.
+    #[tokio::test]
+    async fn forward_refuses_a_bundle_over_the_transfer_mru_of_a_peer_that_dialled() {
+        let (a, _a_sink, mut a_events, _) = entity_with_small_mrus(1).await;
+        let (b, _b_sink, mut b_events, b_listen) = entity(2).await;
+
+        a.connect(&b_listen).await.unwrap();
+        assert_eq!(
+            next_event(&mut a_events).await,
+            Event::Add(ClaAddress::Tcp(b_listen))
+        );
+        let Event::Add(ClaAddress::Tcp(at_b)) = next_event(&mut b_events).await else {
+            panic!("expected an adjacency for A's session at B");
+        };
+
+        deliver(&b, at_b, b"12345678", &mut a_events).await;
+        let r = forward_9_bytes(&b, at_b).await.map(drop);
+        assert!(
+            matches!(r, Err(cla::Error::PayloadTooLarge { size: 9, max: 8 })),
+            "{r:?}"
+        );
+
+        a.on_unregister().await;
+        b.on_unregister().await;
+    }
+
     // The sink parks the registration's `add_peer`, by which point the session
     // is already in its pool.
     #[tokio::test]
@@ -923,7 +1009,11 @@ mod tests {
             .registry
             .register_session(
                 Arc::new(MockSink),
-                Connection { tx, local_addr },
+                Connection {
+                    tx,
+                    local_addr,
+                    transfer_mtu: u64::MAX,
+                },
                 address,
                 Origin::Accepted,
                 None,
