@@ -16,7 +16,7 @@
 
 The OpenTelemetry log data model defines ERROR as "something went wrong". An operator alerts on `error!`, so an `error!` that needs no action is an alert nobody can act on. A failure the node recovers from by itself, or one caused by a peer's input, is not an `error!`.
 
-**Do.** `error!(path = %dir.display(), error = %ErrorReport(&*e), "bundle storage write failed")`
+**Do.** `error!(path = %dir.display(), error = &*e, "bundle storage write failed")`
 
 **Don't.** `error!("connect called before on_register!")` for a programming fault that no operator can fix. Return the error (`Error::Disconnected`) and let the caller decide; the log line goes.
 
@@ -60,7 +60,7 @@ The deletion is logged at `debug!`. A local fault behind it is logged once, wher
 
 Project rule. The CLA logs a session coming up, and closing by a TCPCLv4 `SESS_TERM` or by local shutdown, at `debug!`; the BPA's `peer added` and `peer removed` lines carry the change at `info!` (L25). A session lost without `SESS_TERM` (an I/O error, the peer process ending) is `warn!` under L2 on the node that dialled it, because bundles for that peer now wait in storage, unless the session was lost less than 30 seconds after it came up, which is `debug!` because the peer is reconnecting in a loop (L22); it is `debug!` on the node that accepted it, because a listener cannot tell a client that has finished from one that failed. A keepalive timeout is `warn!` on either side. A transfer cut off by the loss, and a protocol violation that ends the session, are part of this event, recorded in its `error`, not separate L11 events.
 
-**Do.** `warn!(peer.addr = %addr, peer.node = %NodeIdList(&node_ids), error = %ErrorReport(&e), "session lost")` in a session this node dialled.
+**Do.** `warn!(peer.addr = %addr, peer.node = %NodeIdList(&node_ids), error = &e as &dyn Error, "session lost")` in a session this node dialled.
 
 **Don't.** A lost session to the node's only next hop that appears only at `debug!` as `Peer hung up, ending session`; a `warn!` for every command-line client that disconnects from a listener.
 
@@ -80,7 +80,7 @@ Project rule. After a restart the operator needs to know how many bundles were r
 
 Project rule. What the node does instead sets the level: keeps the previous file, `warn!` (L2); runs with none, `error!` (L1); exits, L12. The operator does not have to infer it.
 
-**Do.** `warn!(path = %path.display(), line, error = %ErrorReport(&e), "static routes refused, previous routes kept")`
+**Do.** `warn!(path = %path.display(), line, error = &e as &dyn Error, "static routes refused, previous routes kept")`
 
 ### L11 MUST log a refused contact header, a refused transfer, or a protocol violation by a peer at `debug!`, with the peer
 
@@ -92,7 +92,7 @@ Project rule, after the OWASP entry for input validation failures. A refused tra
 
 ### L12 MUST log a fatal error once, through `error!` in `main`, with its context, and exit by returning from `main`
 
-Project rule. The site that fails adds its context to the error (`anyhow::Context::context`) and returns it; `main` logs it once with its causes (L18), drops the `hardy-otel` guard so the event is exported, and returns `ExitCode::FAILURE`. An error returned from `main` and printed by the runtime has no timestamp and bypasses the subscriber; `std::process::exit` at the failing site skips the guard's flush. A configuration that fails to load is the one fatal error that comes before the subscriber, whose level the configuration sets: `main` writes it to standard error once with its causes (L18), as `eprintln!("{}", ErrorReport(&e))`, or `ErrorReport(e.as_ref())` for an `anyhow::Error` (L18), and returns `ExitCode::FAILURE`.
+Project rule. The site that fails adds its context to the error (`anyhow::Context::context`) and returns it; `main` logs it once with its causes (L18), drops the `hardy-otel` guard so the event is exported, and returns `ExitCode::FAILURE`. An error returned from `main` and printed by the runtime has no timestamp and bypasses the subscriber; `std::process::exit` at the failing site skips the guard's flush. A configuration that fails to load is the one fatal error that comes before the subscriber, whose level the configuration sets: `main` writes it to standard error once with its causes (L18), as `eprintln!("{e:#}")` of an `anyhow::Error`, which writes each cause after `: `, and returns `ExitCode::FAILURE`.
 
 **Don't.** `Error: No DTN node ID configured`, printed when a built-in service named `echo` needs a `dtn` node ID, without naming the service or the missing scheme.
 
@@ -117,7 +117,7 @@ Project rule. One name per concept, with one format per name, lets an operator f
 | `bundle.destination` | the bundle's destination EID | `%` |
 | `bundles.recovered`, `bundles.deleted` | a count of bundles | the integer |
 | `peer.addr` | the peer's CLA address, as `ClaAddress` displays it (`tcp:127.0.0.1:4556`) | `%` |
-| `peer.node` | the node IDs the peer presented, each as `NodeId` displays it, separated by one space, empty when there are none | `%NodeIdList(&ids)`, with `pub struct NodeIdList<'a>(pub &'a [NodeId])` in `hardy_bpv7::eid` |
+| `peer.node` | the node IDs the peer presented, each as `NodeId` displays it, separated by one space, empty when there are none | `%NodeIdList(&ids)`, with `pub struct NodeIdList<'a>(pub &'a [NodeId])` in `hardy_bpv7::eid`, added there by the first change that logs through it; until then the list is formatted at the site |
 | `peer.host` | a configured peer as written, before name resolution (`relay.example:4556`) | `%` |
 | `local.addr` | the local socket or listener address | `%` |
 | `cla` | the CLA instance name from the configuration | `%` |
@@ -127,7 +127,7 @@ Project rule. One name per concept, with one format per name, lets an operator f
 | `route` | the route pattern that matched | `%` |
 | `filter` | the label of the filter that acted | `%` |
 | `reason` | the RFC 9171 status report reason code | `?` (`ReasonCode` has no `Display`, and its `Debug` names the code) |
-| `error` | the error's message, then its causes (L18) | `%ErrorReport(&e)` (`hardy_bpv7::ErrorReport`) |
+| `error` | the error, with its causes (L18) | the error as `&dyn Error` (L18) |
 | `path` | a file or directory path | `%` with `.display()` |
 | `line`, `column` | a position in `path`, from 1 | the integer |
 | `mode` | the Unix permission bits of `path`, in octal (`0640`) | `%format_args!("{mode:04o}")` |
@@ -153,17 +153,17 @@ Project rule. A peer index exists only inside one process; an operator cannot ma
 
 ### L17 MUST record a domain value with `%` (`Display`), and use `?` (`Debug`) only at `trace!`
 
-The `tracing` docs: `%` records through `fmt::Display`, `?` through `fmt::Debug`. `Debug` output is the type's internal layout, written for a developer at a debugger. Two exceptions: a type without `Display` whose `Debug` is only the value's name, such as a fieldless enum or `ReasonCode`, whose one variant with a field, `Unassigned(u64)`, prints as `Unassigned(42)`; and untrusted text, whose `Debug` escapes control characters (L21). A type with fields and no `Display` gets a `Display` impl before it is logged above `trace!`.
+The `tracing` docs: `%` records through `fmt::Display`, `?` through `fmt::Debug`. `Debug` output is the type's internal layout, written for a developer at a debugger. Two exceptions: a type without `Display` whose `Debug` is only the value's name, such as a fieldless enum or `ReasonCode`, whose one variant with a field, `Unassigned(u64)`, prints as `Unassigned(42)`; and untrusted text, whose `Debug` escapes control characters (L21). A type with fields and no `Display` gets a `Display` impl before it is logged above `trace!`. An error is recorded as an error, with neither (L18).
 
 **Don't.** `Added new peer 1: [[Ipn(IpnNodeId { allocator_id: 0, node_number: 2 })]]`; `Received SESS_INIT SessionInitMessage { keepalive_interval: 60, … }` at `debug!`.
 
 **Check.** `echo "$CHANGED" | xargs -r rg -nUP '\b(?:(?:debug|info|warn|error)(?:_span)?!\s*\(?|(?:tracing::)?(?:event|span)!\(\s*(?:tracing::)?Level::(?:DEBUG|INFO|WARN|ERROR)\s*(?=,))(?:[^;"()]|\((?:[^;"()]|\((?:[^;"()]|"(?:[^"\\]|\\.)*")*\)|"(?:[^"\\]|\\.)*")*\)|"(?:[^"\\]|\\.)*")*?(?:=\s*\?|(?:\(|,)\s*\?[A-Za-z_]|"(?:[^"\\\n]|\\.)*?\{[^}":]*:[^}"]*\?\})'` prints nothing but fields under the exceptions above. It does not look inside a nested `format_args!`, whose `{:?}` is found only by reading.
 
-### L18 MUST record an error with its causes, as `error = %ErrorReport(&e)`, in a crate that depends on `hardy-bpv7`
+### L18 MUST record an error as an error, `error = &e as &dyn Error`, so that its causes are recorded with it
 
-Project rule. `Debug` of a nested error prints every wrapped type's layout on one line, which no operator can read. An error that follows C76 displays only its own message, so its causes are recorded with it, joined by `: `, through `pub struct ErrorReport<'a>(pub &'a (dyn core::error::Error + 'static))` in `hardy-bpv7`, which is `no_std` and which every crate that logs, other than `hardy-async` and `hardy-otel`, depends on, directly or through `hardy-bpa`: its `Display` writes the error's message, then, for each `source()` in turn, `: ` and the cause's message, so that every crate writes one format. `ErrorReport` takes the error itself: `ErrorReport(&e)` for an owned error, `ErrorReport(e)` where `e` is already a reference (an `|e|` closure, a `ref` binding, a `match` on `&result`), `ErrorReport(&*e)` for a boxed error such as `hardy_bpa::Error`, `ErrorReport(&**e)` for a reference to one, and `ErrorReport(e.as_ref())` for an `anyhow::Error`, whose `{:#}` repeats a cause that an inner error writes into its message. A generic error type that is logged is bounded by `Error + 'static`, not `Display`, and a function that logs an error it is passed takes it as `impl Error + 'static` or `&(dyn Error + 'static)`, never as `impl Display`, which keeps only the outer message. `{:#}` on a `thiserror` type is its plain message, and `%e` alone drops every cause. `hardy-async` and `hardy-otel`, which `hardy-bpv7` does not sit below, record `error = %e`. Until every error type in a chain follows C76, `ErrorReport` skips a cause whose `Display` text is a substring of the text it has already written, so that no cause prints twice. `ErrorReport` and `NodeIdList` (L14) are added to `hardy-bpv7` by the first change that logs through them; until then an error is recorded as `error = %e` and a node ID list is formatted at the site by the rule in L14.
+The `tracing` docs: a field whose value is a `dyn std::error::Error + 'static` is recorded through `Visit::record_error`, and the subscriber walks its `source()` chain. The `fmt` layer writes `error=… error.sources=[…]`, and `tracing-opentelemetry` adds the causes to a span event as `error.chain`. `%e` records only the error's own message, which under C76 leaves out its causes, and `?e` prints every wrapped type's layout on one line, which no operator can read. The OpenTelemetry log bridge, `opentelemetry-appender-tracing`, records only the error's own message, as `exception.message`; that limit is accepted rather than worked around with a formatter of our own, until the bridge records the chain. The value is a reference to a trait object, so its form depends on what the site holds: `&e as &dyn Error` for an owned error, `e as &dyn Error` where `e` is already a reference (an `|e|` closure, a `ref` binding, a `match` on `&result`), `&*e` for a boxed error such as `hardy_bpa::Error` or for an `anyhow::Error`, and `&**e` for a reference to one. A generic error type that is logged is bounded by `Error + 'static`, and a function that logs an error it is passed takes it as `&(dyn Error + 'static)`, never as `impl Display`, which keeps only the outer message. The `dyn Error` value exists only with `tracing`'s `std` feature, which a crate that logs an error enables, under its own `std` feature in a crate that also builds without `std`. A subscriber does not skip a repeated cause, so the change that logs an error fixes, under C76, each error type in its chain that writes its source into its message.
 
-A third-party error whose `Display` writes its own source with `Debug`, as `tonic::Status` does (`…, source: hyper::Error(…)`), is recorded through its parts: `grpc.code = %s.code()`, `grpc.message = ?` the message cut to 256 bytes at a character boundary (text from the peer, L21), and `error = %ErrorReport(src)` when `s.source()` is `Some(src)`.
+A third-party error whose `Display` writes its own source with `Debug`, as `tonic::Status` does (`…, source: hyper::Error(…)`), is recorded through its parts: `grpc.code = %s.code()`, `grpc.message = ?` the message cut to 256 bytes at a character boundary (text from the peer, L21), and `error = Error::source(&s)`, which records nothing when the status has no source.
 
 **Don't.** `error!("gRPC connection failed: {e}")` on a `tonic::Status`, which printed `… source: hyper::Error(Body, Error { kind: Io(Custom { kind: BrokenPipe, … }) })`.
 
@@ -209,16 +209,16 @@ A peer that reconnects in a loop is a repeated failure too, and its `peer added`
 **Do.**
 
 ```rust
-warn!(peer.host = %host, error = %ErrorReport(&e), "peer unreachable");
+warn!(peer.host = %host, error = &e as &dyn Error, "peer unreachable");
 // On each later failed dial, until a dial succeeds.
-debug!(peer.host = %host, error = %ErrorReport(&e), "peer still unreachable");
+debug!(peer.host = %host, error = &e as &dyn Error, "peer still unreachable");
 // On the first dial that succeeds.
 info!(peer.host = %host, peer.addr = %addr, "peer reachable");
 ```
 
 ### L23 MUST either log a failure where it is handled or return it, not both
 
-Project rule. A failure logged at every layer it passes through appears as several faults. The layer that decides what to do about it logs it, with the context it has. A returned error carries what the log needs: its own message says what failed, and its cause is returned from `source()` (C76), where the logging site's `ErrorReport` prints it (L18). An error sent to a peer, rather than returned to a local caller, is also logged at `debug!`.
+Project rule. A failure logged at every layer it passes through appears as several faults. The layer that decides what to do about it logs it, with the context it has. A returned error carries what the log needs: its own message says what failed, and its cause is returned from `source()` (C76), where the subscriber records it (L18). An error sent to a peer, rather than returned to a local caller, is also logged at `debug!`.
 
 ## Output
 
