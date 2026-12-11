@@ -50,7 +50,7 @@ The schema is strict: an unknown key in a TCPCLv4 section (including its `tls` b
 
 | Key | Valid Values | Default | Description |
 |-----|-------------|---------|-------------|
-| `contact-timeout` | `1` to `60` (seconds) | `15` | Time to wait for a CONTACT header from a connecting peer. Increase to `30` for high-latency links. RFC 9174 caps the recommendation at 60 seconds; values outside the range are a startup error. |
+| `contact-timeout` | `1` to `60` (seconds) | `15` | One deadline for the whole contact procedure with a peer: the CONTACT header, the TLS handshake and SESS_INIT share it, so a peer that stalls cannot renew it a step at a time. Increase to `30` for high-latency links. RFC 9174 caps the recommendation at 60 seconds; values outside the range are a startup error. |
 | `keepalive-interval` | Non-negative integer (seconds) | `60` | Interval for keepalive signals on idle connections. `0` disables; `null` is not accepted. Use `120` for satellite links. |
 
 ### Which Sessions Carry Traffic

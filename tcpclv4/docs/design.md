@@ -189,6 +189,8 @@ Following RFC 9174 Section 3.2, session establishment proceeds through:
 4. **Session Initialization**: Exchange SESS_INIT messages with keepalive interval, segment/transfer MRU, and node ID
 5. **Established**: Bidirectional bundle transfer via XFER_SEGMENT/XFER_ACK
 
+`contact-timeout` is one deadline over steps 2 to 4, taken once the TCP connection is established. RFC 9174 Section 4.1 bounds only the wait for the contact header; a timeout per step would let a peer renew the wait at every step and hold the connection for a multiple of the configured value.
+
 One task owns an established session from there: it registers the session with the connection registry, runs it, and unregisters it when it ends. On the dialling side `connect` returns once the session is registered, so a forward that dialled finds its own session. A caller that drops `connect` part-way leaves either no session, or one that is registered and unregisters itself when it ends.
 
 Session termination follows RFC 9174 Section 6: send SESS_TERM, continue receiving, await SESS_TERM reply, close. The implementation handles "terminations passing in the night" where both peers initiate termination simultaneously.
@@ -210,7 +212,7 @@ Peers may refuse transfers (XFER_REFUSE) for reasons including: already received
 | `transfer_mru(NonZeroU64)` | 1 GiB | Maximum total bundle size to receive (assembled in memory) |
 | `max_idle_connections(usize)` | 6 | Soft cap on a pool's sessions, active plus idle, per remote socket address: a busy dialable pool under it dials another session; 0 closes every session after one transfer and dials without limit |
 | `connection_rate_limit(NonZeroU32)` | 64 | Maximum incoming connections per second |
-| `contact_timeout(ContactTimeout)` | 15 s | Wait for the contact header; the type bounds it to 1..=60 seconds (Section 4.2) |
+| `contact_timeout(ContactTimeout)` | 15 s | One deadline for the contact procedure, from the established connection through to SESS_INIT; the type bounds it to 1..=60 seconds (Section 4.1) |
 | `keepalive_interval(KeepaliveInterval)` / `no_keepalive()` | 60 s | Keepalive proposal; disabled is the wire zero (Section 4.7) |
 | `tls(TlsBuilder)` | plaintext | TLS inputs from `tls::Tls::builder()`, loaded by `build()`; `required(true)` on the TLS builder refuses sessions that do not negotiate TLS |
 

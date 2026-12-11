@@ -455,7 +455,7 @@ async fn transmit(
 
 #[cfg(test)]
 mod tests {
-    use core::iter::from_fn;
+    use core::{future::pending, iter::from_fn};
     use std::{collections::HashMap, io::ErrorKind, net::Ipv6Addr};
 
     use hardy_bpa::{
@@ -465,6 +465,8 @@ mod tests {
     };
     use hardy_bpv7::eid::IpnNodeId;
     use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpStream,
         sync::{
             mpsc::{self, UnboundedReceiver, UnboundedSender, unbounded_channel},
             oneshot,
@@ -473,7 +475,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::connection::{Connection, Origin};
+    use crate::{
+        connection::{Connection, Origin},
+        tls::tests::Pki,
+    };
 
     struct MockSink;
 
@@ -1058,6 +1063,103 @@ mod tests {
 
         listener.set_nonblocking(true).unwrap();
         assert_eq!(from_fn(|| listener.accept().ok()).count(), 5);
+    }
+
+    // RFC 9174 Section 4.2: `dtn!`, version 4, CAN_TLS set.
+    const CONTACT_HEADER_CAN_TLS: [u8; 6] = [b'd', b't', b'n', b'!', 4, 1];
+
+    async fn read_contact_header(stream: &mut TcpStream) -> [u8; 6] {
+        let mut header = [0u8; 6];
+        // A generous regression bound: the answer follows the peer's header
+        // at once.
+        timeout(Duration::from_secs(10), stream.read_exact(&mut header))
+            .await
+            .expect("no contact header")
+            .expect("connection closed");
+        header
+    }
+
+    // A peer that offers TLS and never answers the ClientHello times every
+    // attempt out, like one that never sends a contact header. The paused
+    // clock stands in for the five contact timeouts.
+    #[tokio::test(start_paused = true)]
+    async fn dialled_tls_handshake_is_bounded_by_the_contact_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (hellos_tx, mut hellos) = unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let hellos_tx = hellos_tx.clone();
+                tokio::spawn(async move {
+                    stream.write_all(&CONTACT_HEADER_CAN_TLS).await.unwrap();
+                    let mut header = [0u8; 6];
+                    stream.read_exact(&mut header).await.unwrap();
+                    // The first octet of a TLS record: handshake.
+                    let mut record_type = [0u8; 1];
+                    stream.read_exact(&mut record_type).await.unwrap();
+                    _ = hellos_tx.send(record_type[0]);
+                    pending::<()>().await;
+                });
+            }
+        });
+
+        let cla = Tcpclv4::builder()
+            .tls(Tls::builder().dangerous().insecure_skip_verify())
+            .build()
+            .unwrap();
+        cla.on_register(Box::new(MockSink), &[], None).await;
+
+        // A generous regression bound: the five attempts end after 75 s on
+        // the paused clock.
+        let Err(cla::Error::Internal(e)) = timeout(Duration::from_secs(600), cla.connect(&address))
+            .await
+            .expect("the dial was not given up on")
+        else {
+            panic!("a dial to a peer that stalls the handshake must fail");
+        };
+        assert!(matches!(
+            e.downcast_ref::<Error>(),
+            Some(Error::Session(session::Error::PeerTimeout))
+        ));
+        assert_eq!(
+            from_fn(|| hellos.try_recv().ok()).collect::<Vec<_>>(),
+            [0x16; 5]
+        );
+    }
+
+    // A peer that offers TLS and then sends no ClientHello is closed after
+    // the contact timeout. The paused clock stands in for the timeout.
+    #[tokio::test(start_paused = true)]
+    async fn accepted_tls_handshake_is_bounded_by_the_contact_timeout() {
+        let pki = Pki::new("p");
+        let (cert, key) = pki.identity("server", "peer.dtn.example.com");
+        let cla = Tcpclv4::builder()
+            .listen("127.0.0.1:0".parse().unwrap())
+            .tls(
+                Tls::builder()
+                    .ca_certs(pki.ca_certs("p"))
+                    .identity(cert, key),
+            )
+            .build()
+            .unwrap();
+        let address = cla.listen_addresses()[0];
+        cla.on_register(Box::new(MockSink), &[ipn(1)], None).await;
+
+        let mut stalled = TcpStream::connect(address).await.unwrap();
+        stalled.write_all(&CONTACT_HEADER_CAN_TLS).await.unwrap();
+        assert_eq!(
+            read_contact_header(&mut stalled).await,
+            CONTACT_HEADER_CAN_TLS
+        );
+
+        // A generous regression bound: the handshake ends after the 15 s
+        // contact timeout on the paused clock.
+        let read = timeout(Duration::from_secs(600), stalled.read(&mut [0u8; 1]))
+            .await
+            .expect("the handshake was not given up on")
+            .unwrap();
+        assert_eq!(read, 0);
     }
 
     // The shipped default listens on `[::]`. Skipped on a host without IPv6

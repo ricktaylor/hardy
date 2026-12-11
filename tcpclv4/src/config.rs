@@ -63,7 +63,9 @@ pub struct Config {
     /// Inbound connections accepted per second.
     pub connection_rate_limit: Option<NonZeroU32>,
 
-    /// Seconds to wait for a peer's contact header (RFC 9174 Section 4.2).
+    /// Seconds to wait for a peer's half of the contact procedure: one
+    /// deadline for the contact header, the TLS handshake and SESS_INIT
+    /// (RFC 9174 Section 4).
     pub contact_timeout: Option<ContactTimeout>,
 
     /// Keepalive interval in seconds (RFC 9174 Section 4.7); 0 disables

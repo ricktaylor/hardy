@@ -113,9 +113,10 @@ impl Tcpclv4Builder {
         self
     }
 
-    /// Time to wait for the peer's contact header before giving up on a connection.
+    /// Time to wait for the peer's half of the contact procedure before giving up on a connection.
     ///
-    /// [`ContactTimeout`] bounds the wait to RFC 9174 Section 4.2's recommended maximum. Default: 15 seconds.
+    /// One deadline covers the contact header, the TLS handshake and SESS_INIT, so a peer cannot renew it a step at a time.
+    /// [`ContactTimeout`] bounds the wait to RFC 9174 Section 4.1's recommended maximum. Default: 15 seconds.
     pub fn contact_timeout(mut self, timeout: ContactTimeout) -> Self {
         self.contact_timeout = timeout;
         self

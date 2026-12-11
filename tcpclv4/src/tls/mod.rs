@@ -75,8 +75,9 @@ impl Tls {
     }
 }
 
+// `Pki` is shared with the entity tests (T17).
 #[cfg(test)]
-mod tests {
+pub mod tests {
     //! Real mutual-TLS handshakes over an in-memory duplex, driving the
     //! loaded material through its own `acceptor()`/`connector()`. The
     //! session machinery (contact headers, SESS_INIT) is tested
@@ -100,13 +101,13 @@ mod tests {
     // A throwaway PKI in a tempdir: a CA, and leaf certificates it signs
     // on demand. The trust anchor is a directory of PEM files, matching
     // what the builder loads; each identity is a cert+key pair.
-    struct Pki {
+    pub struct Pki {
         dir: tempfile::TempDir,
         issuer: Issuer<'static, KeyPair>,
     }
 
     impl Pki {
-        fn new(name: &str) -> Self {
+        pub fn new(name: &str) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let ca_key = KeyPair::generate().unwrap();
             let mut params = CertificateParams::new(Vec::new()).unwrap();
@@ -123,12 +124,12 @@ mod tests {
             }
         }
 
-        fn ca_certs(&self, name: &str) -> PathBuf {
+        pub fn ca_certs(&self, name: &str) -> PathBuf {
             self.dir.path().join(format!("{name}-ca"))
         }
 
         // Mint a leaf signed by this CA; returns its (cert, key) paths.
-        fn identity(&self, name: &str, san: &str) -> (PathBuf, PathBuf) {
+        pub fn identity(&self, name: &str, san: &str) -> (PathBuf, PathBuf) {
             let key = KeyPair::generate().unwrap();
             let params = CertificateParams::new(vec![san.to_string()]).unwrap();
             let cert = params.signed_by(&key, &self.issuer).unwrap();
