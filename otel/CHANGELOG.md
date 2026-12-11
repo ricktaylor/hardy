@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- `LogLevel`, the `log-level` setting every Hardy server binary reads: wraps `tracing::Level`, converting to and from it and comparing equal to it, defaults to `info`, parses `error`/`warn`/`info`/`debug`/`trace` in any case or `1`-`5` (`ParseLogLevelError` otherwise), and displays as the lowercase name. The new `serde` feature adds `Serialize`/`Deserialize`, so a config struct needs only `#[serde(default)]`.
+- With `otlp`, `init` logs at `info` the endpoint each signal's exporter dials, once the subscriber is installed.
+- `init` and `OtelGuard` exist without the OpenTelemetry stack: built without `otlp`, `init` installs a console `tracing` subscriber at the given level (`RUST_LOG` overriding it), and the guard holds nothing. A binary calls `init` the same way in both builds.
+
+### Changed
+- **BREAKING:** the OpenTelemetry exporters and the `metrics` recorder are behind the new `otlp` feature, off by default; enable it for the behaviour of 0.2's `init`.
+- **BREAKING:** `init` takes its level as a `LogLevel` instead of a `tracing::Level` (`Level::INFO.into()` converts).
+- **BREAKING:** `init` returns `Result<OtelGuard, InitError>`. An OTLP exporter that refuses its `OTEL_EXPORTER_OTLP_*` configuration is an `InitError::Exporter` naming the `Signal` (a new enum) and carrying the exporter's `ExporterBuildError` (re-exported), where `init` used to panic. Without `otlp`, `init` never fails.
+- With `otlp`, exported spans carry `pkg_name` as their instrumentation scope, as metrics do, instead of `tracing-otel-subscriber`.
+
+### Fixed
+- With `otlp`, the console layer keeps a `RUST_LOG` directive for `reqwest`, `tonic`, `tower`, `h2`, or `hyper_util`. It used to replace it with `=off`, so `RUST_LOG=tonic=debug` logged nothing. These crates stay off in the OpenTelemetry bridge, where their logs would loop through the exporter. At level `debug` or `trace` the console now also shows their own output, including the exporters' reconnection attempts.
+- With `otlp`, spans pass the OpenTelemetry log bridge's filter: the configured level, or `RUST_LOG` when set, with the exporters' crates off. The span layer used to have no filter, so every `trace!` and `debug!` call site was enabled whatever the level, and every span was built and exported, including the gRPC crates' spans for each export.
+- With `otlp`, the OpenTelemetry bridge turns off the logs of `opentelemetry-otlp`. Its filter named the crate `opentelemetry_otlp`, but the crate logs under its package name, so the exporter's own warnings were exported as log records.
+- Dropping the `OtelGuard` exports pending telemetry once. It used to flush each provider and then shut it down, and the metrics reader exported on both, so exit took about twice as long when no collector answers.
+
 ## [0.2.0]
 
 ### Changed

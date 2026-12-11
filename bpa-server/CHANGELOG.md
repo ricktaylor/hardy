@@ -6,8 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- With the `otel` feature, startup logs at `info` the OTLP endpoint each signal is exported to.
+
 ### Changed
 - `--upgrade-store` (`-u`) runs recovery too, as `--recover-store` does: an upgrade can remove records for recovery to rebuild from the bundle data, so an upgrade on its own would strand that data until the next recovery. Its help says the upgrade runs in place and cannot be undone, and `--recover-store`'s says it reconciles the metadata store with the bundle store, where it claimed to recover damaged records.
+- Logging is set up by `hardy-otel` in every build: `log-level` is parsed by its `LogLevel`, and the console-only subscriber used without the `otel` feature is its `init`. Configuration files are unchanged. A refused `log-level` is reported as `invalid log level '<value>'` followed by the accepted values, and a serialized `log-level` is the lowercase name (`info` where it was `INFO`).
+- A malformed `OTEL_EXPORTER_OTLP_*` variable, such as an endpoint that is not a URI, is a startup error naming the setting instead of a panic.
+- With the `otel` feature, exported spans carry `hardy-bpa-server` as their instrumentation scope, as its metrics do, instead of `tracing-otel-subscriber`.
 - The `max-bundle-size` config key is a `u64` byte count (was bounded by the platform's pointer width), so a 32-bit node accepts the same configuration file as a 64-bit one; a value beyond the target's addressable bound is clamped by the library. A configured tcpclv4 CLA's transfer MRU is declared to the BPA at registration, so the effective size cap the CLA advertises to peers folds both limits.
 - The `rfc9171-validity` checks are enforced by the BPA itself at the ingress gate (mapped onto `BpaBuilder::primary_block_integrity`/`bundle_age_required`) instead of a registered filter; the config keys and their defaults are unchanged, and a rejected bundle is now dropped before its payload is received or stored.
 - Command-line parsing uses clap: the version flag is `-V`/`--version`, and lowercase `-v` no longer prints the version.
@@ -25,6 +31,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 - A watched static-routes file that fails to read or parse on reload keeps the installed routes. Previously the error became an empty route list, so one bad edit withdrew every static route, operator `drop` routes included.
 - An edit that only names the default priority on a static route, or drops it, no longer withdraws and re-adds the route.
+- With the `otel` feature, a `RUST_LOG` directive for `reqwest`, `tonic`, `tower`, `h2`, or `hyper_util` reaches the console. It used to be replaced by `=off`, so `RUST_LOG=tonic=debug` logged nothing. With `log-level: debug` the console now also shows these crates' output, including the exporters' reconnection attempts.
+- With the `otel` feature, exported spans follow `log-level` and `RUST_LOG`, and the gRPC crates' own spans are no longer exported. Every span used to be exported whatever the level, and every `trace!` and `debug!` call site was enabled.
+- With the `otel` feature, the OTLP exporter's own warnings are no longer exported as log records.
 
 ## [0.2.0]
 

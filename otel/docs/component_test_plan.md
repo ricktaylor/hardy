@@ -10,7 +10,7 @@
 
 ## 1. Introduction
 
-This document details the component-level testing strategy for `hardy-otel`'s OTLP export functionality. These tests verify that `hardy_otel::init()` correctly exports traces, metrics, and logs to an OTLP-compatible collector — covering the `lib.rs` initialisation code that is not exercised by the unit tests in [`UTP-OTEL-01`](unit_test_plan.md).
+This document details the component-level testing strategy for `hardy-otel`'s OTLP export functionality. These tests verify that `hardy_otel::init()` correctly exports traces, metrics, and logs to an OTLP-compatible collector — covering the `otlp.rs` initialisation code that is not exercised by the unit tests in [`UTP-OTEL-01`](unit_test_plan.md).
 
 **Scope:**
 
@@ -50,7 +50,7 @@ The shell script (`tests/test_otel_export.sh`) orchestrates the collector lifecy
 * `#[tokio::test(flavor = "multi_thread")]` — tonic needs background workers for HTTP/2.
 * `#[ignore]` — requires an OTLP collector; run via shell script, not `cargo test`.
 * 1-second yield after telemetry emission to let tonic establish gRPC connections.
-* Explicit `force_flush()` before drop — in `#[tokio::test]` the runtime tears down workers before `drop()` runs, so the flush in `OtelGuard::drop()` may not complete for metrics/logs.
+* Explicit `force_flush()` before drop — in `#[tokio::test]` the runtime tears down workers before `drop()` runs, so the export in `OtelGuard::drop()`'s shutdown may not complete for metrics/logs.
 
 ### Shell Script (`tests/test_otel_export.sh`)
 
@@ -77,7 +77,7 @@ OTEL export is tested at the `hardy-otel` crate level rather than in each server
 
 ### `force_flush()` API
 
-Added `OtelGuard::force_flush()` to support short-lived processes and test harnesses where the periodic metric export interval (60s) hasn't fired. Also called in `OtelGuard::drop()` as a safety net for server binaries.
+Added `OtelGuard::force_flush()` to support short-lived processes and test harnesses where the periodic metric export interval (60s) hasn't fired. `OtelGuard::drop()` does not call it: each provider's shutdown exports what is pending.
 
 ### Multi-Thread Runtime Requirement
 

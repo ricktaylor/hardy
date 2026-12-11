@@ -67,6 +67,9 @@ Hardy emits distributed traces covering bundle processing operations.
 Each trace represents the lifecycle of a bundle through the BPA
 pipeline: ingestion, validation, filtering, dispatch, and egress.
 
+Spans pass the same level filter as logs. Hardy's own spans are at
+`info`, so a log level of `warn` or `error` exports none of them.
+
 Traces are viewable in Grafana via the Tempo data source.
 
 ## Metrics

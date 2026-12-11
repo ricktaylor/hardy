@@ -5,8 +5,8 @@ use hardy_async::watcher::WatchMode;
 use hardy_bpa::node_ids::NodeIds;
 use hardy_bpv7::eid::Service;
 use hardy_eid_patterns::EidPattern;
+use hardy_otel::LogLevel;
 use serde::{Deserialize, Serialize};
-use tracing::Level;
 
 use crate::error::Error;
 
@@ -35,31 +35,6 @@ pub(crate) fn default_config_dir() -> std::path::PathBuf {
 
 fn default_config_path() -> std::path::PathBuf {
     default_config_dir().join("bpa")
-}
-
-fn default_log_level() -> Level {
-    Level::INFO
-}
-
-mod log_level_serde {
-    use serde::{Deserialize, Deserializer, Serializer};
-    use std::str::FromStr;
-    use tracing::Level;
-
-    pub fn serialize<S>(level: &Level, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(level.as_str())
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Level, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        Level::from_str(&s).map_err(serde::de::Error::custom)
-    }
 }
 
 /// File watch configuration for config files.
@@ -133,8 +108,8 @@ pub struct BuiltInServicesConfig {
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
     // Logging level (default: INFO)
-    #[serde(default = "default_log_level", with = "log_level_serde")]
-    pub log_level: Level,
+    #[serde(default)]
+    pub log_level: LogLevel,
 
     // Whether to generate and dispatch bundle status reports; absent
     // defers to the BPA default.
@@ -254,6 +229,7 @@ mod tests {
     #[cfg(feature = "tcpclv4")]
     use hardy_tcpclv4::tls::ClientAuth;
     use serial_test::serial;
+    use tracing::Level;
 
     use super::*;
 
