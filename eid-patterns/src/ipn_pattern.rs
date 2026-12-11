@@ -389,54 +389,59 @@ fn parse_ipn_part_pat(input: &mut &str) -> ModalResult<IpnPattern> {
 // ipn-range = "[" ipn-interval *( "," ipn-interval ) "]"
 fn parse_ipn_range(input: &mut &str) -> ModalResult<IpnPattern> {
     delimited("[", separated(1.., parse_ipn_interval, ","), "]")
-        .map(|mut intervals: Vec<RangeInclusive<u32>>| {
+        .map(|intervals: Vec<RangeInclusive<u32>>| {
             if intervals.is_empty() {
                 IpnPattern::Range(Vec::new())
             } else {
-                // 1. Sort the ranges by their start value.
-                intervals.sort_by_key(|r| *r.start());
-
-                // 2. Merge them into a new vector (at most as many as input intervals).
-                let mut merged = Vec::with_capacity(intervals.len());
-                let mut current_interval = intervals.remove(0);
-
-                for next_interval in intervals {
-                    // Check if the next range is adjacent or overlapping.
-                    // The `+ 1` handles adjacency, e.g., `1..=5` and `6..=10`.
-                    if *next_interval.start() <= current_interval.end().saturating_add(1) {
-                        // If so, extend the current range to encompass the next one.
-                        current_interval = *current_interval.start()
-                            ..=*current_interval.end().max(next_interval.end());
-                    } else {
-                        // Otherwise, the current range is finished. Push it to the results
-                        // and start a new current range.
-                        if current_interval.end() == current_interval.start() {
-                            merged.push(IpnInterval::Number(*current_interval.start()));
-                        } else {
-                            merged.push(IpnInterval::Range(current_interval));
-                        }
-                        current_interval = next_interval;
-                    }
-                }
-                // Add the last processed range.
-                if current_interval.end() == current_interval.start() {
-                    merged.push(IpnInterval::Number(*current_interval.start()));
-                } else {
-                    merged.push(IpnInterval::Range(current_interval));
-                }
-
-                // A range that collapses to one exact value (e.g. `[5]` or
-                // `[5,5]`) is the same pattern as the bare number, so
-                // normalise it to `Single`: `Eq`/`Hash`/`Display` then agree
-                // with the equivalent `ipn:a.n.5` spelling.
-                if let [IpnInterval::Number(n)] = merged[..] {
-                    IpnPattern::Single(n)
-                } else {
-                    IpnPattern::Range(merged)
-                }
+                canonicalize_ipn_range(intervals)
             }
         })
         .parse_next(input)
+}
+
+// Helper function for IPN ranges canonicalization.
+pub fn canonicalize_ipn_range(mut intervals: Vec<RangeInclusive<u32>>) -> IpnPattern {
+    // 1. Sort the ranges by their start value.
+    intervals.sort_by_key(|r| *r.start());
+
+    // 2. Merge them into a new vector (at most as many as input intervals).
+    let mut merged = Vec::with_capacity(intervals.len());
+    let mut current_interval = intervals.remove(0);
+
+    for next_interval in intervals {
+        // Check if the next range is adjacent or overlapping.
+        // The `+ 1` handles adjacency, e.g., `1..=5` and `6..=10`.
+        if *next_interval.start() <= current_interval.end().saturating_add(1) {
+            // If so, extend the current range to encompass the next one.
+            current_interval =
+                *current_interval.start()..=*current_interval.end().max(next_interval.end());
+        } else {
+            // Otherwise, the current range is finished. Push it to the results
+            // and start a new current range.
+            if current_interval.end() == current_interval.start() {
+                merged.push(IpnInterval::Number(*current_interval.start()));
+            } else {
+                merged.push(IpnInterval::Range(current_interval));
+            }
+            current_interval = next_interval;
+        }
+    }
+    // Add the last processed range.
+    if current_interval.end() == current_interval.start() {
+        merged.push(IpnInterval::Number(*current_interval.start()));
+    } else {
+        merged.push(IpnInterval::Range(current_interval));
+    }
+
+    // A range that collapses to one exact value (e.g. `[5]` or
+    // `[5,5]`) is the same pattern as the bare number, so
+    // normalise it to `Single`: `Eq`/`Hash`/`Display` then agree
+    // with the equivalent `ipn:a.n.5` spelling.
+    if let [IpnInterval::Number(n)] = merged[..] {
+        IpnPattern::Single(n)
+    } else {
+        IpnPattern::Range(merged)
+    }
 }
 
 // ipn-interval = ipn-decimal [ ("-" ipn-decimal) / "+" ]
