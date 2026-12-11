@@ -382,10 +382,15 @@ impl<'k> Keying<'k> {
                 {
                     return Err(Error::InvalidKey(key::Operation::WrapKey, jwk.clone()));
                 }
-                let cek = zeroize::Zeroizing::from(match key_wrap {
-                    KeyWrap::Aes128 => rand_bytes::<32>()?,
-                    KeyWrap::Aes192 => rand_bytes::<48>()?,
-                    KeyWrap::Aes256 => rand_bytes::<64>()?,
+                // RFC 9173 §3.5: an HMAC key is as long as the HMAC's output,
+                // whichever key wrap carries it.
+                let cek = zeroize::Zeroizing::from(match variant {
+                    ShaVariant::HMAC_256_256 => rand_bytes::<32>()?,
+                    ShaVariant::HMAC_384_384 => rand_bytes::<48>()?,
+                    ShaVariant::HMAC_512_512 => rand_bytes::<64>()?,
+                    ShaVariant::Unrecognised(_) => {
+                        unreachable!("as_variant names only recognised variants")
+                    }
                 });
                 let wrapped = key_wrap
                     .wrap_key(key.expose_secret(), &cek)

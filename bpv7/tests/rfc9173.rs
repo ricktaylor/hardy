@@ -390,6 +390,73 @@ fn test_wrapped_key_wrong_kek() {
     assert!(result.is_err(), "Verification with wrong KEK should fail");
 }
 
+// RFC 9173 §3.5: an HMAC key is as long as the HMAC's output, whichever key
+// wrap carries it; the wrapping adds one 64-bit block (RFC 3394 §2.2.1).
+#[test]
+fn test_wrapped_key_is_as_long_as_the_hmac_output() {
+    let (_bundle, bundle_bytes) =
+        Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+            .with_payload(b"key-wrap length test".as_slice().into())
+            .build(CreationTimestamp::now())
+            .unwrap();
+
+    for (alg, kek_len, hmac_len) in [
+        ("HS256+A128KW", 16, 32),
+        ("HS256+A192KW", 24, 32),
+        ("HS256+A256KW", 32, 32),
+        ("HS384+A128KW", 16, 48),
+        ("HS384+A192KW", 24, 48),
+        ("HS384+A256KW", 32, 48),
+        ("HS512+A128KW", 16, 64),
+        ("HS512+A192KW", 24, 64),
+        ("HS512+A256KW", 32, 64),
+        // A bare key wrap names no SHA variant, so it signs with the default,
+        // HMAC 384/384 (RFC 9173 §3.3.1).
+        ("A128KW", 16, 48),
+        ("A192KW", 24, 48),
+        ("A256KW", 32, 48),
+    ] {
+        let kek: key::Key = serde_json::from_value(serde_json::json!({
+            "kid": "ipn:2.1",
+            "kty": "oct",
+            "alg": alg,
+            "key_ops": ["sign", "verify", "wrapKey", "unwrapKey"],
+            "k": rand_k(kek_len)
+        }))
+        .unwrap();
+        let keys = key::KeySet::new(vec![kek.clone()]);
+
+        let signed_bytes = signer::Signer::new(&raw_of(&bundle_bytes), &bundle_bytes)
+            .sign_block(
+                1,
+                signer::Context::HMAC_SHA2(ScopeFlags::default()),
+                "ipn:2.1".parse().unwrap(),
+                &kek,
+            )
+            .map_err(|(_, e)| e)
+            .expect("Failed to sign with key wrapping")
+            .rebuild()
+            .expect("Failed to rebuild");
+
+        let (_, _, _, bib_ops) =
+            validate_with_keys(&signed_bytes, &keys).expect("the signed bundle verifies");
+        let bib::Operation::HMAC_SHA2(op) = &bib_ops
+            .values()
+            .next()
+            .expect("the bundle carries one BIB")
+            .operations()[&1]
+        else {
+            panic!("the BIB is BIB-HMAC-SHA2");
+        };
+        let wrapped_key = op
+            .parameters
+            .key
+            .as_ref()
+            .expect("the BIB carries a Wrapped Key");
+        assert_eq!(wrapped_key.len(), hmac_len + 8, "{alg}");
+    }
+}
+
 #[test]
 fn test_sign_then_encrypt() {
     // 1. Create a bundle
