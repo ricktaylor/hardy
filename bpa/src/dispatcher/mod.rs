@@ -7,6 +7,7 @@ use hardy_bpv7::{
     Bundle as Bpv7Bundle, Error as Bpv7Error, block,
     bpsec::{SecurityServices, edit::BPSecEditor, key::KeySource},
     builder,
+    bundle::Id,
     editor::{self, Chunk, Editor},
     eid::Eid,
     parse::Parsed,
@@ -15,7 +16,10 @@ use hardy_bpv7::{
 use hardy_eid_patterns::EidPattern;
 
 use super::*;
-use crate::filter::pack::chains::FilterChains;
+use crate::{
+    filter::pack::chains::FilterChains,
+    stream::{Receiver, Segment},
+};
 
 mod admin;
 mod deliver;
@@ -23,6 +27,7 @@ mod dispatch;
 mod forward;
 mod ingress;
 mod originate;
+mod output;
 mod reassemble;
 mod report;
 mod restart;
@@ -77,7 +82,9 @@ enum OfferOutcome {
     /// Deliberate detach: the CLA owns the transfer (`Accepted`) and
     /// resolves the claim later via `transfer_outcome`.
     Detached(bundle::Bundle),
-    /// Re-enter dispatch for a fresh routing decision.
+    /// Re-enter dispatch for a fresh routing decision: `resolve_offer`
+    /// re-claims the bundle out of its hand-off status and dispatches the
+    /// record in memory, which must still index the stored bytes.
     Redispatch(bundle::Bundle),
 }
 
@@ -219,14 +226,29 @@ impl Dispatcher {
     /// `LifetimeExpired`).
     #[cfg_attr(feature = "instrument", instrument(skip_all))]
     async fn load_data_or_drop(&self, bundle: bundle::Bundle) -> Option<(bundle::Bundle, Bytes)> {
-        let storage_name = bundle
-            .metadata
-            .storage_name
-            .as_ref()
-            .trace_expect("Bundle without storage_name reached load_data_or_drop");
+        let data = self.store.load_data(stored_name(&bundle)).await;
+        self.loaded_or_drop(bundle, data).await
+    }
 
-        match self.store.load_data(storage_name).await {
-            Some(data) => Some((bundle, data)),
+    /// Open bundle data as a segment stream, dropping the bundle as
+    /// [`load_data_or_drop`](Self::load_data_or_drop) does when the data is
+    /// missing.
+    #[cfg_attr(feature = "instrument", instrument(skip_all))]
+    async fn load_stream_or_drop(
+        &self,
+        bundle: bundle::Bundle,
+    ) -> Option<(bundle::Bundle, Box<dyn Receiver<Segment>>)> {
+        let stream = self.store.load_stream(stored_name(&bundle)).await;
+        self.loaded_or_drop(bundle, stream).await
+    }
+
+    async fn loaded_or_drop<T>(
+        &self,
+        bundle: bundle::Bundle,
+        loaded: Option<T>,
+    ) -> Option<(bundle::Bundle, T)> {
+        match loaded {
+            Some(loaded) => Some((bundle, loaded)),
             None => {
                 if !bundle.has_expired() {
                     // Bundle data was deleted while queued - not reaped
@@ -272,11 +294,7 @@ impl Dispatcher {
     /// arbitrates through the claim-back CAS, so exactly one side proceeds.
     ///
     /// A re-dispatch discards the in-hand copy and re-enters from the
-    /// persisted representation: parks persist status only, and a failure
-    /// exit may hand in a bundle carrying in-memory rewrites (hop count,
-    /// filter mutations) whose block extents no longer index the stored
-    /// bytes. Reloading here keeps that invariant in one place instead of
-    /// at every caller's exit.
+    /// persisted representation ([`reenter_dispatch`](Self::reenter_dispatch)).
     pub async fn park_bundle(
         &self,
         mut bundle: bundle::Bundle,
@@ -294,17 +312,27 @@ impl Dispatcher {
                 .swap_status(&mut bundle, &bundle::BundleStatus::Dispatching)
                 .await
         {
-            let Some(bundle) = self.store.get_metadata(bundle.id()).await else {
-                // Someone resolved the bundle after the swap (e.g. the
-                // reaper dropped it as expired); their resolution stands.
-                debug!("Re-dispatch lost the bundle to a concurrent resolution");
-                return;
-            };
             debug!("Routing changed mid-flight, re-dispatching parked bundle");
-            return self.dispatch_bundle(bundle).await;
+            return self.reenter_dispatch(bundle.id()).await;
         }
 
         self.store.watch_bundle(bundle).await
+    }
+
+    /// Re-enters dispatch for a parked bundle the caller has just re-claimed
+    /// into `Dispatching`, from its persisted record rather than the copy in
+    /// memory: parks persist status only, and the delivery door's failure exit
+    /// hands in a bundle whose block index is the attempt's rebuild (the
+    /// Deliver Rewriters' edits), whose extents no longer index the stored
+    /// bytes.
+    async fn reenter_dispatch(&self, id: &Id) {
+        let Some(bundle) = self.store.get_metadata(id).await else {
+            // Another resolver resolved the bundle after the swap (e.g. the
+            // reaper dropped it as expired); its resolution stands.
+            debug!("Re-dispatch lost the bundle to a concurrent resolution");
+            return;
+        };
+        self.dispatch_bundle(bundle).await
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip(self, bundle)))]
@@ -364,7 +392,26 @@ impl Dispatcher {
                 // still reaps it promptly.
                 self.store.watch_bundle(bundle).await
             }
-            OfferOutcome::Redispatch(bundle) => self.dispatch_bundle(bundle).await,
+            OfferOutcome::Redispatch(mut bundle) => {
+                // The re-claim is a conditional swap: a concurrent resolver's
+                // earlier resolution stands. Both producers hand in a record
+                // that still indexes the stored bytes.
+                if !self
+                    .store
+                    .swap_status(&mut bundle, &bundle::BundleStatus::Dispatching)
+                    .await
+                {
+                    debug!(
+                        "Re-dispatch of {} lost the resolution race, ignored",
+                        bundle.id()
+                    );
+                    return;
+                }
+                if matches!(kind, OfferKind::Forward) {
+                    metrics::counter!("bpa.bundle.forwarding.failed").increment(1);
+                }
+                self.dispatch_bundle(bundle).await
+            }
         }
     }
 
@@ -633,20 +680,74 @@ fn taken_already(error: &editor::Error) -> bool {
     )
 }
 
+/// Returns the storage name of a bundle an output door loads.
+fn stored_name(bundle: &bundle::Bundle) -> &str {
+    bundle
+        .metadata
+        .storage_name
+        .as_ref()
+        .trace_expect("Bundle without storage_name reached an output door")
+}
+
 // Fixtures shared by the dispatcher's submodule tests.
 #[cfg(test)]
 pub mod tests {
     use hardy_bpv7::eid::{IpnNodeId, NodeId};
+    #[cfg(feature = "rfc9173")]
+    use hardy_bpv7::{
+        bpsec::{
+            encryptor::{Context, Encryptor},
+            key::{EncAlgorithm, Key, Operation, Type},
+        },
+        builder::Builder,
+        bundle::Flags,
+        creation_timestamp::CreationTimestamp,
+        parse::parse,
+    };
+    #[cfg(feature = "rfc9173")]
+    use rand::{TryRng, rngs::SysRng};
 
     use super::*;
     use crate::{
+        filter::pack::FilterPack,
+        keys::{KeyProvider, NullKeyProvider},
         node_ids::NodeIds,
         storage::{BundleMemStorage, MetadataMemStorage},
     };
 
+    // The test dispatcher's configuration: no status reports, no size cap, no
+    // primary-integrity requirement and no legacy peers.
+    pub fn config() -> Config {
+        Config {
+            status_reports: false,
+            poll_channel_depth: NonZeroUsize::new(16).unwrap(),
+            processing_pool_size: NonZeroUsize::new(4).unwrap(),
+            max_bundle_size: None,
+            primary_block_integrity: false,
+            ipn_legacy_peers: Vec::new(),
+        }
+    }
+
     pub async fn dispatcher(
         metadata_store: Arc<MetadataMemStorage>,
         data_store: Arc<BundleMemStorage>,
+    ) -> Arc<Dispatcher> {
+        dispatcher_with(
+            metadata_store,
+            data_store,
+            config(),
+            Arc::new(NullKeyProvider),
+            Vec::new(),
+        )
+        .await
+    }
+
+    pub async fn dispatcher_with(
+        metadata_store: Arc<MetadataMemStorage>,
+        data_store: Arc<BundleMemStorage>,
+        config: Config,
+        key_provider: Arc<dyn KeyProvider>,
+        packs: Vec<FilterPack>,
     ) -> Arc<Dispatcher> {
         let store = Arc::new(storage::store::Store::new(
             NonZeroUsize::new(16).unwrap(),
@@ -667,22 +768,52 @@ pub mod tests {
             .build(node_ids.clone(), store.clone())
             .await
             .unwrap();
-        let filters = crate::filter::pack::chains::FilterChains::freeze(Vec::new());
-        let (dispatcher, _start) = Dispatcher::new(
-            Config {
-                status_reports: false,
-                poll_channel_depth: NonZeroUsize::new(16).unwrap(),
-                processing_pool_size: NonZeroUsize::new(4).unwrap(),
-                max_bundle_size: None,
-                primary_block_integrity: false,
-                ipn_legacy_peers: Vec::new(),
-            },
-            node_ids,
-            store,
-            rib,
-            Arc::new(crate::keys::NullKeyProvider),
-            filters,
-        );
+        let filters = FilterChains::freeze(packs);
+        let (dispatcher, _start) =
+            Dispatcher::new(config, node_ids, store, rib, key_provider, filters);
         dispatcher
+    }
+
+    // A bundle to `destination`, reporting to it, whose payload is under a
+    // BCB, under a key generated per the no-literal-keys rule.
+    #[cfg(feature = "rfc9173")]
+    pub fn encrypted_payload_to(destination: &str) -> (hardy_bpv7::Bundle, Bytes) {
+        let mut key_bytes = vec![0u8; 32];
+        SysRng.try_fill_bytes(&mut key_bytes).unwrap();
+        let key = Key {
+            key_type: Type::octet_sequence(key_bytes),
+            key_algorithm: None,
+            enc_algorithm: Some(EncAlgorithm::A256GCM),
+            operations: Some(
+                [Operation::Encrypt, Operation::Decrypt]
+                    .into_iter()
+                    .collect(),
+            ),
+            id: Some("ipn:2.1".into()),
+            key_use: None,
+        };
+        let destination: Eid = destination.parse().unwrap();
+        let (built, data) = Builder::new("ipn:0.2.1".parse().unwrap(), destination.clone())
+            .with_report_to(destination)
+            .with_flags(Flags {
+                delete_report_requested: true,
+                ..Default::default()
+            })
+            .with_lifetime(core::time::Duration::from_secs(3600))
+            .with_payload(b"secret".as_slice().into())
+            .build(CreationTimestamp::now())
+            .unwrap();
+        let mut encryptor = Encryptor::new(&built, &data);
+        encryptor
+            .encrypt_block(
+                1,
+                Context::AES_GCM(Default::default()),
+                "ipn:0.2.1".parse().unwrap(),
+                &key,
+            )
+            .expect("encrypt the payload");
+        let encrypted = Bytes::from(encryptor.rebuild().expect("rebuild the encrypted bundle"));
+        let parsed = parse(encrypted).expect("the encrypted bundle parses");
+        (parsed.bundle, parsed.data)
     }
 }

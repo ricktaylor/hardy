@@ -1,4 +1,4 @@
-use hardy_bpv7::status_report::ReasonCode;
+use hardy_bpv7::{bpsec::key::KeySet, status_report::ReasonCode};
 
 use super::*;
 use crate::services::registry::{Service, ServiceImpl};
@@ -67,16 +67,51 @@ impl Dispatcher {
         &self,
         service: Arc<Service>,
         service_eid: Eid,
-        bundle: bundle::Bundle,
+        mut bundle: bundle::Bundle,
         data: Bytes,
         seen: routing::RibSnapshot,
     ) -> OfferOutcome {
-        // Deliver chain: Rewriters (transport-block strip), then Verifiers.
-        let (bundle, mut data) = match self.filters.run_deliver(bundle, data, &*self.key_provider) {
-            filter::ChainOutcome::Continue(bundle, data) => (bundle, data),
-            filter::ChainOutcome::Drop(bundle, reason) => {
+        // The Deliver Rewriters (transport-block strip) edit one editor over
+        // the record's block index and the loaded bytes, rebuilt once, only
+        // if a link edited; with no Rewriters, none is built. The keys are
+        // derived once, over the stored bundle, and only when a stage reads
+        // through them: the Rewriters and the Verifiers do.
+        let mut data = {
+            let editing = self.filters.has_deliver_rewriters();
+            let keys = (editing || self.filters.has_deliver_verifiers())
+                .then(|| filter::output_keys(&bundle.bpv7, &data, &*self.key_provider));
+            let no_keys = KeySet::EMPTY;
+            let keys = keys.as_deref().unwrap_or(&no_keys);
+            let data = if !editing {
+                data
+            } else {
+                let mut editor = Editor::new(&bundle.bpv7, &data);
+                let rewritten = self
+                    .filters
+                    .run_deliver(&mut editor, &bundle.metadata, keys);
+
+                // The bytes were validated at ingress and every edit was
+                // checked when it was staged, so a failed rebuild is a BPA
+                // or bpv7 bug.
+                let rebuilt = rewritten.then(|| {
+                    editor
+                        .rebuild_bundle()
+                        .trace_expect("The delivery rewrite failed to rebuild the bundle")
+                });
+                match rebuilt {
+                    Some((rebuilt, chunks)) => {
+                        bundle.bpv7.blocks = rebuilt.blocks;
+                        Chunk::flatten_bytes(chunks, data)
+                    }
+                    None => data,
+                }
+            };
+
+            // The Deliver Verifiers, over the bundle as it will be delivered.
+            if let Some(reason) = self.filters.verify_deliver(&bundle, &data, keys) {
                 return OfferOutcome::Dropped(bundle, reason);
             }
+            data
         };
 
         let delivery_result = match &service.service {
@@ -148,24 +183,17 @@ impl Dispatcher {
 mod tests {
     #[cfg(feature = "rfc9173")]
     use hardy_bpv7::{
-        bpsec::{
-            encryptor::{Context, Encryptor},
-            key::{EncAlgorithm, Key, Operation, Type},
-        },
-        builder::Builder,
-        bundle::{Flags, Id},
-        creation_timestamp::CreationTimestamp,
+        bundle::Id,
         eid::{IpnNodeId, NodeId},
         status_report::AdministrativeRecord,
     };
-    #[cfg(feature = "rfc9173")]
-    use rand::{TryRng, rngs::SysRng};
 
     use super::*;
     #[cfg(feature = "rfc9173")]
     use crate::{
         bpa::{Bpa, BpaRegistration},
         bundle::Origin,
+        dispatcher::tests::encrypted_payload_to,
         node_ids::NodeIds,
         storage::{
             BundleMemStorage, BundleStorage, MetadataMemStorage, MetadataStorage, RecoveryResponse,
@@ -259,56 +287,13 @@ mod tests {
         }
     }
 
-    // A bundle to this node's service 9, reporting to it, whose payload is
-    // under a BCB: the wire form of a record no door of this build stores.
-    #[cfg(feature = "rfc9173")]
-    fn encrypted_payload_to_service_9() -> (hardy_bpv7::Bundle, Bytes) {
-        let mut key_bytes = vec![0u8; 32];
-        SysRng.try_fill_bytes(&mut key_bytes).unwrap();
-        let key = Key {
-            key_type: Type::octet_sequence(key_bytes),
-            key_algorithm: None,
-            enc_algorithm: Some(EncAlgorithm::A256GCM),
-            operations: Some(
-                [Operation::Encrypt, Operation::Decrypt]
-                    .into_iter()
-                    .collect(),
-            ),
-            id: Some("ipn:2.1".into()),
-            key_use: None,
-        };
-        let (built, data) =
-            Builder::new("ipn:0.2.1".parse().unwrap(), "ipn:0.1.9".parse().unwrap())
-                .with_report_to("ipn:0.1.9".parse().unwrap())
-                .with_flags(Flags {
-                    delete_report_requested: true,
-                    ..Default::default()
-                })
-                .with_lifetime(core::time::Duration::from_secs(3600))
-                .with_payload(b"secret".as_slice().into())
-                .build(CreationTimestamp::now())
-                .unwrap();
-        let mut encryptor = Encryptor::new(&built, &data);
-        encryptor
-            .encrypt_block(
-                1,
-                Context::AES_GCM(Default::default()),
-                "ipn:0.2.1".parse().unwrap(),
-                &key,
-            )
-            .expect("encrypt the payload");
-        let encrypted = Bytes::from(encryptor.rebuild().expect("rebuild the encrypted bundle"));
-        let parsed = hardy_bpv7::parse::parse(encrypted).expect("the encrypted bundle parses");
-        (parsed.bundle, parsed.data)
-    }
-
     // A stored record whose payload is still under a BCB is neither handed to
     // the application as ciphertext nor held for a key: it is dropped as
     // `BlockUnsupported`, and the deletion is reported.
     #[cfg(feature = "rfc9173")]
     #[tokio::test]
     async fn a_payload_still_encrypted_at_delivery_is_dropped_unsupported() {
-        let (bpv7, data) = encrypted_payload_to_service_9();
+        let (bpv7, data) = encrypted_payload_to("ipn:0.1.9");
         let metadata_store = Arc::new(MetadataMemStorage::new(None));
         let (bundle_store, deleted_rx) = DeletingStore::new();
         let node_ids = NodeIds::try_from(
