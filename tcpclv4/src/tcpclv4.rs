@@ -17,6 +17,7 @@ use hardy_bpa::{
     stream::{Receiver, buffer_stream},
 };
 use hardy_bpv7::{bundle::Id, eid::NodeId};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use trace_err::*;
 #[cfg(feature = "instrument")]
@@ -62,6 +63,10 @@ pub struct Tcpclv4 {
     transfer_mru: NonZeroU64,
     max_idle_connections: usize,
     max_outstanding_transfers: NonZeroUsize,
+    max_accepted_connections: NonZeroUsize,
+    /// One permit per accepted connection, held for the length of its
+    /// session, across every listener.
+    connection_permits: Arc<Semaphore>,
     /// The listeners' bound addresses, read when the entity is built: the
     /// sockets themselves move to their accept tasks at registration.
     listen_addresses: Vec<SocketAddr>,
@@ -91,6 +96,7 @@ impl Tcpclv4 {
         transfer_mru: NonZeroU64,
         max_idle_connections: usize,
         max_outstanding_transfers: NonZeroUsize,
+        max_accepted_connections: NonZeroUsize,
         tls: Option<Arc<Tls>>,
     ) -> Self {
         let listen_addresses = listeners
@@ -110,6 +116,12 @@ impl Tcpclv4 {
             transfer_mru,
             max_idle_connections,
             max_outstanding_transfers,
+            max_accepted_connections,
+            // `Semaphore::new` panics above `MAX_PERMITS`, and a limit that
+            // high never binds.
+            connection_permits: Arc::new(Semaphore::new(
+                max_accepted_connections.get().min(Semaphore::MAX_PERMITS),
+            )),
             listen_addresses,
             tls,
             registry: Arc::new(ConnectionRegistry::new(
@@ -223,6 +235,7 @@ impl Tcpclv4 {
 
             let acceptor = Listener {
                 connection_rate_limit: self.connection_rate_limit,
+                connection_permits: self.connection_permits.clone(),
                 context,
             };
             self.tasks
@@ -242,6 +255,7 @@ impl Debug for Tcpclv4 {
             .field("transfer_mru", &self.transfer_mru)
             .field("max_idle_connections", &self.max_idle_connections)
             .field("max_outstanding_transfers", &self.max_outstanding_transfers)
+            .field("max_accepted_connections", &self.max_accepted_connections)
             .field("connection_rate_limit", &self.connection_rate_limit)
             .field("contact_timeout", &self.contact_timeout)
             .field("keepalive_interval", &self.keepalive_interval)
@@ -455,7 +469,7 @@ async fn transmit(
 
 #[cfg(test)]
 mod tests {
-    use core::iter::from_fn;
+    use core::{future::pending, iter::from_fn};
     use std::{collections::HashMap, io::ErrorKind, net::Ipv6Addr};
 
     use hardy_bpa::{
@@ -465,6 +479,8 @@ mod tests {
     };
     use hardy_bpv7::eid::IpnNodeId;
     use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpStream,
         sync::{
             mpsc::{self, UnboundedReceiver, UnboundedSender, unbounded_channel},
             oneshot,
@@ -473,7 +489,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::connection::{Connection, Origin};
+    use crate::{
+        connection::{Connection, Origin},
+        tls::tests::Pki,
+    };
 
     struct MockSink;
 
@@ -1058,6 +1077,160 @@ mod tests {
 
         listener.set_nonblocking(true).unwrap();
         assert_eq!(from_fn(|| listener.accept().ok()).count(), 5);
+    }
+
+    // RFC 9174 Section 4.2: `dtn!`, version 4, CAN_TLS clear.
+    const CONTACT_HEADER: [u8; 6] = [b'd', b't', b'n', b'!', 4, 0];
+
+    // The same with CAN_TLS set.
+    const CONTACT_HEADER_CAN_TLS: [u8; 6] = [b'd', b't', b'n', b'!', 4, 1];
+
+    // A completed exchange proves the session task started, so its permit
+    // is held.
+    async fn exchange_contact_header(address: SocketAddr) -> TcpStream {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream.write_all(&CONTACT_HEADER).await.unwrap();
+        assert_eq!(read_contact_header(&mut stream).await, CONTACT_HEADER);
+        stream
+    }
+
+    async fn read_contact_header(stream: &mut TcpStream) -> [u8; 6] {
+        let mut header = [0u8; 6];
+        // A generous regression bound: the answer follows the peer's header
+        // at once.
+        timeout(Duration::from_secs(10), stream.read_exact(&mut header))
+            .await
+            .expect("no contact header")
+            .expect("connection closed");
+        header
+    }
+
+    // A permit is held for the length of a session.
+    #[tokio::test]
+    async fn max_accepted_connections_bounds_the_peers_a_listener_answers() {
+        let cla = Tcpclv4::builder()
+            .listen("127.0.0.1:0".parse().unwrap())
+            .max_accepted_connections(NonZeroUsize::new(2).unwrap())
+            .build()
+            .unwrap();
+        let address = cla.listen_addresses()[0];
+        cla.on_register(Box::new(MockSink), &[ipn(1)], None).await;
+
+        let first_peer = exchange_contact_header(address).await;
+        let _second_peer = exchange_contact_header(address).await;
+        assert_eq!(cla.connection_permits.available_permits(), 0);
+
+        let mut third_peer = TcpStream::connect(address).await.unwrap();
+        third_peer.write_all(&CONTACT_HEADER).await.unwrap();
+        drop(first_peer);
+        assert_eq!(read_contact_header(&mut third_peer).await, CONTACT_HEADER);
+    }
+
+    // Taken before the accept, the single permit here would be parked by
+    // one listener and starve the other.
+    #[tokio::test]
+    async fn a_listener_takes_no_permit_before_it_accepts() {
+        let cla = Tcpclv4::builder()
+            .listen("127.0.0.1:0".parse().unwrap())
+            .listen("127.0.0.1:0".parse().unwrap())
+            .max_accepted_connections(NonZeroUsize::new(1).unwrap())
+            .build()
+            .unwrap();
+        let addresses = cla.listen_addresses();
+        let (first_address, second_address) = (addresses[0], addresses[1]);
+        cla.on_register(Box::new(MockSink), &[ipn(1)], None).await;
+
+        // The second listener first: the first starts first, so it is the
+        // one that would have parked the permit.
+        drop(exchange_contact_header(second_address).await);
+        drop(exchange_contact_header(first_address).await);
+    }
+
+    // A peer that offers TLS and never answers the ClientHello times every
+    // attempt out, like one that never sends a contact header. The paused
+    // clock stands in for the five contact timeouts.
+    #[tokio::test(start_paused = true)]
+    async fn dialled_tls_handshake_is_bounded_by_the_contact_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (hellos_tx, mut hellos) = unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let hellos_tx = hellos_tx.clone();
+                tokio::spawn(async move {
+                    stream.write_all(&CONTACT_HEADER_CAN_TLS).await.unwrap();
+                    let mut header = [0u8; 6];
+                    stream.read_exact(&mut header).await.unwrap();
+                    // The first octet of a TLS record: handshake.
+                    let mut record_type = [0u8; 1];
+                    stream.read_exact(&mut record_type).await.unwrap();
+                    _ = hellos_tx.send(record_type[0]);
+                    pending::<()>().await;
+                });
+            }
+        });
+
+        let cla = Tcpclv4::builder()
+            .tls(Tls::builder().dangerous().insecure_skip_verify())
+            .build()
+            .unwrap();
+        cla.on_register(Box::new(MockSink), &[], None).await;
+
+        // A generous regression bound: the five attempts end after 75 s on
+        // the paused clock.
+        let Err(cla::Error::Internal(e)) = timeout(Duration::from_secs(600), cla.connect(&address))
+            .await
+            .expect("the dial was not given up on")
+        else {
+            panic!("a dial to a peer that stalls the handshake must fail");
+        };
+        assert!(matches!(
+            e.downcast_ref::<Error>(),
+            Some(Error::Session(session::Error::PeerTimeout))
+        ));
+        assert_eq!(
+            from_fn(|| hellos.try_recv().ok()).collect::<Vec<_>>(),
+            [0x16; 5]
+        );
+    }
+
+    // A peer that offers TLS and then sends no ClientHello is closed after
+    // the contact timeout, which frees its connection permit. The paused
+    // clock stands in for the timeout.
+    #[tokio::test(start_paused = true)]
+    async fn accepted_tls_handshake_is_bounded_by_the_contact_timeout() {
+        let pki = Pki::new("p");
+        let (cert, key) = pki.identity("server", "peer.dtn.example.com");
+        let cla = Tcpclv4::builder()
+            .listen("127.0.0.1:0".parse().unwrap())
+            .max_accepted_connections(NonZeroUsize::new(1).unwrap())
+            .tls(
+                Tls::builder()
+                    .ca_certs(pki.ca_certs("p"))
+                    .identity(cert, key),
+            )
+            .build()
+            .unwrap();
+        let address = cla.listen_addresses()[0];
+        cla.on_register(Box::new(MockSink), &[ipn(1)], None).await;
+
+        let mut stalled = TcpStream::connect(address).await.unwrap();
+        stalled.write_all(&CONTACT_HEADER_CAN_TLS).await.unwrap();
+        assert_eq!(
+            read_contact_header(&mut stalled).await,
+            CONTACT_HEADER_CAN_TLS
+        );
+        assert_eq!(cla.connection_permits.available_permits(), 0);
+
+        // A generous regression bound: the handshake ends after the 15 s
+        // contact timeout on the paused clock.
+        let read = timeout(Duration::from_secs(600), stalled.read(&mut [0u8; 1]))
+            .await
+            .expect("the handshake was not given up on")
+            .unwrap();
+        assert_eq!(read, 0);
+        assert_eq!(cla.connection_permits.available_permits(), 1);
     }
 
     // The shipped default listens on `[::]`. Skipped on a host without IPv6

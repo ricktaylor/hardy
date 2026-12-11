@@ -1,7 +1,7 @@
 use core::{fmt::Debug, time::Duration};
 
 use futures::{Sink, SinkExt, StreamExt};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 #[cfg(feature = "instrument")]
@@ -32,6 +32,10 @@ pub async fn terminate<T>(
     let mut expected_reply = msg.clone();
     expected_reply.message_flags.reply = true;
 
+    // One deadline for the exchange: a per-message timeout lets a peer
+    // sending unexpected messages renew the wait at every turn of the loop.
+    let deadline = Instant::now() + reply_timeout;
+
     if transport
         .send(Message::SessionTerm(msg))
         .await
@@ -41,7 +45,7 @@ pub async fn terminate<T>(
         .is_ok()
     {
         loop {
-            match next_with_timeout(&mut transport, reply_timeout, cancel_token).await {
+            match next_with_deadline(&mut transport, deadline, cancel_token).await {
                 Err(e) => {
                     debug!("Failed to read next message: {e:?}");
                     break;
@@ -88,16 +92,16 @@ pub async fn terminate<T>(
 }
 
 #[cfg_attr(feature = "instrument", instrument(skip(transport, cancel_token)))]
-pub async fn next_with_timeout<T>(
+pub async fn next_with_deadline<T>(
     transport: &mut T,
-    read_timeout: Duration,
+    deadline: Instant,
     cancel_token: &CancellationToken,
 ) -> Result<Message, session::Error>
 where
     T: StreamExt<Item = Result<Message, codec::Error>> + Unpin,
 {
     tokio::select! {
-        r = timeout(read_timeout, transport.next()) => match r {
+        r = timeout_at(deadline, transport.next()) => match r {
             Ok(Some(Ok(m))) => {
                 Ok(m)
             }
@@ -108,5 +112,40 @@ where
             Err(_) => Err(session::Error::PeerTimeout)
         },
         _ = cancel_token.cancelled() => Err(session::Error::ShuttingDown)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::{io::duplex, spawn, time::sleep};
+
+    use super::*;
+    use crate::codec::MessageCodec;
+
+    // RFC 9174 Section 6.1: a peer that sends other messages instead of the
+    // SESS_TERM reply does not renew the wait for it.
+    #[tokio::test(start_paused = true)]
+    async fn unexpected_messages_do_not_renew_the_reply_wait() {
+        let (local, peer) = duplex(1024);
+        let started = Instant::now();
+        let terminating = spawn(async move {
+            terminate(
+                MessageCodec::new_framed(local, 16384),
+                SessionTermReasonCode::Unknown,
+                Duration::from_secs(5),
+                &CancellationToken::new(),
+            )
+            .await;
+            started.elapsed()
+        });
+
+        // Two KEEPALIVEs inside the five seconds: a wait restarted by each
+        // would end at nine seconds.
+        let mut peer = MessageCodec::new_framed(peer, 16384);
+        for _ in 0..2 {
+            sleep(Duration::from_secs(2)).await;
+            peer.send(Message::Keepalive).await.unwrap();
+        }
+        assert_eq!(terminating.await.unwrap(), Duration::from_secs(5));
     }
 }

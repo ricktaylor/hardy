@@ -44,13 +44,14 @@ The schema is strict: an unknown key in a TCPCLv4 section (including its `tls` b
 | `transfer-mru` | Positive integer (bytes) | `1073741824` (1 GiB) | Maximum bundle size that can be received. Zero is a startup error. |
 | `max-idle-connections` | Non-negative integer | `6` | Soft cap on the sessions pooled per peer socket address (IP address and port), active plus idle. A busy pool below it dials another session, but only to an address this node has dialled; a session that finishes a transfer above it is closed. `0` closes every session after one transfer and dials without limit. |
 | `max-outstanding-transfers` | Positive integer | `16` | Maximum transfers accepted but not yet resolved with an outcome, per peer. Bounds the bundles held in memory by in-flight and queued transfers to each peer; when reached, further forwards to that peer are held unanswered, which is the flow control back to the BPA. Zero is a configuration error. |
+| `max-accepted-connections` | Positive integer | `256` | Hard cap on the connections accepted from peers at once, across every listener, counted from the accept until the session ends. At the limit a listener holds one further connection and stops accepting, so the rest wait in the kernel backlog rather than each holding a task, a socket and a reassembly buffer. Connections this node dials are not counted; they fall under `max-idle-connections`. Zero is a startup error. |
 | `connection-rate-limit` | Positive integer (per second) | `64` | Maximum incoming connections accepted per second; the listener delays accepts beyond this rate. Zero is a startup error. |
 
 ### Session Parameters
 
 | Key | Valid Values | Default | Description |
 |-----|-------------|---------|-------------|
-| `contact-timeout` | `1` to `60` (seconds) | `15` | Time to wait for a CONTACT header from a connecting peer. Increase to `30` for high-latency links. RFC 9174 caps the recommendation at 60 seconds; values outside the range are a startup error. |
+| `contact-timeout` | `1` to `60` (seconds) | `15` | One deadline for the whole contact procedure with a peer: the CONTACT header, the TLS handshake and SESS_INIT share it, so a peer that stalls cannot renew it a step at a time. Increase to `30` for high-latency links. RFC 9174 caps the recommendation at 60 seconds; values outside the range are a startup error. |
 | `keepalive-interval` | Non-negative integer (seconds) | `60` | Interval for keepalive signals on idle connections. `0` disables; `null` is not accepted. Use `120` for satellite links. |
 
 ### Which Sessions Carry Traffic
