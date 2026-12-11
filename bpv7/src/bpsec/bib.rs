@@ -9,7 +9,7 @@ use crate::bpsec::rfc9173;
 use crate::{
     HashMap, block,
     bpsec::{Context, Error, key, parse},
-    crc, eid,
+    eid,
     reader::Reader,
 };
 /// A parsed BIB (Block Integrity Block) security operation.
@@ -128,9 +128,10 @@ impl Operation {
     /// Begin incremental verification of this operation: the returned
     /// [`Verifier`] absorbs the target's data streamed through
     /// [`Verifier::update`] (the ingress drain); a resident target takes the
-    /// all-in-one [`verify`](Self::verify) instead. Applies the RFC 9172
-    /// Section 3.8 CRC-presence rule; [`Error::NoKey`] is the caller's
-    /// policy skip.
+    /// all-in-one [`verify`](Self::verify) instead. A target's CRC, if
+    /// it carries one, is no part of the check (RFC 9173 §3.7), except a
+    /// primary-block target's, whose canonical form carries it (RFC 9172
+    /// §4). [`Error::NoKey`] is the caller's policy skip.
     ///
     /// Crate-internal: its one caller,
     /// [`begin_payload_verification`](crate::checks::begin_payload_verification),
@@ -145,15 +146,6 @@ impl Operation {
     where
         K: key::KeySource + ?Sized,
     {
-        // RFC 9172 Section 3.8: CRC must be removed for targets "other than
-        // the bundle's primary block". The primary block (block 0) is exempt.
-        if args.target != 0
-            && let Some(target_block) = args.blocks.block_header(args.target)
-            && !matches!(target_block.crc_type, crc::CrcType::None)
-        {
-            return Err(Error::CrcPresent);
-        }
-
         match self {
             #[cfg(feature = "rfc9173")]
             Self::HMAC_SHA2(o) => o.begin_verify(key_source, args).map(Verifier::HMAC_SHA2),
@@ -163,23 +155,15 @@ impl Operation {
 
     /// Verifies the integrity of a fully-resident target block. The
     /// all-in-one counterpart to the crate's streaming `begin_verify`;
-    /// both share the per-context IPPT/MAC primitives. Applies the RFC 9172
-    /// Section 3.8 CRC-presence rule; [`Error::NoKey`] is the caller's
-    /// policy skip.
+    /// both share the per-context IPPT/MAC primitives. A target's CRC, if
+    /// it carries one, is no part of the check (RFC 9173 §3.7), except a
+    /// primary-block target's, whose canonical form carries it (RFC 9172
+    /// §4). [`Error::NoKey`] is the caller's policy skip.
     #[cfg_attr(not(feature = "rfc9173"), allow(unused_variables))]
     pub fn verify<K>(&self, key_source: &K, args: OperationArgs) -> Result<(), Error>
     where
         K: key::KeySource + ?Sized,
     {
-        // RFC 9172 Section 3.8: CRC must be removed for targets "other than
-        // the bundle's primary block". The primary block (block 0) is exempt.
-        if args.target != 0
-            && let Some(target_block) = args.blocks.block_header(args.target)
-            && !matches!(target_block.crc_type, crc::CrcType::None)
-        {
-            return Err(Error::CrcPresent);
-        }
-
         match self {
             #[cfg(feature = "rfc9173")]
             Self::HMAC_SHA2(o) => o.verify(key_source, &args),

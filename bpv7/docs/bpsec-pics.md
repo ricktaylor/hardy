@@ -108,8 +108,8 @@ This document provides a Protocol Implementation Conformance Statement (PICS) fo
 
 | Item Number | Item | Protocol Feature | Reference | Status | Support |
 | :---: | :---- | :---- | :---- | :---: | :---: |
-| 58 | BIB-HMAC-SHA2 | Block Integrity Block security context with HMAC-SHA-256, HMAC-SHA-384, and HMAC-SHA-512 variants. | RFC 9173 Section 3 | O | Y |
-| 59 | BCB-AES-GCM | Block Confidentiality Block security context with A128GCM and A256GCM variants. | RFC 9173 Section 4 | O | Y |
+| 58 | BIB-HMAC-SHA2 | Block Integrity Block security context with HMAC-SHA-256, HMAC-SHA-384, and HMAC-SHA-512 variants. | RFC 9173 Section 3 | O | Y (12) |
+| 59 | BCB-AES-GCM | Block Confidentiality Block security context with A128GCM and A256GCM variants. | RFC 9173 Section 4 | O | Y (12) |
 | 60 | AES Key Wrap | AES key wrap (RFC 3394) of content-encryption and integrity keys, with 128-, 192-, and 256-bit key-encryption keys. | RFC 9173 Sections 3.3.2, 4.3.2 | O | Y |
 | 61 | Integrity/AAD Scope Flags | Integrity scope flags (BIB) and AAD scope flags (BCB) covering the primary block, target block header, and security block header. | RFC 9173 Sections 3.3.4, 4.3.4 | O | Y |
 
@@ -126,3 +126,4 @@ This document provides a Protocol Implementation Conformance Statement (PICS) fo
 9. No "protection required" security policy is implemented: there is no mechanism to specify that a target should have been protected by a BCB or BIB, and consequently no target removal for missing protection.
 10. The security acceptor role is determined implicitly by key release, and configuration distinguishes verifier and acceptor roles, but the two currently behave identically for BIBs: security operations are not removed from a BIB after successful verification at an acceptor (only BCBs are removed).
 11. Implemented for the primary block only: a validity filter can reject bundles whose primary block carries neither a CRC nor BIB coverage. There is no general mechanism to require integrity protection on the payload or other targets.
+12. A target that carries a CRC is verified and decrypted, although RFC 9173 has the security source remove a target's CRC before signing (§3.8.1) or encrypting (§4.8.1). This is a deliberate deviation. The CRC of a target other than the primary block is in neither the IPPT (§3.7) nor the input to encryption and its AAD (§4.7.1, §4.7.2), so removing it changes no result, and it takes away the one check a node without the key can make on the block (RFC 9171 §5.6). The BPSec COSE context (draft-ietf-dtn-bpsec-cose) has no such rule, and its examples keep a target's CRC. The implementation's signer and encryptor still remove a target's CRC, but a BIB that the block-removal cascade re-encrypts, after removing one of its targets, keeps its CRC.

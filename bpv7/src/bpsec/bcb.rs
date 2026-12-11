@@ -11,7 +11,7 @@ use crate::bpsec::rfc9173;
 use crate::{
     HashMap, block,
     bpsec::{Context, Error, key, parse},
-    crc, eid,
+    eid,
     reader::Reader,
 };
 /// A parsed BCB (Block Confidentiality Block) security operation.
@@ -102,14 +102,6 @@ impl Operation {
     where
         K: key::KeySource + ?Sized,
     {
-        // RFC 9172 Section 3.9: CRC must be removed from BCB targets.
-        // Note: BCBs cannot target the primary block, so no block 0 exemption needed.
-        if let Some((target_block, _)) = args.blocks.block(args.target)
-            && !matches!(target_block.crc_type, crc::CrcType::None)
-        {
-            return Err(Error::CrcPresent);
-        }
-
         match self {
             #[cfg(feature = "rfc9173")]
             Self::AES_GCM(op) => op.decrypt(key_source, args),
@@ -138,13 +130,6 @@ impl Operation {
     where
         K: key::KeySource + ?Sized,
     {
-        // RFC 9172 Section 3.9: CRC must be removed from BCB targets.
-        if let Some((target_block, _)) = args.blocks.block(args.target)
-            && !matches!(target_block.crc_type, crc::CrcType::None)
-        {
-            return Err(Error::CrcPresent);
-        }
-
         match self {
             #[cfg(feature = "rfc9173")]
             Self::AES_GCM(op) => {

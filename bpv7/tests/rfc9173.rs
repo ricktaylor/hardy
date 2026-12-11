@@ -5,10 +5,13 @@ use hardy_bpv7::{
     bpsec::{self, bcb, bib, edit::BPSecEditor, encryptor, key, rfc9173::ScopeFlags, signer},
     builder::Builder,
     checks,
+    crc::{CrcType, Digest},
     creation_timestamp::CreationTimestamp,
     editor::{self, Chunk, Editor},
     parse,
 };
+// The CBOR byte-string wrapper is aliased beside `bytes::Bytes`.
+use hardy_cbor::encode::{Bytes as CborBytes, emit_array};
 use std::collections::HashMap;
 
 mod common;
@@ -1386,6 +1389,95 @@ fn test_sign_removes_crc_from_target_block() {
         payload_cbor[0], 0x85,
         "Payload block CBOR should be array of 5 elements (0x85), got 0x{:02x}",
         payload_cbor[0]
+    );
+}
+
+// `bundle` with its payload block re-encoded under a CRC-32C, as an
+// implementation that keeps a target's CRC emits it (RFC 9171 §4.3.1).
+fn with_payload_crc(bundle: &[u8]) -> Vec<u8> {
+    let raw = raw_of(bundle);
+    let payload = &raw.blocks[&1];
+    let mut block = emit_array(Some(6), |a| {
+        a.emit(&1u64);
+        a.emit(&1u64);
+        a.emit(&payload.flags);
+        a.emit(&2u64);
+        a.emit(&CborBytes(payload.payload(bundle).expect("resident")));
+        a.emit(&CborBytes(&[0; 4]));
+    });
+    let mut digest = Digest::new(CrcType::CRC32_CASTAGNOLI).unwrap();
+    digest.push(&block);
+    let crc = digest.finalize();
+    let crc_at = block.len() - crc.len();
+    block[crc_at..].copy_from_slice(&crc);
+    let start = usize::try_from(payload.extent.start).unwrap();
+    let end = usize::try_from(payload.extent.end).unwrap();
+    [&bundle[..start], block.as_slice(), &bundle[end..]].concat()
+}
+
+// A target's CRC is in neither the IPPT (RFC 9173 §3.7) nor the AAD (§4.7),
+// so a target that carries one verifies and decrypts as one that does not.
+#[test]
+fn a_target_that_carries_a_crc_verifies_and_decrypts() {
+    const PAYLOAD: &[u8] = b"a target with a CRC";
+    let (_, bundle_bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+        .with_payload(PAYLOAD.into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+
+    let sign_key = hs256_key();
+    let signed = signer::Signer::new(&raw_of(&bundle_bytes), &bundle_bytes)
+        .sign_block(
+            1,
+            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            "ipn:2.1".parse().unwrap(),
+            &sign_key,
+        )
+        .map_err(|(_, e)| e)
+        .expect("the payload signs")
+        .rebuild()
+        .expect("the signed bundle rebuilds");
+    let keys = key::KeySet::new(vec![sign_key]);
+    let (data, bundle, bcb_ops, bib_ops) =
+        validate_with_keys(&with_payload_crc(&signed), &keys).expect("the bundle verifies");
+    assert_eq!(bundle.blocks[&1].crc_type, CrcType::CRC32_CASTAGNOLI);
+    assert!(
+        verify_block(1, &bundle.blocks, &data, &bcb_ops, &bib_ops, &keys).unwrap(),
+        "the payload's BIB verifies"
+    );
+
+    let enc_key: key::Key = serde_json::from_value(serde_json::json!({
+        "kty": "oct",
+        "alg": "A128KW",
+        "enc": "A128GCM",
+        "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
+        "k": rand_k(16)
+    }))
+    .unwrap();
+    let flags = ScopeFlags {
+        include_security_header: false,
+        ..ScopeFlags::default()
+    };
+    let encrypted = encryptor::Encryptor::new(&raw_of(&bundle_bytes), &bundle_bytes)
+        .encrypt_block(
+            1,
+            encryptor::Context::AES_GCM(flags),
+            "ipn:2.1".parse().unwrap(),
+            &enc_key,
+        )
+        .map_err(|(_, e)| e)
+        .expect("the payload encrypts")
+        .rebuild()
+        .expect("the encrypted bundle rebuilds");
+    let keys = key::KeySet::new(vec![enc_key]);
+    let (data, bundle, bcb_ops, _) =
+        validate_with_keys(&with_payload_crc(&encrypted), &keys).expect("the bundle decrypts");
+    assert_eq!(bundle.blocks[&1].crc_type, CrcType::CRC32_CASTAGNOLI);
+    assert_eq!(
+        block_data(1, &bundle.blocks, &data, &bcb_ops, &keys)
+            .unwrap()
+            .as_ref(),
+        PAYLOAD
     );
 }
 
