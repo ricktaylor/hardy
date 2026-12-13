@@ -161,6 +161,7 @@ are available:
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
+| `tcpclv4.contacts.refused` | counter | `reason` | Contacts refused before a session was established (by reason) |
 | `tcpclv4.session.established` | counter | | Sessions successfully established |
 | `tcpclv4.session.terminated` | counter | `reason` | Sessions terminated (by reason code, hangup, codec error, or I/O error) |
 

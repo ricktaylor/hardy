@@ -164,7 +164,7 @@ impl Tcpclv4Server {
         } else {
             info!("Connecting to peer {peer} ({addr})");
         }
-        match cla.connect(&addr).await {
+        match cla.connect(addr).await {
             Ok(()) => {
                 match failures.end() {
                     0 => info!("Connected to peer {peer}"),
@@ -540,9 +540,7 @@ mod tests {
                 ),
                 (
                     Level::WARN,
-                    format!(
-                        "Peer {relay_address} is unreachable: failed to connect: session error: transport I/O failed: early eof"
-                    )
+                    format!("Peer {relay_address} is unreachable: failed to connect: early eof")
                 ),
                 (
                     Level::INFO,

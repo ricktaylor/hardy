@@ -193,6 +193,8 @@ Following RFC 9174 Section 3.2, session establishment proceeds through:
 
 `contact-timeout` is one deadline over steps 2 to 4, taken once the TCP connection is established. RFC 9174 Section 4.1 bounds only the wait for the contact header; a timeout per step would let a peer renew the wait at every step and hold an accepted connection's permit for a multiple of the configured value.
 
+Waiting for step 4, and waiting for a SESS_TERM reply, each answer at most `MAX_UNEXPECTED_MESSAGES` (8) messages sent out of turn with a `MSG_REJECT` and then give up on the peer. RFC 9174 sets no limit on how many a peer may send, so within the deadline a peer could draw three octets of reply for every octet of KEEPALIVE it sent.
+
 One task owns an established session from there: it registers the session with the connection registry, runs it, and unregisters it when it ends. On the dialling side `connect` returns once the session is registered, so a forward that dialled finds its own session. A caller that drops `connect` part-way leaves either no session, or one that is registered and unregisters itself when it ends.
 
 Session termination follows RFC 9174 Section 6: send SESS_TERM, continue receiving, await SESS_TERM reply, close. The implementation handles "terminations passing in the night" where both peers initiate termination simultaneously.
