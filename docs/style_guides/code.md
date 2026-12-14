@@ -358,13 +358,13 @@ As `std` has `ParseIntError`, `Utf8Error`, `AddrParseError` rather than one shar
 
 ### C76 MUST NOT both write an error's source into its message and return it from `source()`
 
-The Rust error handling project group: an error that wraps another either returns it from `source()` or includes its message in its own, never both, so that a report walking the chain prints each cause once (L18). A variant with `#[source]`, `#[from]` or a field named `source` leaves that field out of its `#[error("…")]` message; `#[error(transparent)]` forwards both and is unaffected. A site that sends an error to a peer as text, such as a `tonic::Status` message, sends its message and logs the error with its causes at `debug!` (L18, L23). The change that takes a cause out of an error's message also changes every site that formats that error with `{}` or `to_string()` to record it as an error (L18) or keep it as a source, so that no log line loses the cause.
+The Rust error handling project group: an error that wraps another either returns it from `source()` or includes its message in its own, never both, so that a report walking the chain prints each cause once (L15). A variant with `#[source]`, `#[from]` or a field named `source` leaves that field out of its `#[error("…")]` message; `#[error(transparent)]` forwards both and is unaffected. A site that sends an error to a peer as text, such as a `tonic::Status` message, sends its message and logs the error with its causes at `debug!` (L15, L20). The change that takes a cause out of an error's message also changes every site that formats that error with `{}` or `to_string()` to record it as an error (L15) or keep it as a source, so that no log line loses the cause.
 
 **Do.** `#[error("cannot read the routes file")] Read(#[from] io::Error)`
 
 **Don't.** `#[error("cannot read the routes file: {0}")] Read(#[from] io::Error)`, which prints the `io::Error` twice in a report that walks `source()` without skipping a repeat, such as `anyhow`'s `{:#}`.
 
-**Exception.** Until Hardy's own `trace_expect` replaces that of `trace-err` (L12), an error that can reach `trace_expect` keeps its cause in its message, since `trace-err` prints the error with `Debug` and never walks `source()`.
+**Exception.** Until Hardy's own `trace_expect` replaces that of `trace-err` ([#961](https://github.com/ricktaylor/hardy/issues/961)), an error that can reach `trace_expect` keeps its cause in its message, since `trace-err` prints the error with `Debug` and never walks `source()`.
 
 **Check.** From the repository root, `{ git diff --name-only --diff-filter=d "$(git merge-base origin/HEAD HEAD)" -- '*.rs'; git ls-files --others --exclude-standard -- '*.rs'; } | xargs -r rg -nUP '#\[error\("[^"]*\{(?:\d+|source)(?::[^}]*)?\}[^"]*"\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:struct\s+)?\w+\s*[({][^)}]*?(?:#\[(?:from|source)\]|\bsource\s*:)|#\[error\("[^"]*\{(\w+)(?::[^}]*)?\}[^"]*"\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:struct\s+)?\w+\s*\{[^}]*#\[(?:from|source)\]\s*(?:pub(?:\([^)]*\))?\s+)?\1\s*:'` prints nothing but a variant whose interpolated positional field is not its source.
 
@@ -546,7 +546,7 @@ Allocate inside `zeroize::Zeroizing` before any plaintext is written, so every e
 
 Levels, the events that must be logged, field names, and message shape: the [logging style guide](logging.md).
 
-<!-- C47 retired: replaced by L13, L20 and L24 -->
+<!-- C47 retired: replaced by L11, L17 and L21 -->
 <!-- C48 retired: replaced by L3 -->
 
 ### C49 MUST NOT let a secret reach `Display`, `Debug`, or a log

@@ -85,12 +85,12 @@ The rule text lives only in its guide; this is an index.
 - **C46** MUST NOT let plaintext key material transit an unzeroized buffer
 - **C49** MUST NOT let a secret reach `Display`, `Debug`, or a log
 - **L3** MUST log at `info!` only changes of node state, never one line per bundle
-- **L6** MUST log every bundle deletion with its `bundle.id` and the reason for it
-- **L13** MUST record values as fields, never interpolate them into the message
-- **L15** MUST record `bundle.id` on every event about one bundle
-- **L17** MUST record a domain value with `%` (`Display`), and use `?` (`Debug`) only at `trace!`
-- **L21** MUST keep an event on one line, and never log raw wire bytes
-- **L25** MUST log one change of state once in a process, from the layer that owns it
+- **L6** MUST log every piece of discarded work with its ID and the reason for it
+- **L11** MUST record values as fields, never interpolate them into the message
+- **L13** MUST identify the work, and any outside party, by an ID an operator can match, never by an internal index
+- **L14** MUST record a domain value with `%` (`Display`), and use `?` (`Debug`) only at `trace!`
+- **L18** MUST keep an event on one line, and never log raw wire bytes
+- **L22** MUST log one change of state once in a process, from the layer that owns it
 - **T1** MUST NOT order two operations with a sleep or timing margin; synchronise on the event itself
 - **T3** MUST use `timeout()` only as a generous regression bound on an event-driven wait, and say so in a comment
 - **T5** MUST drive time-dependent behaviour on the paused clock
