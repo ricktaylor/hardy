@@ -1,21 +1,31 @@
-//! BPSec key policy: EID-pattern key bindings with role-gated key release.
+//! BPSec key policy: key bindings by EID pattern and security service,
+//! each releasing keys by its security role.
 //!
 //! Implements [`hardy_bpa::keys::KeyProvider`] over an atomically swappable
 //! [`PatternKeySource`], so the key configuration can be hot-reloaded while
 //! bundles are being processed.
 
-use crate::config::bpsec::BPSecConfig;
+use std::{cmp::Reverse, collections::HashMap, iter::empty, sync::Arc};
+
 use arc_swap::ArcSwap;
 use hardy_async::{TaskPool, watcher};
 use hardy_bpa::keys::KeyProvider;
 use hardy_bpv7::{
-    bpsec::key::{Key, KeySet, KeySource, Operation, Type},
+    bpsec::{
+        SecurityService,
+        key::{Key, KeySource, Operation},
+    },
     eid::Eid,
 };
 use hardy_eid_patterns::EidPattern;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fs, iter::empty, path::Path, sync::Arc};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info};
+
+use crate::config::bpsec::BPSecConfig;
+
+mod jwk;
+mod load;
+
 /// The BPA's role with respect to a security block (RFC 9172 Section 2.5).
 ///
 /// A role is expressed entirely through which operations keys are released
@@ -51,26 +61,58 @@ impl SecurityRole {
     }
 }
 
-/// Binds an EID pattern to a set of key identifiers and a security role.
+/// Binds an EID pattern to a set of key identifiers, a security role, and
+/// the security service it is for, both if `None`.
 ///
-/// Keys are not split by integrity/confidentiality: the BPSec backend
-/// selects the right key by matching the required operation against each
-/// key's `key_ops` field.
+/// A security context selects, from the keys a binding releases, the one
+/// that fits its operation by its `key_ops`, algorithm and length.
 #[derive(Debug, Clone)]
 struct KeyBinding {
     pattern: EidPattern,
     role: SecurityRole,
+    service: Option<SecurityService>,
     kids: Vec<String>,
+}
+
+impl KeyBinding {
+    /// Whether this binding applies to a request from the security source
+    /// `source` that names `operations`: its pattern matches `source`, and
+    /// it is for the security service of the operation the request names
+    /// on the target's data.
+    fn matches(&self, source: &Eid, operations: &[Operation]) -> bool {
+        self.pattern.matches(source)
+            && self.service.is_none_or(|service| {
+                operations
+                    .iter()
+                    .any(|operation| service_of(operation) == Some(service))
+            })
+    }
+}
+
+// The security service of the operation a request names on the target's
+// data; a key wrap names none.
+fn service_of(operation: &Operation) -> Option<SecurityService> {
+    match operation {
+        Operation::Sign | Operation::Verify => Some(SecurityService::Integrity),
+        Operation::Encrypt | Operation::Decrypt => Some(SecurityService::Confidentiality),
+        Operation::WrapKey
+        | Operation::UnwrapKey
+        | Operation::DeriveKey
+        | Operation::DeriveBits
+        | Operation::Unknown => None,
+    }
 }
 
 /// A [`KeySource`] that selects keys by matching security source EIDs
 /// against EID patterns.
 ///
-/// Bindings are sorted by specificity (most specific first). On lookup, the
-/// first matching binding wins; its [`SecurityRole`] decides whether it
-/// releases keys for the request at all, and then it returns, in the
-/// binding's order, each of its keys whose `key_ops` lists one of the
-/// requested operations.
+/// Bindings are sorted most specific first, a binding that names its
+/// security service before an equally specific one that does not. On
+/// lookup, the first binding whose pattern matches the security source and
+/// that is for the request's security service wins; its [`SecurityRole`]
+/// decides whether it releases keys for the request at all, and then it
+/// returns, in the binding's order, each of its keys whose `key_ops` lists
+/// one of the requested operations.
 #[derive(Debug, Clone)]
 pub struct PatternKeySource {
     keys: HashMap<String, Key>,
@@ -78,30 +120,15 @@ pub struct PatternKeySource {
 }
 
 impl PatternKeySource {
-    /// Creates a new `PatternKeySource` from pre-loaded keys and bindings.
-    ///
-    /// - `keys`: keys indexed by `kid`
-    /// - `bindings`: `(pattern, role, key_ids)` tuples,
-    ///   sorted by specificity (highest first)
-    pub fn new(
-        keys: HashMap<String, Key>,
-        mut bindings: Vec<(EidPattern, SecurityRole, Vec<String>)>,
-    ) -> Self {
-        bindings.sort_by(|a, b| {
-            let score_a = a.0.specificity_score().unwrap_or(0);
-            let score_b = b.0.specificity_score().unwrap_or(0);
-            score_b.cmp(&score_a)
+    /// Creates a source from keys indexed by `kid`, sorting `bindings`
+    /// most specific first.
+    fn new(keys: HashMap<String, Key>, mut bindings: Vec<KeyBinding>) -> Self {
+        bindings.sort_by_key(|binding| {
+            (
+                Reverse(binding.pattern.specificity_score().unwrap_or(0)),
+                binding.service.is_none(),
+            )
         });
-
-        let bindings = bindings
-            .into_iter()
-            .map(|(pattern, role, kids)| KeyBinding {
-                pattern,
-                role,
-                kids,
-            })
-            .collect();
-
         Self { keys, bindings }
     }
 
@@ -112,91 +139,7 @@ impl PatternKeySource {
             bindings: Vec::new(),
         }
     }
-
-    /// Loads the JWKS file named in `config` and builds a `PatternKeySource`.
-    ///
-    /// Every key must be a non-empty symmetric key (`kty: oct`) carrying a
-    /// `key_ops` field, and every binding must reference a known key id.
-    pub fn load(config: &BPSecConfig) -> anyhow::Result<Self> {
-        check_permissions(&config.keys_file);
-
-        let file = fs::File::open(&config.keys_file).map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to open key file '{}': {e}",
-                config.keys_file.display()
-            )
-        })?;
-
-        let key_set: KeySet = serde_json::from_reader(file).map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to parse key file '{}': {e}",
-                config.keys_file.display()
-            )
-        })?;
-
-        // Index keys by kid with validation
-        let mut keys = HashMap::new();
-        for key in key_set.keys {
-            let Some(kid) = key.id.clone() else {
-                warn!("Key file contains a key without a 'kid' field, skipping");
-                continue;
-            };
-
-            if !matches!(key.key_type, Type::OctetSequence { ref key } if !key.is_empty()) {
-                anyhow::bail!("Key '{kid}' must be a non-empty symmetric key (kty: oct)");
-            }
-
-            if key.operations.is_none() {
-                anyhow::bail!("Key '{kid}' has no 'key_ops' field, cannot match any operation");
-            }
-
-            if keys.insert(kid.clone(), key).is_some() {
-                anyhow::bail!("Key file contains duplicate kid '{kid}'");
-            }
-        }
-
-        // Validate bindings
-        for binding in &config.bindings {
-            if binding.keys.is_empty() {
-                anyhow::bail!("Security binding for '{}' has no keys", binding.pattern);
-            }
-
-            for kid in &binding.keys {
-                if !keys.contains_key(kid) {
-                    anyhow::bail!("Security binding references unknown key id '{kid}'");
-                }
-            }
-        }
-
-        let bindings = config
-            .bindings
-            .iter()
-            .map(|b| (b.pattern.clone(), b.role, b.keys.clone()))
-            .collect();
-
-        Ok(Self::new(keys, bindings))
-    }
 }
-
-#[cfg(unix)]
-fn check_permissions(path: &Path) {
-    use std::os::unix::fs::MetadataExt;
-
-    if let Ok(meta) = fs::metadata(path) {
-        let mode = meta.mode() & 0o777;
-        if mode & 0o077 != 0 {
-            warn!(
-                "Key file '{}' has group/other permissions (mode {:04o}). \
-                 Restrict to owner-only (chmod 0600).",
-                path.display(),
-                mode
-            );
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn check_permissions(_path: &Path) {}
 
 impl KeySource for PatternKeySource {
     fn keys<'a>(
@@ -204,7 +147,11 @@ impl KeySource for PatternKeySource {
         source: &Eid,
         operations: &'a [Operation],
     ) -> Box<dyn Iterator<Item = &'a Key> + 'a> {
-        let Some(binding) = self.bindings.iter().find(|b| b.pattern.matches(source)) else {
+        let Some(binding) = self
+            .bindings
+            .iter()
+            .find(|binding| binding.matches(source, operations))
+        else {
             return Box::new(empty());
         };
         if !operations.iter().any(|op| binding.role.serves(op)) {
@@ -336,32 +283,41 @@ mod tests {
         buf
     }
 
-    fn hmac_key(kid: &str) -> Key {
+    fn octet_key(kid: &str, alg: Algorithm, len: usize, operations: &[Operation]) -> Key {
         Key {
             id: Some(kid.into()),
-            key_type: Type::octet_sequence(rand_key_bytes(32)),
-            key_algorithm: Some(Algorithm::HS256),
-            operations: Some([Operation::Sign, Operation::Verify].into()),
-            key_use: Some(Use::Signature),
+            key_type: Type::octet_sequence(rand_key_bytes(len)),
+            key_algorithm: Some(alg),
+            operations: Some(operations.iter().copied().collect()),
+            ..Default::default()
         }
     }
 
+    fn hmac_key(kid: &str) -> Key {
+        octet_key(
+            kid,
+            Algorithm::HS256,
+            32,
+            &[Operation::Sign, Operation::Verify],
+        )
+    }
+
     fn aes_key(kid: &str) -> Key {
-        Key {
-            id: Some(kid.into()),
-            key_type: Type::octet_sequence(rand_key_bytes(32)),
-            key_algorithm: Some(Algorithm::A256KW),
-            operations: Some(
-                [
-                    Operation::Encrypt,
-                    Operation::Decrypt,
-                    Operation::WrapKey,
-                    Operation::UnwrapKey,
-                ]
-                .into(),
-            ),
-            key_use: Some(Use::Encryption),
-        }
+        octet_key(
+            kid,
+            Algorithm::A256GCM,
+            32,
+            &[Operation::Encrypt, Operation::Decrypt],
+        )
+    }
+
+    fn key_encryption_key(kid: &str) -> Key {
+        octet_key(
+            kid,
+            Algorithm::A128KW,
+            16,
+            &[Operation::WrapKey, Operation::UnwrapKey],
+        )
     }
 
     fn keys(entries: &[(&str, Key)]) -> HashMap<String, Key> {
@@ -375,8 +331,13 @@ mod tests {
         s.parse().expect("valid EID")
     }
 
-    fn parse_pattern(s: &str) -> EidPattern {
-        s.parse().expect("valid EID pattern")
+    fn binding(pattern: &str, role: SecurityRole, kids: &[&str]) -> KeyBinding {
+        KeyBinding {
+            pattern: pattern.parse().expect("valid EID pattern"),
+            role,
+            service: None,
+            kids: kids.iter().map(|kid| kid.to_string()).collect(),
+        }
     }
 
     #[test]
@@ -395,11 +356,7 @@ mod tests {
     fn no_matching_policy_returns_none() {
         let source = PatternKeySource::new(
             keys(&[("k", hmac_key("k"))]),
-            vec![(
-                parse_pattern("ipn:0.99.*"),
-                SecurityRole::Acceptor,
-                vec!["k".into()],
-            )],
+            vec![binding("ipn:0.99.*", SecurityRole::Acceptor, &["k"])],
         );
 
         assert!(
@@ -414,11 +371,7 @@ mod tests {
     fn wildcard_matches_any() {
         let source = PatternKeySource::new(
             keys(&[("fleet", hmac_key("fleet"))]),
-            vec![(
-                parse_pattern("ipn:*.*"),
-                SecurityRole::Acceptor,
-                vec!["fleet".into()],
-            )],
+            vec![binding("ipn:*.*", SecurityRole::Acceptor, &["fleet"])],
         );
 
         let key = source
@@ -433,16 +386,8 @@ mod tests {
         let source = PatternKeySource::new(
             keys(&[("fleet", hmac_key("fleet")), ("node42", hmac_key("node42"))]),
             vec![
-                (
-                    parse_pattern("ipn:*.*"),
-                    SecurityRole::Acceptor,
-                    vec!["fleet".into()],
-                ),
-                (
-                    parse_pattern("ipn:0.42.*"),
-                    SecurityRole::Acceptor,
-                    vec!["node42".into()],
-                ),
+                binding("ipn:*.*", SecurityRole::Acceptor, &["fleet"]),
+                binding("ipn:0.42.*", SecurityRole::Acceptor, &["node42"]),
             ],
         );
 
@@ -461,32 +406,37 @@ mod tests {
 
     #[test]
     fn operation_routing_via_key_ops() {
-        // Both keys bound to the same pattern; key_ops determines selection
         let source = PatternKeySource::new(
-            keys(&[("hmac", hmac_key("hmac")), ("aes", aes_key("aes"))]),
-            vec![(
-                parse_pattern("ipn:*.*"),
+            keys(&[
+                ("hmac", hmac_key("hmac")),
+                ("aes", aes_key("aes")),
+                ("kek", key_encryption_key("kek")),
+            ]),
+            vec![binding(
+                "ipn:*.*",
                 SecurityRole::Acceptor,
-                vec!["hmac".into(), "aes".into()],
+                &["hmac", "aes", "kek"],
             )],
         );
 
-        let eid = parse_eid("ipn:0.1.0");
-
-        // Verify -> hmac (key_ops: sign, verify)
-        let key = source.keys(&eid, &[Operation::Verify]).next().unwrap();
-        assert_eq!(key.id.as_deref(), Some("hmac"));
-
-        // Decrypt -> aes (key_ops: encrypt, decrypt, wrapKey, unwrapKey)
-        let key = source.keys(&eid, &[Operation::Decrypt]).next().unwrap();
-        assert_eq!(key.id.as_deref(), Some("aes"));
-
-        // A wrapped BCB's request, UnwrapKey and Decrypt -> aes
-        let key = source
-            .keys(&eid, &[Operation::UnwrapKey, Operation::Decrypt])
-            .next()
-            .unwrap();
-        assert_eq!(key.id.as_deref(), Some("aes"));
+        assert_eq!(
+            released_kids(&source, "ipn:0.1.0", &[Operation::Verify]),
+            ["hmac"]
+        );
+        assert_eq!(
+            released_kids(&source, "ipn:0.1.0", &[Operation::Decrypt]),
+            ["aes"]
+        );
+        // A wrapped BCB's request names both operations, and the security
+        // context picks the key that fits.
+        assert_eq!(
+            released_kids(
+                &source,
+                "ipn:0.1.0",
+                &[Operation::UnwrapKey, Operation::Decrypt]
+            ),
+            ["aes", "kek"]
+        );
     }
 
     #[test]
@@ -494,11 +444,7 @@ mod tests {
         // A verifier releases keys only to verify: BCBs ride through encrypted
         let source = PatternKeySource::new(
             keys(&[("hmac", hmac_key("hmac")), ("aes", aes_key("aes"))]),
-            vec![(
-                parse_pattern("ipn:*.*"),
-                SecurityRole::Verifier,
-                vec!["hmac".into(), "aes".into()],
-            )],
+            vec![binding("ipn:*.*", SecurityRole::Verifier, &["hmac", "aes"])],
         );
 
         let eid = parse_eid("ipn:0.1.0");
@@ -517,22 +463,11 @@ mod tests {
     #[test]
     fn verifier_role_releases_a_key_encryption_key_to_verify() {
         // A wrapped BIB's request names unwrapKey beside verify, and the role
-        // decides on verify: a verifier releases a key-encryption key whose
-        // key_ops lists only unwrapKey, and withholds it from a wrapped BCB.
-        let kek = Key {
-            id: Some("kek".into()),
-            key_type: Type::octet_sequence(rand_key_bytes(16)),
-            key_algorithm: Some(Algorithm::A128KW),
-            operations: Some([Operation::UnwrapKey].into()),
-            ..Default::default()
-        };
+        // decides on verify: a verifier releases a key-encryption key, and
+        // withholds it from a wrapped BCB.
         let source = PatternKeySource::new(
-            keys(&[("kek", kek)]),
-            vec![(
-                parse_pattern("ipn:*.*"),
-                SecurityRole::Verifier,
-                vec!["kek".into()],
-            )],
+            keys(&[("kek", key_encryption_key("kek"))]),
+            vec![binding("ipn:*.*", SecurityRole::Verifier, &["kek"])],
         );
 
         let eid = parse_eid("ipn:0.1.0");
@@ -556,11 +491,7 @@ mod tests {
     fn source_role_releases_only_protection_keys() {
         let source = PatternKeySource::new(
             keys(&[("hmac", hmac_key("hmac")), ("aes", aes_key("aes"))]),
-            vec![(
-                parse_pattern("ipn:*.*"),
-                SecurityRole::Source,
-                vec!["hmac".into(), "aes".into()],
-            )],
+            vec![binding("ipn:*.*", SecurityRole::Source, &["hmac", "aes"])],
         );
 
         let eid = parse_eid("ipn:0.1.0");
@@ -594,10 +525,10 @@ mod tests {
                 ("aes", aes_key("aes")),
                 ("new", hmac_key("new")),
             ]),
-            vec![(
-                parse_pattern("ipn:*.*"),
+            vec![binding(
+                "ipn:*.*",
                 SecurityRole::Verifier,
-                vec!["new".into(), "aes".into(), "old".into()],
+                &["new", "aes", "old"],
             )],
         );
 
@@ -616,16 +547,8 @@ mod tests {
         let source = PatternKeySource::new(
             keys(&[("hmac", hmac_key("hmac")), ("aes", aes_key("aes"))]),
             vec![
-                (
-                    parse_pattern("ipn:*.*"),
-                    SecurityRole::Acceptor,
-                    vec!["hmac".into(), "aes".into()],
-                ),
-                (
-                    parse_pattern("ipn:0.42.*"),
-                    SecurityRole::Verifier,
-                    vec!["hmac".into(), "aes".into()],
-                ),
+                binding("ipn:*.*", SecurityRole::Acceptor, &["hmac", "aes"]),
+                binding("ipn:0.42.*", SecurityRole::Verifier, &["hmac", "aes"]),
             ],
         );
 
@@ -648,11 +571,7 @@ mod tests {
         // Only an HMAC key bound: no confidentiality key available
         let source = PatternKeySource::new(
             keys(&[("hmac", hmac_key("hmac"))]),
-            vec![(
-                parse_pattern("ipn:*.*"),
-                SecurityRole::Acceptor,
-                vec!["hmac".into()],
-            )],
+            vec![binding("ipn:*.*", SecurityRole::Acceptor, &["hmac"])],
         );
 
         let eid = parse_eid("ipn:0.1.0");
@@ -665,11 +584,7 @@ mod tests {
     fn missing_kid_reference_returns_none() {
         let source = PatternKeySource::new(
             keys(&[("real-key", hmac_key("real-key"))]),
-            vec![(
-                parse_pattern("ipn:*.*"),
-                SecurityRole::Acceptor,
-                vec!["nonexistent".into()],
-            )],
+            vec![binding("ipn:*.*", SecurityRole::Acceptor, &["nonexistent"])],
         );
 
         assert!(
@@ -681,22 +596,139 @@ mod tests {
     }
 
     #[test]
-    fn key_order_determines_priority() {
-        // Both keys support Verify, but hmac is listed first
+    fn a_key_is_released_by_its_key_ops_alone() {
+        // Neither the key's `use` nor its `alg` takes part: the security
+        // context refuses a released key whose `alg` does not fit.
+        let narrow = Key {
+            key_use: Some(Use::Encryption),
+            ..octet_key("narrow", Algorithm::HS256, 32, &[Operation::Verify])
+        };
+        let mislabelled = octet_key("mislabelled", Algorithm::A256GCM, 32, &[Operation::Verify]);
+        let no_ops = Key {
+            operations: None,
+            ..hmac_key("no-ops")
+        };
         let source = PatternKeySource::new(
-            keys(&[("hmac", hmac_key("hmac")), ("aes", aes_key("aes"))]),
-            vec![(
-                parse_pattern("ipn:*.*"),
+            keys(&[
+                ("narrow", narrow),
+                ("mislabelled", mislabelled),
+                ("no-ops", no_ops),
+            ]),
+            vec![binding(
+                "ipn:*.*",
                 SecurityRole::Acceptor,
-                vec!["hmac".into(), "aes".into()],
+                &["narrow", "mislabelled", "no-ops"],
             )],
         );
 
-        let eid = parse_eid("ipn:0.1.0");
+        assert_eq!(
+            released_kids(&source, "ipn:0.1.0", &[Operation::Verify]),
+            ["narrow", "mislabelled"]
+        );
+        assert!(
+            released_kids(
+                &source,
+                "ipn:0.1.0",
+                &[Operation::UnwrapKey, Operation::Decrypt]
+            )
+            .is_empty()
+        );
+    }
 
-        // Verify matches hmac first (listed first, has Verify in key_ops)
-        let key = source.keys(&eid, &[Operation::Verify]).next().unwrap();
-        assert_eq!(key.id.as_deref(), Some("hmac"));
+    fn released_kids<'a>(
+        source: &'a PatternKeySource,
+        eid: &str,
+        operations: &'a [Operation],
+    ) -> Vec<&'a str> {
+        source
+            .keys(&parse_eid(eid), operations)
+            .filter_map(|key| key.id.as_deref())
+            .collect()
+    }
+
+    #[test]
+    fn a_binding_releases_keys_only_for_its_service() {
+        let source = PatternKeySource::new(
+            keys(&[("hmac", hmac_key("hmac")), ("aes", aes_key("aes"))]),
+            vec![
+                KeyBinding {
+                    service: Some(SecurityService::Integrity),
+                    ..binding("ipn:0.1.*", SecurityRole::Acceptor, &["hmac", "aes"])
+                },
+                KeyBinding {
+                    service: Some(SecurityService::Confidentiality),
+                    ..binding("ipn:0.2.*", SecurityRole::Source, &["hmac", "aes"])
+                },
+            ],
+        );
+
+        assert_eq!(
+            released_kids(&source, "ipn:0.1.0", &[Operation::Verify]),
+            ["hmac"]
+        );
+        assert!(released_kids(&source, "ipn:0.1.0", &[Operation::Decrypt]).is_empty());
+        assert_eq!(
+            released_kids(&source, "ipn:0.2.0", &[Operation::Encrypt]),
+            ["aes"]
+        );
+        assert!(released_kids(&source, "ipn:0.2.0", &[Operation::Sign]).is_empty());
+    }
+
+    #[test]
+    fn a_binding_for_another_service_does_not_shadow_a_wider_one() {
+        // The specific binding is for integrity alone, so a decrypt request
+        // from its EIDs goes on to the wildcard.
+        let source = PatternKeySource::new(
+            keys(&[("hmac", hmac_key("hmac")), ("aes", aes_key("aes"))]),
+            vec![
+                binding("ipn:*.*", SecurityRole::Acceptor, &["aes"]),
+                KeyBinding {
+                    service: Some(SecurityService::Integrity),
+                    ..binding("ipn:0.42.*", SecurityRole::Verifier, &["hmac"])
+                },
+            ],
+        );
+
+        assert_eq!(
+            released_kids(&source, "ipn:0.42.0", &[Operation::Decrypt]),
+            ["aes"]
+        );
+        assert_eq!(
+            released_kids(&source, "ipn:0.42.0", &[Operation::Verify]),
+            ["hmac"]
+        );
+    }
+
+    #[test]
+    fn a_binding_that_names_its_service_outranks_an_equally_specific_one() {
+        // Listed first, the binding without a service would otherwise take
+        // the decrypt request and release nothing for it.
+        let source = PatternKeySource::new(
+            keys(&[
+                ("hmac", hmac_key("hmac")),
+                ("kek", key_encryption_key("kek")),
+            ]),
+            vec![
+                binding("ipn:*.*", SecurityRole::Acceptor, &["hmac"]),
+                KeyBinding {
+                    service: Some(SecurityService::Confidentiality),
+                    ..binding("ipn:*.*", SecurityRole::Acceptor, &["kek"])
+                },
+            ],
+        );
+
+        assert_eq!(
+            released_kids(
+                &source,
+                "ipn:0.1.0",
+                &[Operation::UnwrapKey, Operation::Decrypt]
+            ),
+            ["kek"]
+        );
+        assert_eq!(
+            released_kids(&source, "ipn:0.1.0", &[Operation::Verify]),
+            ["hmac"]
+        );
     }
 
     // The RFC 9173 Appendix A.2 key source for security source ipn:2.1. The
@@ -707,12 +739,12 @@ mod tests {
             id: Some("a2-key".into()),
             key_type: Type::octet_sequence(b"abcdefghijklmnop".to_vec()),
             key_algorithm: Some(Algorithm::A128KW),
-            operations: Some([Operation::UnwrapKey, Operation::Decrypt].into()),
+            operations: Some([Operation::UnwrapKey].into()),
             ..Default::default()
         };
         PatternKeySource::new(
             keys(&[("a2-key", key)]),
-            vec![(parse_pattern("ipn:2.*"), role, vec!["a2-key".into()])],
+            vec![binding("ipn:2.*", role, &["a2-key"])],
         )
     }
 
@@ -799,19 +831,9 @@ mod tests {
     }
 
     fn make_source(kid: &str) -> PatternKeySource {
-        let key = Key {
-            id: Some(kid.into()),
-            key_type: Type::octet_sequence(rand_key_bytes(3)),
-            operations: Some([Operation::Verify].into()),
-            ..Default::default()
-        };
         PatternKeySource::new(
-            keys(&[(kid, key)]),
-            vec![(
-                parse_pattern("ipn:*.*"),
-                SecurityRole::Acceptor,
-                vec![kid.into()],
-            )],
+            keys(&[(kid, hmac_key(kid))]),
+            vec![binding("ipn:*.*", SecurityRole::Acceptor, &[kid])],
         )
     }
 
@@ -868,197 +890,5 @@ mod tests {
             .next()
             .unwrap();
         assert_eq!(key.id.as_deref(), Some("key-2"));
-    }
-}
-
-#[cfg(test)]
-mod load_tests {
-    use std::path::{Path, PathBuf};
-
-    use hardy_bpv7::{
-        bpsec::key::{KeySource, Operation},
-        eid::Eid,
-    };
-
-    use std::fs;
-
-    use super::{PatternKeySource, SecurityRole};
-    use crate::config::WatchConfig;
-    use crate::config::bpsec::{BPSecConfig, KeyBindingConfig};
-
-    fn parse_eid(s: &str) -> Eid {
-        s.parse().expect("valid EID")
-    }
-
-    fn write_keys(dir: &tempfile::TempDir, json: &str) -> PathBuf {
-        let path = dir.path().join("keys.jwks");
-        fs::write(&path, json).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        path
-    }
-
-    fn config_with(keys_path: &Path, bindings: Vec<KeyBindingConfig>) -> BPSecConfig {
-        BPSecConfig {
-            keys_file: keys_path.to_path_buf(),
-            watch: WatchConfig::None,
-            bindings,
-        }
-    }
-
-    fn binding(pattern: &str, role: SecurityRole, keys: &[&str]) -> KeyBindingConfig {
-        KeyBindingConfig {
-            pattern: pattern.parse().unwrap(),
-            role,
-            keys: keys.iter().map(|s| s.to_string()).collect(),
-        }
-    }
-
-    const VALID_KEYS: &str = r#"{
-        "keys": [
-            {
-                "kid": "hmac-key",
-                "kty": "oct",
-                "k": "hJtXIZ2uSN5kbQfbtTNWbpdmhkV8FJG-Onbc6mxCcYg",
-                "alg": "HS256",
-                "key_ops": ["sign", "verify"]
-            },
-            {
-                "kid": "aes-key",
-                "kty": "oct",
-                "k": "hJtXIZ2uSN5kbQfbtTNWbpdmhkV8FJG-Onbc6mxCcYg",
-                "alg": "A256KW",
-                "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"]
-            }
-        ]
-    }"#;
-
-    #[test]
-    fn load_succeeds_with_valid_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let keys_path = write_keys(&dir, VALID_KEYS);
-        let config = config_with(
-            &keys_path,
-            vec![binding(
-                "ipn:*.*",
-                SecurityRole::Acceptor,
-                &["hmac-key", "aes-key"],
-            )],
-        );
-
-        let source = PatternKeySource::load(&config).unwrap();
-
-        let eid = parse_eid("ipn:0.42.0");
-        assert_eq!(
-            source
-                .keys(&eid, &[Operation::Verify])
-                .next()
-                .unwrap()
-                .id
-                .as_deref(),
-            Some("hmac-key")
-        );
-        assert_eq!(
-            source
-                .keys(&eid, &[Operation::Decrypt])
-                .next()
-                .unwrap()
-                .id
-                .as_deref(),
-            Some("aes-key")
-        );
-    }
-
-    #[test]
-    fn missing_key_file() {
-        let config = BPSecConfig {
-            keys_file: PathBuf::from("/nonexistent/keys.jwks"),
-            watch: WatchConfig::None,
-            bindings: vec![],
-        };
-        assert!(PatternKeySource::load(&config).is_err());
-    }
-
-    #[test]
-    fn unknown_kid_reference() {
-        let dir = tempfile::tempdir().unwrap();
-        let keys_path = write_keys(&dir, VALID_KEYS);
-        let config = config_with(
-            &keys_path,
-            vec![binding("ipn:*.*", SecurityRole::Verifier, &["nonexistent"])],
-        );
-        let err = PatternKeySource::load(&config).unwrap_err();
-        assert!(err.to_string().contains("nonexistent"));
-    }
-
-    #[test]
-    fn duplicate_kid() {
-        let dir = tempfile::tempdir().unwrap();
-        let keys_path = write_keys(
-            &dir,
-            r#"{ "keys": [
-                { "kid": "dup", "kty": "oct", "k": "AAAA", "key_ops": ["verify"] },
-                { "kid": "dup", "kty": "oct", "k": "BBBB", "key_ops": ["verify"] }
-            ] }"#,
-        );
-        let config = config_with(
-            &keys_path,
-            vec![binding("ipn:*.*", SecurityRole::Verifier, &["dup"])],
-        );
-        let err = PatternKeySource::load(&config).unwrap_err();
-        assert!(err.to_string().contains("duplicate"));
-    }
-
-    #[test]
-    fn empty_binding_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let keys_path = write_keys(&dir, VALID_KEYS);
-        let config = config_with(
-            &keys_path,
-            vec![binding("ipn:*.*", SecurityRole::Acceptor, &[])],
-        );
-        let err = PatternKeySource::load(&config).unwrap_err();
-        assert!(err.to_string().contains("no keys"));
-    }
-
-    #[test]
-    fn key_without_ops_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let keys_path = write_keys(
-            &dir,
-            r#"{ "keys": [{ "kid": "no-ops", "kty": "oct", "k": "AAAA" }] }"#,
-        );
-        let config = config_with(
-            &keys_path,
-            vec![binding("ipn:*.*", SecurityRole::Verifier, &["no-ops"])],
-        );
-        let err = PatternKeySource::load(&config).unwrap_err();
-        assert!(err.to_string().contains("key_ops"));
-    }
-
-    #[test]
-    fn non_symmetric_key_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let keys_path = write_keys(
-            &dir,
-            r#"{ "keys": [{ "kid": "ec", "kty": "EC", "key_ops": ["verify"] }] }"#,
-        );
-        let config = config_with(
-            &keys_path,
-            vec![binding("ipn:*.*", SecurityRole::Verifier, &["ec"])],
-        );
-        let err = PatternKeySource::load(&config).unwrap_err();
-        assert!(err.to_string().contains("symmetric"));
-    }
-
-    #[test]
-    fn no_bindings_is_valid() {
-        let dir = tempfile::tempdir().unwrap();
-        let keys_path = write_keys(&dir, VALID_KEYS);
-        let config = config_with(&keys_path, vec![]);
-        assert!(PatternKeySource::load(&config).is_ok());
     }
 }

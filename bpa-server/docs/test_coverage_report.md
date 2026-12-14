@@ -19,8 +19,8 @@ All 13 server-specific scenarios pass: 8 configuration, 2 static routes, and 3 l
 | — | Configuration validation | **Pass** | 7 error-case tests (malformed files, invalid values) |
 | — | Storage config | **Pass** | `storage_memory_config` |
 | — | CLA config | **Pass** | `cla_list_parsing`, `empty_cla_list` |
-| — | BPSec key store & bindings configuration | **Pass** | `bpsec.rs` `load_tests` (8 tests), `bpsec_config_parses`, `no_bpsec_config` |
-| — | BPSec pattern-based key resolution | **Pass** | `bpsec.rs` `tests` (18 tests) |
+| — | BPSec key store & bindings configuration | **Pass** | `bpsec/load.rs` `tests` (10 tests), `bpsec/jwk.rs` `tests` (7 tests), `bpsec_config_parses`, `no_bpsec_config` |
+| — | BPSec pattern-based key resolution | **Pass** | `bpsec/mod.rs` `tests` (21 tests) |
 | — | Static routes file parsing | **Pass** | `static_routes/loader.rs` (31 tests) |
 | — | Static routes reload | **Pass** | `static_routes/agent.rs` (10 tests), `test_static_routes.sh` (7 tests) |
 | 3.2 | Process startup | **Pass** | Interop + CI (implicit) |
@@ -29,11 +29,11 @@ All 13 server-specific scenarios pass: 8 configuration, 2 static routes, and 3 l
 
 ## 2. Test Inventory
 
-### Unit Tests (99 tests)
+### Unit Tests (115 tests)
 
 The configuration tests are listed by name below; the other groups are described by what they cover.
 
-#### Configuration (`config/mod.rs`, `config/storage.rs` — 34 tests)
+#### Configuration (`config/mod.rs`, `config/storage.rs` — 36 tests)
 
 | Test Function | Plan Ref | Scope |
 | :--- | :--- | :--- |
@@ -74,15 +74,15 @@ The configuration tests are listed by name below; the other groups are described
 | `example_config_parses` | — | Shipped `config.yaml` parses |
 | `examples_config_parses` | — | Shipped `examples/config.yaml` parses |
 
-The three pool timing tests build only with the `postgres-storage` feature, and `example_config_parses` only with `grpc`, `postgres-storage`, `s3-storage` and `tcpclv4` together, so a default build runs 30 of the 34.
+The three pool timing tests build only with the `postgres-storage` feature, and `example_config_parses` only with `grpc`, `postgres-storage`, `s3-storage` and `tcpclv4` together, so a default build runs 32 of the 36.
 
-#### BPSec Key Configuration (`bpsec.rs` `load_tests` — 8 tests)
+#### BPSec Key Configuration (`bpsec/load.rs` and `bpsec/jwk.rs` `tests` — 17 tests)
 
-Validation of the key store and pattern bindings at config-build time: a valid key file and bindings build successfully; a missing key file, an unknown `kid` reference, a duplicate `kid`, an empty binding, a key without `key_ops`, and a non-symmetric key are each rejected; a key store with no bindings remains valid.
+Validation of the key store and pattern bindings at config-build time: a valid key file and bindings build successfully, and so do the shipped `examples/keys.jwks` under the shipped `config.yaml` bindings; a missing key file, an unknown `kid` reference, a duplicate `kid`, an empty binding, a key without `key_ops`, and a non-symmetric key are each rejected; a key store with no bindings remains valid. A key without an `alg` is rejected, as are a key whose `alg` the BPSec implementation does not support and a key that is not the length its `alg` fixes (each AES key wrap and AES-GCM algorithm); an HMAC key of 16 bytes loads under every HMAC algorithm. A `verifier` binding for `confidentiality` is rejected, as is a binding that lists a key whose `key_ops` lists none of the operations it releases keys for, by its role or its `service`, while bindings of each role that list keys supporting them load. A key-encryption key on a binding that names no `service` is rejected, as is one bound for both services (RFC 9173 Section 6.2), while two bindings of one service load.
 
-#### BPSec Key Resolution (`bpsec.rs` `tests` — 18 tests)
+#### BPSec Key Resolution (`bpsec/mod.rs` `tests` — 21 tests)
 
-The `PatternKeySource` resolution logic: EID pattern matching (wildcard, specific-overrides-wildcard, most-specific-role-wins), role-based key release by the operation on the target's data (verifier withholds decrypt keys and releases a key-encryption key to verify, source releases only protection keys, integrity-only bindings), operation routing via `key_ops`, every fitting key in binding order, missing-`kid` and no-match cases returning `None`, and key-order priority. Provider-level tests cover the empty provider, `set` replacing a previous key source, and snapshot isolation. Two end-to-end tests verify role behaviour on real bundles: a verifier forwards a BCB intact, and an acceptor decrypts the payload at delivery.
+The `PatternKeySource` resolution logic: EID pattern matching (wildcard, specific-overrides-wildcard, most-specific-role-wins), role-based key release by the operation on the target's data (verifier withholds decrypt keys and releases a key-encryption key to verify, source releases only protection keys, integrity-only bindings), operation routing via `key_ops`, a key released by its `key_ops` alone, whatever its `alg` and `use` say, and never without them, every fitting key in binding order, a binding releasing keys only for its `service` and not shadowing a wider binding for the other service, a binding that names its `service` outranking an equally specific one that does not, and missing-`kid` and no-match cases returning `None`. Provider-level tests cover the empty provider, `set` replacing a previous key source, and snapshot isolation. Two end-to-end tests verify role behaviour on real bundles: a verifier forwards a BCB intact, and an acceptor decrypts the payload at delivery.
 
 #### Static Routes (`static_routes/loader.rs` — 31 tests)
 
@@ -115,8 +115,8 @@ Lifecycle scenarios (startup, registration, shutdown) are exercised by:
 
 | Source | Scope | Planned | Implemented | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| Configuration (CFG-01..06) | Defaults, parsing, env, validation, storage, CLA | 6 | 6 | Complete (34 tests) |
-| BPSec key configuration & resolution | Config validation + `PatternKeySource` | — | 24 | Complete |
+| Configuration (CFG-01..06) | Defaults, parsing, env, validation, storage, CLA | 6 | 6 | Complete (36 tests) |
+| BPSec key configuration & resolution | Config validation + `PatternKeySource` | — | 38 | Complete |
 | Static routes parser | Parser unit tests | — | 31 | Complete |
 | Static routes reload | A missing or bad file keeps routes; an empty file withdraws | — | 10 | Complete |
 | Lifecycle (SYS-01..03) | Startup, registration, shutdown | 3 | 3 | Exercised by interop + CI (implicit) |
@@ -140,7 +140,7 @@ lcov --summary lcov.info
   functions..: 72.0% (134 of 186 functions)
 ```
 
-Unit tests (99) exercise configuration loading and validation, BPSec key configuration and resolution, and static routes parsing and reload.
+Unit tests (115) exercise configuration loading and validation, BPSec key configuration and resolution, and static routes parsing and reload.
 
 ## 5. Key Gaps
 
@@ -150,4 +150,4 @@ Unit tests (99) exercise configuration loading and validation, BPSec key configu
 
 ## 6. Conclusion
 
-99 unit tests cover configuration loading (34 tests across YAML, TOML, JSON, env overrides, validation, and error handling), BPSec key configuration and pattern-based key resolution (24 tests), static routes parsing (31 tests), and static routes reload (10 tests). All 6 configuration test scenarios (CFG-01..06) from the test plan are covered. Lifecycle scenarios (startup, registration, shutdown) are verified implicitly by interop and CI tests. 27 of 37 planned scenarios implemented (73%). Crash recovery (SYS-04) is delegated to the bpa and storage harness. OTEL export (OTEL-01..03) is delegated to the hardy-otel crate — all binaries use the same `hardy_otel::init()`. Remaining gap is performance — Full Activity scope.
+115 unit tests cover configuration loading (36 tests across YAML, TOML, JSON, env overrides, validation, and error handling), BPSec key configuration and pattern-based key resolution (38 tests), static routes parsing (31 tests), and static routes reload (10 tests). All 6 configuration test scenarios (CFG-01..06) from the test plan are covered. Lifecycle scenarios (startup, registration, shutdown) are verified implicitly by interop and CI tests. 27 of 37 planned scenarios implemented (73%). Crash recovery (SYS-04) is delegated to the bpa and storage harness. OTEL export (OTEL-01..03) is delegated to the hardy-otel crate — all binaries use the same `hardy_otel::init()`. Remaining gap is performance — Full Activity scope.

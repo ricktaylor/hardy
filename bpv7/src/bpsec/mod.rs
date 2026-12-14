@@ -101,6 +101,8 @@ impl FromCbor for Context {
 /// A security service (RFC 9172 §1.1): what one security operation applies
 /// to its target, a BCB's confidentiality or a BIB's integrity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
 pub enum SecurityService {
     /// A BCB operation: the target is encrypted.
     Confidentiality,

@@ -268,3 +268,23 @@ pub enum Algorithm {
     #[cfg_attr(feature = "serde", serde(other))]
     Unknown,
 }
+
+impl Algorithm {
+    /// The length in bytes that [RFC 7518] fixes for a key used with this
+    /// algorithm: the key-encryption key's for an AES key wrap
+    /// ([Section 4.4]), the content-encryption key's for AES-GCM
+    /// ([Section 5.3]). `None` for an HMAC, whose key length RFC 7518 does
+    /// not fix, and for an unknown algorithm.
+    ///
+    /// [RFC 7518]: https://datatracker.ietf.org/doc/html/rfc7518
+    /// [Section 4.4]: https://datatracker.ietf.org/doc/html/rfc7518#section-4.4
+    /// [Section 5.3]: https://datatracker.ietf.org/doc/html/rfc7518#section-5.3
+    pub fn key_size(self) -> Option<usize> {
+        match self {
+            Self::A128KW | Self::A128GCM => Some(16),
+            Self::A192KW => Some(24),
+            Self::A256KW | Self::A256GCM => Some(32),
+            Self::HS256 | Self::HS384 | Self::HS512 | Self::Unknown => None,
+        }
+    }
+}
