@@ -37,22 +37,16 @@ pub enum SecurityRole {
 }
 
 impl SecurityRole {
-    /// Whether this role releases keys for the given operation.
+    /// Whether this role releases keys for a request that names `operation`
+    /// as the operation on the target's data (sign, verify, encrypt,
+    /// decrypt). A request names that operation beside any key wrap it
+    /// needs, and the role decides on it alone, so a key-encryption key goes
+    /// to the role that verifies or decrypts with the key it unwraps.
     fn serves(&self, operation: &Operation) -> bool {
         match self {
             SecurityRole::Verifier => matches!(operation, Operation::Verify),
-            SecurityRole::Acceptor => matches!(
-                operation,
-                Operation::Verify | Operation::Decrypt | Operation::UnwrapKey
-            ),
-            SecurityRole::Source => matches!(
-                operation,
-                Operation::Sign
-                    | Operation::Encrypt
-                    | Operation::WrapKey
-                    | Operation::DeriveKey
-                    | Operation::DeriveBits
-            ),
+            SecurityRole::Acceptor => matches!(operation, Operation::Verify | Operation::Decrypt),
+            SecurityRole::Source => matches!(operation, Operation::Sign | Operation::Encrypt),
         }
     }
 }
@@ -73,9 +67,10 @@ struct KeyBinding {
 /// against EID patterns.
 ///
 /// Bindings are sorted by specificity (most specific first). On lookup, the
-/// first matching binding wins; the requested operations are gated by the
-/// binding's [`SecurityRole`], then it returns, in the binding's order, each
-/// of its keys whose `key_ops` lists one of the surviving operations.
+/// first matching binding wins; its [`SecurityRole`] decides whether it
+/// releases keys for the request at all, and then it returns, in the
+/// binding's order, each of its keys whose `key_ops` lists one of the
+/// requested operations.
 #[derive(Debug, Clone)]
 pub struct PatternKeySource {
     keys: HashMap<String, Key>,
@@ -224,12 +219,10 @@ impl KeySource for PatternKeySource {
                 .kids
                 .iter()
                 .filter_map(|kid| self.keys.get(kid))
-                .filter(move |key| {
-                    key.operations.as_ref().is_some_and(|key_ops| {
-                        operations
-                            .iter()
-                            .any(|op| binding.role.serves(op) && key_ops.contains(op))
-                    })
+                .filter(|key| {
+                    key.operations
+                        .as_ref()
+                        .is_some_and(|key_ops| operations.iter().any(|op| key_ops.contains(op)))
                 }),
         )
     }
@@ -490,8 +483,11 @@ mod tests {
         let key = source.keys(&eid, &[Operation::Decrypt]).next().unwrap();
         assert_eq!(key.id.as_deref(), Some("aes"));
 
-        // UnwrapKey -> aes
-        let key = source.keys(&eid, &[Operation::UnwrapKey]).next().unwrap();
+        // A wrapped BCB's request, UnwrapKey and Decrypt -> aes
+        let key = source
+            .keys(&eid, &[Operation::UnwrapKey, Operation::Decrypt])
+            .next()
+            .unwrap();
         assert_eq!(key.id.as_deref(), Some("aes"));
     }
 
@@ -511,8 +507,51 @@ mod tests {
 
         assert!(source.keys(&eid, &[Operation::Verify]).next().is_some());
         assert!(source.keys(&eid, &[Operation::Decrypt]).next().is_none());
-        assert!(source.keys(&eid, &[Operation::UnwrapKey]).next().is_none());
+        assert!(
+            source
+                .keys(&eid, &[Operation::UnwrapKey, Operation::Decrypt])
+                .next()
+                .is_none()
+        );
         assert!(source.keys(&eid, &[Operation::Sign]).next().is_none());
+    }
+
+    #[test]
+    fn verifier_role_releases_a_key_encryption_key_to_verify() {
+        // A wrapped BIB's request names unwrapKey beside verify, and the role
+        // decides on verify: a verifier releases a key-encryption key whose
+        // key_ops lists only unwrapKey, and withholds it from a wrapped BCB.
+        let kek = Key {
+            id: Some("kek".into()),
+            key_type: Type::octet_sequence(rand_key_bytes(16)),
+            key_algorithm: Some(Algorithm::HS256_A128KW),
+            operations: Some([Operation::UnwrapKey].into()),
+            ..Default::default()
+        };
+        let source = PatternKeySource::new(
+            keys(&[("kek", kek)]),
+            vec![(
+                parse_pattern("ipn:*.*"),
+                SecurityRole::Verifier,
+                vec!["kek".into()],
+            )],
+        );
+
+        let eid = parse_eid("ipn:0.1.0");
+
+        assert_eq!(
+            source
+                .keys(&eid, &[Operation::UnwrapKey, Operation::Verify])
+                .next()
+                .and_then(|k| k.id.as_deref()),
+            Some("kek")
+        );
+        assert!(
+            source
+                .keys(&eid, &[Operation::UnwrapKey, Operation::Decrypt])
+                .next()
+                .is_none()
+        );
     }
 
     #[test]
@@ -538,13 +577,6 @@ mod tests {
         assert_eq!(
             source
                 .keys(&eid, &[Operation::Encrypt])
-                .next()
-                .and_then(|k| k.id.as_deref()),
-            Some("aes")
-        );
-        assert_eq!(
-            source
-                .keys(&eid, &[Operation::WrapKey])
                 .next()
                 .and_then(|k| k.id.as_deref()),
             Some("aes")
