@@ -23,6 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Removed
 - **BREAKING:** the free `bpsec::block_data()` function — `bpsec::DecryptingReader::block_data` is the same contract (typed errors carrying the cause; owned decrypted plaintext) plus outcome memoisation and an explicit `Ok(None)` for non-resident extents. A one-shot caller migrates to `DecryptingReader::new(..).into_block_data(n)`, which, like the removed function, returns the decrypted plaintext without an extra copy.
 - **BREAKING:** `checks::verify_payload` is removed. Callers holding deferred payload-BIB op-sets settle them incrementally via `checks::begin_payload_verification` + `bib::Verifier` — no resident payload buffer is required, which is the point.
+- **BREAKING:** `bpsec::Error::InvalidTargetFlags` and `bpsec::Error::MissingContextResult`, which nothing returned.
 
 ### Changed
 - **BREAKING:** an `Eid::Unknown` displays as `unknown(<scheme>):h'<hex>'`, its SSP's CBOR bytes in lowercase hex (CBOR diagnostic notation), and that text parses back to the same EID. It displayed the decoded SSP, or `unknown(<scheme>):error: …` for one that did not decode. Parsing the new form adds two `eid::Error` variants: `InvalidSspHex`, and `KnownSchemeAsUnknown` for schemes 1 and 2, whose EIDs have text forms of their own.
