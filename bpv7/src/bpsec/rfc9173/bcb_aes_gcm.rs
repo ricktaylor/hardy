@@ -94,28 +94,28 @@ impl FromCbor for AesVariant {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Parameters {
     pub iv: Iv,
-    pub variant: AesVariant,
-    pub key: Option<Box<[u8]>>,
-    pub flags: ScopeFlags,
+    pub aes_variant: AesVariant,
+    pub wrapped_key: Option<Box<[u8]>>,
+    pub aad_scope_flags: ScopeFlags,
 }
 
 impl Parameters {
     fn from_cbor(parameters: HashMap<u64, Range<usize>>, data: &[u8]) -> Result<Self, Error> {
         let mut iv = None;
-        let mut variant = None;
-        let mut key = None;
-        let mut flags = None;
+        let mut aes_variant = None;
+        let mut wrapped_key = None;
+        let mut aad_scope_flags = None;
         for (id, range) in parameters {
             match id {
                 1 => iv = Some(parse::decode_box(range, data)?),
                 2 => {
-                    variant = Some(hardy_cbor::decode::parse(parse::bounded_slice(
+                    aes_variant = Some(hardy_cbor::decode::parse(parse::bounded_slice(
                         data, range,
                     )?)?)
                 }
-                3 => key = Some(decode_wrapped_key(range, data)?),
+                3 => wrapped_key = Some(decode_wrapped_key(range, data)?),
                 4 => {
-                    flags = Some(hardy_cbor::decode::parse(parse::bounded_slice(
+                    aad_scope_flags = Some(hardy_cbor::decode::parse(parse::bounded_slice(
                         data, range,
                     )?)?)
                 }
@@ -128,9 +128,9 @@ impl Parameters {
 
         Ok(Self {
             iv: Iv::from_bytes(&iv)?,
-            variant: variant.unwrap_or_default(),
-            key,
-            flags: flags.unwrap_or_default(),
+            aes_variant: aes_variant.unwrap_or_default(),
+            wrapped_key,
+            aad_scope_flags: aad_scope_flags.unwrap_or_default(),
         })
     }
 }
@@ -140,13 +140,13 @@ impl ToCbor for Parameters {
 
     fn to_cbor(&self, encoder: &mut Encoder) -> Self::Result {
         let mut mask: u32 = 1 << 1;
-        if self.variant != AesVariant::default() {
+        if self.aes_variant != AesVariant::default() {
             mask |= 1 << 2;
         }
-        if self.key.is_some() {
+        if self.wrapped_key.is_some() {
             mask |= 1 << 3;
         }
-        if self.flags != ScopeFlags::default() {
+        if self.aad_scope_flags != ScopeFlags::default() {
             mask |= 1 << 4;
         }
         encoder.emit_array(Some(mask.count_ones() as usize), |a| {
@@ -154,9 +154,12 @@ impl ToCbor for Parameters {
                 if mask & (1 << b) != 0 {
                     match b {
                         1 => a.emit(&(b, &hardy_cbor::encode::Bytes(self.iv.as_slice()))),
-                        2 => a.emit(&(b, &self.variant)),
-                        3 => a.emit(&(b, &hardy_cbor::encode::Bytes(self.key.as_ref().unwrap()))),
-                        4 => a.emit(&(b, &self.flags)),
+                        2 => a.emit(&(b, &self.aes_variant)),
+                        3 => a.emit(&(
+                            b,
+                            &hardy_cbor::encode::Bytes(self.wrapped_key.as_ref().unwrap()),
+                        )),
+                        4 => a.emit(&(b, &self.aad_scope_flags)),
                         _ => unreachable!("loop range is 1..=4"),
                     }
                 }
@@ -315,7 +318,7 @@ impl Decryptor {
             return Err(Error::DecryptionFailed);
         }
         let (op, cek, aad, data) = (&self.operation, &self.cek, &self.aad, &self.ciphertext);
-        match op.parameters.variant {
+        match op.parameters.aes_variant {
             AesVariant::A128GCM => op.decrypt_gcm::<Aes128>(cek, aad, data),
             AesVariant::A256GCM => op.decrypt_gcm::<Aes256>(cek, aad, data),
             // `begin_decrypt` refuses it.
@@ -332,14 +335,14 @@ pub struct Operation {
 
 impl Operation {
     pub(crate) fn is_unsupported(&self) -> bool {
-        matches!(self.parameters.variant, AesVariant::Unrecognised(_))
+        matches!(self.parameters.aes_variant, AesVariant::Unrecognised(_))
     }
 
     // Whether the AAD scope puts the primary block in this operation's
     // additional authenticated data (RFC 9173 §4.7.2).
     pub(crate) fn scope_includes_primary(&self) -> bool {
         self.parameters
-            .flags
+            .aad_scope_flags
             .clone()
             .canonicalize()
             .include_primary_block
@@ -447,9 +450,9 @@ impl Operation {
             Self {
                 parameters: Arc::new(Parameters {
                     iv,
-                    variant,
-                    key,
-                    flags: scope_flags,
+                    aes_variant: variant,
+                    wrapped_key: key,
+                    aad_scope_flags: scope_flags,
                 }),
                 results: Results(None),
             },
@@ -472,7 +475,7 @@ impl Operation {
     where
         K: KeySource + ?Sized,
     {
-        let aad = build_data(&self.parameters.flags, args)?;
+        let aad = build_data(&self.parameters.aad_scope_flags, args)?;
         // The decryptor owns its key, as it outlives the key source's borrow.
         let cek = match self.held_key(key_source, args.source)? {
             HeldKey::Direct(cek) => Zeroizing::new(Box::from(cek)),
@@ -486,7 +489,7 @@ impl Operation {
                     .map_err(|_| Error::DecryptionFailed)?;
                 // An unwrapped key's length comes from the wire, so a wrong
                 // one is a failed decryption, not an unusable key.
-                if Some(cek.len()) != self.parameters.variant.key_size() {
+                if Some(cek.len()) != self.parameters.aes_variant.key_size() {
                     return Err(Error::DecryptionFailed);
                 }
                 cek
@@ -553,19 +556,19 @@ impl Operation {
         if self.is_unsupported() {
             return Err(Error::UnsupportedOperation);
         }
-        let operations: &[key::Operation] = if self.parameters.key.is_some() {
+        let operations: &[key::Operation] = if self.parameters.wrapped_key.is_some() {
             &[key::Operation::UnwrapKey, key::Operation::Decrypt]
         } else {
             &[key::Operation::Decrypt]
         };
         let jwk = key_source.key(source, operations).ok_or(Error::NoKey)?;
-        if self.parameters.key.is_some()
+        if self.parameters.wrapped_key.is_some()
             && let Some(ops) = &jwk.operations
             && !ops.contains(&key::Operation::UnwrapKey)
         {
             return Err(Error::NoKey);
         }
-        match (self.parameters.variant, jwk.enc_algorithm) {
+        match (self.parameters.aes_variant, jwk.enc_algorithm) {
             (AesVariant::A128GCM, Some(key::EncAlgorithm::A128GCM))
             | (AesVariant::A256GCM, Some(key::EncAlgorithm::A256GCM) | None) => {}
             _ => return Err(Error::NoKey),
@@ -574,7 +577,7 @@ impl Operation {
             return Err(Error::NoKey);
         };
         let key = key.expose_secret();
-        let (held_key, key_size) = match (&self.parameters.key, jwk.key_algorithm) {
+        let (held_key, key_size) = match (&self.parameters.wrapped_key, jwk.key_algorithm) {
             (Some(wrapped_key), key_algorithm) => {
                 let key_wrap = key_algorithm
                     .and_then(KeyWrap::from_bare_alg)
@@ -587,7 +590,7 @@ impl Operation {
                 (held_key, Some(key_wrap.key_size()))
             }
             (None, None | Some(key::KeyAlgorithm::Direct)) => {
-                (HeldKey::Direct(key), self.parameters.variant.key_size())
+                (HeldKey::Direct(key), self.parameters.aes_variant.key_size())
             }
             (None, Some(_)) => return Err(Error::NoKey),
         };
@@ -719,9 +722,9 @@ mod tests {
                 let op = Operation {
                     parameters: Arc::new(Parameters {
                         iv,
-                        variant: AesVariant::A256GCM,
-                        key: None,
-                        flags: ScopeFlags::default(),
+                        aes_variant: AesVariant::A256GCM,
+                        wrapped_key: None,
+                        aad_scope_flags: ScopeFlags::default(),
                     }),
                     results: Results(Some(tag.into())),
                 };
@@ -751,11 +754,11 @@ mod tests {
         let operation = Operation {
             parameters: Arc::new(Parameters {
                 iv: Iv::from_bytes(&rand_bytes::<12>().unwrap()).unwrap(),
-                variant: AesVariant::Unrecognised(99),
+                aes_variant: AesVariant::Unrecognised(99),
                 // A 16-byte key wrapped: the key and the 8-byte RFC 3394
                 // integrity check value.
-                key: Some(rand_bytes::<24>().unwrap()),
-                flags: ScopeFlags::default(),
+                wrapped_key: Some(rand_bytes::<24>().unwrap()),
+                aad_scope_flags: ScopeFlags::default(),
             }),
             results: Results(None),
         };
@@ -804,7 +807,7 @@ mod tests {
             let params: HashMap<u64, Range<usize>> = [(1, 0..iv.len()), (3, iv.len()..data.len())]
                 .into_iter()
                 .collect();
-            Parameters::from_cbor(params, &data).map(|parameters| parameters.key)
+            Parameters::from_cbor(params, &data).map(|parameters| parameters.wrapped_key)
         });
         assert!(
             matches!(
@@ -852,9 +855,9 @@ mod tests {
         Operation {
             parameters: Arc::new(Parameters {
                 iv,
-                variant: AesVariant::A256GCM,
-                key: None,
-                flags: ScopeFlags::default(),
+                aes_variant: AesVariant::A256GCM,
+                wrapped_key: None,
+                aad_scope_flags: ScopeFlags::default(),
             }),
             results: Results(None),
         }

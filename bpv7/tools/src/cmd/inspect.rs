@@ -566,38 +566,38 @@ fn dump_bcb(data: &[u8], output: &io::Output) -> anyhow::Result<()> {
         bpsec::bcb::Operation::AES_GCM(op) => {
             output.append_str(format!(
                 "Context: BCB-AES-GCM {:?}\n\n",
-                op.parameters.variant
+                op.parameters.aes_variant
             ))?;
             output.append_str(format!(
                 "IV: ({} bits) {}\n\n",
                 op.parameters.iv.as_slice().len() * 8,
                 dump_bytes(op.parameters.iv.as_slice()),
             ))?;
-            if let Some(key) = &op.parameters.key {
+            if let Some(key) = &op.parameters.wrapped_key {
                 output.append_str(format!("Wrapped Key: {}\n\n", dump_bytes(key),))?;
             }
 
-            if op.parameters.flags == bpsec::rfc9173::ScopeFlags::NONE {
+            if op.parameters.aad_scope_flags == bpsec::rfc9173::ScopeFlags::NONE {
                 output.append_str("Scope Flags: None\n\n")?;
             } else {
                 output.append_str("Scope Flags:\n\n")?;
 
-                if op.parameters.flags.include_primary_block {
+                if op.parameters.aad_scope_flags.include_primary_block {
                     output.append_str("* Include primary block\n")?;
                 }
 
-                if op.parameters.flags.include_target_header {
+                if op.parameters.aad_scope_flags.include_target_header {
                     output.append_str("* Include target header\n")?;
                 }
 
-                if op.parameters.flags.include_security_header {
+                if op.parameters.aad_scope_flags.include_security_header {
                     output.append_str("* Include security header\n")?;
                 }
 
-                if op.parameters.flags.unrecognised != 0 {
+                if op.parameters.aad_scope_flags.unrecognised != 0 {
                     output.append_str(format!(
                         "* Unrecognised: {:#x}\n",
-                        op.parameters.flags.unrecognised
+                        op.parameters.aad_scope_flags.unrecognised
                     ))?;
                 }
 
@@ -645,33 +645,33 @@ fn dump_bib(data: &[u8], output: &io::Output) -> anyhow::Result<()> {
         bpsec::bib::Operation::HMAC_SHA2(op) => {
             output.append_str(format!(
                 "Context: BIB-HMAC-SHA2 {:?}\n\n",
-                op.parameters.variant
+                op.parameters.sha_variant
             ))?;
-            if let Some(key) = &op.parameters.key {
+            if let Some(key) = &op.parameters.wrapped_key {
                 output.append_str(format!("Wrapped Key: {}\n\n", dump_bytes(key),))?;
             }
 
-            if op.parameters.flags == bpsec::rfc9173::ScopeFlags::NONE {
+            if op.parameters.integrity_scope_flags == bpsec::rfc9173::ScopeFlags::NONE {
                 output.append_str("Scope Flags: None\n\n")?;
             } else {
                 output.append_str("Scope Flags:\n\n")?;
 
-                if op.parameters.flags.include_primary_block {
+                if op.parameters.integrity_scope_flags.include_primary_block {
                     output.append_str("* Include primary block\n")?;
                 }
 
-                if op.parameters.flags.include_target_header {
+                if op.parameters.integrity_scope_flags.include_target_header {
                     output.append_str("* Include target header\n")?;
                 }
 
-                if op.parameters.flags.include_security_header {
+                if op.parameters.integrity_scope_flags.include_security_header {
                     output.append_str("* Include security header\n")?;
                 }
 
-                if op.parameters.flags.unrecognised != 0 {
+                if op.parameters.integrity_scope_flags.unrecognised != 0 {
                     output.append_str(format!(
                         "* Unrecognised: {:#x}\n",
-                        op.parameters.flags.unrecognised
+                        op.parameters.integrity_scope_flags.unrecognised
                     ))?;
                 }
 

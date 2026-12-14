@@ -953,7 +953,7 @@ fn test_wrapped_key_is_as_long_as_the_hmac_output() {
         };
         let wrapped_key = op
             .parameters
-            .key
+            .wrapped_key
             .as_ref()
             .expect("the BIB carries a Wrapped Key");
         assert_eq!(wrapped_key.len(), hmac_len + 8, "{alg}");
@@ -2234,7 +2234,7 @@ fn signing_canonicalizes_an_alias_scope_bit() {
     else {
         panic!("the BIB is BIB-HMAC-SHA2");
     };
-    assert_eq!(op.parameters.flags, primary_scope());
+    assert_eq!(op.parameters.integrity_scope_flags, primary_scope());
     assert!(
         verify_block(1, &parsed.blocks, &signed_bytes, &bcb_ops, &bib_ops, &keys)
             .expect("the BIB verifies under the scope the parameter states"),
@@ -2286,7 +2286,7 @@ fn encryption_canonicalizes_an_alias_scope_bit() {
     else {
         panic!("the BCB is BCB-AES-GCM");
     };
-    assert_eq!(op.parameters.flags, primary_scope());
+    assert_eq!(op.parameters.aad_scope_flags, primary_scope());
     let decrypted = block_data(1, &parsed.blocks, &encrypted_bytes, &bcb_ops, &keys)
         .expect("the payload decrypts under the scope the parameter states");
     assert_eq!(decrypted.as_ref(), plaintext);

@@ -89,9 +89,9 @@ impl FromCbor for ShaVariant {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Parameters {
-    pub variant: ShaVariant,
-    pub key: Option<Box<[u8]>>,
-    pub flags: ScopeFlags,
+    pub sha_variant: ShaVariant,
+    pub wrapped_key: Option<Box<[u8]>>,
+    pub integrity_scope_flags: ScopeFlags,
 }
 
 impl Parameters {
@@ -100,10 +100,14 @@ impl Parameters {
         for (id, range) in parameters {
             match id {
                 1 => {
-                    result.variant = hardy_cbor::decode::parse(parse::bounded_slice(data, range)?)?
+                    result.sha_variant =
+                        hardy_cbor::decode::parse(parse::bounded_slice(data, range)?)?
                 }
-                2 => result.key = Some(decode_wrapped_key(range, data)?),
-                3 => result.flags = hardy_cbor::decode::parse(parse::bounded_slice(data, range)?)?,
+                2 => result.wrapped_key = Some(decode_wrapped_key(range, data)?),
+                3 => {
+                    result.integrity_scope_flags =
+                        hardy_cbor::decode::parse(parse::bounded_slice(data, range)?)?
+                }
                 _ => return Err(Error::InvalidContextParameter(id)),
             }
         }
@@ -116,22 +120,25 @@ impl ToCbor for Parameters {
 
     fn to_cbor(&self, encoder: &mut Encoder) -> Self::Result {
         let mut mask: u32 = 0;
-        if self.variant != ShaVariant::default() {
+        if self.sha_variant != ShaVariant::default() {
             mask |= 1 << 1;
         }
-        if self.key.is_some() {
+        if self.wrapped_key.is_some() {
             mask |= 1 << 2;
         }
-        if self.flags != ScopeFlags::default() {
+        if self.integrity_scope_flags != ScopeFlags::default() {
             mask |= 1 << 3;
         }
         encoder.emit_array(Some(mask.count_ones() as usize), |a| {
             for b in 1..=3 {
                 if mask & (1 << b) != 0 {
                     match b {
-                        1 => a.emit(&(b, &self.variant)),
-                        2 => a.emit(&(b, &hardy_cbor::encode::Bytes(self.key.as_ref().unwrap()))),
-                        3 => a.emit(&(b, &self.flags)),
+                        1 => a.emit(&(b, &self.sha_variant)),
+                        2 => a.emit(&(
+                            b,
+                            &hardy_cbor::encode::Bytes(self.wrapped_key.as_ref().unwrap()),
+                        )),
+                        3 => a.emit(&(b, &self.integrity_scope_flags)),
                         _ => unreachable!("loop range is 1..=3"),
                     }
                 }
@@ -457,14 +464,14 @@ pub struct Operation {
 
 impl Operation {
     pub(crate) fn is_unsupported(&self) -> bool {
-        matches!(self.parameters.variant, ShaVariant::Unrecognised(_))
+        matches!(self.parameters.sha_variant, ShaVariant::Unrecognised(_))
     }
 
     // Whether the integrity scope puts the primary block in this
     // operation's IPPT (RFC 9173 §3.7 step 2).
     pub(crate) fn scope_includes_primary(&self) -> bool {
         self.parameters
-            .flags
+            .integrity_scope_flags
             .clone()
             .canonicalize()
             .include_primary_block
@@ -487,9 +494,9 @@ impl Operation {
 
         Ok(Self {
             parameters: Arc::new(Parameters {
-                variant: keying.variant,
-                key: keying.wrapped_key.clone(),
-                flags: scope_flags,
+                sha_variant: keying.variant,
+                wrapped_key: keying.wrapped_key.clone(),
+                integrity_scope_flags: scope_flags,
             }),
             results,
         })
@@ -559,7 +566,7 @@ impl Operation {
         K: KeySource + ?Sized,
     {
         let mut mac = match self.held_key(key_source, args.source)? {
-            HeldKey::Direct(hmac_key) => MacInner::new(self.parameters.variant, hmac_key)?,
+            HeldKey::Direct(hmac_key) => MacInner::new(self.parameters.sha_variant, hmac_key)?,
             HeldKey::Wrapped {
                 kek,
                 key_wrap,
@@ -571,13 +578,13 @@ impl Operation {
                 // RFC 9173 §3.5: an HMAC key is as long as the HMAC's output.
                 // An unwrapped key's length comes from the wire, so a wrong one
                 // fails the check, not an unusable key.
-                if Some(hmac_key.len()) != self.parameters.variant.key_size() {
+                if Some(hmac_key.len()) != self.parameters.sha_variant.key_size() {
                     return Err(Error::IntegrityCheckFailed);
                 }
-                MacInner::new(self.parameters.variant, &hmac_key)?
+                MacInner::new(self.parameters.sha_variant, &hmac_key)?
             }
         };
-        ippt_prefix(&mut mac, &self.parameters.flags, args)?;
+        ippt_prefix(&mut mac, &self.parameters.integrity_scope_flags, args)?;
         Ok(mac)
     }
 
@@ -619,19 +626,19 @@ impl Operation {
         if self.is_unsupported() {
             return Err(Error::UnsupportedOperation);
         }
-        let operations: &[key::Operation] = if self.parameters.key.is_some() {
+        let operations: &[key::Operation] = if self.parameters.wrapped_key.is_some() {
             &[key::Operation::UnwrapKey, key::Operation::Verify]
         } else {
             &[key::Operation::Verify]
         };
         let jwk = key_source.key(source, operations).ok_or(Error::NoKey)?;
-        if self.parameters.key.is_some()
+        if self.parameters.wrapped_key.is_some()
             && let Some(ops) = &jwk.operations
             && !ops.contains(&key::Operation::UnwrapKey)
         {
             return Err(Error::NoKey);
         }
-        if Some(self.parameters.variant) != as_variant(jwk.key_algorithm) {
+        if Some(self.parameters.sha_variant) != as_variant(jwk.key_algorithm) {
             return Err(Error::NoKey);
         }
         let key::Type::OctetSequence { key } = &jwk.key_type else {
@@ -639,7 +646,7 @@ impl Operation {
         };
         let key = key.expose_secret();
         match (
-            &self.parameters.key,
+            &self.parameters.wrapped_key,
             jwk.key_algorithm.and_then(KeyWrap::from_alg),
         ) {
             (Some(wrapped_key), Some(key_wrap)) if key.len() == key_wrap.key_size() => {
@@ -787,7 +794,7 @@ mod tests {
         .map(|wrapped_key| {
             let data = emit(&hardy_cbor::encode::Bytes(&wrapped_key)).0;
             let params: HashMap<u64, Range<usize>> = [(2, 0..data.len())].into_iter().collect();
-            Parameters::from_cbor(params, &data).map(|parameters| parameters.key)
+            Parameters::from_cbor(params, &data).map(|parameters| parameters.wrapped_key)
         });
         assert!(
             matches!(
@@ -809,7 +816,7 @@ mod tests {
     fn an_unrecognised_variant_in_direct_mode_is_unsupported() {
         let operation = Operation {
             parameters: Arc::new(Parameters {
-                variant: ShaVariant::Unrecognised(99),
+                sha_variant: ShaVariant::Unrecognised(99),
                 ..Parameters::default()
             }),
             results: Results(MacTag::from_bytes(rand_bytes::<32>().unwrap())),

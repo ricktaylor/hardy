@@ -232,8 +232,11 @@ impl Operation {
                 let key = key_source
                     .key(args.source, &[key::Operation::Encrypt])
                     .ok_or(Error::NoKey)?;
-                let (new_op, ciphertext) =
-                    bcb_aes_gcm::Operation::encrypt(key, op.parameters.flags.clone(), args)?;
+                let (new_op, ciphertext) = bcb_aes_gcm::Operation::encrypt(
+                    key,
+                    op.parameters.aad_scope_flags.clone(),
+                    args,
+                )?;
                 Ok((Self::AES_GCM(new_op), ciphertext))
             }
             Self::Unrecognised(id, ..) => Err(Error::UnrecognisedContext(*id)),
