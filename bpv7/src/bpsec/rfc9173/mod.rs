@@ -4,15 +4,20 @@ use core::{
     ops::Range,
 };
 
+use aes_gcm::{
+    KeySizeUser,
+    aes::{Aes128, Aes256},
+};
 use hardy_cbor::{
     decode::{FromCbor, parse_exact},
     encode::{Encoder, ToCbor},
 };
 use rand::TryRng;
+use sha2::digest::OutputSizeUser as _;
 use zeroize::Zeroizing;
 
 use crate::{
-    bpsec::{Error, parse},
+    bpsec::{Error, key::Key, parse},
     primary_block,
 };
 use key_wrap::HeldKey;
@@ -236,5 +241,253 @@ impl ToCbor for ScopeFlags {
 
     fn to_cbor(&self, encoder: &mut Encoder) -> Self::Result {
         encoder.emit(&u64::from(self));
+    }
+}
+
+/// The RFC 9173 §3.3.1 SHA variant parameter. A foreign wire value is a
+/// legitimate RFC 9172 pass-through state, carried as `Unrecognised`,
+/// which a signer refuses.
+#[allow(clippy::upper_case_acronyms)]
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ShaVariant {
+    /// HMAC 256/256, value 5.
+    HMAC_256_256,
+    /// HMAC 384/384, value 6.
+    #[default]
+    HMAC_384_384,
+    /// HMAC 512/512, value 7.
+    HMAC_512_512,
+    /// A value RFC 9173 does not assign.
+    Unrecognised(u64),
+}
+
+impl ShaVariant {
+    // The HMAC key's length in bytes, the HMAC's output (RFC 9173 §3.5),
+    // `None` for an unrecognised variant.
+    fn key_size(self) -> Option<usize> {
+        match self {
+            Self::HMAC_256_256 => Some(sha2::Sha256::output_size()),
+            Self::HMAC_384_384 => Some(sha2::Sha384::output_size()),
+            Self::HMAC_512_512 => Some(sha2::Sha512::output_size()),
+            Self::Unrecognised(_) => None,
+        }
+    }
+}
+
+impl ToCbor for ShaVariant {
+    type Result = ();
+
+    fn to_cbor(&self, encoder: &mut Encoder) -> Self::Result {
+        match self {
+            Self::HMAC_256_256 => encoder.emit(&5),
+            Self::HMAC_384_384 => encoder.emit(&6),
+            Self::HMAC_512_512 => encoder.emit(&7),
+            Self::Unrecognised(v) => encoder.emit(v),
+        }
+    }
+}
+
+impl FromCbor for ShaVariant {
+    type Error = Error;
+
+    fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
+        let (value, len) = crate::error::parse_canonical::<u64, _>(data, Error::NotCanonical)?;
+        Ok((
+            match value {
+                5 => Self::HMAC_256_256,
+                6 => Self::HMAC_384_384,
+                7 => Self::HMAC_512_512,
+                v => Self::Unrecognised(v),
+            },
+            true,
+            len,
+        ))
+    }
+}
+
+/// The RFC 9173 §4.3.2 AES variant parameter. A foreign wire value is a
+/// legitimate RFC 9172 pass-through state, carried as `Unrecognised`,
+/// which an encryptor refuses.
+#[allow(clippy::upper_case_acronyms)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AesVariant {
+    /// A128GCM, value 1.
+    A128GCM,
+    /// A256GCM, value 3.
+    #[default]
+    A256GCM,
+    /// A value RFC 9173 does not assign.
+    Unrecognised(u64),
+}
+
+impl AesVariant {
+    // The content-encryption key's length in bytes, `None` for a foreign
+    // variant.
+    fn key_size(self) -> Option<usize> {
+        match self {
+            Self::A128GCM => Some(Aes128::key_size()),
+            Self::A256GCM => Some(Aes256::key_size()),
+            Self::Unrecognised(_) => None,
+        }
+    }
+}
+
+impl ToCbor for AesVariant {
+    type Result = ();
+
+    fn to_cbor(&self, encoder: &mut Encoder) -> Self::Result {
+        match self {
+            Self::A128GCM => encoder.emit(&1),
+            Self::A256GCM => encoder.emit(&3),
+            Self::Unrecognised(v) => encoder.emit(v),
+        }
+    }
+}
+
+impl FromCbor for AesVariant {
+    type Error = Error;
+
+    fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
+        let (value, len) = crate::error::parse_canonical::<u64, _>(data, Error::NotCanonical)?;
+        Ok((
+            match value {
+                1 => Self::A128GCM,
+                3 => Self::A256GCM,
+                v => Self::Unrecognised(v),
+            },
+            true,
+            len,
+        ))
+    }
+}
+
+// How an RFC 9173 security context keys a security block's operations: with
+// the key itself, or with a key generated for the block and wrapped with the
+// key-encryption key into the block's wrapped key parameter (RFC 9173 §3.8.2,
+// §4.8.2).
+#[derive(Clone, Copy)]
+enum Keying<'k> {
+    Direct(&'k Key),
+    Wrapped(&'k Key),
+}
+
+/// The BIB-HMAC-SHA2 security context (RFC 9173 §3) a
+/// [`Signer`](crate::bpsec::signer::Signer) applies: the key, how it keys each
+/// BIB's HMAC, the SHA variant and the integrity scope flags.
+#[derive(Clone)]
+pub struct BibHmacSha2<'k> {
+    keying: Keying<'k>,
+    sha_variant: Option<ShaVariant>,
+    integrity_scope_flags: ScopeFlags,
+}
+
+impl<'k> BibHmacSha2<'k> {
+    /// Keys each BIB's HMAC with `key` itself.
+    ///
+    /// The signer refuses a key whose `key_ops` does not list `sign`, or
+    /// whose `alg` names a key wrap or no HMAC.
+    pub fn direct(key: &'k Key) -> Self {
+        Self::new(Keying::Direct(key))
+    }
+
+    /// Keys each BIB's HMAC with a key generated for that BIB, as long as the
+    /// HMAC's output (RFC 9173 §3.5), and wrapped with `kek` into the BIB's
+    /// wrapped key parameter (RFC 9173 §3.8.2).
+    ///
+    /// The signer refuses a key-encryption key whose `key_ops` does not list
+    /// `wrapKey`, or that is not the length its `alg`'s key wrap takes;
+    /// without an `alg`, the key wrap is the one its length takes.
+    pub fn wrapped(kek: &'k Key) -> Self {
+        Self::new(Keying::Wrapped(kek))
+    }
+
+    /// Sets the SHA variant. Without one, it is the variant the key's `alg`
+    /// names, or HMAC 384/384, RFC 9173's default (§3.3.1); the signer
+    /// refuses one other than the variant the key's `alg` names.
+    #[must_use]
+    pub fn sha_variant(self, sha_variant: ShaVariant) -> Self {
+        Self {
+            sha_variant: Some(sha_variant),
+            ..self
+        }
+    }
+
+    /// Sets the integrity scope flags, RFC 9173's default (§3.3.3) without
+    /// them.
+    #[must_use]
+    pub fn integrity_scope_flags(self, integrity_scope_flags: ScopeFlags) -> Self {
+        Self {
+            integrity_scope_flags,
+            ..self
+        }
+    }
+
+    fn new(keying: Keying<'k>) -> Self {
+        Self {
+            keying,
+            sha_variant: None,
+            integrity_scope_flags: ScopeFlags::default(),
+        }
+    }
+}
+
+/// The BCB-AES-GCM security context (RFC 9173 §4) an
+/// [`Encryptor`](crate::bpsec::encryptor::Encryptor) applies: the key, how it
+/// keys each BCB's cipher, the AES variant and the AAD scope flags.
+#[derive(Clone)]
+pub struct BcbAesGcm<'k> {
+    keying: Keying<'k>,
+    aes_variant: Option<AesVariant>,
+    aad_scope_flags: ScopeFlags,
+}
+
+impl<'k> BcbAesGcm<'k> {
+    /// Encrypts each target with `key` itself, a content-encryption key.
+    ///
+    /// The encryptor refuses a key whose `key_ops` does not list `encrypt`,
+    /// whose `alg` is neither absent nor `dir`, or that is not the length the
+    /// AES variant takes.
+    pub fn direct(key: &'k Key) -> Self {
+        Self::new(Keying::Direct(key))
+    }
+
+    /// Encrypts each target with a content-encryption key generated for its
+    /// BCB and wrapped with `kek` into the BCB's wrapped key parameter (RFC
+    /// 9173 §4.8.2).
+    ///
+    /// The encryptor refuses a key-encryption key whose `key_ops` does not
+    /// list `wrapKey`, or that is not the length its `alg`'s key wrap takes;
+    /// without an `alg`, the key wrap is the one its length takes.
+    pub fn wrapped(kek: &'k Key) -> Self {
+        Self::new(Keying::Wrapped(kek))
+    }
+
+    /// Sets the AES variant. Without one, it is the variant the key's `enc`
+    /// names, or A256GCM, RFC 9173's default (§4.3.2); the encryptor refuses
+    /// one other than the variant the key's `enc` names.
+    #[must_use]
+    pub fn aes_variant(self, aes_variant: AesVariant) -> Self {
+        Self {
+            aes_variant: Some(aes_variant),
+            ..self
+        }
+    }
+
+    /// Sets the AAD scope flags, RFC 9173's default (§4.3.4) without them.
+    #[must_use]
+    pub fn aad_scope_flags(self, aad_scope_flags: ScopeFlags) -> Self {
+        Self {
+            aad_scope_flags,
+            ..self
+        }
+    }
+
+    fn new(keying: Keying<'k>) -> Self {
+        Self {
+            keying,
+            aes_variant: None,
+            aad_scope_flags: ScopeFlags::default(),
+        }
     }
 }

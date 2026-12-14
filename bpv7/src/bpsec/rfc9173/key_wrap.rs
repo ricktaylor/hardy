@@ -72,6 +72,14 @@ impl KeyWrap {
         }
     }
 
+    /// The wrap whose key-encryption key is `len` bytes long: a key without
+    /// an `alg` takes the key wrap its length names.
+    pub fn from_len(len: usize) -> Option<Self> {
+        [Self::Aes128, Self::Aes192, Self::Aes256]
+            .into_iter()
+            .find(|key_wrap| key_wrap.key_size() == len)
+    }
+
     /// The length in bytes of the key-encryption key the wrap takes.
     pub fn key_size(self) -> usize {
         match self {

@@ -1,5 +1,5 @@
 use alloc::boxed::Box;
-use core::ptr::from_ref;
+use core::marker::PhantomData;
 
 use hardy_cbor::encode::emit;
 use smallvec::SmallVec;
@@ -9,7 +9,7 @@ use thiserror::Error;
 use crate::bpsec::rfc9173;
 use crate::{
     HashMap, block,
-    bpsec::{self, bib, key},
+    bpsec::{self, bib},
     bundle, crc,
     editor::{self, Chunk, Editor},
     eid::Eid,
@@ -46,21 +46,21 @@ impl From<bpsec::Error> for Error {
     }
 }
 
-/// Integrity security context to apply when creating a BIB.
+/// Integrity security context to apply when creating a BIB, with its key.
 #[allow(clippy::upper_case_acronyms)]
 #[allow(non_camel_case_types)]
-#[derive(Clone, Hash, Eq, PartialEq)]
-pub enum Context {
-    /// BIB-HMAC-SHA2 context with the specified IPPT scope flags (RFC 9173 Section 3).
+#[derive(Clone)]
+pub enum Context<'k> {
+    /// BIB-HMAC-SHA2 (RFC 9173 Section 3).
     #[cfg(feature = "rfc9173")]
-    HMAC_SHA2(rfc9173::ScopeFlags),
+    HMAC_SHA2(rfc9173::BibHmacSha2<'k>),
 
     /// Placeholder for future context types
     #[doc(hidden)]
-    __Reserved,
+    __Reserved(PhantomData<&'k ()>),
 }
 
-impl Context {
+impl Context<'_> {
     /// Whether operations under this context can share one BIB. Each
     /// security context decides: BIB-HMAC-SHA2 shares only under a scope
     /// that leaves the security header out, since a result bound to its
@@ -69,16 +69,62 @@ impl Context {
     fn can_share(&self) -> bool {
         match self {
             #[cfg(feature = "rfc9173")]
-            Self::HMAC_SHA2(scope_flags) => rfc9173::bib_hmac_sha2::can_share(scope_flags),
-            Self::__Reserved => false,
+            Self::HMAC_SHA2(context) => context.can_share(),
+            Self::__Reserved(_) => false,
+        }
+    }
+
+    fn grouping(&self) -> Grouping {
+        match self {
+            #[cfg(feature = "rfc9173")]
+            Self::HMAC_SHA2(context) => Grouping::HmacSha2(context.grouping()),
+            Self::__Reserved(_) => Grouping::Reserved,
+        }
+    }
+
+    // Reachable with `Context::__Reserved`, or when no security context
+    // feature is enabled: an unsupported context is a typed error rather
+    // than a panic.
+    fn check(&self) -> Result<(), bpsec::Error> {
+        match self {
+            #[cfg(feature = "rfc9173")]
+            Self::HMAC_SHA2(context) => context.check(),
+            Self::__Reserved(_) => Err(bpsec::Error::UnsupportedOperation),
+        }
+    }
+
+    fn sign_targets<'b>(
+        &self,
+        source: &'b Eid,
+        targets: &[u64],
+        security_block: u64,
+        blocks: &'b dyn Reader<'b>,
+    ) -> Result<HashMap<u64, bib::Operation>, bpsec::Error> {
+        match self {
+            #[cfg(feature = "rfc9173")]
+            Self::HMAC_SHA2(context) => {
+                context.sign_targets(source, targets, security_block, blocks)
+            }
+            Self::__Reserved(_) => {
+                let _ = (source, targets, security_block, blocks);
+                Err(bpsec::Error::UnsupportedOperation)
+            }
         }
     }
 }
 
+// What targets under one context hold in common to share a BIB, as the
+// context decides.
+#[derive(PartialEq, Eq, Hash)]
+enum Grouping {
+    #[cfg(feature = "rfc9173")]
+    HmacSha2(rfc9173::bib_hmac_sha2::Grouping),
+    Reserved,
+}
+
 struct BlockTemplate<'a> {
-    context: Context,
+    context: Context<'a>,
     source: Eid,
-    key: &'a key::Key,
 }
 
 /// Accumulates BIB signing operations and rebuilds the bundle with integrity blocks.
@@ -100,26 +146,33 @@ impl<'a> Signer<'a> {
 
     /// Sign a block in the bundle.
     ///
-    /// Targets queued with the same source, context and key reference (the
-    /// same `&Key`, not merely an equal one) share one BIB when the context
-    /// lets them (BIB-HMAC-SHA2 does under a scope without the security
-    /// header); otherwise each gets its own.
+    /// Targets queued with the same source and context, its key the same
+    /// reference (the same `&Key`, not merely an equal one), share one BIB
+    /// when the context lets them (BIB-HMAC-SHA2 does under a scope without
+    /// the security header); otherwise each gets its own.
     ///
     /// Every target keeps its CRC as it stands, the primary block included:
     /// no security operation changes a target's CRC. The CRC is no part of
     /// the IPPT (RFC 9173 §3.7), and the primary block is immutable (RFC
     /// 9171 §4.3.1), its CRC covered by every operation whose scope
     /// includes it.
+    ///
+    /// # Errors
+    ///
+    /// Among the target checks, the context's refusal of its key, as
+    /// [`bpsec::Error::InvalidKey`] or, for a variant it does not implement,
+    /// [`bpsec::Error::UnsupportedOperation`].
     pub fn sign_block(
         &mut self,
         block_number: u64,
-        context: Context,
+        context: Context<'a>,
         source: Eid,
-        key: &'a key::Key,
     ) -> Result<(), Error> {
         if self.original.primary.flags.is_fragment {
             return Err(Error::FragmentedBundle);
         }
+
+        context.check()?;
 
         let Some(block) = self.original.blocks.get(&block_number) else {
             return Err(editor::Error::NoSuchBlock(block_number).into());
@@ -147,14 +200,8 @@ impl<'a> Signer<'a> {
             return Err(Error::AlreadySigned(block_number));
         }
 
-        self.templates.insert(
-            block_number,
-            BlockTemplate {
-                context,
-                source,
-                key,
-            },
-        );
+        self.templates
+            .insert(block_number, BlockTemplate { context, source });
         Ok(())
     }
 
@@ -184,24 +231,19 @@ impl<'a> Signer<'a> {
         }
 
         // Group the targets into BIBs. Where the context lets operations
-        // share a block, targets share one per source, context and key: a BIB
-        // carries one parameter set, so one key (RFC 9173 §3.8.2), and the
-        // key stands for the security acceptors that can process the
-        // operations, which must not differ within a block (RFC 9172 §3.3).
-        // Otherwise each target gets its own BIB.
-        type GroupKey = (Eid, Context, *const key::Key, Option<u64>);
-        type Group<'b> = (&'b key::Key, SmallVec<[u64; 4]>);
+        // share a block, targets share one per source and context, its key
+        // included: a BIB carries one parameter set, so one key (RFC 9173
+        // §3.8.2), and the key stands for the security acceptors that can
+        // process the operations, which must not differ within a block (RFC
+        // 9172 §3.3). Otherwise each target gets its own BIB.
+        type GroupKey = (Eid, Grouping, Option<u64>);
+        type Group<'b> = (Context<'b>, SmallVec<[u64; 4]>);
         let mut groups = HashMap::<GroupKey, Group<'a>>::new();
         for (block_number, template) in self.templates {
             let alone = (!template.context.can_share()).then_some(block_number);
             groups
-                .entry((
-                    template.source,
-                    template.context,
-                    from_ref(template.key),
-                    alone,
-                ))
-                .or_insert_with(|| (template.key, SmallVec::new()))
+                .entry((template.source, template.context.grouping(), alone))
+                .or_insert_with(|| (template.context, SmallVec::new()))
                 .1
                 .push(block_number);
         }
@@ -212,7 +254,7 @@ impl<'a> Signer<'a> {
         let mut editor = Editor::new(self.original, self.source_data);
 
         // Now build BIB blocks
-        for ((bpsec_source, context, _, _), (key, targets)) in groups {
+        for ((bpsec_source, _, _), (context, targets)) in groups {
             // Reserve a block number for the BIB block
             let b = editor
                 .alloc_block(block::Type::BlockIntegrity)?
@@ -223,9 +265,7 @@ impl<'a> Signer<'a> {
 
             let operation_set = bib::OperationSet {
                 source: bpsec_source.clone(),
-                operations: sign_targets(
-                    &context,
-                    key,
+                operations: context.sign_targets(
                     &bpsec_source,
                     &targets,
                     security_block,
@@ -247,43 +287,4 @@ impl<'a> Signer<'a> {
 
         Ok(editor)
     }
-}
-
-// Signs every target of one BIB, all under one keying.
-#[allow(unused_variables)]
-fn sign_targets<'b>(
-    context: &Context,
-    key: &key::Key,
-    source: &'b Eid,
-    targets: &[u64],
-    security_block: u64,
-    blocks: &'b dyn Reader<'b>,
-) -> Result<HashMap<u64, bib::Operation>, bpsec::Error> {
-    #[cfg(feature = "rfc9173")]
-    if let Context::HMAC_SHA2(scope_flags) = context {
-        let keying = rfc9173::bib_hmac_sha2::Keying::new(key)?;
-        return targets
-            .iter()
-            .map(|&target| {
-                let operation = rfc9173::bib_hmac_sha2::Operation::sign(
-                    &keying,
-                    scope_flags.clone(),
-                    bib::OperationArgs {
-                        source,
-                        target,
-                        security_block,
-                        blocks,
-                    },
-                )?;
-                Ok((target, bib::Operation::HMAC_SHA2(operation)))
-            })
-            .collect();
-    }
-
-    // Reachable when no security context feature is enabled (e.g.
-    // `--no-default-features` with no `rfc9173`), or when a caller
-    // constructs `Context::__Reserved`. Returns a typed error rather
-    // than panicking, so an unsupported context is a signature-level
-    // failure.
-    Err(bpsec::Error::UnsupportedOperation)
 }

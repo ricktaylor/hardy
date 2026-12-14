@@ -372,7 +372,7 @@ mod tests {
             self,
             encryptor::{Context, Encryptor},
             key::{self, Algorithm, EncAlgorithm, Key, Operation},
-            rfc9173::ScopeFlags,
+            rfc9173::BcbAesGcm,
         },
         builder::Builder,
         creation_timestamp::CreationTimestamp,
@@ -429,9 +429,8 @@ mod tests {
         encryptor
             .encrypt_block(
                 age_block,
-                Context::AES_GCM(ScopeFlags::default()),
+                Context::AES_GCM(BcbAesGcm::wrapped(&key)),
                 "ipn:2.1".parse().unwrap(),
-                &key,
             )
             .unwrap();
         let encrypted = encryptor.rebuild().unwrap();

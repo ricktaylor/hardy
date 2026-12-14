@@ -1426,6 +1426,7 @@ async fn a_held_peek_reaches_the_deferred_payload_bib() {
         bpsec::{
             // Aliased: the block `Type` is this file's.
             key::{Algorithm, Key, KeySet, KeySource, Operation, Type as KeyType},
+            rfc9173::BibHmacSha2,
             signer::{Context, Signer},
         },
     };
@@ -1460,9 +1461,8 @@ async fn a_held_peek_reaches_the_deferred_payload_bib() {
     signer
         .sign_block(
             1,
-            Context::HMAC_SHA2(Default::default()),
+            Context::HMAC_SHA2(BibHmacSha2::direct(&key)),
             SOURCE.parse().unwrap(),
-            &key,
         )
         .expect("sign the payload");
     let signed = Bytes::from(signer.rebuild().expect("rebuild the signed bundle"));
@@ -1497,6 +1497,7 @@ async fn an_encrypted_payload_has_no_peek() {
         encryptor::{Context, Encryptor},
         // Aliased: the block `Type` is this file's.
         key::{EncAlgorithm, Key, Operation, Type as KeyType},
+        rfc9173::BcbAesGcm,
     };
     use rand::{TryRng, rngs::SysRng};
 
@@ -1520,9 +1521,8 @@ async fn an_encrypted_payload_has_no_peek() {
     encryptor
         .encrypt_block(
             1,
-            Context::AES_GCM(Default::default()),
+            Context::AES_GCM(BcbAesGcm::direct(&key)),
             SOURCE.parse().unwrap(),
-            &key,
         )
         .expect("encrypt the payload");
     let encrypted = Bytes::from(encryptor.rebuild().expect("rebuild the encrypted bundle"));

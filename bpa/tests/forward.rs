@@ -34,7 +34,7 @@ use hardy_bpv7::{
         DecryptingReader,
         encryptor::{self, Encryptor},
         key::{Algorithm, EncAlgorithm, Key, KeySet, KeySource, Operation, Type},
-        rfc9173::ScopeFlags,
+        rfc9173::{BcbAesGcm, BibHmacSha2, ScopeFlags},
         signer::{self, Signer},
     },
     builder::Builder,
@@ -994,9 +994,10 @@ fn signed(bundle: &Parsed, targets: &[u64], scope: ScopeFlags, key: &Key) -> Par
         signing
             .sign_block(
                 target,
-                signer::Context::HMAC_SHA2(scope.clone()),
+                signer::Context::HMAC_SHA2(
+                    BibHmacSha2::direct(key).integrity_scope_flags(scope.clone()),
+                ),
                 bundle.bundle.primary.id.source.clone(),
-                key,
             )
             .expect("sign the target");
     }
@@ -1123,9 +1124,8 @@ async fn legacy_peer_drops_a_bundle_whose_bcb_scopes_the_primary() {
     encryptor
         .encrypt_block(
             1,
-            encryptor::Context::AES_GCM(ScopeFlags::default()),
+            encryptor::Context::AES_GCM(BcbAesGcm::direct(&key)),
             built.bundle.primary.id.source.clone(),
-            &key,
         )
         .expect("encrypt the payload");
     let received = hardy_bpv7::parse::parse(Bytes::from(
@@ -1149,12 +1149,11 @@ async fn legacy_peer_takes_a_bundle_whose_bcb_leaves_the_primary_out() {
     encryptor
         .encrypt_block(
             1,
-            encryptor::Context::AES_GCM(ScopeFlags {
+            encryptor::Context::AES_GCM(BcbAesGcm::direct(&key).aad_scope_flags(ScopeFlags {
                 include_primary_block: false,
                 ..ScopeFlags::default()
-            }),
+            })),
             built.bundle.primary.id.source.clone(),
-            &key,
         )
         .expect("encrypt the payload");
     let received = hardy_bpv7::parse::parse(Bytes::from(
@@ -1279,9 +1278,8 @@ fn protected_bundle(
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(sign_key)),
             source.clone(),
-            sign_key,
         )
         .expect("sign the payload");
     let signed = hardy_bpv7::parse::parse(Bytes::from(
@@ -1296,9 +1294,8 @@ fn protected_bundle(
     encryptor
         .encrypt_block(
             1,
-            encryptor::Context::AES_GCM(flags.clone()),
+            encryptor::Context::AES_GCM(BcbAesGcm::direct(enc_key).aad_scope_flags(flags.clone())),
             source.clone(),
-            enc_key,
         )
         .expect("encrypt the payload (and so its covering BIB)");
     for &(block_type, security_source, key) in encrypted {
@@ -1312,9 +1309,8 @@ fn protected_bundle(
         encryptor
             .encrypt_block(
                 number,
-                encryptor::Context::AES_GCM(flags.clone()),
+                encryptor::Context::AES_GCM(BcbAesGcm::direct(key).aad_scope_flags(flags.clone())),
                 security_source.clone(),
-                key,
             )
             .expect("encrypt the per-hop block");
     }
@@ -1727,9 +1723,10 @@ async fn key_holding_relay_forwards_a_hop_count_sharing_an_encrypted_bib_unchang
             signing
                 .sign_block(
                     target,
-                    signer::Context::HMAC_SHA2(flags.clone()),
+                    signer::Context::HMAC_SHA2(
+                        BibHmacSha2::direct(&sign_key).integrity_scope_flags(flags.clone()),
+                    ),
                     source.clone(),
-                    &sign_key,
                 )
                 .expect("sign the target");
         }
@@ -1742,9 +1739,10 @@ async fn key_holding_relay_forwards_a_hop_count_sharing_an_encrypted_bib_unchang
             encrypting
                 .encrypt_block(
                     target,
-                    encryptor::Context::AES_GCM(flags.clone()),
+                    encryptor::Context::AES_GCM(
+                        BcbAesGcm::direct(&enc_key).aad_scope_flags(flags.clone()),
+                    ),
                     source.clone(),
-                    &enc_key,
                 )
                 .expect("encrypt the target");
         }
@@ -1824,9 +1822,8 @@ fn per_hop_under_encrypted_bib(
     signer
         .sign_block(
             target,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(sign_key)),
             source.clone(),
-            sign_key,
         )
         .expect("sign the per-hop block");
     let bundle = parse(Bytes::from(
@@ -1841,14 +1838,17 @@ fn per_hop_under_encrypted_bib(
     encrypting
         .encrypt_block(
             target,
-            encryptor::Context::AES_GCM(flags.clone()),
+            encryptor::Context::AES_GCM(BcbAesGcm::direct(enc_key).aad_scope_flags(flags.clone())),
             source.clone(),
-            enc_key,
         )
         .expect("encrypt the per-hop block, and so its BIB");
     if encrypt_payload {
         encrypting
-            .encrypt_block(1, encryptor::Context::AES_GCM(flags), source, enc_key)
+            .encrypt_block(
+                1,
+                encryptor::Context::AES_GCM(BcbAesGcm::direct(enc_key).aad_scope_flags(flags)),
+                source,
+            )
             .expect("encrypt the payload");
     }
     parse(Bytes::from(
@@ -2081,9 +2081,10 @@ fn previous_node_signed_with_the_payload(sign_key: &Key, enc_key: &Key) -> Parse
         signing
             .sign_block(
                 target,
-                signer::Context::HMAC_SHA2(flags.clone()),
+                signer::Context::HMAC_SHA2(
+                    BibHmacSha2::direct(sign_key).integrity_scope_flags(flags.clone()),
+                ),
                 source.clone(),
-                sign_key,
             )
             .expect("sign the target");
     }
@@ -2095,9 +2096,8 @@ fn previous_node_signed_with_the_payload(sign_key: &Key, enc_key: &Key) -> Parse
     encryptor
         .encrypt_block(
             previous,
-            encryptor::Context::AES_GCM(flags),
+            encryptor::Context::AES_GCM(BcbAesGcm::direct(enc_key).aad_scope_flags(flags)),
             source,
-            enc_key,
         )
         .expect("encrypt the Previous Node, and so its BIB");
     parse(Bytes::from(
@@ -2185,9 +2185,10 @@ fn with_failed_hop_count_sharing_an_encrypted_bib(sign_key: &Key, enc_key: &Key)
         signing
             .sign_block(
                 target,
-                signer::Context::HMAC_SHA2(flags.clone()),
+                signer::Context::HMAC_SHA2(
+                    BibHmacSha2::direct(sign_key).integrity_scope_flags(flags.clone()),
+                ),
                 source.clone(),
-                sign_key,
             )
             .expect("sign the target");
     }
@@ -2206,9 +2207,10 @@ fn with_failed_hop_count_sharing_an_encrypted_bib(sign_key: &Key, enc_key: &Key)
         encrypting
             .encrypt_block(
                 target,
-                encryptor::Context::AES_GCM(flags.clone()),
+                encryptor::Context::AES_GCM(
+                    BcbAesGcm::direct(enc_key).aad_scope_flags(flags.clone()),
+                ),
                 source.clone(),
-                enc_key,
             )
             .expect("encrypt the target");
     }
@@ -2272,9 +2274,8 @@ fn with_signed_hop_count(sign_key: &Key) -> Parsed {
     signer
         .sign_block(
             hop_count,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(sign_key)),
             source,
-            sign_key,
         )
         .expect("sign the Hop Count");
     parse(Bytes::from(
@@ -2345,7 +2346,11 @@ fn with_encrypted_bundle_age(enc_key: &Key, timestamp: CreationTimestamp) -> Par
     };
     let mut encryptor = Encryptor::new(&built.bundle, &built.data);
     encryptor
-        .encrypt_block(age, encryptor::Context::AES_GCM(flags), source, enc_key)
+        .encrypt_block(
+            age,
+            encryptor::Context::AES_GCM(BcbAesGcm::direct(enc_key).aad_scope_flags(flags)),
+            source,
+        )
         .expect("encrypt the Bundle Age block");
     parse(Bytes::from(
         encryptor.rebuild().expect("rebuild the encrypted bundle"),

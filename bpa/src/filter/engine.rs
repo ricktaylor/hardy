@@ -413,6 +413,7 @@ mod tests {
         bpsec::{
             encryptor::{Context, Encryptor},
             key::{EncAlgorithm, Key, Operation, Type},
+            rfc9173::BcbAesGcm,
         },
         hop_info::HopInfo,
     };
@@ -1111,9 +1112,8 @@ mod tests {
         encryptor
             .encrypt_block(
                 hop_count,
-                Context::AES_GCM(Default::default()),
+                Context::AES_GCM(BcbAesGcm::direct(&key)),
                 "ipn:1.1".parse().unwrap(),
-                &key,
             )
             .unwrap();
         let data = encryptor.rebuild().unwrap();

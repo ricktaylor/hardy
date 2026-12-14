@@ -15,7 +15,7 @@ use hardy_bpv7::{
         edit::BPSecEditor,
         encryptor::{self, Encryptor},
         key::{self, Key, KeySet, KeySource},
-        rfc9173::ScopeFlags,
+        rfc9173::{AesVariant, BcbAesGcm, BibHmacSha2, ScopeFlags, ShaVariant},
         signer::{self, Signer},
     },
     builder::{self, Builder},
@@ -427,9 +427,8 @@ fn test_wrapped_key_sign_and_verify() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::wrapped(&kek)),
             "ipn:2.1".parse().unwrap(),
-            &kek,
         )
         .expect("Failed to sign with key wrapping");
     let signed_bytes = signer.rebuild().expect("Failed to rebuild");
@@ -475,9 +474,8 @@ fn test_wrapped_key_wrong_kek() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::wrapped(&sign_kek)),
             "ipn:2.1".parse().unwrap(),
-            &sign_kek,
         )
         .expect("Failed to sign");
     let signed_bytes = signer.rebuild().expect("Failed to rebuild");
@@ -507,10 +505,10 @@ fn test_wrapped_key_wrong_kek() {
     );
 }
 
-// Signs a bundle's payload under `signing_key`, then asks `require_key` and
+// Signs a bundle's payload under `context`, then asks `require_key` and
 // `verify` whether `keys` serves the BIB.
 fn bib_key_verdicts(
-    signing_key: &Key,
+    context: BibHmacSha2<'_>,
     keys: &dyn KeySource,
 ) -> (Result<(), bpsec::Error>, Result<(), bpsec::Error>) {
     let (_, bundle_bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
@@ -522,9 +520,8 @@ fn bib_key_verdicts(
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(context),
             "ipn:2.1".parse().unwrap(),
-            signing_key,
         )
         .expect("the payload signs");
     let signed = signer.rebuild().expect("the signed bundle rebuilds");
@@ -549,10 +546,10 @@ fn bib_key_verdicts(
     )
 }
 
-// Encrypts a bundle's payload under `encrypting_key`, then asks
-// `require_key` and `decrypt` whether `keys` serves the BCB.
+// Encrypts a bundle's payload under `context`, then asks `require_key` and
+// `decrypt` whether `keys` serves the BCB.
 fn bcb_key_verdicts(
-    encrypting_key: &Key,
+    context: BcbAesGcm<'_>,
     keys: &dyn KeySource,
 ) -> (Result<(), bpsec::Error>, Result<(), bpsec::Error>) {
     let (_, bundle_bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
@@ -568,9 +565,8 @@ fn bcb_key_verdicts(
     encryptor
         .encrypt_block(
             1,
-            encryptor::Context::AES_GCM(flags),
+            encryptor::Context::AES_GCM(context.aad_scope_flags(flags)),
             "ipn:2.1".parse().unwrap(),
-            encrypting_key,
         )
         .expect("the payload encrypts");
     let encrypted = encryptor.rebuild().expect("the encrypted bundle rebuilds");
@@ -620,7 +616,7 @@ fn a_bib_key_that_does_not_fit_the_operation_is_no_key() {
     let rows = [
         (
             "an HS512 key against an HMAC 256/256 operation",
-            &hs256,
+            BibHmacSha2::direct(&hs256),
             json!({
                 "kty": "oct",
                 "alg": "HS512",
@@ -630,12 +626,12 @@ fn a_bib_key_that_does_not_fit_the_operation_is_no_key() {
         ),
         (
             "an elliptic-curve key",
-            &hs256,
+            BibHmacSha2::direct(&hs256),
             json!({ "kty": "EC", "alg": "HS256", "key_ops": ["verify"] }),
         ),
         (
             "a 24-byte key-encryption key for A128KW",
-            &kek,
+            BibHmacSha2::wrapped(&kek),
             json!({
                 "kty": "oct",
                 "alg": "HS256+A128KW",
@@ -645,7 +641,7 @@ fn a_bib_key_that_does_not_fit_the_operation_is_no_key() {
         ),
         (
             "a key with no key wrap against a wrapped key",
-            &kek,
+            BibHmacSha2::wrapped(&kek),
             json!({
                 "kty": "oct",
                 "alg": "HS256",
@@ -655,7 +651,7 @@ fn a_bib_key_that_does_not_fit_the_operation_is_no_key() {
         ),
         (
             "an HS256+A128KW key against a direct operation",
-            &hs256,
+            BibHmacSha2::direct(&hs256),
             json!({
                 "kty": "oct",
                 "alg": "HS256+A128KW",
@@ -665,7 +661,7 @@ fn a_bib_key_that_does_not_fit_the_operation_is_no_key() {
         ),
         (
             "a bare A128KW key against a direct HMAC 384/384 operation",
-            &hs384,
+            BibHmacSha2::direct(&hs384),
             json!({
                 "kty": "oct",
                 "alg": "A128KW",
@@ -676,9 +672,9 @@ fn a_bib_key_that_does_not_fit_the_operation_is_no_key() {
     ];
     let failures: Vec<String> = rows
         .into_iter()
-        .filter_map(|(case, signing_key, held_key)| {
+        .filter_map(|(case, context, held_key)| {
             let keys = KeySet::new(vec![from_value(held_key).unwrap()]);
-            let verdicts = bib_key_verdicts(signing_key, &keys);
+            let verdicts = bib_key_verdicts(context, &keys);
             (!matches!(
                 verdicts,
                 (Err(bpsec::Error::NoKey), Err(bpsec::Error::NoKey))
@@ -708,7 +704,10 @@ fn a_bib_key_that_fits_the_operation_verifies() {
         "k": k
     }))
     .unwrap();
-    let verdicts = bib_key_verdicts(&signing_key, &KeySet::new(vec![held_key]));
+    let verdicts = bib_key_verdicts(
+        BibHmacSha2::wrapped(&signing_key),
+        &KeySet::new(vec![held_key]),
+    );
     assert!(matches!(verdicts, (Ok(()), Ok(()))), "{verdicts:?}");
 }
 
@@ -722,7 +721,7 @@ fn a_bcb_key_that_does_not_fit_the_operation_is_no_key() {
     let rows = [
         (
             "an A256GCM key against an A128GCM operation",
-            &wrapping,
+            BcbAesGcm::wrapped(&wrapping),
             json!({
                 "kty": "oct",
                 "alg": "A128KW",
@@ -733,7 +732,7 @@ fn a_bcb_key_that_does_not_fit_the_operation_is_no_key() {
         ),
         (
             "an elliptic-curve key",
-            &wrapping,
+            BcbAesGcm::wrapped(&wrapping),
             json!({
                 "kty": "EC",
                 "alg": "A128KW",
@@ -743,7 +742,7 @@ fn a_bcb_key_that_does_not_fit_the_operation_is_no_key() {
         ),
         (
             "a 24-byte key-encryption key for A128KW",
-            &wrapping,
+            BcbAesGcm::wrapped(&wrapping),
             json!({
                 "kty": "oct",
                 "alg": "A128KW",
@@ -754,7 +753,7 @@ fn a_bcb_key_that_does_not_fit_the_operation_is_no_key() {
         ),
         (
             "a direct key against a wrapped key",
-            &wrapping,
+            BcbAesGcm::wrapped(&wrapping),
             json!({
                 "kty": "oct",
                 "alg": "dir",
@@ -765,7 +764,7 @@ fn a_bcb_key_that_does_not_fit_the_operation_is_no_key() {
         ),
         (
             "a 16-byte direct key for A256GCM",
-            &direct,
+            BcbAesGcm::direct(&direct),
             json!({
                 "kty": "oct",
                 "alg": "dir",
@@ -776,7 +775,7 @@ fn a_bcb_key_that_does_not_fit_the_operation_is_no_key() {
         ),
         (
             "a key-encryption key against a direct operation",
-            &direct,
+            BcbAesGcm::direct(&direct),
             json!({
                 "kty": "oct",
                 "alg": "A256KW",
@@ -788,9 +787,9 @@ fn a_bcb_key_that_does_not_fit_the_operation_is_no_key() {
     ];
     let failures: Vec<String> = rows
         .into_iter()
-        .filter_map(|(case, encrypting_key, held_key)| {
+        .filter_map(|(case, context, held_key)| {
             let keys = KeySet::new(vec![from_value(held_key).unwrap()]);
-            let verdicts = bcb_key_verdicts(encrypting_key, &keys);
+            let verdicts = bcb_key_verdicts(context, &keys);
             (!matches!(
                 verdicts,
                 (Err(bpsec::Error::NoKey), Err(bpsec::Error::NoKey))
@@ -821,7 +820,10 @@ fn a_bcb_key_that_fits_the_operation_decrypts() {
         "k": k
     }))
     .unwrap();
-    let verdicts = bcb_key_verdicts(&encrypting_key, &KeySet::new(vec![held_key]));
+    let verdicts = bcb_key_verdicts(
+        BcbAesGcm::direct(&encrypting_key),
+        &KeySet::new(vec![held_key]),
+    );
     assert!(matches!(verdicts, (Ok(()), Ok(()))), "{verdicts:?}");
 }
 
@@ -859,7 +861,7 @@ fn a_bib_key_not_permitted_to_unwrap_is_no_key() {
         "k": k
     }))
     .unwrap();
-    let verdicts = bib_key_verdicts(&signing_key, &OneKey(held_key));
+    let verdicts = bib_key_verdicts(BibHmacSha2::wrapped(&signing_key), &OneKey(held_key));
     assert!(
         matches!(
             verdicts,
@@ -890,7 +892,7 @@ fn a_bcb_key_not_permitted_to_unwrap_is_no_key() {
         "k": k
     }))
     .unwrap();
-    let verdicts = bcb_key_verdicts(&encrypting_key, &OneKey(held_key));
+    let verdicts = bcb_key_verdicts(BcbAesGcm::wrapped(&encrypting_key), &OneKey(held_key));
     assert!(
         matches!(
             verdicts,
@@ -914,7 +916,7 @@ fn a_direct_bib_key_is_the_first_held_key_that_fits() {
     }))
     .unwrap();
     let keys = KeySet::new(vec![other_variant, signing_key.clone(), hs256_key()]);
-    let verdicts = bib_key_verdicts(&signing_key, &keys);
+    let verdicts = bib_key_verdicts(BibHmacSha2::direct(&signing_key), &keys);
     assert!(matches!(verdicts, (Ok(()), Ok(()))), "{verdicts:?}");
 }
 
@@ -975,8 +977,8 @@ fn a_wrapped_key_unwraps_under_the_first_held_key_that_unwraps_it() {
         .unwrap(),
     ]);
     let verdicts = (
-        bib_key_verdicts(&signing_kek, &bib_keys),
-        bcb_key_verdicts(&encrypting_kek, &bcb_keys),
+        bib_key_verdicts(BibHmacSha2::wrapped(&signing_kek), &bib_keys),
+        bcb_key_verdicts(BcbAesGcm::wrapped(&encrypting_kek), &bcb_keys),
     );
     assert!(
         matches!(verdicts, ((Ok(()), Ok(())), (Ok(()), Ok(())))),
@@ -1044,12 +1046,365 @@ fn a_bcb_key_is_the_first_held_key_that_fits() {
         .unwrap(),
     ]);
     let verdicts = (
-        bcb_key_verdicts(&direct_key, &direct_keys),
-        bcb_key_verdicts(&encrypting_kek, &wrapped_keys),
+        bcb_key_verdicts(BcbAesGcm::direct(&direct_key), &direct_keys),
+        bcb_key_verdicts(BcbAesGcm::wrapped(&encrypting_kek), &wrapped_keys),
     );
     assert!(
         matches!(verdicts, ((Ok(()), Ok(())), (Ok(()), Ok(())))),
         "{verdicts:?}"
+    );
+}
+
+// An octet-sequence key `len` bytes long, without an `alg` or an `enc`
+// where `None`.
+fn octet_key(alg: Option<&str>, enc: Option<&str>, key_ops: &[&str], len: usize) -> Key {
+    let mut jwk = json!({ "kty": "oct", "key_ops": key_ops, "k": rand_k(len) });
+    if let Some(alg) = alg {
+        jwk["alg"] = json!(alg);
+    }
+    if let Some(enc) = enc {
+        jwk["enc"] = json!(enc);
+    }
+    from_value(jwk).unwrap()
+}
+
+// Signs a bundle's payload under `context`: what `sign_block` refuses, or
+// the SHA variant and the length of the wrapped key the BIB carries.
+fn bib_parameters(context: BibHmacSha2<'_>) -> Result<(ShaVariant, Option<usize>), signer::Error> {
+    let (_, bundle_bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+        .with_payload(b"keying".as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+    let raw = raw_of(&bundle_bytes);
+    let mut signer = Signer::new(&raw, &bundle_bytes);
+    signer.sign_block(
+        1,
+        signer::Context::HMAC_SHA2(context),
+        "ipn:2.1".parse().unwrap(),
+    )?;
+    let signed = signer.rebuild().expect("the signed bundle rebuilds");
+    let parsed = parse(Bytes::copy_from_slice(&signed)).expect("parse");
+    let opset = parsed.bibs.values().next().expect("one BIB");
+    let bib::Operation::HMAC_SHA2(operation) = &opset.operations()[&1] else {
+        panic!("a BIB-HMAC-SHA2 operation");
+    };
+    Ok((
+        operation.parameters.sha_variant,
+        operation
+            .parameters
+            .wrapped_key
+            .as_ref()
+            .map(|key| key.len()),
+    ))
+}
+
+// Encrypts a bundle's payload under `context`: what `encrypt_block`
+// refuses, or the AES variant and the length of the wrapped key the BCB
+// carries.
+fn bcb_parameters(context: BcbAesGcm<'_>) -> Result<(AesVariant, Option<usize>), encryptor::Error> {
+    let (_, bundle_bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+        .with_payload(b"keying".as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+    let raw = raw_of(&bundle_bytes);
+    let mut encryptor = Encryptor::new(&raw, &bundle_bytes);
+    encryptor.encrypt_block(
+        1,
+        encryptor::Context::AES_GCM(context),
+        "ipn:2.1".parse().unwrap(),
+    )?;
+    let encrypted = encryptor.rebuild().expect("the encrypted bundle rebuilds");
+    let parsed = parse(Bytes::copy_from_slice(&encrypted)).expect("parse");
+    let opset = parsed.bcbs.values().next().expect("one BCB");
+    let bcb::Operation::AES_GCM(operation) = &opset.operations()[&1] else {
+        panic!("a BCB-AES-GCM operation");
+    };
+    Ok((
+        operation.parameters.aes_variant,
+        operation
+            .parameters
+            .wrapped_key
+            .as_ref()
+            .map(|key| key.len()),
+    ))
+}
+
+// A BIB's SHA variant is the one its context sets, else the one the key's
+// `alg` names, else HMAC 384/384 (RFC 9173 §3.3.1). Under key wrap the BIB
+// carries an HMAC key of the variant's length (§3.5), wrapped by a
+// key-encryption key that need not permit signing, and an `alg`-less
+// key-encryption key wraps with the key wrap its length takes.
+#[test]
+fn a_bib_carries_the_sha_variant_its_context_and_key_name() {
+    let alg_less_key = octet_key(None, None, &["sign"], 32);
+    let hs256 = octet_key(Some("HS256"), None, &["sign"], 32);
+    let hs512_kek = octet_key(Some("HS512+A128KW"), None, &["wrapKey"], 16);
+    let bare_kek = octet_key(Some("A128KW"), None, &["wrapKey"], 16);
+    let alg_less_kek = octet_key(None, None, &["wrapKey"], 24);
+    let rows = [
+        (
+            "an alg-less key",
+            BibHmacSha2::direct(&alg_less_key),
+            (ShaVariant::HMAC_384_384, None),
+        ),
+        (
+            "a variant the context sets",
+            BibHmacSha2::direct(&alg_less_key).sha_variant(ShaVariant::HMAC_512_512),
+            (ShaVariant::HMAC_512_512, None),
+        ),
+        (
+            "an HS256 key",
+            BibHmacSha2::direct(&hs256),
+            (ShaVariant::HMAC_256_256, None),
+        ),
+        (
+            "an HS512+A128KW key-encryption key",
+            BibHmacSha2::wrapped(&hs512_kek),
+            (ShaVariant::HMAC_512_512, Some(72)),
+        ),
+        (
+            "a bare A128KW key-encryption key",
+            BibHmacSha2::wrapped(&bare_kek),
+            (ShaVariant::HMAC_384_384, Some(56)),
+        ),
+        (
+            "an alg-less 24-byte key-encryption key",
+            BibHmacSha2::wrapped(&alg_less_kek).sha_variant(ShaVariant::HMAC_256_256),
+            (ShaVariant::HMAC_256_256, Some(40)),
+        ),
+    ];
+    let failures: Vec<String> = rows
+        .into_iter()
+        .filter_map(|(case, context, expected)| {
+            let parameters = bib_parameters(context);
+            (!matches!(&parameters, Ok(found) if *found == expected))
+                .then(|| format!("{case}: {parameters:?}"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// `sign_block` refuses, before it queues the target, a key that does not
+// fit its keying: a direct key lists `sign` and names an HMAC or nothing, a
+// key-encryption key lists `wrapKey` and is the length its key wrap takes,
+// and a variant the context sets agrees with the one the key's `alg` names.
+#[test]
+fn sign_block_refuses_a_key_that_does_not_fit_its_keying() {
+    let verify_only_key = octet_key(Some("HS256"), None, &["verify"], 32);
+    let hs256 = octet_key(Some("HS256"), None, &["sign", "wrapKey"], 32);
+    let kek = octet_key(Some("HS256+A128KW"), None, &["sign", "wrapKey"], 16);
+    let bare_kek = octet_key(Some("A128KW"), None, &["sign", "wrapKey"], 16);
+    let sign_only_kek = octet_key(Some("HS256+A128KW"), None, &["sign"], 16);
+    let long_kek = octet_key(Some("HS256+A128KW"), None, &["wrapKey"], 24);
+    let alg_less_key = octet_key(None, None, &["sign", "wrapKey"], 20);
+    let rows = [
+        (
+            "a direct key without sign",
+            BibHmacSha2::direct(&verify_only_key),
+            key::Operation::Sign,
+        ),
+        (
+            "an HS256+A128KW key as a direct key",
+            BibHmacSha2::direct(&kek),
+            key::Operation::Sign,
+        ),
+        (
+            "a bare A128KW key as a direct key",
+            BibHmacSha2::direct(&bare_kek),
+            key::Operation::Sign,
+        ),
+        (
+            "a variant other than the direct key's",
+            BibHmacSha2::direct(&hs256).sha_variant(ShaVariant::HMAC_512_512),
+            key::Operation::Sign,
+        ),
+        (
+            "an HS256 key as a key-encryption key",
+            BibHmacSha2::wrapped(&hs256),
+            key::Operation::WrapKey,
+        ),
+        (
+            "a key-encryption key without wrapKey",
+            BibHmacSha2::wrapped(&sign_only_kek),
+            key::Operation::WrapKey,
+        ),
+        (
+            "a 24-byte key-encryption key for A128KW",
+            BibHmacSha2::wrapped(&long_kek),
+            key::Operation::WrapKey,
+        ),
+        (
+            "an alg-less key no key wrap takes",
+            BibHmacSha2::wrapped(&alg_less_key),
+            key::Operation::WrapKey,
+        ),
+        (
+            "a variant other than the key-encryption key's",
+            BibHmacSha2::wrapped(&kek).sha_variant(ShaVariant::HMAC_384_384),
+            key::Operation::WrapKey,
+        ),
+    ];
+    let failures: Vec<String> = rows
+        .into_iter()
+        .filter_map(|(case, context, operation)| {
+            let refusal = bib_parameters(context);
+            (!matches!(
+                &refusal,
+                Err(signer::Error::Editor(editor::Error::Bpsec(bpsec::Error::InvalidKey(refused, _))))
+                    if *refused == operation
+            ))
+            .then(|| format!("{case}: {refusal:?}"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+    let refusal =
+        bib_parameters(BibHmacSha2::direct(&hs256).sha_variant(ShaVariant::Unrecognised(99)));
+    assert!(
+        matches!(
+            refusal,
+            Err(signer::Error::Editor(editor::Error::Bpsec(
+                bpsec::Error::UnsupportedOperation
+            )))
+        ),
+        "{refusal:?}"
+    );
+}
+
+// A BCB's AES variant is the one its context sets, else the one the key's
+// `enc` names, else A256GCM (RFC 9173 §4.3.2). Under key wrap the BCB
+// carries a content-encryption key of the variant's length, wrapped by a
+// key-encryption key that need not permit encryption, and an `alg`-less
+// key-encryption key wraps with the key wrap its length takes.
+#[test]
+fn a_bcb_carries_the_aes_variant_its_context_and_key_name() {
+    let a128gcm_key = octet_key(None, Some("A128GCM"), &["encrypt"], 16);
+    let alg_less_key = octet_key(None, None, &["encrypt"], 32);
+    let short_key = octet_key(Some("dir"), None, &["encrypt"], 16);
+    let kek = octet_key(Some("A128KW"), None, &["wrapKey"], 16);
+    let alg_less_kek = octet_key(None, None, &["wrapKey"], 24);
+    let rows = [
+        (
+            "an A128GCM key",
+            BcbAesGcm::direct(&a128gcm_key),
+            (AesVariant::A128GCM, None),
+        ),
+        (
+            "an alg-less key",
+            BcbAesGcm::direct(&alg_less_key),
+            (AesVariant::A256GCM, None),
+        ),
+        (
+            "a variant the context sets",
+            BcbAesGcm::direct(&short_key).aes_variant(AesVariant::A128GCM),
+            (AesVariant::A128GCM, None),
+        ),
+        (
+            "an A128KW key-encryption key",
+            BcbAesGcm::wrapped(&kek),
+            (AesVariant::A256GCM, Some(40)),
+        ),
+        (
+            "an alg-less 24-byte key-encryption key",
+            BcbAesGcm::wrapped(&alg_less_kek).aes_variant(AesVariant::A128GCM),
+            (AesVariant::A128GCM, Some(24)),
+        ),
+    ];
+    let failures: Vec<String> = rows
+        .into_iter()
+        .filter_map(|(case, context, expected)| {
+            let parameters = bcb_parameters(context);
+            (!matches!(&parameters, Ok(found) if *found == expected))
+                .then(|| format!("{case}: {parameters:?}"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// `encrypt_block` refuses, before it queues the target, a key that does not
+// fit its keying: a direct key lists `encrypt`, has no `alg` or `dir` and
+// is the AES variant's length, a key-encryption key lists `wrapKey` and is
+// the length its key wrap takes, and a variant the context sets agrees with
+// the one the key's `enc` names.
+#[test]
+fn encrypt_block_refuses_a_key_that_does_not_fit_its_keying() {
+    let decrypt_only_key = octet_key(Some("dir"), None, &["decrypt"], 32);
+    let kek = octet_key(Some("A128KW"), Some("A128GCM"), &["encrypt", "wrapKey"], 16);
+    let short_key = octet_key(None, None, &["encrypt"], 16);
+    let a128gcm_key = octet_key(None, Some("A128GCM"), &["encrypt"], 16);
+    let dir_key = octet_key(Some("dir"), None, &["encrypt", "wrapKey"], 32);
+    let encrypt_only_kek = octet_key(Some("A128KW"), None, &["encrypt"], 16);
+    let long_kek = octet_key(Some("A128KW"), None, &["wrapKey"], 24);
+    let alg_less_key = octet_key(None, None, &["encrypt", "wrapKey"], 20);
+    let rows = [
+        (
+            "a direct key without encrypt",
+            BcbAesGcm::direct(&decrypt_only_key),
+            key::Operation::Encrypt,
+        ),
+        (
+            "an A128KW key as a direct key",
+            BcbAesGcm::direct(&kek),
+            key::Operation::Encrypt,
+        ),
+        (
+            "a 16-byte direct key for A256GCM",
+            BcbAesGcm::direct(&short_key),
+            key::Operation::Encrypt,
+        ),
+        (
+            "a variant other than the direct key's",
+            BcbAesGcm::direct(&a128gcm_key).aes_variant(AesVariant::A256GCM),
+            key::Operation::Encrypt,
+        ),
+        (
+            "a dir key as a key-encryption key",
+            BcbAesGcm::wrapped(&dir_key),
+            key::Operation::WrapKey,
+        ),
+        (
+            "a key-encryption key without wrapKey",
+            BcbAesGcm::wrapped(&encrypt_only_kek),
+            key::Operation::WrapKey,
+        ),
+        (
+            "a 24-byte key-encryption key for A128KW",
+            BcbAesGcm::wrapped(&long_kek),
+            key::Operation::WrapKey,
+        ),
+        (
+            "an alg-less key no key wrap takes",
+            BcbAesGcm::wrapped(&alg_less_key),
+            key::Operation::WrapKey,
+        ),
+        (
+            "a variant other than the key-encryption key's",
+            BcbAesGcm::wrapped(&kek).aes_variant(AesVariant::A256GCM),
+            key::Operation::WrapKey,
+        ),
+    ];
+    let failures: Vec<String> = rows
+        .into_iter()
+        .filter_map(|(case, context, operation)| {
+            let refusal = bcb_parameters(context);
+            (!matches!(
+                &refusal,
+                Err(encryptor::Error::Editor(editor::Error::Bpsec(bpsec::Error::InvalidKey(refused, _))))
+                    if *refused == operation
+            ))
+            .then(|| format!("{case}: {refusal:?}"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+    let refusal =
+        bcb_parameters(BcbAesGcm::direct(&a128gcm_key).aes_variant(AesVariant::Unrecognised(9)));
+    assert!(
+        matches!(
+            refusal,
+            Err(encryptor::Error::Editor(editor::Error::Bpsec(
+                bpsec::Error::UnsupportedOperation
+            )))
+        ),
+        "{refusal:?}"
     );
 }
 
@@ -1094,9 +1449,8 @@ fn test_wrapped_key_is_as_long_as_the_hmac_output() {
         signer
             .sign_block(
                 1,
-                signer::Context::HMAC_SHA2(ScopeFlags::default()),
+                signer::Context::HMAC_SHA2(BibHmacSha2::wrapped(&kek)),
                 "ipn:2.1".parse().unwrap(),
-                &kek,
             )
             .expect("Failed to sign with key wrapping");
         let signed_bytes = signer.rebuild().expect("Failed to rebuild");
@@ -1236,9 +1590,8 @@ fn test_wrapped_key_shorter_than_two_blocks() {
         signer
             .sign_block(
                 1,
-                signer::Context::HMAC_SHA2(ScopeFlags::default()),
+                signer::Context::HMAC_SHA2(BibHmacSha2::direct(&hmac_key)),
                 "ipn:2.1".parse().unwrap(),
-                &hmac_key,
             )
             .expect("Failed to sign");
         let signed_bytes = signer.rebuild().expect("Failed to rebuild");
@@ -1299,9 +1652,8 @@ fn test_sign_then_encrypt() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
             "ipn:2.1".parse().unwrap(),
-            &sign_key,
         )
         .expect("Failed to sign block");
     let signed_bytes = signer.rebuild().expect("Failed to rebuild signed bundle");
@@ -1321,9 +1673,8 @@ fn test_sign_then_encrypt() {
     encryptor
         .encrypt_block(
             1,
-            encryptor::Context::AES_GCM(flags),
+            encryptor::Context::AES_GCM(BcbAesGcm::wrapped(&enc_key).aad_scope_flags(flags)),
             "ipn:2.1".parse().unwrap(),
-            &enc_key,
         )
         .expect("Failed to encrypt block");
     let encrypted_bytes = encryptor
@@ -1409,9 +1760,8 @@ fn test_rfc9173_decrypt_payload_takes_its_encrypted_bib() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
             "ipn:2.1".parse().unwrap(),
-            &sign_key,
         )
         .expect("Failed to sign block");
     let signed_bytes = signer.rebuild().expect("Failed to rebuild signed bundle");
@@ -1431,9 +1781,8 @@ fn test_rfc9173_decrypt_payload_takes_its_encrypted_bib() {
     encryptor
         .encrypt_block(
             1,
-            encryptor::Context::AES_GCM(flags),
+            encryptor::Context::AES_GCM(BcbAesGcm::wrapped(&enc_key).aad_scope_flags(flags)),
             "ipn:2.1".parse().unwrap(),
-            &enc_key,
         )
         .expect("Failed to encrypt block");
     let encrypted_bytes = encryptor
@@ -1526,9 +1875,8 @@ fn test_bib_removal_and_readd() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
             "ipn:2.1".parse().unwrap(),
-            &sign_key,
         )
         .expect("Failed to sign block");
     let signed_bytes = signer.rebuild().expect("Failed to rebuild signed bundle");
@@ -1587,9 +1935,8 @@ fn test_bib_removal_and_readd() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
             "ipn:2.1".parse().unwrap(),
-            &sign_key,
         )
         .expect("Failed to re-sign block");
     let resigned_bytes = signer
@@ -1655,9 +2002,8 @@ fn test_encrypt_then_sign_fails() {
     encryptor
         .encrypt_block(
             1,
-            encryptor::Context::AES_GCM(flags),
+            encryptor::Context::AES_GCM(BcbAesGcm::wrapped(&enc_key).aad_scope_flags(flags)),
             "ipn:2.1".parse().unwrap(),
-            &enc_key,
         )
         .expect("Failed to encrypt block");
     let encrypted_bytes = encryptor
@@ -1671,9 +2017,8 @@ fn test_encrypt_then_sign_fails() {
     let mut signer = Signer::new(&raw, &encrypted_bytes);
     let sign_result = signer.sign_block(
         1,
-        signer::Context::HMAC_SHA2(ScopeFlags::default()),
+        signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
         "ipn:2.1".parse().unwrap(),
-        &sign_key,
     );
 
     // Should fail because block 1 is encrypted
@@ -1717,9 +2062,8 @@ fn test_signature_tamper_detection() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
             "ipn:2.1".parse().unwrap(),
-            &sign_key,
         )
         .expect("Failed to sign block");
     let signed_bytes = signer.rebuild().expect("Failed to rebuild signed bundle");
@@ -1794,9 +2138,8 @@ fn test_bcb_without_bib_removal() {
     encryptor
         .encrypt_block(
             1,
-            encryptor::Context::AES_GCM(flags),
+            encryptor::Context::AES_GCM(BcbAesGcm::wrapped(&enc_key).aad_scope_flags(flags)),
             "ipn:2.1".parse().unwrap(),
-            &enc_key,
         )
         .expect("Failed to encrypt block");
     let encrypted_bytes = encryptor
@@ -1947,9 +2290,8 @@ fn test_encrypt_bib_directly_fails() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
             "ipn:2.1".parse().unwrap(),
-            &sign_key,
         )
         .expect("Failed to sign block");
     let signed_bytes = signer.rebuild().expect("Failed to rebuild signed bundle");
@@ -1983,9 +2325,8 @@ fn test_encrypt_bib_directly_fails() {
     let mut encryptor = Encryptor::new(&raw, &signed_bytes);
     let result = encryptor.encrypt_block(
         bib_block_num,
-        encryptor::Context::AES_GCM(ScopeFlags::default()),
+        encryptor::Context::AES_GCM(BcbAesGcm::wrapped(&enc_key)),
         "ipn:2.1".parse().unwrap(),
-        &enc_key,
     );
 
     // Should fail with InvalidTarget error
@@ -2034,9 +2375,8 @@ fn test_sign_primary_block_with_crc() {
     signer
         .sign_block(
             0, // Sign the primary block
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
             "ipn:2.1".parse().unwrap(),
-            &sign_key,
         )
         .expect("Failed to sign primary block");
 
@@ -2095,9 +2435,10 @@ fn test_sign_primary_block_with_crc_no_scope_flags() {
     signer
         .sign_block(
             0,
-            signer::Context::HMAC_SHA2(ScopeFlags::NONE),
+            signer::Context::HMAC_SHA2(
+                BibHmacSha2::direct(&sign_key).integrity_scope_flags(ScopeFlags::NONE),
+            ),
             "ipn:2.1".parse().unwrap(),
-            &sign_key,
         )
         .expect("Failed to sign primary block with NONE flags");
 
@@ -2152,9 +2493,8 @@ fn test_sign_keeps_the_crc_on_the_target_block() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
             "ipn:2.1".parse().unwrap(),
-            &sign_key,
         )
         .expect("Failed to sign payload block");
 
@@ -2203,9 +2543,8 @@ fn a_signed_target_that_carries_a_crc_verifies() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
             "ipn:2.1".parse().unwrap(),
-            &sign_key,
         )
         .expect("the payload signs");
     let (signed, signed_bytes) = signer.rebuild_bundle().expect("the signed bundle rebuilds");
@@ -2237,9 +2576,8 @@ fn an_encrypted_target_that_carries_a_crc_decrypts() {
     encryptor
         .encrypt_block(
             1,
-            encryptor::Context::AES_GCM(ScopeFlags::default()),
+            encryptor::Context::AES_GCM(BcbAesGcm::wrapped(&enc_key)),
             "ipn:2.1".parse().unwrap(),
-            &enc_key,
         )
         .expect("the payload encrypts");
     let (encrypted, encrypted_bytes) = encryptor
@@ -2376,9 +2714,10 @@ fn signing_canonicalizes_an_alias_scope_bit() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(primary_scope_alias()),
+            signer::Context::HMAC_SHA2(
+                BibHmacSha2::direct(&sign_key).integrity_scope_flags(primary_scope_alias()),
+            ),
             "ipn:2.1".parse().unwrap(),
-            &sign_key,
         )
         .expect("signing accepts the alias scope");
     let signed_bytes = signer.rebuild().expect("the signed bundle rebuilds");
@@ -2429,9 +2768,10 @@ fn encryption_canonicalizes_an_alias_scope_bit() {
     encryptor
         .encrypt_block(
             1,
-            encryptor::Context::AES_GCM(primary_scope_alias()),
+            encryptor::Context::AES_GCM(
+                BcbAesGcm::wrapped(&enc_key).aad_scope_flags(primary_scope_alias()),
+            ),
             "ipn:2.1".parse().unwrap(),
-            &enc_key,
         )
         .expect("encryption accepts the alias scope");
     let encrypted_bytes = encryptor.rebuild().expect("the encrypted bundle rebuilds");
@@ -2487,17 +2827,19 @@ fn aliased_and_canonical_scopes_share_one_bib() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(primary_scope_alias()),
+            signer::Context::HMAC_SHA2(
+                BibHmacSha2::direct(&sign_key).integrity_scope_flags(primary_scope_alias()),
+            ),
             "ipn:2.1".parse().unwrap(),
-            &sign_key,
         )
         .expect("signing accepts the alias scope");
     signer
         .sign_block(
             ext,
-            signer::Context::HMAC_SHA2(primary_scope()),
+            signer::Context::HMAC_SHA2(
+                BibHmacSha2::direct(&sign_key).integrity_scope_flags(primary_scope()),
+            ),
             "ipn:2.1".parse().unwrap(),
-            &sign_key,
         )
         .expect("signing accepts the canonical scope");
     let signed_bytes = signer.rebuild().expect("the signed bundle rebuilds");
@@ -2553,17 +2895,15 @@ fn two_groups_signing_a_crc_primary_verify_in_either_order() {
         signer
             .sign_block(
                 0,
-                signer::Context::HMAC_SHA2(ScopeFlags::default()),
+                signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
                 "ipn:2.1".parse().unwrap(),
-                &sign_key,
             )
             .expect("sign the primary");
         signer
             .sign_block(
                 1,
-                signer::Context::HMAC_SHA2(ScopeFlags::default()),
+                signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
                 "ipn:3.1".parse().unwrap(),
-                &sign_key,
             )
             .expect("sign the payload");
         let signed_bytes = signer.rebuild().expect("rebuild the signed bundle");
@@ -2600,9 +2940,10 @@ fn signing_a_crc_primary_keeps_a_primary_scoped_operation_valid() {
         signer
             .sign_block(
                 1,
-                signer::Context::HMAC_SHA2(scope),
+                signer::Context::HMAC_SHA2(
+                    BibHmacSha2::direct(&sign_key).integrity_scope_flags(scope),
+                ),
                 "ipn:3.1".parse().unwrap(),
-                &sign_key,
             )
             .expect("sign the payload");
         let bytes = signer.rebuild().expect("rebuild the signed bundle");
@@ -2613,9 +2954,8 @@ fn signing_a_crc_primary_keeps_a_primary_scoped_operation_valid() {
         signer
             .sign_block(
                 0,
-                signer::Context::HMAC_SHA2(ScopeFlags::default()),
+                signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
                 "ipn:2.1".parse().unwrap(),
-                &sign_key,
             )
             .map(|()| signer.rebuild().expect("rebuild the signed bundle"))
     };
@@ -2656,16 +2996,14 @@ fn signing_a_target_twice_in_one_session_is_refused() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
             "ipn:2.1".parse().unwrap(),
-            &sign_key,
         )
         .expect("sign the payload");
     let result = signer.sign_block(
         1,
-        signer::Context::HMAC_SHA2(ScopeFlags::default()),
+        signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
         "ipn:3.1".parse().unwrap(),
-        &sign_key,
     );
     assert!(matches!(result, Err(signer::Error::AlreadySigned(1))));
 }
@@ -2703,17 +3041,19 @@ fn a_key_wrapped_multi_target_bib_verifies_every_target() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(shareable_scope()),
+            signer::Context::HMAC_SHA2(
+                BibHmacSha2::wrapped(&kek).integrity_scope_flags(shareable_scope()),
+            ),
             "ipn:2.1".parse().unwrap(),
-            &kek,
         )
         .expect("sign the payload");
     signer
         .sign_block(
             ext,
-            signer::Context::HMAC_SHA2(shareable_scope()),
+            signer::Context::HMAC_SHA2(
+                BibHmacSha2::wrapped(&kek).integrity_scope_flags(shareable_scope()),
+            ),
             "ipn:2.1".parse().unwrap(),
-            &kek,
         )
         .expect("sign the extension block");
     let signed_bytes = signer.rebuild().expect("rebuild the signed bundle");
@@ -2744,12 +3084,18 @@ fn shareable_scope() -> ScopeFlags {
 }
 
 // A bundle whose payload and extension block are signed by one source,
-// with `first` and `second` keys under `scope`: (bytes, extension block
-// number).
-fn sign_payload_and_extension(
-    scope: ScopeFlags,
-    first: &key::Key,
-    second: &key::Key,
+// under `first` and `second`: (bytes, extension block number).
+fn sign_payload_and_extension(first: BibHmacSha2<'_>, second: BibHmacSha2<'_>) -> (Box<[u8]>, u64) {
+    sign_payload_and_extension_from(first, second, "ipn:2.1")
+}
+
+// A bundle whose payload is signed by its source under `first` and whose
+// extension block is signed by `second_source` under `second`: (bytes,
+// extension block number).
+fn sign_payload_and_extension_from(
+    first: BibHmacSha2<'_>,
+    second: BibHmacSha2<'_>,
+    second_source: &str,
 ) -> (Box<[u8]>, u64) {
     let (_, bundle_bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
         .add_extension_block(Type::Unrecognised(200))
@@ -2769,17 +3115,15 @@ fn sign_payload_and_extension(
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(scope.clone()),
+            signer::Context::HMAC_SHA2(first),
             "ipn:2.1".parse().unwrap(),
-            first,
         )
         .expect("sign the payload");
     signer
         .sign_block(
             ext,
-            signer::Context::HMAC_SHA2(scope),
-            "ipn:2.1".parse().unwrap(),
-            second,
+            signer::Context::HMAC_SHA2(second),
+            second_source.parse().unwrap(),
         )
         .expect("sign the extension block");
     let signed_bytes = signer.rebuild().expect("rebuild the signed bundle");
@@ -2792,7 +3136,8 @@ fn sign_payload_and_extension(
 #[test]
 fn a_security_header_scope_signs_each_target_alone() {
     let key = hs256_key();
-    let (signed_bytes, ext) = sign_payload_and_extension(ScopeFlags::default(), &key, &key);
+    let (signed_bytes, ext) =
+        sign_payload_and_extension(BibHmacSha2::direct(&key), BibHmacSha2::direct(&key));
     let keys = key::KeySet::new(vec![key]);
     let (signed_bytes, parsed, bcb_ops, bib_ops) =
         validate_with_keys(&signed_bytes, &keys).expect("the signed bundle validates");
@@ -2816,7 +3161,10 @@ fn a_security_header_scope_signs_each_target_alone() {
 #[test]
 fn targets_under_different_keys_get_separate_bibs() {
     let (first, second) = (hs256_key(), hs256_key());
-    let (signed_bytes, ext) = sign_payload_and_extension(shareable_scope(), &first, &second);
+    let (signed_bytes, ext) = sign_payload_and_extension(
+        BibHmacSha2::direct(&first).integrity_scope_flags(shareable_scope()),
+        BibHmacSha2::direct(&second).integrity_scope_flags(shareable_scope()),
+    );
     let no_keys = key::KeySet::new(Vec::new());
     let (signed_bytes, parsed, bcb_ops, bib_ops) =
         validate_with_keys(&signed_bytes, &no_keys).expect("the signed bundle parses");
@@ -2836,6 +3184,29 @@ fn targets_under_different_keys_get_separate_bibs() {
             "target {target} carries a BIB"
         );
     }
+}
+
+// Targets share a BIB only from one security source, under one keying of
+// one key, one SHA variant and one scope: a BIB carries one security source
+// (RFC 9172 §3.6) and one parameter set (RFC 9173 §3.3).
+#[test]
+fn targets_share_a_bib_only_under_one_keying_and_variant() {
+    let key = octet_key(None, None, &["sign", "wrapKey"], 32);
+    let context = BibHmacSha2::direct(&key).integrity_scope_flags(shareable_scope());
+    let bibs = [
+        sign_payload_and_extension(context.clone(), context.clone()),
+        sign_payload_and_extension_from(context.clone(), context.clone(), "ipn:3.1"),
+        sign_payload_and_extension(
+            context.clone(),
+            context.clone().sha_variant(ShaVariant::HMAC_512_512),
+        ),
+        sign_payload_and_extension(
+            context,
+            BibHmacSha2::wrapped(&key).integrity_scope_flags(shareable_scope()),
+        ),
+    ]
+    .map(|(signed, _)| count_blocks_of_type(&raw_of(&signed), Type::BlockIntegrity));
+    assert_eq!(bibs, [1, 2, 2, 2]);
 }
 
 // Encrypting the Bundle Age block of the RFC 9173 A.3 bundle would encrypt
@@ -2862,9 +3233,8 @@ fn encrypting_under_a_bib_that_covers_the_primary_is_refused() {
     let mut encryptor = Encryptor::new(&raw, &APPENDIX_A_3);
     let result = encryptor.encrypt_block(
         2,
-        encryptor::Context::AES_GCM(ScopeFlags::default()),
+        encryptor::Context::AES_GCM(BcbAesGcm::direct(&enc_key)),
         "ipn:2.1".parse().unwrap(),
-        &enc_key,
     );
     assert!(matches!(
         result,
@@ -2908,9 +3278,8 @@ fn encrypted_payload(sign: bool) -> (Box<[u8]>, KeySet) {
         signer
             .sign_block(
                 1,
-                signer::Context::HMAC_SHA2(ScopeFlags::default()),
+                signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
                 "ipn:2.1".parse().unwrap(),
-                &sign_key,
             )
             .unwrap();
         bytes = signer.rebuild().unwrap();
@@ -2922,12 +3291,11 @@ fn encrypted_payload(sign: bool) -> (Box<[u8]>, KeySet) {
     encryptor
         .encrypt_block(
             1,
-            encryptor::Context::AES_GCM(ScopeFlags {
+            encryptor::Context::AES_GCM(BcbAesGcm::wrapped(&enc_key).aad_scope_flags(ScopeFlags {
                 include_security_header: false,
                 ..ScopeFlags::default()
-            }),
+            })),
             "ipn:2.1".parse().unwrap(),
-            &enc_key,
         )
         .unwrap();
     let bytes = encryptor.rebuild().unwrap();

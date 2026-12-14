@@ -13,7 +13,7 @@ use hardy_bpv7::{
         edit::BPSecEditor,
         encryptor::{self, Encryptor},
         key::{self, EncAlgorithm, Key, KeySet, KeySource, Operation},
-        rfc9173::ScopeFlags,
+        rfc9173::{BcbAesGcm, BibHmacSha2, ScopeFlags},
         signer::{self, Signer},
     },
     bundle,
@@ -126,9 +126,8 @@ fn pics_1_1_duplicate_bcb_on_payload_must_fail() {
     // MUST FAIL: bundle already includes a BCB with target payload
     let Err(err) = encryptor.encrypt_block(
         1,
-        encryptor::Context::AES_GCM(ScopeFlags::default()),
+        encryptor::Context::AES_GCM(BcbAesGcm::direct(&enc_key)),
         "ipn:2.1".parse().unwrap(),
-        &enc_key,
     ) else {
         panic!("Expected AlreadyEncrypted error");
     };
@@ -157,9 +156,8 @@ fn pics_1_2_duplicate_bib_on_payload_must_fail() {
     // MUST FAIL: bundle already includes a BIB with target payload
     let Err(err) = signer.sign_block(
         1,
-        signer::Context::HMAC_SHA2(ScopeFlags::default()),
+        signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
         "ipn:2.1".parse().unwrap(),
-        &sign_key,
     ) else {
         panic!("Expected AlreadySigned error");
     };
@@ -185,13 +183,18 @@ fn sign_payload_and_bundle_age(scope: ScopeFlags, sign_key: &key::Key) -> Box<[u
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(scope.clone()),
+            signer::Context::HMAC_SHA2(
+                BibHmacSha2::direct(sign_key).integrity_scope_flags(scope.clone()),
+            ),
             src.clone(),
-            sign_key,
         )
         .unwrap();
     signer
-        .sign_block(2, signer::Context::HMAC_SHA2(scope), src, sign_key)
+        .sign_block(
+            2,
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(sign_key).integrity_scope_flags(scope)),
+            src,
+        )
         .unwrap();
     signer.rebuild().unwrap()
 }
@@ -268,9 +271,8 @@ fn pics_2_1_source_signs_the_payload_as_the_interop_vector() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&key)),
             "ipn:3.1".parse().unwrap(),
-            &key,
         )
         .unwrap();
     let bytes = signer.rebuild().unwrap();
@@ -330,17 +332,15 @@ fn pics_2_3_source_encrypt_payload_and_bundle_age() {
     encryptor
         .encrypt_block(
             1,
-            encryptor::Context::AES_GCM(ScopeFlags::default()),
+            encryptor::Context::AES_GCM(BcbAesGcm::direct(&enc_key)),
             src.clone(),
-            &enc_key,
         )
         .unwrap();
     encryptor
         .encrypt_block(
             2,
-            encryptor::Context::AES_GCM(ScopeFlags::default()),
+            encryptor::Context::AES_GCM(BcbAesGcm::direct(&enc_key)),
             src,
-            &enc_key,
         )
         .unwrap();
     let bytes = encryptor.rebuild().unwrap();
@@ -411,17 +411,15 @@ fn pics_2_5_source_sign_then_encrypt_both() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
             src.clone(),
-            &sign_key,
         )
         .unwrap();
     signer
         .sign_block(
             2,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
             src.clone(),
-            &sign_key,
         )
         .unwrap();
     let bytes = signer.rebuild().unwrap();
@@ -432,13 +430,16 @@ fn pics_2_5_source_sign_then_encrypt_both() {
     encryptor
         .encrypt_block(
             1,
-            encryptor::Context::AES_GCM(flags.clone()),
+            encryptor::Context::AES_GCM(BcbAesGcm::direct(&enc_key).aad_scope_flags(flags.clone())),
             src.clone(),
-            &enc_key,
         )
         .unwrap();
     encryptor
-        .encrypt_block(2, encryptor::Context::AES_GCM(flags), src, &enc_key)
+        .encrypt_block(
+            2,
+            encryptor::Context::AES_GCM(BcbAesGcm::direct(&enc_key).aad_scope_flags(flags)),
+            src,
+        )
         .unwrap();
     let bytes = encryptor.rebuild().unwrap();
 
@@ -566,9 +567,8 @@ fn pics_2_7_source_interleaved_sign_encrypt() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
             src.clone(),
-            &sign_key,
         )
         .unwrap();
     let step1 = signer.rebuild().unwrap();
@@ -579,9 +579,8 @@ fn pics_2_7_source_interleaved_sign_encrypt() {
     encryptor
         .encrypt_block(
             1,
-            encryptor::Context::AES_GCM(flags.clone()),
+            encryptor::Context::AES_GCM(BcbAesGcm::direct(&enc_key).aad_scope_flags(flags.clone())),
             src.clone(),
-            &enc_key,
         )
         .unwrap();
     let step2 = encryptor.rebuild().unwrap();
@@ -592,9 +591,8 @@ fn pics_2_7_source_interleaved_sign_encrypt() {
     signer
         .sign_block(
             2,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
             src.clone(),
-            &sign_key,
         )
         .unwrap();
     let step3 = signer.rebuild().unwrap();
@@ -603,7 +601,11 @@ fn pics_2_7_source_interleaved_sign_encrypt() {
 
     let mut encryptor = Encryptor::new(&p3.bundle, &step3);
     encryptor
-        .encrypt_block(2, encryptor::Context::AES_GCM(flags), src, &enc_key)
+        .encrypt_block(
+            2,
+            encryptor::Context::AES_GCM(BcbAesGcm::direct(&enc_key).aad_scope_flags(flags)),
+            src,
+        )
         .unwrap();
     let step4 = encryptor.rebuild().unwrap();
 
@@ -680,9 +682,8 @@ fn pics_7_1_bib_cannot_target_bib() {
     // MUST FAIL: a BIB cannot target a BIB
     let Err(err) = signer.sign_block(
         bib_bn,
-        signer::Context::HMAC_SHA2(ScopeFlags::default()),
+        signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
         "ipn:3.1".parse().unwrap(),
-        &sign_key,
     ) else {
         panic!("Expected InvalidTarget error");
     };
@@ -714,9 +715,8 @@ fn pics_7_2_bib_cannot_target_bcb() {
     // MUST FAIL: a BIB cannot target a BCB
     let Err(err) = signer.sign_block(
         bcb_bn,
-        signer::Context::HMAC_SHA2(ScopeFlags::default()),
+        signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
         "ipn:3.1".parse().unwrap(),
-        &sign_key,
     ) else {
         panic!("Expected InvalidTarget error");
     };
@@ -752,9 +752,8 @@ fn pics_14_1_bcb_cannot_target_bcb() {
     // MUST FAIL: a BCB cannot target a BCB
     let Err(err) = encryptor.encrypt_block(
         bcb_bn,
-        encryptor::Context::AES_GCM(ScopeFlags::default()),
+        encryptor::Context::AES_GCM(BcbAesGcm::direct(&enc_key)),
         "ipn:3.1".parse().unwrap(),
-        &enc_key,
     ) else {
         panic!("Expected InvalidTarget error");
     };
@@ -780,9 +779,8 @@ fn pics_15_1_bcb_cannot_target_primary() {
     // MUST FAIL: a BCB cannot target the primary block (block 0)
     let Err(err) = encryptor.encrypt_block(
         0,
-        encryptor::Context::AES_GCM(ScopeFlags::default()),
+        encryptor::Context::AES_GCM(BcbAesGcm::direct(&enc_key)),
         "ipn:3.1".parse().unwrap(),
-        &enc_key,
     ) else {
         panic!("Expected InvalidTarget error");
     };
@@ -813,9 +811,8 @@ fn pics_16_1_bcb_cannot_target_bib_directly() {
     // MUST FAIL: a BCB cannot directly target a BIB
     let Err(err) = encryptor.encrypt_block(
         bib_bn,
-        encryptor::Context::AES_GCM(ScopeFlags::default()),
+        encryptor::Context::AES_GCM(BcbAesGcm::direct(&enc_key)),
         "ipn:3.1".parse().unwrap(),
-        &enc_key,
     ) else {
         panic!("Expected InvalidTarget error");
     };
@@ -862,7 +859,11 @@ fn pics_21_1_bib_split_on_partial_encrypt() {
     };
     let mut encryptor = Encryptor::new(&parsed.bundle, &incoming);
     encryptor
-        .encrypt_block(1, encryptor::Context::AES_GCM(flags), src, &enc_key)
+        .encrypt_block(
+            1,
+            encryptor::Context::AES_GCM(BcbAesGcm::direct(&enc_key).aad_scope_flags(flags)),
+            src,
+        )
         .unwrap();
     let bytes = encryptor.rebuild().unwrap();
 
@@ -890,9 +891,8 @@ fn pics_22_1_cannot_sign_encrypted_block() {
     // MUST FAIL: cannot sign a block that is already encrypted
     let Err(err) = signer.sign_block(
         1,
-        signer::Context::HMAC_SHA2(ScopeFlags::default()),
+        signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
         "ipn:3.1".parse().unwrap(),
-        &sign_key,
     ) else {
         panic!("Expected EncryptedTarget error");
     };
@@ -1059,9 +1059,8 @@ fn pics_37_1_non_payload_decrypt_wrong_key_removes_target() {
     encryptor
         .encrypt_block(
             3,
-            encryptor::Context::AES_GCM(ScopeFlags::default()),
+            encryptor::Context::AES_GCM(BcbAesGcm::direct(&key)),
             "ipn:3.1".parse().unwrap(),
-            &key,
         )
         .unwrap();
     let bytes = encryptor.rebuild().unwrap();
@@ -1273,9 +1272,8 @@ fn pics_56_1_cannot_add_bcb_to_fragment() {
     let mut encryptor = Encryptor::new(&parsed.bundle, &incoming);
     let Err(err) = encryptor.encrypt_block(
         1,
-        encryptor::Context::AES_GCM(ScopeFlags::default()),
+        encryptor::Context::AES_GCM(BcbAesGcm::direct(&enc_key)),
         "ipn:3.1".parse().unwrap(),
-        &enc_key,
     ) else {
         panic!("Expected FragmentedBundle error");
     };
@@ -1297,9 +1295,8 @@ fn pics_56_1b_cannot_add_bib_to_fragment() {
     let mut signer = Signer::new(&parsed.bundle, &incoming);
     let Err(err) = signer.sign_block(
         1,
-        signer::Context::HMAC_SHA2(ScopeFlags::default()),
+        signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
         "ipn:3.1".parse().unwrap(),
-        &sign_key,
     ) else {
         panic!("Expected FragmentedBundle error");
     };

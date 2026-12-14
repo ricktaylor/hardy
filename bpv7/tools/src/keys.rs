@@ -1,4 +1,4 @@
-use hardy_bpv7::bpsec::key::{Key, KeySet};
+use hardy_bpv7::bpsec::key::{Algorithm, Key, KeySet};
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(untagged)]
@@ -124,4 +124,26 @@ impl KeyInput {
             ))
         }
     }
+}
+
+/// Whether `key`'s `alg` names a key wrap, so that the key wraps a key
+/// generated for each security block rather than keying the operation itself.
+pub fn names_key_wrap(key: &Key) -> bool {
+    matches!(
+        key.key_algorithm,
+        Some(
+            Algorithm::A128KW
+                | Algorithm::A192KW
+                | Algorithm::A256KW
+                | Algorithm::HS256_A128KW
+                | Algorithm::HS256_A192KW
+                | Algorithm::HS256_A256KW
+                | Algorithm::HS384_A128KW
+                | Algorithm::HS384_A192KW
+                | Algorithm::HS384_A256KW
+                | Algorithm::HS512_A128KW
+                | Algorithm::HS512_A192KW
+                | Algorithm::HS512_A256KW
+        )
+    )
 }

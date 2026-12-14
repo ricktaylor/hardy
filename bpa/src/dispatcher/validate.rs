@@ -492,6 +492,7 @@ mod tests {
     use hardy_bpv7::{
         bpsec::{
             key::{Algorithm, Key, Operation, Type},
+            rfc9173::BibHmacSha2,
             signer::{Context, Signer},
         },
         builder::Builder,
@@ -553,9 +554,8 @@ mod tests {
         signer
             .sign_block(
                 1,
-                Context::HMAC_SHA2(Default::default()),
+                Context::HMAC_SHA2(BibHmacSha2::direct(key)),
                 "ipn:2.1".parse().unwrap(),
-                key,
             )
             .expect("block 1 signs");
         Bytes::from(signer.rebuild().expect("the signed bundle rebuilds"))

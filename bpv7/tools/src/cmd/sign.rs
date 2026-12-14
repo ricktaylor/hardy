@@ -1,5 +1,11 @@
 use super::*;
-use hardy_bpv7::{bpsec::signer::Signer, eid::Eid};
+use hardy_bpv7::{
+    bpsec::{
+        rfc9173::BibHmacSha2,
+        signer::{Context, Signer},
+    },
+    eid::Eid,
+};
 mod rfc9173 {
     use super::*;
 
@@ -98,15 +104,18 @@ impl Command {
         } = parse_with_keys(data, &key_store)
             .map_err(|e| anyhow::anyhow!("Failed to parse bundle: {e}"))?;
 
+        let context = if keys::names_key_wrap(&key) {
+            BibHmacSha2::wrapped(&key)
+        } else {
+            BibHmacSha2::direct(&key)
+        }
+        .integrity_scope_flags(rfc9173::ArgFlags::to_scope_flags(&self.flags));
         let mut signer = Signer::new(&raw, &data);
         signer
             .sign_block(
                 self.block,
-                hardy_bpv7::bpsec::signer::Context::HMAC_SHA2(rfc9173::ArgFlags::to_scope_flags(
-                    &self.flags,
-                )),
+                Context::HMAC_SHA2(context),
                 self.source.unwrap_or_else(|| raw.primary.id.source.clone()),
-                &key,
             )
             .map_err(|e| anyhow::anyhow!("Failed to sign block: {e}"))?;
 

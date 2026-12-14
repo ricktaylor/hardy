@@ -643,6 +643,7 @@ pub mod tests {
     use hardy_bpv7::bpsec::{
         encryptor::{Context, Encryptor},
         key::{EncAlgorithm, Key, Operation, Type},
+        rfc9173::BcbAesGcm,
     };
     use hardy_bpv7::{
         builder::Builder,
@@ -940,9 +941,8 @@ pub mod tests {
         encryptor
             .encrypt_block(
                 1,
-                Context::AES_GCM(Default::default()),
+                Context::AES_GCM(BcbAesGcm::direct(&key)),
                 "ipn:0.2.1".parse().unwrap(),
-                &key,
             )
             .expect("the payload encrypts");
         let encrypted = Bytes::from(encryptor.rebuild().expect("the encrypted bundle rebuilds"));

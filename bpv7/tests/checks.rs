@@ -20,7 +20,7 @@ use hardy_bpv7::{
         checks::{Checked, Facts, Outcome},
         encryptor::{self, Encryptor},
         key::{Key, KeySet, KeySource, Operation},
-        rfc9173::ScopeFlags,
+        rfc9173::{BcbAesGcm, BibHmacSha2, ScopeFlags},
         signer::{self, Signer},
     },
     builder::{self, Builder},
@@ -620,12 +620,15 @@ mod cascade_tests {
             signer
                 .sign_block(
                     t,
-                    bpsec::signer::Context::HMAC_SHA2(bpsec::rfc9173::ScopeFlags {
-                        include_security_header: false,
-                        ..bpsec::rfc9173::ScopeFlags::default()
-                    }),
+                    bpsec::signer::Context::HMAC_SHA2(
+                        BibHmacSha2::direct(key).integrity_scope_flags(
+                            bpsec::rfc9173::ScopeFlags {
+                                include_security_header: false,
+                                ..bpsec::rfc9173::ScopeFlags::default()
+                            },
+                        ),
+                    ),
                     "ipn:2.1".parse().unwrap(),
-                    key,
                 )
                 .unwrap();
         }
@@ -650,9 +653,10 @@ mod cascade_tests {
         encryptor
             .encrypt_block(
                 target,
-                bpsec::encryptor::Context::AES_GCM(flags),
+                bpsec::encryptor::Context::AES_GCM(
+                    BcbAesGcm::wrapped(enc_k).aad_scope_flags(flags),
+                ),
                 source.parse().unwrap(),
-                enc_k,
             )
             .unwrap();
         encryptor.rebuild().unwrap()
@@ -1626,9 +1630,8 @@ mod deferred_payload_bib_tests {
         signer
             .sign_block(
                 1,
-                bpsec::signer::Context::HMAC_SHA2(bpsec::rfc9173::ScopeFlags::default()),
+                bpsec::signer::Context::HMAC_SHA2(BibHmacSha2::direct(key)),
                 "ipn:2.1".parse().unwrap(),
-                key,
             )
             .unwrap();
         signer.rebuild_bundle().unwrap()
@@ -1921,19 +1924,18 @@ mod deferred_payload_bib_tests {
 
     // `signed_large_payload`'s bundle with its payload then encrypted, which
     // encrypts the BIB over it too (RFC 9172 §3.9).
-    fn signed_then_encrypted_payload(sign_key: &Key, enc_key: &Key) -> Box<[u8]> {
+    fn signed_then_encrypted_payload(sign_key: &Key, context: BcbAesGcm<'_>) -> Box<[u8]> {
         let (_, signed_bytes) = signed_large_payload(sign_key);
         let parsed = parse(Bytes::from(signed_bytes)).unwrap();
         let mut encryptor = Encryptor::new(&parsed.bundle, &parsed.data);
         encryptor
             .encrypt_block(
                 1,
-                encryptor::Context::AES_GCM(ScopeFlags {
+                encryptor::Context::AES_GCM(context.aad_scope_flags(ScopeFlags {
                     include_security_header: false,
                     ..Default::default()
-                }),
+                })),
                 "ipn:2.1".parse().unwrap(),
-                enc_key,
             )
             .unwrap();
         encryptor.rebuild().unwrap()
@@ -1956,7 +1958,7 @@ mod deferred_payload_bib_tests {
     fn an_encrypted_payloads_bib_verifies_against_its_plaintext() {
         let sign_key = sign_key();
         let enc_key = enc_key();
-        let full = signed_then_encrypted_payload(&sign_key, &enc_key);
+        let full = signed_then_encrypted_payload(&sign_key, BcbAesGcm::wrapped(&enc_key));
         let keys = KeySet::new(vec![sign_key, enc_key]);
         let (headers, raw, bibs, facts) = deferred_setup(&full, &keys);
 
@@ -1986,7 +1988,7 @@ mod deferred_payload_bib_tests {
     fn an_encrypted_payloads_bib_rejects_altered_plaintext() {
         let sign_key = sign_key();
         let enc_key = enc_key();
-        let full = signed_then_encrypted_payload(&sign_key, &enc_key);
+        let full = signed_then_encrypted_payload(&sign_key, BcbAesGcm::wrapped(&enc_key));
         let keys = KeySet::new(vec![sign_key, enc_key]);
         let (headers, raw, bibs, _) = deferred_setup(&full, &keys);
 
@@ -2011,7 +2013,7 @@ mod deferred_payload_bib_tests {
     fn require_key_finds_the_key_each_operation_needs() {
         let sign_key = sign_key();
         let enc_key = enc_key();
-        let full = signed_then_encrypted_payload(&sign_key, &enc_key);
+        let full = signed_then_encrypted_payload(&sign_key, BcbAesGcm::wrapped(&enc_key));
         let both = KeySet::new(vec![sign_key.clone(), enc_key.clone()]);
         let (_, raw, bibs, _) = deferred_setup(&full, &both);
         let parsed = parse(Bytes::copy_from_slice(&full)).unwrap();
@@ -2077,7 +2079,7 @@ mod deferred_payload_bib_tests {
     fn the_payloads_decryptor_yields_the_plaintext_its_bib_verifies() {
         let sign_key = sign_key();
         let enc_key = enc_key();
-        let full = signed_then_encrypted_payload(&sign_key, &enc_key);
+        let full = signed_then_encrypted_payload(&sign_key, BcbAesGcm::wrapped(&enc_key));
         let keys = KeySet::new(vec![sign_key, enc_key]);
         let parsed = parse_headers_only(&full);
         let (headers, raw, bibs, _) = deferred_setup(&full, &keys);
@@ -2113,7 +2115,7 @@ mod deferred_payload_bib_tests {
     #[test]
     fn a_tampered_payload_fails_to_decrypt() {
         let enc_key = enc_key();
-        let full = signed_then_encrypted_payload(&sign_key(), &enc_key);
+        let full = signed_then_encrypted_payload(&sign_key(), BcbAesGcm::wrapped(&enc_key));
         let keys = KeySet::new(vec![enc_key]);
         let parsed = parse_headers_only(&full);
         let mut ciphertext = received_payload(&parsed.bundle, &full).to_vec();
@@ -2133,7 +2135,7 @@ mod deferred_payload_bib_tests {
     #[test]
     fn a_payload_fed_short_or_long_fails_to_decrypt() {
         let enc_key = enc_key();
-        let full = signed_then_encrypted_payload(&sign_key(), &enc_key);
+        let full = signed_then_encrypted_payload(&sign_key(), BcbAesGcm::wrapped(&enc_key));
         let keys = KeySet::new(vec![enc_key]);
         let parsed = parse_headers_only(&full);
         let ciphertext = received_payload(&parsed.bundle, &full);
@@ -2159,7 +2161,7 @@ mod deferred_payload_bib_tests {
     #[test]
     fn the_payloads_decryption_needs_its_key_before_the_first_byte() {
         let sign_key = sign_key();
-        let full = signed_then_encrypted_payload(&sign_key, &enc_key());
+        let full = signed_then_encrypted_payload(&sign_key, BcbAesGcm::wrapped(&enc_key()));
         let parsed = parse_headers_only(&full);
         let begin = |keys: &KeySet| {
             payload_decryptor(&parsed.data, keys, &parsed.bundle.blocks, &parsed.bcbs)
@@ -2181,7 +2183,7 @@ mod deferred_payload_bib_tests {
     #[test]
     fn the_decryptors_debug_shows_no_key() {
         let enc_key = direct_enc_key();
-        let full = signed_then_encrypted_payload(&sign_key(), &enc_key);
+        let full = signed_then_encrypted_payload(&sign_key(), BcbAesGcm::direct(&enc_key));
         let keys = KeySet::new(vec![enc_key]);
         let parsed = parse_headers_only(&full);
         let mut decryptor =
@@ -2222,9 +2224,8 @@ mod deferred_payload_bib_tests {
         signer
             .sign_block(
                 0,
-                signer::Context::HMAC_SHA2(ScopeFlags::default()),
+                signer::Context::HMAC_SHA2(BibHmacSha2::direct(&key)),
                 "ipn:2.1".parse().unwrap(),
-                &key,
             )
             .unwrap();
         let bytes = signer.rebuild().unwrap();
@@ -2296,9 +2297,8 @@ fn signed_then_encrypted(
     signer
         .sign_block(
             target,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
             source.clone(),
-            &sign_key,
         )
         .expect("sign the per-hop block");
     let signed = parse(Bytes::from(signer.rebuild().expect("rebuild signed"))).unwrap();
@@ -2310,14 +2310,19 @@ fn signed_then_encrypted(
     encrypting
         .encrypt_block(
             target,
-            encryptor::Context::AES_GCM(flags.clone()),
+            encryptor::Context::AES_GCM(
+                BcbAesGcm::wrapped(&enc_key).aad_scope_flags(flags.clone()),
+            ),
             source.clone(),
-            &enc_key,
         )
         .expect("encrypt the per-hop block, and so its BIB");
     if encrypt_payload {
         encrypting
-            .encrypt_block(1, encryptor::Context::AES_GCM(flags), source, &enc_key)
+            .encrypt_block(
+                1,
+                encryptor::Context::AES_GCM(BcbAesGcm::wrapped(&enc_key).aad_scope_flags(flags)),
+                source,
+            )
             .expect("encrypt the payload");
     }
     let parsed = parse(Bytes::from(
@@ -2369,9 +2374,10 @@ fn signed_together_then_encrypted_with(
         signing
             .sign_block(
                 n,
-                signer::Context::HMAC_SHA2(flags.clone()),
+                signer::Context::HMAC_SHA2(
+                    BibHmacSha2::direct(sign_key).integrity_scope_flags(flags.clone()),
+                ),
                 source.clone(),
-                sign_key,
             )
             .expect("sign the target");
     }
@@ -2381,9 +2387,10 @@ fn signed_together_then_encrypted_with(
         encrypting
             .encrypt_block(
                 n,
-                encryptor::Context::AES_GCM(flags.clone()),
+                encryptor::Context::AES_GCM(
+                    BcbAesGcm::wrapped(enc_key).aad_scope_flags(flags.clone()),
+                ),
                 source.clone(),
-                enc_key,
             )
             .expect("encrypt the target");
     }
@@ -2656,9 +2663,8 @@ fn accept_checks_a_bib_on_the_primary_block() {
     signer
         .sign_block(
             0,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&key)),
             "ipn:1.3.1".parse().unwrap(),
-            &key,
         )
         .expect("sign the primary block");
     let parsed = parse(Bytes::from(
@@ -2707,9 +2713,8 @@ fn encrypted_bib_over_plaintext_block() -> (Parsed, u64, Key, Key) {
     signer
         .sign_block(
             target,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
             source.clone(),
-            &sign_key,
         )
         .expect("sign the block");
     let signed = parse(Bytes::from(signer.rebuild().expect("rebuild signed"))).unwrap();
@@ -2717,9 +2722,8 @@ fn encrypted_bib_over_plaintext_block() -> (Parsed, u64, Key, Key) {
     encryptor
         .encrypt_block(
             target,
-            encryptor::Context::AES_GCM(ScopeFlags::default()),
+            encryptor::Context::AES_GCM(BcbAesGcm::wrapped(&enc_key)),
             source,
-            &enc_key,
         )
         .expect("encrypt the block, and so its BIB");
     let encrypted = parse(Bytes::from(encryptor.rebuild().expect("rebuild encrypted"))).unwrap();
@@ -3249,9 +3253,8 @@ fn a_per_hop_acceptor_reads_only_its_sources_encrypted_bibs() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
             source.clone(),
-            &sign_key,
         )
         .expect("sign the payload");
     let signed = parse(Bytes::from(signer.rebuild().expect("rebuild signed"))).unwrap();
@@ -3260,9 +3263,8 @@ fn a_per_hop_acceptor_reads_only_its_sources_encrypted_bibs() {
     encryptor
         .encrypt_block(
             1,
-            encryptor::Context::AES_GCM(ScopeFlags::default()),
+            encryptor::Context::AES_GCM(BcbAesGcm::wrapped(&enc_key)),
             source,
-            &enc_key,
         )
         .expect("encrypt the payload");
     let source_bundle =
@@ -3279,9 +3281,10 @@ fn a_per_hop_acceptor_reads_only_its_sources_encrypted_bibs() {
     signer
         .sign_block(
             hop_count,
-            signer::Context::HMAC_SHA2(scope.clone()),
+            signer::Context::HMAC_SHA2(
+                BibHmacSha2::direct(&sign_key).integrity_scope_flags(scope.clone()),
+            ),
             previous.clone(),
-            &sign_key,
         )
         .expect("sign the Hop Count");
     let signed = parse(Bytes::from(signer.rebuild().expect("rebuild signed"))).unwrap();
@@ -3289,17 +3292,17 @@ fn a_per_hop_acceptor_reads_only_its_sources_encrypted_bibs() {
     encryptor
         .encrypt_block(
             hop_count,
-            encryptor::Context::AES_GCM(scope.clone()),
+            encryptor::Context::AES_GCM(
+                BcbAesGcm::wrapped(&enc_key).aad_scope_flags(scope.clone()),
+            ),
             previous.clone(),
-            &enc_key,
         )
         .expect("encrypt the Hop Count, and so its BIB");
     encryptor
         .encrypt_block(
             previous_node,
-            encryptor::Context::AES_GCM(scope),
+            encryptor::Context::AES_GCM(BcbAesGcm::wrapped(&enc_key).aad_scope_flags(scope)),
             previous,
-            &enc_key,
         )
         .expect("encrypt the Previous Node");
     let whole = parse(Bytes::from(encryptor.rebuild().expect("rebuild encrypted"))).unwrap();
@@ -3363,7 +3366,11 @@ impl KeySource for KeysBySource {
 // the keyless parse, block 200's number, the forwarder's key alone, and
 // every key.
 fn encrypted_by_two_sources() -> (Parsed, u64, KeysBySource, KeysBySource) {
-    use bpsec::{encryptor, rfc9173::ScopeFlags, signer};
+    use bpsec::{
+        encryptor,
+        rfc9173::{BcbAesGcm, BibHmacSha2},
+        signer,
+    };
 
     let source: Eid = "ipn:1.3.1".parse().unwrap();
     let forwarder: Eid = "ipn:1.4.0".parse().unwrap();
@@ -3383,9 +3390,8 @@ fn encrypted_by_two_sources() -> (Parsed, u64, KeysBySource, KeysBySource) {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
             source.clone(),
-            &sign_key,
         )
         .expect("sign the payload");
     let signed = parse::parse(Bytes::from(signer.rebuild().expect("rebuild signed"))).unwrap();
@@ -3393,9 +3399,8 @@ fn encrypted_by_two_sources() -> (Parsed, u64, KeysBySource, KeysBySource) {
     encryptor
         .encrypt_block(
             1,
-            encryptor::Context::AES_GCM(ScopeFlags::default()),
+            encryptor::Context::AES_GCM(BcbAesGcm::wrapped(&enc_key)),
             source.clone(),
-            &enc_key,
         )
         .expect("encrypt the payload, and so its BIB");
     let encrypted =
@@ -3404,9 +3409,8 @@ fn encrypted_by_two_sources() -> (Parsed, u64, KeysBySource, KeysBySource) {
     encryptor
         .encrypt_block(
             forwarded,
-            encryptor::Context::AES_GCM(ScopeFlags::default()),
+            encryptor::Context::AES_GCM(BcbAesGcm::wrapped(&forwarder_key)),
             forwarder.clone(),
-            &forwarder_key,
         )
         .expect("encrypt block 200");
     let parsed =
@@ -3578,22 +3582,31 @@ fn fragment_with_protected_per_hop_block(
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
             source.clone(),
-            &sign_key,
         )
         .expect("sign the payload");
     let signed_payload = parse(Bytes::from(signer.rebuild().expect("rebuild signed"))).unwrap();
     let data = if signed {
         let mut signer = Signer::new(&signed_payload.bundle, &signed_payload.data);
         signer
-            .sign_block(target, signer::Context::HMAC_SHA2(scope), source, &sign_key)
+            .sign_block(
+                target,
+                signer::Context::HMAC_SHA2(
+                    BibHmacSha2::direct(&sign_key).integrity_scope_flags(scope),
+                ),
+                source,
+            )
             .expect("sign the per-hop block");
         signer.rebuild().expect("rebuild signed")
     } else {
         let mut encryptor = Encryptor::new(&signed_payload.bundle, &signed_payload.data);
         encryptor
-            .encrypt_block(target, encryptor::Context::AES_GCM(scope), source, &enc_key)
+            .encrypt_block(
+                target,
+                encryptor::Context::AES_GCM(BcbAesGcm::wrapped(&enc_key).aad_scope_flags(scope)),
+                source,
+            )
             .expect("encrypt the per-hop block");
         encryptor.rebuild().expect("rebuild encrypted")
     };
@@ -3668,9 +3681,8 @@ fn a_fragments_operations_are_deferred_without_a_key() {
     signer
         .sign_block(
             signed_block,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
             source.clone(),
-            &sign_key,
         )
         .expect("sign the block");
     let signed = parse(Bytes::from(signer.rebuild().expect("rebuild signed"))).unwrap();
@@ -3678,9 +3690,8 @@ fn a_fragments_operations_are_deferred_without_a_key() {
     encryptor
         .encrypt_block(
             1,
-            encryptor::Context::AES_GCM(ScopeFlags::default()),
+            encryptor::Context::AES_GCM(BcbAesGcm::wrapped(&enc_key)),
             source,
-            &enc_key,
         )
         .expect("encrypt the payload");
     let parsed = parse(Bytes::from(encryptor.rebuild().expect("rebuild encrypted"))).unwrap();
@@ -3802,9 +3813,8 @@ fn encrypted_payload_bib(encrypted_age: bool) -> (Parsed, Vec<Key>) {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
             source.clone(),
-            &sign_key,
         )
         .expect("sign the payload");
     let signed = parse(Bytes::from(signer.rebuild().expect("rebuild signed"))).unwrap();
@@ -3816,9 +3826,10 @@ fn encrypted_payload_bib(encrypted_age: bool) -> (Parsed, Vec<Key>) {
     encrypting
         .encrypt_block(
             1,
-            encryptor::Context::AES_GCM(flags.clone()),
+            encryptor::Context::AES_GCM(
+                BcbAesGcm::wrapped(&enc_key).aad_scope_flags(flags.clone()),
+            ),
             source.clone(),
-            &enc_key,
         )
         .expect("encrypt the payload, and so its BIB");
     if encrypted_age {
@@ -3829,7 +3840,11 @@ fn encrypted_payload_bib(encrypted_age: bool) -> (Parsed, Vec<Key>) {
             .find(|(_, b)| b.block_type == block::Type::BundleAge)
             .expect("the Bundle Age is present");
         encrypting
-            .encrypt_block(age, encryptor::Context::AES_GCM(flags), source, &enc_key)
+            .encrypt_block(
+                age,
+                encryptor::Context::AES_GCM(BcbAesGcm::wrapped(&enc_key).aad_scope_flags(flags)),
+                source,
+            )
             .expect("encrypt the Bundle Age");
     }
     let parsed = parse(Bytes::from(
@@ -3959,9 +3974,8 @@ fn a_failed_check_on_any_target_is_a_fact() {
         signer
             .sign_block(
                 target,
-                signer::Context::HMAC_SHA2(ScopeFlags::default()),
+                signer::Context::HMAC_SHA2(BibHmacSha2::direct(&key)),
                 "ipn:1.3.1".parse().unwrap(),
-                &key,
             )
             .expect("sign the target");
         parse(Bytes::from(
@@ -3994,9 +4008,8 @@ fn a_required_bundle_age_without_its_key_is_missing() {
         encryptor
             .encrypt_block(
                 age,
-                encryptor::Context::AES_GCM(ScopeFlags::default()),
+                encryptor::Context::AES_GCM(BcbAesGcm::direct(&key)),
                 "ipn:1.3.1".parse().unwrap(),
-                &key,
             )
             .expect("encrypt the Bundle Age");
         let parsed = parse(Bytes::from(
@@ -4043,9 +4056,8 @@ fn the_bundle_ages_integrity_outcome_is_a_fact_whatever_the_clock() {
         signer
             .sign_block(
                 age,
-                signer::Context::HMAC_SHA2(ScopeFlags::default()),
+                signer::Context::HMAC_SHA2(BibHmacSha2::direct(&key)),
                 "ipn:1.3.1".parse().unwrap(),
-                &key,
             )
             .expect("sign the Bundle Age");
         let parsed = parse(Bytes::from(

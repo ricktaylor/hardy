@@ -1,5 +1,11 @@
 use super::*;
-use hardy_bpv7::{bpsec::encryptor::Encryptor, eid::Eid};
+use hardy_bpv7::{
+    bpsec::{
+        encryptor::{Context, Encryptor},
+        rfc9173::BcbAesGcm,
+    },
+    eid::Eid,
+};
 mod rfc9173 {
     use super::*;
 
@@ -98,15 +104,18 @@ impl Command {
         } = parse_with_keys(data, &key_store)
             .map_err(|e| anyhow::anyhow!("Failed to parse bundle: {e}"))?;
 
+        let context = if keys::names_key_wrap(&key) {
+            BcbAesGcm::wrapped(&key)
+        } else {
+            BcbAesGcm::direct(&key)
+        }
+        .aad_scope_flags(rfc9173::ArgFlags::to_scope_flags(&self.flags));
         let mut encryptor = Encryptor::new(&raw, &data);
         encryptor
             .encrypt_block(
                 self.block,
-                hardy_bpv7::bpsec::encryptor::Context::AES_GCM(rfc9173::ArgFlags::to_scope_flags(
-                    &self.flags,
-                )),
+                Context::AES_GCM(context),
                 self.source.unwrap_or_else(|| raw.primary.id.source.clone()),
-                &key,
             )
             .map_err(|e| anyhow::anyhow!("Failed to encrypt block: {e}"))?;
 

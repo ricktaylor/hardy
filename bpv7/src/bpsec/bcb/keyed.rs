@@ -1,6 +1,5 @@
 //! The keyed BCB operations, with the `bpsec` feature: the decryptor, the
-//! decryption and encryption of an operation's target and the key it
-//! requires.
+//! decryption of an operation's target and the key it requires.
 
 use alloc::boxed::Box;
 
@@ -8,7 +7,7 @@ use zeroize::Zeroizing;
 
 use super::{Operation, OperationArgs, OperationSet};
 #[cfg(feature = "rfc9173")]
-use crate::bpsec::{key, rfc9173::bcb_aes_gcm};
+use crate::bpsec::rfc9173::bcb_aes_gcm;
 use crate::{
     bpsec::{Error, key::KeySource},
     eid::Eid,
@@ -195,51 +194,6 @@ impl Operation {
         match self {
             #[cfg(feature = "rfc9173")]
             Self::AES_GCM(op) => op.require_key(key_source, source),
-            Self::Unrecognised(id, ..) => Err(Error::UnrecognisedContext(*id)),
-        }
-    }
-
-    /// Encrypts the target block using this operation's context parameters
-    /// (e.g. AES-GCM scope flags), looking up the key on the bpsec source
-    /// EID via `key_source`. The target's plaintext is read from
-    /// `args.blocks.block(args.target)`. Returns a fresh operation carrying
-    /// the newly generated per-context state (e.g. a new AES-GCM IV) along
-    /// with the ciphertext; `self` is left untouched so the caller can
-    /// decide whether to replace the original entry.
-    ///
-    /// Works equally on an operation just constructed in memory (with
-    /// caller-chosen context parameters) and on one parsed from a wire
-    /// BCB — the method only inspects this operation's parameters and
-    /// the bytes in `args.blocks`.
-    #[cfg_attr(
-        not(feature = "rfc9173"),
-        allow(
-            unused_variables,
-            reason = "no security context is compiled in to read them"
-        )
-    )]
-    pub fn encrypt<K>(
-        &self,
-        key_source: &K,
-        args: OperationArgs,
-    ) -> Result<(Self, Box<[u8]>), Error>
-    where
-        K: KeySource + ?Sized,
-    {
-        match self {
-            #[cfg(feature = "rfc9173")]
-            Self::AES_GCM(op) => {
-                let key = key_source
-                    .keys(args.source, &[key::Operation::Encrypt])
-                    .next()
-                    .ok_or(Error::NoKey)?;
-                let (new_op, ciphertext) = bcb_aes_gcm::Operation::encrypt(
-                    key,
-                    op.parameters.aad_scope_flags.clone(),
-                    args,
-                )?;
-                Ok((Self::AES_GCM(new_op), ciphertext))
-            }
             Self::Unrecognised(id, ..) => Err(Error::UnrecognisedContext(*id)),
         }
     }

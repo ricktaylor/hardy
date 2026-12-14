@@ -15,7 +15,7 @@ use hardy_bpv7::{
         DecryptingReader,
         encryptor::{Context, Encryptor},
         key::{Key, KeySet},
-        rfc9173::ScopeFlags,
+        rfc9173::BcbAesGcm,
     },
     builder::Builder,
     creation_timestamp::CreationTimestamp,
@@ -115,9 +115,8 @@ fn decrypting_a_target_frees_no_unzeroized_plaintext() {
     encryptor
         .encrypt_block(
             1,
-            Context::AES_GCM(ScopeFlags::default()),
+            Context::AES_GCM(BcbAesGcm::wrapped(&enc_key)),
             "ipn:2.1".parse().unwrap(),
-            &enc_key,
         )
         .unwrap();
     let encrypted_bytes = encryptor.rebuild().unwrap();

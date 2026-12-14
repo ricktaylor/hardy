@@ -1084,6 +1084,7 @@ mod tests {
         bpsec::{
             encryptor::{self, Encryptor},
             key::{self, Algorithm, EncAlgorithm, Key, KeySet, Operation},
+            rfc9173::{BcbAesGcm, BibHmacSha2},
             signer::{self, Signer},
         },
         crc::CrcType,
@@ -1155,9 +1156,8 @@ mod tests {
         encryptor
             .encrypt_block(
                 hop_block,
-                encryptor::Context::AES_GCM(Default::default()),
+                encryptor::Context::AES_GCM(BcbAesGcm::direct(&key)),
                 "ipn:0.2.1".parse().unwrap(),
-                &key,
             )
             .expect("encrypt the Hop Count block");
         let encrypted = Bytes::from(encryptor.rebuild().expect("rebuild the encrypted bundle"));
@@ -1260,9 +1260,8 @@ mod tests {
                 signer
                     .sign_block(
                         number,
-                        signer::Context::HMAC_SHA2(Default::default()),
+                        signer::Context::HMAC_SHA2(BibHmacSha2::direct(&key)),
                         source,
-                        &key,
                     )
                     .expect("sign the block");
                 signer.rebuild().expect("rebuild the signed bundle")
@@ -1284,9 +1283,8 @@ mod tests {
                 encryptor
                     .encrypt_block(
                         number,
-                        encryptor::Context::AES_GCM(Default::default()),
+                        encryptor::Context::AES_GCM(BcbAesGcm::direct(&key)),
                         source,
-                        &key,
                     )
                     .expect("encrypt the block");
                 encryptor.rebuild().expect("rebuild the encrypted bundle")
@@ -1708,9 +1706,8 @@ mod tests {
         signer
             .sign_block(
                 signed_block,
-                signer::Context::HMAC_SHA2(Default::default()),
+                signer::Context::HMAC_SHA2(BibHmacSha2::direct(&key)),
                 "ipn:1.2".parse().unwrap(),
-                &key,
             )
             .expect("sign the block");
         let signed = signer.rebuild().expect("rebuild the signed bundle");
@@ -2373,9 +2370,8 @@ mod tests {
         encryptor
             .encrypt_block(
                 1,
-                encryptor::Context::AES_GCM(Default::default()),
+                encryptor::Context::AES_GCM(BcbAesGcm::direct(&key)),
                 "ipn:1.2".parse().unwrap(),
-                &key,
             )
             .expect("encrypt the payload");
         let encrypted = Bytes::from(encryptor.rebuild().expect("rebuild the encrypted bundle"));
@@ -2533,9 +2529,8 @@ mod tests {
         signer
             .sign_block(
                 1,
-                signer::Context::HMAC_SHA2(Default::default()),
+                signer::Context::HMAC_SHA2(BibHmacSha2::direct(sign_key)),
                 "ipn:1.2".parse().unwrap(),
-                sign_key,
             )
             .unwrap();
         let data = signer.rebuild().unwrap();
@@ -2547,9 +2542,8 @@ mod tests {
         encryptor
             .encrypt_block(
                 1,
-                encryptor::Context::AES_GCM(Default::default()),
+                encryptor::Context::AES_GCM(BcbAesGcm::direct(enc_key)),
                 "ipn:1.2".parse().unwrap(),
-                enc_key,
             )
             .unwrap();
         let data = encryptor.rebuild().unwrap();

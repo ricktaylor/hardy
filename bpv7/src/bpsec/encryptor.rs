@@ -1,15 +1,14 @@
 use alloc::boxed::Box;
-use core::ptr::from_ref;
+use core::marker::PhantomData;
 
 use hardy_cbor::encode::emit;
-use smallvec::SmallVec;
 use thiserror::Error;
 
 #[cfg(feature = "rfc9173")]
 use crate::bpsec::rfc9173;
 use crate::{
     HashMap, block,
-    bpsec::{self, bcb, key},
+    bpsec::{self, bcb},
     bundle, crc,
     editor::{self, Chunk, Editor},
     eid,
@@ -52,24 +51,52 @@ impl From<bpsec::Error> for Error {
     }
 }
 
-/// Encryption security context to apply when creating a BCB.
+/// Encryption security context to apply when creating a BCB, with its key.
 #[allow(clippy::upper_case_acronyms)]
 #[allow(non_camel_case_types)]
-#[derive(Clone, Hash, Eq, PartialEq)]
-pub enum Context {
-    /// BCB-AES-GCM context with the specified IPPT scope flags (RFC 9173 Section 4).
+#[derive(Clone)]
+pub enum Context<'k> {
+    /// BCB-AES-GCM (RFC 9173 Section 4).
     #[cfg(feature = "rfc9173")]
-    AES_GCM(rfc9173::ScopeFlags),
+    AES_GCM(rfc9173::BcbAesGcm<'k>),
 
     /// Placeholder for future context types
     #[doc(hidden)]
-    __Reserved,
+    __Reserved(PhantomData<&'k ()>),
+}
+
+impl Context<'_> {
+    // Reachable with `Context::__Reserved`, or when no security context
+    // feature is enabled: an unsupported context is a typed error rather
+    // than a panic.
+    fn check(&self) -> Result<(), bpsec::Error> {
+        match self {
+            #[cfg(feature = "rfc9173")]
+            Self::AES_GCM(context) => context.check(),
+            Self::__Reserved(_) => Err(bpsec::Error::UnsupportedOperation),
+        }
+    }
+
+    fn encrypt(
+        &self,
+        args: bcb::OperationArgs,
+    ) -> Result<(bcb::Operation, Box<[u8]>), bpsec::Error> {
+        match self {
+            #[cfg(feature = "rfc9173")]
+            Self::AES_GCM(context) => context
+                .encrypt(args)
+                .map(|(operation, data)| (bcb::Operation::AES_GCM(operation), data)),
+            Self::__Reserved(_) => {
+                let _ = args;
+                Err(bpsec::Error::UnsupportedOperation)
+            }
+        }
+    }
 }
 
 struct BlockTemplate<'a> {
-    context: Context,
+    context: Context<'a>,
     source: eid::Eid,
-    key: &'a key::Key,
 }
 
 /// Accumulates BCB encryption operations and rebuilds the bundle with encrypted blocks.
@@ -98,26 +125,27 @@ impl<'a> Encryptor<'a> {
     /// their original source, which RFC 9172 §3.6 does not let the new BIB
     /// name.
     ///
-    /// BCB-AES-GCM gives every target its own BCB, for its own IV. Under a
-    /// context that lets targets share a BCB, targets queued with the same
-    /// source, context and key reference (the same `&Key`, not merely an
-    /// equal one) share one.
+    /// Every target gets its own BCB: BCB-AES-GCM carries one IV, and under
+    /// key wrap one content-encryption key, per BCB (RFC 9173 §4.3).
     ///
     /// # Errors
     ///
     /// Among the target checks, [`Error::BibCoversPrimary`] when the BIB
     /// over the target also covers the primary block, which no BCB can
-    /// target.
+    /// target, and the context's refusal of its key, as
+    /// [`bpsec::Error::InvalidKey`] or, for a variant it does not implement,
+    /// [`bpsec::Error::UnsupportedOperation`].
     pub fn encrypt_block(
         &mut self,
         block_number: u64,
-        context: Context,
+        context: Context<'a>,
         source: eid::Eid,
-        key: &'a key::Key,
     ) -> Result<(), Error> {
         if self.original.primary.flags.is_fragment {
             return Err(Error::FragmentedBundle);
         }
+
+        context.check()?;
 
         if block_number == 0 {
             return Err(Error::InvalidTarget(block_number));
@@ -174,7 +202,6 @@ impl<'a> Encryptor<'a> {
                             BlockTemplate {
                                 context: context.clone(),
                                 source: source.clone(),
-                                key,
                             },
                         );
                     }
@@ -186,21 +213,14 @@ impl<'a> Encryptor<'a> {
                     BlockTemplate {
                         context: context.clone(),
                         source: source.clone(),
-                        key,
                     },
                 );
             }
             block::BibCoverage::None => {}
         }
 
-        self.templates.insert(
-            block_number,
-            BlockTemplate {
-                context,
-                source,
-                key,
-            },
-        );
+        self.templates
+            .insert(block_number, BlockTemplate { context, source });
         Ok(())
     }
 
@@ -228,53 +248,12 @@ impl<'a> Encryptor<'a> {
             return Ok(Editor::new(self.original, self.source_data));
         }
 
-        // Reorder and accumulate BCB operations if sharing is possible
-        type TargetVec<'b> = SmallVec<[(u64, &'b key::Key); 4]>;
-        let mut bcbs: SmallVec<[(eid::Eid, Context, TargetVec<'a>); 4]> = SmallVec::new();
-        // Shared BCBs group per source, context and key: the key stands for
-        // the security acceptors, which must not differ within a block (RFC
-        // 9172 §3.3).
-        let mut shared_bcbs = HashMap::<(eid::Eid, Context, *const key::Key), TargetVec<'a>>::new();
-        for (block_number, template) in self.templates {
-            // Check if this context supports sharing multiple targets in one BCB.
-            // AES_GCM requires unique IVs per target, so each target gets its own BCB.
-            // Future contexts (e.g., COSE-based) may allow sharing if they store
-            // per-target IVs in results rather than shared parameters.
-            //
-            // TODO: When adding new contexts, update this match to check each context's
-            // sharing capability. Consider calling a can_share() method on the built
-            // operation if sharing depends on operation parameters.
-            match &template.context {
-                #[cfg(feature = "rfc9173")]
-                Context::AES_GCM(_) => {
-                    bcbs.push((
-                        template.source,
-                        template.context,
-                        smallvec::smallvec![(block_number, template.key)],
-                    ));
-                }
-                _ => {
-                    shared_bcbs
-                        .entry((template.source, template.context, from_ref(template.key)))
-                        .or_default()
-                        .push((block_number, template.key));
-                }
-            }
-        }
-
-        // Add all shared BCBs to the total BCBs
-        bcbs.extend(
-            shared_bcbs
-                .into_iter()
-                .map(|((bpsec_source, context, _), targets)| (bpsec_source, context, targets)),
-        );
-
         let mut editor = Editor::new(self.original, self.source_data);
 
         // Every target keeps its CRC type, computed over the ciphertext as the
         // block is emitted: no security operation changes a target's CRC, and
         // the CRC is outside the additional authenticated data (RFC 9173 §4.7).
-        for (bpsec_source, context, targets) in bcbs {
+        for (target, template) in self.templates {
             // Reserve a block number for the BCB block
             let b = editor
                 .alloc_block(block::Type::BlockSecurity)?
@@ -287,70 +266,35 @@ impl<'a> Encryptor<'a> {
             let security_block = b.block_number();
             b.rebuild();
 
-            let mut operations = HashMap::with_capacity(targets.len());
-            for (target, key) in targets {
-                let (op, data) = build_bcb_data(
-                    context.clone(),
-                    bcb::OperationArgs {
-                        source: &bpsec_source,
-                        target,
-                        security_block,
-                        blocks: &editor,
-                    },
-                    key,
-                )?;
+            let (operation, data) = template.context.encrypt(bcb::OperationArgs {
+                source: &template.source,
+                target,
+                security_block,
+                blocks: &editor,
+            })?;
 
-                // Rewrite the target block
-                editor
-                    .update_block_inner(target)?
-                    .with_data(data.into_vec().into())
-                    .rebuild();
-
-                operations.insert(target, op);
-            }
-
-            // Set BCB coverage on target blocks before operations is moved
-            let target_blocks: SmallVec<[u64; 4]> = operations.keys().copied().collect();
+            // Rewrite the target block
+            editor
+                .update_block_inner(target)?
+                .with_data(data.into_vec().into())
+                .rebuild();
 
             // Rewrite the BCB with the real data
             editor
                 .update_block_inner(security_block)?
                 .with_data(
                     emit(&bcb::OperationSet {
-                        source: bpsec_source,
-                        operations,
+                        source: template.source,
+                        operations: HashMap::from_iter([(target, operation)]),
                     })
                     .0
                     .into(),
                 )
                 .rebuild();
 
-            for target in target_blocks {
-                editor.set_bcb_target(target, security_block);
-            }
+            editor.set_bcb_target(target, security_block);
         }
 
         Ok(editor)
     }
-}
-
-#[allow(unused_variables)]
-fn build_bcb_data(
-    context: Context,
-    args: bcb::OperationArgs,
-    key: &key::Key,
-) -> Result<(bcb::Operation, Box<[u8]>), bpsec::Error> {
-    #[cfg(feature = "rfc9173")]
-    if let Context::AES_GCM(scope_flags) = context {
-        let (op, data) = rfc9173::bcb_aes_gcm::Operation::encrypt(key, scope_flags, args)?;
-        return Ok((bcb::Operation::AES_GCM(op), data));
-    }
-
-    // Reachable when no security context feature is enabled (e.g.
-    // `--no-default-features` with no `rfc9173`), or when a caller
-    // constructs `Context::__Reserved`. Returns a typed error rather
-    // than panicking, so an unsupported context is a signature-level
-    // failure.
-    let _ = (context, args, key);
-    Err(bpsec::Error::UnsupportedOperation)
 }

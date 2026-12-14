@@ -15,6 +15,7 @@ use hardy_bpv7::{
     bpsec::{
         encryptor::{Context as EncryptContext, Encryptor},
         key::{EncAlgorithm, Key, Operation, Type as KeyType},
+        rfc9173::BcbAesGcm,
     },
     builder::Builder,
     bundle::{Flags, Id},
@@ -245,7 +246,7 @@ async fn no_response_to_an_encrypted_payload() {
     };
     let mut encryptor = Encryptor::new(&bundle, &data);
     encryptor
-        .encrypt_block(1, EncryptContext::AES_GCM(Default::default()), source, &key)
+        .encrypt_block(1, EncryptContext::AES_GCM(BcbAesGcm::direct(&key)), source)
         .unwrap();
     let request = encryptor.rebuild().unwrap();
 

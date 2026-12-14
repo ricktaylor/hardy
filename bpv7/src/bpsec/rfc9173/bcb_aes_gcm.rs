@@ -5,7 +5,7 @@ use core::{
 };
 
 use aes_gcm::{
-    AeadCore, AeadInOut, Aes128Gcm, Aes256Gcm, AesGcm, KeyInit, KeySizeUser,
+    AeadCore, AeadInOut, Aes128Gcm, Aes256Gcm, AesGcm, KeyInit,
     aead::{Aead, Nonce, Payload, Tag, array::typenum::Unsigned},
     aes::{
         Aes128, Aes256,
@@ -15,14 +15,11 @@ use aes_gcm::{
         },
     },
 };
-use hardy_cbor::{
-    decode::FromCbor,
-    encode::{Array, Encoder, Raw, ToCbor},
-};
+use hardy_cbor::encode::{Array, Encoder, Raw, ToCbor};
 use zeroize::Zeroizing;
 
 use super::{
-    ScopeFlags, canonical_primary, decode_wrapped_key,
+    AesVariant, BcbAesGcm, Keying, ScopeFlags, canonical_primary, decode_wrapped_key,
     iv::Iv,
     key_wrap::{HeldKey, KeyWrap},
     operation_key, rand_array, rand_bytes,
@@ -37,60 +34,6 @@ use crate::{
     },
     eid::Eid,
 };
-/// The RFC 9173 §4.3.2 variant parameter. A foreign wire value is a
-/// legitimate RFC 9172 pass-through state, carried as `Unrecognised`;
-/// the encrypt key checks never produce it, so it cannot reach the
-/// cipher dispatch.
-#[allow(clippy::upper_case_acronyms)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AesVariant {
-    A128GCM,
-    #[default]
-    A256GCM,
-    Unrecognised(u64),
-}
-
-impl AesVariant {
-    // The content-encryption key's length in bytes, `None` for a foreign
-    // variant.
-    fn key_size(self) -> Option<usize> {
-        match self {
-            Self::A128GCM => Some(Aes128::key_size()),
-            Self::A256GCM => Some(Aes256::key_size()),
-            Self::Unrecognised(_) => None,
-        }
-    }
-}
-
-impl ToCbor for AesVariant {
-    type Result = ();
-
-    fn to_cbor(&self, encoder: &mut Encoder) -> Self::Result {
-        match self {
-            Self::A128GCM => encoder.emit(&1),
-            Self::A256GCM => encoder.emit(&3),
-            Self::Unrecognised(v) => encoder.emit(v),
-        }
-    }
-}
-
-impl FromCbor for AesVariant {
-    type Error = Error;
-
-    fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
-        let (value, len) = crate::error::parse_canonical::<u64, _>(data, Error::NotCanonical)?;
-        Ok((
-            match value {
-                1 => Self::A128GCM,
-                3 => Self::A256GCM,
-                v => Self::Unrecognised(v),
-            },
-            true,
-            len,
-        ))
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub struct Parameters {
     pub iv: Iv,
@@ -327,6 +270,134 @@ impl Decryptor {
     }
 }
 
+impl<'k> BcbAesGcm<'k> {
+    // Checks the key as `encrypt` does, encrypting nothing.
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        self.key_and_variant().map(|_| ())
+    }
+
+    // Encrypts the target under a fresh IV and, under key wrap, a fresh
+    // content-encryption key: each BCB carries one of each (RFC 9173 §4.3).
+    pub(crate) fn encrypt(
+        &self,
+        args: bcb::OperationArgs,
+    ) -> Result<(Operation, Box<[u8]>), Error> {
+        let (aes_variant, key, key_wrap) = self.key_and_variant()?;
+        // The emitted parameter and the AAD below must agree on what an alias
+        // bit in `unrecognised` covers.
+        let scope_flags = self.aad_scope_flags.clone().canonicalize();
+        let payload = args
+            .blocks
+            .block(args.target)
+            .ok_or(Error::MissingSecurityTarget)?
+            .1
+            .available()
+            .ok_or(Error::MissingSecurityTarget)?;
+
+        let cek = match key_wrap {
+            Some(_) => Some(Zeroizing::from(match aes_variant {
+                AesVariant::A128GCM => rand_bytes::<16>()?,
+                AesVariant::A256GCM => rand_bytes::<32>()?,
+                AesVariant::Unrecognised(_) => return Err(Error::UnsupportedOperation),
+            })),
+            None => None,
+        };
+        let active_cek = cek.as_deref().map_or(key, |cek| cek);
+
+        let aad = build_data(&scope_flags, &args)?;
+
+        // 12-byte IV: the RFC 9173 §4.3.1 SHOULD.
+        let iv = Iv::B12(rand_array::<12>()?);
+
+        let ciphertext = match aes_variant {
+            AesVariant::A128GCM => Aes128Gcm::new_from_slice(active_cek)
+                .map_err(|e| Error::Algorithm(e.to_string()))
+                .and_then(|cipher| encrypt_inner(cipher, iv.as_slice(), &aad, payload.as_ref())),
+            AesVariant::A256GCM => Aes256Gcm::new_from_slice(active_cek)
+                .map_err(|e| Error::Algorithm(e.to_string()))
+                .and_then(|cipher| encrypt_inner(cipher, iv.as_slice(), &aad, payload.as_ref())),
+            AesVariant::Unrecognised(_) => Err(Error::UnsupportedOperation),
+        }?;
+
+        let wrapped_key = match (&cek, key_wrap) {
+            (Some(cek), Some(key_wrap)) => Some(
+                key_wrap
+                    .wrap_key(key, cek)
+                    .map_err(|e| Error::Algorithm(e.to_string()))?
+                    .into(),
+            ),
+            _ => None,
+        };
+
+        Ok((
+            Operation {
+                parameters: Arc::new(Parameters {
+                    iv,
+                    aes_variant,
+                    wrapped_key,
+                    aad_scope_flags: scope_flags,
+                }),
+                results: Results(None),
+            },
+            ciphertext,
+        ))
+    }
+
+    // The AES variant, the key and, under key wrap, its AES key wrap, or the
+    // key's refusal (`InvalidKey`): a `key_ops` that does not list the
+    // operation the keying needs (`encrypt` direct, `wrapKey` wrapped), a key
+    // that is not an octet sequence, an `enc` that names no AES-GCM variant
+    // or another than the one supplied, a direct key whose `alg` is neither
+    // absent nor `dir` or that is not the variant's length, or a
+    // key-encryption key that is not the length its key wrap takes.
+    fn key_and_variant(&self) -> Result<(AesVariant, &'k [u8], Option<KeyWrap>), Error> {
+        let (jwk, operation) = match self.keying {
+            Keying::Direct(key) => (key, key::Operation::Encrypt),
+            Keying::Wrapped(kek) => (kek, key::Operation::WrapKey),
+        };
+        let invalid = || Error::InvalidKey(operation, jwk.clone());
+        if let Some(ops) = &jwk.operations
+            && !ops.contains(&operation)
+        {
+            return Err(invalid());
+        }
+        let key::Type::OctetSequence { key } = &jwk.key_type else {
+            return Err(invalid());
+        };
+        let key = key.expose_secret();
+        let named = match jwk.enc_algorithm {
+            None => None,
+            Some(key::EncAlgorithm::A128GCM) => Some(AesVariant::A128GCM),
+            Some(key::EncAlgorithm::A256GCM) => Some(AesVariant::A256GCM),
+            Some(key::EncAlgorithm::Unknown) => return Err(invalid()),
+        };
+        let aes_variant = match (self.aes_variant, named) {
+            (Some(AesVariant::Unrecognised(_)), _) => return Err(Error::UnsupportedOperation),
+            (Some(supplied), Some(named)) if supplied != named => return Err(invalid()),
+            (Some(supplied), _) => supplied,
+            (None, named) => named.unwrap_or_default(),
+        };
+        let key_wrap = match self.keying {
+            Keying::Direct(_) => {
+                if !matches!(jwk.key_algorithm, None | Some(key::Algorithm::Direct))
+                    || Some(key.len()) != aes_variant.key_size()
+                {
+                    return Err(invalid());
+                }
+                None
+            }
+            Keying::Wrapped(_) => Some(
+                match jwk.key_algorithm {
+                    None => KeyWrap::from_len(key.len()),
+                    Some(alg) => KeyWrap::from_bare_alg(alg).filter(|w| w.key_size() == key.len()),
+                }
+                .ok_or_else(invalid)?,
+            ),
+        };
+        Ok((aes_variant, key, key_wrap))
+    }
+}
+
 #[derive(Debug)]
 pub struct Operation {
     pub parameters: Arc<Parameters>,
@@ -346,118 +417,6 @@ impl Operation {
             .clone()
             .canonicalize()
             .include_primary_block
-    }
-
-    pub(crate) fn encrypt(
-        jwk: &Key,
-        scope_flags: ScopeFlags,
-        args: bcb::OperationArgs,
-    ) -> Result<(Self, Box<[u8]>), Error> {
-        // The emitted parameter and the IPPT/AAD below must agree on what an
-        // alias bit in `unrecognised` covers.
-        let scope_flags = scope_flags.canonicalize();
-        let payload = args
-            .blocks
-            .block(args.target)
-            .ok_or(Error::MissingSecurityTarget)?
-            .1
-            .available()
-            .ok_or(Error::MissingSecurityTarget)?;
-
-        if let Some(ops) = &jwk.operations
-            && !ops.contains(&key::Operation::Encrypt)
-        {
-            return Err(Error::InvalidKey(key::Operation::Encrypt, jwk.clone()));
-        }
-
-        // Bind the wrap algorithm once; the wrap step below dispatches
-        // through it instead of re-matching `jwk.key_algorithm`. `None`
-        // means direct use of the KEK.
-        let key_wrap = match &jwk.key_algorithm {
-            Some(key::Algorithm::Direct) | None => None,
-            Some(alg) => Some(
-                KeyWrap::from_bare_alg(*alg)
-                    .ok_or_else(|| Error::InvalidKey(key::Operation::Encrypt, jwk.clone()))?,
-            ),
-        };
-
-        if key_wrap.is_some()
-            && let Some(ops) = &jwk.operations
-            && !ops.contains(&key::Operation::WrapKey)
-        {
-            return Err(Error::InvalidKey(key::Operation::WrapKey, jwk.clone()));
-        }
-
-        let variant = match &jwk.enc_algorithm {
-            Some(key::EncAlgorithm::A128GCM) => AesVariant::A128GCM,
-            None | Some(key::EncAlgorithm::A256GCM) => AesVariant::A256GCM,
-            _ => return Err(Error::InvalidKey(key::Operation::Encrypt, jwk.clone())),
-        };
-
-        let cek = if key_wrap.is_some() {
-            Some(Zeroizing::from(match variant {
-                AesVariant::A128GCM => rand_bytes::<16>()?,
-                AesVariant::A256GCM => rand_bytes::<32>()?,
-                // Dead in practice: the match above never yields it.
-                AesVariant::Unrecognised(_) => {
-                    return Err(Error::InvalidKey(key::Operation::Encrypt, jwk.clone()));
-                }
-            }))
-        } else {
-            None
-        };
-
-        let key::Type::OctetSequence { key: kek } = &jwk.key_type else {
-            return Err(Error::InvalidKey(key::Operation::Encrypt, jwk.clone()));
-        };
-
-        let aad = build_data(&scope_flags, &args)?;
-
-        let active_cek = cek
-            .as_ref()
-            .map_or(kek.expose_secret(), |cek: &Zeroizing<Box<[u8]>>| {
-                cek.as_ref()
-            });
-
-        // 12-byte IV: the RFC 9173 §4.3.1 SHOULD.
-        let iv = Iv::B12(rand_array::<12>()?);
-
-        let ciphertext = match variant {
-            AesVariant::A128GCM => Aes128Gcm::new_from_slice(active_cek)
-                .map_err(|e| Error::Algorithm(e.to_string()))
-                .and_then(|cipher| encrypt_inner(cipher, iv.as_slice(), &aad, payload.as_ref())),
-            AesVariant::A256GCM => Aes256Gcm::new_from_slice(active_cek)
-                .map_err(|e| Error::Algorithm(e.to_string()))
-                .and_then(|cipher| encrypt_inner(cipher, iv.as_slice(), &aad, payload.as_ref())),
-            // Dead in practice: the enc-algorithm match above never yields it.
-            AesVariant::Unrecognised(_) => {
-                Err(Error::InvalidKey(key::Operation::Encrypt, jwk.clone()))
-            }
-        }?;
-
-        let key = if let (Some(cek), Some(key_wrap)) = (&cek, key_wrap) {
-            Some(
-                key_wrap
-                    .wrap_key(kek.expose_secret(), cek)
-                    .map_err(|e| Error::Algorithm(e.to_string()))?
-                    .into(),
-            )
-        } else {
-            None
-        };
-
-        Ok((
-            Self {
-                parameters: Arc::new(Parameters {
-                    iv,
-                    aes_variant: variant,
-                    wrapped_key: key,
-                    aad_scope_flags: scope_flags,
-                }),
-                results: Results(None),
-            },
-            ciphertext,
-        ))
     }
 
     /// Begins decrypting a target whose block-type-specific data streams

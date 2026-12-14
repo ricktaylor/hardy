@@ -14,7 +14,7 @@ use hardy_bpv7::{
         self, Decrypted, DecryptingReader,
         encryptor::{self, Encryptor},
         key::{self, KeySet},
-        rfc9173::ScopeFlags,
+        rfc9173::{BcbAesGcm, ScopeFlags},
     },
     builder::Builder,
     creation_timestamp::CreationTimestamp,
@@ -88,9 +88,8 @@ fn encrypted_bundle(
     encryptor
         .encrypt_block(
             1,
-            encryptor::Context::AES_GCM(flags),
+            encryptor::Context::AES_GCM(BcbAesGcm::wrapped(key).aad_scope_flags(flags)),
             "ipn:2.1".parse().unwrap(),
-            key,
         )
         .expect("encrypt payload block");
     let encrypted_bytes = encryptor.rebuild().expect("rebuild encrypted bundle");
