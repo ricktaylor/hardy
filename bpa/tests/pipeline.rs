@@ -78,7 +78,7 @@ use hardy_bpv7::{
     bpsec::{
         Role, Roles, SecurityServices,
         encryptor::{self, Encryptor},
-        key::{EncAlgorithm, Key, KeyAlgorithm, KeySet, KeySource, Operation, Type as KeyType},
+        key::{Algorithm, EncAlgorithm, Key, KeySet, KeySource, Operation, Type as KeyType},
         rfc9173::ScopeFlags,
         signer::{self, Signer},
     },
@@ -578,7 +578,7 @@ fn generated_keys() -> (Key, Key) {
     };
     let sign_key = Key {
         key_type: octet_sequence(),
-        key_algorithm: Some(KeyAlgorithm::HS256),
+        key_algorithm: Some(Algorithm::HS256),
         enc_algorithm: None,
         operations: Some([Operation::Sign, Operation::Verify].into_iter().collect()),
         id: None,

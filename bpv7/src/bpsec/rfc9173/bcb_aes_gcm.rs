@@ -374,7 +374,7 @@ impl Operation {
         // through it instead of re-matching `jwk.key_algorithm`. `None`
         // means direct use of the KEK.
         let key_wrap = match &jwk.key_algorithm {
-            Some(key::KeyAlgorithm::Direct) | None => None,
+            Some(key::Algorithm::Direct) | None => None,
             Some(alg) => Some(
                 KeyWrap::from_bare_alg(*alg)
                     .ok_or_else(|| Error::InvalidKey(key::Operation::Encrypt, jwk.clone()))?,
@@ -589,7 +589,7 @@ impl Operation {
                 };
                 (held_key, Some(key_wrap.key_size()))
             }
-            (None, None | Some(key::KeyAlgorithm::Direct)) => {
+            (None, None | Some(key::Algorithm::Direct)) => {
                 (HeldKey::Direct(key), self.parameters.aes_variant.key_size())
             }
             (None, Some(_)) => return Err(Error::NoKey),
@@ -700,7 +700,7 @@ mod tests {
     use super::*;
     use crate::HashMap;
     use crate::bpsec::Error;
-    use crate::bpsec::key::{EncAlgorithm, KeyAlgorithm, KeySet, Type};
+    use crate::bpsec::key::{Algorithm, EncAlgorithm, KeySet, Type};
     use crate::bpsec::rfc9173::ScopeFlags;
 
     // RFC 9173 §4.3.1: decrypt must accept any IV of 8-16 bytes, not only 12.
@@ -765,7 +765,7 @@ mod tests {
         let source = "ipn:2.1".parse().unwrap();
         let held = KeySet::new(alloc::vec![Key {
             key_type: Type::octet_sequence(rand_bytes::<16>().unwrap()),
-            key_algorithm: Some(KeyAlgorithm::A128KW),
+            key_algorithm: Some(Algorithm::A128KW),
             enc_algorithm: Some(EncAlgorithm::A128GCM),
             operations: Some(
                 [key::Operation::UnwrapKey, key::Operation::Decrypt]

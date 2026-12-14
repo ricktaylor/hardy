@@ -59,7 +59,7 @@ pub struct Key {
 
     /// The key management algorithm, if applicable.
     #[cfg_attr(feature = "serde", serde(flatten))]
-    pub key_algorithm: Option<KeyAlgorithm>,
+    pub key_algorithm: Option<Algorithm>,
 
     /// The content encryption algorithm, if applicable.
     #[cfg_attr(feature = "serde", serde(flatten))]
@@ -237,7 +237,7 @@ pub enum Operation {
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(tag = "alg"))]
-pub enum KeyAlgorithm {
+pub enum Algorithm {
     /// Direct use of a shared symmetric key (no key wrapping).
     #[cfg_attr(feature = "serde", serde(rename = "dir"))]
     Direct,

@@ -33,7 +33,7 @@ use hardy_bpv7::{
     bpsec::{
         DecryptingReader,
         encryptor::{self, Encryptor},
-        key::{EncAlgorithm, Key, KeyAlgorithm, KeySet, KeySource, Operation, Type},
+        key::{Algorithm, EncAlgorithm, Key, KeySet, KeySource, Operation, Type},
         rfc9173::ScopeFlags,
         signer::{self, Signer},
     },
@@ -1220,7 +1220,7 @@ fn random_key(len: usize) -> Vec<u8> {
 fn sign_key() -> Key {
     Key {
         key_type: Type::octet_sequence(random_key(32)),
-        key_algorithm: Some(KeyAlgorithm::HS256),
+        key_algorithm: Some(Algorithm::HS256),
         enc_algorithm: None,
         operations: Some([Operation::Sign, Operation::Verify].into_iter().collect()),
         id: None,

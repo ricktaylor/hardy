@@ -11,7 +11,7 @@ use aes_kw::{
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::bpsec::key::KeyAlgorithm;
+use crate::bpsec::key::Algorithm;
 
 /// An AES key wrap (RFC 3394) failure.
 #[derive(Debug, Error)]
@@ -42,11 +42,11 @@ impl KeyWrap {
     /// algorithm — including the compound `HS*+A*KW` forms, which name a
     /// MAC alongside the wrap and so belong only to a context that
     /// performs one.
-    pub fn from_bare_alg(alg: KeyAlgorithm) -> Option<Self> {
+    pub fn from_bare_alg(alg: Algorithm) -> Option<Self> {
         match alg {
-            KeyAlgorithm::A128KW => Some(Self::Aes128),
-            KeyAlgorithm::A192KW => Some(Self::Aes192),
-            KeyAlgorithm::A256KW => Some(Self::Aes256),
+            Algorithm::A128KW => Some(Self::Aes128),
+            Algorithm::A192KW => Some(Self::Aes192),
+            Algorithm::A256KW => Some(Self::Aes256),
             _ => None,
         }
     }
@@ -54,19 +54,19 @@ impl KeyWrap {
     /// The cipher a JWK `alg` names in any form, bare or compound: the
     /// wrap half of an `HS*+A*KW` is the same AES-KW as the `A*KW` it
     /// ends in.
-    pub fn from_alg(alg: KeyAlgorithm) -> Option<Self> {
+    pub fn from_alg(alg: Algorithm) -> Option<Self> {
         match alg {
-            KeyAlgorithm::HS256_A128KW
-            | KeyAlgorithm::HS384_A128KW
-            | KeyAlgorithm::HS512_A128KW => Some(Self::Aes128),
+            Algorithm::HS256_A128KW | Algorithm::HS384_A128KW | Algorithm::HS512_A128KW => {
+                Some(Self::Aes128)
+            }
 
-            KeyAlgorithm::HS256_A192KW
-            | KeyAlgorithm::HS384_A192KW
-            | KeyAlgorithm::HS512_A192KW => Some(Self::Aes192),
+            Algorithm::HS256_A192KW | Algorithm::HS384_A192KW | Algorithm::HS512_A192KW => {
+                Some(Self::Aes192)
+            }
 
-            KeyAlgorithm::HS256_A256KW
-            | KeyAlgorithm::HS384_A256KW
-            | KeyAlgorithm::HS512_A256KW => Some(Self::Aes256),
+            Algorithm::HS256_A256KW | Algorithm::HS384_A256KW | Algorithm::HS512_A256KW => {
+                Some(Self::Aes256)
+            }
 
             alg => Self::from_bare_alg(alg),
         }

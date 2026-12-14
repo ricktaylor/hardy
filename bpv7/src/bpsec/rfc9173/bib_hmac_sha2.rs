@@ -354,26 +354,26 @@ fn ippt_prefix(
     Ok(())
 }
 
-fn as_variant(alg: Option<key::KeyAlgorithm>) -> Option<ShaVariant> {
+fn as_variant(alg: Option<key::Algorithm>) -> Option<ShaVariant> {
     match alg {
-        Some(key::KeyAlgorithm::HS256)
-        | Some(key::KeyAlgorithm::HS256_A128KW)
-        | Some(key::KeyAlgorithm::HS256_A192KW)
-        | Some(key::KeyAlgorithm::HS256_A256KW) => Some(ShaVariant::HMAC_256_256),
+        Some(key::Algorithm::HS256)
+        | Some(key::Algorithm::HS256_A128KW)
+        | Some(key::Algorithm::HS256_A192KW)
+        | Some(key::Algorithm::HS256_A256KW) => Some(ShaVariant::HMAC_256_256),
 
         None
-        | Some(key::KeyAlgorithm::HS384)
-        | Some(key::KeyAlgorithm::HS384_A128KW)
-        | Some(key::KeyAlgorithm::HS384_A192KW)
-        | Some(key::KeyAlgorithm::HS384_A256KW)
-        | Some(key::KeyAlgorithm::A128KW)
-        | Some(key::KeyAlgorithm::A192KW)
-        | Some(key::KeyAlgorithm::A256KW) => Some(ShaVariant::HMAC_384_384),
+        | Some(key::Algorithm::HS384)
+        | Some(key::Algorithm::HS384_A128KW)
+        | Some(key::Algorithm::HS384_A192KW)
+        | Some(key::Algorithm::HS384_A256KW)
+        | Some(key::Algorithm::A128KW)
+        | Some(key::Algorithm::A192KW)
+        | Some(key::Algorithm::A256KW) => Some(ShaVariant::HMAC_384_384),
 
-        Some(key::KeyAlgorithm::HS512)
-        | Some(key::KeyAlgorithm::HS512_A128KW)
-        | Some(key::KeyAlgorithm::HS512_A192KW)
-        | Some(key::KeyAlgorithm::HS512_A256KW) => Some(ShaVariant::HMAC_512_512),
+        Some(key::Algorithm::HS512)
+        | Some(key::Algorithm::HS512_A128KW)
+        | Some(key::Algorithm::HS512_A192KW)
+        | Some(key::Algorithm::HS512_A256KW) => Some(ShaVariant::HMAC_512_512),
 
         _ => None,
     }
@@ -703,7 +703,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        bpsec::key::{KeyAlgorithm, KeySet, Type},
+        bpsec::key::{Algorithm, KeySet, Type},
         builder::Builder,
         creation_timestamp::CreationTimestamp,
         reader::PlainReader,
@@ -735,17 +735,17 @@ mod tests {
         let verdicts = [
             (
                 ShaVariant::HMAC_256_256,
-                KeyAlgorithm::HS256_A128KW,
+                Algorithm::HS256_A128KW,
                 &random[..],
             ),
             (
                 ShaVariant::HMAC_512_512,
-                KeyAlgorithm::HS512_A128KW,
+                Algorithm::HS512_A128KW,
                 &random[..32],
             ),
             (
                 ShaVariant::HMAC_512_512,
-                KeyAlgorithm::HS512_A128KW,
+                Algorithm::HS512_A128KW,
                 &random[..],
             ),
         ]
@@ -824,7 +824,7 @@ mod tests {
         let source = "ipn:2.1".parse().unwrap();
         let held = KeySet::new(vec![Key {
             key_type: Type::octet_sequence(rand_bytes::<32>().unwrap()),
-            key_algorithm: Some(KeyAlgorithm::HS256),
+            key_algorithm: Some(Algorithm::HS256),
             operations: Some([key::Operation::Verify].into_iter().collect()),
             ..Key::default()
         }]);

@@ -371,7 +371,7 @@ mod tests {
         bpsec::{
             self,
             encryptor::{Context, Encryptor},
-            key::{self, EncAlgorithm, Key, KeyAlgorithm, Operation},
+            key::{self, Algorithm, EncAlgorithm, Key, Operation},
             rfc9173::ScopeFlags,
         },
         builder::Builder,
@@ -390,7 +390,7 @@ mod tests {
     fn aes_kw_key(bytes: Vec<u8>) -> Key {
         Key {
             key_type: key::Type::octet_sequence(bytes),
-            key_algorithm: Some(KeyAlgorithm::A128KW),
+            key_algorithm: Some(Algorithm::A128KW),
             enc_algorithm: Some(EncAlgorithm::A128GCM),
             operations: Some(HashSet::from([
                 Operation::Encrypt,

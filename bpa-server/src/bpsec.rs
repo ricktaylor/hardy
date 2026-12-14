@@ -320,7 +320,7 @@ mod tests {
         bpsec::{
             DecryptingReader, Role, Roles, SecurityServices,
             checks::Checked,
-            key::{EncAlgorithm, KeyAlgorithm, Type, Use},
+            key::{Algorithm, EncAlgorithm, Type, Use},
         },
         parse::{Parsed, parse},
     };
@@ -340,7 +340,7 @@ mod tests {
         Key {
             id: Some(kid.into()),
             key_type: Type::octet_sequence(rand_key_bytes(32)),
-            key_algorithm: Some(KeyAlgorithm::HS256),
+            key_algorithm: Some(Algorithm::HS256),
             operations: Some([Operation::Sign, Operation::Verify].into()),
             key_use: Some(Use::Signature),
             ..Default::default()
@@ -351,7 +351,7 @@ mod tests {
         Key {
             id: Some(kid.into()),
             key_type: Type::octet_sequence(rand_key_bytes(32)),
-            key_algorithm: Some(KeyAlgorithm::A256KW),
+            key_algorithm: Some(Algorithm::A256KW),
             enc_algorithm: Some(EncAlgorithm::A256GCM),
             operations: Some(
                 [
@@ -633,7 +633,7 @@ mod tests {
         let key = Key {
             id: Some("a2-key".into()),
             key_type: Type::octet_sequence(b"abcdefghijklmnop".to_vec()),
-            key_algorithm: Some(KeyAlgorithm::A128KW),
+            key_algorithm: Some(Algorithm::A128KW),
             enc_algorithm: Some(EncAlgorithm::A128GCM),
             operations: Some([Operation::UnwrapKey, Operation::Decrypt].into()),
             ..Default::default()

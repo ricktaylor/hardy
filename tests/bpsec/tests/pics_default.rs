@@ -68,7 +68,7 @@ fn generated_integrity_key() -> key::Key {
     SysRng.try_fill_bytes(&mut k).unwrap();
     key::Key {
         key_type: key::Type::octet_sequence(k.as_slice()),
-        key_algorithm: Some(key::KeyAlgorithm::HS384),
+        key_algorithm: Some(key::Algorithm::HS384),
         enc_algorithm: None,
         operations: Some(
             [key::Operation::Sign, key::Operation::Verify]

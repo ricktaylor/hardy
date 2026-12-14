@@ -1083,7 +1083,7 @@ mod tests {
     use hardy_bpv7::{
         bpsec::{
             encryptor::{self, Encryptor},
-            key::{self, EncAlgorithm, Key, KeyAlgorithm, KeySet, Operation},
+            key::{self, Algorithm, EncAlgorithm, Key, KeySet, Operation},
             signer::{self, Signer},
         },
         crc::CrcType,
@@ -1250,7 +1250,7 @@ mod tests {
             Protection::Signed => {
                 let key = Key {
                     key_type: key::Type::octet_sequence(k),
-                    key_algorithm: Some(KeyAlgorithm::HS256),
+                    key_algorithm: Some(Algorithm::HS256),
                     enc_algorithm: None,
                     operations: Some([Operation::Sign, Operation::Verify].into_iter().collect()),
                     id: None,
@@ -1662,7 +1662,7 @@ mod tests {
         SysRng.try_fill_bytes(&mut k).unwrap();
         let key = Key {
             key_type: key::Type::octet_sequence(k),
-            key_algorithm: Some(KeyAlgorithm::HS256),
+            key_algorithm: Some(Algorithm::HS256),
             enc_algorithm: None,
             operations: Some([Operation::Sign, Operation::Verify].into_iter().collect()),
             id: None,
@@ -2559,7 +2559,7 @@ mod tests {
     // A generated key for `operations`, its value immaterial.
     #[cfg(feature = "rfc9173")]
     fn generated_key(
-        algorithm: Option<KeyAlgorithm>,
+        algorithm: Option<Algorithm>,
         enc: Option<EncAlgorithm>,
         operations: [Operation; 2],
     ) -> Key {
@@ -2582,7 +2582,7 @@ mod tests {
     #[tokio::test]
     async fn the_payload_verify_stage_checks_only_plaintext_it_can() {
         let sign_key = generated_key(
-            Some(KeyAlgorithm::HS256),
+            Some(Algorithm::HS256),
             None,
             [Operation::Sign, Operation::Verify],
         );

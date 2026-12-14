@@ -1425,7 +1425,7 @@ async fn a_held_peek_reaches_the_deferred_payload_bib() {
         Bundle,
         bpsec::{
             // Aliased: the block `Type` is this file's.
-            key::{Key, KeyAlgorithm, KeySet, KeySource, Operation, Type as KeyType},
+            key::{Algorithm, Key, KeySet, KeySource, Operation, Type as KeyType},
             signer::{Context, Signer},
         },
     };
@@ -1445,7 +1445,7 @@ async fn a_held_peek_reaches_the_deferred_payload_bib() {
     SysRng.try_fill_bytes(&mut key_bytes).unwrap();
     let key = Key {
         key_type: KeyType::octet_sequence(key_bytes),
-        key_algorithm: Some(KeyAlgorithm::HS256),
+        key_algorithm: Some(Algorithm::HS256),
         enc_algorithm: None,
         operations: Some([Operation::Sign, Operation::Verify].into_iter().collect()),
         id: None,

@@ -152,7 +152,7 @@ mod tests {
     #[cfg(feature = "rfc9173")]
     use hardy_bpv7::{
         bpsec::{
-            key::{Key, KeyAlgorithm, KeySet, KeySource, Operation, Type},
+            key::{Algorithm, Key, KeySet, KeySource, Operation, Type},
             signer::{self, Signer},
         },
         builder::Builder,
@@ -331,7 +331,7 @@ mod tests {
     fn hmac_key(k: Vec<u8>) -> Key {
         Key {
             key_type: Type::octet_sequence(k),
-            key_algorithm: Some(KeyAlgorithm::HS256),
+            key_algorithm: Some(Algorithm::HS256),
             enc_algorithm: None,
             operations: Some([Operation::Sign, Operation::Verify].into_iter().collect()),
             id: None,
