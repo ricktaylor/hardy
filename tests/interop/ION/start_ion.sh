@@ -52,6 +52,7 @@ docker rm -f ion-interop-test 2>/dev/null || true
 echo "Starting ION (ipn:$ION_NODE_NUM.0) with STCP on port $ION_STCP_PORT..."
 docker run --rm \
     --name ion-interop-test \
+    --ulimit nofile=65536:65536 \
     --network host \
     --ipc=host \
     -e ION_NODE_NUM="$ION_NODE_NUM" \

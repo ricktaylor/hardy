@@ -179,8 +179,13 @@ log_step "Starting ION daemon with STCP CL..."
 
 docker rm -f ion-interop-test 2>/dev/null || true
 
+# ION forks each daemon and, before exec, closes every descriptor up to
+# RLIMIT_NOFILE (closeAllFileDescriptors in ici/library/platform_sm.c).
+# Docker can give a container a limit near 2^30, and the daemons then do not
+# start within the test's timeouts, so the container gets a bounded limit.
 ION_CONTAINER=$(docker run -d \
     --name ion-interop-test \
+    --ulimit nofile=65536:65536 \
     --network host \
     --ipc=host \
     -e ION_NODE_NUM="$ION_NODE_NUM" \
@@ -352,6 +357,7 @@ docker rm -f ion-interop-test 2>/dev/null || true
 
 ION_CONTAINER=$(docker run -d \
     --name ion-interop-test \
+    --ulimit nofile=65536:65536 \
     --network host \
     --ipc=host \
     -e ION_NODE_NUM="$ION_NODE_NUM" \
