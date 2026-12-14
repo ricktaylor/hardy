@@ -412,7 +412,7 @@ mod tests {
     use hardy_bpv7::{
         bpsec::{
             encryptor::{Context, Encryptor},
-            key::{EncAlgorithm, Key, Operation, Type},
+            key::{Algorithm, Key, Operation, Type},
             rfc9173::BcbAesGcm,
         },
         hop_info::HopInfo,
@@ -1088,8 +1088,7 @@ mod tests {
         SysRng.try_fill_bytes(&mut k).unwrap();
         let key = Key {
             key_type: Type::octet_sequence(k),
-            key_algorithm: None,
-            enc_algorithm: Some(EncAlgorithm::A256GCM),
+            key_algorithm: Some(Algorithm::A256GCM),
             operations: Some([Operation::Encrypt].into_iter().collect()),
             id: Some("ipn:1.1".into()),
             key_use: None,

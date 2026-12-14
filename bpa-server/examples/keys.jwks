@@ -12,7 +12,6 @@
       "kty": "oct",
       "k": "hJtXIZ2uSN5kbQfbtTNWbpdmhkV8FJG-Onbc6mxCcYg",
       "alg": "A256KW",
-      "enc": "A256GCM",
       "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"]
     }
   ]

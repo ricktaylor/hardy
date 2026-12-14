@@ -386,7 +386,7 @@ impl<'k> BibHmacSha2<'k> {
     /// Keys each BIB's HMAC with `key` itself.
     ///
     /// The signer refuses a key whose `key_ops` does not list `sign`, or
-    /// whose `alg` names a key wrap or no HMAC.
+    /// whose `alg` names an algorithm other than an HMAC.
     pub fn direct(key: &'k Key) -> Self {
         Self::new(Keying::Direct(key))
     }
@@ -396,15 +396,16 @@ impl<'k> BibHmacSha2<'k> {
     /// wrapped key parameter (RFC 9173 §3.8.2).
     ///
     /// The signer refuses a key-encryption key whose `key_ops` does not list
-    /// `wrapKey`, or that is not the length its `alg`'s key wrap takes;
-    /// without an `alg`, the key wrap is the one its length takes.
+    /// `wrapKey`, whose `alg` names an algorithm other than a key wrap, or
+    /// that is not the length its key wrap takes; without an `alg`, the key
+    /// wrap is the one its length takes.
     pub fn wrapped(kek: &'k Key) -> Self {
         Self::new(Keying::Wrapped(kek))
     }
 
-    /// Sets the SHA variant. Without one, it is the variant the key's `alg`
-    /// names, or HMAC 384/384, RFC 9173's default (§3.3.1); the signer
-    /// refuses one other than the variant the key's `alg` names.
+    /// Sets the SHA variant. Without one, it is the variant a direct key's
+    /// `alg` names, else HMAC 384/384, RFC 9173's default (§3.3.1); a direct
+    /// key computes only that variant, so the signer refuses another.
     #[must_use]
     pub fn sha_variant(self, sha_variant: ShaVariant) -> Self {
         Self {
@@ -446,8 +447,8 @@ impl<'k> BcbAesGcm<'k> {
     /// Encrypts each target with `key` itself, a content-encryption key.
     ///
     /// The encryptor refuses a key whose `key_ops` does not list `encrypt`,
-    /// whose `alg` is neither absent nor `dir`, or that is not the length the
-    /// AES variant takes.
+    /// whose `alg` names an algorithm other than an AES-GCM variant, or that
+    /// is not the length the AES variant takes.
     pub fn direct(key: &'k Key) -> Self {
         Self::new(Keying::Direct(key))
     }
@@ -457,15 +458,16 @@ impl<'k> BcbAesGcm<'k> {
     /// 9173 §4.8.2).
     ///
     /// The encryptor refuses a key-encryption key whose `key_ops` does not
-    /// list `wrapKey`, or that is not the length its `alg`'s key wrap takes;
-    /// without an `alg`, the key wrap is the one its length takes.
+    /// list `wrapKey`, whose `alg` names an algorithm other than a key wrap,
+    /// or that is not the length its key wrap takes; without an `alg`, the
+    /// key wrap is the one its length takes.
     pub fn wrapped(kek: &'k Key) -> Self {
         Self::new(Keying::Wrapped(kek))
     }
 
-    /// Sets the AES variant. Without one, it is the variant the key's `enc`
-    /// names, or A256GCM, RFC 9173's default (§4.3.2); the encryptor refuses
-    /// one other than the variant the key's `enc` names.
+    /// Sets the AES variant. Without one, it is the variant a direct key's
+    /// `alg` names, else A256GCM, RFC 9173's default (§4.3.2); a direct key
+    /// encrypts only under that variant, so the encryptor refuses another.
     #[must_use]
     pub fn aes_variant(self, aes_variant: AesVariant) -> Self {
         Self {

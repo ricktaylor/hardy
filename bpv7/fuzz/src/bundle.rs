@@ -207,8 +207,7 @@ pub fn test_bundle(orig_data: &[u8]) {
                 {
                     "kid": "ipn:2.1",
                     "kty": "oct",
-                    "alg": "dir",
-                    "enc": "A128GCM",
+                    "alg": "A128GCM",
                     "key_ops": ["decrypt"],
                     "k": "cXdlcnR5dWlvcGFzZGZnaA"
                 },
@@ -222,7 +221,7 @@ pub fn test_bundle(orig_data: &[u8]) {
                 {
                     "kid": "ipn:2.1",
                     "kty": "oct",
-                    "enc": "A256GCM",
+                    "alg": "A256GCM",
                     "key_ops": ["decrypt"],
                     "k": "cXdlcnR5dWlvcGFzZGZnaHF3ZXJ0eXVpb3Bhc2RmZ2g"
                 }

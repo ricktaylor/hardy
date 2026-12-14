@@ -294,35 +294,18 @@ fn ippt_prefix(
     Ok(())
 }
 
-// The SHA variant a key's `alg` names: an HMAC's, alone or with a key wrap,
-// and none for a bare key wrap or no `alg`.
-fn named_variant(alg: Option<key::Algorithm>) -> Option<ShaVariant> {
+// The SHA variant a direct key computes: the HMAC its `alg` names, RFC
+// 9173's default for a key without an `alg`, and none for a key whose `alg`
+// names no HMAC. A key without an `alg` takes one variant, not each a
+// context asks for, as RFC 9173 §6.2 bars one key from serving different
+// algorithms.
+fn direct_variant(alg: Option<key::Algorithm>) -> Option<ShaVariant> {
     match alg {
-        Some(key::Algorithm::HS256)
-        | Some(key::Algorithm::HS256_A128KW)
-        | Some(key::Algorithm::HS256_A192KW)
-        | Some(key::Algorithm::HS256_A256KW) => Some(ShaVariant::HMAC_256_256),
-        Some(key::Algorithm::HS384)
-        | Some(key::Algorithm::HS384_A128KW)
-        | Some(key::Algorithm::HS384_A192KW)
-        | Some(key::Algorithm::HS384_A256KW) => Some(ShaVariant::HMAC_384_384),
-        Some(key::Algorithm::HS512)
-        | Some(key::Algorithm::HS512_A128KW)
-        | Some(key::Algorithm::HS512_A192KW)
-        | Some(key::Algorithm::HS512_A256KW) => Some(ShaVariant::HMAC_512_512),
-        _ => None,
-    }
-}
-
-// The SHA variant a key verifies under: the one its `alg` names, else RFC
-// 9173's default for a key without an `alg` or with a bare key wrap.
-fn as_variant(alg: Option<key::Algorithm>) -> Option<ShaVariant> {
-    match alg {
-        None
-        | Some(key::Algorithm::A128KW)
-        | Some(key::Algorithm::A192KW)
-        | Some(key::Algorithm::A256KW) => Some(ShaVariant::default()),
-        alg => named_variant(alg),
+        None => Some(ShaVariant::default()),
+        Some(key::Algorithm::HS256) => Some(ShaVariant::HMAC_256_256),
+        Some(key::Algorithm::HS384) => Some(ShaVariant::HMAC_384_384),
+        Some(key::Algorithm::HS512) => Some(ShaVariant::HMAC_512_512),
+        Some(_) => None,
     }
 }
 
@@ -451,9 +434,10 @@ impl<'k> BibHmacSha2<'k> {
     // The SHA variant, the key and, under key wrap, its AES key wrap, or the
     // key's refusal (`InvalidKey`): a `key_ops` that does not list the
     // operation the keying needs (`sign` direct, `wrapKey` wrapped), a key
-    // that is not an octet sequence, a direct key whose `alg` names a key
-    // wrap or no HMAC, a key-encryption key that is not the length its key
-    // wrap takes, or a variant other than the one the key's `alg` names.
+    // that is not an octet sequence, a direct key whose `alg` names an
+    // algorithm other than an HMAC or a variant other than the one supplied,
+    // or a key-encryption key whose `alg` names an algorithm other than a key
+    // wrap or that is not the length its key wrap takes.
     fn key_and_variant(&self) -> Result<(ShaVariant, &'k [u8], Option<KeyWrap>), Error> {
         let (jwk, operation) = match self.keying {
             Keying::Direct(key) => (key, key::Operation::Sign),
@@ -469,31 +453,23 @@ impl<'k> BibHmacSha2<'k> {
             return Err(invalid());
         };
         let key = key.expose_secret();
-        let named = named_variant(jwk.key_algorithm);
-        let sha_variant = match (self.sha_variant, named) {
-            (Some(ShaVariant::Unrecognised(_)), _) => return Err(Error::UnsupportedOperation),
-            (Some(supplied), Some(named)) if supplied != named => return Err(invalid()),
-            (Some(supplied), _) => supplied,
-            (None, named) => named.unwrap_or_default(),
-        };
-        let key_wrap = match self.keying {
+        if let Some(ShaVariant::Unrecognised(_)) = self.sha_variant {
+            return Err(Error::UnsupportedOperation);
+        }
+        match self.keying {
             Keying::Direct(_) => {
-                if jwk.key_algorithm.is_some_and(|alg| {
-                    KeyWrap::from_alg(alg).is_some() || named_variant(Some(alg)).is_none()
-                }) {
-                    return Err(invalid());
+                let named = direct_variant(jwk.key_algorithm).ok_or_else(invalid)?;
+                match self.sha_variant {
+                    Some(supplied) if supplied != named => Err(invalid()),
+                    _ => Ok((named, key, None)),
                 }
-                None
             }
-            Keying::Wrapped(_) => Some(
-                match jwk.key_algorithm {
-                    None => KeyWrap::from_len(key.len()),
-                    Some(alg) => KeyWrap::from_alg(alg).filter(|w| w.key_size() == key.len()),
-                }
-                .ok_or_else(invalid)?,
-            ),
-        };
-        Ok((sha_variant, key, key_wrap))
+            Keying::Wrapped(_) => {
+                let key_wrap =
+                    KeyWrap::from_kek(jwk.key_algorithm, key.len()).ok_or_else(invalid)?;
+                Ok((self.sha_variant.unwrap_or_default(), key, Some(key_wrap)))
+            }
+        }
     }
 }
 
@@ -668,39 +644,29 @@ impl Operation {
     /// Returns the key `jwk` holds for this operation, in key-wrap mode a
     /// key-encryption key with the AES key wrap that unwraps the wrapped key
     /// parameter, in direct mode the HMAC key itself, or `None` when it does
-    /// not fit: its `key_ops` does not list `unwrapKey` where the operation
-    /// carries a wrapped key, its `alg` names another SHA variant, names a
-    /// key wrap where the operation carries no wrapped key or none where it
-    /// carries one, it is not an octet sequence, or a key-encryption key is
-    /// not the length its key wrap takes.
+    /// not fit: it is not an octet sequence; a key-encryption key's
+    /// `key_ops` does not list `unwrapKey`, its `alg` names an algorithm
+    /// other than a key wrap, or it is not the length its key wrap takes; or
+    /// a direct key computes a variant other than the operation's.
     fn held_key<'a>(&'a self, jwk: &'a Key) -> Option<HeldKey<'a>> {
-        if self.parameters.wrapped_key.is_some()
-            && let Some(ops) = &jwk.operations
-            && !ops.contains(&key::Operation::UnwrapKey)
-        {
-            return None;
-        }
-        if Some(self.parameters.sha_variant) != as_variant(jwk.key_algorithm) {
-            return None;
-        }
         let key::Type::OctetSequence { key } = &jwk.key_type else {
             return None;
         };
         let key = key.expose_secret();
-        match (
-            &self.parameters.wrapped_key,
-            jwk.key_algorithm.and_then(KeyWrap::from_alg),
-        ) {
-            (Some(wrapped_key), Some(key_wrap)) if key.len() == key_wrap.key_size() => {
-                Some(HeldKey::Wrapped {
-                    kek: key,
-                    key_wrap,
-                    wrapped_key,
-                })
-            }
-            (None, None) => Some(HeldKey::Direct(key)),
-            _ => None,
+        let Some(wrapped_key) = &self.parameters.wrapped_key else {
+            return (direct_variant(jwk.key_algorithm) == Some(self.parameters.sha_variant))
+                .then_some(HeldKey::Direct(key));
+        };
+        if let Some(ops) = &jwk.operations
+            && !ops.contains(&key::Operation::UnwrapKey)
+        {
+            return None;
         }
+        Some(HeldKey::Wrapped {
+            kek: key,
+            key_wrap: KeyWrap::from_kek(jwk.key_algorithm, key.len())?,
+            wrapped_key,
+        })
     }
 
     pub(crate) fn emit_context(&self, encoder: &mut Encoder, source: &Eid) {
@@ -775,23 +741,11 @@ mod tests {
         let kek = rand_bytes::<16>().unwrap();
         let random = rand_bytes::<64>().unwrap();
         let verdicts = [
-            (
-                ShaVariant::HMAC_256_256,
-                Algorithm::HS256_A128KW,
-                &random[..],
-            ),
-            (
-                ShaVariant::HMAC_512_512,
-                Algorithm::HS512_A128KW,
-                &random[..32],
-            ),
-            (
-                ShaVariant::HMAC_512_512,
-                Algorithm::HS512_A128KW,
-                &random[..],
-            ),
+            (ShaVariant::HMAC_256_256, &random[..]),
+            (ShaVariant::HMAC_512_512, &random[..32]),
+            (ShaVariant::HMAC_512_512, &random[..]),
         ]
-        .map(|(variant, key_algorithm, hmac_key)| {
+        .map(|(variant, hmac_key)| {
             let block_key = BlockKey {
                 sha_variant: variant,
                 key: &kek,
@@ -801,7 +755,7 @@ mod tests {
             let operation = Operation::sign(&block_key, ScopeFlags::NONE, args()).unwrap();
             let keys = KeySet::new(vec![Key {
                 key_type: Type::octet_sequence(kek.clone()),
-                key_algorithm: Some(key_algorithm),
+                key_algorithm: Some(Algorithm::A128KW),
                 operations: Some(
                     [key::Operation::UnwrapKey, key::Operation::Verify]
                         .into_iter()

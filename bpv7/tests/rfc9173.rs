@@ -208,7 +208,6 @@ fn rfc9173_appendix_a_2() {
             "kid": "ipn:2.1",
             "kty": "oct",
             "alg": "A128KW",
-            "enc": "A128GCM",
             "key_ops": ["unwrapKey", "decrypt"],
             "k": "YWJjZGVmZ2hpamtsbW5vcA"
         }]
@@ -238,7 +237,6 @@ fn rfc9173_payloads_decrypt_as_they_stream() {
             "kid": "ipn:2.1",
             "kty": "oct",
             "alg": "A128KW",
-            "enc": "A128GCM",
             "key_ops": ["unwrapKey", "decrypt"],
             "k": "YWJjZGVmZ2hpamtsbW5vcA"
         }]
@@ -258,7 +256,7 @@ fn rfc9173_payloads_decrypt_as_they_stream() {
         "keys": [{
             "kid": "ipn:2.1",
             "kty": "oct",
-            "enc": "A256GCM",
+            "alg": "A256GCM",
             "key_ops": ["decrypt"],
             "k": "cXdlcnR5dWlvcGFzZGZnaHF3ZXJ0eXVpb3Bhc2RmZ2g"
         }]
@@ -330,8 +328,7 @@ fn rfc9173_appendix_a_3() {
             {
                 "kid": "ipn:2.1",
                 "kty": "oct",
-                "alg": "dir",
-                "enc": "A128GCM",
+                "alg": "A128GCM",
                 "key_ops": ["decrypt"],
                 "k": "cXdlcnR5dWlvcGFzZGZnaA"
             }
@@ -373,7 +370,7 @@ fn rfc9173_appendix_a_4() {
             {
                 "kid": "ipn:2.1",
                 "kty": "oct",
-                "enc": "A256GCM",
+                "alg": "A256GCM",
                 "key_ops": ["decrypt"],
                 "k": "cXdlcnR5dWlvcGFzZGZnaHF3ZXJ0eXVpb3Bhc2RmZ2g"
             }
@@ -414,7 +411,7 @@ fn test_wrapped_key_sign_and_verify() {
     let kek: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
-        "alg": "HS256+A128KW",
+        "alg": "A128KW",
         "key_ops": ["sign", "verify", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -462,7 +459,7 @@ fn test_wrapped_key_wrong_kek() {
     let sign_kek: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
-        "alg": "HS256+A128KW",
+        "alg": "A128KW",
         "key_ops": ["sign", "wrapKey"],
         "k": kek_k
     }))
@@ -484,7 +481,7 @@ fn test_wrapped_key_wrong_kek() {
     let wrong_kek: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
-        "alg": "HS256+A128KW",
+        "alg": "A128KW",
         "key_ops": ["verify", "unwrapKey"],
         "k": wrong_k
     }))
@@ -608,7 +605,7 @@ fn a_bib_key_that_does_not_fit_the_operation_is_no_key() {
     .unwrap();
     let kek: Key = from_value(json!({
         "kty": "oct",
-        "alg": "HS256+A128KW",
+        "alg": "A128KW",
         "key_ops": ["sign", "wrapKey"],
         "k": rand_k(16)
     }))
@@ -634,7 +631,7 @@ fn a_bib_key_that_does_not_fit_the_operation_is_no_key() {
             BibHmacSha2::wrapped(&kek),
             json!({
                 "kty": "oct",
-                "alg": "HS256+A128KW",
+                "alg": "A128KW",
                 "key_ops": ["verify", "unwrapKey"],
                 "k": rand_k(24)
             }),
@@ -650,13 +647,12 @@ fn a_bib_key_that_does_not_fit_the_operation_is_no_key() {
             }),
         ),
         (
-            "an HS256+A128KW key against a direct operation",
+            "a key without an alg against a direct HMAC 256/256 operation",
             BibHmacSha2::direct(&hs256),
             json!({
                 "kty": "oct",
-                "alg": "HS256+A128KW",
-                "key_ops": ["verify", "unwrapKey"],
-                "k": rand_k(16)
+                "key_ops": ["verify"],
+                "k": rand_k(32)
             }),
         ),
         (
@@ -685,21 +681,21 @@ fn a_bib_key_that_does_not_fit_the_operation_is_no_key() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-// A key-encryption key that fits a wrapped-key BIB, here for the 32-byte
-// A256KW, unwraps its HMAC key and verifies it.
+// A key-encryption key that fits a wrapped-key BIB, here one without an
+// `alg`, which takes the A256KW its 32 bytes name, unwraps its HMAC key and
+// verifies it.
 #[test]
 fn a_bib_key_that_fits_the_operation_verifies() {
     let k = rand_k(32);
     let signing_key: Key = from_value(json!({
         "kty": "oct",
-        "alg": "HS256+A256KW",
+        "alg": "A256KW",
         "key_ops": ["sign", "wrapKey"],
         "k": k
     }))
     .unwrap();
     let held_key = from_value(json!({
         "kty": "oct",
-        "alg": "HS256+A256KW",
         "key_ops": ["verify", "unwrapKey"],
         "k": k
     }))
@@ -718,15 +714,30 @@ fn a_bib_key_that_fits_the_operation_verifies() {
 fn a_bcb_key_that_does_not_fit_the_operation_is_no_key() {
     let wrapping = enc_key();
     let direct = direct_enc_key();
+    let a128gcm: Key = from_value(json!({
+        "kty": "oct",
+        "alg": "A128GCM",
+        "key_ops": ["encrypt"],
+        "k": rand_k(16)
+    }))
+    .unwrap();
     let rows = [
         (
-            "an A256GCM key against an A128GCM operation",
-            BcbAesGcm::wrapped(&wrapping),
+            "a 32-byte A128GCM key against an A256GCM operation",
+            BcbAesGcm::direct(&direct),
             json!({
                 "kty": "oct",
-                "alg": "A128KW",
-                "enc": "A256GCM",
-                "key_ops": ["decrypt", "unwrapKey"],
+                "alg": "A128GCM",
+                "key_ops": ["decrypt"],
+                "k": rand_k(32)
+            }),
+        ),
+        (
+            "a key without an alg against an A128GCM operation",
+            BcbAesGcm::direct(&a128gcm),
+            json!({
+                "kty": "oct",
+                "key_ops": ["decrypt"],
                 "k": rand_k(16)
             }),
         ),
@@ -736,7 +747,6 @@ fn a_bcb_key_that_does_not_fit_the_operation_is_no_key() {
             json!({
                 "kty": "EC",
                 "alg": "A128KW",
-                "enc": "A128GCM",
                 "key_ops": ["decrypt", "unwrapKey"]
             }),
         ),
@@ -746,7 +756,6 @@ fn a_bcb_key_that_does_not_fit_the_operation_is_no_key() {
             json!({
                 "kty": "oct",
                 "alg": "A128KW",
-                "enc": "A128GCM",
                 "key_ops": ["decrypt", "unwrapKey"],
                 "k": rand_k(24)
             }),
@@ -756,8 +765,7 @@ fn a_bcb_key_that_does_not_fit_the_operation_is_no_key() {
             BcbAesGcm::wrapped(&wrapping),
             json!({
                 "kty": "oct",
-                "alg": "dir",
-                "enc": "A128GCM",
+                "alg": "A128GCM",
                 "key_ops": ["decrypt", "unwrapKey"],
                 "k": rand_k(16)
             }),
@@ -767,8 +775,7 @@ fn a_bcb_key_that_does_not_fit_the_operation_is_no_key() {
             BcbAesGcm::direct(&direct),
             json!({
                 "kty": "oct",
-                "alg": "dir",
-                "enc": "A256GCM",
+                "alg": "A256GCM",
                 "key_ops": ["decrypt"],
                 "k": rand_k(16)
             }),
@@ -779,7 +786,6 @@ fn a_bcb_key_that_does_not_fit_the_operation_is_no_key() {
             json!({
                 "kty": "oct",
                 "alg": "A256KW",
-                "enc": "A256GCM",
                 "key_ops": ["decrypt"],
                 "k": rand_k(32)
             }),
@@ -800,22 +806,20 @@ fn a_bcb_key_that_does_not_fit_the_operation_is_no_key() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-// A direct key with no `enc` fits an A256GCM operation, the variant an
-// absent `enc` names, and decrypts it.
+// A direct key without an `alg` fits an A256GCM operation, RFC 9173's
+// default variant, and decrypts it.
 #[test]
 fn a_bcb_key_that_fits_the_operation_decrypts() {
     let k = rand_k(32);
     let encrypting_key: Key = from_value(json!({
         "kty": "oct",
-        "alg": "dir",
-        "enc": "A256GCM",
+        "alg": "A256GCM",
         "key_ops": ["encrypt"],
         "k": k
     }))
     .unwrap();
     let held_key = from_value(json!({
         "kty": "oct",
-        "alg": "dir",
         "key_ops": ["decrypt"],
         "k": k
     }))
@@ -849,14 +853,14 @@ fn a_bib_key_not_permitted_to_unwrap_is_no_key() {
     let k = rand_k(16);
     let signing_key: Key = from_value(json!({
         "kty": "oct",
-        "alg": "HS256+A128KW",
+        "alg": "A128KW",
         "key_ops": ["sign", "wrapKey"],
         "k": k
     }))
     .unwrap();
     let held_key = from_value(json!({
         "kty": "oct",
-        "alg": "HS256+A128KW",
+        "alg": "A128KW",
         "key_ops": ["verify"],
         "k": k
     }))
@@ -879,7 +883,6 @@ fn a_bcb_key_not_permitted_to_unwrap_is_no_key() {
     let encrypting_key: Key = from_value(json!({
         "kty": "oct",
         "alg": "A128KW",
-        "enc": "A128GCM",
         "key_ops": ["encrypt", "wrapKey"],
         "k": k
     }))
@@ -887,7 +890,6 @@ fn a_bcb_key_not_permitted_to_unwrap_is_no_key() {
     let held_key = from_value(json!({
         "kty": "oct",
         "alg": "A128KW",
-        "enc": "A128GCM",
         "key_ops": ["decrypt"],
         "k": k
     }))
@@ -928,7 +930,7 @@ fn a_wrapped_key_unwraps_under_the_first_held_key_that_unwraps_it() {
     let bib_k = rand_k(16);
     let signing_kek: Key = from_value(json!({
         "kty": "oct",
-        "alg": "HS256+A128KW",
+        "alg": "A128KW",
         "key_ops": ["sign", "wrapKey"],
         "k": bib_k
     }))
@@ -936,14 +938,14 @@ fn a_wrapped_key_unwraps_under_the_first_held_key_that_unwraps_it() {
     let bib_keys = KeySet::new(vec![
         from_value(json!({
             "kty": "oct",
-            "alg": "HS256+A128KW",
+            "alg": "A128KW",
             "key_ops": ["verify", "unwrapKey"],
             "k": rand_k(16)
         }))
         .unwrap(),
         from_value(json!({
             "kty": "oct",
-            "alg": "HS256+A128KW",
+            "alg": "A128KW",
             "key_ops": ["verify", "unwrapKey"],
             "k": bib_k
         }))
@@ -953,7 +955,6 @@ fn a_wrapped_key_unwraps_under_the_first_held_key_that_unwraps_it() {
     let encrypting_kek: Key = from_value(json!({
         "kty": "oct",
         "alg": "A128KW",
-        "enc": "A128GCM",
         "key_ops": ["encrypt", "wrapKey"],
         "k": bcb_k
     }))
@@ -962,7 +963,6 @@ fn a_wrapped_key_unwraps_under_the_first_held_key_that_unwraps_it() {
         from_value(json!({
             "kty": "oct",
             "alg": "A128KW",
-            "enc": "A128GCM",
             "key_ops": ["decrypt", "unwrapKey"],
             "k": rand_k(16)
         }))
@@ -970,7 +970,6 @@ fn a_wrapped_key_unwraps_under_the_first_held_key_that_unwraps_it() {
         from_value(json!({
             "kty": "oct",
             "alg": "A128KW",
-            "enc": "A128GCM",
             "key_ops": ["decrypt", "unwrapKey"],
             "k": bcb_k
         }))
@@ -994,8 +993,7 @@ fn a_bcb_key_is_the_first_held_key_that_fits() {
     let direct_k = rand_k(32);
     let direct_key: Key = from_value(json!({
         "kty": "oct",
-        "alg": "dir",
-        "enc": "A256GCM",
+        "alg": "A256GCM",
         "key_ops": ["encrypt"],
         "k": direct_k
     }))
@@ -1003,16 +1001,14 @@ fn a_bcb_key_is_the_first_held_key_that_fits() {
     let direct_keys = KeySet::new(vec![
         from_value(json!({
             "kty": "oct",
-            "alg": "dir",
-            "enc": "A128GCM",
+            "alg": "A128GCM",
             "key_ops": ["decrypt"],
             "k": rand_k(16)
         }))
         .unwrap(),
         from_value(json!({
             "kty": "oct",
-            "alg": "dir",
-            "enc": "A256GCM",
+            "alg": "A256GCM",
             "key_ops": ["decrypt"],
             "k": direct_k
         }))
@@ -1022,7 +1018,6 @@ fn a_bcb_key_is_the_first_held_key_that_fits() {
     let encrypting_kek: Key = from_value(json!({
         "kty": "oct",
         "alg": "A128KW",
-        "enc": "A128GCM",
         "key_ops": ["encrypt", "wrapKey"],
         "k": kek_k
     }))
@@ -1030,8 +1025,7 @@ fn a_bcb_key_is_the_first_held_key_that_fits() {
     let wrapped_keys = KeySet::new(vec![
         from_value(json!({
             "kty": "oct",
-            "alg": "dir",
-            "enc": "A128GCM",
+            "alg": "A128GCM",
             "key_ops": ["decrypt"],
             "k": rand_k(16)
         }))
@@ -1039,7 +1033,6 @@ fn a_bcb_key_is_the_first_held_key_that_fits() {
         from_value(json!({
             "kty": "oct",
             "alg": "A128KW",
-            "enc": "A128GCM",
             "key_ops": ["decrypt", "unwrapKey"],
             "k": kek_k
         }))
@@ -1055,15 +1048,11 @@ fn a_bcb_key_is_the_first_held_key_that_fits() {
     );
 }
 
-// An octet-sequence key `len` bytes long, without an `alg` or an `enc`
-// where `None`.
-fn octet_key(alg: Option<&str>, enc: Option<&str>, key_ops: &[&str], len: usize) -> Key {
+// An octet-sequence key `len` bytes long, without an `alg` where `None`.
+fn octet_key(alg: Option<&str>, key_ops: &[&str], len: usize) -> Key {
     let mut jwk = json!({ "kty": "oct", "key_ops": key_ops, "k": rand_k(len) });
     if let Some(alg) = alg {
         jwk["alg"] = json!(alg);
-    }
-    if let Some(enc) = enc {
-        jwk["enc"] = json!(enc);
     }
     from_value(jwk).unwrap()
 }
@@ -1129,18 +1118,18 @@ fn bcb_parameters(context: BcbAesGcm<'_>) -> Result<(AesVariant, Option<usize>),
     ))
 }
 
-// A BIB's SHA variant is the one its context sets, else the one the key's
-// `alg` names, else HMAC 384/384 (RFC 9173 §3.3.1). Under key wrap the BIB
-// carries an HMAC key of the variant's length (§3.5), wrapped by a
-// key-encryption key that need not permit signing, and an `alg`-less
-// key-encryption key wraps with the key wrap its length takes.
+// A BIB's SHA variant is the one a direct key's `alg` names, HMAC 384/384
+// (RFC 9173 §3.3.1) for a direct key without one, and under key wrap the
+// one the context sets, else HMAC 384/384. Under key wrap the BIB carries
+// an HMAC key of the variant's length (§3.5), wrapped by a key-encryption
+// key that need not permit signing, and an `alg`-less key-encryption key
+// wraps with the key wrap its length takes.
 #[test]
 fn a_bib_carries_the_sha_variant_its_context_and_key_name() {
-    let alg_less_key = octet_key(None, None, &["sign"], 32);
-    let hs256 = octet_key(Some("HS256"), None, &["sign"], 32);
-    let hs512_kek = octet_key(Some("HS512+A128KW"), None, &["wrapKey"], 16);
-    let bare_kek = octet_key(Some("A128KW"), None, &["wrapKey"], 16);
-    let alg_less_kek = octet_key(None, None, &["wrapKey"], 24);
+    let alg_less_key = octet_key(None, &["sign"], 32);
+    let hs256 = octet_key(Some("HS256"), &["sign"], 32);
+    let kek = octet_key(Some("A128KW"), &["wrapKey"], 16);
+    let alg_less_kek = octet_key(None, &["wrapKey"], 24);
     let rows = [
         (
             "an alg-less key",
@@ -1148,24 +1137,24 @@ fn a_bib_carries_the_sha_variant_its_context_and_key_name() {
             (ShaVariant::HMAC_384_384, None),
         ),
         (
-            "a variant the context sets",
-            BibHmacSha2::direct(&alg_less_key).sha_variant(ShaVariant::HMAC_512_512),
-            (ShaVariant::HMAC_512_512, None),
-        ),
-        (
             "an HS256 key",
             BibHmacSha2::direct(&hs256),
             (ShaVariant::HMAC_256_256, None),
         ),
         (
-            "an HS512+A128KW key-encryption key",
-            BibHmacSha2::wrapped(&hs512_kek),
-            (ShaVariant::HMAC_512_512, Some(72)),
+            "an HS256 key and the variant it names",
+            BibHmacSha2::direct(&hs256).sha_variant(ShaVariant::HMAC_256_256),
+            (ShaVariant::HMAC_256_256, None),
         ),
         (
-            "a bare A128KW key-encryption key",
-            BibHmacSha2::wrapped(&bare_kek),
+            "an A128KW key-encryption key",
+            BibHmacSha2::wrapped(&kek),
             (ShaVariant::HMAC_384_384, Some(56)),
+        ),
+        (
+            "a variant the context sets under key wrap",
+            BibHmacSha2::wrapped(&kek).sha_variant(ShaVariant::HMAC_512_512),
+            (ShaVariant::HMAC_512_512, Some(72)),
         ),
         (
             "an alg-less 24-byte key-encryption key",
@@ -1185,18 +1174,18 @@ fn a_bib_carries_the_sha_variant_its_context_and_key_name() {
 }
 
 // `sign_block` refuses, before it queues the target, a key that does not
-// fit its keying: a direct key lists `sign` and names an HMAC or nothing, a
-// key-encryption key lists `wrapKey` and is the length its key wrap takes,
-// and a variant the context sets agrees with the one the key's `alg` names.
+// fit its keying: a direct key lists `sign`, names an HMAC or nothing, and
+// computes the variant its `alg` names, HMAC 384/384 without one; a
+// key-encryption key lists `wrapKey`, names a key wrap or nothing, and is
+// the length its key wrap takes.
 #[test]
 fn sign_block_refuses_a_key_that_does_not_fit_its_keying() {
-    let verify_only_key = octet_key(Some("HS256"), None, &["verify"], 32);
-    let hs256 = octet_key(Some("HS256"), None, &["sign", "wrapKey"], 32);
-    let kek = octet_key(Some("HS256+A128KW"), None, &["sign", "wrapKey"], 16);
-    let bare_kek = octet_key(Some("A128KW"), None, &["sign", "wrapKey"], 16);
-    let sign_only_kek = octet_key(Some("HS256+A128KW"), None, &["sign"], 16);
-    let long_kek = octet_key(Some("HS256+A128KW"), None, &["wrapKey"], 24);
-    let alg_less_key = octet_key(None, None, &["sign", "wrapKey"], 20);
+    let verify_only_key = octet_key(Some("HS256"), &["verify"], 32);
+    let hs256 = octet_key(Some("HS256"), &["sign", "wrapKey"], 32);
+    let kek = octet_key(Some("A128KW"), &["sign", "wrapKey"], 16);
+    let sign_only_kek = octet_key(Some("A128KW"), &["sign"], 16);
+    let long_kek = octet_key(Some("A128KW"), &["wrapKey"], 24);
+    let alg_less_key = octet_key(None, &["sign", "wrapKey"], 20);
     let rows = [
         (
             "a direct key without sign",
@@ -1204,18 +1193,18 @@ fn sign_block_refuses_a_key_that_does_not_fit_its_keying() {
             key::Operation::Sign,
         ),
         (
-            "an HS256+A128KW key as a direct key",
+            "an A128KW key as a direct key",
             BibHmacSha2::direct(&kek),
-            key::Operation::Sign,
-        ),
-        (
-            "a bare A128KW key as a direct key",
-            BibHmacSha2::direct(&bare_kek),
             key::Operation::Sign,
         ),
         (
             "a variant other than the direct key's",
             BibHmacSha2::direct(&hs256).sha_variant(ShaVariant::HMAC_512_512),
+            key::Operation::Sign,
+        ),
+        (
+            "a variant other than the default for an alg-less direct key",
+            BibHmacSha2::direct(&alg_less_key).sha_variant(ShaVariant::HMAC_512_512),
             key::Operation::Sign,
         ),
         (
@@ -1236,11 +1225,6 @@ fn sign_block_refuses_a_key_that_does_not_fit_its_keying() {
         (
             "an alg-less key no key wrap takes",
             BibHmacSha2::wrapped(&alg_less_key),
-            key::Operation::WrapKey,
-        ),
-        (
-            "a variant other than the key-encryption key's",
-            BibHmacSha2::wrapped(&kek).sha_variant(ShaVariant::HMAC_384_384),
             key::Operation::WrapKey,
         ),
     ];
@@ -1270,18 +1254,18 @@ fn sign_block_refuses_a_key_that_does_not_fit_its_keying() {
     );
 }
 
-// A BCB's AES variant is the one its context sets, else the one the key's
-// `enc` names, else A256GCM (RFC 9173 §4.3.2). Under key wrap the BCB
-// carries a content-encryption key of the variant's length, wrapped by a
+// A BCB's AES variant is the one a direct key's `alg` names, A256GCM (RFC
+// 9173 §4.3.2) for a direct key without one, and under key wrap the one the
+// context sets, else A256GCM. Under key wrap the BCB carries a
+// content-encryption key of the variant's length, wrapped by a
 // key-encryption key that need not permit encryption, and an `alg`-less
 // key-encryption key wraps with the key wrap its length takes.
 #[test]
 fn a_bcb_carries_the_aes_variant_its_context_and_key_name() {
-    let a128gcm_key = octet_key(None, Some("A128GCM"), &["encrypt"], 16);
-    let alg_less_key = octet_key(None, None, &["encrypt"], 32);
-    let short_key = octet_key(Some("dir"), None, &["encrypt"], 16);
-    let kek = octet_key(Some("A128KW"), None, &["wrapKey"], 16);
-    let alg_less_kek = octet_key(None, None, &["wrapKey"], 24);
+    let a128gcm_key = octet_key(Some("A128GCM"), &["encrypt"], 16);
+    let alg_less_key = octet_key(None, &["encrypt"], 32);
+    let kek = octet_key(Some("A128KW"), &["wrapKey"], 16);
+    let alg_less_kek = octet_key(None, &["wrapKey"], 24);
     let rows = [
         (
             "an A128GCM key",
@@ -1294,8 +1278,8 @@ fn a_bcb_carries_the_aes_variant_its_context_and_key_name() {
             (AesVariant::A256GCM, None),
         ),
         (
-            "a variant the context sets",
-            BcbAesGcm::direct(&short_key).aes_variant(AesVariant::A128GCM),
+            "an A128GCM key and the variant it names",
+            BcbAesGcm::direct(&a128gcm_key).aes_variant(AesVariant::A128GCM),
             (AesVariant::A128GCM, None),
         ),
         (
@@ -1321,20 +1305,19 @@ fn a_bcb_carries_the_aes_variant_its_context_and_key_name() {
 }
 
 // `encrypt_block` refuses, before it queues the target, a key that does not
-// fit its keying: a direct key lists `encrypt`, has no `alg` or `dir` and
-// is the AES variant's length, a key-encryption key lists `wrapKey` and is
-// the length its key wrap takes, and a variant the context sets agrees with
-// the one the key's `enc` names.
+// fit its keying: a direct key lists `encrypt`, names an AES-GCM variant or
+// nothing, encrypts under the variant its `alg` names, A256GCM without one,
+// and is that variant's length; a key-encryption key lists `wrapKey`, names
+// a key wrap or nothing, and is the length its key wrap takes.
 #[test]
 fn encrypt_block_refuses_a_key_that_does_not_fit_its_keying() {
-    let decrypt_only_key = octet_key(Some("dir"), None, &["decrypt"], 32);
-    let kek = octet_key(Some("A128KW"), Some("A128GCM"), &["encrypt", "wrapKey"], 16);
-    let short_key = octet_key(None, None, &["encrypt"], 16);
-    let a128gcm_key = octet_key(None, Some("A128GCM"), &["encrypt"], 16);
-    let dir_key = octet_key(Some("dir"), None, &["encrypt", "wrapKey"], 32);
-    let encrypt_only_kek = octet_key(Some("A128KW"), None, &["encrypt"], 16);
-    let long_kek = octet_key(Some("A128KW"), None, &["wrapKey"], 24);
-    let alg_less_key = octet_key(None, None, &["encrypt", "wrapKey"], 20);
+    let decrypt_only_key = octet_key(None, &["decrypt"], 32);
+    let kek = octet_key(Some("A128KW"), &["encrypt", "wrapKey"], 16);
+    let short_key = octet_key(None, &["encrypt"], 16);
+    let a128gcm_key = octet_key(Some("A128GCM"), &["encrypt", "wrapKey"], 16);
+    let encrypt_only_kek = octet_key(Some("A128KW"), &["encrypt"], 16);
+    let long_kek = octet_key(Some("A128KW"), &["wrapKey"], 24);
+    let alg_less_key = octet_key(None, &["encrypt", "wrapKey"], 20);
     let rows = [
         (
             "a direct key without encrypt",
@@ -1357,8 +1340,13 @@ fn encrypt_block_refuses_a_key_that_does_not_fit_its_keying() {
             key::Operation::Encrypt,
         ),
         (
-            "a dir key as a key-encryption key",
-            BcbAesGcm::wrapped(&dir_key),
+            "a variant other than the default for an alg-less direct key",
+            BcbAesGcm::direct(&short_key).aes_variant(AesVariant::A128GCM),
+            key::Operation::Encrypt,
+        ),
+        (
+            "an A128GCM key as a key-encryption key",
+            BcbAesGcm::wrapped(&a128gcm_key),
             key::Operation::WrapKey,
         ),
         (
@@ -1374,11 +1362,6 @@ fn encrypt_block_refuses_a_key_that_does_not_fit_its_keying() {
         (
             "an alg-less key no key wrap takes",
             BcbAesGcm::wrapped(&alg_less_key),
-            key::Operation::WrapKey,
-        ),
-        (
-            "a variant other than the key-encryption key's",
-            BcbAesGcm::wrapped(&kek).aes_variant(AesVariant::A256GCM),
             key::Operation::WrapKey,
         ),
     ];
@@ -1418,21 +1401,21 @@ fn test_wrapped_key_is_as_long_as_the_hmac_output() {
             .build(CreationTimestamp::now())
             .unwrap();
 
-    for (alg, kek_len, hmac_len) in [
-        ("HS256+A128KW", 16, 32),
-        ("HS256+A192KW", 24, 32),
-        ("HS256+A256KW", 32, 32),
-        ("HS384+A128KW", 16, 48),
-        ("HS384+A192KW", 24, 48),
-        ("HS384+A256KW", 32, 48),
-        ("HS512+A128KW", 16, 64),
-        ("HS512+A192KW", 24, 64),
-        ("HS512+A256KW", 32, 64),
-        // A bare key wrap names no SHA variant, so it signs with the default,
-        // HMAC 384/384 (RFC 9173 §3.3.1).
-        ("A128KW", 16, 48),
-        ("A192KW", 24, 48),
-        ("A256KW", 32, 48),
+    for (alg, kek_len, sha_variant, hmac_len) in [
+        ("A128KW", 16, Some(ShaVariant::HMAC_256_256), 32),
+        ("A192KW", 24, Some(ShaVariant::HMAC_256_256), 32),
+        ("A256KW", 32, Some(ShaVariant::HMAC_256_256), 32),
+        ("A128KW", 16, Some(ShaVariant::HMAC_384_384), 48),
+        ("A192KW", 24, Some(ShaVariant::HMAC_384_384), 48),
+        ("A256KW", 32, Some(ShaVariant::HMAC_384_384), 48),
+        ("A128KW", 16, Some(ShaVariant::HMAC_512_512), 64),
+        ("A192KW", 24, Some(ShaVariant::HMAC_512_512), 64),
+        ("A256KW", 32, Some(ShaVariant::HMAC_512_512), 64),
+        // A context that sets no variant signs with the default, HMAC
+        // 384/384 (RFC 9173 §3.3.1).
+        ("A128KW", 16, None, 48),
+        ("A192KW", 24, None, 48),
+        ("A256KW", 32, None, 48),
     ] {
         let kek: key::Key = serde_json::from_value(serde_json::json!({
             "kid": "ipn:2.1",
@@ -1449,7 +1432,10 @@ fn test_wrapped_key_is_as_long_as_the_hmac_output() {
         signer
             .sign_block(
                 1,
-                signer::Context::HMAC_SHA2(BibHmacSha2::wrapped(&kek)),
+                signer::Context::HMAC_SHA2(match sha_variant {
+                    Some(sha_variant) => BibHmacSha2::wrapped(&kek).sha_variant(sha_variant),
+                    None => BibHmacSha2::wrapped(&kek),
+                }),
                 "ipn:2.1".parse().unwrap(),
             )
             .expect("Failed to sign with key wrapping");
@@ -1470,7 +1456,7 @@ fn test_wrapped_key_is_as_long_as_the_hmac_output() {
             .wrapped_key
             .as_ref()
             .expect("the BIB carries a Wrapped Key");
-        assert_eq!(wrapped_key.len(), hmac_len + 8, "{alg}");
+        assert_eq!(wrapped_key.len(), hmac_len + 8, "{alg} {sha_variant:?}");
     }
 }
 
@@ -1568,7 +1554,7 @@ fn test_wrapped_key_shorter_than_two_blocks() {
     let kek: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
-        "alg": "HS256+A128KW",
+        "alg": "A128KW",
         "key_ops": ["verify", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -1637,7 +1623,6 @@ fn test_sign_then_encrypt() {
         "kid": "ipn:2.1",
         "kty": "oct",
         "alg": "A128KW",
-        "enc": "A128GCM",
         "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -1747,7 +1732,6 @@ fn test_rfc9173_decrypt_payload_takes_its_encrypted_bib() {
         "kid": "ipn:2.1",
         "kty": "oct",
         "alg": "A128KW",
-        "enc": "A128GCM",
         "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -1984,7 +1968,6 @@ fn test_encrypt_then_sign_fails() {
         "kid": "ipn:2.1",
         "kty": "oct",
         "alg": "A128KW",
-        "enc": "A128GCM",
         "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -2120,7 +2103,6 @@ fn test_bcb_without_bib_removal() {
         "kid": "ipn:2.1",
         "kty": "oct",
         "alg": "A128KW",
-        "enc": "A128GCM",
         "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -2193,7 +2175,6 @@ fn test_remove_encryption_fails_on_unencrypted_block() {
             "kid": "ipn:2.1",
             "kty": "oct",
             "alg": "A128KW",
-            "enc": "A128GCM",
             "key_ops": ["wrapKey", "encrypt", "unwrapKey", "decrypt"],
             "k": rand_k(16)
         }]
@@ -2315,7 +2296,6 @@ fn test_encrypt_bib_directly_fails() {
         "kid": "ipn:2.1",
         "kty": "oct",
         "alg": "A128KW",
-        "enc": "A128GCM",
         "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -2756,7 +2736,6 @@ fn encryption_canonicalizes_an_alias_scope_bit() {
         "kid": "ipn:2.1",
         "kty": "oct",
         "alg": "A128KW",
-        "enc": "A128GCM",
         "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -2865,7 +2844,6 @@ fn a128kw_key() -> key::Key {
     serde_json::from_value(serde_json::json!({
         "kty": "oct",
         "alg": "A128KW",
-        "enc": "A128GCM",
         "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -3031,7 +3009,7 @@ fn a_key_wrapped_multi_target_bib_verifies_every_target() {
     let kek: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
-        "alg": "HS256+A128KW",
+        "alg": "A128KW",
         "key_ops": ["sign", "verify", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -3191,19 +3169,17 @@ fn targets_under_different_keys_get_separate_bibs() {
 // (RFC 9172 §3.6) and one parameter set (RFC 9173 §3.3).
 #[test]
 fn targets_share_a_bib_only_under_one_keying_and_variant() {
-    let key = octet_key(None, None, &["sign", "wrapKey"], 32);
-    let context = BibHmacSha2::direct(&key).integrity_scope_flags(shareable_scope());
+    let key = octet_key(None, &["sign", "wrapKey"], 32);
+    let direct = BibHmacSha2::direct(&key).integrity_scope_flags(shareable_scope());
+    let wrapped = BibHmacSha2::wrapped(&key).integrity_scope_flags(shareable_scope());
     let bibs = [
-        sign_payload_and_extension(context.clone(), context.clone()),
-        sign_payload_and_extension_from(context.clone(), context.clone(), "ipn:3.1"),
+        sign_payload_and_extension(direct.clone(), direct.clone()),
+        sign_payload_and_extension_from(direct.clone(), direct.clone(), "ipn:3.1"),
         sign_payload_and_extension(
-            context.clone(),
-            context.clone().sha_variant(ShaVariant::HMAC_512_512),
+            wrapped.clone(),
+            wrapped.clone().sha_variant(ShaVariant::HMAC_512_512),
         ),
-        sign_payload_and_extension(
-            context,
-            BibHmacSha2::wrapped(&key).integrity_scope_flags(shareable_scope()),
-        ),
+        sign_payload_and_extension(direct, wrapped),
     ]
     .map(|(signed, _)| count_blocks_of_type(&raw_of(&signed), Type::BlockIntegrity));
     assert_eq!(bibs, [1, 2, 2, 2]);
@@ -3224,8 +3200,7 @@ fn encrypting_under_a_bib_that_covers_the_primary_is_refused() {
     );
     let enc_key: key::Key = serde_json::from_value(serde_json::json!({
         "kty": "oct",
-        "alg": "dir",
-        "enc": "A128GCM",
+        "alg": "A128GCM",
         "key_ops": ["encrypt", "decrypt"],
         "k": rand_k(16)
     }))
@@ -3256,7 +3231,6 @@ fn encrypted_payload(sign: bool) -> (Box<[u8]>, KeySet) {
         "kid": "ipn:2.1",
         "kty": "oct",
         "alg": "A128KW",
-        "enc": "A128GCM",
         "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))

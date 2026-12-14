@@ -27,12 +27,12 @@ All LLRs assigned to this module pass (16 pass, 1 withdrawn).
 | **1.1.30** | Rewriting rules for unknown blocks | Pass | `checks.rs::unknown_block_discard` | REWRITE-01 | 1.2 |
 | **1.1.33** | Bundle Age for expiry | Pass | `tests/parse.rs::a_bundle_without_a_creation_time_needs_a_bundle_age` | — | 1.2 |
 | **1.1.34** | Hop Count processing | Pass | `parse.rs::hop_count_extraction` | EXT-02 (add hop-count) | 1.2 |
-| **2.1.1** | BPSec integrity/confidentiality | Pass | 18 tests in `tests/rfc9173.rs` | SIGN + ENC suites (12 tests) | 2.3, 2.4 |
+| **2.1.1** | BPSec integrity/confidentiality | Pass | 18 tests in `tests/rfc9173.rs` | SIGN + ENC suites (14 tests) | 2.3, 2.4 |
 | **2.1.2** | BPSec target cleanup | Pass | `test_bib_removal_and_readd`, `test_bcb_without_bib_removal` | remove-integrity, remove-encryption | 2.3 |
 | **2.1.3** | No BPSec blocks added to a fragment | Pass | `tests/bpsec/pics_default.rs::pics_56_1_cannot_add_bcb_to_fragment`, `pics_56_1b_cannot_add_bib_to_fragment` | — | 2.3 |
 | **2.2.1-3** | BIB-HMAC-SHA2 (256/384/512) | Pass | RFC 9173 Appendix A test vectors | SIGN-01 (SHA-256) | 2.4 |
 | **2.2.5-6** | BCB-AES-GCM (128/256) | Pass | RFC 9173 Appendix A test vectors | ENC-01 (AES-256) | 2.4 |
-| **2.2.4,7** | Key-wrap functions | Pass | `test_wrapped_key_sign_and_verify`, `test_wrapped_key_wrong_kek` | — | 2.4 |
+| **2.2.4,7** | Key-wrap functions | Pass | `test_wrapped_key_sign_and_verify`, `test_wrapped_key_wrong_kek` | SIGN-08, ENC-08 | 2.4 |
 
 ## 2. Test Inventory
 
@@ -57,20 +57,20 @@ All LLRs assigned to this module pass (16 pass, 1 withdrawn).
 
 ### Component Tests (CLI Integration)
 
-Test script: [`tools/tests/bundle_tools_test.sh`](../../tools/tests/bundle_tools_test.sh) — 26 tests exercising the `bundle` and `cbor` CLI tools as test drivers against the bpv7 library. Covers the component test plan [`COMP-BPV7-CLI-01`](component_test_plan.md).
+Test script: [`tools/tests/bundle_tools_test.sh`](../../tools/tests/bundle_tools_test.sh) — 28 tests exercising the `bundle` and `cbor` CLI tools as test drivers against the bpv7 library. Covers the component test plan [`COMP-BPV7-CLI-01`](component_test_plan.md).
 
 | Suite | Tests | Plan IDs | Coverage |
 | :--- | :--- | :--- | :--- |
 | 1. Bundle Creation | 3 | CREATE-01..03 | Create, inspect, extract payload |
 | 2. Block Manipulation | 3 | EXT-02, EXT-05, + remove | add-block (hop-count, age), remove-block |
-| 3. Security (BIB) | 5 | SIGN-01, 03, 07 + re-sign | Sign, verify, remove-integrity |
-| 4. Security (BCB) | 6 | ENC-01, 05, 06, 07 | Encrypt, inspect encrypted, extract with keys, remove-encryption (payload + BIB) |
+| 3. Security (BIB) | 6 | SIGN-01, 03, 07, 08 + re-sign | Sign, verify, remove-integrity, sign under key wrap with `--alg` |
+| 4. Security (BCB) | 7 | ENC-01, 05, 06, 07, 08 | Encrypt, inspect encrypted, extract with keys, remove-encryption (payload + BIB), encrypt under key wrap with `--alg` |
 | 5. Validation | 2 | VALID-01, 04 | Validate plain + encrypted bundles |
 | 6. Rewrite & Canonicalization | 1 | REWRITE-01 | Rewrite valid bundle |
 | 7. Pipeline Operations | 3 | PIPE-01, 02 | create→sign→encrypt, decrypt→extract |
 | 8. Primary Block Security | 1 | — | Sign primary block with CRC |
 | 9. Error Handling | 1 | — | Reject --crc-type none on create |
-| **Total** | **26** | | |
+| **Total** | **28** | | |
 
 **Remaining plan scenarios not in CLI script:** CREATE-04..06, EXT-01/03/04, SIGN-02/04/05/06, ENC-02..04, VALID-02/03, REWRITE-02, INSP-01..04. All are already verified by unit tests (see §1 LLR table) — the CLI tests would add end-to-end verification through the tool layer but are not coverage gaps.
 
@@ -163,7 +163,7 @@ All LLRs are verified. Remaining gaps are limited to line coverage in low-value 
 The bpv7 crate has **complete LLR coverage** (15/15 verified, 2 N/A) across three test layers:
 
 - **110 tests** (78 unit, 32 integration) — 75.6% line coverage, all planned scenarios implemented, no stubs remaining
-- **26 CLI integration tests** (`bundle_tools_test.sh`) — end-to-end verification of the Builder→Editor→Signer→Encryptor→Validator pipeline through the `bundle` and `cbor` CLI tools
+- **28 CLI integration tests** (`bundle_tools_test.sh`) — end-to-end verification of the Builder→Editor→Signer→Encryptor→Validator pipeline through the `bundle` and `cbor` CLI tools
 - **3 fuzz targets** — the `random_bundles` target alone achieves 28.2% line coverage with 98% on `bundle/primary_block.rs`, 76% on `block.rs`, and 56% on `bpsec/parse.rs`
 
 Unit tests and fuzz coverage are complementary: unit tests verify correctness against RFC vectors and known edge cases; fuzz verifies robustness against adversarial input. Combined, the parser pipeline (`parse.rs`, `primary_block.rs`, `block.rs`, `bpsec/parse.rs`) has near-complete coverage from both directions. Remaining line coverage gaps are in conversion/display impls and the editor (exercised by consuming crates and CLI tests). The 17 component test plan scenarios not yet in the CLI script are all already verified by unit tests.

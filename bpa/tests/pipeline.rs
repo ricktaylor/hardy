@@ -78,7 +78,7 @@ use hardy_bpv7::{
     bpsec::{
         Role, Roles, SecurityServices,
         encryptor::{self, Encryptor},
-        key::{Algorithm, EncAlgorithm, Key, KeySet, KeySource, Operation, Type as KeyType},
+        key::{Algorithm, Key, KeySet, KeySource, Operation, Type as KeyType},
         rfc9173::{BcbAesGcm, BibHmacSha2, ScopeFlags},
         signer::{self, Signer},
     },
@@ -579,15 +579,13 @@ fn generated_keys() -> (Key, Key) {
     let sign_key = Key {
         key_type: octet_sequence(),
         key_algorithm: Some(Algorithm::HS256),
-        enc_algorithm: None,
         operations: Some([Operation::Sign, Operation::Verify].into_iter().collect()),
         id: None,
         key_use: None,
     };
     let enc_key = Key {
         key_type: octet_sequence(),
-        key_algorithm: None,
-        enc_algorithm: Some(EncAlgorithm::A256GCM),
+        key_algorithm: Some(Algorithm::A256GCM),
         operations: Some(
             [Operation::Encrypt, Operation::Decrypt]
                 .into_iter()
@@ -3325,8 +3323,7 @@ async fn service_streamed_send_refuses_a_protected_hop_count() {
     SysRng.try_fill_bytes(&mut key_bytes).unwrap();
     let key = Key {
         key_type: KeyType::octet_sequence(key_bytes),
-        key_algorithm: None,
-        enc_algorithm: Some(EncAlgorithm::A256GCM),
+        key_algorithm: Some(Algorithm::A256GCM),
         operations: Some([Operation::Encrypt].into_iter().collect()),
         id: None,
         key_use: None,

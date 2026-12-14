@@ -1447,7 +1447,6 @@ async fn a_held_peek_reaches_the_deferred_payload_bib() {
     let key = Key {
         key_type: KeyType::octet_sequence(key_bytes),
         key_algorithm: Some(Algorithm::HS256),
-        enc_algorithm: None,
         operations: Some([Operation::Sign, Operation::Verify].into_iter().collect()),
         id: None,
         key_use: None,
@@ -1496,7 +1495,7 @@ async fn an_encrypted_payload_has_no_peek() {
     use hardy_bpv7::bpsec::{
         encryptor::{Context, Encryptor},
         // Aliased: the block `Type` is this file's.
-        key::{EncAlgorithm, Key, Operation, Type as KeyType},
+        key::{Algorithm, Key, Operation, Type as KeyType},
         rfc9173::BcbAesGcm,
     };
     use rand::{TryRng, rngs::SysRng};
@@ -1507,8 +1506,7 @@ async fn an_encrypted_payload_has_no_peek() {
     SysRng.try_fill_bytes(&mut key_bytes).unwrap();
     let key = Key {
         key_type: KeyType::octet_sequence(key_bytes),
-        key_algorithm: None,
-        enc_algorithm: Some(EncAlgorithm::A256GCM),
+        key_algorithm: Some(Algorithm::A256GCM),
         operations: Some([Operation::Encrypt].into_iter().collect()),
         id: None,
         key_use: None,

@@ -642,7 +642,7 @@ pub mod tests {
     #[cfg(feature = "rfc9173")]
     use hardy_bpv7::bpsec::{
         encryptor::{Context, Encryptor},
-        key::{EncAlgorithm, Key, Operation, Type},
+        key::{Algorithm, Key, Operation, Type},
         rfc9173::BcbAesGcm,
     };
     use hardy_bpv7::{
@@ -916,8 +916,7 @@ pub mod tests {
         SysRng.try_fill_bytes(&mut key_bytes).unwrap();
         let key = Key {
             key_type: Type::octet_sequence(key_bytes),
-            key_algorithm: None,
-            enc_algorithm: Some(EncAlgorithm::A256GCM),
+            key_algorithm: Some(Algorithm::A256GCM),
             operations: Some(
                 [Operation::Encrypt, Operation::Decrypt]
                     .into_iter()

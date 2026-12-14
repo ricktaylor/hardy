@@ -371,7 +371,7 @@ mod tests {
         bpsec::{
             self,
             encryptor::{Context, Encryptor},
-            key::{self, Algorithm, EncAlgorithm, Key, Operation},
+            key::{self, Algorithm, Key, Operation},
             rfc9173::BcbAesGcm,
         },
         builder::Builder,
@@ -391,7 +391,6 @@ mod tests {
         Key {
             key_type: key::Type::octet_sequence(bytes),
             key_algorithm: Some(Algorithm::A128KW),
-            enc_algorithm: Some(EncAlgorithm::A128GCM),
             operations: Some(HashSet::from([
                 Operation::Encrypt,
                 Operation::Decrypt,

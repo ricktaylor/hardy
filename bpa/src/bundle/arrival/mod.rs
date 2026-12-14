@@ -1083,7 +1083,7 @@ mod tests {
     use hardy_bpv7::{
         bpsec::{
             encryptor::{self, Encryptor},
-            key::{self, Algorithm, EncAlgorithm, Key, KeySet, Operation},
+            key::{self, Algorithm, Key, KeySet, Operation},
             rfc9173::{BcbAesGcm, BibHmacSha2},
             signer::{self, Signer},
         },
@@ -1110,8 +1110,7 @@ mod tests {
         SysRng.try_fill_bytes(&mut key_bytes).unwrap();
         let key = Key {
             key_type: key::Type::octet_sequence(key_bytes),
-            key_algorithm: None,
-            enc_algorithm: Some(EncAlgorithm::A256GCM),
+            key_algorithm: Some(Algorithm::A256GCM),
             operations: Some(
                 [Operation::Encrypt, Operation::Decrypt]
                     .into_iter()
@@ -1251,7 +1250,6 @@ mod tests {
                 let key = Key {
                     key_type: key::Type::octet_sequence(k),
                     key_algorithm: Some(Algorithm::HS256),
-                    enc_algorithm: None,
                     operations: Some([Operation::Sign, Operation::Verify].into_iter().collect()),
                     id: None,
                     key_use: None,
@@ -1269,8 +1267,7 @@ mod tests {
             Protection::Encrypted => {
                 let key = Key {
                     key_type: key::Type::octet_sequence(k),
-                    key_algorithm: None,
-                    enc_algorithm: Some(EncAlgorithm::A256GCM),
+                    key_algorithm: Some(Algorithm::A256GCM),
                     operations: Some(
                         [Operation::Encrypt, Operation::Decrypt]
                             .into_iter()
@@ -1661,7 +1658,6 @@ mod tests {
         let key = Key {
             key_type: key::Type::octet_sequence(k),
             key_algorithm: Some(Algorithm::HS256),
-            enc_algorithm: None,
             operations: Some([Operation::Sign, Operation::Verify].into_iter().collect()),
             id: None,
             key_use: None,
@@ -2356,8 +2352,7 @@ mod tests {
         SysRng.try_fill_bytes(&mut key_bytes).unwrap();
         let key = Key {
             key_type: key::Type::octet_sequence(key_bytes),
-            key_algorithm: None,
-            enc_algorithm: Some(EncAlgorithm::A256GCM),
+            key_algorithm: Some(Algorithm::A256GCM),
             operations: Some([Operation::Encrypt].into_iter().collect()),
             id: None,
             key_use: None,
@@ -2552,17 +2547,12 @@ mod tests {
 
     // A generated key for `operations`, its value immaterial.
     #[cfg(feature = "rfc9173")]
-    fn generated_key(
-        algorithm: Option<Algorithm>,
-        enc: Option<EncAlgorithm>,
-        operations: [Operation; 2],
-    ) -> Key {
+    fn generated_key(algorithm: Algorithm, operations: [Operation; 2]) -> Key {
         let mut k = vec![0u8; 32];
         SysRng.try_fill_bytes(&mut k).unwrap();
         Key {
             key_type: key::Type::octet_sequence(k),
-            key_algorithm: algorithm,
-            enc_algorithm: enc,
+            key_algorithm: Some(algorithm),
             operations: Some(operations.into_iter().collect()),
             id: None,
             key_use: None,
@@ -2575,16 +2565,8 @@ mod tests {
     #[cfg(feature = "rfc9173")]
     #[tokio::test]
     async fn the_payload_verify_stage_checks_only_plaintext_it_can() {
-        let sign_key = generated_key(
-            Some(Algorithm::HS256),
-            None,
-            [Operation::Sign, Operation::Verify],
-        );
-        let enc_key = generated_key(
-            None,
-            Some(EncAlgorithm::A256GCM),
-            [Operation::Encrypt, Operation::Decrypt],
-        );
+        let sign_key = generated_key(Algorithm::HS256, [Operation::Sign, Operation::Verify]);
+        let enc_key = generated_key(Algorithm::A256GCM, [Operation::Encrypt, Operation::Decrypt]);
         let keys = KeySet::new(vec![sign_key.clone(), enc_key.clone()]);
 
         let plain = signed_payload(&sign_key, None);

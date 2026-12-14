@@ -68,13 +68,9 @@ pub struct Key {
     #[cfg_attr(feature = "serde", serde(flatten))]
     pub key_type: Type,
 
-    /// The key management algorithm, if applicable.
+    /// The algorithm the key is used with (JWK `alg`), if it names one.
     #[cfg_attr(feature = "serde", serde(flatten))]
     pub key_algorithm: Option<Algorithm>,
-
-    /// The content encryption algorithm, if applicable.
-    #[cfg_attr(feature = "serde", serde(flatten))]
-    pub enc_algorithm: Option<EncAlgorithm>,
 
     /// Permitted operations for this key (e.g., sign, verify, encrypt, decrypt).
     #[cfg_attr(feature = "serde", serde(rename = "key_ops"))]
@@ -243,15 +239,15 @@ pub enum Operation {
     Unknown,
 }
 
-/// Key management algorithm (`alg`) for BPSec key wrapping and HMAC operations.
-#[allow(non_camel_case_types)]
+/// JWK algorithm (`alg`, [RFC 7517 Section 4.4]): the one algorithm a key
+/// is used with, by its name in the registry of [RFC 7518 Section 7.1].
+///
+/// [RFC 7517 Section 4.4]: https://datatracker.ietf.org/doc/html/rfc7517#section-4.4
+/// [RFC 7518 Section 7.1]: https://datatracker.ietf.org/doc/html/rfc7518#section-7.1
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(tag = "alg"))]
 pub enum Algorithm {
-    /// Direct use of a shared symmetric key (no key wrapping).
-    #[cfg_attr(feature = "serde", serde(rename = "dir"))]
-    Direct,
     /// AES-128 Key Wrap.
     A128KW,
     /// AES-192 Key Wrap.
@@ -264,48 +260,11 @@ pub enum Algorithm {
     HS384,
     /// HMAC using SHA-512.
     HS512,
-    /// HMAC-SHA256 key derivation with AES-128 Key Wrap.
-    #[cfg_attr(feature = "serde", serde(rename = "HS256+A128KW"))]
-    HS256_A128KW,
-    /// HMAC-SHA256 key derivation with AES-192 Key Wrap.
-    #[cfg_attr(feature = "serde", serde(rename = "HS256+A192KW"))]
-    HS256_A192KW,
-    /// HMAC-SHA256 key derivation with AES-256 Key Wrap.
-    #[cfg_attr(feature = "serde", serde(rename = "HS256+A256KW"))]
-    HS256_A256KW,
-    /// HMAC-SHA384 key derivation with AES-128 Key Wrap.
-    #[cfg_attr(feature = "serde", serde(rename = "HS384+A128KW"))]
-    HS384_A128KW,
-    /// HMAC-SHA384 key derivation with AES-192 Key Wrap.
-    #[cfg_attr(feature = "serde", serde(rename = "HS384+A192KW"))]
-    HS384_A192KW,
-    /// HMAC-SHA384 key derivation with AES-256 Key Wrap.
-    #[cfg_attr(feature = "serde", serde(rename = "HS384+A256KW"))]
-    HS384_A256KW,
-    /// HMAC-SHA512 key derivation with AES-128 Key Wrap.
-    #[cfg_attr(feature = "serde", serde(rename = "HS512+A128KW"))]
-    HS512_A128KW,
-    /// HMAC-SHA512 key derivation with AES-192 Key Wrap.
-    #[cfg_attr(feature = "serde", serde(rename = "HS512+A192KW"))]
-    HS512_A192KW,
-    /// HMAC-SHA512 key derivation with AES-256 Key Wrap.
-    #[cfg_attr(feature = "serde", serde(rename = "HS512+A256KW"))]
-    HS512_A256KW,
-    /// Unrecognized algorithm.
-    #[cfg_attr(feature = "serde", serde(other))]
-    Unknown,
-}
-
-/// Content encryption algorithm (`enc`) for BPSec confidentiality operations.
-#[derive(Debug, Clone, Copy)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
-#[cfg_attr(feature = "serde", serde(tag = "enc"))]
-pub enum EncAlgorithm {
     /// AES-128 in Galois/Counter Mode.
     A128GCM,
     /// AES-256 in Galois/Counter Mode.
     A256GCM,
-    /// Unrecognized encryption algorithm.
+    /// Unrecognized algorithm.
     #[cfg_attr(feature = "serde", serde(other))]
     Unknown,
 }

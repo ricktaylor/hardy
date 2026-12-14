@@ -131,19 +131,6 @@ impl KeyInput {
 pub fn names_key_wrap(key: &Key) -> bool {
     matches!(
         key.key_algorithm,
-        Some(
-            Algorithm::A128KW
-                | Algorithm::A192KW
-                | Algorithm::A256KW
-                | Algorithm::HS256_A128KW
-                | Algorithm::HS256_A192KW
-                | Algorithm::HS256_A256KW
-                | Algorithm::HS384_A128KW
-                | Algorithm::HS384_A192KW
-                | Algorithm::HS384_A256KW
-                | Algorithm::HS512_A128KW
-                | Algorithm::HS512_A192KW
-                | Algorithm::HS512_A256KW
-        )
+        Some(Algorithm::A128KW | Algorithm::A192KW | Algorithm::A256KW)
     )
 }

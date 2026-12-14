@@ -33,7 +33,7 @@ use hardy_bpv7::{
     Bundle,
     bpsec::{
         encryptor::{Context, Encryptor},
-        key::{EncAlgorithm, Key, KeySet, KeySource, Operation, Type},
+        key::{Algorithm, Key, KeySet, KeySource, Operation, Type},
         rfc9173::BcbAesGcm,
     },
 };
@@ -972,8 +972,7 @@ async fn a_service_receives_an_accepted_payload_in_plaintext() {
     SysRng.try_fill_bytes(&mut k).unwrap();
     let key = Key {
         key_type: Type::octet_sequence(k),
-        key_algorithm: None,
-        enc_algorithm: Some(EncAlgorithm::A256GCM),
+        key_algorithm: Some(Algorithm::A256GCM),
         operations: Some(
             [Operation::Encrypt, Operation::Decrypt]
                 .into_iter()

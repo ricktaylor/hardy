@@ -558,7 +558,6 @@ mod cascade_tests {
             "kid": "ipn:2.1",
             "kty": "oct",
             "alg": "A128KW",
-            "enc": "A128GCM",
             "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
             "k": k
         }))
@@ -3131,7 +3130,6 @@ fn generated_keys() -> (Key, Key) {
         "kid": "ipn:1.3.1",
         "kty": "oct",
         "alg": "A128KW",
-        "enc": "A128GCM",
         "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -3752,7 +3750,7 @@ fn rfc9173_a4_keys() -> KeySet {
             {
                 "kid": "ipn:2.1",
                 "kty": "oct",
-                "enc": "A256GCM",
+                "alg": "A256GCM",
                 "key_ops": ["decrypt"],
                 "k": "cXdlcnR5dWlvcGFzZGZnaHF3ZXJ0eXVpb3Bhc2RmZ2g"
             }
@@ -3946,7 +3944,7 @@ fn aes_key(k: &str) -> Key {
     from_value(json!({
         "kid": "ipn:1.3.1",
         "kty": "oct",
-        "enc": "A128GCM",
+        "alg": "A128GCM",
         "key_ops": ["encrypt", "decrypt"],
         "k": k
     }))

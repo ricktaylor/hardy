@@ -333,7 +333,6 @@ mod tests {
         Key {
             key_type: Type::octet_sequence(k),
             key_algorithm: Some(Algorithm::HS256),
-            enc_algorithm: None,
             operations: Some([Operation::Sign, Operation::Verify].into_iter().collect()),
             id: None,
             key_use: None,

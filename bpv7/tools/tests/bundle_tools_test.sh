@@ -61,6 +61,8 @@ random_base64url() {
 generate_test_keys() {
     local hmac_key=$(random_base64url 32)  # 256-bit HMAC key
     local aes_key=$(random_base64url 32)   # 256-bit AES key
+    local bib_kek=$(random_base64url 16)   # A128KW key-encryption key
+    local bcb_kek=$(random_base64url 32)   # A256KW key-encryption key
 
     cat > "${KEYS}" <<EOF
 {
@@ -69,7 +71,7 @@ generate_test_keys() {
             "kty": "oct",
             "k": "${aes_key}",
             "key_ops": ["encrypt", "decrypt"],
-            "enc": "A256GCM",
+            "alg": "A256GCM",
             "kid": "aesgcmkey_32"
         },
         {
@@ -78,6 +80,20 @@ generate_test_keys() {
             "key_ops": ["sign", "verify"],
             "alg": "HS256",
             "kid": "hmackey"
+        },
+        {
+            "kty": "oct",
+            "k": "${bib_kek}",
+            "key_ops": ["wrapKey", "unwrapKey"],
+            "alg": "A128KW",
+            "kid": "bib_kek"
+        },
+        {
+            "kty": "oct",
+            "k": "${bcb_kek}",
+            "key_ops": ["wrapKey", "unwrapKey"],
+            "alg": "A256KW",
+            "kid": "bcb_kek"
         }
     ]
 }
@@ -362,9 +378,30 @@ else
     echo "   PASS: bundle create correctly rejected --crc-type none"
 fi
 
+echo "27. Signing under key wrap with the HMAC --alg names..."
+${BUNDLE} sign --keys "${KEYS}" --kid bib_kek --alg HS512 -o "${OUT_DIR}/test_kw_signed.bundle" "${OUT_DIR}/test_primary.bundle"
+${BUNDLE} verify --keys "${KEYS}" "${OUT_DIR}/test_kw_signed.bundle"
+${BUNDLE} inspect --keys "${KEYS}" -o "${OUT_DIR}/out_kw_signed.md" "${OUT_DIR}/test_kw_signed.bundle"
+grep -q "Context: BIB-HMAC-SHA2 HMAC_512_512" "${OUT_DIR}/out_kw_signed.md" || {
+    echo "   FAIL: the BIB does not compute HMAC 512/512"
+    exit 1
+}
+echo "   PASS: BIB signed under A128KW with HMAC 512/512 and verified"
+
+echo "28. Encrypting under key wrap with the AES-GCM variant --alg names..."
+${BUNDLE} encrypt --keys "${KEYS}" --kid bcb_kek --alg A128GCM -o "${OUT_DIR}/test_kw_enc.bundle" "${OUT_DIR}/test_primary.bundle"
+${BUNDLE} inspect --keys "${KEYS}" -o "${OUT_DIR}/out_kw_enc.md" "${OUT_DIR}/test_kw_enc.bundle"
+grep -q "Context: BCB-AES-GCM A128GCM" "${OUT_DIR}/out_kw_enc.md" || {
+    echo "   FAIL: the BCB does not encrypt under A128GCM"
+    exit 1
+}
+${BUNDLE} extract --keys "${KEYS}" -o "${OUT_DIR}/kw_payload.txt" "${OUT_DIR}/test_kw_enc.bundle"
+assert_eq "$(cat "${OUT_DIR}/kw_payload.txt")" "primary block sign test" "payload decrypted under A256KW"
+echo "   PASS: BCB encrypted under A256KW with A128GCM and decrypted"
+
 # ============================================================================
 echo
-echo "=== All 26 tests passed! ==="
+echo "=== All 28 tests passed! ==="
 echo
 
 if [ "$KEEP_OUTPUT" = true ]; then

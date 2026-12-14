@@ -27,8 +27,8 @@ pub enum Error {
 
 pub type Result<T> = core::result::Result<T, Error>;
 
-/// An AES key-wrap (RFC 3394) algorithm, selected from a JWK `alg` by
-/// the security contexts. Owns the per-cipher dispatch for both
+/// An AES key-wrap (RFC 3394) algorithm, selected by the security contexts
+/// from a key-encryption key's JWK `alg`, or its length. Owns the per-cipher dispatch for both
 /// directions, so the contexts never name the cipher types themselves.
 #[derive(Clone, Copy)]
 pub enum KeyWrap {
@@ -38,45 +38,20 @@ pub enum KeyWrap {
 }
 
 impl KeyWrap {
-    /// The cipher a bare `A*KW` JWK `alg` names, or `None` for any other
-    /// algorithm — including the compound `HS*+A*KW` forms, which name a
-    /// MAC alongside the wrap and so belong only to a context that
-    /// performs one.
-    pub fn from_bare_alg(alg: Algorithm) -> Option<Self> {
-        match alg {
-            Algorithm::A128KW => Some(Self::Aes128),
-            Algorithm::A192KW => Some(Self::Aes192),
-            Algorithm::A256KW => Some(Self::Aes256),
-            _ => None,
-        }
-    }
-
-    /// The cipher a JWK `alg` names in any form, bare or compound: the
-    /// wrap half of an `HS*+A*KW` is the same AES-KW as the `A*KW` it
-    /// ends in.
-    pub fn from_alg(alg: Algorithm) -> Option<Self> {
-        match alg {
-            Algorithm::HS256_A128KW | Algorithm::HS384_A128KW | Algorithm::HS512_A128KW => {
-                Some(Self::Aes128)
-            }
-
-            Algorithm::HS256_A192KW | Algorithm::HS384_A192KW | Algorithm::HS512_A192KW => {
-                Some(Self::Aes192)
-            }
-
-            Algorithm::HS256_A256KW | Algorithm::HS384_A256KW | Algorithm::HS512_A256KW => {
-                Some(Self::Aes256)
-            }
-
-            alg => Self::from_bare_alg(alg),
-        }
-    }
-
-    /// The wrap whose key-encryption key is `len` bytes long: a key without
-    /// an `alg` takes the key wrap its length names.
-    pub fn from_len(len: usize) -> Option<Self> {
-        [Self::Aes128, Self::Aes192, Self::Aes256]
-            .into_iter()
+    /// The wrap a key-encryption key `len` bytes long takes: the one its
+    /// `alg` names where that wrap takes a key this long, and the one its
+    /// length names where it has no `alg`.
+    pub fn from_kek(alg: Option<Algorithm>, len: usize) -> Option<Self> {
+        let candidates: &[Self] = match alg {
+            None => &[Self::Aes128, Self::Aes192, Self::Aes256],
+            Some(Algorithm::A128KW) => &[Self::Aes128],
+            Some(Algorithm::A192KW) => &[Self::Aes192],
+            Some(Algorithm::A256KW) => &[Self::Aes256],
+            Some(_) => &[],
+        };
+        candidates
+            .iter()
+            .copied()
             .find(|key_wrap| key_wrap.key_size() == len)
     }
 

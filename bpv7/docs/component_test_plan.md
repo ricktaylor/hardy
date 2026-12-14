@@ -135,6 +135,7 @@ echo '[2, [9, 9]]' | $CBOR compose - | $BUNDLE add-block -t prev --payload-file 
 | **SIGN-05** | **HMAC-SHA384**<br><br>Apply HMAC-SHA384 to the payload. (LLR 2.2.2) | `$BUNDLE sign --keys $KEYS --kid "hmackey_384" -s ipn:1.1 -o $OUT/sign_05.bundle $OUT/create_01.bundle` | BIB block present. Requires `hmackey_384` in keyfile. |
 | **SIGN-06** | **HMAC-SHA512**<br><br>Apply HMAC-SHA512 to the payload. (LLR 2.2.3) | `$BUNDLE sign --keys $KEYS --kid "hmackey_512" -s ipn:1.1 -o $OUT/sign_06.bundle $OUT/create_01.bundle` | BIB block present. Requires `hmackey_512` in keyfile. |
 | **SIGN-07** | **Remove Integrity**<br><br>Remove BIB from a signed bundle. | `$BUNDLE remove-integrity --keys $KEYS -o $OUT/sign_07.bundle $OUT/sign_01.bundle` | `bundle_jq $OUT/sign_07.bundle '[.blocks[] \| select(.type == "BlockIntegrity")] \| length == 0'` |
+| **SIGN-08** | **Key Wrap with a Chosen HMAC**<br><br>Sign under an A128KW key-encryption key, with `--alg` naming HMAC-SHA512 for the generated HMAC key. (LLR 2.2.3, 2.2.4) | `$BUNDLE sign --keys $KEYS --kid "bib_kek" --alg HS512 -o $OUT/sign_08.bundle $OUT/create_01.bundle` | `$BUNDLE verify --keys $KEYS $OUT/sign_08.bundle` returns success, and `$BUNDLE inspect` shows `Context: BIB-HMAC-SHA2 HMAC_512_512`. Requires `bib_kek` (A128KW) in keyfile. |
 
 **Note 3 (SIGN-04):** To create a tampered bundle for verification testing:
 1. Create and sign: `$BUNDLE sign --keys $KEYS --kid "hmackey" -o $OUT/signed.bundle $OUT/create_01.bundle`
@@ -154,6 +155,7 @@ echo '[2, [9, 9]]' | $CBOR compose - | $BUNDLE add-block -t prev --payload-file 
 | **ENC-05** | **Encrypt Signed Payload**<br><br>Encrypt a bundle with a signed payload; verify BIB is also encrypted per RFC 9172. | `$BUNDLE encrypt --keys $KEYS --kid "aesgcmkey_32" -s ipn:1.1 -o $OUT/enc_05.bundle $OUT/sign_01.bundle` | `bundle_jq_keys $OUT/enc_05.bundle '[.blocks[] \| select(.type == "BlockSecurity")] \| length == 2'` (one BCB for payload, one for BIB). |
 | **ENC-06** | **Remove Encryption (payload)**<br><br>Remove BCB from payload block. | `$BUNDLE remove-encryption --keys $KEYS -o $OUT/enc_06.bundle $OUT/enc_01.bundle` | `bundle_jq $OUT/enc_06.bundle '[.blocks[] \| select(.type == "BlockSecurity")] \| length == 0'` |
 | **ENC-07** | **Remove Encryption (specific block)**<br><br>Remove BCB from a specific block in a multi-BCB bundle. | `$BUNDLE remove-encryption --keys $KEYS -b 2 -o $OUT/enc_07.bundle $OUT/enc_05.bundle` | One BCB removed, one remains. |
+| **ENC-08** | **Key Wrap with a Chosen AES-GCM Variant**<br><br>Encrypt under an A256KW key-encryption key, with `--alg` naming AES-128-GCM for the generated content-encryption key. (LLR 2.2.5, 2.2.7) | `$BUNDLE encrypt --keys $KEYS --kid "bcb_kek" --alg A128GCM -o $OUT/enc_08.bundle $OUT/create_01.bundle` | `$BUNDLE inspect` shows `Context: BCB-AES-GCM A128GCM`, and `$BUNDLE extract --keys $KEYS` returns the original payload. Requires `bcb_kek` (A256KW) in keyfile. |
 
 ### Suite 5: Validation & Inspection (LLR 1.1.1, 1.1.15, 1.1.16, 1.1.17, 1.1.21, 1.1.33)
 

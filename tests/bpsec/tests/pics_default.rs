@@ -12,7 +12,7 @@ use hardy_bpv7::{
         checks::{Checked, Facts},
         edit::BPSecEditor,
         encryptor::{self, Encryptor},
-        key::{self, EncAlgorithm, Key, KeySet, KeySource, Operation},
+        key::{self, Algorithm, Key, KeySet, KeySource, Operation},
         rfc9173::{BcbAesGcm, BibHmacSha2, ScopeFlags},
         signer::{self, Signer},
     },
@@ -69,7 +69,6 @@ fn generated_integrity_key() -> key::Key {
     key::Key {
         key_type: key::Type::octet_sequence(k.as_slice()),
         key_algorithm: Some(key::Algorithm::HS384),
-        enc_algorithm: None,
         operations: Some(
             [key::Operation::Sign, key::Operation::Verify]
                 .into_iter()
@@ -84,8 +83,7 @@ fn confidentiality_key() -> key::Key {
     serde_json::from_value(serde_json::json!({
         "kid": "aesgcmkey_32",
         "kty": "oct",
-        "alg": "dir",
-        "enc": "A256GCM",
+        "alg": "A256GCM",
         "key_ops": ["encrypt", "decrypt"],
         "k": "cXdlcnR5dWlvcGFzZGZnaHF3ZXJ0eXVpb3Bhc2RmZ2g"
     }))
@@ -994,8 +992,7 @@ fn pics_36_1_payload_decrypt_wrong_key_must_discard() {
     let wrong_key: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "wrong_aesgcmkey",
         "kty": "oct",
-        "alg": "dir",
-        "enc": "A256GCM",
+        "alg": "A256GCM",
         "key_ops": ["encrypt", "decrypt"],
         "k": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
     }))
@@ -1043,8 +1040,7 @@ fn pics_37_1_non_payload_decrypt_wrong_key_removes_target() {
     assert_ne!(source_k, held_k, "the held key differs");
     let aes_key = |k: [u8; 32]| Key {
         key_type: key::Type::octet_sequence(k.as_slice()),
-        key_algorithm: None,
-        enc_algorithm: Some(EncAlgorithm::A256GCM),
+        key_algorithm: Some(Algorithm::A256GCM),
         operations: Some(
             [Operation::Encrypt, Operation::Decrypt]
                 .into_iter()

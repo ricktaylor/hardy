@@ -28,7 +28,7 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 
 ### Bundle Tool Integration Tests
 
-The `bpv7/tools/tests/bundle_tools_test.sh` script provides 26 integration tests covering the underlying bundle manipulation commands (create, inspect, sign, encrypt, validate, pipeline). These verify the `bpv7` tooling that `bp` depends on.
+The `bpv7/tools/tests/bundle_tools_test.sh` script provides 28 integration tests covering the underlying bundle manipulation commands (create, inspect, sign, encrypt, validate, pipeline). These verify the `bpv7` tooling that `bp` depends on.
 
 ### Interop Tests
 

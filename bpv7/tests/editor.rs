@@ -630,7 +630,7 @@ fn remove_block_rejects_security_block() {
     let kek: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
-        "alg": "HS256+A128KW",
+        "alg": "A128KW",
         "key_ops": ["sign", "verify", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -1603,7 +1603,7 @@ fn make_signed_extension() -> (Bundle, Box<[u8]>, u64, u64, key::Key) {
     let kek: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
-        "alg": "HS256+A128KW",
+        "alg": "A128KW",
         "key_ops": ["sign", "verify", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -1793,7 +1793,6 @@ fn extension_editor_refuses_bcb_covered_targets() {
         "kid": "ipn:2.1",
         "kty": "oct",
         "alg": "A128KW",
-        "enc": "A128GCM",
         "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -1859,7 +1858,7 @@ fn extension_editor_refuses_hidden_targets_not_bystanders() {
     let kek: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
-        "alg": "HS256+A128KW",
+        "alg": "A128KW",
         "key_ops": ["sign", "verify", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -1879,7 +1878,6 @@ fn extension_editor_refuses_hidden_targets_not_bystanders() {
         "kid": "ipn:2.1",
         "kty": "oct",
         "alg": "A128KW",
-        "enc": "A128GCM",
         "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -2484,7 +2482,7 @@ fn make_signed_hop_count(
     let kek: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
-        "alg": "HS256+A128KW",
+        "alg": "A128KW",
         "key_ops": ["sign", "verify", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -2584,7 +2582,6 @@ fn insert_block_replace_refuses_an_encrypted_bib() {
         "kid": "ipn:2.1",
         "kty": "oct",
         "alg": "A128KW",
-        "enc": "A128GCM",
         "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -2636,7 +2633,7 @@ fn insert_block_replace_proceeds_on_a_bystander() {
     let kek: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
-        "alg": "HS256+A128KW",
+        "alg": "A128KW",
         "key_ops": ["sign", "verify", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -2655,7 +2652,6 @@ fn insert_block_replace_proceeds_on_a_bystander() {
         "kid": "ipn:2.1",
         "kty": "oct",
         "alg": "A128KW",
-        "enc": "A128GCM",
         "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -2743,7 +2739,6 @@ fn aes_key() -> key::Key {
         "kid": "ipn:2.1",
         "kty": "oct",
         "alg": "A128KW",
-        "enc": "A128GCM",
         "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -2802,9 +2797,8 @@ fn insert_block_replace_refuses_a_resolved_encrypted_bib() {
         bundle.blocks[&bib].bcb.is_some(),
         "the covering BIB is itself encrypted"
     );
-    // Decrypting the BIB is all it takes to learn its targets; the signing
-    // key stays out, since KeySet serves the first key whose operations
-    // match and the HS256+A128KW key would answer the BCB's unwrap.
+    // Decrypting the BIB is all it takes to learn its targets, so the key
+    // source holds the encryption key alone.
     let keys = key::KeySet::new(vec![enc_key]);
 
     let mut editor = Editor::new(&bundle, &data).with_key_source(&keys);
@@ -2867,7 +2861,7 @@ fn remove_blocks_refuses_to_shrink_a_shared_encrypted_bib() {
     let sign_key: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
-        "alg": "HS256+A128KW",
+        "alg": "A128KW",
         "key_ops": ["sign", "verify", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))

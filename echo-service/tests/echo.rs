@@ -14,7 +14,7 @@ use hardy_bpv7::{
     block::{Flags as BlockFlags, Type},
     bpsec::{
         encryptor::{Context as EncryptContext, Encryptor},
-        key::{EncAlgorithm, Key, Operation, Type as KeyType},
+        key::{Algorithm, Key, Operation, Type as KeyType},
         rfc9173::BcbAesGcm,
     },
     builder::Builder,
@@ -238,8 +238,7 @@ async fn no_response_to_an_encrypted_payload() {
     SysRng.try_fill_bytes(&mut key_bytes).unwrap();
     let key = Key {
         key_type: KeyType::octet_sequence(key_bytes),
-        key_algorithm: None,
-        enc_algorithm: Some(EncAlgorithm::A256GCM),
+        key_algorithm: Some(Algorithm::A256GCM),
         operations: Some([Operation::Encrypt].into_iter().collect()),
         id: None,
         key_use: None,

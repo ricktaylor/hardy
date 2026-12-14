@@ -105,7 +105,6 @@ fn decrypting_a_target_frees_no_unzeroized_plaintext() {
         "kid": "ipn:2.1",
         "kty": "oct",
         "alg": "A256KW",
-        "enc": "A256GCM",
         "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
         "k": rand_k(32)
     }))

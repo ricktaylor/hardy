@@ -270,6 +270,20 @@ impl Decryptor {
     }
 }
 
+// The AES variant a direct key encrypts under: the one its `alg` names, RFC
+// 9173's default for a key without an `alg`, and none for a key whose `alg`
+// names no AES-GCM variant. A key without an `alg` takes one variant, not
+// each a context asks for, as RFC 9173 §6.2 bars one key from serving
+// different algorithms.
+fn direct_variant(alg: Option<key::Algorithm>) -> Option<AesVariant> {
+    match alg {
+        None => Some(AesVariant::default()),
+        Some(key::Algorithm::A128GCM) => Some(AesVariant::A128GCM),
+        Some(key::Algorithm::A256GCM) => Some(AesVariant::A256GCM),
+        Some(_) => None,
+    }
+}
+
 impl<'k> BcbAesGcm<'k> {
     // Checks the key as `encrypt` does, encrypting nothing.
     pub(crate) fn check(&self) -> Result<(), Error> {
@@ -346,10 +360,11 @@ impl<'k> BcbAesGcm<'k> {
     // The AES variant, the key and, under key wrap, its AES key wrap, or the
     // key's refusal (`InvalidKey`): a `key_ops` that does not list the
     // operation the keying needs (`encrypt` direct, `wrapKey` wrapped), a key
-    // that is not an octet sequence, an `enc` that names no AES-GCM variant
-    // or another than the one supplied, a direct key whose `alg` is neither
-    // absent nor `dir` or that is not the variant's length, or a
-    // key-encryption key that is not the length its key wrap takes.
+    // that is not an octet sequence, a direct key whose `alg` names an
+    // algorithm other than an AES-GCM variant or a variant other than the one
+    // supplied, or that is not its variant's length, or a key-encryption key
+    // whose `alg` names an algorithm other than a key wrap or that is not the
+    // length its key wrap takes.
     fn key_and_variant(&self) -> Result<(AesVariant, &'k [u8], Option<KeyWrap>), Error> {
         let (jwk, operation) = match self.keying {
             Keying::Direct(key) => (key, key::Operation::Encrypt),
@@ -365,36 +380,24 @@ impl<'k> BcbAesGcm<'k> {
             return Err(invalid());
         };
         let key = key.expose_secret();
-        let named = match jwk.enc_algorithm {
-            None => None,
-            Some(key::EncAlgorithm::A128GCM) => Some(AesVariant::A128GCM),
-            Some(key::EncAlgorithm::A256GCM) => Some(AesVariant::A256GCM),
-            Some(key::EncAlgorithm::Unknown) => return Err(invalid()),
-        };
-        let aes_variant = match (self.aes_variant, named) {
-            (Some(AesVariant::Unrecognised(_)), _) => return Err(Error::UnsupportedOperation),
-            (Some(supplied), Some(named)) if supplied != named => return Err(invalid()),
-            (Some(supplied), _) => supplied,
-            (None, named) => named.unwrap_or_default(),
-        };
-        let key_wrap = match self.keying {
+        if let Some(AesVariant::Unrecognised(_)) = self.aes_variant {
+            return Err(Error::UnsupportedOperation);
+        }
+        match self.keying {
             Keying::Direct(_) => {
-                if !matches!(jwk.key_algorithm, None | Some(key::Algorithm::Direct))
-                    || Some(key.len()) != aes_variant.key_size()
-                {
-                    return Err(invalid());
+                let named = direct_variant(jwk.key_algorithm).ok_or_else(invalid)?;
+                match self.aes_variant {
+                    Some(supplied) if supplied != named => Err(invalid()),
+                    _ if Some(key.len()) != named.key_size() => Err(invalid()),
+                    _ => Ok((named, key, None)),
                 }
-                None
             }
-            Keying::Wrapped(_) => Some(
-                match jwk.key_algorithm {
-                    None => KeyWrap::from_len(key.len()),
-                    Some(alg) => KeyWrap::from_bare_alg(alg).filter(|w| w.key_size() == key.len()),
-                }
-                .ok_or_else(invalid)?,
-            ),
-        };
-        Ok((aes_variant, key, key_wrap))
+            Keying::Wrapped(_) => {
+                let key_wrap =
+                    KeyWrap::from_kek(jwk.key_algorithm, key.len()).ok_or_else(invalid)?;
+                Ok((self.aes_variant.unwrap_or_default(), key, Some(key_wrap)))
+            }
+        }
     }
 }
 
@@ -513,44 +516,33 @@ impl Operation {
 
     /// Returns the key `jwk` holds for this operation, in key-wrap mode a
     /// key-encryption key with the AES key wrap that unwraps the wrapped key
-    /// parameter, in direct mode the content-encryption key itself, or `None`
-    /// when it does not fit: its `key_ops` does not list `unwrapKey` where
-    /// the operation carries a wrapped key, its `enc` names another AES
-    /// variant, its `alg` names no key wrap where the operation carries a
-    /// wrapped key or one where it carries none, it is not an octet
-    /// sequence, or it is not the length its `alg` takes.
+    /// parameter, in direct mode the content-encryption key itself, or
+    /// `None` when it does not fit: it is not an octet sequence; a
+    /// key-encryption key's `key_ops` does not list `unwrapKey`, its `alg`
+    /// names an algorithm other than a key wrap, or it is not the length its
+    /// key wrap takes; or a direct key encrypts under a variant other than
+    /// the operation's, or is not that variant's length.
     fn held_key<'a>(&'a self, jwk: &'a Key) -> Option<HeldKey<'a>> {
-        if self.parameters.wrapped_key.is_some()
-            && let Some(ops) = &jwk.operations
-            && !ops.contains(&key::Operation::UnwrapKey)
-        {
-            return None;
-        }
-        match (self.parameters.aes_variant, jwk.enc_algorithm) {
-            (AesVariant::A128GCM, Some(key::EncAlgorithm::A128GCM))
-            | (AesVariant::A256GCM, Some(key::EncAlgorithm::A256GCM) | None) => {}
-            _ => return None,
-        }
         let key::Type::OctetSequence { key } = &jwk.key_type else {
             return None;
         };
         let key = key.expose_secret();
-        let (held_key, key_size) = match (&self.parameters.wrapped_key, jwk.key_algorithm) {
-            (Some(wrapped_key), key_algorithm) => {
-                let key_wrap = key_algorithm.and_then(KeyWrap::from_bare_alg)?;
-                let held_key = HeldKey::Wrapped {
-                    kek: key,
-                    key_wrap,
-                    wrapped_key,
-                };
-                (held_key, Some(key_wrap.key_size()))
-            }
-            (None, None | Some(key::Algorithm::Direct)) => {
-                (HeldKey::Direct(key), self.parameters.aes_variant.key_size())
-            }
-            (None, Some(_)) => return None,
+        let Some(wrapped_key) = &self.parameters.wrapped_key else {
+            let aes_variant = self.parameters.aes_variant;
+            return (direct_variant(jwk.key_algorithm) == Some(aes_variant)
+                && Some(key.len()) == aes_variant.key_size())
+            .then_some(HeldKey::Direct(key));
         };
-        (Some(key.len()) == key_size).then_some(held_key)
+        if let Some(ops) = &jwk.operations
+            && !ops.contains(&key::Operation::UnwrapKey)
+        {
+            return None;
+        }
+        Some(HeldKey::Wrapped {
+            kek: key,
+            key_wrap: KeyWrap::from_kek(jwk.key_algorithm, key.len())?,
+            wrapped_key,
+        })
     }
 
     // AES-GCM decryption dispatched on the IV size. RFC 9173 §4.3.1 permits
@@ -653,7 +645,7 @@ mod tests {
     use super::*;
     use crate::HashMap;
     use crate::bpsec::Error;
-    use crate::bpsec::key::{Algorithm, EncAlgorithm, KeySet, Type};
+    use crate::bpsec::key::{Algorithm, KeySet, Type};
     use crate::bpsec::rfc9173::ScopeFlags;
 
     // RFC 9173 §4.3.1: decrypt must accept any IV of 8-16 bytes, not only 12.
@@ -719,7 +711,6 @@ mod tests {
         let held = KeySet::new(alloc::vec![Key {
             key_type: Type::octet_sequence(rand_bytes::<16>().unwrap()),
             key_algorithm: Some(Algorithm::A128KW),
-            enc_algorithm: Some(EncAlgorithm::A128GCM),
             operations: Some(
                 [key::Operation::UnwrapKey, key::Operation::Decrypt]
                     .into_iter()

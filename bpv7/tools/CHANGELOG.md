@@ -6,7 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- `sign --alg` and `encrypt --alg` name, under key wrap, the HMAC (`HS256`, `HS384`, `HS512`) or the AES-GCM variant (`A128GCM`, `A256GCM`) of the key generated for the security block, RFC 9173's default (HMAC 384/384, A256GCM) without one. A direct key computes the HMAC, or encrypts under the variant, its own `alg` names, and `--alg` must name that one.
+
 ### Changed
+- **BREAKING:** keys name one standard JWK algorithm each: `HS256`, `HS384` or `HS512` for an HMAC key, `A128GCM` or `A256GCM` for an AES-GCM key, and `A128KW`, `A192KW` or `A256KW` for a key-encryption key. A key with `"alg": "dir"` and an `enc` becomes `"alg"` with the `enc` value, and an `HS*+A*KW` key becomes its `A*KW` key with the HMAC given by `--alg`. `sign` and `encrypt` wrap a key generated for each security block when the key's `alg` names a key wrap, and key the operation with the key itself otherwise.
 - `rewrite` reports its errors as "Failed to rewrite bundle", where it called every error, those after the parse included, "Failed to parse bundle".
 - `create --lifetime` and `update-primary --lifetime` are parsed with `jiff`, replacing the unmaintained `humantime`. Days and weeks count as 24-hour multiples; months and years, which have no fixed length, are refused (`--lifetime 1year` is now an error; write `365d`). `inspect` prints the lifetime and bundle age as whole days plus the rest balanced up to hours (`1d`, `30d`, `2d 16m 40s`), not humantime's `1day`, `30days` or `1month`.
 

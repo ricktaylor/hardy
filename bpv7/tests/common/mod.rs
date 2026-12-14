@@ -128,7 +128,6 @@ pub fn enc_key() -> Key {
         "kid": "ipn:2.1",
         "kty": "oct",
         "alg": "A128KW",
-        "enc": "A128GCM",
         "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -141,8 +140,7 @@ pub fn direct_enc_key() -> Key {
     from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
-        "alg": "dir",
-        "enc": "A256GCM",
+        "alg": "A256GCM",
         "key_ops": ["encrypt", "decrypt"],
         "k": rand_k(32)
     }))
