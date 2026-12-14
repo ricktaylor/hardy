@@ -10,18 +10,27 @@ use crate::{HashSet, eid};
 /// A key source is `Send + Sync`, so one source can serve every stage that
 /// processes a bundle, across `await` points and threads.
 pub trait KeySource: Send + Sync {
-    /// Returns the key for `operations` from the security source `source`,
-    /// or `None` when this source has none.
+    /// Returns the keys for `operations` from the security source `source`,
+    /// in the order a security context tries them, and none when this
+    /// source has none.
     ///
-    /// A security context treats a returned key that does not fit its
+    /// A security context passes over a returned key that does not fit its
     /// operation, by its algorithm, type or length, or under key wrap by a
-    /// `key_ops` that does not list `unwrapKey`, as none
-    /// ([`Error::NoKey`](crate::bpsec::Error::NoKey)). A verification or
-    /// decryption that fails with a key that fits indicates corruption.
-    fn key<'a>(&'a self, source: &eid::Eid, operations: &[Operation]) -> Option<&'a Key>;
+    /// `key_ops` that does not list `unwrapKey`. In direct mode it uses the
+    /// first key that fits; under key wrap it tries each key that fits until
+    /// one unwraps the wrapped key. No key that fits is
+    /// [`Error::NoKey`](crate::bpsec::Error::NoKey); a verification or
+    /// decryption that fails with the keys that fit indicates corruption.
+    fn keys<'a>(
+        &'a self,
+        source: &eid::Eid,
+        operations: &'a [Operation],
+    ) -> Box<dyn Iterator<Item = &'a Key> + 'a>;
 }
 
-/// A collection of cryptographic keys that implements [`KeySource`] by linear search.
+/// A collection of cryptographic keys that implements [`KeySource`] alike
+/// for every security source: it returns, in order, each key whose
+/// `key_ops` lists one of the operations.
 #[derive(Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct KeySet {
@@ -38,14 +47,16 @@ impl KeySet {
 }
 
 impl KeySource for KeySet {
-    fn key<'a>(&'a self, _source: &eid::Eid, operations: &[Operation]) -> Option<&'a Key> {
-        self.keys.iter().find(|k| {
-            if let Some(key_operations) = &k.operations {
+    fn keys<'a>(
+        &'a self,
+        _source: &eid::Eid,
+        operations: &'a [Operation],
+    ) -> Box<dyn Iterator<Item = &'a Key> + 'a> {
+        Box::new(self.keys.iter().filter(|k| {
+            k.operations.as_ref().is_some_and(|key_operations| {
                 operations.iter().any(|op| key_operations.contains(op))
-            } else {
-                false
-            }
-        })
+            })
+        }))
     }
 }
 

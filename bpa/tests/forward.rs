@@ -1350,16 +1350,23 @@ impl KeyProvider for KeysBySource {
 
 #[cfg(feature = "rfc9173")]
 impl KeySource for KeysBySource {
-    fn key<'a>(&'a self, source: &Eid, operations: &[Operation]) -> Option<&'a Key> {
-        self.0
-            .iter()
-            .find(|(s, k)| {
-                s == source
-                    && k.operations
-                        .as_ref()
-                        .is_some_and(|ops| operations.iter().any(|op| ops.contains(op)))
-            })
-            .map(|(_, k)| k)
+    fn keys<'a>(
+        &'a self,
+        source: &Eid,
+        operations: &'a [Operation],
+    ) -> Box<dyn Iterator<Item = &'a Key> + 'a> {
+        let source = source.clone();
+        Box::new(
+            self.0
+                .iter()
+                .filter(move |(s, k)| {
+                    *s == source
+                        && k.operations
+                            .as_ref()
+                            .is_some_and(|ops| operations.iter().any(|op| ops.contains(op)))
+                })
+                .map(|(_, k)| k),
+        )
     }
 }
 

@@ -14,7 +14,7 @@ use hardy_bpv7::{
 };
 use hardy_eid_patterns::EidPattern;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fs, path::Path, sync::Arc};
+use std::{collections::HashMap, fs, iter::empty, path::Path, sync::Arc};
 use tracing::{debug, error, info, warn};
 /// The BPA's role with respect to a security block (RFC 9172 Section 2.5).
 ///
@@ -74,8 +74,8 @@ struct KeyBinding {
 ///
 /// Bindings are sorted by specificity (most specific first). On lookup, the
 /// first matching binding wins; the requested operations are gated by the
-/// binding's [`SecurityRole`], then keys are filtered by matching the
-/// surviving operations against each key's `key_ops`.
+/// binding's [`SecurityRole`], then it returns, in the binding's order, each
+/// of its keys whose `key_ops` lists one of the surviving operations.
 #[derive(Debug, Clone)]
 pub struct PatternKeySource {
     keys: HashMap<String, Key>,
@@ -204,31 +204,34 @@ fn check_permissions(path: &Path) {
 fn check_permissions(_path: &Path) {}
 
 impl KeySource for PatternKeySource {
-    fn key<'a>(&'a self, source: &Eid, operations: &[Operation]) -> Option<&'a Key> {
-        let binding = self.bindings.iter().find(|b| b.pattern.matches(source))?;
-
-        // Gate the requested operations by the binding's role — iterator
-        // based, no allocation.
+    fn keys<'a>(
+        &'a self,
+        source: &Eid,
+        operations: &'a [Operation],
+    ) -> Box<dyn Iterator<Item = &'a Key> + 'a> {
+        let Some(binding) = self.bindings.iter().find(|b| b.pattern.matches(source)) else {
+            return Box::new(empty());
+        };
         if !operations.iter().any(|op| binding.role.serves(op)) {
             debug!(
                 "Role {:?} for {source} withholds keys for {operations:?}",
                 binding.role
             );
-            return None;
+            return Box::new(empty());
         }
-
-        // Find the first bound key whose key_ops supports any served operation
-        for kid in &binding.kids {
-            if let Some(key) = self.keys.get(kid)
-                && let Some(key_ops) = &key.operations
-                && operations
-                    .iter()
-                    .any(|op| binding.role.serves(op) && key_ops.contains(op))
-            {
-                return Some(key);
-            }
-        }
-        None
+        Box::new(
+            binding
+                .kids
+                .iter()
+                .filter_map(|kid| self.keys.get(kid))
+                .filter(move |key| {
+                    key.operations.as_ref().is_some_and(|key_ops| {
+                        operations
+                            .iter()
+                            .any(|op| binding.role.serves(op) && key_ops.contains(op))
+                    })
+                }),
+        )
     }
 }
 
@@ -276,8 +279,12 @@ impl KeyProvider for PatternKeyProvider {
 struct CurrentKeys(Arc<PatternKeySource>);
 
 impl KeySource for CurrentKeys {
-    fn key<'a>(&'a self, source: &Eid, operations: &[Operation]) -> Option<&'a Key> {
-        self.0.key(source, operations)
+    fn keys<'a>(
+        &'a self,
+        source: &Eid,
+        operations: &'a [Operation],
+    ) -> Box<dyn Iterator<Item = &'a Key> + 'a> {
+        self.0.keys(source, operations)
     }
 }
 
@@ -387,7 +394,8 @@ mod tests {
 
         assert!(
             source
-                .key(&parse_eid("ipn:1.0"), &[Operation::Verify])
+                .keys(&parse_eid("ipn:1.0"), &[Operation::Verify])
+                .next()
                 .is_none()
         );
     }
@@ -405,7 +413,8 @@ mod tests {
 
         assert!(
             source
-                .key(&parse_eid("ipn:0.1.0"), &[Operation::Verify])
+                .keys(&parse_eid("ipn:0.1.0"), &[Operation::Verify])
+                .next()
                 .is_none()
         );
     }
@@ -422,7 +431,8 @@ mod tests {
         );
 
         let key = source
-            .key(&parse_eid("ipn:0.42.0"), &[Operation::Verify])
+            .keys(&parse_eid("ipn:0.42.0"), &[Operation::Verify])
+            .next()
             .expect("should match wildcard");
         assert_eq!(key.id.as_deref(), Some("fleet"));
     }
@@ -446,12 +456,14 @@ mod tests {
         );
 
         let key = source
-            .key(&parse_eid("ipn:0.42.0"), &[Operation::Verify])
+            .keys(&parse_eid("ipn:0.42.0"), &[Operation::Verify])
+            .next()
             .expect("should match node42");
         assert_eq!(key.id.as_deref(), Some("node42"));
 
         let key = source
-            .key(&parse_eid("ipn:0.1.0"), &[Operation::Verify])
+            .keys(&parse_eid("ipn:0.1.0"), &[Operation::Verify])
+            .next()
             .expect("should match fleet");
         assert_eq!(key.id.as_deref(), Some("fleet"));
     }
@@ -471,15 +483,15 @@ mod tests {
         let eid = parse_eid("ipn:0.1.0");
 
         // Verify -> hmac (key_ops: sign, verify)
-        let key = source.key(&eid, &[Operation::Verify]).unwrap();
+        let key = source.keys(&eid, &[Operation::Verify]).next().unwrap();
         assert_eq!(key.id.as_deref(), Some("hmac"));
 
         // Decrypt -> aes (key_ops: encrypt, decrypt, wrapKey, unwrapKey)
-        let key = source.key(&eid, &[Operation::Decrypt]).unwrap();
+        let key = source.keys(&eid, &[Operation::Decrypt]).next().unwrap();
         assert_eq!(key.id.as_deref(), Some("aes"));
 
         // UnwrapKey -> aes
-        let key = source.key(&eid, &[Operation::UnwrapKey]).unwrap();
+        let key = source.keys(&eid, &[Operation::UnwrapKey]).next().unwrap();
         assert_eq!(key.id.as_deref(), Some("aes"));
     }
 
@@ -497,10 +509,10 @@ mod tests {
 
         let eid = parse_eid("ipn:0.1.0");
 
-        assert!(source.key(&eid, &[Operation::Verify]).is_some());
-        assert!(source.key(&eid, &[Operation::Decrypt]).is_none());
-        assert!(source.key(&eid, &[Operation::UnwrapKey]).is_none());
-        assert!(source.key(&eid, &[Operation::Sign]).is_none());
+        assert!(source.keys(&eid, &[Operation::Verify]).next().is_some());
+        assert!(source.keys(&eid, &[Operation::Decrypt]).next().is_none());
+        assert!(source.keys(&eid, &[Operation::UnwrapKey]).next().is_none());
+        assert!(source.keys(&eid, &[Operation::Sign]).next().is_none());
     }
 
     #[test]
@@ -518,24 +530,52 @@ mod tests {
 
         assert_eq!(
             source
-                .key(&eid, &[Operation::Sign])
+                .keys(&eid, &[Operation::Sign])
+                .next()
                 .and_then(|k| k.id.as_deref()),
             Some("hmac")
         );
         assert_eq!(
             source
-                .key(&eid, &[Operation::Encrypt])
+                .keys(&eid, &[Operation::Encrypt])
+                .next()
                 .and_then(|k| k.id.as_deref()),
             Some("aes")
         );
         assert_eq!(
             source
-                .key(&eid, &[Operation::WrapKey])
+                .keys(&eid, &[Operation::WrapKey])
+                .next()
                 .and_then(|k| k.id.as_deref()),
             Some("aes")
         );
-        assert!(source.key(&eid, &[Operation::Verify]).is_none());
-        assert!(source.key(&eid, &[Operation::Decrypt]).is_none());
+        assert!(source.keys(&eid, &[Operation::Verify]).next().is_none());
+        assert!(source.keys(&eid, &[Operation::Decrypt]).next().is_none());
+    }
+
+    #[test]
+    fn a_binding_returns_every_key_that_fits_in_its_order() {
+        // A security context tries the keys in this order, so a binding can
+        // hold more than one key-encryption key for a security source, as
+        // across a key rollover.
+        let source = PatternKeySource::new(
+            keys(&[
+                ("old", hmac_key("old")),
+                ("aes", aes_key("aes")),
+                ("new", hmac_key("new")),
+            ]),
+            vec![(
+                parse_pattern("ipn:*.*"),
+                SecurityRole::Verifier,
+                vec!["new".into(), "aes".into(), "old".into()],
+            )],
+        );
+
+        let kids: Vec<_> = source
+            .keys(&parse_eid("ipn:0.1.0"), &[Operation::Verify])
+            .map(|k| k.id.as_deref())
+            .collect();
+        assert_eq!(kids, [Some("new"), Some("old")]);
     }
 
     #[test]
@@ -561,12 +601,14 @@ mod tests {
 
         assert!(
             source
-                .key(&parse_eid("ipn:0.42.0"), &[Operation::Decrypt])
+                .keys(&parse_eid("ipn:0.42.0"), &[Operation::Decrypt])
+                .next()
                 .is_none()
         );
         assert!(
             source
-                .key(&parse_eid("ipn:0.1.0"), &[Operation::Decrypt])
+                .keys(&parse_eid("ipn:0.1.0"), &[Operation::Decrypt])
+                .next()
                 .is_some()
         );
     }
@@ -585,8 +627,8 @@ mod tests {
 
         let eid = parse_eid("ipn:0.1.0");
 
-        assert!(source.key(&eid, &[Operation::Verify]).is_some());
-        assert!(source.key(&eid, &[Operation::Decrypt]).is_none());
+        assert!(source.keys(&eid, &[Operation::Verify]).next().is_some());
+        assert!(source.keys(&eid, &[Operation::Decrypt]).next().is_none());
     }
 
     #[test]
@@ -602,7 +644,8 @@ mod tests {
 
         assert!(
             source
-                .key(&parse_eid("ipn:0.1.0"), &[Operation::Verify])
+                .keys(&parse_eid("ipn:0.1.0"), &[Operation::Verify])
+                .next()
                 .is_none()
         );
     }
@@ -622,7 +665,7 @@ mod tests {
         let eid = parse_eid("ipn:0.1.0");
 
         // Verify matches hmac first (listed first, has Verify in key_ops)
-        let key = source.key(&eid, &[Operation::Verify]).unwrap();
+        let key = source.keys(&eid, &[Operation::Verify]).next().unwrap();
         assert_eq!(key.id.as_deref(), Some("hmac"));
     }
 
@@ -754,7 +797,11 @@ mod tests {
     fn empty_provider_returns_none() {
         let provider = PatternKeyProvider::default();
         let keys = provider.key_source(&any_bundle(), &[]);
-        assert!(keys.key(&Eid::default(), &[Operation::Verify]).is_none());
+        assert!(
+            keys.keys(&Eid::default(), &[Operation::Verify])
+                .next()
+                .is_none()
+        );
     }
 
     #[test]
@@ -764,7 +811,8 @@ mod tests {
 
         let keys = provider.key_source(&any_bundle(), &[]);
         let key = keys
-            .key(&parse_eid("ipn:0.1.0"), &[Operation::Verify])
+            .keys(&parse_eid("ipn:0.1.0"), &[Operation::Verify])
+            .next()
             .unwrap();
         assert_eq!(key.id.as_deref(), Some("key-2"));
     }
@@ -781,12 +829,15 @@ mod tests {
         let eid = parse_eid("ipn:0.1.0");
 
         // Old snapshot still returns key-1
-        let key = snapshot.key(&eid, &[Operation::Verify]).unwrap();
+        let key = snapshot.keys(&eid, &[Operation::Verify]).next().unwrap();
         assert_eq!(key.id.as_deref(), Some("key-1"));
 
         // A fresh snapshot returns key-2
         let new_snapshot = provider.key_source(&any_bundle(), &[]);
-        let key = new_snapshot.key(&eid, &[Operation::Verify]).unwrap();
+        let key = new_snapshot
+            .keys(&eid, &[Operation::Verify])
+            .next()
+            .unwrap();
         assert_eq!(key.id.as_deref(), Some("key-2"));
     }
 }
@@ -875,7 +926,8 @@ mod load_tests {
         let eid = parse_eid("ipn:0.42.0");
         assert_eq!(
             source
-                .key(&eid, &[Operation::Verify])
+                .keys(&eid, &[Operation::Verify])
+                .next()
                 .unwrap()
                 .id
                 .as_deref(),
@@ -883,7 +935,8 @@ mod load_tests {
         );
         assert_eq!(
             source
-                .key(&eid, &[Operation::Decrypt])
+                .keys(&eid, &[Operation::Decrypt])
+                .next()
                 .unwrap()
                 .id
                 .as_deref(),

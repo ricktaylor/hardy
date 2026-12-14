@@ -25,7 +25,7 @@ use super::{
     ScopeFlags, canonical_primary, decode_wrapped_key,
     iv::Iv,
     key_wrap::{HeldKey, KeyWrap},
-    rand_array, rand_bytes,
+    operation_key, rand_array, rand_bytes,
 };
 use crate::{
     HashMap,
@@ -477,24 +477,11 @@ impl Operation {
     {
         let aad = build_data(&self.parameters.aad_scope_flags, args)?;
         // The decryptor owns its key, as it outlives the key source's borrow.
-        let cek = match self.held_key(key_source, args.source)? {
-            HeldKey::Direct(cek) => Zeroizing::new(Box::from(cek)),
-            HeldKey::Wrapped {
-                kek,
-                key_wrap,
-                wrapped_key,
-            } => {
-                let cek = key_wrap
-                    .unwrap_key(kek, wrapped_key)
-                    .map_err(|_| Error::DecryptionFailed)?;
-                // An unwrapped key's length comes from the wire, so a wrong
-                // one is a failed decryption, not an unusable key.
-                if Some(cek.len()) != self.parameters.aes_variant.key_size() {
-                    return Err(Error::DecryptionFailed);
-                }
-                cek
-            }
-        };
+        let cek = operation_key(
+            self.held_keys(key_source, args.source)?,
+            self.parameters.aes_variant.key_size(),
+            Error::DecryptionFailed,
+        )?;
         // RFC 9173 §4.4: a tag not carried as the security result follows
         // the ciphertext in the target's data.
         let plaintext_len = if self.results.0.is_some() {
@@ -520,36 +507,35 @@ impl Operation {
 
     /// Checks that `key_source` holds a key this operation can decrypt with,
     /// looked up and checked as [`decrypt`](Self::decrypt) does, without
-    /// decrypting.
+    /// decrypting: under key wrap, a key that fits, unwrapping nothing.
     ///
     /// # Errors
     ///
-    /// [`Error::NoKey`] when it holds none, or holds one whose algorithm,
-    /// type, length or `key_ops` does not fit the operation, and
+    /// [`Error::NoKey`] when it holds none, or none whose algorithm, type,
+    /// length and `key_ops` fit the operation, and
     /// [`Error::UnsupportedOperation`] for a variant this node does not
     /// implement.
     pub(crate) fn require_key<K>(&self, key_source: &K, source: &Eid) -> Result<(), Error>
     where
         K: KeySource + ?Sized,
     {
-        self.held_key(key_source, source).map(|_| ())
+        self.held_keys(key_source, source)?
+            .next()
+            .map(|_| ())
+            .ok_or(Error::NoKey)
     }
 
-    /// Looks up the key the security source keyed this operation with and
-    /// checks that it fits the operation: in key-wrap mode a key-encryption
-    /// key with the AES key wrap that unwraps the wrapped key parameter, in
-    /// direct mode the content-encryption key itself. The one lookup and
-    /// check `begin_decrypt` and `require_key` share.
+    /// Returns the keys `key_source` holds for this operation from the
+    /// security source `source` that fit it, in the key source's order: the
+    /// one lookup and check `begin_decrypt` and `require_key` share.
     ///
     /// A variant this node does not implement is
-    /// [`Error::UnsupportedOperation`] whatever the key source holds. A held
-    /// key that does not fit is [`Error::NoKey`], as if it were not held: its
-    /// `key_ops` does not list `unwrapKey` where the operation carries a
-    /// wrapped key, its `enc` names another AES variant, its `alg` names no key
-    /// wrap where the operation carries a wrapped key or one where it carries
-    /// none, it is not an octet sequence, or it is not the length its `alg`
-    /// takes.
-    fn held_key<'a, K>(&'a self, key_source: &'a K, source: &Eid) -> Result<HeldKey<'a>, Error>
+    /// [`Error::UnsupportedOperation`] whatever the key source holds.
+    fn held_keys<'a, K>(
+        &'a self,
+        key_source: &'a K,
+        source: &Eid,
+    ) -> Result<impl Iterator<Item = HeldKey<'a>>, Error>
     where
         K: KeySource + ?Sized,
     {
@@ -561,27 +547,38 @@ impl Operation {
         } else {
             &[key::Operation::Decrypt]
         };
-        let jwk = key_source.key(source, operations).ok_or(Error::NoKey)?;
+        Ok(key_source
+            .keys(source, operations)
+            .filter_map(|jwk| self.held_key(jwk)))
+    }
+
+    /// Returns the key `jwk` holds for this operation, in key-wrap mode a
+    /// key-encryption key with the AES key wrap that unwraps the wrapped key
+    /// parameter, in direct mode the content-encryption key itself, or `None`
+    /// when it does not fit: its `key_ops` does not list `unwrapKey` where
+    /// the operation carries a wrapped key, its `enc` names another AES
+    /// variant, its `alg` names no key wrap where the operation carries a
+    /// wrapped key or one where it carries none, it is not an octet
+    /// sequence, or it is not the length its `alg` takes.
+    fn held_key<'a>(&'a self, jwk: &'a Key) -> Option<HeldKey<'a>> {
         if self.parameters.wrapped_key.is_some()
             && let Some(ops) = &jwk.operations
             && !ops.contains(&key::Operation::UnwrapKey)
         {
-            return Err(Error::NoKey);
+            return None;
         }
         match (self.parameters.aes_variant, jwk.enc_algorithm) {
             (AesVariant::A128GCM, Some(key::EncAlgorithm::A128GCM))
             | (AesVariant::A256GCM, Some(key::EncAlgorithm::A256GCM) | None) => {}
-            _ => return Err(Error::NoKey),
+            _ => return None,
         }
         let key::Type::OctetSequence { key } = &jwk.key_type else {
-            return Err(Error::NoKey);
+            return None;
         };
         let key = key.expose_secret();
         let (held_key, key_size) = match (&self.parameters.wrapped_key, jwk.key_algorithm) {
             (Some(wrapped_key), key_algorithm) => {
-                let key_wrap = key_algorithm
-                    .and_then(KeyWrap::from_bare_alg)
-                    .ok_or(Error::NoKey)?;
+                let key_wrap = key_algorithm.and_then(KeyWrap::from_bare_alg)?;
                 let held_key = HeldKey::Wrapped {
                     kek: key,
                     key_wrap,
@@ -592,12 +589,9 @@ impl Operation {
             (None, None | Some(key::Algorithm::Direct)) => {
                 (HeldKey::Direct(key), self.parameters.aes_variant.key_size())
             }
-            (None, Some(_)) => return Err(Error::NoKey),
+            (None, Some(_)) => return None,
         };
-        if Some(key.len()) != key_size {
-            return Err(Error::NoKey);
-        }
-        Ok(held_key)
+        (Some(key.len()) == key_size).then_some(held_key)
     }
 
     // AES-GCM decryption dispatched on the IV size. RFC 9173 §4.3.1 permits

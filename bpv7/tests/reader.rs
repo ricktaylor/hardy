@@ -50,9 +50,13 @@ impl<'a> CountingKeys<'a> {
 }
 
 impl key::KeySource for CountingKeys<'_> {
-    fn key<'k>(&'k self, source: &Eid, operations: &[key::Operation]) -> Option<&'k key::Key> {
+    fn keys<'k>(
+        &'k self,
+        source: &Eid,
+        operations: &'k [key::Operation],
+    ) -> Box<dyn Iterator<Item = &'k key::Key> + 'k> {
         self.hits.fetch_add(1, Ordering::Relaxed);
-        self.inner.key(source, operations)
+        self.inner.keys(source, operations)
     }
 }
 

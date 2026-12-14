@@ -389,6 +389,8 @@ fn rewrite(
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "rfc9173")]
+    use core::iter::empty;
+    #[cfg(feature = "rfc9173")]
     use core::num::NonZeroU8;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -1222,9 +1224,13 @@ mod tests {
 
     #[cfg(feature = "rfc9173")]
     impl KeySource for CountingKeys {
-        fn key<'a>(&'a self, _source: &Eid, _operations: &[Operation]) -> Option<&'a Key> {
+        fn keys<'a>(
+            &'a self,
+            _source: &Eid,
+            _operations: &'a [Operation],
+        ) -> Box<dyn Iterator<Item = &'a Key> + 'a> {
             self.0.fetch_add(1, Ordering::Relaxed);
-            None
+            Box::new(empty())
         }
     }
 

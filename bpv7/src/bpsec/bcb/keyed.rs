@@ -230,7 +230,8 @@ impl Operation {
             #[cfg(feature = "rfc9173")]
             Self::AES_GCM(op) => {
                 let key = key_source
-                    .key(args.source, &[key::Operation::Encrypt])
+                    .keys(args.source, &[key::Operation::Encrypt])
+                    .next()
                     .ok_or(Error::NoKey)?;
                 let (new_op, ciphertext) = bcb_aes_gcm::Operation::encrypt(
                     key,

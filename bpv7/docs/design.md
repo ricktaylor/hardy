@@ -52,7 +52,7 @@ The library implements RFC 9172 (Bundle Protocol Security) with a pluggable arch
 
 ### Pluggable Security Contexts
 
-Security contexts are compiled in: each is a feature-gated variant of the BIB and BCB operation enums, and an operation whose context this build does not include parses as `Unrecognised` and is classified as unsupported rather than failing the parse. Key management is the pluggable part: when processing BIBs and BCBs, the library asks a caller-supplied `KeySource` for the key for each operation. This separation allows:
+Security contexts are compiled in: each is a feature-gated variant of the BIB and BCB operation enums, and an operation whose context this build does not include parses as `Unrecognised` and is classified as unsupported rather than failing the parse. Key management is the pluggable part: when processing BIBs and BCBs, the library asks a caller-supplied `KeySource` for the keys it holds for each operation, and the security context uses the first that fits or, under key wrap, the first that unwraps the block's wrapped key. This separation allows:
 
 - Different deployments to use different key management systems
 - Feature-flagged inclusion of specific contexts (e.g., RFC 9173 default contexts)

@@ -1,5 +1,8 @@
 use core::time::Duration;
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    iter::once,
+};
 
 use aes_kw::{IV_LEN, KeyInit, KwAes128};
 use bytes::Bytes;
@@ -828,8 +831,12 @@ fn a_bcb_key_that_fits_the_operation_decrypts() {
 struct OneKey(Key);
 
 impl KeySource for OneKey {
-    fn key<'a>(&'a self, _source: &Eid, _operations: &[key::Operation]) -> Option<&'a Key> {
-        Some(&self.0)
+    fn keys<'a>(
+        &'a self,
+        _source: &Eid,
+        _operations: &'a [key::Operation],
+    ) -> Box<dyn Iterator<Item = &'a Key> + 'a> {
+        Box::new(once(&self.0))
     }
 }
 
@@ -889,6 +896,159 @@ fn a_bcb_key_not_permitted_to_unwrap_is_no_key() {
             verdicts,
             (Err(bpsec::Error::NoKey), Err(bpsec::Error::NoKey))
         ),
+        "{verdicts:?}"
+    );
+}
+
+// A key source may hold several keys for one security source, as across a
+// key rollover. In direct mode the HMAC key is the first held key that fits,
+// past one that does not and whatever fits after it.
+#[test]
+fn a_direct_bib_key_is_the_first_held_key_that_fits() {
+    let signing_key = hs256_key();
+    let other_variant: Key = from_value(json!({
+        "kty": "oct",
+        "alg": "HS384",
+        "key_ops": ["verify"],
+        "k": rand_k(48)
+    }))
+    .unwrap();
+    let keys = KeySet::new(vec![other_variant, signing_key.clone(), hs256_key()]);
+    let verdicts = bib_key_verdicts(&signing_key, &keys);
+    assert!(matches!(verdicts, (Ok(()), Ok(()))), "{verdicts:?}");
+}
+
+// Under key wrap, each held key-encryption key that fits is tried in turn
+// until one unwraps the wrapped key: one that does not unwrap it is passed
+// over, for a BIB and a BCB alike.
+#[test]
+fn a_wrapped_key_unwraps_under_the_first_held_key_that_unwraps_it() {
+    let bib_k = rand_k(16);
+    let signing_kek: Key = from_value(json!({
+        "kty": "oct",
+        "alg": "HS256+A128KW",
+        "key_ops": ["sign", "wrapKey"],
+        "k": bib_k
+    }))
+    .unwrap();
+    let bib_keys = KeySet::new(vec![
+        from_value(json!({
+            "kty": "oct",
+            "alg": "HS256+A128KW",
+            "key_ops": ["verify", "unwrapKey"],
+            "k": rand_k(16)
+        }))
+        .unwrap(),
+        from_value(json!({
+            "kty": "oct",
+            "alg": "HS256+A128KW",
+            "key_ops": ["verify", "unwrapKey"],
+            "k": bib_k
+        }))
+        .unwrap(),
+    ]);
+    let bcb_k = rand_k(16);
+    let encrypting_kek: Key = from_value(json!({
+        "kty": "oct",
+        "alg": "A128KW",
+        "enc": "A128GCM",
+        "key_ops": ["encrypt", "wrapKey"],
+        "k": bcb_k
+    }))
+    .unwrap();
+    let bcb_keys = KeySet::new(vec![
+        from_value(json!({
+            "kty": "oct",
+            "alg": "A128KW",
+            "enc": "A128GCM",
+            "key_ops": ["decrypt", "unwrapKey"],
+            "k": rand_k(16)
+        }))
+        .unwrap(),
+        from_value(json!({
+            "kty": "oct",
+            "alg": "A128KW",
+            "enc": "A128GCM",
+            "key_ops": ["decrypt", "unwrapKey"],
+            "k": bcb_k
+        }))
+        .unwrap(),
+    ]);
+    let verdicts = (
+        bib_key_verdicts(&signing_kek, &bib_keys),
+        bcb_key_verdicts(&encrypting_kek, &bcb_keys),
+    );
+    assert!(
+        matches!(verdicts, ((Ok(()), Ok(())), (Ok(()), Ok(())))),
+        "{verdicts:?}"
+    );
+}
+
+// A BCB's key is the first held key that fits, past one that does not: in
+// direct mode the content-encryption key, under key wrap the key-encryption
+// key.
+#[test]
+fn a_bcb_key_is_the_first_held_key_that_fits() {
+    let direct_k = rand_k(32);
+    let direct_key: Key = from_value(json!({
+        "kty": "oct",
+        "alg": "dir",
+        "enc": "A256GCM",
+        "key_ops": ["encrypt"],
+        "k": direct_k
+    }))
+    .unwrap();
+    let direct_keys = KeySet::new(vec![
+        from_value(json!({
+            "kty": "oct",
+            "alg": "dir",
+            "enc": "A128GCM",
+            "key_ops": ["decrypt"],
+            "k": rand_k(16)
+        }))
+        .unwrap(),
+        from_value(json!({
+            "kty": "oct",
+            "alg": "dir",
+            "enc": "A256GCM",
+            "key_ops": ["decrypt"],
+            "k": direct_k
+        }))
+        .unwrap(),
+    ]);
+    let kek_k = rand_k(16);
+    let encrypting_kek: Key = from_value(json!({
+        "kty": "oct",
+        "alg": "A128KW",
+        "enc": "A128GCM",
+        "key_ops": ["encrypt", "wrapKey"],
+        "k": kek_k
+    }))
+    .unwrap();
+    let wrapped_keys = KeySet::new(vec![
+        from_value(json!({
+            "kty": "oct",
+            "alg": "dir",
+            "enc": "A128GCM",
+            "key_ops": ["decrypt"],
+            "k": rand_k(16)
+        }))
+        .unwrap(),
+        from_value(json!({
+            "kty": "oct",
+            "alg": "A128KW",
+            "enc": "A128GCM",
+            "key_ops": ["decrypt", "unwrapKey"],
+            "k": kek_k
+        }))
+        .unwrap(),
+    ]);
+    let verdicts = (
+        bcb_key_verdicts(&direct_key, &direct_keys),
+        bcb_key_verdicts(&encrypting_kek, &wrapped_keys),
+    );
+    assert!(
+        matches!(verdicts, ((Ok(()), Ok(())), (Ok(()), Ok(())))),
         "{verdicts:?}"
     );
 }

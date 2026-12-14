@@ -9,17 +9,55 @@ use hardy_cbor::{
     encode::{Encoder, ToCbor},
 };
 use rand::TryRng;
+use zeroize::Zeroizing;
 
 use crate::{
     bpsec::{Error, parse},
     primary_block,
 };
+use key_wrap::HeldKey;
 pub(crate) mod bcb_aes_gcm;
 pub(crate) mod bib_hmac_sha2;
 
 mod iv;
 mod key_wrap;
 mod mac_tag;
+
+// The key an operation is computed with, from `held_keys`, the keys held for
+// it that fit it, in the key source's order: in direct mode the first; under
+// key wrap the key that the first key-encryption key to unwrap the wrapped
+// key yields, since a key source may hold several for one security source.
+// An unwrapped key's length comes from the wire, so a key other than
+// `unwrapped_len` bytes long is `failure`, not a reason to try the next.
+fn operation_key<'a>(
+    held_keys: impl Iterator<Item = HeldKey<'a>>,
+    unwrapped_len: Option<usize>,
+    failure: Error,
+) -> Result<Zeroizing<Box<[u8]>>, Error> {
+    let mut held_keys = held_keys.peekable();
+    if held_keys.peek().is_none() {
+        return Err(Error::NoKey);
+    }
+    for held_key in held_keys {
+        match held_key {
+            HeldKey::Direct(key) => return Ok(Zeroizing::new(Box::from(key))),
+            HeldKey::Wrapped {
+                kek,
+                key_wrap,
+                wrapped_key,
+            } => {
+                if let Ok(key) = key_wrap.unwrap_key(kek, wrapped_key) {
+                    return if Some(key.len()) == unwrapped_len {
+                        Ok(key)
+                    } else {
+                        Err(failure)
+                    };
+                }
+            }
+        }
+    }
+    Err(failure)
+}
 
 /// Return the bytes to feed into BPSec IPPT/AAD for the primary block.
 ///

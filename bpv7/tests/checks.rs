@@ -6,6 +6,7 @@ use core::{num::NonZeroU8, ops::Range};
 use std::{
     collections::{HashMap, HashSet},
     error,
+    iter::empty,
 };
 
 use bytes::Bytes;
@@ -1161,23 +1162,30 @@ mod cascade_tests {
         );
     }
 
-    // Keys by security source. A `KeySet` hands out its first key for an
-    // operation whatever the source, so it cannot hold two encryption keys a
-    // node uses for different sources.
+    // Keys by security source. A `KeySet` returns its keys for an operation
+    // whatever the source, and a direct key is the first that fits, so it
+    // cannot hold two encryption keys a node uses for different sources.
     struct KeysBySource(Vec<(Eid, Key)>);
 
     impl KeySource for KeysBySource {
-        fn key<'a>(&'a self, source: &Eid, operations: &[Operation]) -> Option<&'a Key> {
-            self.0
-                .iter()
-                .find(|(key_source, key)| {
-                    key_source == source
-                        && key
-                            .operations
-                            .as_ref()
-                            .is_some_and(|ops| operations.iter().any(|op| ops.contains(op)))
-                })
-                .map(|(_, key)| key)
+        fn keys<'a>(
+            &'a self,
+            source: &Eid,
+            operations: &'a [Operation],
+        ) -> Box<dyn Iterator<Item = &'a Key> + 'a> {
+            let source = source.clone();
+            Box::new(
+                self.0
+                    .iter()
+                    .filter(move |(key_source, key)| {
+                        *key_source == source
+                            && key
+                                .operations
+                                .as_ref()
+                                .is_some_and(|ops| operations.iter().any(|op| ops.contains(op)))
+                    })
+                    .map(|(_, key)| key),
+            )
         }
     }
 
@@ -3337,8 +3345,15 @@ fn a_per_hop_acceptor_reads_only_its_sources_encrypted_bibs() {
 struct KeysBySource(HashMap<Eid, KeySet>);
 
 impl KeySource for KeysBySource {
-    fn key<'a>(&'a self, source: &Eid, operations: &[Operation]) -> Option<&'a Key> {
-        self.0.get(source)?.key(source, operations)
+    fn keys<'a>(
+        &'a self,
+        source: &Eid,
+        operations: &'a [Operation],
+    ) -> Box<dyn Iterator<Item = &'a Key> + 'a> {
+        match self.0.get(source) {
+            Some(keys) => keys.keys(source, operations),
+            None => Box::new(empty()),
+        }
     }
 }
 

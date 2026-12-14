@@ -16,7 +16,7 @@ use super::{
     ScopeFlags, canonical_primary, decode_wrapped_key,
     key_wrap::{HeldKey, KeyWrap},
     mac_tag::MacTag,
-    rand_bytes,
+    operation_key, rand_bytes,
 };
 use crate::{
     HashMap, block,
@@ -565,61 +565,49 @@ impl Operation {
     where
         K: KeySource + ?Sized,
     {
-        let mut mac = match self.held_key(key_source, args.source)? {
-            HeldKey::Direct(hmac_key) => MacInner::new(self.parameters.sha_variant, hmac_key)?,
-            HeldKey::Wrapped {
-                kek,
-                key_wrap,
-                wrapped_key,
-            } => {
-                let hmac_key = key_wrap
-                    .unwrap_key(kek, wrapped_key)
-                    .map_err(|_| Error::IntegrityCheckFailed)?;
-                // RFC 9173 §3.5: an HMAC key is as long as the HMAC's output.
-                // An unwrapped key's length comes from the wire, so a wrong one
-                // fails the check, not an unusable key.
-                if Some(hmac_key.len()) != self.parameters.sha_variant.key_size() {
-                    return Err(Error::IntegrityCheckFailed);
-                }
-                MacInner::new(self.parameters.sha_variant, &hmac_key)?
-            }
-        };
+        // RFC 9173 §3.5: an HMAC key is as long as the HMAC's output, so an
+        // unwrapped key of another length fails the check.
+        let hmac_key = operation_key(
+            self.held_keys(key_source, args.source)?,
+            self.parameters.sha_variant.key_size(),
+            Error::IntegrityCheckFailed,
+        )?;
+        let mut mac = MacInner::new(self.parameters.sha_variant, &hmac_key)?;
         ippt_prefix(&mut mac, &self.parameters.integrity_scope_flags, args)?;
         Ok(mac)
     }
 
     /// Checks that `key_source` holds a key this operation can verify with,
     /// looked up and checked as [`verify`](Self::verify) does, without
-    /// verifying.
+    /// verifying: under key wrap, a key that fits, unwrapping nothing.
     ///
     /// # Errors
     ///
-    /// [`Error::NoKey`] when it holds none, or holds one whose algorithm,
-    /// type, length or `key_ops` does not fit the operation, and
+    /// [`Error::NoKey`] when it holds none, or none whose algorithm, type,
+    /// length and `key_ops` fit the operation, and
     /// [`Error::UnsupportedOperation`] for a variant this node does not
     /// implement.
     pub(crate) fn require_key<K>(&self, key_source: &K, source: &Eid) -> Result<(), Error>
     where
         K: KeySource + ?Sized,
     {
-        self.held_key(key_source, source).map(|_| ())
+        self.held_keys(key_source, source)?
+            .next()
+            .map(|_| ())
+            .ok_or(Error::NoKey)
     }
 
-    /// Looks up the key the security source keyed this operation with and
-    /// checks that it fits the operation: in key-wrap mode a key-encryption
-    /// key with the AES key wrap that unwraps the wrapped key parameter, in
-    /// direct mode the HMAC key itself. The one lookup and check
-    /// `prepared_mac` and `require_key` share.
+    /// Returns the keys `key_source` holds for this operation from the
+    /// security source `source` that fit it, in the key source's order: the
+    /// one lookup and check `prepared_mac` and `require_key` share.
     ///
     /// A variant this node does not implement is
-    /// [`Error::UnsupportedOperation`] whatever the key source holds. A held
-    /// key that does not fit is [`Error::NoKey`], as if it were not held: its
-    /// `key_ops` does not list `unwrapKey` where the operation carries a
-    /// wrapped key, its `alg` names another SHA variant, names a key wrap where
-    /// the operation carries no wrapped key or none where it carries one, it is
-    /// not an octet sequence, or a key-encryption key is not the length its key
-    /// wrap takes.
-    fn held_key<'a, K>(&'a self, key_source: &'a K, source: &Eid) -> Result<HeldKey<'a>, Error>
+    /// [`Error::UnsupportedOperation`] whatever the key source holds.
+    fn held_keys<'a, K>(
+        &'a self,
+        key_source: &'a K,
+        source: &Eid,
+    ) -> Result<impl Iterator<Item = HeldKey<'a>>, Error>
     where
         K: KeySource + ?Sized,
     {
@@ -631,18 +619,31 @@ impl Operation {
         } else {
             &[key::Operation::Verify]
         };
-        let jwk = key_source.key(source, operations).ok_or(Error::NoKey)?;
+        Ok(key_source
+            .keys(source, operations)
+            .filter_map(|jwk| self.held_key(jwk)))
+    }
+
+    /// Returns the key `jwk` holds for this operation, in key-wrap mode a
+    /// key-encryption key with the AES key wrap that unwraps the wrapped key
+    /// parameter, in direct mode the HMAC key itself, or `None` when it does
+    /// not fit: its `key_ops` does not list `unwrapKey` where the operation
+    /// carries a wrapped key, its `alg` names another SHA variant, names a
+    /// key wrap where the operation carries no wrapped key or none where it
+    /// carries one, it is not an octet sequence, or a key-encryption key is
+    /// not the length its key wrap takes.
+    fn held_key<'a>(&'a self, jwk: &'a Key) -> Option<HeldKey<'a>> {
         if self.parameters.wrapped_key.is_some()
             && let Some(ops) = &jwk.operations
             && !ops.contains(&key::Operation::UnwrapKey)
         {
-            return Err(Error::NoKey);
+            return None;
         }
         if Some(self.parameters.sha_variant) != as_variant(jwk.key_algorithm) {
-            return Err(Error::NoKey);
+            return None;
         }
         let key::Type::OctetSequence { key } = &jwk.key_type else {
-            return Err(Error::NoKey);
+            return None;
         };
         let key = key.expose_secret();
         match (
@@ -650,14 +651,14 @@ impl Operation {
             jwk.key_algorithm.and_then(KeyWrap::from_alg),
         ) {
             (Some(wrapped_key), Some(key_wrap)) if key.len() == key_wrap.key_size() => {
-                Ok(HeldKey::Wrapped {
+                Some(HeldKey::Wrapped {
                     kek: key,
                     key_wrap,
                     wrapped_key,
                 })
             }
-            (None, None) => Ok(HeldKey::Direct(key)),
-            _ => Err(Error::NoKey),
+            (None, None) => Some(HeldKey::Direct(key)),
+            _ => None,
         }
     }
 
