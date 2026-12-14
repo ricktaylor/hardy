@@ -425,11 +425,11 @@ where
     // 'remove the encryption', so dropping the guard is intended.
     let target_payload: Box<[u8]> = core::mem::take(&mut target_payload);
 
-    // Rewrite the block in plaintext. Only restore a CRC when no BIB
-    // covers it — RFC 9172 §3.8 (and §4.8 for BCBs) forbid CRCs on
-    // BIB/BCB targets. `BibCoverage::Maybe` means a BCB-encrypted BIB
-    // exists whose targets we can't enumerate yet; assume the worst (it
-    // might cover this block) and leave the CRC off.
+    // The block is rewritten in plaintext, with a CRC-32C added where it
+    // has none and no BIB covers it. A block a BIB may cover gets none: RFC
+    // 9173 §3.8.1 has a BIB's security source remove a target's CRC before
+    // signing, and `BibCoverage::Maybe` marks an encrypted BIB, its targets
+    // unread, that may cover the block.
     let mut block = editor
         .update_block_inner(block_number)?
         .with_data(target_payload.into_vec().into());
@@ -653,6 +653,10 @@ where
     // Overwrite the BIB block with ciphertext. The plaintext staged by
     // the caller never reaches wire output — the editor's plan for this
     // block now ends in the ciphertext state.
+    //
+    // The BIB keeps its CRC: the CRC field is in neither the ciphertext nor
+    // the AAD (RFC 9173 §4.7.1, §4.7.2), so keeping it changes no result,
+    // and it is the one check a node without the key can make on the block.
     let editor = editor
         .update_block_inner(bib_block_number)
         .unwrap_or_else(|(_, e)| {

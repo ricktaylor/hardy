@@ -5,6 +5,7 @@ use hardy_bpv7::{
     bpsec::{self, bcb, bib, edit::BPSecEditor, encryptor, key, rfc9173::ScopeFlags, signer},
     builder::Builder,
     checks,
+    crc::CrcType,
     creation_timestamp::CreationTimestamp,
     editor::{self, Chunk, Editor},
     parse,
@@ -12,7 +13,7 @@ use hardy_bpv7::{
 use std::collections::HashMap;
 
 mod common;
-use self::common::rand_k;
+use self::common::{rand_k, with_block_crc32c};
 // Helper function to count blocks of a specific type
 fn count_blocks_of_type(bundle: &Bundle, block_type: Type) -> usize {
     bundle
@@ -1389,6 +1390,73 @@ fn test_sign_removes_crc_from_target_block() {
     );
 }
 
+// A target's CRC field is not in the IPPT (RFC 9173 §3.7), so a signed
+// payload re-encoded under a CRC-32C verifies as one without.
+#[test]
+fn a_signed_target_that_carries_a_crc_verifies() {
+    let (_, bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+        .with_payload(b"a target with a CRC".as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+    let sign_key = hs256_key();
+    let (signed, signed_bytes) = signer::Signer::new(&raw_of(&bytes), &bytes)
+        .sign_block(
+            1,
+            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            "ipn:2.1".parse().unwrap(),
+            &sign_key,
+        )
+        .map_err(|(_, e)| e)
+        .expect("the payload signs")
+        .rebuild_bundle()
+        .expect("the signed bundle rebuilds");
+    let keys = key::KeySet::new(vec![sign_key]);
+    let (data, bundle, bcb_ops, bib_ops) =
+        validate_with_keys(&with_block_crc32c(&signed, &signed_bytes, 1), &keys)
+            .expect("the bundle verifies");
+    assert_eq!(bundle.blocks[&1].crc_type, CrcType::CRC32_CASTAGNOLI);
+    assert!(
+        verify_block(1, &bundle.blocks, &data, &bcb_ops, &bib_ops, &keys)
+            .expect("the payload's BIB verifies"),
+        "the payload is BIB-covered"
+    );
+}
+
+// A target's CRC field is in neither the ciphertext nor the AAD (RFC 9173
+// §4.7.1, §4.7.2), so an encrypted payload re-encoded under a CRC-32C
+// decrypts as one without.
+#[test]
+fn an_encrypted_target_that_carries_a_crc_decrypts() {
+    const PAYLOAD: &[u8] = b"a target with a CRC";
+    let (_, bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
+        .with_payload(PAYLOAD.into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+    let enc_key = a128kw_key();
+    let (encrypted, encrypted_bytes) = encryptor::Encryptor::new(&raw_of(&bytes), &bytes)
+        .encrypt_block(
+            1,
+            encryptor::Context::AES_GCM(ScopeFlags::default()),
+            "ipn:2.1".parse().unwrap(),
+            &enc_key,
+        )
+        .map_err(|(_, e)| e)
+        .expect("the payload encrypts")
+        .rebuild_bundle()
+        .expect("the encrypted bundle rebuilds");
+    let keys = key::KeySet::new(vec![enc_key]);
+    let (data, bundle, bcb_ops, _) =
+        validate_with_keys(&with_block_crc32c(&encrypted, &encrypted_bytes, 1), &keys)
+            .expect("the bundle validates");
+    assert_eq!(bundle.blocks[&1].crc_type, CrcType::CRC32_CASTAGNOLI);
+    assert_eq!(
+        block_data(1, &bundle.blocks, &data, &bcb_ops, &keys)
+            .expect("the payload decrypts")
+            .as_ref(),
+        PAYLOAD
+    );
+}
+
 // The scope flags name exactly RFC 9173 §3.3.3's three bits (shared by
 // §4.3.4's AAD scope), each decoding to the field the RFC names it: every
 // other bit round-trips as unrecognised, and a named bit carried in
@@ -1649,6 +1717,17 @@ fn hs256_key() -> key::Key {
         "alg": "HS256",
         "key_ops": ["sign", "verify"],
         "k": rand_k(32)
+    }))
+    .unwrap()
+}
+
+fn a128kw_key() -> key::Key {
+    serde_json::from_value(serde_json::json!({
+        "kty": "oct",
+        "alg": "A128KW",
+        "enc": "A128GCM",
+        "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
+        "k": rand_k(16)
     }))
     .unwrap()
 }
