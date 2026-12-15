@@ -4,6 +4,8 @@ use hardy_bpv7::eid::{Eid, NodeId};
 
 use super::*;
 
+mod unregister;
+
 // CLA registry uses hardy_async::sync::spin::Mutex because:
 // 1. All operations are O(1) HashMap lookups/inserts
 // 2. No read-only access pattern (RwLock not needed)
@@ -22,10 +24,7 @@ pub struct Cla {
     // registration races it and fails immediately.
     cancel: hardy_async::CancellationToken,
     // sync::spin::Mutex for O(1) peer HashMap operations
-    // Key: ClaAddress (primary key for a link-layer adjacency)
-    // Value: (known EIDs for the peer, peer_id in PeerTable)
-    // An empty EID vec means a Neighbour (EID not yet known; no RIB entry installed)
-    peers: hardy_async::sync::spin::Mutex<HashMap<ClaAddress, (Vec<NodeId>, u32)>>,
+    peers: hardy_async::sync::spin::Mutex<PeerMap>,
 }
 
 impl PartialEq for Cla {
@@ -72,6 +71,13 @@ impl Cla {
 }
 
 type ClaMap = HashMap<String, Arc<Cla>>;
+
+/// A CLA's peers, keyed by the `ClaAddress` of each link-layer adjacency.
+///
+/// Each value holds the peer's known EIDs and its id in the `PeerTable`. An
+/// empty EID list means a Neighbour: its EID is not yet known, and it has no
+/// RIB entry.
+type PeerMap = HashMap<ClaAddress, (Vec<NodeId>, u32)>;
 
 struct Sink {
     cla: Weak<Cla>,
@@ -269,20 +275,6 @@ impl ClaRegistry {
         self.peers.forward(peer_id, next_hop, bundle).await
     }
 
-    pub async fn shutdown(&self) {
-        let clas = self.clas.lock().drain().map(|(_, v)| v).collect::<Vec<_>>();
-
-        if !clas.is_empty() {
-            metrics::gauge!("bpa.cla.registered").decrement(clas.len() as f64);
-        }
-
-        for cla in clas {
-            self.unregister_cla(cla).await;
-        }
-
-        self.tasks.shutdown().await;
-    }
-
     // Full registration in one step (for runtime dynamic registration via gRPC).
     pub async fn register(
         self: &Arc<Self>,
@@ -344,42 +336,6 @@ impl ClaRegistry {
         Ok(node_ids)
     }
 
-    async fn unregister(&self, cla: Arc<Cla>) {
-        let cla = self.clas.lock().remove(&*cla.name);
-
-        if let Some(cla) = cla {
-            metrics::gauge!("bpa.cla.registered").decrement(1.0);
-            self.unregister_cla(cla).await;
-        }
-    }
-
-    async fn unregister_cla(&self, cla: Arc<Cla>) {
-        // First: wake every in-flight stream of this registration.
-        cla.cancel.cancel();
-
-        cla.cla.on_unregister().await;
-
-        if let Some(address_type) = cla.address_type {
-            self.rib.remove_address_type(&address_type);
-        }
-
-        let peers = core::mem::take(&mut *cla.peers.lock());
-        for (_, (node_ids, peer_id)) in peers {
-            // Close the peer's egress queues first, then withdraw its RIB
-            // entries: the ForwardPending/ForwardAckPending sweeps inside
-            // remove_forward must run once no new send can re-enter the
-            // queue (mirrors remove_peer). A send that lands after the
-            // close bounces and is parked back to Waiting by its caller.
-            self.peers.remove(peer_id).await;
-            for node_id in node_ids {
-                self.rib.remove_forward(node_id, peer_id).await;
-                metrics::gauge!("bpa.fib.entries", "cla" => cla.name.clone()).decrement(1.0);
-            }
-        }
-
-        info!("Unregistered CLA: {}", cla.name);
-    }
-
     async fn add_peer(
         &self,
         cla: Arc<Cla>,
@@ -392,7 +348,7 @@ impl ClaRegistry {
         // duplicate exits before any peer state exists.
         let reservation = self.peers.reserve();
         let peer_id = reservation.id();
-        // `unregister_cla` cancels before it takes the peer map under this
+        // `stop_cla` cancels before it takes the peer map under this
         // lock, and nothing withdraws a claim made after the take.
         let claimed = {
             let mut peers = cla.peers.lock();
@@ -427,7 +383,7 @@ impl ClaRegistry {
         reservation.publish(peer);
 
         // Post-construction liveness re-check: a concurrent
-        // remove_peer/unregister_cla during construction has already taken
+        // remove_peer/stop_cla during construction has already taken
         // the address entry — withdraw the published peer instead of
         // installing RIB entries nothing will ever clean up.
         let still_ours = matches!(cla.peers.lock().get(&cla_addr), Some((_, id)) if *id == peer_id);
