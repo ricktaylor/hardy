@@ -38,6 +38,7 @@ A peer that cannot run a test reports it as `SKIP`, with the reason in §4. A te
 | **IOP-01** | **Session Init** | 1. Start Peer (Passive).<br>2. Start Hardy (Active). | Session established; logs show successful handshake. |
 | **IOP-02** | **Keepalive** | 1. Establish Session.<br>2. Idle for 2x Keepalive interval. | Session remains active. |
 | **IOP-03** | **Graceful Close** | 1. Stop Hardy service. | Hardy sends termination signal; Peer logs "Session Terminated". |
+| **IOP-13** | **Mutual Static Peers** | 1. Run two Hardy nodes, each a `hardy-bpa-server` with a `hardy-tcpclv4-server` sidecar that lists the other sidecar as a static peer.<br>2. Ping through each node to the other node's echo service.<br>3. Restart one sidecar and repeat. | Each BPA holds one TCPCLv4 peer for the other node, at the address its own sidecar dialled; bundles each way ride the sender's dialled session; after the restart, the other sidecar dials again and both hold again. Hardy ↔ Hardy only (`hardy/test_hardy_mutual_peers.sh`). |
 
 ### Suite B: Bundle Exchange
 
@@ -125,6 +126,7 @@ Every peer builds and runs in Docker on a single digest-pinned base (`debian:tri
 | Area | What is verified |
 | :--- | :--- |
 | CLA session lifecycle | Handshake, keepalive, graceful close (IOP-01..03) |
+| TCPCLv4 static peers | Two Hardy entities that dial each other keep one adjacency each, forward over their own dialled session, and redial after a restart (IOP-13, Hardy ↔ Hardy) |
 | Bundle encoding/decoding | Wire format compatibility across implementations (IOP-04..05) |
 | Echo service | Round-trip bundle exchange in both directions |
 | CLA framing | TCPCLv4, STCP, and MTCP wire protocols |

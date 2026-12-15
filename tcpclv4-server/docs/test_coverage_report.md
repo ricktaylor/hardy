@@ -73,6 +73,8 @@ Lifecycle scenarios (startup, registration, shutdown) are exercised by:
 - **Interop tests** ([`PLAN-INTEROP-01`](../../tests/interop/docs/test_plan.md)) — 4 TCPCLv4 peer implementations
 - **CI pipeline** (`compose.ping-tests.yml`) — Docker container lifecycle
 
+Static peers are also exercised end to end by the interop test IOP-13 ([`test_hardy_mutual_peers.sh`](../../tests/interop/hardy/test_hardy_mutual_peers.sh)): two servers that list each other as static peers, with two `hardy-bpa-server`s, keep one adjacency each, forward over their own dialled session, and redial after one of them restarts. PEER-01..04 cover the dial loop in-process only.
+
 ## 3. Coverage vs Plan
 
 | Source | Scope | Planned | Implemented | Status |
