@@ -1,11 +1,11 @@
 //! The keys of the key file, indexed by `kid`, with the checks that refuse
-//! a key no security context could use: each is a symmetric key with
-//! `key_ops`, naming an `alg` the BPSec implementation supports, of the
-//! length that `alg` fixes.
+//! a key no security context could use: each is a symmetric key naming an
+//! `alg` the BPSec implementation supports, of the length that `alg`
+//! fixes, whose `key_ops` list only operations that `alg` serves.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use hardy_bpv7::bpsec::key::{Algorithm, Key, KeySet, Type};
+use hardy_bpv7::bpsec::key::{Algorithm, Key, KeySet, Operation, Type};
 use tracing::warn;
 
 // Indexes the keys by `kid`, skipping a key without one, and refuses a key
@@ -23,11 +23,12 @@ pub(super) fn index_keys(key_set: KeySet) -> anyhow::Result<HashMap<String, Key>
             _ => anyhow::bail!("Key '{kid}' must be a non-empty symmetric key (kty: oct)"),
         };
 
-        if key.operations.is_none() {
+        let Some(key_ops) = &key.operations else {
             anyhow::bail!("Key '{kid}' has no 'key_ops' field, cannot match any operation");
-        }
+        };
 
-        check_algorithm(&kid, &key, len)?;
+        let alg = check_algorithm(&kid, &key, len)?;
+        check_key_ops(&kid, key_ops, alg)?;
 
         if keys.insert(kid.clone(), key).is_some() {
             anyhow::bail!("Key file contains duplicate kid '{kid}'");
@@ -55,6 +56,22 @@ fn check_algorithm(kid: &str, key: &Key, len: usize) -> anyhow::Result<Algorithm
         anyhow::bail!("Key '{kid}' is {len} bytes long, but its 'alg' {alg:?} takes {size}");
     }
     Ok(alg)
+}
+
+// Refuses `key_ops` that list an operation `alg` does not serve, since
+// RFC 9173 Section 6.2 lets a key be used with the one algorithm its `alg`
+// names.
+fn check_key_ops(kid: &str, key_ops: &HashSet<Operation>, alg: Algorithm) -> anyhow::Result<()> {
+    if key_ops
+        .iter()
+        .any(|operation| !alg.operations().contains(operation))
+    {
+        anyhow::bail!(
+            "Key '{kid}' lists 'key_ops' its 'alg' {alg:?} does not serve: RFC 9173 Section 6.2 \
+             forbids one key to be used for different algorithms"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -162,5 +179,52 @@ mod tests {
             index_error(vec![key.clone(), key]),
             "Key file contains duplicate kid 'dup'"
         );
+    }
+
+    #[test]
+    fn a_key_lists_only_operations_its_alg_serves() {
+        let hmac = [Operation::Sign, Operation::Verify];
+        let aes_gcm = [Operation::Encrypt, Operation::Decrypt];
+        let key_wrap = [Operation::WrapKey, Operation::UnwrapKey];
+        let cases = [
+            (Algorithm::HS256, hmac),
+            (Algorithm::HS384, hmac),
+            (Algorithm::HS512, hmac),
+            (Algorithm::A128GCM, aes_gcm),
+            (Algorithm::A256GCM, aes_gcm),
+            (Algorithm::A128KW, key_wrap),
+            (Algorithm::A192KW, key_wrap),
+            (Algorithm::A256KW, key_wrap),
+        ];
+        let every = [
+            hmac,
+            aes_gcm,
+            key_wrap,
+            [Operation::DeriveKey, Operation::DeriveBits],
+        ];
+        for (alg, served) in cases {
+            let key = Key {
+                operations: Some(served.into()),
+                ..octet_key("k", Some(alg), alg.key_size().unwrap_or(32))
+            };
+            index_keys(KeySet::new(vec![key.clone()])).unwrap();
+            for other in every.concat() {
+                if served.contains(&other) {
+                    continue;
+                }
+                let wider = Key {
+                    operations: Some([served[0], other].into()),
+                    ..key.clone()
+                };
+                assert_eq!(
+                    index_error(vec![wider]),
+                    format!(
+                        "Key 'k' lists 'key_ops' its 'alg' {alg:?} does not serve: RFC 9173 \
+                         Section 6.2 forbids one key to be used for different algorithms"
+                    ),
+                    "{other:?}"
+                );
+            }
+        }
     }
 }

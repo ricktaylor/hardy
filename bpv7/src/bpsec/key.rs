@@ -287,4 +287,21 @@ impl Algorithm {
             Self::HS256 | Self::HS384 | Self::HS512 | Self::Unknown => None,
         }
     }
+
+    /// The key operations ([RFC 7517 Section 4.3]) a key used with this
+    /// algorithm serves: `sign` and `verify` for an HMAC, `encrypt` and
+    /// `decrypt` for AES-GCM, `wrapKey` and `unwrapKey` for an AES key
+    /// wrap, and none for an unknown algorithm.
+    ///
+    /// [RFC 7517 Section 4.3]: https://datatracker.ietf.org/doc/html/rfc7517#section-4.3
+    pub fn operations(self) -> &'static [Operation] {
+        match self {
+            Self::HS256 | Self::HS384 | Self::HS512 => &[Operation::Sign, Operation::Verify],
+            Self::A128GCM | Self::A256GCM => &[Operation::Encrypt, Operation::Decrypt],
+            Self::A128KW | Self::A192KW | Self::A256KW => {
+                &[Operation::WrapKey, Operation::UnwrapKey]
+            }
+            Self::Unknown => &[],
+        }
+    }
 }
