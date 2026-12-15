@@ -23,7 +23,7 @@ All implemented tests are built on a bidirectional ping/echo pattern. Every peer
 - **TEST 3 and TEST 4 (Hardy → Peer, large bundles, IOP-12)**: `bp ping --size` sends 64 KiB and 1 MiB bundles to the peer's echo service and compares each echoed payload byte for byte. Over TCPCLv4, Hardy splits a bundle at the receiver's segment MRU, so these sizes span several segments for every TCPCLv4 peer except DTNME (10 MB segment MRU).
 - **TEST 5 (Peer reports delivery, IOP-07)**: `bp ping --wait-for-delivery-reports` requests every status report on each ping and passes when the peer reports the delivery of every ping.
 
-This pattern verifies session establishment, bundle encoding/decoding, CLA framing and segmentation, echo service compatibility in both directions, and delivery status reports. The Hardy baseline in `run_all.sh` runs TEST 1, TEST 3, TEST 4 and TEST 5 against a Hardy echo node as the Hardy-to-Hardy reference.
+This pattern verifies session establishment, bundle encoding/decoding, CLA framing and segmentation, echo service compatibility in both directions, and delivery status reports. The Hardy baseline in `run_all.sh` runs TEST 1, TEST 3, TEST 4 and TEST 5 against a Hardy echo node as the Hardy-to-Hardy reference. `run_all.sh` also runs the mutual static peer test (IOP-13) and gates its three tests, without a row in the RTT table.
 
 A peer that cannot run a test reports it as `SKIP`, with the reason in §4. A test that fails because of a peer defect is listed, with the defect, in `KNOWN_FAILURES` in [`lib/gate.sh`](../lib/gate.sh).
 
@@ -38,7 +38,7 @@ A peer that cannot run a test reports it as `SKIP`, with the reason in §4. A te
 | **IOP-01** | **Session Init** | 1. Start Peer (Passive).<br>2. Start Hardy (Active). | Session established; logs show successful handshake. |
 | **IOP-02** | **Keepalive** | 1. Establish Session.<br>2. Idle for 2x Keepalive interval. | Session remains active. |
 | **IOP-03** | **Graceful Close** | 1. Stop Hardy service. | Hardy sends termination signal; Peer logs "Session Terminated". |
-| **IOP-13** | **Mutual Static Peers** | 1. Run two Hardy nodes, each a `hardy-bpa-server` with a `hardy-tcpclv4-server` sidecar that lists the other sidecar as a static peer.<br>2. Ping through each node to the other node's echo service.<br>3. Restart one sidecar and repeat. | Each BPA holds one TCPCLv4 peer for the other node, at the address its own sidecar dialled; bundles each way ride the sender's dialled session; after the restart, the other sidecar dials again and both hold again. Hardy ↔ Hardy only (`hardy/test_hardy_mutual_peers.sh`). |
+| **IOP-13** | **Mutual Static Peers** | 1. Run two Hardy nodes, each a `hardy-bpa-server` with a `hardy-tcpclv4-server` sidecar that lists the other sidecar as a static peer.<br>2. Ping through each node to the other node's echo service.<br>3. Restart one sidecar and repeat. | Each BPA holds one TCPCLv4 peer for the other node, at the address its own sidecar dialled; bundles each way ride the sender's dialled session; after the restart, the other sidecar dials again and both hold again. Hardy ↔ Hardy only (`hardy/test_hardy_mutual_peers.sh`, run by `run_all.sh`). |
 
 ### Suite B: Bundle Exchange
 

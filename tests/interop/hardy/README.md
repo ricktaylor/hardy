@@ -41,6 +41,8 @@ The BPAs and sidecars run at `debug` log level, which is where those lines are l
 
 By default the four nodes run in Docker, each in its own container on a Docker network named `hardy-mutual-peers`, from the `hardy-bpa-server-interop` and `hardy-tcpclv4-server-interop` images built from the production Dockerfiles with pinned bases. Each sidecar lists the other by container name. The script builds `bp` and both images unless given `--skip-build`, and `--refresh` builds the images without the Docker cache. With `--native`, the nodes run as local processes from the release binaries instead. `bp` runs on the host in both modes.
 
+`run_all.sh` builds both images, runs this test with `--skip-build`, and lists its three tests as `Hardy mutual peers` in the results.
+
 ## Configuration
 
 | Parameter | Value |
