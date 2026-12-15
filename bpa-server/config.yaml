@@ -16,6 +16,9 @@ storage:
   metadata:
     type: postgres
     database-url: "postgresql://hardy:hardy@postgres/hardy"
+    # In production, verify the server against the CA of its certificate:
+    # ssl-mode: verify-full
+    # ssl-root-cert: /etc/hardy/certs/postgres-ca.pem
   bundle:
     type: s3
     bucket: hardy-bundles
