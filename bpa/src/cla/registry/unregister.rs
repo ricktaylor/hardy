@@ -3,7 +3,7 @@ use core::mem::take;
 
 use tracing::info;
 
-use super::{Cla, ClaRegistry};
+use super::{Cla, ClaRegistry, PeerMap};
 
 impl ClaRegistry {
     pub async fn shutdown(&self) {
@@ -13,11 +13,28 @@ impl ClaRegistry {
             metrics::gauge!("bpa.cla.registered").decrement(clas.len() as f64);
         }
 
+        let mut peers_by_cla = Vec::with_capacity(clas.len());
         for cla in clas {
-            self.unregister_cla(cla).await;
+            let peers = self.stop_cla(&cla).await;
+            // A closed queue still drains its buffer to the egress queue
+            // poller. The reset makes that poller's claim on each queued
+            // bundle fail. A bundle claimed before the reset is offered to
+            // the stopping CLA, and that claim resolves it.
+            for (_, peer_id) in peers.values() {
+                self.store.reset_peer_queue(*peer_id).await;
+            }
+            peers_by_cla.push((cla, peers));
         }
 
+        // A transfer still in its CLA's `forward` must resolve its claim
+        // before `withdraw_peers` sweeps `ForwardAckPending` to `Waiting`.
+        // Otherwise its `Sent` loses to the sweep and a restart offers the
+        // bundle again.
         self.tasks.shutdown().await;
+
+        for (cla, peers) in peers_by_cla {
+            self.withdraw_peers(&cla, peers).await;
+        }
     }
 
     pub(super) async fn unregister(&self, cla: Arc<Cla>) {
@@ -30,7 +47,14 @@ impl ClaRegistry {
     }
 
     async fn unregister_cla(&self, cla: Arc<Cla>) {
-        // First: wake every in-flight stream of this registration.
+        let peers = self.stop_cla(&cla).await;
+        self.withdraw_peers(&cla, peers).await;
+    }
+
+    /// Stops `cla` and closes its peers' egress queues, leaving their RIB
+    /// entries for `withdraw_peers`.
+    async fn stop_cla(&self, cla: &Cla) -> PeerMap {
+        // Every in-flight stream of this registration fails at once.
         cla.cancel.cancel();
 
         cla.cla.on_unregister().await;
@@ -40,13 +64,20 @@ impl ClaRegistry {
         }
 
         let peers = take(&mut *cla.peers.lock());
+        for (_, peer_id) in peers.values() {
+            self.peers.remove(*peer_id).await;
+        }
+        peers
+    }
+
+    /// Removes the RIB entries of the peers `stop_cla` returned.
+    ///
+    /// Must run after `stop_cla` (mirrors `remove_peer`): the
+    /// `ForwardPending`/`ForwardAckPending` sweeps inside `remove_forward`
+    /// need closed queues. A send that lands after the close bounces and is
+    /// parked back to `Waiting` by its caller.
+    async fn withdraw_peers(&self, cla: &Cla, peers: PeerMap) {
         for (_, (node_ids, peer_id)) in peers {
-            // Close the peer's egress queues first, then withdraw its RIB
-            // entries: the ForwardPending/ForwardAckPending sweeps inside
-            // remove_forward must run once no new send can re-enter the
-            // queue (mirrors remove_peer). A send that lands after the
-            // close bounces and is parked back to Waiting by its caller.
-            self.peers.remove(peer_id).await;
             for node_id in node_ids {
                 self.rib.remove_forward(node_id, peer_id).await;
                 metrics::gauge!("bpa.fib.entries", "cla" => cla.name.clone()).decrement(1.0);
