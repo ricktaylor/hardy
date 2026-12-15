@@ -24,6 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 - `bp ping` and `bp send` draw the default source's service number from the Private Use range 256–32767 (RFC 9758 §9.3) instead of 1–127, which contains 7, the number legacy echo services and every Hardy interop configuration use. An echo service that follows draft-ietf-dtn-echo-service-00 §3.3.1 answers no request from an echo service endpoint, so one run in 127 got no responses.
 - `bp ping --count` now waits for the replies. Each ping requests deletion reports with report-to set to the client, and the embedded BPA reported every ping deleted the moment it was forwarded (the `hardy-bpa` fix for a completed hand-off), which released the ping's termination permit as it was sent: the run ended one interval after the last ping whatever `--wait` said, and a reply that arrived later counted as lost. A ping now resolves on its reply, a payload mismatch, or a deletion by a hop that dropped it, so `--wait` bounds the wait for replies as documented.
+- `bp ping` sends from a host whose clock reads before 2000-01-01, such as a board without a real-time clock before its first time sync. Its pings carry a creation time of zero, which RFC 9171 §4.2.6 defines as unknown, and the Bundle Age block §4.4.2 then requires; every ping previously failed with "Failed to convert creation time".
 
 ## [0.2.0]
 

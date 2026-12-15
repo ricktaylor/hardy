@@ -11,6 +11,7 @@ use hardy_bpa::{
 };
 use hardy_bpv7::{
     bundle::Id,
+    creation_timestamp::CreationTimestamp,
     eid::{Eid, NodeId},
     parse::{Parsed, parse},
     status_report::{AdministrativeRecord, ReasonCode},
@@ -337,7 +338,8 @@ impl Service {
     }
 
     pub async fn send(&self, args: &Command, seq_no: u32) -> anyhow::Result<()> {
-        let (bundle_bytes, payload_bytes) = payload::build_payload(args, seq_no)?;
+        let (bundle_bytes, payload_bytes) =
+            payload::build_payload(args, seq_no, CreationTimestamp::now())?;
 
         if !self.quiet {
             eprintln!("Sending ping {seq_no}...");
