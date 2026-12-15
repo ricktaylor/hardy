@@ -157,14 +157,14 @@ All 15 tests implemented. ECMP uses per-instance `RandomState` for deterministic
 
 ### 3.8 CLA Registry & Peer Logic
 
-*Objective: Verify the generic CLA management and peer state machines in `cla/registry.rs` and `cla/peers.rs`.*
+*Objective: Verify the generic CLA management and peer state machines in `cla/registry/mod.rs` and `cla/peers.rs`.*
 
 | Test Scenario | Description | Source File | Input | Expected Output |
 | ----- | ----- | ----- | ----- | ----- |
 | **Address Parsing** | Verify `ClaAddress` conversion logic. | `src/cla/mod.rs` | Input: `(Tcp, "127.0.0.1:80")` | Result: `Ok(SocketAddr)`. |
-| **Duplicate Registration** | Register CLA with existing name. | `src/cla/registry.rs` | 1. Reg "tcp" (Ok)<br>2. Reg "tcp" | Result: `Error(AlreadyExists)` |
-| **Peer Lifecycle** | Verify RIB updates on peer add/remove. | `src/cla/registry.rs` | 1. `add_peer(NodeA)`<br>2. `remove_peer(NodeA)` | 1. RIB contains NodeA.<br>2. RIB does not contain NodeA. |
-| **Cascading Cleanup** | Verify unregistering CLA removes peers. | `src/cla/registry.rs` | 1. Reg CLA -> Add Peer A.<br>2. Unregister CLA. | Result: Peer A removed from RIB. |
+| **Duplicate Registration** | Register CLA with existing name. | `src/cla/registry/mod.rs` | 1. Reg "tcp" (Ok)<br>2. Reg "tcp" | Result: `Error(AlreadyExists)` |
+| **Peer Lifecycle** | Verify RIB updates on peer add/remove. | `src/cla/registry/mod.rs` | 1. `add_peer(NodeA)`<br>2. `remove_peer(NodeA)` | 1. RIB contains NodeA.<br>2. RIB does not contain NodeA. |
+| **Cascading Cleanup** | Verify unregistering CLA removes peers. | `src/cla/registry/mod.rs` | 1. Reg CLA -> Add Peer A.<br>2. Unregister CLA. | Result: Peer A removed from RIB. |
 | **Queue Selection** | Verify the controller's assignment selects the peer queue. | `src/cla/peers.rs` | Controller: `queue_for() -> 1`<br>Policy: 2 queues | Result: Bundle sent via queue 1. |
 | **Queue Fallback** | Verify an out-of-range index is clamped to queue 0. | `src/cla/peers.rs` | Controller: `queue_for() -> 99`<br>Policy: 2 queues | Result: Bundle sent via queue 0 (the clamp); warning logged. |
 
