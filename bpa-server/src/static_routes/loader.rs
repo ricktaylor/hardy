@@ -308,6 +308,8 @@ fn format_error(input: &str, starts: &[usize], error: &Rich<'_, char, Span>) -> 
     let shown_before = shown(before[skip..].iter().copied());
     let shown_after = shown(source_line[column..].chars().take(CONTEXT_CHARS));
     let lead = if skip > 0 { "..." } else { "" };
+    // The caret takes one column per `char`, so a wide character or a
+    // combining mark before it moves it a column off its token.
     let caret = " ".repeat(lead.len() + shown_before.chars().count());
 
     let message = cut_message(escaped(error.to_string().chars()));
