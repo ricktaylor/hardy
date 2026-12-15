@@ -30,3 +30,17 @@ pin_dockerfile() {
     done
     sed -E "$script" "$src"
 }
+
+# build_pinned_image TAG DOCKERFILE CONTEXT [DOCKER_BUILD_ARG...] — build TAG
+# from DOCKERFILE with its bases pinned by pin_dockerfile, passing any further
+# arguments (such as --no-cache) to docker build.
+build_pinned_image() {
+    local tag="$1" dockerfile="$2" context="$3"
+    shift 3
+    local pinned rc=0
+    pinned=$(mktemp)
+    pin_dockerfile "$dockerfile" > "$pinned"
+    docker build "$@" -t "$tag" -f "$pinned" "$context" || rc=$?
+    rm -f "$pinned"
+    return $rc
+}
