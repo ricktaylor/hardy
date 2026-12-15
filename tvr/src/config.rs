@@ -73,6 +73,18 @@ fn default_config_path() -> PathBuf {
     default_config_dir().join("tvr")
 }
 
+// Returns `config_file`, else the path in `HARDY_TVR_CONFIG_FILE`, else the
+// platform default.
+pub fn config_file(config_file: Option<PathBuf>) -> PathBuf {
+    config_file
+        .or_else(|| {
+            std::env::var("HARDY_TVR_CONFIG_FILE")
+                .ok()
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(default_config_path)
+}
+
 fn default_log_level() -> Level {
     Level::INFO
 }
@@ -143,18 +155,11 @@ impl Config {
     //
     // Resolution order (highest priority first):
     // 1. Environment variables (`HARDY_TVR_<FIELD>`)
-    // 2. Config file (path from argument, `HARDY_TVR_CONFIG_FILE` env var,
-    //    or platform default)
+    // 2. Config file (the path `config_file` resolves)
     //
     // Supports TOML, YAML, and JSON formats (detected by file extension).
     pub fn load(config_file: Option<PathBuf>) -> anyhow::Result<Config> {
-        let config_file = config_file
-            .or_else(|| {
-                std::env::var("HARDY_TVR_CONFIG_FILE")
-                    .ok()
-                    .map(PathBuf::from)
-            })
-            .unwrap_or_else(default_config_path);
+        let config_file = self::config_file(config_file);
 
         let source_file = config::File::with_name(&config_file.to_string_lossy());
         let source_env = config::Environment::with_prefix("HARDY_TVR")
@@ -169,7 +174,6 @@ impl Config {
             .build()?
             .try_deserialize()?;
 
-        eprintln!("Loaded configuration from '{}'", config_file.display());
         Ok(config)
     }
 }
@@ -322,6 +326,18 @@ priority = 50
     fn missing_config_file_errors() {
         let result = Config::load(Some(PathBuf::from("/nonexistent/path/config")));
         assert!(result.is_err());
+    }
+
+    #[test]
+    #[serial]
+    fn config_file_prefers_argument_then_env() {
+        let explicit = PathBuf::from("/explicit/tvr.yaml");
+        {
+            let _env = EnvGuard::set(&[("HARDY_TVR_CONFIG_FILE", "/from-env/tvr.yaml")]);
+            assert_eq!(config_file(Some(explicit.clone())), explicit);
+            assert_eq!(config_file(None), PathBuf::from("/from-env/tvr.yaml"));
+        }
+        assert_eq!(config_file(None), default_config_path());
     }
 
     #[cfg(feature = "otel")]

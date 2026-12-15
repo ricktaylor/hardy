@@ -6,7 +6,10 @@ use hardy_async::TaskPool;
 use hardy_otel::LogFormat;
 use tracing::info;
 
-use self::server::BpaServer;
+use self::{
+    config::{Config, config_file},
+    server::BpaServer,
+};
 
 mod bpsec;
 mod config;
@@ -57,13 +60,15 @@ fn configure_tracing(log_level: tracing::Level) {
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
-    let config = config::Config::load(args.config_file)?;
+    let config_file = config_file(args.config_file);
+    let config = Config::load(Some(config_file.clone()))?;
     #[cfg(feature = "otel")]
     let _guard = configure_tracing(config.log_level, config.log_format);
     #[cfg(not(feature = "otel"))]
     configure_tracing(config.log_level);
 
     info!("{} version {} starting...", PKG_NAME, PKG_VERSION);
+    info!(config_file = %config_file.display(), "loaded configuration");
 
     // Process policy lives here: the top-level task pool and the wiring of
     // SIGINT/SIGTERM to its cancellation token.

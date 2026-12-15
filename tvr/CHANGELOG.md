@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The `log-format` config key (`HARDY_TVR_LOG_FORMAT`) selects the console log layout: `pretty` (default), the existing coloured text on stdout, or `json`, one JSON object per event on stderr with `timestamp`, `level`, `target`, `message` and the event's fields as top-level keys. The key exists in builds with the `otel` feature; without it the key is ignored, as any unknown key is.
 
 ### Changed
+- The configuration file in use is logged at info, as `loaded configuration` with a `config_file` field, once logging is set up, instead of being printed to stderr before it; with `log-format: json` it is a JSON record like every other line.
 - Contact-plan `duration` and `delay` values are parsed with `jiff`, replacing the unmaintained `humantime`. Days and weeks count as 24-hour multiples; months and years, which have no fixed length, are refused.
 - A watched contact plan that is deleted keeps the current contacts. A deletion used to withdraw every contact, and so did a file absent for longer than the watcher's debounce. To withdraw them, leave the plan with no contacts: empty, blank, or with every line commented out. A plan missing at startup is logged as a warning, not an error.
 - A reload that withdraws every contact because the plan contains none logs a warning naming the file.

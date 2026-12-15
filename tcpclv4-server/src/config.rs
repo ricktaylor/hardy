@@ -47,6 +47,16 @@ fn default_config_path() -> PathBuf {
     default_config_dir().join("tcpclv4")
 }
 
+const CONFIG_FILE_VAR: &str = "HARDY_TCPCLV4_CONFIG_FILE";
+
+/// Returns `config_file`, else the path in `HARDY_TCPCLV4_CONFIG_FILE`, else
+/// the platform default.
+pub fn config_file(config_file: Option<PathBuf>) -> PathBuf {
+    config_file
+        .or_else(|| env::var(CONFIG_FILE_VAR).ok().map(PathBuf::from))
+        .unwrap_or_else(default_config_path)
+}
+
 fn default_log_level() -> Level {
     Level::INFO
 }
@@ -97,16 +107,11 @@ pub struct Config {
 }
 
 impl Config {
-    /// Resolves the file from `config_file`, then `HARDY_TCPCLV4_CONFIG_FILE`,
-    /// then the platform default.
+    /// Reads the file [`config_file`] resolves.
     ///
     /// Environment variables prefixed `HARDY_TCPCLV4_` override the file.
     pub fn load(config_file: Option<PathBuf>) -> anyhow::Result<Config> {
-        const CONFIG_FILE_VAR: &str = "HARDY_TCPCLV4_CONFIG_FILE";
-
-        let config_file = config_file
-            .or_else(|| env::var(CONFIG_FILE_VAR).ok().map(PathBuf::from))
-            .unwrap_or_else(default_config_path);
+        let config_file = self::config_file(config_file);
 
         let source_file = config::File::with_name(&config_file.to_string_lossy());
         // `CONFIG_FILE_VAR` is excluded so the strict schema does not refuse
@@ -128,7 +133,6 @@ impl Config {
             .build()?
             .try_deserialize()?;
 
-        eprintln!("Loaded configuration from '{}'", config_file.display());
         Ok(config)
     }
 }
@@ -341,6 +345,18 @@ log-level = "warn"
     fn missing_config_file_errors() {
         let result = Config::load(Some(PathBuf::from("/nonexistent/path/config")));
         assert!(result.is_err());
+    }
+
+    #[test]
+    #[serial]
+    fn config_file_prefers_argument_then_env() {
+        let explicit = PathBuf::from("/explicit/tcpclv4.toml");
+        {
+            let _env = EnvGuard::set(&[("HARDY_TCPCLV4_CONFIG_FILE", "/from-env/tcpclv4.toml")]);
+            assert_eq!(config_file(Some(explicit.clone())), explicit);
+            assert_eq!(config_file(None), PathBuf::from("/from-env/tcpclv4.toml"));
+        }
+        assert_eq!(config_file(None), default_config_path());
     }
 
     #[cfg(feature = "otel")]

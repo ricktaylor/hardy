@@ -6,7 +6,10 @@ use hardy_async::{TaskPool, signal::listen_for_cancel};
 use hardy_otel::LogFormat;
 use tracing::{error, info};
 
-use crate::server::Tcpclv4Server;
+use crate::{
+    config::{Config, config_file},
+    server::Tcpclv4Server,
+};
 
 mod config;
 mod server;
@@ -43,7 +46,8 @@ struct Args {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    let config = config::Config::load(args.config)?;
+    let config_file = config_file(args.config);
+    let config = Config::load(Some(config_file.clone()))?;
 
     #[cfg(feature = "otel")]
     let _guard = configure_tracing(config.log_level, config.log_format);
@@ -51,6 +55,7 @@ async fn main() -> anyhow::Result<()> {
     configure_tracing(config.log_level);
 
     info!("{} version {} starting...", PKG_NAME, PKG_VERSION);
+    info!(config_file = %config_file.display(), "loaded configuration");
 
     // Process policy lives here: the top-level task pool and the wiring of
     // SIGINT/SIGTERM to its cancellation token.

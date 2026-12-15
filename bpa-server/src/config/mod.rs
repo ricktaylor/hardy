@@ -39,6 +39,16 @@ fn default_config_path() -> std::path::PathBuf {
     default_config_dir().join("bpa")
 }
 
+const CONFIG_FILE_VAR: &str = "HARDY_BPA_SERVER_CONFIG_FILE";
+
+/// Returns `config_file`, else the path in `HARDY_BPA_SERVER_CONFIG_FILE`, else
+/// the platform default (`/etc/hardy/bpa` on Unix).
+pub fn config_file(config_file: Option<PathBuf>) -> PathBuf {
+    config_file
+        .or_else(|| std::env::var(CONFIG_FILE_VAR).ok().map(PathBuf::from))
+        .unwrap_or_else(default_config_path)
+}
+
 fn default_log_level() -> Level {
     Level::INFO
 }
@@ -220,17 +230,10 @@ pub struct Config {
 }
 
 impl Config {
-    // Load the BPA server configuration.
-    //
-    // Resolution order: explicit `config_file` path, then `HARDY_BPA_SERVER_CONFIG_FILE`
-    // env var, then the platform default (`/etc/hardy/bpa` on Unix).
+    // Load the BPA server configuration from the file `config_file` resolves.
     // Environment variables prefixed with `HARDY_BPA_SERVER_` override file values.
     pub fn load(config_file: Option<PathBuf>) -> Result<Config, Error> {
-        const CONFIG_FILE_VAR: &str = "HARDY_BPA_SERVER_CONFIG_FILE";
-
-        let config_file = config_file
-            .or_else(|| std::env::var(CONFIG_FILE_VAR).ok().map(PathBuf::from))
-            .unwrap_or_else(default_config_path);
+        let config_file = self::config_file(config_file);
 
         let source_file = ::config::File::with_name(&config_file.to_string_lossy());
         // `CONFIG_FILE_VAR` is consumed above to locate the file; exclude
@@ -254,7 +257,6 @@ impl Config {
             .build()?
             .try_deserialize()?;
 
-        eprintln!("Loaded configuration from '{}'", config_file.display());
         Ok(config)
     }
 }
@@ -275,10 +277,8 @@ mod tests {
         Config::load(Some(path)).unwrap()
     }
 
-    #[cfg(feature = "otel")]
     struct EnvGuard(&'static str);
 
-    #[cfg(feature = "otel")]
     impl EnvGuard {
         fn set(name: &'static str, value: &str) -> Self {
             // SAFETY: every test in this module that reads or writes the
@@ -288,12 +288,23 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "otel")]
     impl Drop for EnvGuard {
         fn drop(&mut self) {
             // SAFETY: as in `EnvGuard::set`.
             unsafe { std::env::remove_var(self.0) };
         }
+    }
+
+    #[test]
+    #[serial]
+    fn config_file_prefers_argument_then_env() {
+        let explicit = PathBuf::from("/explicit/bpa.yaml");
+        {
+            let _env = EnvGuard::set("HARDY_BPA_SERVER_CONFIG_FILE", "/from-env/bpa.yaml");
+            assert_eq!(config_file(Some(explicit.clone())), explicit);
+            assert_eq!(config_file(None), PathBuf::from("/from-env/bpa.yaml"));
+        }
+        assert_eq!(config_file(None), default_config_path());
     }
 
     #[cfg(feature = "otel")]
