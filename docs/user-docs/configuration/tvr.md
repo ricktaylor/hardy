@@ -64,7 +64,7 @@ are no daylight-saving transitions — hours are never skipped or
 repeated.
 
 Timestamps in the contact plan file may use any RFC 3339 offset (e.g.
-`+05:30`), but they are converted to UTC at parse time with a warning.
+`+05:30`), and they are converted to UTC at parse time.
 gRPC timestamps (`google.protobuf.Timestamp`) are inherently UTC.
 
 The time model is POSIX/Unix time — leap seconds are not counted.

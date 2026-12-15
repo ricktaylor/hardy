@@ -148,40 +148,56 @@ fn routes<'a>(default_priority: u32) -> impl Parser<'a, &'a str, Vec<StaticRoute
         .then_ignore(end())
 }
 
-// Format a parse error with line number, column, source context, and a caret.
-//
-// Example output:
-//   line 3: expected action
-//     ipn:*.*.* Broken
-//               ^
-fn format_error(input: &str, error: &Rich<'_, char, Span>) -> String {
-    let offset = error.span().start;
+/// The characters of the source line shown either side of the caret.
+const CONTEXT_CHARS: usize = 60;
 
-    // Compute line number (1-based) and column (1-based)
-    let mut line_num = 1;
-    let mut line_start = 0;
-    for (i, ch) in input.char_indices() {
-        if i >= offset {
-            break;
-        }
-        if ch == '\n' {
-            line_num += 1;
-            line_start = i + 1;
-        }
+/// Returns `true` if `c` is a character `text::newline()` ends a line on.
+fn is_line_terminator(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r' | '\x0B' | '\x0C' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+/// Returns the byte offset each line of `input` starts at, splitting on the
+/// same terminators as the grammar's `text::newline()`, CR LF counted once.
+fn line_starts(input: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    let mut chars = input.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let end = match c {
+            '\r' => match chars.next_if(|&(_, c)| c == '\n') {
+                Some((j, _)) => j + 1,
+                None => i + 1,
+            },
+            c if is_line_terminator(c) => i + c.len_utf8(),
+            _ => continue,
+        };
+        starts.push(end);
     }
-    let col = offset - line_start + 1;
+    starts
+}
 
-    // Extract the source line
-    let line_end = input[line_start..]
-        .find('\n')
-        .map(|i| line_start + i)
-        .unwrap_or(input.len());
-    let source_line = &input[line_start..line_end];
+fn format_error(input: &str, starts: &[usize], error: &Rich<'_, char, Span>) -> String {
+    let offset = error.span().start;
+    let line = starts.partition_point(|&start| start <= offset);
+    let line_start = starts[line - 1];
+    let line_end = starts
+        .get(line)
+        .map_or(input.len(), |&next| next)
+        .max(line_start);
+    let source_line = input[line_start..line_end].trim_end_matches(is_line_terminator);
+    // An error on the line's terminator sits just past its last character.
+    let column = (offset - line_start).min(source_line.len());
 
-    // Build the caret indicator
-    let caret = format!("{:>width$}", "^", width = col);
+    let before: Vec<char> = source_line[..column].chars().collect();
+    let skip = before.len().saturating_sub(CONTEXT_CHARS);
+    let shown_before: String = before[skip..].iter().collect();
+    let shown_after: String = source_line[column..].chars().take(CONTEXT_CHARS).collect();
+    let lead = if skip > 0 { "..." } else { "" };
+    let caret = " ".repeat(lead.len() + before.len() - skip);
 
-    format!("line {line_num}: {error}\n  {source_line}\n  {caret}")
+    format!("line {line}: {error}\n  {lead}{shown_before}{shown_after}\n  {caret}^")
 }
 
 #[derive(Debug, Error)]
@@ -226,13 +242,16 @@ pub async fn load_routes(
     routes(default_priority)
         .parse(&input)
         .into_result()
-        .map_err(|errors| LoadError::Parse {
-            path: routes_file.to_path_buf(),
-            errors: errors
-                .iter()
-                .map(|e| format_error(&input, e))
-                .collect::<Vec<_>>()
-                .join("\n"),
+        .map_err(|errors| {
+            let starts = line_starts(&input);
+            LoadError::Parse {
+                path: routes_file.to_path_buf(),
+                errors: errors
+                    .iter()
+                    .map(|e| format_error(&input, &starts, e))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            }
         })
 }
 
@@ -319,7 +338,6 @@ mod test {
 
     #[test]
     fn case_insensitive_keywords() {
-        // All-caps
         let routes = parse_ok("ipn:*.*.* VIA ipn:0.1.0");
         assert!(matches!(routes[0].action, RouteAction::Via(_)));
 
@@ -332,7 +350,6 @@ mod test {
         let routes = parse_ok("ipn:*.*.* via ipn:0.1.0 PRIORITY 42");
         assert_eq!(routes[0].priority, 42);
 
-        // Mixed case
         let routes = parse_ok("ipn:*.*.* Via ipn:0.1.0");
         assert!(matches!(routes[0].action, RouteAction::Via(_)));
 
@@ -385,20 +402,19 @@ mod test {
         let input = "ipn:*.*.* Broken";
         let result = routes(DEFAULT_PRIORITY).parse(input).into_result();
         let errors = result.unwrap_err();
-        let formatted = format_error(input, &errors[0]);
+        let diagnostic = format_error(input, &line_starts(input), &errors[0]);
 
-        // Should include line number, source context, and caret
         assert!(
-            formatted.contains("line 1"),
-            "Should include line number, got: {formatted}"
+            diagnostic.contains("line 1"),
+            "Should include line number, got: {diagnostic}"
         );
         assert!(
-            formatted.contains("Broken"),
-            "Should include source context, got: {formatted}"
+            diagnostic.contains("Broken"),
+            "Should include source context, got: {diagnostic}"
         );
         assert!(
-            formatted.contains('^'),
-            "Should include caret indicator, got: {formatted}"
+            diagnostic.contains('^'),
+            "Should include caret indicator, got: {diagnostic}"
         );
     }
 
@@ -407,15 +423,49 @@ mod test {
         let input = "ipn:*.*.* via ipn:0.1.0\nBroken line here\nipn:2.*.* drop";
         let result = routes(DEFAULT_PRIORITY).parse(input).into_result();
         let errors = result.unwrap_err();
-        let formatted = format_error(input, &errors[0]);
+        let diagnostic = format_error(input, &line_starts(input), &errors[0]);
 
         assert!(
-            formatted.contains("line 2"),
-            "Should point to line 2, got: {formatted}"
+            diagnostic.contains("line 2"),
+            "Should point to line 2, got: {diagnostic}"
         );
         assert!(
-            formatted.contains("Broken line here"),
-            "Should show the offending line, got: {formatted}"
+            diagnostic.contains("Broken line here"),
+            "Should show the offending line, got: {diagnostic}"
         );
+    }
+
+    // Column 65,535 is as far as a format width reaches.
+    #[test]
+    fn an_error_far_along_a_long_line_is_rendered() {
+        let input = format!("ipn:*.*.* via ipn:0.1.0{}priority x", " ".repeat(70_000));
+        let errors = routes(DEFAULT_PRIORITY)
+            .parse(input.as_str())
+            .into_result()
+            .unwrap_err();
+        assert!(errors[0].span().start > 65_535);
+        let diagnostic = format_error(&input, &line_starts(&input), &errors[0]);
+        let lines: Vec<_> = diagnostic.lines().collect();
+        let caret = lines[2].chars().count() - 1;
+        assert_eq!(
+            lines[1].chars().nth(caret),
+            input[errors[0].span().start..].chars().next(),
+            "{diagnostic}"
+        );
+        assert!(lines[1].len() < 200, "{}", lines[1].len());
+    }
+
+    // Lines end where the grammar ends them.
+    #[test]
+    fn a_cr_only_file_reports_the_right_line() {
+        let input = "ipn:*.*.* via ipn:0.1.0\ripn:*.*.* Broken\r";
+        let errors = routes(DEFAULT_PRIORITY)
+            .parse(input)
+            .into_result()
+            .unwrap_err();
+        let diagnostic = format_error(input, &line_starts(input), &errors[0]);
+        let lines: Vec<_> = diagnostic.lines().collect();
+        assert_eq!(lines[1], "  ipn:*.*.* Broken", "{diagnostic}");
+        assert!(lines[0].starts_with("line 2: "), "{diagnostic}");
     }
 }

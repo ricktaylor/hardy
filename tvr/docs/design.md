@@ -201,8 +201,7 @@ All schedule evaluation — cron matching, event firing, contact window
 boundaries — operates in **UTC**. Cron expressions are matched against
 UTC wall-clock time, so there are no daylight-saving transitions and
 hours are never skipped or repeated. Timestamps in the contact plan
-file that carry a non-UTC offset are converted to UTC at parse time
-with a warning.
+file that carry a non-UTC offset are converted to UTC at parse time.
 
 The underlying time model is **POSIX time** (Unix epoch seconds). This
 applies to both the gRPC interface (`google.protobuf.Timestamp` is
