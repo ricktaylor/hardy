@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
 use hardy_async::watcher::WatchMode;
+#[cfg(feature = "otel")]
+use hardy_otel::LogFormat;
 use serde::{Deserialize, Serialize};
 use tracing::Level;
 
@@ -99,6 +101,13 @@ pub struct Config {
     // Logging level. Default: `INFO`.
     #[serde(default = "default_log_level", with = "log_level_serde")]
     pub log_level: Level,
+
+    /// Defaults to [`LogFormat::Pretty`].
+    ///
+    /// Present only in builds with the `otel` feature.
+    #[cfg(feature = "otel")]
+    #[serde(default)]
+    pub log_format: LogFormat,
 
     // The address of the BPA gRPC server. Default: `"http://[::1]:50051"`.
     #[serde(default = "default_bpa_address")]
@@ -313,6 +322,41 @@ priority = 50
     fn missing_config_file_errors() {
         let result = Config::load(Some(PathBuf::from("/nonexistent/path/config")));
         assert!(result.is_err());
+    }
+
+    #[cfg(feature = "otel")]
+    #[test]
+    #[serial]
+    fn log_format_from_file_and_env() {
+        let config = write_and_load("format.yaml", "log-format: json\n");
+        assert_eq!(config.log_format, LogFormat::Json);
+
+        let config = write_and_load("default.yaml", "log-level: info\n");
+        assert_eq!(config.log_format, LogFormat::Pretty);
+
+        let _env = EnvGuard::set(&[("HARDY_TVR_LOG_FORMAT", "pretty")]);
+        let config = write_and_load("override.yaml", "log-format: json\n");
+        assert_eq!(config.log_format, LogFormat::Pretty);
+    }
+
+    #[cfg(feature = "otel")]
+    #[test]
+    #[serial]
+    fn invalid_log_format_errors() {
+        for value in ["yaml", "JSON"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("bad.yaml");
+            std::fs::write(&path, format!("log-format: {value}\n")).unwrap();
+            let Err(err) = Config::load(Some(path)) else {
+                panic!("log-format: {value} should be refused");
+            };
+            assert_eq!(
+                format!("{err:#}"),
+                format!(
+                    "enum LogFormat does not have variant constructor {value} for key `log-format`"
+                )
+            );
+        }
     }
 
     // Invalid log level in config file returns an error.

@@ -1,5 +1,5 @@
-# The server's own keys (bpa-address, cla-name, peers, log-level) sit at
-# the top level; see the user documentation for them.
+# The server's own keys (bpa-address, cla-name, peers, log-level,
+# log-format) sit at the top level; see the user documentation for them.
 
 # Peers to keep connected, as host:port. Each is resolved via DNS and dialled
 # at startup, and dialled again whenever no session to it remains (the peer

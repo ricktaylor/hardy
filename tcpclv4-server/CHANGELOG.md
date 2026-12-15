@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- The `log-format` config key (`HARDY_TCPCLV4_LOG_FORMAT`) selects the console log layout: `pretty` (default), the existing coloured text on stdout, or `json`, one JSON object per event on stderr with `timestamp`, `level`, `target`, `message` and the event's fields as top-level keys. The key exists in builds with the `otel` feature; a build without it refuses the key as unknown.
+
 ### Changed
 - Static `peers` are kept connected: the server dials each again whenever no session to it remains, at most once every 5 seconds, until it is cancelled (a name lookup or dial in progress included) or unregisters from the BPA. It used to dial a peer only until the first session was up.
 - A static peer that stays unreachable is logged at warn when the outage starts and at info when it ends, with the number of failed attempts; the redials in between log at debug. Every redial used to log an info and a warn line.
