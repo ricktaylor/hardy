@@ -12,7 +12,7 @@ use sqlx::{
     FromRow, PgPool, Postgres,
     migrate::{Migrate as _, MigrateError},
     pool::PoolConnection,
-    postgres::PgPoolOptions,
+    postgres::{PgConnectOptions, PgPoolOptions},
     query, query_as, query_scalar,
 };
 #[cfg(feature = "instrument")]
@@ -39,11 +39,11 @@ impl PostgresStorage {
 
     pub(crate) async fn new(
         pool_options: PgPoolOptions,
-        database_url: &str,
+        connect_options: PgConnectOptions,
         poll_page_size: core::num::NonZeroU32,
         upgrade: bool,
     ) -> Result<Self, super::Error> {
-        let pool = pool_options.connect(database_url).await?;
+        let pool = pool_options.connect_with(connect_options).await?;
 
         if upgrade {
             sqlx::migrate!("./migrations")

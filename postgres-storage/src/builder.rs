@@ -4,11 +4,11 @@ use core::{
     fmt::{self, Debug, Formatter},
     num::NonZeroU32,
 };
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
-use super::{Error, PostgresStorage};
+use super::{Error, PostgresStorage, SslMode};
 
 // Pool defaults: 20 connections suits moderate throughput with a single
 // node (scale deployments should size to `worker_threads * 2` or higher),
@@ -36,6 +36,8 @@ pub struct PostgresStorageBuilder {
     idle_timeout: Option<Duration>,
     max_lifetime: Option<Duration>,
     poll_page_size: Option<NonZeroU32>,
+    ssl_mode: Option<SslMode>,
+    ssl_root_cert: Option<PathBuf>,
 }
 
 impl PostgresStorageBuilder {
@@ -48,6 +50,8 @@ impl PostgresStorageBuilder {
             idle_timeout: None,
             max_lifetime: None,
             poll_page_size: None,
+            ssl_mode: None,
+            ssl_root_cert: None,
         }
     }
 
@@ -100,6 +104,23 @@ impl PostgresStorageBuilder {
         self
     }
 
+    /// Sets the TLS mode of the connection, overriding any `sslmode` in the
+    /// database URL or the `PGSSLMODE` environment variable.
+    pub fn ssl_mode(mut self, mode: SslMode) -> Self {
+        self.ssl_mode = Some(mode);
+        self
+    }
+
+    /// Sets the PEM file of CA certificates trusted to verify the server's
+    /// certificate, in addition to the bundled public CAs, overriding any
+    /// `sslrootcert` in the database URL or the `PGSSLROOTCERT`
+    /// environment variable. The file is read each time a connection is
+    /// opened.
+    pub fn ssl_root_cert(mut self, path: impl Into<PathBuf>) -> Self {
+        self.ssl_root_cert = Some(path.into());
+        self
+    }
+
     /// Connects to the database, optionally running pending migrations
     /// when `upgrade` is `true`. When `upgrade` is `false` the schema is
     /// validated without modification, failing on any pending or unknown
@@ -117,6 +138,14 @@ impl PostgresStorageBuilder {
             .filter(|url| !url.is_empty())
             .ok_or(Error::NoDatabaseUrl)?;
 
+        let mut connect_options: PgConnectOptions = database_url.parse()?;
+        if let Some(mode) = self.ssl_mode {
+            connect_options = connect_options.ssl_mode(mode.into());
+        }
+        if let Some(path) = self.ssl_root_cert {
+            connect_options = connect_options.ssl_root_cert(path);
+        }
+
         let pool_options = PgPoolOptions::new()
             .max_connections(
                 self.max_connections
@@ -130,7 +159,7 @@ impl PostgresStorageBuilder {
 
         PostgresStorage::new(
             pool_options,
-            &database_url,
+            connect_options,
             self.poll_page_size.unwrap_or(DEFAULT_POLL_PAGE_SIZE),
             upgrade,
         )
@@ -153,13 +182,15 @@ impl Debug for PostgresStorageBuilder {
             .field("idle_timeout", &self.idle_timeout)
             .field("max_lifetime", &self.max_lifetime)
             .field("poll_page_size", &self.poll_page_size)
+            .field("ssl_mode", &self.ssl_mode)
+            .field("ssl_root_cert", &self.ssl_root_cert)
             .finish()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::PostgresStorageBuilder;
+    use super::{PostgresStorageBuilder, SslMode};
 
     #[test]
     fn debug_keeps_the_password_out_of_the_connection_url() {
@@ -170,5 +201,22 @@ mod tests {
         assert!(!debug.contains("hunter2"), "{debug}");
         assert!(!debug.contains("db.example"), "{debug}");
         assert!(debug.contains("database_url: Some"), "{debug}");
+    }
+
+    #[test]
+    fn debug_prints_the_ssl_settings() {
+        let debug = format!(
+            "{:?}",
+            PostgresStorageBuilder::new()
+                .database_url("postgres://hardy:hunter2@db.example/hardy")
+                .ssl_mode(SslMode::VerifyFull)
+                .ssl_root_cert("/etc/hardy/certs/postgres-ca.pem")
+        );
+        assert!(debug.contains("ssl_mode: Some(VerifyFull)"), "{debug}");
+        assert!(
+            debug.contains("/etc/hardy/certs/postgres-ca.pem"),
+            "{debug}"
+        );
+        assert!(!debug.contains("hunter2"), "{debug}");
     }
 }

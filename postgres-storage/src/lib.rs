@@ -9,12 +9,14 @@ applied automatically on startup or validated against the running database.
 */
 
 mod builder;
+mod ssl_mode;
 mod status;
 mod storage;
 
 use sqlx::migrate::MigrateError;
 
 pub use self::builder::PostgresStorageBuilder;
+pub use self::ssl_mode::SslMode;
 pub use self::storage::PostgresStorage;
 
 /// Errors returned by the PostgreSQL metadata storage layer.
