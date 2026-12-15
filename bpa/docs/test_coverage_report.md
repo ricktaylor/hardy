@@ -68,9 +68,9 @@ All LLRs assigned to this module pass (8 pass, 3 pass via bpv7).
 | `test_duplicate_reg` | `src/services/registry.rs` | §3.4 | Duplicate explicit IPN service number rejected |
 | `test_cleanup` | `src/services/registry.rs` | §3.4 | Service ID freed after sink unregister, re-registration succeeds |
 | `test_address_parsing` | `src/cla/mod.rs` | §3.8 | ClaAddress round-trip (TCP, IPv6, Private) |
-| `test_duplicate_registration` | `src/cla/registry.rs` | §3.8 | Duplicate CLA name rejected |
-| `test_peer_lifecycle` | `src/cla/registry.rs` | §3.8 | add_peer/remove_peer + double-remove |
-| `test_cascading_cleanup` | `src/cla/registry.rs` | §3.8 | CLA unregister removes all peers, name freed |
+| `test_duplicate_registration` | `src/cla/registry/mod.rs` | §3.8 | Duplicate CLA name rejected |
+| `test_peer_lifecycle` | `src/cla/registry/mod.rs` | §3.8 | add_peer/remove_peer + double-remove |
+| `test_cascading_cleanup` | `src/cla/registry/mod.rs` | §3.8 | CLA unregister removes all peers, name freed |
 | `test_exact_match` | `src/rib/find.rs` | §3.2 | Exact EID route lookup |
 | `test_default_route` | `src/rib/find.rs` | §3.2 | Catch-all Via route |
 | `test_no_route` | `src/rib/find.rs` | §3.2 | No routes → None |
@@ -203,7 +203,7 @@ Per-file breakdown (from a previous detailed run; regenerate with `cargo llvm-co
 | `dispatcher/mod.rs` | 107 | 153 | 70% | Dispatcher setup + pipeline tests |
 | `otel_metrics.rs` | 47 | 70 | 67% | Metric init |
 | `builder.rs` | 72 | 109 | 66% | Exercised by `Bpa::builder()` tests |
-| `cla/registry.rs` | 230 | 380 | 61% | Registry tests + pipeline tests |
+| `cla/registry/mod.rs` | 230 | 380 | 61% | Registry tests + pipeline tests |
 | `bpa.rs` | 41 | 68 | 60% | Registration API |
 | `storage/adu_reassembly.rs` | 263 | 538 | 49% | 5 tests + reassembly pipeline |
 | `storage/reaper.rs` | 101 | 213 | 47% | Cache tests (async reaper untested) |
