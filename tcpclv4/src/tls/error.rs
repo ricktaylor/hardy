@@ -30,6 +30,10 @@ pub enum Error {
         source: pem::Error,
     },
 
+    /// The crypto provider has no cipher suite or key-exchange group for TLS 1.2 or 1.3.
+    #[error("the crypto provider supports neither TLS 1.2 nor TLS 1.3: {0}")]
+    UnsupportedProvider(#[source] rustls::Error),
+
     /// rustls rejected the certificate/private-key pair for the server role.
     #[error("failed to build the server configuration for '{}': {source}", .path.display())]
     BuildServerConfig {

@@ -8,6 +8,7 @@ use std::{
 
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
+    crypto::{CryptoProvider, aws_lc_rs::default_provider},
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     server::WebPkiClientVerifier,
 };
@@ -143,11 +144,17 @@ impl TlsBuilder {
     /// Loads and validates the TLS material described by the chained
     /// inputs.
     ///
+    /// Both roles use the process-default
+    /// [`rustls::crypto::CryptoProvider`], and aws-lc-rs's is installed as
+    /// the default when none is; an application that needs another
+    /// provider installs it before calling this.
+    ///
     /// # Errors
     ///
     /// Returns an [`enum@Error`] when no trust anchor was chained, when
-    /// client verification lacks an identity or CA trust anchors, or when
-    /// certificate material fails to load or validate.
+    /// client verification lacks an identity or CA trust anchors, when
+    /// certificate material fails to load or validate, or when the crypto
+    /// provider supports neither TLS 1.2 nor TLS 1.3.
     pub fn build(self) -> Result<Tls> {
         // The trust and cross-input rules are judged before any file is
         // touched; an overridden `ca_certs` is never loaded.
@@ -216,6 +223,13 @@ impl TlsBuilder {
             None
         };
 
+        // The process-default provider applies, and aws-lc-rs becomes the
+        // default when none is installed, so one provider serves the process.
+        let _ = default_provider().install_default();
+        let provider = CryptoProvider::get_default()
+            .cloned()
+            .expect("a process-default provider is installed");
+
         let client_verifier = if self.client_auth == ClientAuth::Off {
             None
         } else {
@@ -227,7 +241,8 @@ impl TlsBuilder {
             // (`with_crls`), so a compromised-but-unexpired client
             // certificate stays valid until it expires or the CA
             // directory is edited.
-            let mut verifier = WebPkiClientVerifier::builder(store.clone());
+            let mut verifier =
+                WebPkiClientVerifier::builder_with_provider(store.clone(), provider.clone());
             if self.client_auth == ClientAuth::Optional {
                 verifier = verifier.allow_unauthenticated();
             }
@@ -242,9 +257,12 @@ impl TlsBuilder {
         };
 
         let server = if let Some((cert_path, certs, key)) = &identity {
+            let base = ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .map_err(Error::UnsupportedProvider)?;
             let builder = match client_verifier {
-                Some(verifier) => ServerConfig::builder().with_client_cert_verifier(verifier),
-                None => ServerConfig::builder().with_no_client_auth(),
+                Some(verifier) => base.with_client_cert_verifier(verifier),
+                None => base.with_no_client_auth(),
             };
             Some(Arc::new(
                 builder
@@ -259,7 +277,9 @@ impl TlsBuilder {
         };
 
         let client = {
-            let base = ClientConfig::builder();
+            let base = ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(Error::UnsupportedProvider)?;
             let base = match &anchors {
                 Some((_, store)) => base.with_root_certificates(store.clone()),
                 None => base.with_root_certificates(RootCertStore::empty()),
