@@ -6,6 +6,7 @@ target/
 # Developement TLS certificates
 bpa-server/ca/
 bpa-server/certs/
+tests/storage/certs/
 
 # MkDocs
 /site/

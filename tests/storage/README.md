@@ -30,10 +30,12 @@ cargo test -p storage-tests
 Start PostgreSQL:
 
 ```sh
-docker compose -f tests/storage/compose.storage-tests.yml up -d postgres
+docker compose -f tests/storage/compose.storage-tests.yml up -d --wait postgres postgres-tls
 ```
 
 `TEST_POSTGRES_URL` must point to the server without a database name, over TCP rather than a Unix socket. Each test creates and drops its own isolated database automatically. The libpq environment variable tests (`tests/postgres_libpq_env.rs`) also create and drop their own role, so this role must be allowed to create roles, and the server must use password authentication.
+
+The TLS tests (`tests/postgres_tls.rs`) run against `postgres-tls`, a second server that accepts TCP connections over TLS only. On start it generates a CA and a server certificate for `localhost` into `tests/storage/certs/` (gitignored, valid for 30 days and regenerated when within a day of expiry). `TEST_POSTGRES_TLS_URL` (default `postgresql://hardy:hardy@localhost:5433`) names the server and `TEST_POSTGRES_TLS_ROOT_CERT` (default `tests/storage/certs/ca.crt`) its CA.
 
 ```sh
 TEST_POSTGRES_URL=postgresql://hardy:hardy@localhost:5432 \

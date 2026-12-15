@@ -107,7 +107,7 @@ jobs:
           version: ${{ env.PROTOC_VERSION }}
 
       - name: Start postgres and rustfs
-        run: docker compose up -d --wait postgres rustfs
+        run: docker compose --profile tls-tests up -d --wait postgres postgres-tls rustfs
 
       - name: Create S3 test bucket
         run: docker compose run --rm rustfs-init hardy-test
@@ -115,6 +115,7 @@ jobs:
       - name: Run tests
         env:
           TEST_POSTGRES_URL: postgresql://hardy:hardy@localhost:5432
+          TEST_POSTGRES_TLS_URL: postgresql://hardy:hardy@localhost:5433
           TEST_S3_ENDPOINT: http://localhost:9000
           AWS_ACCESS_KEY_ID: rustfsadmin
           AWS_SECRET_ACCESS_KEY: rustfsadmin
@@ -122,7 +123,7 @@ jobs:
 
       - name: Stop postgres and rustfs
         if: always()
-        run: docker compose down -v
+        run: docker compose --profile tls-tests down -v
 
       - name: Build ping test binaries
         run: cargo build --locked --all-features -p hardy-bpa-server -p hardy-tools

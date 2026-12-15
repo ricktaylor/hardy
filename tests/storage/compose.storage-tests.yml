@@ -5,6 +5,7 @@
 #   docker compose -f tests/storage/compose.storage-tests.yml up -d --wait
 #   docker compose -f tests/storage/compose.storage-tests.yml run --rm rustfs-init
 #   TEST_POSTGRES_URL=postgresql://hardy:hardy@localhost:5432 \
+#   TEST_POSTGRES_TLS_URL=postgresql://hardy:hardy@localhost:5433 \
 #   TEST_S3_ENDPOINT=http://localhost:9000 \
 #   AWS_ACCESS_KEY_ID=rustfsadmin \
 #   AWS_SECRET_ACCESS_KEY=rustfsadmin \
@@ -22,6 +23,41 @@ services:
       - "5432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U hardy"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # A PostgreSQL server that accepts TCP connections over TLS only. Its
+  # entrypoint first generates the CA and server certificate into
+  # ./certs, where the TLS tests read the CA, then copies the key
+  # with mode 600, since PostgreSQL refuses a key file readable by others.
+  postgres-tls:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: hardy
+      POSTGRES_PASSWORD: hardy
+      POSTGRES_DB: hardy
+    ports:
+      - "5433:5432"
+    volumes:
+      - .:/out
+      - ./postgres-tls/gen-certs.sh:/gen-certs.sh:ro
+      - ./postgres-tls/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+    entrypoint:
+      - /bin/sh
+      - -c
+      - >-
+        /bin/sh /gen-certs.sh &&
+        install -o postgres -g postgres -m 600 /out/certs/server.key /var/lib/postgresql/server.key &&
+        exec docker-entrypoint.sh postgres
+        -c ssl=on
+        -c ssl_cert_file=/out/certs/server.crt
+        -c ssl_key_file=/var/lib/postgresql/server.key
+        -c hba_file=/etc/postgresql/pg_hba.conf
+    healthcheck:
+      # Over TCP, so the server started for initialisation, which listens
+      # on the Unix socket only, does not count as ready.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U hardy"]
       interval: 5s
       timeout: 3s
       retries: 10
