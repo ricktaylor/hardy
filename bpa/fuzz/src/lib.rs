@@ -8,6 +8,7 @@ mod test;
 use arbitrary::Arbitrary;
 use core::num::NonZeroUsize;
 use hardy_bpa::{bpa::BpaRegistration, cla::ClaInit};
+use hardy_otel::LogFormat;
 use std::sync::Arc;
 
 #[derive(Arbitrary)]
@@ -33,6 +34,7 @@ fn get_runtime() -> &'static tokio::runtime::Runtime {
                 env!("CARGO_PKG_NAME"),
                 env!("CARGO_PKG_VERSION"),
                 tracing::Level::INFO,
+                LogFormat::Pretty,
             )
         });
         (rt, guard)

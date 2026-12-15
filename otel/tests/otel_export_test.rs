@@ -8,10 +8,17 @@ Run via: cargo test -p hardy-otel --test otel_export_test -- --ignored
 (or via otel/tests/test_otel_export.sh which starts a collector)
 */
 
+use hardy_otel::LogFormat;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore] // Requires an OTLP collector — run via test_otel_export.sh
 async fn export_telemetry() {
-    let guard = hardy_otel::init("otel-test", "0.0.0", tracing::Level::INFO);
+    let guard = hardy_otel::init(
+        "otel-test",
+        "0.0.0",
+        tracing::Level::INFO,
+        LogFormat::Pretty,
+    );
 
     // Emit traces via tracing
     tracing::info!("test log message");

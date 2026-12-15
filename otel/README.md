@@ -43,6 +43,7 @@ binary that exports OTEL telemetry.
   (tonic) to any OTLP-compatible collector
 - **Telemetry loop suppression** -- internal OTEL and transport crate logs
   are filtered to prevent feedback loops
+- **Console log format** -- `LogFormat::Pretty` writes ANSI-coloured text to stdout; `LogFormat::Json` writes one JSON object per event to stderr, with `timestamp`, `level`, `target`, `message` and the event's fields as top-level keys, for log collectors that index by field
 
 ## Usage
 
@@ -52,6 +53,7 @@ let _guard = hardy_otel::init(
     env!("CARGO_PKG_NAME"),
     env!("CARGO_PKG_VERSION"),
     tracing::Level::INFO,
+    hardy_otel::LogFormat::Pretty,
 );
 
 // Now use metrics macros anywhere in your crate:

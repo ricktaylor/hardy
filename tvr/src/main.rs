@@ -3,6 +3,8 @@ use std::{path::PathBuf, sync::Arc};
 use clap::Parser;
 use hardy_async::TaskPool;
 use hardy_bpa::bpa::BpaRegistration;
+#[cfg(feature = "otel")]
+use hardy_otel::LogFormat;
 use tracing::{error, info};
 
 use self::contact_plan::{load_at_startup, reload_on_change};
@@ -33,7 +35,7 @@ async fn main() -> anyhow::Result<()> {
     let config = config::Config::load(args.config)?;
 
     #[cfg(feature = "otel")]
-    let _guard = hardy_otel::init(PKG_NAME, PKG_VERSION, config.log_level);
+    let _guard = hardy_otel::init(PKG_NAME, PKG_VERSION, config.log_level, LogFormat::Pretty);
 
     #[cfg(not(feature = "otel"))]
     {

@@ -1,12 +1,13 @@
-/*!
-OpenTelemetry integration for Hardy binaries.
+//! OpenTelemetry integration for Hardy binaries.
+//!
+//! Provides one-call initialization of the full OpenTelemetry observability
+//! stack — distributed traces, metrics, and structured logs — exported via
+//! OTLP/gRPC. The [`init`] function wires up providers, installs a
+//! `tracing-subscriber` pipeline whose console output takes the layout
+//! [`LogFormat`] selects, and returns an [`OtelGuard`] whose [`Drop`]
+//! implementation flushes and shuts down every provider cleanly.
 
-Provides one-call initialization of the full OpenTelemetry observability
-stack — distributed traces, metrics, and structured logs — exported via
-OTLP/gRPC. The [`init`] function wires up providers, installs a
-`tracing-subscriber` pipeline, and returns an [`OtelGuard`] whose [`Drop`]
-implementation flushes and shuts down every provider cleanly.
-*/
+use std::io::{stderr, stdout};
 
 use opentelemetry::{KeyValue, global, metrics::MeterProvider, trace::TracerProvider};
 use opentelemetry_sdk::{
@@ -15,7 +16,12 @@ use opentelemetry_sdk::{
 use opentelemetry_semantic_conventions::{SCHEMA_URL, resource::SERVICE_VERSION};
 use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
+use self::log_format::fmt_layer;
+
+mod log_format;
 mod metrics_otel;
+
+pub use self::log_format::LogFormat;
 
 fn endpoint_configured() -> bool {
     std::env::var_os("OTEL_EXPORTER_OTLP_ENDPOINT").is_some()
@@ -100,8 +106,14 @@ fn init_logs(resource: &Resource) -> SdkLoggerProvider {
 /// of the application; dropping it flushes and shuts down all providers.
 ///
 /// The log level defaults to `level` but can be overridden via the
-/// `RUST_LOG` environment variable.
-pub fn init(pkg_name: &'static str, pkg_ver: &'static str, level: tracing::Level) -> OtelGuard {
+/// `RUST_LOG` environment variable. The console layer writes
+/// [`LogFormat::Pretty`] to stdout and [`LogFormat::Json`] to stderr.
+pub fn init(
+    pkg_name: &'static str,
+    pkg_ver: &'static str,
+    level: tracing::Level,
+    format: LogFormat,
+) -> OtelGuard {
     // Create a filter using RUST_LOG if set, falling back to the configured level
     let make_filter = || {
         EnvFilter::builder()
@@ -154,7 +166,11 @@ pub fn init(pkg_name: &'static str, pkg_ver: &'static str, level: tracing::Level
 
     let filter_fmt =
         add_common_filters(make_filter()).add_directive("opentelemetry=off".parse().unwrap());
-    let fmt_layer = tracing_subscriber::fmt::layer().with_filter(filter_fmt);
+    let fmt_layer = match format {
+        LogFormat::Pretty => fmt_layer(format, stdout),
+        LogFormat::Json => fmt_layer(format, stderr),
+    }
+    .with_filter(filter_fmt);
 
     let tracer = tracer_provider.tracer("tracing-otel-subscriber");
 

@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- `LogFormat` selects the console log layout: `Pretty`, the existing ANSI text on stdout, or `Json`, one JSON object per event on stderr with `timestamp`, `level`, `target`, `message` and the event's fields as top-level keys.
+
+### Changed
+- **BREAKING**: `init` takes a fourth argument, the `LogFormat` of the console layer; pass `LogFormat::Pretty` to keep the previous output.
+
 ## [0.2.0]
 
 ### Changed

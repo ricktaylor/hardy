@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use hardy_async::TaskPool;
+#[cfg(feature = "otel")]
+use hardy_otel::LogFormat;
 use tracing::info;
 
 use self::server::BpaServer;
@@ -35,7 +37,7 @@ struct Args {
 
 #[cfg(feature = "otel")]
 fn configure_tracing(log_level: tracing::Level) -> hardy_otel::OtelGuard {
-    hardy_otel::init(PKG_NAME, PKG_VERSION, log_level)
+    hardy_otel::init(PKG_NAME, PKG_VERSION, log_level, LogFormat::Pretty)
 }
 
 #[cfg(not(feature = "otel"))]
