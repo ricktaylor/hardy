@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- The `log-format` config key (`HARDY_BPA_SERVER_LOG_FORMAT`) selects the console log layout: `pretty` (default), the existing coloured text on stdout, or `json`, one JSON object per event on stderr with `timestamp`, `level`, `target`, `message` and the event's fields as top-level keys. The key exists in builds with the `otel` feature, which the default build enables; a build without it refuses the key as unknown.
+
 ### Changed
 - `--upgrade-store` (`-u`) runs recovery too, as `--recover-store` does: an upgrade can remove records for recovery to rebuild from the bundle data, so an upgrade on its own would strand that data until the next recovery. Its help says the upgrade runs in place and cannot be undone, and `--recover-store`'s says it reconciles the metadata store with the bundle store, where it claimed to recover damaged records.
 - The `max-bundle-size` config key is a `u64` byte count (was bounded by the platform's pointer width), so a 32-bit node accepts the same configuration file as a 64-bit one; a value beyond the target's addressable bound is clamped by the library. A configured tcpclv4 CLA's transfer MRU is declared to the BPA at registration, so the effective size cap the CLA advertises to peers folds both limits.

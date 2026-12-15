@@ -36,8 +36,8 @@ struct Args {
 }
 
 #[cfg(feature = "otel")]
-fn configure_tracing(log_level: tracing::Level) -> hardy_otel::OtelGuard {
-    hardy_otel::init(PKG_NAME, PKG_VERSION, log_level, LogFormat::Pretty)
+fn configure_tracing(log_level: tracing::Level, log_format: LogFormat) -> hardy_otel::OtelGuard {
+    hardy_otel::init(PKG_NAME, PKG_VERSION, log_level, log_format)
 }
 
 #[cfg(not(feature = "otel"))]
@@ -58,7 +58,10 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
     let config = config::Config::load(args.config_file)?;
-    let _guard = configure_tracing(config.log_level);
+    #[cfg(feature = "otel")]
+    let _guard = configure_tracing(config.log_level, config.log_format);
+    #[cfg(not(feature = "otel"))]
+    configure_tracing(config.log_level);
 
     info!("{} version {} starting...", PKG_NAME, PKG_VERSION);
 

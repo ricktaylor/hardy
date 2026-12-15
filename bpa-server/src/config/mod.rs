@@ -5,6 +5,8 @@ use hardy_async::watcher::WatchMode;
 use hardy_bpa::node_ids::NodeIds;
 use hardy_bpv7::eid::Service;
 use hardy_eid_patterns::EidPattern;
+#[cfg(feature = "otel")]
+use hardy_otel::LogFormat;
 use serde::{Deserialize, Serialize};
 use tracing::Level;
 
@@ -136,6 +138,14 @@ pub struct Config {
     #[serde(default = "default_log_level", with = "log_level_serde")]
     pub log_level: Level,
 
+    /// Defaults to [`LogFormat::Pretty`].
+    ///
+    /// Present only in builds with the `otel` feature; without it the key is
+    /// refused.
+    #[cfg(feature = "otel")]
+    #[serde(default)]
+    pub log_format: LogFormat,
+
     // Whether to generate and dispatch bundle status reports; absent
     // defers to the BPA default.
     #[serde(default)]
@@ -263,6 +273,62 @@ mod tests {
         let path = dir.path().join(name);
         std::fs::write(&path, content).unwrap();
         Config::load(Some(path)).unwrap()
+    }
+
+    #[cfg(feature = "otel")]
+    struct EnvGuard(&'static str);
+
+    #[cfg(feature = "otel")]
+    impl EnvGuard {
+        fn set(name: &'static str, value: &str) -> Self {
+            // SAFETY: every test in this module that reads or writes the
+            // environment is #[serial], so no other thread touches it.
+            unsafe { std::env::set_var(name, value) };
+            Self(name)
+        }
+    }
+
+    #[cfg(feature = "otel")]
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: as in `EnvGuard::set`.
+            unsafe { std::env::remove_var(self.0) };
+        }
+    }
+
+    #[cfg(feature = "otel")]
+    #[test]
+    #[serial]
+    fn log_format_from_file_and_env() {
+        let config = write_and_load("format.yaml", "log-format: json\n");
+        assert_eq!(config.log_format, LogFormat::Json);
+
+        let config = write_and_load("default.yaml", "log-level: info\n");
+        assert_eq!(config.log_format, LogFormat::Pretty);
+
+        let _env = EnvGuard::set("HARDY_BPA_SERVER_LOG_FORMAT", "pretty");
+        let config = write_and_load("override.yaml", "log-format: json\n");
+        assert_eq!(config.log_format, LogFormat::Pretty);
+    }
+
+    #[cfg(feature = "otel")]
+    #[test]
+    #[serial]
+    fn invalid_log_format_errors() {
+        for value in ["yaml", "JSON"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("bad.yaml");
+            std::fs::write(&path, format!("log-format: {value}\n")).unwrap();
+            let Err(Error::ConfigRead(err)) = Config::load(Some(path)) else {
+                panic!("log-format: {value} should be refused");
+            };
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "enum LogFormat does not have variant constructor {value} for key `log-format`"
+                )
+            );
+        }
     }
 
     // Empty config file produces sensible defaults. In a build without the
