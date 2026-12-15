@@ -104,6 +104,12 @@ impl BpaServer {
                 if let Some(size) = cfg.poll_page_size {
                     storage = storage.poll_page_size(size);
                 }
+                if let Some(mode) = cfg.ssl_mode {
+                    storage = storage.ssl_mode(mode);
+                }
+                if let Some(path) = &cfg.ssl_root_cert {
+                    storage = storage.ssl_root_cert(path);
+                }
                 Arc::new(storage.build(upgrade_storage).await?)
             }
         };

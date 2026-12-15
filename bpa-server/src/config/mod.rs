@@ -251,6 +251,8 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "postgres-storage")]
+    use hardy_postgres_storage::SslMode;
     #[cfg(feature = "tcpclv4")]
     use hardy_tcpclv4::tls::ClientAuth;
     use serial_test::serial;
@@ -422,6 +424,47 @@ poll-channel-depth = 64
         unsafe { std::env::remove_var("HARDY_BPA_SERVER_POLL_CHANNEL_DEPTH") };
 
         assert_eq!(config.poll_channel_depth.map(|v| v.get()), Some(128));
+    }
+
+    // The PostgreSQL TLS settings take their values from the environment,
+    // like the rest of the storage section.
+    #[test]
+    #[serial]
+    #[cfg(feature = "postgres-storage")]
+    fn env_overrides_postgres_ssl_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.yaml");
+        std::fs::write(
+            &path,
+            "storage:\n  metadata:\n    type: postgres\n    database-url: \"postgresql://db.internal/hardy\"\n  bundle:\n    type: memory\n",
+        )
+        .unwrap();
+
+        unsafe {
+            std::env::set_var(
+                "HARDY_BPA_SERVER_STORAGE__METADATA__SSL_MODE",
+                "verify-full",
+            );
+            std::env::set_var(
+                "HARDY_BPA_SERVER_STORAGE__METADATA__SSL_ROOT_CERT",
+                "/etc/hardy/certs/postgres-ca.pem",
+            );
+        };
+        let config = Config::load(Some(path));
+        unsafe {
+            std::env::remove_var("HARDY_BPA_SERVER_STORAGE__METADATA__SSL_MODE");
+            std::env::remove_var("HARDY_BPA_SERVER_STORAGE__METADATA__SSL_ROOT_CERT");
+        };
+
+        let storage::MetadataStorageConfig::Postgres(postgres) = config.unwrap().storage.metadata
+        else {
+            panic!("expected the postgres metadata backend");
+        };
+        assert_eq!(postgres.ssl_mode, Some(SslMode::VerifyFull));
+        assert_eq!(
+            postgres.ssl_root_cert,
+            Some(PathBuf::from("/etc/hardy/certs/postgres-ca.pem"))
+        );
     }
 
     // Missing config file returns an error.
