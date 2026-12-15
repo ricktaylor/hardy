@@ -293,11 +293,12 @@ mod tests {
         }
     }
 
-    // RFC 9171 §4.2.6: a DTN time of zero is an unknown time. A later clock
-    // reading is clocked whatever pairs this process issued before.
+    // RFC 9171 §4.2.6: a DTN time of zero is an unknown time, so a reading at
+    // or before the epoch is clockless even after a clocked one.
     #[cfg(feature = "std")]
     #[test]
     fn a_clock_at_or_before_the_epoch_issues_a_clockless_timestamp() {
+        assert!(CreationTimestamp::issue_at(DTN_EPOCH + Duration::milliseconds(1)).is_clocked());
         for reading in [
             datetime!(1970-01-01 00:00:00 UTC),
             DTN_EPOCH,
@@ -309,7 +310,6 @@ mod tests {
                 "{reading}"
             );
         }
-        assert!(CreationTimestamp::issue_at(DTN_EPOCH + Duration::milliseconds(1)).is_clocked());
     }
 
     // Clockless pairs share one counter, so each takes a sequence number
