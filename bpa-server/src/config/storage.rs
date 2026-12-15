@@ -71,7 +71,8 @@ pub struct PostgresConfig {
     pub ssl_mode: Option<SslMode>,
 
     // PEM file of CAs trusted to verify the server, in addition to the
-    // bundled public CAs; absent defers to the URL's `sslrootcert`, then
+    // bundled public CAs, read at startup; requires `ssl-mode` `verify-ca`
+    // or `verify-full`. Absent defers to the URL's `sslrootcert`, then
     // `PGSSLROOTCERT`.
     pub ssl_root_cert: Option<PathBuf>,
 }

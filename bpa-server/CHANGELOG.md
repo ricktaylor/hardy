@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
-- The `postgres` metadata backend connects over TLS, and its `ssl-mode` (`disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`) and `ssl-root-cert` (a PEM file of CAs trusted in addition to the bundled public CAs) keys configure it, overriding the database URL and `PGSSLMODE`/`PGSSLROOTCERT`. `verify-full` is the production setting.
+- The `postgres` metadata backend connects over TLS, and its `ssl-mode` (`disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`) and `ssl-root-cert` (a PEM file of CAs trusted in addition to the bundled public CAs) keys configure it, overriding the database URL and `PGSSLMODE`/`PGSSLROOTCERT`. `verify-full` is the production setting. `ssl-root-cert` is read at startup and requires `verify-ca` or `verify-full`; startup fails naming the file otherwise, or if it cannot be read or holds no PEM certificate.
 
 ### Changed
 - `--upgrade-store` (`-u`) runs recovery too, as `--recover-store` does: an upgrade can remove records for recovery to rebuild from the bundle data, so an upgrade on its own would strand that data until the next recovery. Its help says the upgrade runs in place and cannot be undone, and `--recover-store`'s says it reconciles the metadata store with the bundle store, where it claimed to recover damaged records.

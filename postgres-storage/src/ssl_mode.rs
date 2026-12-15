@@ -13,7 +13,8 @@ use sqlx::postgres::PgSslMode;
 pub enum SslMode {
     /// Connects without TLS.
     Disable,
-    /// Connects without TLS, and with TLS only if the server refuses that.
+    /// Connects without TLS, as `Disable` does: `sqlx` does not implement
+    /// libpq's fallback to TLS.
     Allow,
     /// Connects with TLS, and without it only if the server does not offer
     /// TLS.

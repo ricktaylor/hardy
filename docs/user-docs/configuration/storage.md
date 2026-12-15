@@ -87,7 +87,7 @@ A duration string is a number and a unit, from nanoseconds to hours (`30s`, `10m
 | `max-lifetime` | Duration string (e.g. `30m`) | `30m` | Maximum lifetime of a pooled connection; must be greater than zero. |
 | `poll-page-size` | Positive integer | `64` | Rows fetched per page in keyset-paginated poll queries. |
 | `ssl-mode` | `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full` | the URL's `sslmode`, else `PGSSLMODE`, else `prefer` | TLS mode of the connection, with libpq's `sslmode` meanings; overrides the URL and `PGSSLMODE`. See [TLS](#postgresql-tls). |
-| `ssl-root-cert` | Path of a PEM file | the URL's `sslrootcert`, else `PGSSLROOTCERT` | CA certificates trusted to verify the server, in addition to the bundled public CAs; overrides the URL and `PGSSLROOTCERT`. See [TLS](#postgresql-tls). |
+| `ssl-root-cert` | Path of a PEM file | the URL's `sslrootcert`, else `PGSSLROOTCERT` | CA certificates trusted to verify the server, in addition to the bundled public CAs; overrides the URL and `PGSSLROOTCERT`. Requires `ssl-mode` `verify-ca` or `verify-full`, and is read at startup. See [TLS](#postgresql-tls). |
 
 Example:
 
@@ -158,7 +158,7 @@ Prefer a password file to `PGPASSWORD`: a process environment can be read by oth
 
 The connection to the database can use TLS. With no TLS setting anywhere the mode is `prefer`: the connection uses TLS when the server offers it and is plaintext otherwise, so a local server without TLS keeps working. A production deployment sets `verify-full`, which refuses to connect unless the connection is encrypted and the server's certificate chains to a trusted CA and names the host in the URL. `require` encrypts the connection but does not verify the server, so it does not protect against an attacker in the path.
 
-The server's certificate is verified against the public CAs built into Hardy and, when `ssl-root-cert` is set, the CAs in that PEM file. A deployment whose database uses a private CA mounts the CA certificate read-only into the container and names it in `ssl-root-cert`. The file is read each time a connection is opened, so a replaced CA applies to new connections without a restart.
+With `verify-ca` or `verify-full`, the server's certificate is verified against the public CAs built into Hardy and, when `ssl-root-cert` is set, the CAs in that PEM file. A deployment whose database uses a private CA mounts the CA certificate read-only into the container and names it in `ssl-root-cert`. Startup fails, naming the file, if `ssl-root-cert` is set with a mode that does not verify the server (it would be ignored), or if the file cannot be read or holds no PEM certificate. The file is read once, at startup: after the CA changes, restart Hardy. `allow` behaves as `disable`: the driver never falls back to TLS.
 
 ```yaml
 storage:
