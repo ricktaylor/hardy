@@ -223,6 +223,9 @@ fn routes<'a>(default_priority: u32) -> impl Parser<'a, &'a str, Vec<StaticRoute
         .then_ignore(end())
 }
 
+/// The most diagnostics a load reports before it counts the rest.
+const MAX_DIAGNOSTICS: usize = 20;
+
 /// The characters of the source line shown either side of the caret.
 const CONTEXT_CHARS: usize = 60;
 
@@ -355,19 +358,32 @@ pub async fn load_routes(
                 error,
             },
         })?;
+    parse_routes(&input, default_priority).map_err(|diagnostics| LoadError::Parse {
+        path: routes_file.to_path_buf(),
+        errors: diagnostics.join("\n"),
+    })
+}
+
+/// Parses the routes in `input`, giving a route that names no priority
+/// `default_priority`.
+///
+/// On failure, returns the rendered diagnostics, at most `MAX_DIAGNOSTICS` of
+/// them, and a count of any more.
+fn parse_routes(input: &str, default_priority: u32) -> Result<Vec<StaticRoute>, Vec<String>> {
     routes(default_priority)
-        .parse(&input)
+        .parse(input)
         .into_result()
         .map_err(|errors| {
-            let starts = line_starts(&input);
-            LoadError::Parse {
-                path: routes_file.to_path_buf(),
-                errors: errors
-                    .iter()
-                    .map(|e| format_error(&input, &starts, e))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
+            let starts = line_starts(input);
+            let mut diagnostics: Vec<String> = errors
+                .iter()
+                .take(MAX_DIAGNOSTICS)
+                .map(|e| format_error(input, &starts, e))
+                .collect();
+            if errors.len() > MAX_DIAGNOSTICS {
+                diagnostics.push(format!("... and {} more", errors.len() - MAX_DIAGNOSTICS));
             }
+            diagnostics
         })
 }
 
@@ -391,17 +407,8 @@ mod test {
             })
     }
 
-    // Every diagnostic for `input`, rendered.
     fn diagnostics(input: &str) -> Vec<String> {
-        let errors = routes(DEFAULT_PRIORITY)
-            .parse(input)
-            .into_result()
-            .unwrap_err();
-        let starts = line_starts(input);
-        errors
-            .iter()
-            .map(|e| format_error(input, &starts, e))
-            .collect()
+        parse_routes(input, DEFAULT_PRIORITY).unwrap_err()
     }
 
     fn parse_err(input: &str) {
@@ -706,6 +713,21 @@ mod test {
                 "line 1: invalid priority: number too large to fit in target type",
             ]
         );
+    }
+
+    #[test]
+    fn diagnostics_are_capped() {
+        let line = "ipn:1.*.* drop 255\n";
+        let at_limit = diagnostics(&line.repeat(20));
+        assert_eq!(at_limit.len(), 20);
+        assert_eq!(
+            at_limit[19].lines().next(),
+            Some("line 20: invalid reason code: Reserved Status Report Reason Code (255)")
+        );
+
+        let over_limit = diagnostics(&line.repeat(21));
+        assert_eq!(over_limit.len(), 21);
+        assert_eq!(over_limit[20], "... and 1 more");
     }
 
     #[test]

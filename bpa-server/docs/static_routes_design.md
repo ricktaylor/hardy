@@ -88,6 +88,7 @@ Errors in the routes file don't crash the server:
 - Missing file on a reload: log an error and keep the routes already installed. An editor or a deploy can leave the file absent for longer than the watcher's debounce, and an empty file says "no routes" on purpose.
 - Read or parse error at startup: log an error and install no routes.
 - Read or parse error on a reload: log an error and keep the routes already installed.
+- A parse error's log entry holds at most 20 diagnostics and a count of the rest, as tvr's does, so a large bad file cannot flood the log.
 - A file with no routes (empty, blank, or every line commented out): withdraws every route this protocol installed, with a warning naming the file.
 - A route's priority is resolved against the configured default as the file is parsed, so a route that names the default priority and one that leaves it out are the same route, and an edit from one to the other changes nothing.
 
