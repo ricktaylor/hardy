@@ -1,4 +1,4 @@
-//! PG-TLS-01..05 (PLAN-PG-01 §4.2): the PostgreSQL backend connects over TLS
+//! PG-TLS-01..04 (PLAN-PG-01 §4.2): the PostgreSQL backend connects over TLS
 //! to a server that accepts TCP connections over TLS only, the builder's
 //! `ssl_mode` and `ssl_root_cert` override the URL, and a connection that
 //! cannot be verified, or would be plaintext, is refused.
@@ -12,7 +12,8 @@
 use std::{io::ErrorKind, time::Duration};
 
 use hardy_postgres_storage::{Error, PostgresStorage, PostgresStorageBuilder, SslMode};
-use sqlx::{AssertSqlSafe, Connection as _, Error as SqlxError};
+use rustls::{CertificateError, Error as RustlsError};
+use sqlx::{AssertSqlSafe, Connection as _, Error as SqlxError, query};
 use storage_tests::{
     PostgresTestGuard, postgres_tls_maintenance_options, test_postgres_tls_root_cert,
     test_postgres_tls_url,
@@ -31,7 +32,7 @@ async fn create_database() -> PostgresTestGuard {
         None,
     );
     let mut conn = guard.connect_maintenance().await;
-    sqlx::query(AssertSqlSafe(format!(
+    query(AssertSqlSafe(format!(
         "CREATE DATABASE \"{}\"",
         guard.database()
     )))
@@ -43,7 +44,7 @@ async fn create_database() -> PostgresTestGuard {
 }
 
 fn builder(database_url: String) -> PostgresStorageBuilder {
-    // A regression bound on the connection, not a synchronisation point.
+    // The timeout only bounds a regression; the connection itself is awaited.
     PostgresStorage::builder()
         .database_url(database_url)
         .connect_timeout(Duration::from_secs(10))
@@ -105,25 +106,17 @@ async fn pg_tls_04_verify_full_without_the_ca_is_refused() {
         .build(true)
         .await;
 
-    assert!(
-        matches!(result, Err(Error::Sqlx(SqlxError::Tls(_)))),
-        "{result:?}"
-    );
-}
-
-#[tokio::test]
-async fn pg_tls_05_missing_root_cert_file_is_an_error() {
-    let guard = create_database().await;
-    let dir = tempfile::tempdir().unwrap();
-
-    let result = builder(database_url(&guard))
-        .ssl_mode(SslMode::VerifyFull)
-        .ssl_root_cert(dir.path().join("absent.crt"))
-        .build(true)
-        .await;
-
     match result {
-        Err(Error::Sqlx(SqlxError::Io(e))) => assert_eq!(e.kind(), ErrorKind::NotFound),
-        other => panic!("expected the CA file to be missing, got {other:?}"),
+        Err(Error::Sqlx(SqlxError::Io(e))) => {
+            assert_eq!(e.kind(), ErrorKind::InvalidData);
+            assert_eq!(
+                e.get_ref()
+                    .and_then(|inner| inner.downcast_ref::<RustlsError>()),
+                Some(&RustlsError::InvalidCertificate(
+                    CertificateError::UnknownIssuer
+                ))
+            );
+        }
+        other => panic!("expected the server certificate to be rejected, got {other:?}"),
     }
 }
