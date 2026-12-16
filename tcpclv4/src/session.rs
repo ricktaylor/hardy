@@ -1,4 +1,4 @@
-use core::time::Duration;
+use core::{future::pending, time::Duration};
 use std::{
     collections::VecDeque,
     io::{self, ErrorKind},
@@ -28,6 +28,7 @@ use crate::{
         SessionTermMessage, SessionTermReasonCode, TransferAckMessage, TransferRefuseMessage,
         TransferRefuseReasonCode, TransferSegmentMessage, TransferSegmentMessageFlags,
     },
+    tls::peer::PeerPath,
     writer::{SendError, WriterHandle},
 };
 
@@ -94,6 +95,14 @@ pub enum Error {
     /// The peer's bytes are not TCPCLv4, so teardown sends SESS_TERM (Unknown).
     #[error("codec error: {0}")]
     Codec(codec::Error),
+
+    /// A CRL set loaded after the handshake revokes the peer's certificate
+    /// path (RFC 9174 Section 4.4.4.1).
+    ///
+    /// Teardown sends SESS_TERM (Unknown) and takes no further transfer from
+    /// the peer.
+    #[error("the peer's certificate is revoked")]
+    Revoked,
 }
 
 impl Error {
@@ -111,6 +120,7 @@ impl Error {
             Error::PeerTimeout => "peer_timeout".to_string(),
             Error::ShuttingDown => "shutting_down".to_string(),
             Error::InvalidProtocol => "invalid_protocol".to_string(),
+            Error::Revoked => "revoked".to_string(),
         }
     }
 }
@@ -228,6 +238,15 @@ async fn run_ingest(
     }
 }
 
+/// Returns once a CRL set loaded after the handshake revokes `peer_path`;
+/// pending forever for a peer that presented no certificate.
+async fn revoked(peer_path: Option<&mut PeerPath>) {
+    match peer_path {
+        Some(peer_path) => peer_path.revoked().await,
+        None => pending().await,
+    }
+}
+
 /// A free function so a caller can select over it while borrowing other
 /// [`Session`] fields.
 async fn next_msg<R>(reader: &mut R, keepalive_interval: Option<Duration>) -> Result<Message, Error>
@@ -282,6 +301,8 @@ where
     cla_cancel_token: CancellationToken,
     dispatch_permits: Arc<Semaphore>,
     cancel_token: CancellationToken,
+    // The certificate path the peer presented, if it presented one.
+    peer_path: Option<PeerPath>,
 }
 
 impl<R> Session<R>
@@ -299,6 +320,7 @@ where
         segment_mtu: usize,
         transfer_mru: usize,
         from_sink: mpsc::Receiver<(Bytes, oneshot::Sender<TransferOutcome>)>,
+        peer_path: Option<PeerPath>,
         cancel_token: CancellationToken,
     ) -> (Self, mpsc::Receiver<Ingest>) {
         let (ingest_tx, ingest_rx) = mpsc::channel(INGEST_QUEUE_DEPTH);
@@ -324,6 +346,7 @@ where
                 cla_cancel_token,
                 dispatch_permits: Arc::new(Semaphore::new(INGEST_MAX_PENDING_DISPATCH)),
                 cancel_token,
+                peer_path,
             },
             ingest_rx,
         )
@@ -691,6 +714,21 @@ where
         }
     }
 
+    // Sends SESS_TERM without the exchange `shutdown` waits for, which would
+    // take the transfers a revoked peer has in progress.
+    async fn end_revoked(&mut self) {
+        self.from_sink.close();
+        if self.cla_cancel_token.is_cancelled() {
+            return;
+        }
+        let msg = SessionTermMessage {
+            reason_code: SessionTermReasonCode::Unknown,
+            ..Default::default()
+        };
+        // A writer that has closed has nothing left to tell the peer.
+        let _ = self.writer.send(Message::SessionTerm(msg)).await;
+    }
+
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
     async fn shutdown(&mut self, reason_code: SessionTermReasonCode) {
         self.from_sink.close();
@@ -831,6 +869,7 @@ where
                     None => Err(Error::LocalShutdown(SessionTermReasonCode::Unknown)),
                 },
                 r = next_msg(&mut self.reader, self.keepalive_interval) => r,
+                _ = revoked(self.peer_path.as_mut()) => Err(Error::Revoked),
             };
 
             if let Err(e) = match msg {
@@ -884,6 +923,14 @@ where
             e @ (Error::PeerTimeout | Error::ShuttingDown | Error::InvalidProtocol) => {
                 debug!("Session failed: {e:?}, shutting down session");
                 self.shutdown(SessionTermReasonCode::Unknown).await;
+            }
+            Error::Revoked => {
+                warn!(
+                    peer.addr = self.peer_addr.as_ref().map(display),
+                    peer.node = self.peer_node.as_ref().map(display),
+                    "Session ended: the peer's certificate is revoked"
+                );
+                self.end_revoked().await;
             }
         }
 
@@ -1030,6 +1077,7 @@ pub mod tests {
             segment_mtu,
             transfer_mru,
             from_sink,
+            None,
             CancellationToken::new(),
         )
     }
