@@ -57,7 +57,7 @@ Hardy uses structured logging. Log output goes to two destinations:
 1. **Console** — human-readable text on stdout by default, or newline-delimited JSON on stderr with `log-format: json`.
 2. **OTLP** — structured log records exported to the collector.
 
-With `log-format: json`, each event is one JSON object with `timestamp`, `level`, `target`, `message` and the event's fields as top-level keys, and the current span as a `span` object. A multi-line message stays one record, and no ANSI codes are written, so a log collector can index the records by level, target and field without parsing text. Set it in the configuration file or through the binary's environment variable, for example `HARDY_BPA_SERVER_LOG_FORMAT=json`; see [BPA Server Configuration](../configuration/bpa-server.md#top-level-options).
+With `log-format: json`, each event is one JSON object with `timestamp`, `level`, `target`, `message` and the event's fields as top-level keys, and the current span as a `span` object. A multi-line message stays one record, and no ANSI codes are written, so a log collector can index the records by level, target and field without parsing text. An error that stops the binary is logged as a JSON record too. Two cases still write plain text to stderr: a configuration file that cannot be loaded, since logging is not yet set up, and a panic. Set it in the configuration file or through the binary's environment variable, for example `HARDY_BPA_SERVER_LOG_FORMAT=json`; see [BPA Server Configuration](../configuration/bpa-server.md#top-level-options).
 
 Logs include structured fields such as bundle IDs, peer addresses, and
 operation durations. In Grafana, use the Loki data source to query and

@@ -1,10 +1,10 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, process::ExitCode};
 
 use clap::Parser;
 use hardy_async::TaskPool;
 #[cfg(feature = "otel")]
 use hardy_otel::LogFormat;
-use tracing::info;
+use tracing::{error, info};
 
 use self::{
     config::{Config, config_file},
@@ -57,7 +57,7 @@ fn configure_tracing(log_level: tracing::Level) {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> anyhow::Result<ExitCode> {
     let args = Args::parse();
 
     let config_file = config_file(args.config_file);
@@ -78,6 +78,16 @@ async fn main() -> anyhow::Result<()> {
     // An upgrade can remove records for recovery to rebuild from the bundle
     // data, so it always runs recovery.
     let recover_storage = args.recover_storage || args.upgrade_storage;
-    let server = BpaServer::new(config, tasks, args.upgrade_storage, recover_storage).await?;
-    server.run().await
+    let outcome = async {
+        let server = BpaServer::new(config, tasks, args.upgrade_storage, recover_storage).await?;
+        server.run().await
+    }
+    .await;
+    // The error goes through tracing so that a `json` log stays one record
+    // per line; an error returned from `main` prints as plain text.
+    if let Err(e) = outcome {
+        error!("{e:#}");
+        return Ok(ExitCode::FAILURE);
+    }
+    Ok(ExitCode::SUCCESS)
 }

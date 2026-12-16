@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, process::ExitCode};
 
 use clap::Parser;
 use hardy_async::{TaskPool, signal::listen_for_cancel};
@@ -44,7 +44,7 @@ struct Args {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> anyhow::Result<ExitCode> {
     let args = Args::parse();
     let config_file = config_file(args.config);
     let config = Config::load(Some(config_file.clone()))?;
@@ -62,6 +62,12 @@ async fn main() -> anyhow::Result<()> {
     let tasks = TaskPool::new();
     listen_for_cancel(&tasks);
 
-    let server = Tcpclv4Server::new(config, tasks).inspect_err(|e| error!("{e}"))?;
-    server.run().await.inspect_err(|e| error!("{e}"))
+    let outcome = async { Tcpclv4Server::new(config, tasks)?.run().await }.await;
+    // The error goes through tracing so that a `json` log stays one record
+    // per line; an error returned from `main` prints as plain text.
+    if let Err(e) = outcome {
+        error!("{e:#}");
+        return Ok(ExitCode::FAILURE);
+    }
+    Ok(ExitCode::SUCCESS)
 }
