@@ -1070,9 +1070,10 @@ fn pics_36_1_payload_decrypt_wrong_key_must_discard() {
 
 #[test]
 fn pics_37_1_non_payload_decrypt_wrong_key_removes_target() {
-    // Original + BCB on bundle-age only
+    // Original + BCB on bundle-age only. The bundle has a creation time, so
+    // its Bundle Age block (2) may go (RFC 9171 §4.4.2).
     let incoming = hex_literal::hex!(
-        "9F88070000820282010282028202018202820201820018281A000F4240850C03010058"
+        "9F88070000820282010282028202018202820201821A000F424018281A000F4240850C03010058"
         "1B8102020182028203018182014C5477656C76653132313231328180850702000051C2"
         "25655BB0AF8CC854641DA15AB6BE9FA285010100005823526561647920746F2067656E"
         "657261746520612033322D62797465207061796C6F6164FF"
@@ -1223,23 +1224,25 @@ fn pics_48_1_missing_required_bib_on_payload_must_fail() {
 
 #[test]
 fn pics_49_1_missing_required_bib_on_extension_removes_target() {
+    // The bundle has no creation time, so its Bundle Age block (2) must stay
+    // (RFC 9171 §4.4.2); the unprotected target is its Hop Count block (3).
     let incoming = hex_literal::hex!(
         "9F88070000820282010282028202018202820201820018281A000F4240850702000041"
-        "0085010100005823526561647920746F2067656E657261746520612033322D62797465"
-        "207061796C6F6164FF"
+        "00850A0300004482181E0085010100005823526561647920746F2067656E6572617465"
+        "20612033322D62797465207061796C6F6164FF"
     );
 
     let parsed =
         parse::parse(Bytes::copy_from_slice(&incoming)).expect("Should parse successfully");
 
     assert_eq!(
-        check_required_bib(&parsed.bundle, 2),
-        PolicyAction::RemoveBlock(2),
-        "Policy should remove bundle-age: no BIB on non-payload target"
+        check_required_bib(&parsed.bundle, 3),
+        PolicyAction::RemoveBlock(3),
+        "Policy should remove the hop count: no BIB on non-payload target"
     );
 
     let result = Editor::new(&parsed.bundle, &incoming)
-        .remove_block(2)
+        .remove_block(3)
         .map_err(|(_, e)| e)
         .unwrap()
         .rebuild()
@@ -1248,8 +1251,8 @@ fn pics_49_1_missing_required_bib_on_extension_removes_target() {
 
     let reparsed = parse::parse(Bytes::copy_from_slice(&result)).expect("Should re-parse");
     assert!(
-        !reparsed.bundle.blocks.contains_key(&2),
-        "Bundle-age block should have been removed"
+        !reparsed.bundle.blocks.contains_key(&3),
+        "Hop count block should have been removed"
     );
 }
 

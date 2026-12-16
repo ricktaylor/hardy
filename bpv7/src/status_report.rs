@@ -235,7 +235,7 @@ fn parse_status_assertion(
                 .try_parse::<dtn_time::DtnTime>()
                 .map_field_err::<Error>("timestamp")?
             {
-                if timestamp.millisecs() == 0 {
+                if timestamp.is_unknown() {
                     Ok::<_, Error>(Some(StatusAssertion(None)))
                 } else {
                     Ok(Some(StatusAssertion(Some(timestamp.into()))))

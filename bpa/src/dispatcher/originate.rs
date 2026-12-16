@@ -95,12 +95,13 @@ impl Dispatcher {
     /// over- or under-delivering producer is rejected
     /// ([`PayloadTooLarge`](Error::PayloadTooLarge) /
     /// [`PayloadUnderrun`](Error::PayloadUnderrun)) with nothing
-    /// persisted. The bundle id is unique by construction —
-    /// `CreationTimestamp::now` issues process-monotonic `(time, sequence)`
-    /// pairs — so
+    /// persisted. `CreationTimestamp::now` never issues a
+    /// `(time, sequence)` pair twice in one process, so
     /// [`DuplicateBundle`](Error::DuplicateBundle) can only mean
-    /// a collision with a pre-restart bundle (a wall clock that stepped
-    /// backwards across a restart); the caller may resend.
+    /// a collision with a pre-restart bundle: a wall clock that stepped
+    /// backwards across a restart, or a clock that reads before the DTN
+    /// epoch, whose clockless sequence numbers start again at each restart.
+    /// The caller may resend.
     #[cfg_attr(feature = "instrument", instrument(skip(self, stream)))]
     pub async fn originate_streamed(
         &self,

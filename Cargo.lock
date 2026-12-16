@@ -2016,6 +2016,7 @@ dependencies = [
  "hardy-cbor",
  "hex-literal",
  "jiff",
+ "rand 0.10.5",
  "serde",
  "serde_json",
  "thiserror",

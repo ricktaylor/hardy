@@ -37,6 +37,13 @@ pub enum Error {
     #[error("Bundle has no payload block")]
     MissingPayload,
 
+    /// Indicates that removing blocks would leave a bundle whose creation
+    /// time is zero, its source having no accurate clock, without the Bundle
+    /// Age block RFC 9171 §4.4.2 requires of it; returned by
+    /// [`apply_rewrites`](crate::rewrite::apply_rewrites).
+    #[error("Bundle has no creation time and no Bundle Age block")]
+    MissingBundleAge,
+
     /// Indicates that a bundle has more than one block with the same block number.
     #[error("Bundle has more than one block with block number {0}")]
     DuplicateBlockNumber(u64),

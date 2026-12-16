@@ -298,8 +298,9 @@ pub trait ApplicationSink: Send + Sync {
     /// away before its final segment cancels the send
     /// ([`StreamCancelled`](Error::StreamCancelled)), and a
     /// creation-timestamp collision surfaces as
-    /// [`DuplicateBundle`](Error::DuplicateBundle) (vanishingly rare; the
-    /// caller may resend).
+    /// [`DuplicateBundle`](Error::DuplicateBundle) (a collision with a
+    /// bundle issued before a restart, by a wall clock that stepped
+    /// backwards or by a node without a clock; the caller may resend).
     ///
     /// The provided implementation buffers the stream
     /// ([`buffer_stream`](crate::stream::buffer_stream)) and delegates to
