@@ -74,6 +74,11 @@ pub enum Error {
     #[error("client-auth requires ca-certs trust anchors: insecure-skip-verify provides none")]
     ClientAuthWithoutAnchors,
 
+    /// Node ID authentication was enabled under the insecure trust policy,
+    /// which verifies no certificate a NODE-ID could be read from.
+    #[error("node-id-auth requires ca-certs trust anchors: insecure-skip-verify provides none")]
+    NodeIdAuthWithoutAnchors,
+
     /// Enumerating the CA certificate directory or one of its entries failed.
     #[error("failed to read CA certificate directory '{}': {source}", .path.display())]
     ReadCaCerts {
