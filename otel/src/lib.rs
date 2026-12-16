@@ -14,6 +14,7 @@ use opentelemetry_sdk::{
     Resource, logs::SdkLoggerProvider, metrics::SdkMeterProvider, trace::SdkTracerProvider,
 };
 use opentelemetry_semantic_conventions::{SCHEMA_URL, resource::SERVICE_VERSION};
+use serde::{Deserialize, Serialize};
 use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
 use self::log_format::fmt_layer;
@@ -21,7 +22,17 @@ use self::log_format::fmt_layer;
 mod log_format;
 mod metrics_otel;
 
-pub use self::log_format::LogFormat;
+/// The layout of the events written to the console.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    /// Human-readable text with ANSI colours.
+    #[default]
+    Pretty,
+    /// One JSON object per line, without ANSI colours, holding `timestamp`,
+    /// `level`, `target`, `message`, the event's fields, and the current span.
+    Json,
+}
 
 fn endpoint_configured() -> bool {
     std::env::var_os("OTEL_EXPORTER_OTLP_ENDPOINT").is_some()

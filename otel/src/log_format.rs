@@ -1,4 +1,3 @@
-use serde::{Deserialize, Serialize};
 use tracing::Subscriber;
 use tracing_subscriber::{
     Layer,
@@ -6,19 +5,9 @@ use tracing_subscriber::{
     registry::LookupSpan,
 };
 
-/// The layout of the events written to the console.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LogFormat {
-    /// Human-readable text with ANSI colours.
-    #[default]
-    Pretty,
-    /// One JSON object per line, without ANSI colours, holding `timestamp`,
-    /// `level`, `target`, `message`, the event's fields, and the current span.
-    Json,
-}
+use crate::LogFormat;
 
-pub fn fmt_layer<S, W>(format: LogFormat, writer: W) -> Box<dyn Layer<S> + Send + Sync>
+pub(crate) fn fmt_layer<S, W>(format: LogFormat, writer: W) -> Box<dyn Layer<S> + Send + Sync>
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
     W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
