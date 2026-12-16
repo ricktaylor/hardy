@@ -63,13 +63,13 @@ The `hardy-otel` crate has no formal LLRs — it is internal infrastructure. The
 | `macro_use_without_describe` | `metrics_otel.rs` | 1 | All 3 types used without prior `describe_*!()` |
 | `otel_unit_mapping` | `metrics_otel.rs` | 17 | All `metrics::Unit` variants → UCUM codes |
 | `macro_multiple_label_values_are_distinct` | `metrics_otel.rs` | 2 | Distinct label values → separate instruments |
-| `json_record_has_top_level_fields` | `log_format.rs` | 11 | JSON layer: one line, no ANSI codes, top-level keys, current span, no span list |
-| `multi_line_message_is_one_record` | `log_format.rs` | 3 | JSON layer: newline and quote in message and field stay one record |
-| `pretty_record_is_text` | `log_format.rs` | 3 | Pretty layer: one text line, not JSON |
+| `json_record_has_top_level_fields` | `log_format.rs` | 3 | JSON layer: one line; the whole record but the timestamp, with top-level keys, the current span and no span list |
+| `multi_line_message_is_one_record` | `log_format.rs` | 2 | JSON layer: newline and quote in message and field stay one record, the whole record but the timestamp |
+| `pretty_record_is_text` | `log_format.rs` | 2 | Pretty layer: one line, exact after the timestamp |
 | `log_format_reads_lowercase_names` | `tests/log_format_test.rs` | 3 | `LogFormat` serde names |
 | `log_format_defaults_to_pretty` | `tests/log_format_test.rs` | 1 | `LogFormat` default |
 
-**Total: 33 unit tests, ~101 assertions.**
+**Total: 33 unit tests, ~91 assertions.**
 
 ### Integration Tests (`tests/test_otel_export.sh`)
 

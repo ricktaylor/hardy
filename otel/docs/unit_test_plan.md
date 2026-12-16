@@ -116,9 +116,9 @@ All tests are located in `otel/src/metrics_otel.rs`.
 
 | Test Scenario | Test Function | Event | Verification |
 | ----- | ----- | ----- | ----- |
-| **JSON fields at top level** | `json_record_has_top_level_fields` | `info!(bundle_id, peer, "forwarded")` inside span `dispatch` | One line, no ANSI codes; `timestamp`, `level` `INFO`, `target`, `message`, `bundle_id`, `peer` `7` at top level; `span.name` `dispatch`; no `spans` |
-| **Multi-line message** | `multi_line_message_is_one_record` | Message and field holding `\n` and `"` | One line; `message` and `error` round-trip exactly |
-| **Pretty is text** | `pretty_record_is_text` | `info!(bundle_id, "forwarded")` | One line containing `forwarded` that does not parse as JSON |
+| **JSON fields at top level** | `json_record_has_top_level_fields` | `info!(bundle_id, peer, "forwarded")` inside span `dispatch` | One line; a string `timestamp`, and otherwise exactly `level` `INFO`, `target`, `message`, `bundle_id`, `peer` `7` at top level and `span` `{name: dispatch, cla: tcp}`, with no `spans` |
+| **Multi-line message** | `multi_line_message_is_one_record` | Message and field holding `\n` and `"` | One line; exactly `level`, `target`, and `message` and `error` round-tripped |
+| **Pretty is text** | `pretty_record_is_text` | `info!(bundle_id, "forwarded")` | One line that, after the timestamp, is exactly the coloured level, target, message and field |
 | **Configuration names** | `log_format_reads_lowercase_names` | — | `"pretty"` → `Pretty`, `"json"` → `Json`, `Json` → `"json"` |
 | **Default** | `log_format_defaults_to_pretty` | — | `LogFormat::default()` is `Pretty` |
 

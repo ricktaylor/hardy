@@ -32,7 +32,7 @@ mod tests {
         sync::{Arc, Mutex},
     };
 
-    use serde_json::{Value, from_str};
+    use serde_json::{Value, from_str, json};
     use tracing::{info, info_span, subscriber::with_default};
     use tracing_subscriber::{fmt::MakeWriter, layer::SubscriberExt as _, registry};
 
@@ -75,17 +75,21 @@ mod tests {
 
         let lines: Vec<&str> = output.lines().collect();
         assert_eq!(lines.len(), 1, "{output}");
-        assert!(!output.contains('\x1b'), "{output}");
-        let record: Value = from_str(lines[0]).unwrap();
-        assert!(record["timestamp"].is_string(), "{record}");
-        assert_eq!(record["level"], "INFO");
-        assert_eq!(record["target"], module_path!());
-        assert_eq!(record["message"], "forwarded");
-        assert_eq!(record["bundle_id"], "ipn:1.2");
-        assert_eq!(record["peer"], 7);
-        assert_eq!(record["span"]["name"], "dispatch");
-        assert_eq!(record["span"]["cla"], "tcp");
-        assert!(record.get("spans").is_none(), "{record}");
+        let mut record: Value = from_str(lines[0]).unwrap();
+        let timestamp = record.as_object_mut().unwrap().remove("timestamp").unwrap();
+        // The timestamp is the wall clock at the event, so only its type is fixed.
+        assert!(timestamp.is_string(), "{output}");
+        assert_eq!(
+            record,
+            json!({
+                "level": "INFO",
+                "target": module_path!(),
+                "message": "forwarded",
+                "bundle_id": "ipn:1.2",
+                "peer": 7,
+                "span": { "name": "dispatch", "cla": "tcp" },
+            })
+        );
     }
 
     #[test]
@@ -96,9 +100,17 @@ mod tests {
 
         let lines: Vec<&str> = output.lines().collect();
         assert_eq!(lines.len(), 1, "{output}");
-        let record: Value = from_str(lines[0]).unwrap();
-        assert_eq!(record["message"], "line one\nline two");
-        assert_eq!(record["error"], "first\n\"second\"");
+        let mut record: Value = from_str(lines[0]).unwrap();
+        record.as_object_mut().unwrap().remove("timestamp");
+        assert_eq!(
+            record,
+            json!({
+                "level": "INFO",
+                "target": module_path!(),
+                "message": "line one\nline two",
+                "error": "first\n\"second\"",
+            })
+        );
     }
 
     #[test]
@@ -109,7 +121,16 @@ mod tests {
 
         let lines: Vec<&str> = output.lines().collect();
         assert_eq!(lines.len(), 1, "{output}");
-        assert!(lines[0].contains("forwarded"), "{output}");
-        assert!(from_str::<Value>(lines[0]).is_err(), "{output}");
+        // The line opens with the wall-clock timestamp, which is not fixed.
+        let (_timestamp, event) = lines[0].split_once(' ').unwrap();
+        assert_eq!(
+            event,
+            format!(
+                "\x1b[32m INFO\x1b[0m \x1b[2m{}\x1b[0m\x1b[2m:\x1b[0m forwarded \
+                 \x1b[3mbundle_id\x1b[0m\x1b[2m=\x1b[0m\"ipn:1.2\"",
+                module_path!()
+            ),
+            "{output}"
+        );
     }
 }
