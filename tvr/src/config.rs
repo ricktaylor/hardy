@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{env::var, path::PathBuf};
 
 use hardy_async::watcher::WatchMode;
 #[cfg(feature = "otel")]
@@ -77,11 +77,7 @@ fn default_config_path() -> PathBuf {
 // platform default.
 pub fn config_file(config_file: Option<PathBuf>) -> PathBuf {
     config_file
-        .or_else(|| {
-            std::env::var("HARDY_TVR_CONFIG_FILE")
-                .ok()
-                .map(PathBuf::from)
-        })
+        .or_else(|| var("HARDY_TVR_CONFIG_FILE").ok().map(PathBuf::from))
         .unwrap_or_else(default_config_path)
 }
 
@@ -180,14 +176,20 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::{
+        env::{remove_var, set_var},
+        fs::write,
+    };
+
     use serial_test::serial;
+
+    use super::*;
 
     // Helper: write a config file and load it.
     fn write_and_load(name: &str, content: &str) -> Config {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(name);
-        std::fs::write(&path, content).unwrap();
+        write(&path, content).unwrap();
         Config::load(Some(path)).unwrap()
     }
 
@@ -201,7 +203,7 @@ mod tests {
     impl EnvGuard {
         fn set<V: AsRef<std::ffi::OsStr>>(vars: &[(&'static str, V)]) -> Self {
             for (name, value) in vars {
-                unsafe { std::env::set_var(name, value) };
+                unsafe { set_var(name, value) };
             }
             Self(vars.iter().map(|(name, _)| *name).collect())
         }
@@ -210,7 +212,7 @@ mod tests {
     impl Drop for EnvGuard {
         fn drop(&mut self) {
             for name in &self.0 {
-                unsafe { std::env::remove_var(name) };
+                unsafe { remove_var(name) };
             }
         }
     }
@@ -301,7 +303,7 @@ priority = 50
     fn env_overrides_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.yaml");
-        std::fs::write(&path, "log-level: info\nagent-name: file-tvr\n").unwrap();
+        write(&path, "log-level: info\nagent-name: file-tvr\n").unwrap();
 
         let _env = EnvGuard::set(&[
             ("HARDY_TVR_LOG_LEVEL", "debug"),
@@ -362,7 +364,7 @@ priority = 50
         for value in ["yaml", "JSON"] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("bad.yaml");
-            std::fs::write(&path, format!("log-format: {value}\n")).unwrap();
+            write(&path, format!("log-format: {value}\n")).unwrap();
             let Err(err) = Config::load(Some(path)) else {
                 panic!("log-format: {value} should be refused");
             };
@@ -381,7 +383,7 @@ priority = 50
     fn invalid_log_level_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.yaml");
-        std::fs::write(&path, "log-level: banana\n").unwrap();
+        write(&path, "log-level: banana\n").unwrap();
         let result = Config::load(Some(path));
         assert!(result.is_err());
     }
@@ -392,7 +394,7 @@ priority = 50
     fn malformed_yaml_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.yaml");
-        std::fs::write(&path, "agent-name: [broken\n").unwrap();
+        write(&path, "agent-name: [broken\n").unwrap();
         let result = Config::load(Some(path));
         assert!(result.is_err());
     }
@@ -403,7 +405,7 @@ priority = 50
     fn malformed_toml_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.toml");
-        std::fs::write(&path, "log-level = \n").unwrap();
+        write(&path, "log-level = \n").unwrap();
         let result = Config::load(Some(path));
         assert!(result.is_err());
     }

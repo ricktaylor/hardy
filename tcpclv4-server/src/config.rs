@@ -1,4 +1,7 @@
-use std::{env, path::PathBuf};
+use std::{
+    env::{var, vars_os},
+    path::PathBuf,
+};
 
 #[cfg(feature = "otel")]
 use hardy_otel::LogFormat;
@@ -36,7 +39,7 @@ fn default_config_dir() -> PathBuf {
     return directories::BaseDirs::new()
         .map(|dirs| dirs.data_local_dir().join("hardy"))
         .unwrap_or_else(|| {
-            env::current_exe()
+            std::env::current_exe()
                 .ok()
                 .and_then(|p| p.parent().map(|p| p.to_path_buf()))
                 .unwrap_or_else(|| PathBuf::from("."))
@@ -53,7 +56,7 @@ const CONFIG_FILE_VAR: &str = "HARDY_TCPCLV4_CONFIG_FILE";
 /// the platform default.
 pub fn config_file(config_file: Option<PathBuf>) -> PathBuf {
     config_file
-        .or_else(|| env::var(CONFIG_FILE_VAR).ok().map(PathBuf::from))
+        .or_else(|| var(CONFIG_FILE_VAR).ok().map(PathBuf::from))
         .unwrap_or_else(default_config_path)
 }
 
@@ -116,7 +119,7 @@ impl Config {
         let source_file = config::File::with_name(&config_file.to_string_lossy());
         // `CONFIG_FILE_VAR` is excluded so the strict schema does not refuse
         // it; `vars_os` skips non-Unicode variables instead of panicking.
-        let overrides: config::Map<String, String> = env::vars_os()
+        let overrides: config::Map<String, String> = vars_os()
             .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
             .filter(|(key, _)| key != CONFIG_FILE_VAR)
             .collect();
@@ -143,7 +146,7 @@ mod tests {
     use std::{
         env::{remove_var, set_var},
         ffi::OsStr,
-        fs,
+        fs::{File, write},
         io::Write,
         net::SocketAddr,
     };
@@ -161,7 +164,7 @@ mod tests {
     fn write_and_load(name: &str, content: &str) -> Config {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(name);
-        fs::write(&path, content).unwrap();
+        write(&path, content).unwrap();
         Config::load(Some(path)).unwrap()
     }
 
@@ -278,7 +281,7 @@ cla:
     fn env_overrides_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.toml");
-        let mut f = fs::File::create(&path).unwrap();
+        let mut f = File::create(&path).unwrap();
         writeln!(
             f,
             r#"
@@ -315,7 +318,7 @@ log-level = "warn"
     fn env_overrides_nested_fields() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.toml");
-        fs::write(&path, "").unwrap();
+        write(&path, "").unwrap();
 
         let _env = EnvGuard::set(&[("HARDY_TCPCLV4_CLA__SEGMENT_MRU", "32768")]);
         let config = Config::load(Some(path)).unwrap();
@@ -331,7 +334,7 @@ log-level = "warn"
     fn config_file_env_var_is_not_a_schema_key() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("via-env.toml");
-        fs::write(&path, "log-level = \"warn\"\n").unwrap();
+        write(&path, "log-level = \"warn\"\n").unwrap();
 
         let _env = EnvGuard::set(&[("HARDY_TCPCLV4_CONFIG_FILE", &path)]);
         let result = Config::load(None);
@@ -381,7 +384,7 @@ log-level = "warn"
         for value in ["yaml", "JSON"] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("bad.toml");
-            fs::write(&path, format!("log-format = \"{value}\"\n")).unwrap();
+            write(&path, format!("log-format = \"{value}\"\n")).unwrap();
             let Err(err) = Config::load(Some(path)) else {
                 panic!("log-format = {value} should be refused");
             };
@@ -400,7 +403,7 @@ log-level = "warn"
     fn log_format_refused_without_otel() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("format.toml");
-        fs::write(&path, "log-format = \"json\"\n").unwrap();
+        write(&path, "log-format = \"json\"\n").unwrap();
         let Err(err) = Config::load(Some(path)) else {
             panic!("log-format should be refused without the otel feature");
         };
@@ -415,7 +418,7 @@ log-level = "warn"
     fn invalid_log_level_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.toml");
-        fs::write(&path, "log-level = \"banana\"").unwrap();
+        write(&path, "log-level = \"banana\"").unwrap();
         let result = Config::load(Some(path));
         assert!(result.is_err());
     }
@@ -425,7 +428,7 @@ log-level = "warn"
     fn negative_segment_mru_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.toml");
-        fs::write(&path, "[cla]\nsegment-mru = -1").unwrap();
+        write(&path, "[cla]\nsegment-mru = -1").unwrap();
         let result = Config::load(Some(path));
         assert!(result.is_err());
     }
@@ -461,7 +464,7 @@ log-level = "warn"
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join(name);
-            fs::write(&path, format!("[cla]\n{content}")).unwrap();
+            write(&path, format!("[cla]\n{content}")).unwrap();
             let Err(err) = Config::load(Some(path)) else {
                 panic!("{name}: expected a parse error");
             };
@@ -475,7 +478,7 @@ log-level = "warn"
     fn invalid_listener_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.toml");
-        fs::write(&path, "[cla]\nlisteners = [\"not-an-address\"]").unwrap();
+        write(&path, "[cla]\nlisteners = [\"not-an-address\"]").unwrap();
         let result = Config::load(Some(path));
         assert!(result.is_err());
     }
@@ -537,7 +540,7 @@ cla:
     fn lone_identity_half_rejected_at_parse() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lone-cert-half.toml");
-        fs::write(
+        write(
             &path,
             "[cla.tls]\ninsecure-skip-verify = true\n\n[cla.tls.identity]\ncert-file = \"c.pem\"\n",
         )
@@ -553,7 +556,7 @@ cla:
     fn malformed_toml_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.toml");
-        fs::write(&path, "bpa-address = \n").unwrap();
+        write(&path, "bpa-address = \n").unwrap();
         let result = Config::load(Some(path));
         assert!(result.is_err());
     }
@@ -563,7 +566,7 @@ cla:
     fn malformed_yaml_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.yaml");
-        fs::write(&path, "bpa-address: [broken\n").unwrap();
+        write(&path, "bpa-address: [broken\n").unwrap();
         let result = Config::load(Some(path));
         assert!(result.is_err());
     }
@@ -573,7 +576,7 @@ cla:
     fn unknown_fields_are_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("extra.toml");
-        fs::write(&path, "log-level = \"warn\"\nthis-does-not-exist = 42\n").unwrap();
+        write(&path, "log-level = \"warn\"\nthis-does-not-exist = 42\n").unwrap();
         let Err(err) = Config::load(Some(path)) else {
             panic!("expected a parse error");
         };
@@ -586,7 +589,7 @@ cla:
         // The removed single-listener key names its replacement, the hint a
         // migrating operator needs.
         let path = dir.path().join("address.toml");
-        fs::write(&path, "[cla]\naddress = \"127.0.0.1:4556\"\n").unwrap();
+        write(&path, "[cla]\naddress = \"127.0.0.1:4556\"\n").unwrap();
         let Err(err) = Config::load(Some(path)) else {
             panic!("expected a parse error");
         };
@@ -599,7 +602,7 @@ cla:
         // `tls.insecure` is refused with the deliberately loud key named, not
         // ignored.
         let path = dir.path().join("bare-insecure.toml");
-        fs::write(&path, "[cla.tls]\ninsecure = true\n").unwrap();
+        write(&path, "[cla.tls]\ninsecure = true\n").unwrap();
         let Err(err) = Config::load(Some(path)) else {
             panic!("expected a parse error");
         };
@@ -612,7 +615,7 @@ cla:
     fn a_flat_tcpclv4_key_points_at_cla() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("flat.toml");
-        fs::write(&path, "segment-mru = 8192\n").unwrap();
+        write(&path, "segment-mru = 8192\n").unwrap();
         let Err(err) = Config::load(Some(path)) else {
             panic!("a top-level TCPCLv4 key must be refused");
         };
@@ -620,7 +623,7 @@ cla:
         assert!(err.contains("segment-mru") && err.contains("cla"), "{err}");
 
         let path = dir.path().join("flat-env.toml");
-        fs::write(&path, "").unwrap();
+        write(&path, "").unwrap();
         let result = {
             let _env = EnvGuard::set(&[("HARDY_TCPCLV4_SEGMENT_MRU", "8192")]);
             Config::load(Some(path))
@@ -644,7 +647,7 @@ cla:
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("coerce-env.toml");
-        fs::write(&path, "[cla.tls]\ninsecure-skip-verify = true\n").unwrap();
+        write(&path, "[cla.tls]\ninsecure-skip-verify = true\n").unwrap();
         let _env = EnvGuard::set(&[("HARDY_TCPCLV4_CLA__TLS__REQUIRED", "1")]);
         let result = Config::load(Some(path));
 
@@ -685,7 +688,7 @@ cla:
     fn keepalive_null_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("null-keepalive.yaml");
-        fs::write(&path, "cla:\n  keepalive-interval: null\n").unwrap();
+        write(&path, "cla:\n  keepalive-interval: null\n").unwrap();
         let Err(err) = Config::load(Some(path)) else {
             panic!("expected a parse error");
         };
