@@ -3207,6 +3207,33 @@ fn insert_after_primary(data: &[u8], block: &[u8]) -> Bytes {
     Bytes::from([&data[..primary_end], block, &data[primary_end..]].concat())
 }
 
+// A BCB whose operation set ends short of its block's data is malformed: the
+// header pass fails on the segment that carries it, rather than waiting for
+// more, and the drop is reported from the primary block, which a CRC protects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bcb_whose_operation_set_ends_short_is_reported() {
+    let (_, data) = Builder::new("ipn:0.2.1".parse().unwrap(), "ipn:0.1.42".parse().unwrap())
+        .with_flags(Flags {
+            receipt_report_requested: true,
+            delete_report_requested: true,
+            ..Default::default()
+        })
+        .with_payload(Cow::Borrowed(b"short".as_slice()))
+        .build(CreationTimestamp::now())
+        .expect("Failed to build bundle");
+    // The operation set's `82` opens a target array of two, which holds one.
+    let bcb = emit_array(Some(5), |a| {
+        a.emit(&12u64); // block type: BCB
+        a.emit(&2u64); // block number
+        a.emit(&0u64); // flags
+        a.emit(&0u64); // CRC type: none
+        a.emit(&hardy_cbor::encode::Bytes(&[0x82, 0x01]));
+    });
+    let bundle = insert_after_primary(&data, &bcb);
+    let mut stream = SegmentReceiver::new(&bundle, bundle.len());
+    assert_rejected_with_one_report(&mut stream).await;
+}
+
 // A report-requesting bundle from ipn:0.2.1 whose creation time and 60-second
 // lifetime put its expiry an hour before it arrives.
 fn expired_reporting_builder() -> (Builder<'static>, CreationTimestamp) {

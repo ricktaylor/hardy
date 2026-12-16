@@ -1037,7 +1037,12 @@ impl BundleParser {
             // block, so its body is in `data`.
             let body = bib_block.payload(data).ok_or(CborError::TooBig)?;
             let mut o = 0;
-            let ops: bpsec::bib::OperationSet = parse_canonical(body, &mut o, "BIB operation set")?;
+            let ops: bpsec::bib::OperationSet = parse_canonical(body, &mut o, "BIB operation set")
+                .map_err(|source| Error::MalformedBlock {
+                    block_number: bib_block_number,
+                    block_type: bib_block.block_type,
+                    source: Box::new(source),
+                })?;
             debug_assert_eq!(o, body.len());
 
             // Per-OperationSet rules (including §2.6 duplicate-target
@@ -1410,12 +1415,21 @@ impl BundleParser {
                         + usize::try_from(header.data_end).map_err(|_| CborError::TooBig)?;
                     // The slice ends at the body: `OperationSet::from_cbor`
                     // uses `parse_sequence`, which must consume its whole
-                    // input.
-                    Some(parse_canonical::<bpsec::bcb::OperationSet>(
-                        &data[..body_end],
-                        &mut o,
-                        "BCB operation set",
-                    )?)
+                    // input. The body is whole here, so an operation set
+                    // that runs short of it is malformed data, which a push
+                    // must not read as a stream still arriving.
+                    Some(
+                        parse_canonical::<bpsec::bcb::OperationSet>(
+                            &data[..body_end],
+                            &mut o,
+                            "BCB operation set",
+                        )
+                        .map_err(|source| Error::MalformedBlock {
+                            block_number: header.number,
+                            block_type: header.block_type,
+                            source: Box::new(source),
+                        })?,
+                    )
                 }
                 _ => None,
             };
