@@ -1,4 +1,6 @@
-use hardy_bpv7::{block, builder::Builder, crc::CrcType, hop_info::HopInfo};
+use hardy_bpv7::{
+    block, builder::Builder, crc::CrcType, creation_timestamp::CreationTimestamp, hop_info::HopInfo,
+};
 use hardy_cbor::{decode, encode};
 
 use super::Command;
@@ -62,12 +64,12 @@ impl Payload {
 // to achieve the target bundle size. This accounts for all overhead including:
 // - CBOR length field encoding (variable 1/2/4/8 bytes)
 // - Bundle primary block
-// - Extension blocks (HopCount)
+// - Extension blocks (HopCount, and the Bundle Age block of a clockless bundle)
 fn build_bundle_with_padding(
     args: &Command,
     seq_no: u32,
     padding: usize,
-    creation: time::OffsetDateTime,
+    creation: &CreationTimestamp,
 ) -> anyhow::Result<BuiltPing> {
     let payload = Payload::new(seq_no).with_padding(padding);
     let payload_bytes = payload.to_bytes();
@@ -116,13 +118,7 @@ fn build_bundle_with_padding(
         builder = builder.with_payload(payload_bytes.as_slice().into());
     }
 
-    let bundle = builder
-        .build(
-            creation
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("Failed to convert creation time"))?,
-        )?
-        .1;
+    let bundle = builder.build(creation.clone())?.1;
 
     Ok((bundle, payload_bytes.into()))
 }
@@ -131,9 +127,13 @@ fn build_bundle_with_padding(
 // compare against the reflected response for round-trip integrity.
 pub type BuiltPing = (Box<[u8]>, Box<[u8]>);
 
-pub fn build_payload(args: &Command, seq_no: u32) -> anyhow::Result<BuiltPing> {
-    let creation = time::OffsetDateTime::now_utc();
-
+// Every build of one ping takes `creation`, so the `--size` search measures
+// one bundle and spends one sequence number.
+pub fn build_payload(
+    args: &Command,
+    seq_no: u32,
+    creation: CreationTimestamp,
+) -> anyhow::Result<BuiltPing> {
     (args.lifetime().as_millis() <= u64::MAX as u128)
         .then_some(())
         .ok_or(anyhow::anyhow!(
@@ -143,13 +143,13 @@ pub fn build_payload(args: &Command, seq_no: u32) -> anyhow::Result<BuiltPing> {
 
     let Some(target_size) = args.size else {
         // No size target - build without padding.
-        return build_bundle_with_padding(args, seq_no, 0, creation);
+        return build_bundle_with_padding(args, seq_no, 0, &creation);
     };
 
     // Binary search for the padding that hits the exact target bundle size.
     // More padding = larger bundle (monotonic). build_bundle_with_padding returns
     // the payload bytes it built, so there is no need to re-parse the bundle.
-    let min = build_bundle_with_padding(args, seq_no, 0, creation)?;
+    let min = build_bundle_with_padding(args, seq_no, 0, &creation)?;
     if min.0.len() > target_size {
         return Err(anyhow::anyhow!(
             "Minimum bundle size ({} bytes) exceeds target size ({} bytes)",
@@ -165,7 +165,7 @@ pub fn build_payload(args: &Command, seq_no: u32) -> anyhow::Result<BuiltPing> {
     let mut high = target_size;
     loop {
         let mid = (low + high) / 2;
-        let built = build_bundle_with_padding(args, seq_no, mid, creation)?;
+        let built = build_bundle_with_padding(args, seq_no, mid, &creation)?;
 
         match built.0.len().cmp(&target_size) {
             std::cmp::Ordering::Equal => return Ok(built),
@@ -175,7 +175,7 @@ pub fn build_payload(args: &Command, seq_no: u32) -> anyhow::Result<BuiltPing> {
 
         // Convergence check - if we can't make progress, take the closest match.
         if low > high {
-            let built_low = build_bundle_with_padding(args, seq_no, low, creation)?;
+            let built_low = build_bundle_with_padding(args, seq_no, low, &creation)?;
             if built_low.0.len() == target_size {
                 return Ok(built_low);
             }
@@ -191,7 +191,9 @@ pub fn build_payload(args: &Command, seq_no: u32) -> anyhow::Result<BuiltPing> {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
     use clap::Parser;
+    use hardy_bpv7::{dtn_time::DtnTime, parse::parse};
 
     use super::*;
 
@@ -220,30 +222,20 @@ mod tests {
     // Sweep every target size across a window that includes the CBOR
     // byte-string length-field boundaries (payload 23->24 and 255->256 bytes):
     // each target must yield either a bundle of exactly that size or a clean
-    // error for the sizes the length-field jumps make unreachable — never a
-    // wrong-sized Ok.
-    //
-    // Each `build_payload` call takes its own creation time, and the bundle's
-    // size moves with it by up to `DRIFT` bytes: the creation timestamp's
-    // sequence number is the time's sub-millisecond part, which CBOR encodes
-    // in one to five bytes. The probes stay that far from `base_len`, the
-    // minimum one call measured, so the drift cannot change their outcome.
-    fn run_size_sweep() {
-        const DRIFT: usize = 4;
+    // error for the two sizes the length-field jumps make unreachable — never
+    // a wrong-sized Ok.
+    fn run_size_sweep(creation: CreationTimestamp) {
         let mut args = base_command();
 
-        let base_len = build_payload(&args, 0).unwrap().0.len();
+        let base_len = build_payload(&args, 0, creation.clone()).unwrap().0.len();
 
-        // Below every call's minimum: a clean error.
-        args.size = Some(base_len - DRIFT - 1);
-        assert!(build_payload(&args, 0).is_err());
+        args.size = Some(base_len - 1);
+        assert!(build_payload(&args, 0, creation.clone()).is_err());
 
-        // Above every call's minimum, so only the length-field jumps leave
-        // sizes unreachable.
         let mut unreachable_targets = 0;
-        for target in base_len + DRIFT..base_len + DRIFT + 300 {
+        for target in base_len..base_len + 300 {
             args.size = Some(target);
-            match build_payload(&args, 0) {
+            match build_payload(&args, 0, creation.clone()) {
                 Ok((bundle, payload)) => {
                     assert_eq!(
                         bundle.len(),
@@ -259,14 +251,36 @@ mod tests {
             }
         }
 
-        // The payload byte-string length field widens twice in this window,
-        // each jump skipping one target size. Which size it skips moves with
-        // the sequence number's width in the call that built it — one of four
-        // places — so each jump leaves at most four targets unreachable.
-        assert!(
-            unreachable_targets <= 2 * 4,
-            "unexpected number of unreachable target sizes: {unreachable_targets}"
+        assert_eq!(unreachable_targets, 2);
+    }
+
+    // RFC 9171 §4.4.2: a bundle whose creation time is zero carries a Bundle
+    // Age block, so a host whose clock reads before the DTN epoch can ping.
+    #[test]
+    fn clockless_ping_carries_bundle_age() {
+        let creation = CreationTimestamp::new_sequential();
+
+        let (bundle, _) = build_payload(&base_command(), 0, creation.clone()).unwrap();
+
+        let parsed = parse(Bytes::from(bundle)).unwrap();
+        assert_eq!(parsed.bundle.primary.id.timestamp, creation);
+        assert_eq!(
+            parsed
+                .bundle
+                .blocks
+                .values()
+                .filter(|block| block.block_type == block::Type::BundleAge)
+                .count(),
+            1
         );
+    }
+
+    fn run_size_sweeps() {
+        run_size_sweep(CreationTimestamp::from_parts(
+            Some(DtnTime::new(820_000_000_000)),
+            7,
+        ));
+        run_size_sweep(CreationTimestamp::new_sequential());
     }
 
     #[test]
@@ -277,7 +291,7 @@ mod tests {
         // of a hung test run.
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            run_size_sweep();
+            run_size_sweeps();
             tx.send(()).ok();
         });
         rx.recv_timeout(std::time::Duration::from_secs(120))
