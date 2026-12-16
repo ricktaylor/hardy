@@ -10,7 +10,6 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// registering the entity, with each sub-concept's own error wrapped as a
 /// variant ([`tls::Error`], `session::Error`).
 #[derive(thiserror::Error, Debug)]
-#[non_exhaustive]
 pub enum Error {
     /// Binding a passive listening element's socket failed at
     /// `Tcpclv4Builder::build`, so port conflicts and missing privileges
