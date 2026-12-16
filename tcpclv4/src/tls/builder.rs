@@ -6,17 +6,22 @@ use std::{
     sync::Arc,
 };
 
+use hardy_async::{sync::RwLock, watcher::WatchMode};
 use rustls::{
-    ClientConfig, RootCertStore, ServerConfig,
+    RootCertStore,
     crypto::{CryptoProvider, aws_lc_rs::default_provider},
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
-    server::WebPkiClientVerifier,
+    sign::CertifiedKey,
 };
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch::Sender;
 use tracing::{debug, info, warn};
 
-use super::{Error, NodeIdAuth, Result, Tls, verifier::InsecureVerifier};
+use super::{
+    Error, NodeIdAuth, Result, RevocationDepth, Tls, UnknownRevocationStatus, material::Material,
+    revocation::Revocation,
+};
 
 /// The accept side's client-certificate policy: whether dialers must
 /// present a certificate chaining to the trust anchors (mutual TLS).
@@ -79,6 +84,12 @@ pub struct TlsBuilder {
     client_auth: ClientAuth,
     node_id_auth: NodeIdAuth,
     server_name: Option<String>,
+
+    crls: Option<PathBuf>,
+    revocation_depth: RevocationDepth,
+    unknown_revocation_status: UnknownRevocationStatus,
+    enforce_crl_expiry: bool,
+    watch_crls: Option<WatchMode>,
 }
 
 impl TlsBuilder {
@@ -91,6 +102,11 @@ impl TlsBuilder {
             client_auth: ClientAuth::default(),
             node_id_auth: NodeIdAuth::default(),
             server_name: None,
+            crls: None,
+            revocation_depth: RevocationDepth::default(),
+            unknown_revocation_status: UnknownRevocationStatus::default(),
+            enforce_crl_expiry: false,
+            watch_crls: Some(WatchMode::Native),
         }
     }
 
@@ -146,6 +162,47 @@ impl TlsBuilder {
         self
     }
 
+    /// Check peers' certificates, on both sides of a session, against the
+    /// CRLs (PEM or DER) found in this directory (RFC 9174 Section
+    /// 4.4.4.1). Requires CA trust anchors. Default: unset, where no
+    /// certificate is checked for revocation.
+    pub fn crls(mut self, dir: PathBuf) -> Self {
+        self.crls = Some(dir);
+        self
+    }
+
+    /// Which certificates of a peer's path are checked against the
+    /// [`crls`](Self::crls). Default: [`RevocationDepth::Chain`].
+    pub fn revocation_depth(mut self, depth: RevocationDepth) -> Self {
+        self.revocation_depth = depth;
+        self
+    }
+
+    /// What a certificate whose issuer has no CRL among the
+    /// [`crls`](Self::crls) counts as. Default:
+    /// [`UnknownRevocationStatus::Deny`].
+    pub fn unknown_revocation_status(mut self, status: UnknownRevocationStatus) -> Self {
+        self.unknown_revocation_status = status;
+        self
+    }
+
+    /// Fail a certificate checked against a CRL past its nextUpdate time.
+    /// Default: `false`, so a node that has been out of contact, and holds
+    /// CRLs past their nextUpdate, can still reach its peers.
+    pub fn enforce_crl_expiry(mut self, enforce: bool) -> Self {
+        self.enforce_crl_expiry = enforce;
+        self
+    }
+
+    /// How the [`crls`](Self::crls) directory is watched once the entity is
+    /// registered: a change to it loads the CRLs again, and a set that
+    /// fails to load leaves the previous set in use. `None` loads them only
+    /// at build. Default: [`WatchMode::Native`].
+    pub fn watch_crls(mut self, mode: Option<WatchMode>) -> Self {
+        self.watch_crls = mode;
+        self
+    }
+
     /// Override the SNI name presented when dialing (for certificates
     /// issued to domain names).
     pub fn server_name(mut self, name: String) -> Self {
@@ -165,8 +222,8 @@ impl TlsBuilder {
     ///
     /// Returns an [`enum@Error`] when no trust anchor was chained, when
     /// client verification lacks an identity or CA trust anchors, when node
-    /// ID authentication lacks CA trust anchors, when
-    /// certificate material fails to load or validate, or when the crypto
+    /// ID authentication or CRLs lack CA trust anchors, when certificate
+    /// material or a CRL fails to load or validate, or when the crypto
     /// provider supports neither TLS 1.2 nor TLS 1.3.
     pub fn build(self) -> Result<Tls> {
         // The trust and cross-input rules are judged before any file is
@@ -196,6 +253,16 @@ impl TlsBuilder {
         if self.node_id_auth != NodeIdAuth::Off && ca_certs.is_none() {
             return Err(Error::NodeIdAuthWithoutAnchors);
         }
+        if self.crls.is_some() && ca_certs.is_none() {
+            return Err(Error::CrlsWithoutAnchors);
+        }
+
+        // The process-default provider applies, and aws-lc-rs becomes the
+        // default when none is installed, so one provider serves the process.
+        let _ = default_provider().install_default();
+        let provider = CryptoProvider::get_default()
+            .cloned()
+            .expect("a process-default provider is installed");
 
         // The trust anchors serve both directions: judging the peer's
         // certificate when dialing and, when client verification is
@@ -236,100 +303,40 @@ impl TlsBuilder {
                     source,
                 }
             })?;
-            Some((cert_path, certs, key))
+            let identity = CertifiedKey::from_der(certs, key, &provider).map_err(|source| {
+                Error::InvalidIdentity {
+                    path: cert_path,
+                    source,
+                }
+            })?;
+            Some(Arc::new(identity))
         } else {
             None
         };
 
-        // The process-default provider applies, and aws-lc-rs becomes the
-        // default when none is installed, so one provider serves the process.
-        let _ = default_provider().install_default();
-        let provider = CryptoProvider::get_default()
-            .cloned()
-            .expect("a process-default provider is installed");
-
-        let client_verifier = if self.client_auth == ClientAuth::Off {
-            None
-        } else {
-            let Some((dir, store)) = &anchors else {
-                // Guarded by the cross-input rules above.
-                return Err(Error::ClientAuthWithoutAnchors);
-            };
-            // TODO(revocation): the verifier is built without CRLs
-            // (`with_crls`), so a compromised-but-unexpired client
-            // certificate stays valid until it expires or the CA
-            // directory is edited.
-            let mut verifier =
-                WebPkiClientVerifier::builder_with_provider(store.clone(), provider.clone());
-            if self.client_auth == ClientAuth::Optional {
-                verifier = verifier.allow_unauthenticated();
-            }
-            Some(
-                verifier
-                    .build()
-                    .map_err(|source| Error::BuildClientVerifier {
-                        path: dir.clone(),
-                        source,
-                    })?,
-            )
+        let material = Material {
+            provider,
+            anchors,
+            identity,
+            client_auth: self.client_auth,
+            revocation: self.crls.map(|dir| Revocation {
+                dir,
+                depth: self.revocation_depth,
+                unknown_status: self.unknown_revocation_status,
+                enforce_expiry: self.enforce_crl_expiry,
+            }),
         };
-
-        let server = if let Some((cert_path, certs, key)) = &identity {
-            let base = ServerConfig::builder_with_provider(provider.clone())
-                .with_safe_default_protocol_versions()
-                .map_err(Error::UnsupportedProvider)?;
-            let builder = match client_verifier {
-                Some(verifier) => base.with_client_cert_verifier(verifier),
-                None => base.with_no_client_auth(),
-            };
-            Some(Arc::new(
-                builder
-                    .with_single_cert(certs.clone(), key.clone_key())
-                    .map_err(|source| Error::BuildServerConfig {
-                        path: cert_path.clone(),
-                        source,
-                    })?,
-            ))
-        } else {
-            None
-        };
-
-        let client = {
-            let base = ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(Error::UnsupportedProvider)?;
-            let base = match &anchors {
-                Some((_, store)) => base.with_root_certificates(store.clone()),
-                None => base.with_root_certificates(RootCertStore::empty()),
-            };
-            let mut client = if let Some((cert_path, certs, key)) = &identity {
-                // Presented only when a dialed peer requests client
-                // authentication; a no-op against peers that do not.
-                base.with_client_auth_cert(certs.clone(), key.clone_key())
-                    .map_err(|source| Error::BuildClientConfig {
-                        path: cert_path.clone(),
-                        source,
-                    })?
-            } else {
-                base.with_no_client_auth()
-            };
-            if self.insecure_skip_verify {
-                warn!("TLS client: accepting any peer certificate without validation (INSECURE)");
-                let verifier = InsecureVerifier::new(client.crypto_provider().clone());
-                client
-                    .dangerous()
-                    .set_certificate_verifier(Arc::new(verifier));
-            }
-            client
-        };
+        let crls = material.load_crls()?;
+        let configs = material.configs(&crls)?;
 
         Ok(Tls {
             required: self.required,
-            client_auth: self.client_auth,
             node_id_auth: self.node_id_auth,
-            server,
-            client: Arc::new(client),
             server_name: self.server_name,
+            watch_crls: self.watch_crls,
+            material,
+            configs: RwLock::new(configs),
+            crl_reloads: Sender::new(0),
         })
     }
 

@@ -20,6 +20,7 @@
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::{net::SocketAddr, path::PathBuf};
 
+use hardy_async::watcher::WatchMode;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
@@ -27,7 +28,9 @@ use crate::{
     ContactTimeout, KeepaliveInterval, Tcpclv4,
     builder::Tcpclv4Builder,
     error::Error,
-    tls::{self, ClientAuth, NodeIdAuth, Tls, TlsBuilder},
+    tls::{
+        self, ClientAuth, NodeIdAuth, RevocationDepth, Tls, TlsBuilder, UnknownRevocationStatus,
+    },
 };
 
 /// A [`Tcpclv4`] build as plain data; `None` fields leave the builder
@@ -147,6 +150,65 @@ pub struct TlsConfig {
     /// SNI override presented when dialing (for certificates issued to
     /// domain names).
     pub server_name: Option<String>,
+
+    /// Directory of CRL files (PEM or DER) that peers' certificates are
+    /// checked against, on both sides of a session (RFC 9174 Section
+    /// 4.4.4.1). Requires a `ca-certs` trust anchor. Unset, no certificate
+    /// is checked for revocation.
+    pub crls: Option<PathBuf>,
+
+    /// Which certificates of a peer's path are checked against `crls`.
+    ///
+    /// Default: [`RevocationDepth::Chain`].
+    pub revocation_depth: RevocationDepth,
+
+    /// What a certificate whose issuer has no CRL in `crls` counts as.
+    ///
+    /// Default: [`UnknownRevocationStatus::Deny`].
+    pub unknown_revocation_status: UnknownRevocationStatus,
+
+    /// Fail a certificate checked against a CRL past its nextUpdate time.
+    ///
+    /// Default: `false`.
+    pub enforce_crl_expiry: bool,
+
+    /// Watching of the `crls` directory, from registration: a change to it
+    /// loads the CRLs again, and a set that fails to load leaves the
+    /// previous set in use.
+    ///
+    /// Default: [`WatchConfig::Native`].
+    pub watch_crls: WatchConfig,
+}
+
+/// How a directory is watched for changes.
+///
+/// With the `serde` feature it (de)serializes as `none`, `native`, or
+/// `poll`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(Serialize, Deserialize),
+    serde(rename_all = "kebab-case")
+)]
+pub enum WatchConfig {
+    /// Watching disabled: the files are read once, at build.
+    None,
+    /// OS-native events (inotify, kqueue, or `ReadDirectoryChangesW`).
+    #[default]
+    Native,
+    /// Polling every two seconds, which also sees changes across Docker
+    /// bind mounts.
+    Poll,
+}
+
+impl From<WatchConfig> for Option<WatchMode> {
+    fn from(config: WatchConfig) -> Self {
+        match config {
+            WatchConfig::None => None,
+            WatchConfig::Native => Some(WatchMode::Native),
+            WatchConfig::Poll => Some(WatchMode::Poll),
+        }
+    }
 }
 
 /// A certificate and the private key that proves it: only representable
@@ -230,7 +292,11 @@ impl From<TlsConfig> for TlsBuilder {
         let mut builder = Tls::builder()
             .required(config.required)
             .client_auth(config.client_auth)
-            .node_id_auth(config.node_id_auth);
+            .node_id_auth(config.node_id_auth)
+            .revocation_depth(config.revocation_depth)
+            .unknown_revocation_status(config.unknown_revocation_status)
+            .enforce_crl_expiry(config.enforce_crl_expiry)
+            .watch_crls(config.watch_crls.into());
         if let Some(dir) = config.ca_certs {
             builder = builder.ca_certs(dir);
         }
@@ -242,6 +308,9 @@ impl From<TlsConfig> for TlsBuilder {
         }
         if let Some(name) = config.server_name {
             builder = builder.server_name(name);
+        }
+        if let Some(dir) = config.crls {
+            builder = builder.crls(dir);
         }
         builder
     }

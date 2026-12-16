@@ -6,19 +6,35 @@
 //! loads it at build.
 //! The deliberately insecure debug trust policy lives in `verifier`.
 
-use std::sync::Arc;
+// `StdError` is the trait; `Error` is this module's TLS error.
+use std::{error::Error as StdError, sync::Arc};
 
-use rustls::{ClientConfig, ServerConfig};
+use hardy_async::{
+    TaskPool,
+    sync::RwLock,
+    watcher::{WatchMode, watch_dir},
+};
+#[cfg(test)]
+use tokio::sync::watch::Receiver;
+use tokio::sync::watch::Sender;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tracing::error;
+
+use self::material::{Configs, Material};
 
 mod builder;
 mod error;
+mod material;
 pub(crate) mod node_id;
+mod revocation;
 mod verifier;
 
 pub use self::builder::{ClientAuth, DangerousTlsBuilder, TlsBuilder};
 pub use self::error::{Error, Result};
-pub use self::node_id::NodeIdAuth;
+pub use self::{
+    node_id::NodeIdAuth,
+    revocation::{RevocationDepth, UnknownRevocationStatus},
+};
 
 /// The loaded TLS material, exposed as the two roles a session can play: an
 /// acceptor for the passive side (present only when an identity is
@@ -26,11 +42,15 @@ pub use self::node_id::NodeIdAuth;
 #[derive(Debug)]
 pub struct Tls {
     required: bool,
-    client_auth: ClientAuth,
     node_id_auth: NodeIdAuth,
-    server: Option<Arc<ServerConfig>>,
-    client: Arc<ClientConfig>,
     server_name: Option<String>,
+    watch_crls: Option<WatchMode>,
+    material: Material,
+    // Replaced whole when the CRLs are loaded again, so a handshake reads
+    // one CRL set for both roles.
+    configs: RwLock<Configs>,
+    // Counts the CRL sets loaded after build.
+    crl_reloads: Sender<u64>,
 }
 
 impl Tls {
@@ -54,31 +74,74 @@ impl Tls {
     // Whether an identity is configured: only then can this material
     // serve the TLS server role on the accepting side.
     pub(crate) fn has_identity(&self) -> bool {
-        self.server.is_some()
+        self.material.identity.is_some()
     }
 
     // Whether this material demands TLS while lacking an identity to
     // serve it: a listener could then accept neither TLS (no server
     // role) nor plaintext (refused by policy).
     pub(crate) fn required_without_identity(&self) -> bool {
-        self.required && self.server.is_none()
+        self.required && !self.has_identity()
     }
 
     // Whether this material requires node ID authentication but never
     // requests a dialer's certificate: a listener would then have no
     // NODE-ID to check and end every session it accepts.
     pub(crate) fn node_id_auth_without_client_auth(&self) -> bool {
-        self.node_id_auth == NodeIdAuth::Required && self.client_auth == ClientAuth::Off
+        self.node_id_auth == NodeIdAuth::Required && self.material.client_auth == ClientAuth::Off
     }
 
     // Acceptor for the passive (listener) role; `None` when no identity
     // is configured, which also gates whether the listener offers TLS.
     pub(crate) fn acceptor(&self) -> Option<TlsAcceptor> {
-        self.server.clone().map(TlsAcceptor::from)
+        self.configs.read().server.clone().map(TlsAcceptor::from)
     }
 
     pub(crate) fn connector(&self) -> TlsConnector {
-        TlsConnector::from(self.client.clone())
+        TlsConnector::from(self.configs.read().client.clone())
+    }
+
+    // Loads the CRLs again and rebuilds both roles' configurations with
+    // them, for the handshakes that start afterwards. A set that fails to
+    // load leaves the previous set in use.
+    fn reload_crls(&self) -> Result<()> {
+        let crls = self.material.load_crls()?;
+        let configs = self.material.configs(&crls)?;
+        *self.configs.write() = configs;
+        self.crl_reloads.send_modify(|reloads| *reloads += 1);
+        Ok(())
+    }
+
+    // Watches the CRL directory, from before this returns until `tasks` is
+    // shut down, and loads the CRLs again whenever it changes. Does
+    // nothing when no CRL directory is configured or watching is off.
+    pub(crate) fn watch_crls(self: &Arc<Self>, tasks: &TaskPool) {
+        let (Some(revocation), Some(mode)) = (&self.material.revocation, self.watch_crls) else {
+            return;
+        };
+        let tls = self.clone();
+        let watch = watch_dir(
+            &revocation.dir,
+            mode,
+            tasks.cancel_token().clone(),
+            move || {
+                let tls = tls.clone();
+                async move {
+                    if let Err(e) = tls.reload_crls() {
+                        error!(
+                            error = &e as &dyn StdError,
+                            "CRLs not reloaded, previous CRLs kept"
+                        );
+                    }
+                }
+            },
+        );
+        tasks.spawn(watch);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn crl_reloads(&self) -> Receiver<u64> {
+        self.crl_reloads.subscribe()
     }
 
     pub(crate) fn server_name(&self) -> Option<&str> {
@@ -101,33 +164,42 @@ pub mod tests {
     //! policy.
 
     use std::{
-        fs,
+        fs, io,
         path::{Path, PathBuf},
     };
 
-    use rcgen::{BasicConstraints, Certificate, CertificateParams, IsCa, Issuer, KeyPair};
-    use rustls::pki_types::ServerName;
+    use rcgen::{
+        BasicConstraints, Certificate, CertificateParams, CertificateRevocationListParams, DnType,
+        IsCa, Issuer, KeyIdMethod, KeyPair, RevokedCertParams, SerialNumber,
+    };
+    use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+    use time::{Duration, OffsetDateTime};
     use tokio::io::duplex;
-    use x509_cert::der::Tag;
+    use x509_cert::{
+        Certificate as X509Certificate,
+        der::{Decode as _, Tag},
+    };
 
     use super::{ClientAuth, Tls, node_id::tests::subject_alt_name};
 
-    const SERVER_NAME: &str = "peer.dtn.example.com";
+    pub const SERVER_NAME: &str = "peer.dtn.example.com";
 
     // A throwaway PKI in a tempdir: a CA, and leaf certificates it signs
     // on demand. The trust anchor is a directory of PEM files, matching
-    // what the builder loads; each identity is a cert+key pair.
+    // what the builder loads; each identity is a cert+key pair. A PKI made
+    // by `intermediate` issues from a CA under its parent's, and appends
+    // that CA's certificate to every leaf it writes.
     pub struct Pki {
         dir: tempfile::TempDir,
         issuer: Issuer<'static, KeyPair>,
+        chain: String,
     }
 
     impl Pki {
         pub fn new(name: &str) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let ca_key = KeyPair::generate().unwrap();
-            let mut params = CertificateParams::new(Vec::new()).unwrap();
-            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            let params = ca_params(name);
             let ca = params.self_signed(&ca_key).unwrap();
 
             let ca_dir = dir.path().join(format!("{name}-ca"));
@@ -137,7 +209,49 @@ pub mod tests {
             Self {
                 dir,
                 issuer: Issuer::new(params, ca_key),
+                chain: String::new(),
             }
+        }
+
+        // A PKI whose CA, named `name`, is issued by this one; returns it
+        // and the path of its CA certificate.
+        pub fn intermediate(&self, name: &str) -> (Self, PathBuf) {
+            let key = KeyPair::generate().unwrap();
+            let params = ca_params(name);
+            let ca = params.signed_by(&key, &self.issuer).unwrap();
+            let ca_path = self.dir.path().join(format!("{name}-ca.pem"));
+            fs::write(&ca_path, ca.pem()).unwrap();
+
+            let pki = Self {
+                dir: tempfile::tempdir().unwrap(),
+                issuer: Issuer::new(params, key),
+                chain: format!("{}{}", ca.pem(), self.chain),
+            };
+            (pki, ca_path)
+        }
+
+        // Writes to `path` a PEM CRL issued by this CA that revokes the
+        // first certificate in each of `revoked`, valid until `next_update`.
+        pub fn crl(&self, path: &Path, revoked: &[&Path], next_update: OffsetDateTime) {
+            let this_update = next_update - Duration::days(1);
+            let params = CertificateRevocationListParams {
+                this_update,
+                next_update,
+                crl_number: SerialNumber::from(1),
+                issuing_distribution_point: None,
+                revoked_certs: revoked
+                    .iter()
+                    .map(|cert| RevokedCertParams {
+                        serial_number: serial_number(cert),
+                        revocation_time: this_update,
+                        reason_code: None,
+                        invalidity_date: None,
+                    })
+                    .collect(),
+                key_identifier_method: KeyIdMethod::Sha256,
+            };
+            let crl = params.signed_by(&self.issuer).unwrap();
+            fs::write(path, crl.pem().unwrap()).unwrap();
         }
 
         pub fn ca_certs(&self, name: &str) -> PathBuf {
@@ -173,10 +287,25 @@ pub mod tests {
         fn write(&self, name: &str, cert: &Certificate, key: &KeyPair) -> (PathBuf, PathBuf) {
             let cert_path = self.dir.path().join(format!("{name}.crt"));
             let key_path = self.dir.path().join(format!("{name}.key"));
-            fs::write(&cert_path, cert.pem()).unwrap();
+            fs::write(&cert_path, format!("{}{}", cert.pem(), self.chain)).unwrap();
             fs::write(&key_path, key.serialize_pem()).unwrap();
             (cert_path, key_path)
         }
+    }
+
+    // A CA's parameters. Each CA gets its own subject name, which a CRL is
+    // matched to the certificates it covers by.
+    fn ca_params(name: &str) -> CertificateParams {
+        let mut params = CertificateParams::new(Vec::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.distinguished_name.push(DnType::CommonName, name);
+        params
+    }
+
+    fn serial_number(cert: &Path) -> SerialNumber {
+        let der = CertificateDer::from_pem_file(cert).unwrap();
+        let cert = X509Certificate::from_der(&der).unwrap();
+        SerialNumber::from_slice(cert.tbs_certificate().serial_number().as_bytes())
     }
 
     // Whether a session is established between `client` dialing and
@@ -196,6 +325,34 @@ pub mod tests {
         accepted.map_err(|e| format!("accept: {e}"))?;
         connected.map_err(|e| format!("connect: {e}"))?;
         Ok(())
+    }
+
+    // The rustls error each side of a handshake between `client` dialing
+    // and `server` accepting fails with, as (server, client); `None` for a
+    // side that completes it.
+    pub async fn handshake_errors(
+        server: &Tls,
+        client: &Tls,
+    ) -> (Option<rustls::Error>, Option<rustls::Error>) {
+        let (client_io, server_io) = duplex(16 * 1024);
+        let acceptor = server.acceptor().expect("server material has an identity");
+        let connector = client.connector();
+        let server_name = ServerName::try_from(SERVER_NAME).unwrap();
+
+        let (accepted, connected) = tokio::join!(
+            acceptor.accept(server_io),
+            connector.connect(server_name, client_io),
+        );
+        let rustls_error = |e: io::Error| {
+            e.into_inner()
+                .and_then(|e| e.downcast::<rustls::Error>().ok())
+                .map(|e| *e)
+                .expect("a failed handshake carries a rustls error")
+        };
+        (
+            accepted.err().map(rustls_error),
+            connected.err().map(rustls_error),
+        )
     }
 
     // Server material with an identity, trusting `ca_dir`, at `policy`.
