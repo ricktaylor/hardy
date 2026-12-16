@@ -32,6 +32,7 @@ use crate::{
     tls::{
         NodeIdAuth, Tls,
         node_id::{Authentication, authenticate},
+        peer::{PeerPath, PeerRole},
     },
     transport::{next_with_deadline, terminate},
     writer::create_writer,
@@ -204,7 +205,7 @@ impl ConnectionContext {
         local_addr: SocketAddr,
         remote_addr: SocketAddr,
         segment_mtu: Option<usize>,
-        peer_cert: Option<CertificateDer<'static>>,
+        peer_path: Option<PeerPath>,
         deadline: Instant,
         mut transport: T,
     ) where
@@ -275,7 +276,7 @@ impl ConnectionContext {
 
         let authentication = match authenticate_node_id(
             self.tls.as_deref(),
-            peer_cert.as_ref(),
+            peer_path.as_ref().map(PeerPath::end_entity),
             &peer_init,
             remote_addr,
         ) {
@@ -327,6 +328,7 @@ impl ConnectionContext {
             negotiate_segment_mtu(segment_mtu, peer_init.segment_mru),
             usize::try_from(self.transfer_mru.get()).unwrap_or(usize::MAX),
             rx,
+            peer_path,
             cancel_token,
         );
 
@@ -364,6 +366,7 @@ impl ConnectionContext {
         tls_config: Arc<Tls>,
         deadline: Instant,
     ) {
+        let crl_reloads = tls_config.crl_reloads();
         // `has_identity()` was checked before `tls_accept`.
         let acceptor = tls_config
             .acceptor()
@@ -384,13 +387,18 @@ impl ConnectionContext {
         };
 
         debug!(%local_addr, %remote_addr, "TLS session key negotiation completed");
-        let peer_cert = end_entity_certificate(tls_stream.get_ref().1.peer_certificates());
+        let peer_path = PeerPath::new(
+            tls_config,
+            tls_stream.get_ref().1.peer_certificates(),
+            PeerRole::Client,
+            crl_reloads,
+        );
         let segment_mru = self.segment_mru.get();
         self.new_passive(
             local_addr,
             remote_addr,
             None,
-            peer_cert,
+            peer_path,
             deadline,
             MessageCodec::new_framed(tls_stream, segment_mru),
         )
@@ -454,15 +462,6 @@ pub fn authenticate_node_id(
     result
 }
 
-/// The end-entity certificate of a TLS peer, the first of its chain.
-pub fn end_entity_certificate(
-    certs: Option<&[CertificateDer<'_>]>,
-) -> Option<CertificateDer<'static>> {
-    certs
-        .and_then(|certs| certs.first())
-        .map(|cert| cert.clone().into_owned())
-}
-
 /// The configured MTU capped by the peer's segment MRU, clamped in u64 to the
 /// allocator's bound: `as usize` could truncate a large MRU to 0 and spin the
 /// segmentation loop on empty segments.
@@ -481,6 +480,8 @@ pub mod tests {
 
     use rcgen::{CertificateParams, KeyPair};
     use rustls::pki_types::ServerName;
+    use tempfile::tempdir;
+    use time::OffsetDateTime;
     use tokio::{
         net::TcpListener,
         time::{sleep, timeout},
@@ -795,6 +796,72 @@ pub mod tests {
         drop(peer);
         contact.await.unwrap();
         answer
+    }
+
+    // RFC 9174 Section 4.4.4.1: a CRL loaded while an accepted session is
+    // up, revoking the dialer's certificate, ends the session with SESS_TERM.
+    #[tokio::test]
+    async fn an_accepted_session_ends_when_its_peer_is_revoked() {
+        let pki = Pki::new("p");
+        let (cert, key) = pki.identity("listener", "localhost");
+        let (client_cert, client_key) = pki.identity("dialer", "dialer.dtn.example.com");
+        let crls = tempdir().unwrap();
+        let next_update = OffsetDateTime::now_utc() + time::Duration::days(1);
+        pki.crl(&crls.path().join("ca.crl"), &[], next_update);
+        let tls = Arc::new(
+            Tls::builder()
+                .ca_certs(pki.ca_certs("p"))
+                .identity(cert, key)
+                .client_auth(ClientAuth::Required)
+                .crls(crls.path().to_path_buf())
+                .build()
+                .unwrap(),
+        );
+        let (mut stream, server, peer_addr) = socket_pair().await;
+        let contact = spawn(test_context(Some(tls.clone())).new_contact(server, peer_addr));
+
+        stream.write_all(b"dtn!\x04\x01").await.unwrap();
+        let mut reply = [0u8; 6];
+        stream.read_exact(&mut reply).await.unwrap();
+        let stream = Tls::builder()
+            .ca_certs(pki.ca_certs("p"))
+            .identity(client_cert.clone(), client_key)
+            .build()
+            .unwrap()
+            .connector()
+            .connect(ServerName::try_from("localhost").unwrap(), stream)
+            .await
+            .unwrap();
+        let mut peer = MessageCodec::new_framed(stream, 16384);
+        peer.send(Message::SessionInit(SessionInitMessage {
+            segment_mru: 16384,
+            transfer_mru: 16384,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let Some(Ok(Message::SessionInit(_))) = peer.next().await else {
+            panic!("expected the entity's SESS_INIT");
+        };
+        pki.crl(&crls.path().join("ca.crl"), &[&client_cert], next_update);
+        tls.reload_crls().unwrap();
+
+        // A generous regression bound: the session ends as soon as the
+        // reload is loaded.
+        let answer = timeout(Duration::from_secs(10), peer.next())
+            .await
+            .expect("no SESS_TERM within the bound")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            answer,
+            Message::SessionTerm(SessionTermMessage {
+                reason_code: SessionTermReasonCode::Unknown,
+                ..Default::default()
+            })
+        );
+        drop(peer);
+        contact.await.unwrap();
     }
 
     // RFC 9174 Section 4.4.4.3, on the accepting side.
