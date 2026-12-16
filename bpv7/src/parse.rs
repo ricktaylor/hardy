@@ -843,11 +843,8 @@ impl BundleParser {
                     _ => Ok(ParserProgress::Ready(bytes)),
                 }
             }
-            // `NeedMoreData` may surface directly (from `parse_start` /
-            // `parse_blocks`) or wrapped in `InvalidField` field labels (when a
-            // primary/extension field straddles a chunk boundary and bubbles up
-            // through `parse_canonical`). Either is "feed me more", not a hard
-            // error — `need_more` unwraps the field-label chain to find it.
+            // A shortfall arrives unlabelled however deep in a field the
+            // input ended, and asks for more input rather than failing.
             Err(e) => {
                 if let Some(more) = need_more(&e) {
                     // First-time materialisation if we don't have a cache yet.
@@ -1481,49 +1478,13 @@ impl BundleParser {
     }
 }
 
-/// Extract a `NeedMoreData` shortfall from an error, seeing through the
-/// `InvalidField` field-label chain that wrap-time conversion builds around
-/// errors from nested field parses. `NeedMoreData` always means "the input
-/// is truncated here", never "this is malformed", so any occurrence in the
-/// chain is a genuine need-more signal for the streaming `push` loop.
-/// Returns the innermost shortfall (a lower-bound hint for buffer
-/// reservation).
-///
-/// Each domain gets its own recursive helper, and every arm that is not a
-/// wrapper or a shortfall falls through to `None`. A newly wrapped domain
-/// therefore needs an arm added here by hand: without one it reads as "not
-/// a shortfall", and the streaming `push` loop reports the truncation as
-/// malformed input instead of asking for more.
+/// The shortfall `e` reports. The field labels and the EID domain pass a
+/// shortfall up unwrapped, so a decode of input that may continue reports
+/// one as the error itself; a shortfall inside a block's data, which the
+/// parse holds whole, is malformed and arrives wrapped.
 fn need_more(e: &Error) -> Option<usize> {
     match e {
-        Error::InvalidCBOR(e) => cbor_need_more(e),
-        Error::InvalidEid(e) => eid_need_more(e),
-        Error::InvalidBPSec(e) => bpsec_need_more(e),
-        Error::InvalidField { source, .. } => need_more(source),
-        _ => None,
-    }
-}
-
-fn cbor_need_more(e: &CborError) -> Option<usize> {
-    match e {
-        CborError::NeedMoreData(more) => Some(*more),
-        _ => None,
-    }
-}
-
-fn eid_need_more(e: &eid::Error) -> Option<usize> {
-    match e {
-        eid::Error::InvalidCBOR(e) => cbor_need_more(e),
-        eid::Error::InvalidField { source, .. } => eid_need_more(source),
-        _ => None,
-    }
-}
-
-fn bpsec_need_more(e: &bpsec::Error) -> Option<usize> {
-    match e {
-        bpsec::Error::InvalidCBOR(e) => cbor_need_more(e),
-        bpsec::Error::InvalidEid(e) => eid_need_more(e),
-        bpsec::Error::InvalidField { source, .. } => bpsec_need_more(source),
+        Error::InvalidCBOR(CborError::NeedMoreData(more)) => Some(*more),
         _ => None,
     }
 }

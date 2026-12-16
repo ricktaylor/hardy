@@ -66,9 +66,14 @@ impl From<hardy_cbor::decode::Error> for Error {
 
 impl crate::error::HasInvalidField for Error {
     fn invalid_field(field: &'static str, source: Self) -> Self {
-        Error::InvalidField {
-            field,
-            source: Box::new(source),
+        match source {
+            // A shortfall is the input ending, not a fault in the field, so it
+            // stays unlabelled for a streaming parse to find.
+            Error::InvalidCBOR(hardy_cbor::decode::Error::NeedMoreData(_)) => source,
+            source => Error::InvalidField {
+                field,
+                source: Box::new(source),
+            },
         }
     }
 }

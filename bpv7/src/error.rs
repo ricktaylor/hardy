@@ -119,7 +119,7 @@ pub enum Error {
 
     /// An error related to Endpoint ID processing.
     #[error(transparent)]
-    InvalidEid(#[from] eid::Error),
+    InvalidEid(eid::Error),
 
     /// An error related to status report processing.
     #[error(transparent)]
@@ -166,6 +166,19 @@ impl From<CborError> for Error {
     }
 }
 
+// Manual rather than `#[from]`: an EID decode that runs out of input reports
+// the shortfall as bpv7's own, so a streaming parse finds it unwrapped.
+impl From<eid::Error> for Error {
+    fn from(e: eid::Error) -> Self {
+        match e {
+            eid::Error::InvalidCBOR(CborError::NeedMoreData(more)) => {
+                Self::InvalidCBOR(CborError::NeedMoreData(more))
+            }
+            e => Self::InvalidEid(e),
+        }
+    }
+}
+
 /// Trait for error types that can represent an invalid field error.
 ///
 /// Implement this trait for error types that have an `InvalidField` variant
@@ -179,9 +192,14 @@ pub trait HasInvalidField: Sized {
 
 impl HasInvalidField for Error {
     fn invalid_field(field: &'static str, source: Self) -> Self {
-        Error::InvalidField {
-            field,
-            source: Box::new(source),
+        match source {
+            // A shortfall is the input ending, not a fault in the field, so it
+            // stays unlabelled for a streaming parse to find.
+            Error::InvalidCBOR(CborError::NeedMoreData(_)) => source,
+            source => Error::InvalidField {
+                field,
+                source: Box::new(source),
+            },
         }
     }
 }
