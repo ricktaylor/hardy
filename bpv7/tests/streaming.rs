@@ -18,7 +18,7 @@ use hardy_cbor::encode::emit;
 use hex_literal::hex;
 
 mod common;
-use self::common::make_block;
+use self::common::{insert_after_primary, make_block};
 
 // A bundle with a large payload: pushed in pieces, its payload block is
 // incomplete when its header parses, so the parser hands back a tail.
@@ -773,5 +773,64 @@ fn a_block_after_the_payload_fails_the_tail() {
     assert!(matches!(
         tail.push(&spliced[fed..]),
         Err(Error::NotCanonical)
+    ));
+}
+
+// A bundle whose block 2, of `block_type`, holds a security operation set
+// that ends short of the block's data: `82` opens a target array of two,
+// which holds one target.
+fn short_operation_set_bundle(block_type: u64) -> Vec<u8> {
+    let bundle = builder::Builder::new("ipn:1.0".parse().unwrap(), "ipn:2.0".parse().unwrap())
+        .with_payload(b"short".as_slice().into())
+        .build(creation_timestamp::CreationTimestamp::now())
+        .unwrap()
+        .1;
+    insert_after_primary(&bundle, &[&make_block(block_type, 2, 0, &[0x82, 0x01])])
+}
+
+// A BCB's operation set is decoded from its whole block, so one that ends
+// short is malformed: the push that carries it fails rather than asking for
+// more, as does the one-shot parse.
+#[test]
+fn a_bcb_whose_operation_set_ends_short_fails_the_push() {
+    let bundle = short_operation_set_bundle(12);
+    let mut parser = BundleParser::default();
+    assert!(matches!(
+        parser.push(Bytes::copy_from_slice(&bundle)),
+        Err(Error::MalformedBlock {
+            block_number: 2,
+            block_type: Type::BlockSecurity,
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse::parse(Bytes::from(bundle)),
+        Err(Error::MalformedBlock {
+            block_number: 2,
+            block_type: Type::BlockSecurity,
+            ..
+        })
+    ));
+}
+
+// A BIB's operation set that ends short is malformed in the same way, found
+// when `finish` decodes it.
+#[test]
+fn a_bib_whose_operation_set_ends_short_fails_the_parse() {
+    let bundle = short_operation_set_bundle(11);
+    let mut parser = BundleParser::default();
+    let Ok(ParserProgress::Ready(whole)) = parser.push(Bytes::copy_from_slice(&bundle)) else {
+        panic!("a whole bundle is ready to finish");
+    };
+    assert!(matches!(
+        parser.finish(whole),
+        Err((
+            _,
+            Error::MalformedBlock {
+                block_number: 2,
+                block_type: Type::BlockIntegrity,
+                ..
+            }
+        ))
     ));
 }
