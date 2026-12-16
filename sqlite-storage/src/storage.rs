@@ -258,10 +258,7 @@ fn to_status(record: i64, stored: StoredStatus) -> Result<BundleStatus, Unreadab
         3 => {
             let source = params.eid(param3)?;
             // The inverse of `from_status`'s `as i64`.
-            let creation_time = stored
-                .param1
-                .filter(|&ms| ms != 0)
-                .map(|ms| DtnTime::new(ms as u64));
+            let creation_time = stored.param1.map(|ms| DtnTime::new(ms as u64));
             let sequence_number = params.present(2, stored.param2)? as u64;
             BundleStatus::AduFragment {
                 source,

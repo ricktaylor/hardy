@@ -84,7 +84,7 @@ impl StatusFields {
             },
             BundleStatusKind::AduFragment => {
                 let source = column.eid("adu_source", self.adu_source)?;
-                let creation_time = match self.adu_ts_ms.filter(|&ms| ms != 0) {
+                let creation_time = match self.adu_ts_ms {
                     Some(ms) => Some(DtnTime::new(column.u64("adu_ts_ms", ms)?)),
                     None => None,
                 };
