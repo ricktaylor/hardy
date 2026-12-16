@@ -224,16 +224,16 @@ pub mod tests {
         let claim_cert = claiming(&[(Tag::Ia5String, "ipn:1.0")]);
         let dns_cert = claiming(&[]);
         let bare_cert = certificate(None);
-        for (cert, node_id) in [
-            (None, Some(&node_id)),
-            (Some(&claim_cert), None),
-            (Some(&dns_cert), Some(&node_id)),
-            (Some(&bare_cert), Some(&node_id)),
+        for (case, cert, node_id) in [
+            ("no certificate", None, Some(&node_id)),
+            ("no SESS_INIT node ID", Some(&claim_cert), None),
+            ("no NODE-ID", Some(&dns_cert), Some(&node_id)),
+            ("no subjectAltName", Some(&bare_cert), Some(&node_id)),
         ] {
             assert_eq!(
                 authenticate(cert, node_id),
                 Authentication::Absent,
-                "{cert:?}, {node_id:?}"
+                "{case}"
             );
         }
     }
