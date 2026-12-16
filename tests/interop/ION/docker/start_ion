@@ -72,8 +72,11 @@ cat > /ion/ion.ionsecrc << EOF
 EOF
 
 # Build bprc with STCP protocol
+# srmode traditional: ION 4.2.0 generates no status reports by default, and
+# the interop suite checks the delivery reports Hardy's pings request.
 cat > /ion/ion.bprc << EOF
 1
+m srmode traditional
 a scheme ipn 'ipnfw' 'ipnadminep'
 a endpoint ipn:${ION_NODE_NUM}.0 x
 a endpoint ipn:${ION_NODE_NUM}.1 x

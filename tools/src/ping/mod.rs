@@ -12,6 +12,7 @@ use crate::{
 mod exec;
 mod payload;
 mod service;
+mod statistics;
 
 /// Send ping bundles to a destination endpoint and measure round-trip times.
 ///
@@ -68,6 +69,15 @@ pub struct Command {
     /// on the primary block for integrity while skipping payload CRC.
     #[arg(long)]
     no_payload_crc: bool,
+
+    /// Wait for each ping's delivery status report as well as its reply
+    ///
+    /// With --count, a ping counts as answered only once both its reply and a
+    /// remote node's report of its delivery have arrived, still bounded by
+    /// --wait. Without it, a report that arrives after the last reply is
+    /// missed by the summary.
+    #[arg(long)]
+    wait_for_delivery_reports: bool,
 
     /// Source EID, naming a service [default: a random ipn endpoint]
     #[arg(short = 'S', long, default_value_t = Source::random(), hide_default_value = true)]

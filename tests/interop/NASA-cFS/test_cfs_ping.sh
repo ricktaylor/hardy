@@ -23,6 +23,8 @@ WORKSPACE_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
 # shellcheck source=../lib/wait.sh
 source "$SCRIPT_DIR/../lib/wait.sh"
+# shellcheck source=../lib/ping.sh
+source "$SCRIPT_DIR/../lib/ping.sh"
 
 # Configuration
 HARDY_NODE_NUM=1
@@ -183,6 +185,11 @@ log_info "Started cFS container: ${CFS_CONTAINER:0:12}"
 # setup step `break` out recording FAIL, so a cFS failure falls through to the
 # summary instead of aborting the whole script.
 TEST1_RESULT="FAIL"
+# TESTS 3 and 4 are skipped: bplib caps payloads at 16 KiB.
+TEST3_RESULT="SKIP"
+TEST4_RESULT="SKIP"
+# TEST 5 is skipped: bplib generates no status reports.
+TEST5_RESULT="SKIP"
 for _ in 1; do
     # Wait until cFS is accepting STCP connections (see lib/wait.sh).
     # start_cfs sends setup/start commands internally.
@@ -407,9 +414,13 @@ echo "============================================================"
 echo ""
 echo "  TEST 1 (Hardy pings cFS via STCP):     $TEST1_RESULT"
 echo "  TEST 2 (cFS pings Hardy via ping_app): ${TEST2_RESULT:-SKIP}"
+echo "  TEST 3 (Hardy pings cFS via STCP, 64 KiB): $TEST3_RESULT"
+echo "  TEST 4 (Hardy pings cFS via STCP, 1 MiB): $TEST4_RESULT"
+echo "  TEST 5 (cFS reports delivery to Hardy): $TEST5_RESULT"
 echo ""
 
-if [ "$TEST1_RESULT" = "PASS" ] && [ "${TEST2_RESULT:-FAIL}" = "PASS" ]; then
+if [ "$TEST1_RESULT" = "PASS" ] && [ "${TEST2_RESULT:-FAIL}" = "PASS" ] \
+    && none_failed "$TEST3_RESULT" "$TEST4_RESULT" "$TEST5_RESULT"; then
     log_info "All interoperability tests passed"
     exit 0
 else

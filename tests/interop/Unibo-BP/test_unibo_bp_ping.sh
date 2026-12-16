@@ -25,6 +25,8 @@ WORKSPACE_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
 # shellcheck source=../lib/wait.sh
 source "$SCRIPT_DIR/../lib/wait.sh"
+# shellcheck source=../lib/ping.sh
+source "$SCRIPT_DIR/../lib/ping.sh"
 
 # Configuration
 HARDY_NODE_NUM=1
@@ -206,6 +208,10 @@ start_unibo -e TCPCL_PORT="$TCPCLV4_PORT"
 # step `break` out recording FAIL, so a peer-side failure falls through to the
 # summary instead of aborting the whole script.
 TEST1_RESULT="FAIL"
+# TESTS 3 and 4 are skipped: unibo-bp-echo drops payloads over 1024 B.
+TEST3_RESULT="SKIP"
+TEST4_RESULT="SKIP"
+TEST5_RESULT="FAIL"
 for _ in 1; do
     log_info "Waiting for Unibo-BP to finish its configuration..."
     if ! wait_for_unibo_ready "$UNIBO_CONTAINER" 60; then
@@ -254,6 +260,13 @@ for _ in 1; do
     else
         log_error "TEST 1 FAILED: Error during ping (exit code $EXIT_CODE)"
     fi
+
+    # TEST 5 (IOP-07): bp ping requests every status report on each ping.
+    delivery_report_test "$BP_BIN" \
+        "ipn:$UNIBO_NODE_NUM.7" \
+        "127.0.0.1:$TCPCLV4_PORT" \
+        --source "ipn:$HARDY_NODE_NUM.12345"
+    TEST5_RESULT="$REPORT_RESULT"
 done
 
 if [ "$TEST1_RESULT" = "FAIL" ] && [ -n "$UNIBO_CONTAINER" ]; then
@@ -375,9 +388,13 @@ echo "============================================================"
 echo ""
 echo "  TEST 1 (Hardy pings Unibo-BP): $TEST1_RESULT"
 echo "  TEST 2 (Unibo-BP pings Hardy): $TEST2_RESULT"
+echo "  TEST 3 (Hardy pings Unibo-BP, 64 KiB): $TEST3_RESULT"
+echo "  TEST 4 (Hardy pings Unibo-BP, 1 MiB): $TEST4_RESULT"
+echo "  TEST 5 (Unibo-BP reports delivery to Hardy): $TEST5_RESULT"
 echo ""
 
-if [ "$TEST1_RESULT" = "PASS" ] && [ "$TEST2_RESULT" = "PASS" ]; then
+if [ "$TEST1_RESULT" = "PASS" ] && [ "$TEST2_RESULT" = "PASS" ] \
+    && none_failed "$TEST3_RESULT" "$TEST4_RESULT" "$TEST5_RESULT"; then
     log_info "All interoperability tests passed"
     exit 0
 else
