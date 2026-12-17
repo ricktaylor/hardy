@@ -10396,6 +10396,31 @@ async fn a_fragment_of_an_adu_over_the_size_cap_is_dropped() {
     );
 }
 
+// A rebuilt whole the size cap refuses, its ADU under the cap, is deleted
+// and reported as "Depleted storage".
+#[cfg(feature = "rfc9173")]
+#[tokio::test]
+async fn a_reassembled_bundle_over_the_size_cap_is_reported() {
+    let (inbound, plaintext) = unclocked_with_bundle_age();
+    let (first, second) = fragments(&inbound, 3072);
+    // The ADU and each fragment are under the cap; the whole is over it.
+    let adu = u64::try_from(plaintext.len()).unwrap();
+    let whole = u64::try_from(inbound.len()).unwrap();
+    let cap = adu.midpoint(whole);
+    let (retentions, retained_rx) = FragmentRetentions::new();
+    let (bpa, cla, _, _, sent_rx) =
+        keyed_node_under(NonZeroU64::new(cap), Vec::new(), None, Some(retentions)).await;
+
+    receive_in(&cla, first, 1).await;
+    retained(&retained_rx).await;
+    receive_in(&cla, second, 1).await;
+    let status = sent_status_report(&sent_rx).await;
+    assert!(status.deleted.is_some(), "deletion asserted");
+    assert_eq!(status.reason, ReasonCode::DepletedStorage);
+
+    bpa.shutdown().await;
+}
+
 // A Classifier claims a transit fragment set for reassembly here
 // (`MetadataDelta::reassemble`): the fragments are held, and the whole is
 // rebuilt and forwarded as routed, the operation over its payload untouched.

@@ -70,10 +70,14 @@ impl Dispatcher {
         // restart orphan, where it loses as a duplicate.
         match Box::pin(self.process_received_bundle(&mut data, metadata)).await {
             Received::Dispatched | Received::Disposed => {}
-            // A reassembled ADU has no live transfer to refuse (the one
-            // reachable refusal is the size cap — the refusal site logs it).
+            // A reassembled ADU has no live transfer to refuse. The one
+            // reachable refusal is the size cap, on a whole over the cap
+            // whose ADU is under it: the refusal site logs it, and it is
+            // reported as a fragment the cap drops is.
             Received::Refused => {
                 warn!("Reassembled bundle refused, deleted");
+                self.report_bundle_deletion(&bundle, ReasonCode::DepletedStorage)
+                    .await;
             }
         }
         self.store.delete_data(&storage_name).await;
