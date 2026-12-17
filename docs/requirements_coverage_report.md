@@ -245,7 +245,7 @@ Implementing crates: `bpv7`, `bpa`, `bpa-server`. [bpv7 coverage report](../bpv7
 | **2.1.3** | No BPSec blocks added to a fragment | Done | `tests/bpsec/tests/pics_default.rs::pics_56_1_cannot_add_bcb_to_fragment`, `pics_56_1b_cannot_add_bib_to_fragment` |
 | **2.1.4** | Signing as security source | Done | `bpv7/tests/rfc9173.rs::test_sign_then_encrypt`, `test_sign_primary_block_with_crc`; `pics_2_1_source_sign_payload_and_bundle_age` |
 | **2.1.5** | Encryption as security source | Done | `pics_2_3_source_encrypt_payload_and_bundle_age`, `bpv7/tests/rfc9173.rs::test_sign_then_encrypt` |
-| **2.1.6** | Integrator-supplied key material | Done | `bpa/tests/forward.rs` and `bpa/tests/pipeline.rs` key-provider fixtures; `bpa-server/src/bpsec.rs` tests |
+| **2.1.6** | Integrator-supplied key material | Done | `bpa/tests/forward.rs` and `bpa/tests/pipeline.rs` key-provider fixtures; `bpa-server/src/bpsec/` tests |
 | **2.1.7** | Keyless forwarding; Bundle Age liveness rule | Done | `bpa/tests/forward.rs::keyless_relay_forwards_a_signed_then_encrypted_bundle`, `keyless_relay_forwards_an_encrypted_hop_count_unchanged`; `bpa/src/bundle/parse.rs::nokey_hop_count_passes_ingress_unread` |
 | **2.1.8** | Verify on reception; RFC 9172 §5.1.1 failure handling | Done | `bpa/src/dispatcher/validate.rs::deferred_bib_verifies_over_stream`, `deferred_bib_tamper_fails`; `bpv7/tests/checks.rs::corrupt_covered_bib_is_failure_dropped` |
 | **2.1.9** | Decrypted payload never exposed to filters | Done | `bpa/tests/filter_dispositions.rs::an_encrypted_payload_has_no_peek` |

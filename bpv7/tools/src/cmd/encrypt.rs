@@ -1,5 +1,11 @@
 use super::*;
-use hardy_bpv7::{bpsec::encryptor::Encryptor, eid::Eid};
+use hardy_bpv7::{
+    bpsec::{
+        encryptor::{Context, Encryptor},
+        rfc9173::{AesVariant, BcbAesGcm},
+    },
+    eid::Eid,
+};
 mod rfc9173 {
     use super::*;
 
@@ -50,6 +56,27 @@ mod rfc9173 {
             flags
         }
     }
+
+    /// The AES-GCM variant a BCB encrypts under, by its JWK `alg` name.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+    pub enum ArgAlg {
+        /// AES-128 in Galois/Counter Mode
+        #[value(name = "A128GCM")]
+        A128GCM,
+
+        /// AES-256 in Galois/Counter Mode
+        #[value(name = "A256GCM")]
+        A256GCM,
+    }
+
+    impl From<ArgAlg> for AesVariant {
+        fn from(alg: ArgAlg) -> Self {
+            match alg {
+                ArgAlg::A128GCM => AesVariant::A128GCM,
+                ArgAlg::A256GCM => AesVariant::A256GCM,
+            }
+        }
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -82,6 +109,10 @@ pub struct Command {
     #[arg(short, long, value_delimiter = ',')]
     flags: Vec<rfc9173::ArgFlags>,
 
+    /// The AES-GCM variant to encrypt under with key wrap, by its JWK `alg` name, A256GCM if omitted; a direct key encrypts under the one its `alg` names, A256GCM without one
+    #[arg(long, value_name = "ALG")]
+    alg: Option<rfc9173::ArgAlg>,
+
     /// The bundle file containing the block to sign, '-' to use stdin.
     input: io::Input,
 }
@@ -98,15 +129,21 @@ impl Command {
         } = parse_with_keys(data, &key_store)
             .map_err(|e| anyhow::anyhow!("Failed to parse bundle: {e}"))?;
 
+        let mut context = if keys::names_key_wrap(&key) {
+            BcbAesGcm::wrapped(&key)
+        } else {
+            BcbAesGcm::direct(&key)
+        }
+        .aad_scope_flags(rfc9173::ArgFlags::to_scope_flags(&self.flags));
+        if let Some(alg) = self.alg {
+            context = context.aes_variant(alg.into());
+        }
         let mut encryptor = Encryptor::new(&raw, &data);
         encryptor
             .encrypt_block(
                 self.block,
-                hardy_bpv7::bpsec::encryptor::Context::AES_GCM(rfc9173::ArgFlags::to_scope_flags(
-                    &self.flags,
-                )),
+                Context::AES_GCM(context),
                 self.source.unwrap_or_else(|| raw.primary.id.source.clone()),
-                &key,
             )
             .map_err(|e| anyhow::anyhow!("Failed to encrypt block: {e}"))?;
 

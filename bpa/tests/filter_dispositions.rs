@@ -1425,7 +1425,8 @@ async fn a_held_peek_reaches_the_deferred_payload_bib() {
         Bundle,
         bpsec::{
             // Aliased: the block `Type` is this file's.
-            key::{Key, KeyAlgorithm, KeySet, KeySource, Operation, Type as KeyType},
+            key::{Algorithm, Key, KeySet, KeySource, Operation, Type as KeyType},
+            rfc9173::BibHmacSha2,
             signer::{Context, Signer},
         },
     };
@@ -1445,8 +1446,7 @@ async fn a_held_peek_reaches_the_deferred_payload_bib() {
     SysRng.try_fill_bytes(&mut key_bytes).unwrap();
     let key = Key {
         key_type: KeyType::octet_sequence(key_bytes),
-        key_algorithm: Some(KeyAlgorithm::HS256),
-        enc_algorithm: None,
+        key_algorithm: Some(Algorithm::HS256),
         operations: Some([Operation::Sign, Operation::Verify].into_iter().collect()),
         id: None,
         key_use: None,
@@ -1460,9 +1460,8 @@ async fn a_held_peek_reaches_the_deferred_payload_bib() {
     signer
         .sign_block(
             1,
-            Context::HMAC_SHA2(Default::default()),
+            Context::HMAC_SHA2(BibHmacSha2::direct(&key)),
             SOURCE.parse().unwrap(),
-            &key,
         )
         .expect("sign the payload");
     let signed = Bytes::from(signer.rebuild().expect("rebuild the signed bundle"));
@@ -1496,7 +1495,8 @@ async fn an_encrypted_payload_has_no_peek() {
     use hardy_bpv7::bpsec::{
         encryptor::{Context, Encryptor},
         // Aliased: the block `Type` is this file's.
-        key::{EncAlgorithm, Key, Operation, Type as KeyType},
+        key::{Algorithm, Key, Operation, Type as KeyType},
+        rfc9173::BcbAesGcm,
     };
     use rand::{TryRng, rngs::SysRng};
 
@@ -1506,8 +1506,7 @@ async fn an_encrypted_payload_has_no_peek() {
     SysRng.try_fill_bytes(&mut key_bytes).unwrap();
     let key = Key {
         key_type: KeyType::octet_sequence(key_bytes),
-        key_algorithm: None,
-        enc_algorithm: Some(EncAlgorithm::A256GCM),
+        key_algorithm: Some(Algorithm::A256GCM),
         operations: Some([Operation::Encrypt].into_iter().collect()),
         id: None,
         key_use: None,
@@ -1520,9 +1519,8 @@ async fn an_encrypted_payload_has_no_peek() {
     encryptor
         .encrypt_block(
             1,
-            Context::AES_GCM(Default::default()),
+            Context::AES_GCM(BcbAesGcm::direct(&key)),
             SOURCE.parse().unwrap(),
-            &key,
         )
         .expect("encrypt the payload");
     let encrypted = Bytes::from(encryptor.rebuild().expect("rebuild the encrypted bundle"));

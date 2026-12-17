@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use hardy_bpv7::bpsec::SecurityService;
 use hardy_eid_patterns::EidPattern;
 use serde::{Deserialize, Serialize};
 
@@ -25,7 +26,8 @@ pub struct BPSecConfig {
     pub bindings: Vec<KeyBindingConfig>,
 }
 
-/// A single key binding: an EID pattern, a security role, and the bound key ids.
+/// A single key binding: an EID pattern, a security role, the security
+/// service it is for, and the bound key ids.
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct KeyBindingConfig {
@@ -34,15 +36,22 @@ pub struct KeyBindingConfig {
     pub pattern: EidPattern,
 
     /// Security role: "verifier" (default), "acceptor", or "source".
-    /// The role gates which operations keys are released for: a verifier
+    /// The role decides which operations keys are released for: a verifier
     /// releases keys only to verify BIBs, so BCBs ride through encrypted;
     /// an acceptor additionally releases decrypt keys.
     #[serde(default)]
     pub role: SecurityRole,
 
-    /// Key IDs (kids) bound to this pattern.
-    /// The BPSec backend selects the right key by matching the
-    /// required operation against each key's `key_ops` field.
+    /// Security service: "integrity" (BIBs) or "confidentiality" (BCBs),
+    /// both if absent. A binding that lists a key-encryption key names
+    /// one, since RFC 9173 Section 6.2 forbids a KEK to encrypt keys for
+    /// different security contexts.
+    #[serde(default)]
+    pub service: Option<SecurityService>,
+
+    /// Key IDs (kids) bound to this pattern, released in this order for
+    /// the operations each key's `key_ops` lists. Each key's `key_ops`
+    /// lists an operation the binding releases keys for.
     #[serde(default)]
     pub keys: Vec<String>,
 }

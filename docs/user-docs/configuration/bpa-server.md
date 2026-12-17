@@ -285,6 +285,68 @@ ipn-legacy-nodes:
   - "ipn:[100-199].*"    # Nodes 100-199 (range pattern)
 ```
 
+## `bpsec` — Bundle Security Keys
+
+The keys the BPA verifies and accepts BPSec operations ([RFC 9172](https://datatracker.ietf.org/doc/html/rfc9172)) with, under the RFC 9173 security contexts BIB-HMAC-SHA2 and BCB-AES-GCM, and the bindings that say which security sources each key serves. Without this section the BPA holds no keys: it verifies no BIB and decrypts no BCB, and forwards both intact.
+
+| Key | Valid Values | Default | Description |
+|-----|-------------|---------|-------------|
+| `keys-file` | File path | *(required)* | A JWK Set ([RFC 7517 §5](https://datatracker.ietf.org/doc/html/rfc7517#section-5)) holding the keys. Restrict it to its owner (mode `0600`): a file that group or others can read is logged as a warning. |
+| `watch` | `native`, `poll`, `none` | `native` | Monitor the key file for changes and reload automatically: `native` uses OS file events, `poll` checks periodically (works in Docker), `none` disables reloading. |
+| `bindings` | List of bindings | `[]` | Which keys serve which security sources, as below. |
+
+Each binding:
+
+| Key | Valid Values | Default | Description |
+|-----|-------------|---------|-------------|
+| `match` | EID pattern string | *(required)* | Matches the security source of a BIB or BCB. |
+| `role` | `verifier`, `acceptor`, `source` | `verifier` | `verifier` releases keys only to verify BIBs, so BCBs are forwarded encrypted; `acceptor` also releases keys to decrypt BCBs, whose targets are rewritten as plaintext and the BCB removed; `source` releases keys only to sign and encrypt, never to verify or decrypt. |
+| `service` | `integrity`, `confidentiality` | both | The security service the binding is for: `integrity` for BIBs, `confidentiality` for BCBs. A binding that lists a key-encryption key must name one. |
+| `keys` | List of key ids (`kid`) | *(required)* | The keys the binding releases, in the order they are tried. |
+
+For each BIB or BCB, the binding that decides is the most specific one whose `match` matches the operation's security source and whose `service` covers it. A binding that names its `service` comes before an equally specific one that does not, so two bindings of one pattern can hold the keys of each service; among bindings equal in both, the first in the file decides. Its `role` decides whether it releases keys for the operation at all, and if it does, it releases each of its `keys` whose `key_ops` lists the operation, in the order of `keys`. A security context passes over a released key that does not fit the operation and tries the next; under key wrap it also passes over a key-encryption key that does not unwrap the wrapped key, so a binding can hold an old and a new key-encryption key across a key rollover.
+
+The key file says what each key is and what it may be used for; the bindings say which security sources it serves. Each key in the file is a symmetric key (`"kty": "oct"`) with a `kid`, an `alg` ([RFC 7517 §4.4](https://datatracker.ietf.org/doc/html/rfc7517#section-4.4)) naming the one algorithm it is used with, since RFC 9173 §6.2 forbids one key to be used for different algorithms, and a `key_ops` list ([RFC 7517 §4.3](https://datatracker.ietf.org/doc/html/rfc7517#section-4.3)) of the operations it may be used for. The BPA ignores the key's `use`. A key whose `key_ops` lists `wrapKey` or `unwrapKey` is a key-encryption key: it wraps and unwraps the key of a BIB or BCB (AES key wrap, [RFC 3394](https://datatracker.ietf.org/doc/html/rfc3394)), whichever variant the block names.
+
+| `alg` | Key | Operations | Length |
+|-------|-----|------------|--------|
+| `HS256`, `HS384`, `HS512` | An HMAC key that signs and verifies BIBs directly, with HMAC 256/256, 384/384 or 512/512. | `sign`, `verify` | Any |
+| `A128GCM`, `A256GCM` | An AES-GCM key that encrypts and decrypts BCBs directly. | `encrypt`, `decrypt` | 16 or 32 bytes |
+| `A128KW`, `A192KW`, `A256KW` | A key-encryption key. | `wrapKey`, `unwrapKey` | 16, 24 or 32 bytes |
+
+The BPA refuses to start on a key file that holds a key that is not symmetric or is empty, a key without `key_ops`, a key without an `alg` or whose `alg` is not one of those above, a key that is not the length its `alg` fixes, a key whose `key_ops` lists an operation its `alg` does not serve, as above, or two keys with the same `kid`; a key without a `kid` is skipped with a warning. An HMAC key may be any length: RFC 9173's own examples (Appendix A) sign with a 16-byte key. It also refuses a binding that lists no keys or names an unknown `kid`; a `verifier` binding for `confidentiality`, since a verifier releases keys only to verify BIBs; a binding that lists a key whose `key_ops` lists none of the operations the binding releases keys for, which are `verify` and `unwrapKey` for a `verifier`, `verify`, `decrypt` and `unwrapKey` for an `acceptor`, and `sign`, `encrypt` and `wrapKey` for a `source`, a binding that names its `service` keeping only the operation of that service and the key wrap; a binding that lists a key-encryption key without naming its `service`; and a key-encryption key bound for `integrity` by one binding and for `confidentiality` by another: RFC 9173 §6.2 forbids a key-encryption key to encrypt keys for different security contexts.
+
+While the file is watched, a change reloads it and logs `Keys reloaded successfully`. A change that fails any of these checks, or that the BPA cannot read or parse, is logged as an error ending `Keeping previous keys.`, and the keys in force are kept. A bundle already being processed keeps the keys it started with. Only the key file is watched: a change to `bindings` takes effect at the next start.
+
+Example, verifying and decrypting what every IPN node protects, except that node 7's BCBs are forwarded encrypted:
+
+```yaml
+bpsec:
+  keys-file: /etc/hardy/keys.jwks
+  bindings:
+    - match: "ipn:*.*"
+      role: acceptor
+      keys: ["fleet-hmac"]
+    - match: "ipn:*.*"
+      role: acceptor
+      service: confidentiality
+      keys: ["fleet-kek"]
+    - match: "ipn:7.*"
+      role: verifier
+      keys: ["fleet-hmac"]
+```
+
+with the key file:
+
+```json
+{
+  "keys": [
+    { "kid": "fleet-hmac", "kty": "oct", "k": "…", "alg": "HS384", "key_ops": ["verify"] },
+    { "kid": "fleet-kek", "kty": "oct", "k": "…", "alg": "A256KW", "key_ops": ["unwrapKey"] }
+  ]
+}
+```
+
 ## Complete Example
 
 A production-ready configuration. Its PostgreSQL metadata and S3 bundle backends are not in a default build: build `hardy-bpa-server` with the `postgres-storage` and `s3-storage` features to load it.

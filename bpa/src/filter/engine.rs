@@ -389,6 +389,8 @@ fn rewrite(
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "rfc9173")]
+    use core::iter::empty;
+    #[cfg(feature = "rfc9173")]
     use core::num::NonZeroU8;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -410,7 +412,8 @@ mod tests {
     use hardy_bpv7::{
         bpsec::{
             encryptor::{Context, Encryptor},
-            key::{EncAlgorithm, Key, Operation, Type},
+            key::{Algorithm, Key, Operation, Type},
+            rfc9173::BcbAesGcm,
         },
         hop_info::HopInfo,
     };
@@ -1085,8 +1088,7 @@ mod tests {
         SysRng.try_fill_bytes(&mut k).unwrap();
         let key = Key {
             key_type: Type::octet_sequence(k),
-            key_algorithm: None,
-            enc_algorithm: Some(EncAlgorithm::A256GCM),
+            key_algorithm: Some(Algorithm::A256GCM),
             operations: Some([Operation::Encrypt].into_iter().collect()),
             id: Some("ipn:1.1".into()),
             key_use: None,
@@ -1109,9 +1111,8 @@ mod tests {
         encryptor
             .encrypt_block(
                 hop_count,
-                Context::AES_GCM(Default::default()),
+                Context::AES_GCM(BcbAesGcm::direct(&key)),
                 "ipn:1.1".parse().unwrap(),
-                &key,
             )
             .unwrap();
         let data = encryptor.rebuild().unwrap();
@@ -1222,9 +1223,13 @@ mod tests {
 
     #[cfg(feature = "rfc9173")]
     impl KeySource for CountingKeys {
-        fn key<'a>(&'a self, _source: &Eid, _operations: &[Operation]) -> Option<&'a Key> {
+        fn keys<'a>(
+            &'a self,
+            _source: &Eid,
+            _operations: &'a [Operation],
+        ) -> Box<dyn Iterator<Item = &'a Key> + 'a> {
             self.0.fetch_add(1, Ordering::Relaxed);
-            None
+            Box::new(empty())
         }
     }
 

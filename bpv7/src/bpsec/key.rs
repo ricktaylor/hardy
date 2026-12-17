@@ -10,18 +10,27 @@ use crate::{HashSet, eid};
 /// A key source is `Send + Sync`, so one source can serve every stage that
 /// processes a bundle, across `await` points and threads.
 pub trait KeySource: Send + Sync {
-    /// Returns the key for `operations` from the security source `source`,
-    /// or `None` when this source has none.
+    /// Returns the keys for `operations` from the security source `source`,
+    /// in the order a security context tries them, and none when this
+    /// source has none.
     ///
-    /// A security context treats a returned key that does not fit its
+    /// A security context passes over a returned key that does not fit its
     /// operation, by its algorithm, type or length, or under key wrap by a
-    /// `key_ops` that does not list `unwrapKey`, as none
-    /// ([`Error::NoKey`](crate::bpsec::Error::NoKey)). A verification or
-    /// decryption that fails with a key that fits indicates corruption.
-    fn key<'a>(&'a self, source: &eid::Eid, operations: &[Operation]) -> Option<&'a Key>;
+    /// `key_ops` that does not list `unwrapKey`. In direct mode it uses the
+    /// first key that fits; under key wrap it tries each key that fits until
+    /// one unwraps the wrapped key. No key that fits is
+    /// [`Error::NoKey`](crate::bpsec::Error::NoKey); a verification or
+    /// decryption that fails with the keys that fit indicates corruption.
+    fn keys<'a>(
+        &'a self,
+        source: &eid::Eid,
+        operations: &'a [Operation],
+    ) -> Box<dyn Iterator<Item = &'a Key> + 'a>;
 }
 
-/// A collection of cryptographic keys that implements [`KeySource`] by linear search.
+/// A collection of cryptographic keys that implements [`KeySource`] alike
+/// for every security source: it returns, in order, each key whose
+/// `key_ops` lists one of the operations.
 #[derive(Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct KeySet {
@@ -38,14 +47,16 @@ impl KeySet {
 }
 
 impl KeySource for KeySet {
-    fn key<'a>(&'a self, _source: &eid::Eid, operations: &[Operation]) -> Option<&'a Key> {
-        self.keys.iter().find(|k| {
-            if let Some(key_operations) = &k.operations {
+    fn keys<'a>(
+        &'a self,
+        _source: &eid::Eid,
+        operations: &'a [Operation],
+    ) -> Box<dyn Iterator<Item = &'a Key> + 'a> {
+        Box::new(self.keys.iter().filter(|k| {
+            k.operations.as_ref().is_some_and(|key_operations| {
                 operations.iter().any(|op| key_operations.contains(op))
-            } else {
-                false
-            }
-        })
+            })
+        }))
     }
 }
 
@@ -57,13 +68,9 @@ pub struct Key {
     #[cfg_attr(feature = "serde", serde(flatten))]
     pub key_type: Type,
 
-    /// The key management algorithm, if applicable.
+    /// The algorithm the key is used with (JWK `alg`), if it names one.
     #[cfg_attr(feature = "serde", serde(flatten))]
-    pub key_algorithm: Option<KeyAlgorithm>,
-
-    /// The content encryption algorithm, if applicable.
-    #[cfg_attr(feature = "serde", serde(flatten))]
-    pub enc_algorithm: Option<EncAlgorithm>,
+    pub key_algorithm: Option<Algorithm>,
 
     /// Permitted operations for this key (e.g., sign, verify, encrypt, decrypt).
     #[cfg_attr(feature = "serde", serde(rename = "key_ops"))]
@@ -232,15 +239,15 @@ pub enum Operation {
     Unknown,
 }
 
-/// Key management algorithm (`alg`) for BPSec key wrapping and HMAC operations.
-#[allow(non_camel_case_types)]
+/// JWK algorithm (`alg`, [RFC 7517 Section 4.4]): the one algorithm a key
+/// is used with, by its name in the registry of [RFC 7518 Section 7.1].
+///
+/// [RFC 7517 Section 4.4]: https://datatracker.ietf.org/doc/html/rfc7517#section-4.4
+/// [RFC 7518 Section 7.1]: https://datatracker.ietf.org/doc/html/rfc7518#section-7.1
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(tag = "alg"))]
-pub enum KeyAlgorithm {
-    /// Direct use of a shared symmetric key (no key wrapping).
-    #[cfg_attr(feature = "serde", serde(rename = "dir"))]
-    Direct,
+pub enum Algorithm {
     /// AES-128 Key Wrap.
     A128KW,
     /// AES-192 Key Wrap.
@@ -253,48 +260,48 @@ pub enum KeyAlgorithm {
     HS384,
     /// HMAC using SHA-512.
     HS512,
-    /// HMAC-SHA256 key derivation with AES-128 Key Wrap.
-    #[cfg_attr(feature = "serde", serde(rename = "HS256+A128KW"))]
-    HS256_A128KW,
-    /// HMAC-SHA256 key derivation with AES-192 Key Wrap.
-    #[cfg_attr(feature = "serde", serde(rename = "HS256+A192KW"))]
-    HS256_A192KW,
-    /// HMAC-SHA256 key derivation with AES-256 Key Wrap.
-    #[cfg_attr(feature = "serde", serde(rename = "HS256+A256KW"))]
-    HS256_A256KW,
-    /// HMAC-SHA384 key derivation with AES-128 Key Wrap.
-    #[cfg_attr(feature = "serde", serde(rename = "HS384+A128KW"))]
-    HS384_A128KW,
-    /// HMAC-SHA384 key derivation with AES-192 Key Wrap.
-    #[cfg_attr(feature = "serde", serde(rename = "HS384+A192KW"))]
-    HS384_A192KW,
-    /// HMAC-SHA384 key derivation with AES-256 Key Wrap.
-    #[cfg_attr(feature = "serde", serde(rename = "HS384+A256KW"))]
-    HS384_A256KW,
-    /// HMAC-SHA512 key derivation with AES-128 Key Wrap.
-    #[cfg_attr(feature = "serde", serde(rename = "HS512+A128KW"))]
-    HS512_A128KW,
-    /// HMAC-SHA512 key derivation with AES-192 Key Wrap.
-    #[cfg_attr(feature = "serde", serde(rename = "HS512+A192KW"))]
-    HS512_A192KW,
-    /// HMAC-SHA512 key derivation with AES-256 Key Wrap.
-    #[cfg_attr(feature = "serde", serde(rename = "HS512+A256KW"))]
-    HS512_A256KW,
+    /// AES-128 in Galois/Counter Mode.
+    A128GCM,
+    /// AES-256 in Galois/Counter Mode.
+    A256GCM,
     /// Unrecognized algorithm.
     #[cfg_attr(feature = "serde", serde(other))]
     Unknown,
 }
 
-/// Content encryption algorithm (`enc`) for BPSec confidentiality operations.
-#[derive(Debug, Clone, Copy)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
-#[cfg_attr(feature = "serde", serde(tag = "enc"))]
-pub enum EncAlgorithm {
-    /// AES-128 in Galois/Counter Mode.
-    A128GCM,
-    /// AES-256 in Galois/Counter Mode.
-    A256GCM,
-    /// Unrecognized encryption algorithm.
-    #[cfg_attr(feature = "serde", serde(other))]
-    Unknown,
+impl Algorithm {
+    /// The length in bytes that [RFC 7518] fixes for a key used with this
+    /// algorithm: the key-encryption key's for an AES key wrap
+    /// ([Section 4.4]), the content-encryption key's for AES-GCM
+    /// ([Section 5.3]). `None` for an HMAC, whose key length RFC 7518 does
+    /// not fix, and for an unknown algorithm.
+    ///
+    /// [RFC 7518]: https://datatracker.ietf.org/doc/html/rfc7518
+    /// [Section 4.4]: https://datatracker.ietf.org/doc/html/rfc7518#section-4.4
+    /// [Section 5.3]: https://datatracker.ietf.org/doc/html/rfc7518#section-5.3
+    pub fn key_size(self) -> Option<usize> {
+        match self {
+            Self::A128KW | Self::A128GCM => Some(16),
+            Self::A192KW => Some(24),
+            Self::A256KW | Self::A256GCM => Some(32),
+            Self::HS256 | Self::HS384 | Self::HS512 | Self::Unknown => None,
+        }
+    }
+
+    /// The key operations ([RFC 7517 Section 4.3]) a key used with this
+    /// algorithm serves: `sign` and `verify` for an HMAC, `encrypt` and
+    /// `decrypt` for AES-GCM, `wrapKey` and `unwrapKey` for an AES key
+    /// wrap, and none for an unknown algorithm.
+    ///
+    /// [RFC 7517 Section 4.3]: https://datatracker.ietf.org/doc/html/rfc7517#section-4.3
+    pub fn operations(self) -> &'static [Operation] {
+        match self {
+            Self::HS256 | Self::HS384 | Self::HS512 => &[Operation::Sign, Operation::Verify],
+            Self::A128GCM | Self::A256GCM => &[Operation::Encrypt, Operation::Decrypt],
+            Self::A128KW | Self::A192KW | Self::A256KW => {
+                &[Operation::WrapKey, Operation::UnwrapKey]
+            }
+            Self::Unknown => &[],
+        }
+    }
 }

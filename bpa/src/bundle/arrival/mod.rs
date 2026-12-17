@@ -1083,7 +1083,8 @@ mod tests {
     use hardy_bpv7::{
         bpsec::{
             encryptor::{self, Encryptor},
-            key::{self, EncAlgorithm, Key, KeyAlgorithm, KeySet, Operation},
+            key::{self, Algorithm, Key, KeySet, Operation},
+            rfc9173::{BcbAesGcm, BibHmacSha2},
             signer::{self, Signer},
         },
         crc::CrcType,
@@ -1109,8 +1110,7 @@ mod tests {
         SysRng.try_fill_bytes(&mut key_bytes).unwrap();
         let key = Key {
             key_type: key::Type::octet_sequence(key_bytes),
-            key_algorithm: None,
-            enc_algorithm: Some(EncAlgorithm::A256GCM),
+            key_algorithm: Some(Algorithm::A256GCM),
             operations: Some(
                 [Operation::Encrypt, Operation::Decrypt]
                     .into_iter()
@@ -1155,9 +1155,8 @@ mod tests {
         encryptor
             .encrypt_block(
                 hop_block,
-                encryptor::Context::AES_GCM(Default::default()),
+                encryptor::Context::AES_GCM(BcbAesGcm::direct(&key)),
                 "ipn:0.2.1".parse().unwrap(),
-                &key,
             )
             .expect("encrypt the Hop Count block");
         let encrypted = Bytes::from(encryptor.rebuild().expect("rebuild the encrypted bundle"));
@@ -1250,8 +1249,7 @@ mod tests {
             Protection::Signed => {
                 let key = Key {
                     key_type: key::Type::octet_sequence(k),
-                    key_algorithm: Some(KeyAlgorithm::HS256),
-                    enc_algorithm: None,
+                    key_algorithm: Some(Algorithm::HS256),
                     operations: Some([Operation::Sign, Operation::Verify].into_iter().collect()),
                     id: None,
                     key_use: None,
@@ -1260,9 +1258,8 @@ mod tests {
                 signer
                     .sign_block(
                         number,
-                        signer::Context::HMAC_SHA2(Default::default()),
+                        signer::Context::HMAC_SHA2(BibHmacSha2::direct(&key)),
                         source,
-                        &key,
                     )
                     .expect("sign the block");
                 signer.rebuild().expect("rebuild the signed bundle")
@@ -1270,8 +1267,7 @@ mod tests {
             Protection::Encrypted => {
                 let key = Key {
                     key_type: key::Type::octet_sequence(k),
-                    key_algorithm: None,
-                    enc_algorithm: Some(EncAlgorithm::A256GCM),
+                    key_algorithm: Some(Algorithm::A256GCM),
                     operations: Some(
                         [Operation::Encrypt, Operation::Decrypt]
                             .into_iter()
@@ -1284,9 +1280,8 @@ mod tests {
                 encryptor
                     .encrypt_block(
                         number,
-                        encryptor::Context::AES_GCM(Default::default()),
+                        encryptor::Context::AES_GCM(BcbAesGcm::direct(&key)),
                         source,
-                        &key,
                     )
                     .expect("encrypt the block");
                 encryptor.rebuild().expect("rebuild the encrypted bundle")
@@ -1662,8 +1657,7 @@ mod tests {
         SysRng.try_fill_bytes(&mut k).unwrap();
         let key = Key {
             key_type: key::Type::octet_sequence(k),
-            key_algorithm: Some(KeyAlgorithm::HS256),
-            enc_algorithm: None,
+            key_algorithm: Some(Algorithm::HS256),
             operations: Some([Operation::Sign, Operation::Verify].into_iter().collect()),
             id: None,
             key_use: None,
@@ -1708,9 +1702,8 @@ mod tests {
         signer
             .sign_block(
                 signed_block,
-                signer::Context::HMAC_SHA2(Default::default()),
+                signer::Context::HMAC_SHA2(BibHmacSha2::direct(&key)),
                 "ipn:1.2".parse().unwrap(),
-                &key,
             )
             .expect("sign the block");
         let signed = signer.rebuild().expect("rebuild the signed bundle");
@@ -2359,8 +2352,7 @@ mod tests {
         SysRng.try_fill_bytes(&mut key_bytes).unwrap();
         let key = Key {
             key_type: key::Type::octet_sequence(key_bytes),
-            key_algorithm: None,
-            enc_algorithm: Some(EncAlgorithm::A256GCM),
+            key_algorithm: Some(Algorithm::A256GCM),
             operations: Some([Operation::Encrypt].into_iter().collect()),
             id: None,
             key_use: None,
@@ -2373,9 +2365,8 @@ mod tests {
         encryptor
             .encrypt_block(
                 1,
-                encryptor::Context::AES_GCM(Default::default()),
+                encryptor::Context::AES_GCM(BcbAesGcm::direct(&key)),
                 "ipn:1.2".parse().unwrap(),
-                &key,
             )
             .expect("encrypt the payload");
         let encrypted = Bytes::from(encryptor.rebuild().expect("rebuild the encrypted bundle"));
@@ -2533,9 +2524,8 @@ mod tests {
         signer
             .sign_block(
                 1,
-                signer::Context::HMAC_SHA2(Default::default()),
+                signer::Context::HMAC_SHA2(BibHmacSha2::direct(sign_key)),
                 "ipn:1.2".parse().unwrap(),
-                sign_key,
             )
             .unwrap();
         let data = signer.rebuild().unwrap();
@@ -2547,9 +2537,8 @@ mod tests {
         encryptor
             .encrypt_block(
                 1,
-                encryptor::Context::AES_GCM(Default::default()),
+                encryptor::Context::AES_GCM(BcbAesGcm::direct(enc_key)),
                 "ipn:1.2".parse().unwrap(),
-                enc_key,
             )
             .unwrap();
         let data = encryptor.rebuild().unwrap();
@@ -2558,17 +2547,12 @@ mod tests {
 
     // A generated key for `operations`, its value immaterial.
     #[cfg(feature = "rfc9173")]
-    fn generated_key(
-        algorithm: Option<KeyAlgorithm>,
-        enc: Option<EncAlgorithm>,
-        operations: [Operation; 2],
-    ) -> Key {
+    fn generated_key(algorithm: Algorithm, operations: [Operation; 2]) -> Key {
         let mut k = vec![0u8; 32];
         SysRng.try_fill_bytes(&mut k).unwrap();
         Key {
             key_type: key::Type::octet_sequence(k),
-            key_algorithm: algorithm,
-            enc_algorithm: enc,
+            key_algorithm: Some(algorithm),
             operations: Some(operations.into_iter().collect()),
             id: None,
             key_use: None,
@@ -2581,16 +2565,8 @@ mod tests {
     #[cfg(feature = "rfc9173")]
     #[tokio::test]
     async fn the_payload_verify_stage_checks_only_plaintext_it_can() {
-        let sign_key = generated_key(
-            Some(KeyAlgorithm::HS256),
-            None,
-            [Operation::Sign, Operation::Verify],
-        );
-        let enc_key = generated_key(
-            None,
-            Some(EncAlgorithm::A256GCM),
-            [Operation::Encrypt, Operation::Decrypt],
-        );
+        let sign_key = generated_key(Algorithm::HS256, [Operation::Sign, Operation::Verify]);
+        let enc_key = generated_key(Algorithm::A256GCM, [Operation::Encrypt, Operation::Decrypt]);
         let keys = KeySet::new(vec![sign_key.clone(), enc_key.clone()]);
 
         let plain = signed_payload(&sign_key, None);

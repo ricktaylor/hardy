@@ -14,7 +14,7 @@ use hardy_bpv7::{
         self, Decrypted, DecryptingReader,
         encryptor::{self, Encryptor},
         key::{self, KeySet},
-        rfc9173::ScopeFlags,
+        rfc9173::{BcbAesGcm, ScopeFlags},
     },
     builder::Builder,
     creation_timestamp::CreationTimestamp,
@@ -50,9 +50,13 @@ impl<'a> CountingKeys<'a> {
 }
 
 impl key::KeySource for CountingKeys<'_> {
-    fn key<'k>(&'k self, source: &Eid, operations: &[key::Operation]) -> Option<&'k key::Key> {
+    fn keys<'k>(
+        &'k self,
+        source: &Eid,
+        operations: &'k [key::Operation],
+    ) -> Box<dyn Iterator<Item = &'k key::Key> + 'k> {
         self.hits.fetch_add(1, Ordering::Relaxed);
-        self.inner.key(source, operations)
+        self.inner.keys(source, operations)
     }
 }
 
@@ -84,9 +88,8 @@ fn encrypted_bundle(
     encryptor
         .encrypt_block(
             1,
-            encryptor::Context::AES_GCM(flags),
+            encryptor::Context::AES_GCM(BcbAesGcm::wrapped(key).aad_scope_flags(flags)),
             "ipn:2.1".parse().unwrap(),
-            key,
         )
         .expect("encrypt payload block");
     let encrypted_bytes = encryptor.rebuild().expect("rebuild encrypted bundle");

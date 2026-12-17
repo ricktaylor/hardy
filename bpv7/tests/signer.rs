@@ -12,7 +12,7 @@ use hardy_bpv7::{
         self,
         edit::BPSecEditor,
         key,
-        rfc9173::ScopeFlags,
+        rfc9173::BibHmacSha2,
         signer::{self, Signer},
     },
     builder::Builder,
@@ -71,9 +71,8 @@ fn sign_primary_keeps_its_crc_and_verifies() {
     signer
         .sign_block(
             0,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&key)),
             "ipn:2.1".parse().unwrap(),
-            &key,
         )
         .expect("Failed to sign");
     let signed_bytes = signer.rebuild().expect("Failed to rebuild");
@@ -119,9 +118,8 @@ fn remove_integrity_clears_target_coverage() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&key)),
             "ipn:2.1".parse().unwrap(),
-            &key,
         )
         .expect("Failed to sign");
     let signed_bytes = signer.rebuild().expect("Failed to rebuild");

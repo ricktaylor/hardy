@@ -10,10 +10,9 @@
     {
       "kid": "test-aes",
       "kty": "oct",
-      "k": "hJtXIZ2uSN5kbQfbtTNWbpdmhkV8FJG-Onbc6mxCcYg",
+      "k": "wt6Bdh03l2yxtMzjr8xAfeMK7-QFbaf8goPD492FiMY",
       "alg": "A256KW",
-      "enc": "A256GCM",
-      "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"]
+      "key_ops": ["wrapKey", "unwrapKey"]
     }
   ]
 }

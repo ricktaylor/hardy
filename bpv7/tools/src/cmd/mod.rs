@@ -371,8 +371,8 @@ mod tests {
         bpsec::{
             self,
             encryptor::{Context, Encryptor},
-            key::{self, EncAlgorithm, Key, KeyAlgorithm, Operation},
-            rfc9173::ScopeFlags,
+            key::{self, Algorithm, Key, Operation},
+            rfc9173::BcbAesGcm,
         },
         builder::Builder,
         creation_timestamp::CreationTimestamp,
@@ -390,8 +390,7 @@ mod tests {
     fn aes_kw_key(bytes: Vec<u8>) -> Key {
         Key {
             key_type: key::Type::octet_sequence(bytes),
-            key_algorithm: Some(KeyAlgorithm::A128KW),
-            enc_algorithm: Some(EncAlgorithm::A128GCM),
+            key_algorithm: Some(Algorithm::A128KW),
             operations: Some(HashSet::from([
                 Operation::Encrypt,
                 Operation::Decrypt,
@@ -429,9 +428,8 @@ mod tests {
         encryptor
             .encrypt_block(
                 age_block,
-                Context::AES_GCM(ScopeFlags::default()),
+                Context::AES_GCM(BcbAesGcm::wrapped(&key)),
                 "ipn:2.1".parse().unwrap(),
-                &key,
             )
             .unwrap();
         let encrypted = encryptor.rebuild().unwrap();

@@ -152,7 +152,8 @@ mod tests {
     #[cfg(feature = "rfc9173")]
     use hardy_bpv7::{
         bpsec::{
-            key::{Key, KeyAlgorithm, KeySet, KeySource, Operation, Type},
+            key::{Algorithm, Key, KeySet, KeySource, Operation, Type},
+            rfc9173::BibHmacSha2,
             signer::{self, Signer},
         },
         builder::Builder,
@@ -331,8 +332,7 @@ mod tests {
     fn hmac_key(k: Vec<u8>) -> Key {
         Key {
             key_type: Type::octet_sequence(k),
-            key_algorithm: Some(KeyAlgorithm::HS256),
-            enc_algorithm: None,
+            key_algorithm: Some(Algorithm::HS256),
             operations: Some([Operation::Sign, Operation::Verify].into_iter().collect()),
             id: None,
             key_use: None,
@@ -360,9 +360,8 @@ mod tests {
         signer
             .sign_block(
                 1,
-                signer::Context::HMAC_SHA2(Default::default()),
+                signer::Context::HMAC_SHA2(BibHmacSha2::direct(&signing_key)),
                 "ipn:0.3.1".parse().unwrap(),
-                &signing_key,
             )
             .expect("the payload signs");
         let data = Bytes::from(signer.rebuild().expect("the signed bundle rebuilds"));

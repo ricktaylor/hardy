@@ -491,7 +491,8 @@ mod tests {
     use hardy_async::channel::bounded;
     use hardy_bpv7::{
         bpsec::{
-            key::{Key, KeyAlgorithm, Operation, Type},
+            key::{Algorithm, Key, Operation, Type},
+            rfc9173::BibHmacSha2,
             signer::{Context, Signer},
         },
         builder::Builder,
@@ -517,8 +518,7 @@ mod tests {
         SysRng.try_fill_bytes(&mut k).unwrap();
         Key {
             key_type: Type::octet_sequence(k),
-            key_algorithm: Some(KeyAlgorithm::HS256),
-            enc_algorithm: None,
+            key_algorithm: Some(Algorithm::HS256),
             operations: Some([Operation::Sign, Operation::Verify].into_iter().collect()),
             id: Some("ipn:2.1".into()),
             key_use: None,
@@ -553,9 +553,8 @@ mod tests {
         signer
             .sign_block(
                 1,
-                Context::HMAC_SHA2(Default::default()),
+                Context::HMAC_SHA2(BibHmacSha2::direct(key)),
                 "ipn:2.1".parse().unwrap(),
-                key,
             )
             .expect("block 1 signs");
         Bytes::from(signer.rebuild().expect("the signed bundle rebuilds"))

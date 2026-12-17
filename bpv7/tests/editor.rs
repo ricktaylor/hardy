@@ -17,7 +17,7 @@ use hardy_bpv7::{
         edit::BPSecEditor,
         encryptor::{self, Encryptor},
         key::{self, Key, KeySet},
-        rfc9173::ScopeFlags,
+        rfc9173::{BcbAesGcm, BibHmacSha2, ScopeFlags},
         signer::{self, Signer},
     },
     builder::{self, Builder, PayloadTrailer},
@@ -630,7 +630,7 @@ fn remove_block_rejects_security_block() {
     let kek: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
-        "alg": "HS256+A128KW",
+        "alg": "A128KW",
         "key_ops": ["sign", "verify", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -640,9 +640,8 @@ fn remove_block_rejects_security_block() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::wrapped(&kek)),
             "ipn:2.1".parse().unwrap(),
-            &kek,
         )
         .expect("Failed to sign");
     let signed_bytes = signer.rebuild().expect("Failed to rebuild");
@@ -840,13 +839,20 @@ fn primary_edit_refusal_names_the_lowest_scoping_block() {
         .expect("the bundle carries a Hop Count block")
         .0;
     let (payload_key, hop_key) = (hs256_key(), hs256_key());
-    let context = signer::Context::HMAC_SHA2(ScopeFlags::default());
     let mut signer = Signer::new(&bundle, &data);
     signer
-        .sign_block(1, context.clone(), "ipn:2.1".parse().unwrap(), &payload_key)
+        .sign_block(
+            1,
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&payload_key)),
+            "ipn:2.1".parse().unwrap(),
+        )
         .expect("sign the payload");
     signer
-        .sign_block(hop, context, "ipn:3.1".parse().unwrap(), &hop_key)
+        .sign_block(
+            hop,
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&hop_key)),
+            "ipn:3.1".parse().unwrap(),
+        )
         .expect("sign the hop count");
     let signed_bytes = signer.rebuild().expect("rebuild signed");
     let signed = reparse(&signed_bytes);
@@ -876,9 +882,8 @@ fn primary_edit_allowed_once_the_scoping_bib_is_removed() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
             "ipn:2.1".parse().unwrap(),
-            &sign_key,
         )
         .expect("sign the payload");
     let signed_bytes = signer.rebuild().expect("rebuild signed");
@@ -1024,9 +1029,8 @@ fn a_crcless_primary_stays_crcless_once_its_bib_goes() {
     signer
         .sign_block(
             0,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&key)),
             "ipn:2.1".parse().unwrap(),
-            &key,
         )
         .expect("sign the primary");
     let signed_bytes = signer.rebuild().expect("rebuild signed");
@@ -1068,17 +1072,17 @@ fn remove_blocks_removes_the_primary_bib_under_another_scope() {
     signer
         .sign_block(
             0,
-            signer::Context::HMAC_SHA2(primary_excluded()),
+            signer::Context::HMAC_SHA2(
+                BibHmacSha2::direct(&key).integrity_scope_flags(primary_excluded()),
+            ),
             "ipn:2.1".parse().unwrap(),
-            &key,
         )
         .expect("sign the primary");
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&key)),
             "ipn:3.1".parse().unwrap(),
-            &key,
         )
         .expect("sign the payload");
     // One source signs the primary, another the payload under the default
@@ -1599,7 +1603,7 @@ fn make_signed_extension() -> (Bundle, Box<[u8]>, u64, u64, key::Key) {
     let kek: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
-        "alg": "HS256+A128KW",
+        "alg": "A128KW",
         "key_ops": ["sign", "verify", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -1608,9 +1612,8 @@ fn make_signed_extension() -> (Bundle, Box<[u8]>, u64, u64, key::Key) {
     signer
         .sign_block(
             ext,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::wrapped(&kek)),
             "ipn:2.1".parse().unwrap(),
-            &kek,
         )
         .expect("sign the extension block");
     let signed_bytes = signer.rebuild().expect("rebuild signed");
@@ -1790,7 +1793,6 @@ fn extension_editor_refuses_bcb_covered_targets() {
         "kid": "ipn:2.1",
         "kty": "oct",
         "alg": "A128KW",
-        "enc": "A128GCM",
         "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -1803,9 +1805,8 @@ fn extension_editor_refuses_bcb_covered_targets() {
     encryptor
         .encrypt_block(
             ext,
-            encryptor::Context::AES_GCM(flags),
+            encryptor::Context::AES_GCM(BcbAesGcm::wrapped(&enc_key).aad_scope_flags(flags)),
             "ipn:2.1".parse().unwrap(),
-            &enc_key,
         )
         .expect("encrypt the extension block");
     let encrypted_bytes = encryptor.rebuild().expect("rebuild encrypted");
@@ -1857,7 +1858,7 @@ fn extension_editor_refuses_hidden_targets_not_bystanders() {
     let kek: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
-        "alg": "HS256+A128KW",
+        "alg": "A128KW",
         "key_ops": ["sign", "verify", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -1866,9 +1867,8 @@ fn extension_editor_refuses_hidden_targets_not_bystanders() {
     signer
         .sign_block(
             ext,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::wrapped(&kek)),
             "ipn:2.1".parse().unwrap(),
-            &kek,
         )
         .expect("sign the extension block");
     let signed_bytes = signer.rebuild().expect("rebuild signed");
@@ -1878,7 +1878,6 @@ fn extension_editor_refuses_hidden_targets_not_bystanders() {
         "kid": "ipn:2.1",
         "kty": "oct",
         "alg": "A128KW",
-        "enc": "A128GCM",
         "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -1891,9 +1890,8 @@ fn extension_editor_refuses_hidden_targets_not_bystanders() {
     encryptor
         .encrypt_block(
             ext,
-            encryptor::Context::AES_GCM(flags),
+            encryptor::Context::AES_GCM(BcbAesGcm::wrapped(&enc_key).aad_scope_flags(flags)),
             "ipn:2.1".parse().unwrap(),
-            &enc_key,
         )
         .expect("encrypt the signed extension block (and so its covering BIB)");
     let encrypted_bytes = encryptor.rebuild().expect("rebuild encrypted");
@@ -2484,7 +2482,7 @@ fn make_signed_hop_count(
     let kek: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
-        "alg": "HS256+A128KW",
+        "alg": "A128KW",
         "key_ops": ["sign", "verify", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -2494,18 +2492,18 @@ fn make_signed_hop_count(
         signing
             .sign_block(
                 0,
-                signer::Context::HMAC_SHA2(scope.clone()),
+                signer::Context::HMAC_SHA2(
+                    BibHmacSha2::wrapped(&kek).integrity_scope_flags(scope.clone()),
+                ),
                 "ipn:2.1".parse().unwrap(),
-                &kek,
             )
             .expect("sign the primary block");
     }
     signing
         .sign_block(
             hop,
-            signer::Context::HMAC_SHA2(scope),
+            signer::Context::HMAC_SHA2(BibHmacSha2::wrapped(&kek).integrity_scope_flags(scope)),
             "ipn:2.1".parse().unwrap(),
-            &kek,
         )
         .expect("sign the hop count block");
     let signed_bytes = signing.rebuild().expect("rebuild signed");
@@ -2584,7 +2582,6 @@ fn insert_block_replace_refuses_an_encrypted_bib() {
         "kid": "ipn:2.1",
         "kty": "oct",
         "alg": "A128KW",
-        "enc": "A128GCM",
         "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -2597,9 +2594,8 @@ fn insert_block_replace_refuses_an_encrypted_bib() {
     encryptor
         .encrypt_block(
             hop,
-            encryptor::Context::AES_GCM(flags),
+            encryptor::Context::AES_GCM(BcbAesGcm::wrapped(&enc_key).aad_scope_flags(flags)),
             "ipn:2.1".parse().unwrap(),
-            &enc_key,
         )
         .expect("encrypt the signed hop count");
     let encrypted_bytes = encryptor.rebuild().expect("rebuild encrypted");
@@ -2637,7 +2633,7 @@ fn insert_block_replace_proceeds_on_a_bystander() {
     let kek: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
-        "alg": "HS256+A128KW",
+        "alg": "A128KW",
         "key_ops": ["sign", "verify", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -2646,9 +2642,8 @@ fn insert_block_replace_proceeds_on_a_bystander() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::wrapped(&kek)),
             "ipn:2.1".parse().unwrap(),
-            &kek,
         )
         .expect("sign the payload");
     let signed_bytes = signer.rebuild().expect("rebuild signed");
@@ -2657,7 +2652,6 @@ fn insert_block_replace_proceeds_on_a_bystander() {
         "kid": "ipn:2.1",
         "kty": "oct",
         "alg": "A128KW",
-        "enc": "A128GCM",
         "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -2670,9 +2664,8 @@ fn insert_block_replace_proceeds_on_a_bystander() {
     encryptor
         .encrypt_block(
             1,
-            encryptor::Context::AES_GCM(flags),
+            encryptor::Context::AES_GCM(BcbAesGcm::wrapped(&enc_key).aad_scope_flags(flags)),
             "ipn:2.1".parse().unwrap(),
-            &enc_key,
         )
         .expect("encrypt the payload (and so its covering BIB)");
     let encrypted_bytes = encryptor.rebuild().expect("rebuild encrypted");
@@ -2746,7 +2739,6 @@ fn aes_key() -> key::Key {
         "kid": "ipn:2.1",
         "kty": "oct",
         "alg": "A128KW",
-        "enc": "A128GCM",
         "key_ops": ["encrypt", "decrypt", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
@@ -2781,9 +2773,8 @@ fn encrypt_scoped(
     encryptor
         .encrypt_block(
             n,
-            encryptor::Context::AES_GCM(flags),
+            encryptor::Context::AES_GCM(BcbAesGcm::wrapped(key).aad_scope_flags(flags)),
             "ipn:2.1".parse().unwrap(),
-            key,
         )
         .expect("encrypt the block");
     let bytes = encryptor.rebuild().expect("rebuild encrypted");
@@ -2806,9 +2797,8 @@ fn insert_block_replace_refuses_a_resolved_encrypted_bib() {
         bundle.blocks[&bib].bcb.is_some(),
         "the covering BIB is itself encrypted"
     );
-    // Decrypting the BIB is all it takes to learn its targets; the signing
-    // key stays out, since KeySet serves the first key whose operations
-    // match and the HS256+A128KW key would answer the BCB's unwrap.
+    // Decrypting the BIB is all it takes to learn its targets, so the key
+    // source holds the encryption key alone.
     let keys = key::KeySet::new(vec![enc_key]);
 
     let mut editor = Editor::new(&bundle, &data).with_key_source(&keys);
@@ -2871,19 +2861,21 @@ fn remove_blocks_refuses_to_shrink_a_shared_encrypted_bib() {
     let sign_key: key::Key = serde_json::from_value(serde_json::json!({
         "kid": "ipn:2.1",
         "kty": "oct",
-        "alg": "HS256+A128KW",
+        "alg": "A128KW",
         "key_ops": ["sign", "verify", "wrapKey", "unwrapKey"],
         "k": rand_k(16)
     }))
     .unwrap();
     // One BIB over both targets: a scope without the security header shares.
-    let context = signer::Context::HMAC_SHA2(shared(false));
+    let context = signer::Context::HMAC_SHA2(
+        BibHmacSha2::wrapped(&sign_key).integrity_scope_flags(shared(false)),
+    );
     let mut signer = Signer::new(&bundle, &data);
     signer
-        .sign_block(1, context.clone(), "ipn:2.1".parse().unwrap(), &sign_key)
+        .sign_block(1, context.clone(), "ipn:2.1".parse().unwrap())
         .expect("sign the payload");
     signer
-        .sign_block(hop, context, "ipn:2.1".parse().unwrap(), &sign_key)
+        .sign_block(hop, context, "ipn:2.1".parse().unwrap())
         .expect("sign the hop count");
     let signed_bytes = signer.rebuild().expect("rebuild signed");
     let signed = reparse(&signed_bytes);
@@ -2959,9 +2951,8 @@ fn a_previous_node_or_bundle_age_is_never_maybe() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
             "ipn:2.1".parse().unwrap(),
-            &sign_key,
         )
         .expect("sign the payload");
     let signed_bytes = signer.rebuild().expect("rebuild signed");
@@ -3014,9 +3005,8 @@ fn a_key_source_resolves_maybe_coverage() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign_key)),
             "ipn:2.1".parse().unwrap(),
-            &sign_key,
         )
         .expect("sign the payload");
     let signed_bytes = signer.rebuild().expect("rebuild signed");
@@ -3492,9 +3482,8 @@ fn encrypted_payload(signed: bool) -> (Bundle, Box<[u8]>, Vec<u8>, KeySet) {
         signer
             .sign_block(
                 1,
-                signer::Context::HMAC_SHA2(ScopeFlags::default()),
+                signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign)),
                 "ipn:2.1".parse().unwrap(),
-                &sign,
             )
             .unwrap();
         data = signer.rebuild().unwrap();
@@ -3793,9 +3782,8 @@ fn a_plaintext_payloads_accepted_bib_streams() {
     signer
         .sign_block(
             1,
-            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            signer::Context::HMAC_SHA2(BibHmacSha2::direct(&sign)),
             "ipn:2.1".parse().unwrap(),
-            &sign,
         )
         .unwrap();
     let data = signer.rebuild().unwrap();

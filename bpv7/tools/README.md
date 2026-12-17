@@ -577,6 +577,9 @@ bundle sign [OPTIONS] (--key <KEY> | --keys <KEYS> --kid <KEY_ID>) [INPUT]
   - `primary` - Include primary block
   - `target` - Include target header
   - `source` - Include security source header
+- `--alg <ALG>` - The HMAC to compute under key wrap: `HS256`, `HS384` or `HS512` (default: `HS384`, HMAC 384/384, [RFC 9173 §3.3.1](https://www.rfc-editor.org/rfc/rfc9173.html#section-3.3.1)). A direct key computes the HMAC its `alg` names, `HS384` without one, and `--alg` must name that HMAC.
+
+The key's `alg` decides the keying: a key whose `alg` names an AES Key Wrap (`A128KW`, `A192KW`, `A256KW`) wraps an HMAC key generated for the BIB, and any other key is the HMAC key itself.
 
 **Examples:**
 
@@ -592,6 +595,14 @@ bundle sign -b 1 \
 # Using a single JWK key
 bundle sign -b 1 \
   --key '{"kty":"oct","k":"..."}' \
+  --output signed.bundle \
+  input.bundle
+
+# Wrapping an HMAC 512/512 key under an A128KW key-encryption key
+bundle sign -b 1 \
+  --keys keys.json \
+  --kid kek \
+  --alg HS512 \
   --output signed.bundle \
   input.bundle
 ```
@@ -680,6 +691,9 @@ bundle encrypt [OPTIONS] (--key <KEY> | --keys <KEYS> --kid <KEY_ID>) [INPUT]
 - `-o, --output <OUTPUT>` - Output file (default: stdout)
 - `-s, --source <EID>` - Security source EID (default: bundle source)
 - `-f, --flags <FLAGS>` - BPSec scope flags (comma-separated, see [RFC 9172 §3.6](https://www.rfc-editor.org/rfc/rfc9172.html#section-3.6), same as sign)
+- `--alg <ALG>` - The AES-GCM variant to encrypt under with key wrap: `A128GCM` or `A256GCM` (default: `A256GCM`, [RFC 9173 §4.3.2](https://www.rfc-editor.org/rfc/rfc9173.html#section-4.3.2)). A direct key encrypts under the variant its `alg` names, `A256GCM` without one, and `--alg` must name that variant.
+
+The key's `alg` decides the keying: a key whose `alg` names an AES Key Wrap (`A128KW`, `A192KW`, `A256KW`) wraps a content-encryption key generated for the BCB, and any other key is the content-encryption key itself, as long as its variant takes.
 
 **Example:**
 
@@ -738,24 +752,21 @@ A JWK key consists of several fields that determine its usage:
 **Important Optional Fields:**
 
 - `kid` (Key ID): String identifier for the key (e.g., `"hmackey"`)
-- `alg` (Algorithm): Key management/signing algorithm (see below)
-- `enc` (Encryption Algorithm): Content encryption algorithm (for encryption operations)
+- `alg` (Algorithm): The one algorithm the key is used with (see below)
 - `key_ops` (Key Operations): Array of permitted operations (e.g., `["sign", "verify"]`)
 - `use` (Public Key Use): `"sig"` for signature or `"enc"` for encryption
 
 ### Supported Algorithms
 
-**Key/Signing Algorithms (`alg`):**
+**Algorithms (`alg`):**
 
-- `dir` - Direct use (key used as-is)
-- `HS256`, `HS384`, `HS512` - HMAC with SHA-256/384/512
-- `A128KW`, `A192KW`, `A256KW` - AES Key Wrap (128/192/256-bit)
-- Combined: `HS256+A128KW`, `HS384+A256KW`, etc.
+A key names the one algorithm it is used with, since a key MUST NOT serve different algorithms ([RFC 9173 §6.2](https://www.rfc-editor.org/rfc/rfc9173.html#section-6.2)):
 
-**Content Encryption Algorithms (`enc`):**
+- `HS256`, `HS384`, `HS512` - An HMAC key that signs a BIB directly
+- `A128GCM`, `A256GCM` - A 16- or 32-byte AES-GCM key that encrypts a BCB directly
+- `A128KW`, `A192KW`, `A256KW` - A 16-, 24- or 32-byte key-encryption key that wraps a key generated for each security block (AES Key Wrap, RFC 3394)
 
-- `A128GCM` - AES-128-GCM
-- `A256GCM` - AES-256-GCM
+A direct key without an `alg` signs with HMAC 384/384 or encrypts with A256GCM, the RFC 9173 defaults. To verify or decrypt, a key without an `alg` that lists `unwrapKey` also serves as a key-encryption key, under the AES Key Wrap its length names.
 
 **Key Operations (`key_ops`):**
 
@@ -798,8 +809,7 @@ cat > aes128-key.json <<EOF
 {
   "kty": "oct",
   "kid": "aes128key",
-  "alg": "dir",
-  "enc": "A128GCM",
+  "alg": "A128GCM",
   "key_ops": ["encrypt", "decrypt"],
   "k": "$K"
 }
@@ -817,8 +827,7 @@ cat > aes256-key.json <<EOF
 {
   "kty": "oct",
   "kid": "aes256key",
-  "alg": "dir",
-  "enc": "A256GCM",
+  "alg": "A256GCM",
   "key_ops": ["encrypt", "decrypt"],
   "k": "$K"
 }
@@ -848,16 +857,14 @@ cat > keys.json <<'EOF'
     {
       "kty": "oct",
       "kid": "aes128key",
-      "alg": "dir",
-      "enc": "A128GCM",
+      "alg": "A128GCM",
       "key_ops": ["encrypt", "decrypt"],
       "k": "YOUR_BASE64URL_AES128_KEY_HERE"
     },
     {
       "kty": "oct",
       "kid": "aes256key",
-      "alg": "dir",
-      "enc": "A256GCM",
+      "alg": "A256GCM",
       "key_ops": ["encrypt", "decrypt"],
       "k": "YOUR_BASE64URL_AES256_KEY_HERE"
     }
@@ -893,8 +900,7 @@ cat > test-aes.json <<EOF
 {
   "kty": "oct",
   "kid": "test-aes",
-  "alg": "dir",
-  "enc": "A128GCM",
+  "alg": "A128GCM",
   "key_ops": ["encrypt", "decrypt"],
   "k": "$K"
 }
@@ -926,7 +932,7 @@ echo "Test message" | \
 
 - With `--keys <JWKS>`: The tool automatically selects keys that:
   1. Have the required operation in their `key_ops` field
-  2. Match the algorithm specified in the security block
+  2. Fit the security block: under key wrap, a key-encryption key that lists `unwrapKey`; otherwise, a key whose `alg` names the block's HMAC or AES-GCM variant, or, without an `alg`, the RFC 9173 default
 
 ### Example Keys
 
@@ -948,9 +954,20 @@ echo "Test message" | \
 {
   "kty": "oct",
   "kid": "aesgcmkey",
-  "alg": "dir",
-  "enc": "A128GCM",
+  "alg": "A128GCM",
   "key_ops": ["encrypt", "decrypt"],
+  "k": "AES128...base64url..."
+}
+```
+
+**AES Key Wrap Key-Encryption Key:**
+
+```json
+{
+  "kty": "oct",
+  "kid": "kek",
+  "alg": "A128KW",
+  "key_ops": ["wrapKey", "unwrapKey"],
   "k": "AES128...base64url..."
 }
 ```
@@ -970,8 +987,7 @@ echo "Test message" | \
     {
       "kty": "oct",
       "kid": "aesgcmkey",
-      "alg": "dir",
-      "enc": "A256GCM",
+      "alg": "A256GCM",
       "key_ops": ["encrypt", "decrypt"],
       "k": "..."
     }

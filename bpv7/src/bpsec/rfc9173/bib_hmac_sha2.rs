@@ -2,21 +2,18 @@ use alloc::{borrow::Cow, boxed::Box, string::ToString, sync::Arc};
 use core::{
     fmt::{self, Debug, Formatter},
     ops::Range,
+    ptr::from_ref,
 };
 
-use hardy_cbor::{
-    decode::FromCbor,
-    encode::{Array, BytesHeader, Encoder, ToCbor, emit},
-};
+use hardy_cbor::encode::{Array, BytesHeader, Encoder, ToCbor, emit};
 use hmac::{KeyInit, Mac};
-use sha2::digest::OutputSizeUser as _;
 use zeroize::Zeroizing;
 
 use super::{
-    ScopeFlags, canonical_primary, decode_wrapped_key,
+    BibHmacSha2, Keying, ScopeFlags, ShaVariant, canonical_primary, decode_wrapped_key,
     key_wrap::{HeldKey, KeyWrap},
     mac_tag::MacTag,
-    rand_bytes,
+    operation_key, rand_bytes,
 };
 use crate::{
     HashMap, block,
@@ -27,71 +24,14 @@ use crate::{
         parse,
     },
     eid::Eid,
+    reader::Reader,
 };
-
-/// The RFC 9173 §3.3.1 variant parameter. A foreign wire value is a
-/// legitimate RFC 9172 pass-through state, carried as `Unrecognised`;
-/// `as_variant` never produces it, so it cannot reach the sign dispatch.
-#[allow(clippy::upper_case_acronyms)]
-#[allow(non_camel_case_types)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ShaVariant {
-    HMAC_256_256,
-    #[default]
-    HMAC_384_384,
-    HMAC_512_512,
-    Unrecognised(u64),
-}
-
-impl ShaVariant {
-    // The HMAC key's length in bytes, the HMAC's output (RFC 9173 §3.5),
-    // `None` for an unrecognised variant.
-    fn key_size(self) -> Option<usize> {
-        match self {
-            Self::HMAC_256_256 => Some(sha2::Sha256::output_size()),
-            Self::HMAC_384_384 => Some(sha2::Sha384::output_size()),
-            Self::HMAC_512_512 => Some(sha2::Sha512::output_size()),
-            Self::Unrecognised(_) => None,
-        }
-    }
-}
-
-impl ToCbor for ShaVariant {
-    type Result = ();
-
-    fn to_cbor(&self, encoder: &mut Encoder) -> Self::Result {
-        match self {
-            Self::HMAC_256_256 => encoder.emit(&5),
-            Self::HMAC_384_384 => encoder.emit(&6),
-            Self::HMAC_512_512 => encoder.emit(&7),
-            Self::Unrecognised(v) => encoder.emit(v),
-        }
-    }
-}
-
-impl FromCbor for ShaVariant {
-    type Error = Error;
-
-    fn from_cbor(data: &[u8]) -> Result<(Self, bool, usize), Self::Error> {
-        let (value, len) = crate::error::parse_canonical::<u64, _>(data, Error::NotCanonical)?;
-        Ok((
-            match value {
-                5 => Self::HMAC_256_256,
-                6 => Self::HMAC_384_384,
-                7 => Self::HMAC_512_512,
-                v => Self::Unrecognised(v),
-            },
-            true,
-            len,
-        ))
-    }
-}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Parameters {
-    pub variant: ShaVariant,
-    pub key: Option<Box<[u8]>>,
-    pub flags: ScopeFlags,
+    pub sha_variant: ShaVariant,
+    pub wrapped_key: Option<Box<[u8]>>,
+    pub integrity_scope_flags: ScopeFlags,
 }
 
 impl Parameters {
@@ -100,10 +40,14 @@ impl Parameters {
         for (id, range) in parameters {
             match id {
                 1 => {
-                    result.variant = hardy_cbor::decode::parse(parse::bounded_slice(data, range)?)?
+                    result.sha_variant =
+                        hardy_cbor::decode::parse(parse::bounded_slice(data, range)?)?
                 }
-                2 => result.key = Some(decode_wrapped_key(range, data)?),
-                3 => result.flags = hardy_cbor::decode::parse(parse::bounded_slice(data, range)?)?,
+                2 => result.wrapped_key = Some(decode_wrapped_key(range, data)?),
+                3 => {
+                    result.integrity_scope_flags =
+                        hardy_cbor::decode::parse(parse::bounded_slice(data, range)?)?
+                }
                 _ => return Err(Error::InvalidContextParameter(id)),
             }
         }
@@ -116,22 +60,25 @@ impl ToCbor for Parameters {
 
     fn to_cbor(&self, encoder: &mut Encoder) -> Self::Result {
         let mut mask: u32 = 0;
-        if self.variant != ShaVariant::default() {
+        if self.sha_variant != ShaVariant::default() {
             mask |= 1 << 1;
         }
-        if self.key.is_some() {
+        if self.wrapped_key.is_some() {
             mask |= 1 << 2;
         }
-        if self.flags != ScopeFlags::default() {
+        if self.integrity_scope_flags != ScopeFlags::default() {
             mask |= 1 << 3;
         }
         encoder.emit_array(Some(mask.count_ones() as usize), |a| {
             for b in 1..=3 {
                 if mask & (1 << b) != 0 {
                     match b {
-                        1 => a.emit(&(b, &self.variant)),
-                        2 => a.emit(&(b, &hardy_cbor::encode::Bytes(self.key.as_ref().unwrap()))),
-                        3 => a.emit(&(b, &self.flags)),
+                        1 => a.emit(&(b, &self.sha_variant)),
+                        2 => a.emit(&(
+                            b,
+                            &hardy_cbor::encode::Bytes(self.wrapped_key.as_ref().unwrap()),
+                        )),
+                        3 => a.emit(&(b, &self.integrity_scope_flags)),
                         _ => unreachable!("loop range is 1..=3"),
                     }
                 }
@@ -347,28 +294,18 @@ fn ippt_prefix(
     Ok(())
 }
 
-fn as_variant(alg: Option<key::KeyAlgorithm>) -> Option<ShaVariant> {
+// The SHA variant a direct key computes: the HMAC its `alg` names, RFC
+// 9173's default for a key without an `alg`, and none for a key whose `alg`
+// names no HMAC. A key without an `alg` takes one variant, not each a
+// context asks for, as RFC 9173 §6.2 bars one key from serving different
+// algorithms.
+fn direct_variant(alg: Option<key::Algorithm>) -> Option<ShaVariant> {
     match alg {
-        Some(key::KeyAlgorithm::HS256)
-        | Some(key::KeyAlgorithm::HS256_A128KW)
-        | Some(key::KeyAlgorithm::HS256_A192KW)
-        | Some(key::KeyAlgorithm::HS256_A256KW) => Some(ShaVariant::HMAC_256_256),
-
-        None
-        | Some(key::KeyAlgorithm::HS384)
-        | Some(key::KeyAlgorithm::HS384_A128KW)
-        | Some(key::KeyAlgorithm::HS384_A192KW)
-        | Some(key::KeyAlgorithm::HS384_A256KW)
-        | Some(key::KeyAlgorithm::A128KW)
-        | Some(key::KeyAlgorithm::A192KW)
-        | Some(key::KeyAlgorithm::A256KW) => Some(ShaVariant::HMAC_384_384),
-
-        Some(key::KeyAlgorithm::HS512)
-        | Some(key::KeyAlgorithm::HS512_A128KW)
-        | Some(key::KeyAlgorithm::HS512_A192KW)
-        | Some(key::KeyAlgorithm::HS512_A256KW) => Some(ShaVariant::HMAC_512_512),
-
-        _ => None,
+        None => Some(ShaVariant::default()),
+        Some(key::Algorithm::HS256) => Some(ShaVariant::HMAC_256_256),
+        Some(key::Algorithm::HS384) => Some(ShaVariant::HMAC_384_384),
+        Some(key::Algorithm::HS512) => Some(ShaVariant::HMAC_512_512),
+        Some(_) => None,
     }
 }
 
@@ -382,61 +319,44 @@ pub fn can_share(flags: &ScopeFlags) -> bool {
     !flags.clone().canonicalize().include_security_header
 }
 
-// The keying one BIB's operations share. The BIB carries one parameter
-// set, so under key wrap one HMAC key, wrapped once into those parameters,
-// keys every target's HMAC (RFC 9173 §3.8.2); a direct key keys them all
-// itself. No `Debug`: it holds key material.
-pub struct Keying<'k> {
-    variant: ShaVariant,
+// The key one BIB's operations share. The BIB carries one parameter set, so
+// under key wrap one HMAC key, generated for the BIB and wrapped once into
+// those parameters, keys every target's HMAC (RFC 9173 §3.8.2); a direct key
+// keys them all itself. No `Debug`: it holds key material.
+struct BlockKey<'k> {
+    sha_variant: ShaVariant,
     key: &'k [u8],
     hmac_key: Option<Zeroizing<Box<[u8]>>>,
     wrapped_key: Option<Box<[u8]>>,
 }
 
-impl<'k> Keying<'k> {
-    pub fn new(jwk: &'k Key) -> Result<Self, Error> {
-        if let Some(ops) = &jwk.operations
-            && !ops.contains(&key::Operation::Sign)
-        {
-            return Err(Error::InvalidKey(key::Operation::Sign, jwk.clone()));
-        }
-
-        let variant = as_variant(jwk.key_algorithm)
-            .ok_or_else(|| Error::InvalidKey(key::Operation::Sign, jwk.clone()))?;
-        let key_wrap = jwk.key_algorithm.and_then(KeyWrap::from_alg);
-        let key::Type::OctetSequence { key } = &jwk.key_type else {
-            return Err(Error::InvalidKey(key::Operation::Sign, jwk.clone()));
-        };
-
+impl<'k> BlockKey<'k> {
+    fn new(
+        sha_variant: ShaVariant,
+        key: &'k [u8],
+        key_wrap: Option<KeyWrap>,
+    ) -> Result<Self, Error> {
         let (hmac_key, wrapped_key) = match key_wrap {
             Some(key_wrap) => {
-                if let Some(ops) = &jwk.operations
-                    && !ops.contains(&key::Operation::WrapKey)
-                {
-                    return Err(Error::InvalidKey(key::Operation::WrapKey, jwk.clone()));
-                }
                 // RFC 9173 §3.5: an HMAC key is as long as the HMAC's output,
                 // whichever key wrap carries it.
-                let hmac_key = Zeroizing::from(match variant {
+                let hmac_key = Zeroizing::from(match sha_variant {
                     ShaVariant::HMAC_256_256 => rand_bytes::<32>()?,
                     ShaVariant::HMAC_384_384 => rand_bytes::<48>()?,
                     ShaVariant::HMAC_512_512 => rand_bytes::<64>()?,
-                    ShaVariant::Unrecognised(_) => {
-                        unreachable!("as_variant names only recognised variants")
-                    }
+                    ShaVariant::Unrecognised(_) => return Err(Error::UnsupportedOperation),
                 });
                 let wrapped_key = key_wrap
-                    .wrap_key(key.expose_secret(), &hmac_key)
+                    .wrap_key(key, &hmac_key)
                     .map_err(|e| Error::Algorithm(e.to_string()))?
                     .into();
                 (Some(hmac_key), Some(wrapped_key))
             }
             None => (None, None),
         };
-
         Ok(Self {
-            variant,
-            key: key.expose_secret(),
+            sha_variant,
+            key,
             hmac_key,
             wrapped_key,
         })
@@ -449,6 +369,110 @@ impl<'k> Keying<'k> {
     }
 }
 
+// What targets under BIB-HMAC-SHA2 hold in common to share a BIB, which
+// carries one parameter set: one key used one way, one SHA variant and its
+// wrapped key (RFC 9173 §3.8.2), and one integrity scope.
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) struct Grouping {
+    key: *const Key,
+    wrapped: bool,
+    sha_variant: Option<ShaVariant>,
+    integrity_scope_flags: ScopeFlags,
+}
+
+impl<'k> BibHmacSha2<'k> {
+    pub(crate) fn can_share(&self) -> bool {
+        can_share(&self.integrity_scope_flags)
+    }
+
+    pub(crate) fn grouping(&self) -> Grouping {
+        let (key, wrapped) = match self.keying {
+            Keying::Direct(key) => (key, false),
+            Keying::Wrapped(kek) => (kek, true),
+        };
+        Grouping {
+            key: from_ref(key),
+            wrapped,
+            sha_variant: self.sha_variant,
+            integrity_scope_flags: self.integrity_scope_flags.clone(),
+        }
+    }
+
+    // Checks the key as `sign_targets` does, signing nothing.
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        self.key_and_variant().map(|_| ())
+    }
+
+    // Signs every target of one BIB under one block key.
+    pub(crate) fn sign_targets<'b>(
+        &self,
+        source: &'b Eid,
+        targets: &[u64],
+        security_block: u64,
+        blocks: &'b dyn Reader<'b>,
+    ) -> Result<HashMap<u64, bib::Operation>, Error> {
+        let (sha_variant, key, key_wrap) = self.key_and_variant()?;
+        let block_key = BlockKey::new(sha_variant, key, key_wrap)?;
+        targets
+            .iter()
+            .map(|&target| {
+                let operation = Operation::sign(
+                    &block_key,
+                    self.integrity_scope_flags.clone(),
+                    OperationArgs {
+                        source,
+                        target,
+                        security_block,
+                        blocks,
+                    },
+                )?;
+                Ok((target, bib::Operation::HMAC_SHA2(operation)))
+            })
+            .collect()
+    }
+
+    // The SHA variant, the key and, under key wrap, its AES key wrap, or the
+    // key's refusal (`InvalidKey`): a `key_ops` that does not list the
+    // operation the keying needs (`sign` direct, `wrapKey` wrapped), a key
+    // that is not an octet sequence, a direct key whose `alg` names an
+    // algorithm other than an HMAC or a variant other than the one supplied,
+    // or a key-encryption key whose `alg` names an algorithm other than a key
+    // wrap or that is not the length its key wrap takes.
+    fn key_and_variant(&self) -> Result<(ShaVariant, &'k [u8], Option<KeyWrap>), Error> {
+        let (jwk, operation) = match self.keying {
+            Keying::Direct(key) => (key, key::Operation::Sign),
+            Keying::Wrapped(kek) => (kek, key::Operation::WrapKey),
+        };
+        let invalid = || Error::InvalidKey(operation, jwk.clone());
+        if let Some(ops) = &jwk.operations
+            && !ops.contains(&operation)
+        {
+            return Err(invalid());
+        }
+        let key::Type::OctetSequence { key } = &jwk.key_type else {
+            return Err(invalid());
+        };
+        let key = key.expose_secret();
+        if let Some(ShaVariant::Unrecognised(_)) = self.sha_variant {
+            return Err(Error::UnsupportedOperation);
+        }
+        match self.keying {
+            Keying::Direct(_) => {
+                let named = direct_variant(jwk.key_algorithm).ok_or_else(invalid)?;
+                match self.sha_variant {
+                    Some(supplied) if supplied != named => Err(invalid()),
+                    _ => Ok((named, key, None)),
+                }
+            }
+            Keying::Wrapped(_) => {
+                let key_wrap =
+                    KeyWrap::from_kek(jwk.key_algorithm, key.len()).ok_or_else(invalid)?;
+                Ok((self.sha_variant.unwrap_or_default(), key, Some(key_wrap)))
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Operation {
     pub parameters: Arc<Parameters>,
@@ -457,14 +481,14 @@ pub struct Operation {
 
 impl Operation {
     pub(crate) fn is_unsupported(&self) -> bool {
-        matches!(self.parameters.variant, ShaVariant::Unrecognised(_))
+        matches!(self.parameters.sha_variant, ShaVariant::Unrecognised(_))
     }
 
     // Whether the integrity scope puts the primary block in this
     // operation's IPPT (RFC 9173 §3.7 step 2).
     pub(crate) fn scope_includes_primary(&self) -> bool {
         self.parameters
-            .flags
+            .integrity_scope_flags
             .clone()
             .canonicalize()
             .include_primary_block
@@ -472,24 +496,24 @@ impl Operation {
 
     // One target's operation under `keying`, the keying its BIB's
     // operations share.
-    pub fn sign(
-        keying: &Keying,
+    fn sign(
+        block_key: &BlockKey,
         scope_flags: ScopeFlags,
         args: bib::OperationArgs,
     ) -> Result<Self, Error> {
         // The emitted parameter and the IPPT/AAD below must agree on what an
         // alias bit in `unrecognised` covers.
         let scope_flags = scope_flags.canonicalize();
-        let mut mac = MacInner::new(keying.variant, keying.active_key())?;
+        let mut mac = MacInner::new(block_key.sha_variant, block_key.active_key())?;
         ippt_prefix(&mut mac, &scope_flags, &args)?;
         absorb_resident_target(&mut mac, &args)?;
         let results = Results(mac.finalize_tag());
 
         Ok(Self {
             parameters: Arc::new(Parameters {
-                variant: keying.variant,
-                key: keying.wrapped_key.clone(),
-                flags: scope_flags,
+                sha_variant: block_key.sha_variant,
+                wrapped_key: block_key.wrapped_key.clone(),
+                integrity_scope_flags: scope_flags,
             }),
             results,
         })
@@ -558,100 +582,91 @@ impl Operation {
     where
         K: KeySource + ?Sized,
     {
-        let mut mac = match self.held_key(key_source, args.source)? {
-            HeldKey::Direct(hmac_key) => MacInner::new(self.parameters.variant, hmac_key)?,
-            HeldKey::Wrapped {
-                kek,
-                key_wrap,
-                wrapped_key,
-            } => {
-                let hmac_key = key_wrap
-                    .unwrap_key(kek, wrapped_key)
-                    .map_err(|_| Error::IntegrityCheckFailed)?;
-                // RFC 9173 §3.5: an HMAC key is as long as the HMAC's output.
-                // An unwrapped key's length comes from the wire, so a wrong one
-                // fails the check, not an unusable key.
-                if Some(hmac_key.len()) != self.parameters.variant.key_size() {
-                    return Err(Error::IntegrityCheckFailed);
-                }
-                MacInner::new(self.parameters.variant, &hmac_key)?
-            }
-        };
-        ippt_prefix(&mut mac, &self.parameters.flags, args)?;
+        // RFC 9173 §3.5: an HMAC key is as long as the HMAC's output, so an
+        // unwrapped key of another length fails the check.
+        let hmac_key = operation_key(
+            self.held_keys(key_source, args.source)?,
+            self.parameters.sha_variant.key_size(),
+            Error::IntegrityCheckFailed,
+        )?;
+        let mut mac = MacInner::new(self.parameters.sha_variant, &hmac_key)?;
+        ippt_prefix(&mut mac, &self.parameters.integrity_scope_flags, args)?;
         Ok(mac)
     }
 
     /// Checks that `key_source` holds a key this operation can verify with,
     /// looked up and checked as [`verify`](Self::verify) does, without
-    /// verifying.
+    /// verifying: under key wrap, a key that fits, unwrapping nothing.
     ///
     /// # Errors
     ///
-    /// [`Error::NoKey`] when it holds none, or holds one whose algorithm,
-    /// type, length or `key_ops` does not fit the operation, and
+    /// [`Error::NoKey`] when it holds none, or none whose algorithm, type,
+    /// length and `key_ops` fit the operation, and
     /// [`Error::UnsupportedOperation`] for a variant this node does not
     /// implement.
     pub(crate) fn require_key<K>(&self, key_source: &K, source: &Eid) -> Result<(), Error>
     where
         K: KeySource + ?Sized,
     {
-        self.held_key(key_source, source).map(|_| ())
+        self.held_keys(key_source, source)?
+            .next()
+            .map(|_| ())
+            .ok_or(Error::NoKey)
     }
 
-    /// Looks up the key the security source keyed this operation with and
-    /// checks that it fits the operation: in key-wrap mode a key-encryption
-    /// key with the AES key wrap that unwraps the wrapped key parameter, in
-    /// direct mode the HMAC key itself. The one lookup and check
-    /// `prepared_mac` and `require_key` share.
+    /// Returns the keys `key_source` holds for this operation from the
+    /// security source `source` that fit it, in the key source's order: the
+    /// one lookup and check `prepared_mac` and `require_key` share.
     ///
     /// A variant this node does not implement is
-    /// [`Error::UnsupportedOperation`] whatever the key source holds. A held
-    /// key that does not fit is [`Error::NoKey`], as if it were not held: its
-    /// `key_ops` does not list `unwrapKey` where the operation carries a
-    /// wrapped key, its `alg` names another SHA variant, names a key wrap where
-    /// the operation carries no wrapped key or none where it carries one, it is
-    /// not an octet sequence, or a key-encryption key is not the length its key
-    /// wrap takes.
-    fn held_key<'a, K>(&'a self, key_source: &'a K, source: &Eid) -> Result<HeldKey<'a>, Error>
+    /// [`Error::UnsupportedOperation`] whatever the key source holds.
+    fn held_keys<'a, K>(
+        &'a self,
+        key_source: &'a K,
+        source: &Eid,
+    ) -> Result<impl Iterator<Item = HeldKey<'a>>, Error>
     where
         K: KeySource + ?Sized,
     {
         if self.is_unsupported() {
             return Err(Error::UnsupportedOperation);
         }
-        let operations: &[key::Operation] = if self.parameters.key.is_some() {
+        let operations: &[key::Operation] = if self.parameters.wrapped_key.is_some() {
             &[key::Operation::UnwrapKey, key::Operation::Verify]
         } else {
             &[key::Operation::Verify]
         };
-        let jwk = key_source.key(source, operations).ok_or(Error::NoKey)?;
-        if self.parameters.key.is_some()
-            && let Some(ops) = &jwk.operations
-            && !ops.contains(&key::Operation::UnwrapKey)
-        {
-            return Err(Error::NoKey);
-        }
-        if Some(self.parameters.variant) != as_variant(jwk.key_algorithm) {
-            return Err(Error::NoKey);
-        }
+        Ok(key_source
+            .keys(source, operations)
+            .filter_map(|jwk| self.held_key(jwk)))
+    }
+
+    /// Returns the key `jwk` holds for this operation, in key-wrap mode a
+    /// key-encryption key with the AES key wrap that unwraps the wrapped key
+    /// parameter, in direct mode the HMAC key itself, or `None` when it does
+    /// not fit: it is not an octet sequence; a key-encryption key's
+    /// `key_ops` does not list `unwrapKey`, its `alg` names an algorithm
+    /// other than a key wrap, or it is not the length its key wrap takes; or
+    /// a direct key computes a variant other than the operation's.
+    fn held_key<'a>(&'a self, jwk: &'a Key) -> Option<HeldKey<'a>> {
         let key::Type::OctetSequence { key } = &jwk.key_type else {
-            return Err(Error::NoKey);
+            return None;
         };
         let key = key.expose_secret();
-        match (
-            &self.parameters.key,
-            jwk.key_algorithm.and_then(KeyWrap::from_alg),
-        ) {
-            (Some(wrapped_key), Some(key_wrap)) if key.len() == key_wrap.key_size() => {
-                Ok(HeldKey::Wrapped {
-                    kek: key,
-                    key_wrap,
-                    wrapped_key,
-                })
-            }
-            (None, None) => Ok(HeldKey::Direct(key)),
-            _ => Err(Error::NoKey),
+        let Some(wrapped_key) = &self.parameters.wrapped_key else {
+            return (direct_variant(jwk.key_algorithm) == Some(self.parameters.sha_variant))
+                .then_some(HeldKey::Direct(key));
+        };
+        if let Some(ops) = &jwk.operations
+            && !ops.contains(&key::Operation::UnwrapKey)
+        {
+            return None;
         }
+        Some(HeldKey::Wrapped {
+            kek: key,
+            key_wrap: KeyWrap::from_kek(jwk.key_algorithm, key.len())?,
+            wrapped_key,
+        })
     }
 
     pub(crate) fn emit_context(&self, encoder: &mut Encoder, source: &Eid) {
@@ -696,7 +711,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        bpsec::key::{KeyAlgorithm, KeySet, Type},
+        bpsec::key::{Algorithm, KeySet, Type},
         builder::Builder,
         creation_timestamp::CreationTimestamp,
         reader::PlainReader,
@@ -726,33 +741,21 @@ mod tests {
         let kek = rand_bytes::<16>().unwrap();
         let random = rand_bytes::<64>().unwrap();
         let verdicts = [
-            (
-                ShaVariant::HMAC_256_256,
-                KeyAlgorithm::HS256_A128KW,
-                &random[..],
-            ),
-            (
-                ShaVariant::HMAC_512_512,
-                KeyAlgorithm::HS512_A128KW,
-                &random[..32],
-            ),
-            (
-                ShaVariant::HMAC_512_512,
-                KeyAlgorithm::HS512_A128KW,
-                &random[..],
-            ),
+            (ShaVariant::HMAC_256_256, &random[..]),
+            (ShaVariant::HMAC_512_512, &random[..32]),
+            (ShaVariant::HMAC_512_512, &random[..]),
         ]
-        .map(|(variant, key_algorithm, hmac_key)| {
-            let keying = Keying {
-                variant,
+        .map(|(variant, hmac_key)| {
+            let block_key = BlockKey {
+                sha_variant: variant,
                 key: &kek,
                 hmac_key: Some(Zeroizing::from(Box::from(hmac_key))),
                 wrapped_key: Some(KeyWrap::Aes128.wrap_key(&kek, hmac_key).unwrap().into()),
             };
-            let operation = Operation::sign(&keying, ScopeFlags::NONE, args()).unwrap();
+            let operation = Operation::sign(&block_key, ScopeFlags::NONE, args()).unwrap();
             let keys = KeySet::new(vec![Key {
                 key_type: Type::octet_sequence(kek.clone()),
-                key_algorithm: Some(key_algorithm),
+                key_algorithm: Some(Algorithm::A128KW),
                 operations: Some(
                     [key::Operation::UnwrapKey, key::Operation::Verify]
                         .into_iter()
@@ -787,7 +790,7 @@ mod tests {
         .map(|wrapped_key| {
             let data = emit(&hardy_cbor::encode::Bytes(&wrapped_key)).0;
             let params: HashMap<u64, Range<usize>> = [(2, 0..data.len())].into_iter().collect();
-            Parameters::from_cbor(params, &data).map(|parameters| parameters.key)
+            Parameters::from_cbor(params, &data).map(|parameters| parameters.wrapped_key)
         });
         assert!(
             matches!(
@@ -809,7 +812,7 @@ mod tests {
     fn an_unrecognised_variant_in_direct_mode_is_unsupported() {
         let operation = Operation {
             parameters: Arc::new(Parameters {
-                variant: ShaVariant::Unrecognised(99),
+                sha_variant: ShaVariant::Unrecognised(99),
                 ..Parameters::default()
             }),
             results: Results(MacTag::from_bytes(rand_bytes::<32>().unwrap())),
@@ -817,7 +820,7 @@ mod tests {
         let source = "ipn:2.1".parse().unwrap();
         let held = KeySet::new(vec![Key {
             key_type: Type::octet_sequence(rand_bytes::<32>().unwrap()),
-            key_algorithm: Some(KeyAlgorithm::HS256),
+            key_algorithm: Some(Algorithm::HS256),
             operations: Some([key::Operation::Verify].into_iter().collect()),
             ..Key::default()
         }]);
