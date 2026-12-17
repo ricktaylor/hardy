@@ -34,7 +34,7 @@ pub enum Error {
     /// The payload exceeds a size limit; `max` is the limit exceeded:
     ///
     /// * the BPA's `max_bundle_size`, against a bundle's declared wire size
-    ///   at either originate door or an ADU send's declared `total_len`,
+    ///   at either originate reception or an ADU send's declared `total_len`,
     ///   before a payload byte is pulled, or against the bytes a drain has
     ///   taken;
     /// * an ADU send's declared `total_len`, when its stream delivers more;
@@ -48,7 +48,8 @@ pub enum Error {
     /// A bundle stream completed with fewer bytes than its declared
     /// `total_len`. An implementation may size buffers — or frame a
     /// transfer — from the declared length before pulling the first
-    /// segment, so an under-delivering producer is rejected at the seam.
+    /// segment, so an under-delivering producer is rejected when its stream
+    /// completes.
     /// The fields are wire-size-domain `u64`.
     #[error("Bundle stream delivered {size} bytes of the {expected} declared")]
     PayloadUnderrun { size: u64, expected: u64 },
@@ -74,7 +75,7 @@ pub enum Error {
 
     /// The bundle is a fragment. Fragmentation is a forwarding-time action
     /// (RFC 9171 §5.8) — a source never emits fragments — so the raw
-    /// originate door rejects a service-built fragment outright.
+    /// originate reception rejects a service-built fragment outright.
     #[error("Cannot originate a bundle fragment")]
     FragmentedBundle,
 
@@ -104,7 +105,7 @@ pub enum Error {
     StreamCancelled,
 
     /// The bundle was dropped before it was stored — by an Originate filter,
-    /// an origination gate check (an expired lifetime, an exhausted hop
+    /// an originate admission check (an expired lifetime, an exhausted hop
     /// limit, or a failed RFC 9171 validity check), or an explicit Drop
     /// route — with an optional reason code.
     #[error("Bundle dropped{}", DroppedReason(.0))]
@@ -225,7 +226,7 @@ pub trait Application: Send + Sync {
     /// A pull returning `Err(`[`RecvError`](crate::stream::RecvError)`)`
     /// before `Final` means the producer aborted the delivery: the
     /// implementation must not act on the partial payload and must not
-    /// return `Ok`. Returning `Err` parks the bundle as
+    /// return `Ok`. Returning `Err` retains the bundle as
     /// `WaitingForService`; a subsequent registration on the same EID
     /// re-delivers it.
     ///
@@ -424,7 +425,7 @@ pub trait Service: Send + Sync {
     /// A pull returning `Err(`[`RecvError`](crate::stream::RecvError)`)`
     /// before `Final` means the producer aborted the delivery: the
     /// implementation must not act on the partial bundle and must not
-    /// return `Ok`. Returning `Err` parks the bundle as
+    /// return `Ok`. Returning `Err` retains the bundle as
     /// `WaitingForService`; a subsequent registration on the same EID
     /// re-delivers it.
     ///

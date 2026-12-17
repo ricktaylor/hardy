@@ -205,7 +205,7 @@ A gap found while auditing what key material the streaming ingress carries acros
 
 ## bpv7-reader-editor review ledger (2026-09-28)
 
-**No `cargo doc` gate (review 2.9).** No workflow runs `cargo doc` (`docs.yml` builds only the mkdocs site), so nothing catches a broken intra-doc link. `RUSTDOCFLAGS="-D warnings" cargo doc -p hardy-bpv7 --no-deps --all-features` passes; other workspace crates still carry broken links. Fix those, then add a workspace `cargo doc --no-deps --all-features` step with `RUSTDOCFLAGS="-D warnings"` to the CI checks job.
+**No `cargo doc` check (review 2.9).** No workflow runs `cargo doc` (`docs.yml` builds only the mkdocs site), so nothing catches a broken intra-doc link. `RUSTDOCFLAGS="-D warnings" cargo doc -p hardy-bpv7 --no-deps --all-features` passes; other workspace crates still carry broken links. Fix those, then add a workspace `cargo doc --no-deps --all-features` step with `RUSTDOCFLAGS="-D warnings"` to the CI checks job.
 
 ## Fix the BIB-HMAC-SHA2 IPPT for a primary-block target (RFC 9173 A.3, 2026-09-28)
 

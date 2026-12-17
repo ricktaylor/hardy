@@ -75,7 +75,7 @@ impl ClaRegistry {
     /// Must run after `stop_cla` (mirrors `remove_peer`): the
     /// `ForwardPending`/`ForwardAckPending` sweeps inside `remove_forward`
     /// need closed queues. A send that lands after the close bounces and is
-    /// parked back to `Waiting` by its caller.
+    /// retained in `Waiting` by its caller.
     async fn withdraw_peers(&self, cla: &Cla, peers: PeerMap) {
         for (_, (node_ids, peer_id)) in peers {
             for node_id in node_ids {

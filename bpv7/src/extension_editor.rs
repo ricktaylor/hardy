@@ -16,7 +16,7 @@
 //!
 //! Blocks inserted through this editor are valid targets for its own
 //! `replace`/`remove`: a fresh insert is by definition an uncovered
-//! extension block, so every gate above still holds.
+//! extension block, so every check above still holds.
 //!
 //! An edit that would make a malformed bundle is refused at call time instead
 //! of failing at the owner's rebuild or at the receiver's decoders. What the
@@ -55,8 +55,8 @@ use crate::{
 #[derive(Debug, Error)]
 pub enum Error {
     /// The operation names a block kind outside the extension scope: the
-    /// payload and primary blocks are never editable here, and BIB/BCB
-    /// are the BPSec seams' monopoly.
+    /// payload and primary blocks are never editable here, and only BPSec
+    /// edits BIB/BCB.
     #[error("An ExtensionEditor cannot edit {0:?} blocks")]
     ReservedType(Type),
 

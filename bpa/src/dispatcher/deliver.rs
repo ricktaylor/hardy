@@ -22,15 +22,15 @@ impl Dispatcher {
             return;
         }
 
-        // The claim key and every park in the offer use the canonical
+        // The claim key and every retention in the offer use the canonical
         // registration EID stored at construction — the exact key
         // `poll_service_waiting` matches on re-registration. The bundle's
         // own destination can be a different Eid variant for the same
         // endpoint (e.g. LegacyIpn vs Ipn) and would never match.
         let service_eid = service.eid().clone();
 
-        // Snapshot the routing table before the claim: the parks in the
-        // offer re-check it to close the park-vs-poll window (see
+        // Snapshot the routing table before the claim: the retentions in the
+        // offer re-check it to close the retain-vs-poll window (see
         // retain_bundle).
         let seen = self.rib.table_snapshot();
 
@@ -185,8 +185,8 @@ impl Dispatcher {
 
         if let Err(e) = delivery_result {
             debug!("Service delivery deferred: {e}");
-            // Park under the registration EID for the next registration; the
-            // park re-checks the routing snapshot, so a service that
+            // Retain under the registration EID for the next registration; the
+            // retention re-checks the routing snapshot, so a service that
             // (re-)registered while this delivery was in flight re-dispatches
             // the bundle instead of stranding it (see retain_bundle).
             return OfferOutcome::Retained(

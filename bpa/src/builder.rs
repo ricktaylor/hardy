@@ -162,8 +162,7 @@ impl BpaBuilder {
         self
     }
 
-    /// Sets the maximum size, in bytes, of a single bundle at any ingress
-    /// door.
+    /// Sets the maximum size, in bytes, of a single bundle at any reception.
     ///
     /// A received or originated bundle accumulates in memory until it is
     /// stored, so this bound stops a runaway or hostile producer growing BPA

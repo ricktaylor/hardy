@@ -157,16 +157,16 @@ impl FilterChains {
         )
     }
 
-    /// Whether the Ingress chain has any registered links. The streaming gate
-    /// checks this to skip the pre-drain header re-decode and clone entirely
-    /// when nothing would run.
+    /// Whether the Ingress chain has any registered links. The admission
+    /// checks consult this to skip the pre-drain header re-decode and clone
+    /// entirely when nothing would run.
     pub(crate) fn has_ingress(&self) -> bool {
         !self.ingress.verifiers.is_empty() || !self.ingress.classifiers.is_empty()
     }
 
     /// Runs the Originate chain (Verifiers, then Classifiers) on the
     /// resident buffer `head` and its already-decoded BCB OperationSets —
-    /// the resident prefix at the originate door's admission stage, with
+    /// the resident prefix in the originate admission checks, with
     /// the declared peek held, exactly as [`run_ingress`](Self::run_ingress)
     /// in the CLA admission checks — with the record's `metadata`, which the
     /// Classifiers write. Breaks with a filter's drop, carrying the reason a
@@ -199,7 +199,7 @@ impl FilterChains {
     }
 
     /// Whether the Originate chain has any registered links, for the
-    /// originate door's short-circuit — the twin of
+    /// originate reception's short-circuit — the twin of
     /// [`has_ingress`](Self::has_ingress).
     pub(crate) fn has_originate(&self) -> bool {
         !self.originate.verifiers.is_empty() || !self.originate.classifiers.is_empty()
@@ -790,7 +790,7 @@ mod tests {
         }
     }
 
-    // Gates on the predecessor's edit being visible with consistent extents:
+    // Checks that the predecessor's edit is visible with consistent extents:
     // the inserted block decodes from the rewritten bytes, and the payload
     // still reads back intact.
     struct BlockExpecter;

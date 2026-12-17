@@ -32,8 +32,8 @@ impl Dispatcher {
                         source: bundle.id().source.clone(),
                         timestamp: bundle.id().timestamp.clone(),
                     };
-                    // Conditional park, like every other park: the reaper
-                    // can resolve the fragment at any await, and the park
+                    // Conditional retention, like every other retention: the reaper
+                    // can resolve the fragment at any await, and the retention
                     // must not resurrect a tombstone. Losing the swap means
                     // another resolver got there first.
                     if self.store.swap_status(&mut bundle, &status).await {

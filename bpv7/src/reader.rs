@@ -57,8 +57,8 @@ pub enum Availability<'a> {
     /// Not by itself evidence of tampering.
     #[cfg_attr(
         feature = "bpsec",
-        doc = "The give doors of [`DecryptingReader`](crate::bpsec::DecryptingReader) report the \
-               cause."
+        doc = "The owning accessors of [`DecryptingReader`](crate::bpsec::DecryptingReader) report \
+               the cause."
     )]
     NotDecryptable,
 }

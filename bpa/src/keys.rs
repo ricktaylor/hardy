@@ -21,8 +21,8 @@ pub trait KeyProvider: Send + Sync {
     /// Returns the [`KeySource`] to use for this bundle.
     ///
     /// The bundle argument is the structural [`hardy_bpv7::Bundle`]
-    /// (primary block + blocks map), and `data` its resident bytes. At an
-    /// input door `data` may be only a prefix — the header blocks and
+    /// (primary block + blocks map), and `data` its resident bytes. At
+    /// reception `data` may be only a prefix — the header blocks and
     /// whatever of the payload has arrived — so a block's extent can run
     /// past its end. At the per-attempt header rewrites it is a prefix of the
     /// stored bundle that reaches the payload's data, with any declared
