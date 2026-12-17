@@ -6,8 +6,7 @@ This module defines the core bundle data model: the [`Bundle`] structure
 */
 #![cfg_attr(
     feature = "bpsec",
-    doc = "The BPSec validation/transform primitives are in [`crate::checks`] and \
-           [`crate::rewrite`]."
+    doc = "The BPSec validation/transform primitives are in [`bpsec::checks`] and [`rewrite`]."
 )]
 
 use alloc::collections::{BTreeMap, BTreeSet};

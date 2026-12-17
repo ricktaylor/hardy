@@ -109,6 +109,15 @@ pub enum Error {
     #[error("BIBs that target blocks that are targets of BCBs must also be encrypted")]
     BIBMustBeEncrypted,
 
+    /// An encrypted BIB carries an integrity operation on Previous Node or
+    /// Bundle Age block `n`, which no valid bundle does.
+    #[cfg_attr(
+        feature = "bpsec",
+        doc = "See [`Checked::Conflicting`](crate::bpsec::checks::Checked::Conflicting)."
+    )]
+    #[error("an encrypted BIB covers per-hop block {0}")]
+    EncryptedBibCoversPerHopBlock(u64),
+
     /// A security target is listed twice in one block, or by two blocks of the
     /// same security service.
     #[error(
