@@ -2,27 +2,37 @@ use core::time::Duration;
 use std::collections::{HashMap, HashSet};
 
 use aes_kw::{IV_LEN, KeyInit, KwAes128};
+use bytes::Bytes;
 use hardy_bpv7::{
     Bundle,
     block::{BibCoverage, Block, Flags, Type},
     bpsec::{
-        self, Decrypted, SecurityService, bcb, bib, checks::Checked, edit::BPSecEditor, encryptor,
-        key, rfc9173::ScopeFlags, signer,
+        self, Decrypted, SecurityService, bcb, bib,
+        checks::Checked,
+        edit::BPSecEditor,
+        encryptor::{self, Encryptor},
+        key::{self, Key, KeySet, KeySource},
+        rfc9173::ScopeFlags,
+        signer::{self, Signer},
     },
     builder::{self, Builder},
-    crc::{self, CrcType},
+    crc::CrcType,
     creation_timestamp::CreationTimestamp,
     editor::{self, Chunk, Editor},
     eid::Eid,
-    parse,
+    parse::{self, parse},
     reader::PlainReader,
 };
 // The CBOR byte-string wrapper is aliased beside `bytes::Bytes`.
 use hardy_cbor::encode::{Bytes as CborBytes, Encoder};
+use serde_json::{from_value, json};
 use zeroize::Zeroizing;
 
 mod common;
-use self::common::{accept_all, direct_enc_key, enc_key, make_block, rand_k, with_block_crc32c};
+use self::common::{
+    accept_all, direct_enc_key, enc_key, make_block, rand_k, verify_all_bibs, verify_as_receiver,
+    with_block_crc32c,
+};
 // Helper function to count blocks of a specific type
 fn count_blocks_of_type(bundle: &Bundle, block_type: Type) -> usize {
     bundle
@@ -47,11 +57,9 @@ fn raw_of(bytes: &[u8]) -> Bundle {
 // bpv7-tools' `cmd::parse_with_keys` / `block_data` / `verify_block`, kept
 // local to this test.
 
-/// Structural parse + keyed BPSec validation: §A, the composed keyed
-/// verification, then every BIB verified over the bundle as its destination
-/// reads it (every block's encryption removed with `keys`). Returns the
-/// parser-owned `Bytes` plus the bundle and decoded BPSec OperationSets of
-/// the structural parse. NoKey on a BIB is soft.
+// Runs §A and the keyed checks, then verifies every BIB over the bundle as its
+// destination reads it, returning the structural parse's parts. A missing BIB
+// key is soft.
 #[allow(clippy::type_complexity)]
 fn validate_with_keys(
     data: &[u8],
@@ -65,16 +73,16 @@ fn validate_with_keys(
     ),
     hardy_bpv7::Error,
 > {
-    let mut parsed = parse::parse(::bytes::Bytes::copy_from_slice(data))?;
+    let mut parsed = parse(Bytes::copy_from_slice(data))?;
 
     // The parser's classification (§A) decides the bundle's deletion.
     if let Some(error) = parsed.classification.delete_bundle.take() {
         return Err(error);
     }
 
-    // The composed keyed verification; the test helper is not a Verifier,
-    // so a failed decryption or integrity check is rejected.
-    let facts = common::verify_as_receiver(&mut parsed, keys, &HashSet::new())?;
+    // The helper is not a Verifier, so a failed decryption or integrity check
+    // is rejected.
+    let facts = verify_as_receiver(&mut parsed, keys, &HashSet::new())?;
     let failed = |service| facts.targets_of(service, Checked::Failed).next().is_some();
     if failed(SecurityService::Confidentiality) {
         return Err(bpsec::Error::DecryptionFailed.into());
@@ -84,21 +92,19 @@ fn validate_with_keys(
     }
 
     // Every BIB, an encrypted one included, is verified over the plaintext.
-    let accepted = accept_all(&parsed, keys).map_err(|e| match e {
+    let copy = accept_all(&parsed, keys).map_err(|e| match e {
         editor::Error::Bpsec(e) => e.into(),
         editor::Error::Builder(builder::Error::InternalError(e)) => e,
         e => panic!("removing the encryption failed outside BPSec: {e}"),
     })?;
-    common::verify_all_bibs(&accepted.data, keys)?;
+    verify_all_bibs(&copy.data, keys)?;
 
     Ok((parsed.data, parsed.bundle, parsed.bcbs, parsed.bibs))
 }
 
-/// Per-block BIB verify. Returns `Ok(true)` when the block was
-/// BIB-covered and verified, `Ok(false)` when it had no BIB, and
-/// `Err(_)` for any verify failure (including `NoKey`). Handles
-/// BCB-encrypted targets transparently via `DecryptingReader`'s
-/// on-demand decryption — RFC 9172 §3.10 sign-before-encrypt.
+// Returns `Ok(true)` for a verified BIB-covered block, `Ok(false)` for one
+// with no BIB, and an error otherwise, `NoKey` included. `DecryptingReader`
+// decrypts a BCB-encrypted target (RFC 9172 §3.10 sign-before-encrypt).
 fn verify_block(
     block_number: u64,
     blocks: &HashMap<u64, Block>,
@@ -140,7 +146,6 @@ fn verify_block(
     .map_err(hardy_bpv7::Error::InvalidBPSec)
 }
 
-/// Per-block plaintext: slice when unencrypted, BCB-decrypt when not.
 fn block_data<'a>(
     block_number: u64,
     blocks: &'a HashMap<u64, Block>,
@@ -225,7 +230,7 @@ fn rfc9173_payloads_decrypt_as_they_stream() {
                 a4b5ac0108e3816c5606479801bc0485070300004319012c850101000058233a09c1
                 e63fe23a7f66a59c7303837241e070b02619fc59c5214a22f08cd70795e73e9aff"
     );
-    let a2_keys: key::KeySet = serde_json::from_value(serde_json::json!({
+    let a2_keys: KeySet = from_value(json!({
         "keys": [{
             "kid": "ipn:2.1",
             "kty": "oct",
@@ -246,7 +251,7 @@ fn rfc9173_payloads_decrypt_as_they_stream() {
                 eab6457593379298a8724e16e61f837488e127212b59ac91f8a86287b7d07630a122
                 ff"
     );
-    let a4_keys: key::KeySet = serde_json::from_value(serde_json::json!({
+    let a4_keys: KeySet = from_value(json!({
         "keys": [{
             "kid": "ipn:2.1",
             "kty": "oct",
@@ -258,10 +263,10 @@ fn rfc9173_payloads_decrypt_as_they_stream() {
     .unwrap();
 
     for (name, data, keys) in [("A.2", &a2[..], a2_keys), ("A.4", &a4[..], a4_keys)] {
-        let parsed = parse::parse(::bytes::Bytes::copy_from_slice(data)).unwrap();
+        let parsed = parse(Bytes::copy_from_slice(data)).unwrap();
         let payload = parsed.bundle.blocks[&1].payload_range();
         let headers = &data[..usize::try_from(payload.start).unwrap()];
-        let received =
+        let ciphertext =
             &data[usize::try_from(payload.start).unwrap()..usize::try_from(payload.end).unwrap()];
 
         let bcb = parsed.bundle.blocks[&1]
@@ -280,11 +285,11 @@ fn rfc9173_payloads_decrypt_as_they_stream() {
                         source_data: headers,
                     },
                 },
-                received.len() as u64,
+                ciphertext.len() as u64,
             )
             .unwrap_or_else(|e| panic!("{name}: the decryption begins: {e}"));
         assert_eq!(decryptor.plaintext_len(), PLAINTEXT.len() as u64, "{name}");
-        for run in received.chunks(7) {
+        for run in ciphertext.chunks(7) {
             decryptor.update(run);
         }
         let plaintext = decryptor
@@ -375,14 +380,15 @@ fn rfc9173_appendix_a_4() {
 
     let (data, raw, bcb_ops, _) = validate_with_keys(&data, &keys).unwrap();
     block_data(1, &raw.blocks, &data, &bcb_ops, &keys).expect("Failed to decrypt");
-    // The payload's BIB is encrypted: it is verified as the destination reads it.
-    let accepted = accept_all(&parse::parse(data).unwrap(), &keys).unwrap();
+    // The payload's BIB is encrypted: it is verified as the destination
+    // reads it.
+    let copy = accept_all(&parse(data).unwrap(), &keys).unwrap();
     verify_block(
         1,
-        &accepted.bundle.blocks,
-        &accepted.data,
-        &accepted.bcbs,
-        &accepted.bibs,
+        &copy.bundle.blocks,
+        &copy.data,
+        &copy.bcbs,
+        &copy.bibs,
         &keys,
     )
     .expect("Failed to verify");
@@ -414,7 +420,7 @@ fn test_wrapped_key_sign_and_verify() {
 
     // Sign with key wrapping
     let raw = raw_of(&bundle_bytes);
-    let mut signer = signer::Signer::new(&raw, &bundle_bytes);
+    let mut signer = Signer::new(&raw, &bundle_bytes);
     signer
         .sign_block(
             1,
@@ -462,7 +468,7 @@ fn test_wrapped_key_wrong_kek() {
 
     // Sign with the correct KEK
     let raw = raw_of(&bundle_bytes);
-    let mut signer = signer::Signer::new(&raw, &bundle_bytes);
+    let mut signer = Signer::new(&raw, &bundle_bytes);
     signer
         .sign_block(
             1,
@@ -501,15 +507,15 @@ fn test_wrapped_key_wrong_kek() {
 // Signs a bundle's payload under `signing_key`, then asks `require_key` and
 // `verify` whether `keys` serves the BIB.
 fn bib_key_verdicts(
-    signing_key: &key::Key,
-    keys: &dyn key::KeySource,
+    signing_key: &Key,
+    keys: &dyn KeySource,
 ) -> (Result<(), bpsec::Error>, Result<(), bpsec::Error>) {
     let (_, bundle_bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
         .with_payload(b"key acceptance".as_slice().into())
         .build(CreationTimestamp::now())
         .unwrap();
     let raw = raw_of(&bundle_bytes);
-    let mut signer = signer::Signer::new(&raw, &bundle_bytes);
+    let mut signer = Signer::new(&raw, &bundle_bytes);
     signer
         .sign_block(
             1,
@@ -519,7 +525,7 @@ fn bib_key_verdicts(
         )
         .expect("the payload signs");
     let signed = signer.rebuild().expect("the signed bundle rebuilds");
-    let parsed = parse::parse(::bytes::Bytes::copy_from_slice(&signed)).expect("parse");
+    let parsed = parse(Bytes::copy_from_slice(&signed)).expect("parse");
     let (&bib_number, opset) = parsed.bibs.iter().next().expect("one BIB");
     let operation = &opset.operations()[&1];
     let reader = PlainReader {
@@ -543,8 +549,8 @@ fn bib_key_verdicts(
 // Encrypts a bundle's payload under `encrypting_key`, then asks
 // `require_key` and `decrypt` whether `keys` serves the BCB.
 fn bcb_key_verdicts(
-    encrypting_key: &key::Key,
-    keys: &dyn key::KeySource,
+    encrypting_key: &Key,
+    keys: &dyn KeySource,
 ) -> (Result<(), bpsec::Error>, Result<(), bpsec::Error>) {
     let (_, bundle_bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
         .with_payload(b"key acceptance".as_slice().into())
@@ -555,7 +561,7 @@ fn bcb_key_verdicts(
         ..ScopeFlags::default()
     };
     let raw = raw_of(&bundle_bytes);
-    let mut encryptor = encryptor::Encryptor::new(&raw, &bundle_bytes);
+    let mut encryptor = Encryptor::new(&raw, &bundle_bytes);
     encryptor
         .encrypt_block(
             1,
@@ -565,7 +571,7 @@ fn bcb_key_verdicts(
         )
         .expect("the payload encrypts");
     let encrypted = encryptor.rebuild().expect("the encrypted bundle rebuilds");
-    let parsed = parse::parse(::bytes::Bytes::copy_from_slice(&encrypted)).expect("parse");
+    let parsed = parse(Bytes::copy_from_slice(&encrypted)).expect("parse");
     let (&bcb_number, opset) = parsed.bcbs.iter().next().expect("one BCB");
     let operation = &opset.operations()[&1];
     let reader = PlainReader {
@@ -594,14 +600,14 @@ fn bcb_key_verdicts(
 #[test]
 fn a_bib_key_that_does_not_fit_the_operation_is_no_key() {
     let hs256 = hs256_key();
-    let hs384: key::Key = serde_json::from_value(serde_json::json!({
+    let hs384: Key = from_value(json!({
         "kty": "oct",
         "alg": "HS384",
         "key_ops": ["sign"],
         "k": rand_k(48)
     }))
     .unwrap();
-    let kek: key::Key = serde_json::from_value(serde_json::json!({
+    let kek: Key = from_value(json!({
         "kty": "oct",
         "alg": "HS256+A128KW",
         "key_ops": ["sign", "wrapKey"],
@@ -612,7 +618,7 @@ fn a_bib_key_that_does_not_fit_the_operation_is_no_key() {
         (
             "an HS512 key against an HMAC 256/256 operation",
             &hs256,
-            serde_json::json!({
+            json!({
                 "kty": "oct",
                 "alg": "HS512",
                 "key_ops": ["verify"],
@@ -622,12 +628,12 @@ fn a_bib_key_that_does_not_fit_the_operation_is_no_key() {
         (
             "an elliptic-curve key",
             &hs256,
-            serde_json::json!({ "kty": "EC", "alg": "HS256", "key_ops": ["verify"] }),
+            json!({ "kty": "EC", "alg": "HS256", "key_ops": ["verify"] }),
         ),
         (
             "a 24-byte key-encryption key for A128KW",
             &kek,
-            serde_json::json!({
+            json!({
                 "kty": "oct",
                 "alg": "HS256+A128KW",
                 "key_ops": ["verify", "unwrapKey"],
@@ -637,7 +643,7 @@ fn a_bib_key_that_does_not_fit_the_operation_is_no_key() {
         (
             "a key with no key wrap against a wrapped key",
             &kek,
-            serde_json::json!({
+            json!({
                 "kty": "oct",
                 "alg": "HS256",
                 "key_ops": ["verify", "unwrapKey"],
@@ -647,7 +653,7 @@ fn a_bib_key_that_does_not_fit_the_operation_is_no_key() {
         (
             "an HS256+A128KW key against a direct operation",
             &hs256,
-            serde_json::json!({
+            json!({
                 "kty": "oct",
                 "alg": "HS256+A128KW",
                 "key_ops": ["verify", "unwrapKey"],
@@ -657,7 +663,7 @@ fn a_bib_key_that_does_not_fit_the_operation_is_no_key() {
         (
             "a bare A128KW key against a direct HMAC 384/384 operation",
             &hs384,
-            serde_json::json!({
+            json!({
                 "kty": "oct",
                 "alg": "A128KW",
                 "key_ops": ["verify", "unwrapKey"],
@@ -668,7 +674,7 @@ fn a_bib_key_that_does_not_fit_the_operation_is_no_key() {
     let failures: Vec<String> = rows
         .into_iter()
         .filter_map(|(case, signing_key, held_key)| {
-            let keys = key::KeySet::new(vec![serde_json::from_value(held_key).unwrap()]);
+            let keys = KeySet::new(vec![from_value(held_key).unwrap()]);
             let verdicts = bib_key_verdicts(signing_key, &keys);
             (!matches!(
                 verdicts,
@@ -685,21 +691,21 @@ fn a_bib_key_that_does_not_fit_the_operation_is_no_key() {
 #[test]
 fn a_bib_key_that_fits_the_operation_verifies() {
     let k = rand_k(32);
-    let signing_key: key::Key = serde_json::from_value(serde_json::json!({
+    let signing_key: Key = from_value(json!({
         "kty": "oct",
         "alg": "HS256+A256KW",
         "key_ops": ["sign", "wrapKey"],
         "k": k
     }))
     .unwrap();
-    let held_key = serde_json::from_value(serde_json::json!({
+    let held_key = from_value(json!({
         "kty": "oct",
         "alg": "HS256+A256KW",
         "key_ops": ["verify", "unwrapKey"],
         "k": k
     }))
     .unwrap();
-    let verdicts = bib_key_verdicts(&signing_key, &key::KeySet::new(vec![held_key]));
+    let verdicts = bib_key_verdicts(&signing_key, &KeySet::new(vec![held_key]));
     assert!(matches!(verdicts, (Ok(()), Ok(()))), "{verdicts:?}");
 }
 
@@ -714,7 +720,7 @@ fn a_bcb_key_that_does_not_fit_the_operation_is_no_key() {
         (
             "an A256GCM key against an A128GCM operation",
             &wrapping,
-            serde_json::json!({
+            json!({
                 "kty": "oct",
                 "alg": "A128KW",
                 "enc": "A256GCM",
@@ -725,7 +731,7 @@ fn a_bcb_key_that_does_not_fit_the_operation_is_no_key() {
         (
             "an elliptic-curve key",
             &wrapping,
-            serde_json::json!({
+            json!({
                 "kty": "EC",
                 "alg": "A128KW",
                 "enc": "A128GCM",
@@ -735,7 +741,7 @@ fn a_bcb_key_that_does_not_fit_the_operation_is_no_key() {
         (
             "a 24-byte key-encryption key for A128KW",
             &wrapping,
-            serde_json::json!({
+            json!({
                 "kty": "oct",
                 "alg": "A128KW",
                 "enc": "A128GCM",
@@ -746,7 +752,7 @@ fn a_bcb_key_that_does_not_fit_the_operation_is_no_key() {
         (
             "a direct key against a wrapped key",
             &wrapping,
-            serde_json::json!({
+            json!({
                 "kty": "oct",
                 "alg": "dir",
                 "enc": "A128GCM",
@@ -757,7 +763,7 @@ fn a_bcb_key_that_does_not_fit_the_operation_is_no_key() {
         (
             "a 16-byte direct key for A256GCM",
             &direct,
-            serde_json::json!({
+            json!({
                 "kty": "oct",
                 "alg": "dir",
                 "enc": "A256GCM",
@@ -768,7 +774,7 @@ fn a_bcb_key_that_does_not_fit_the_operation_is_no_key() {
         (
             "a key-encryption key against a direct operation",
             &direct,
-            serde_json::json!({
+            json!({
                 "kty": "oct",
                 "alg": "A256KW",
                 "enc": "A256GCM",
@@ -780,7 +786,7 @@ fn a_bcb_key_that_does_not_fit_the_operation_is_no_key() {
     let failures: Vec<String> = rows
         .into_iter()
         .filter_map(|(case, encrypting_key, held_key)| {
-            let keys = key::KeySet::new(vec![serde_json::from_value(held_key).unwrap()]);
+            let keys = KeySet::new(vec![from_value(held_key).unwrap()]);
             let verdicts = bcb_key_verdicts(encrypting_key, &keys);
             (!matches!(
                 verdicts,
@@ -797,7 +803,7 @@ fn a_bcb_key_that_does_not_fit_the_operation_is_no_key() {
 #[test]
 fn a_bcb_key_that_fits_the_operation_decrypts() {
     let k = rand_k(32);
-    let encrypting_key: key::Key = serde_json::from_value(serde_json::json!({
+    let encrypting_key: Key = from_value(json!({
         "kty": "oct",
         "alg": "dir",
         "enc": "A256GCM",
@@ -805,24 +811,24 @@ fn a_bcb_key_that_fits_the_operation_decrypts() {
         "k": k
     }))
     .unwrap();
-    let held_key = serde_json::from_value(serde_json::json!({
+    let held_key = from_value(json!({
         "kty": "oct",
         "alg": "dir",
         "key_ops": ["decrypt"],
         "k": k
     }))
     .unwrap();
-    let verdicts = bcb_key_verdicts(&encrypting_key, &key::KeySet::new(vec![held_key]));
+    let verdicts = bcb_key_verdicts(&encrypting_key, &KeySet::new(vec![held_key]));
     assert!(matches!(verdicts, (Ok(()), Ok(()))), "{verdicts:?}");
 }
 
 // A key source of one key, which it returns whatever operations are asked
 // for, as a source that does not honour `key_ops` may: the security
 // context's own check of the key is then all that refuses it.
-struct OneKey(key::Key);
+struct OneKey(Key);
 
-impl key::KeySource for OneKey {
-    fn key<'a>(&'a self, _source: &Eid, _operations: &[key::Operation]) -> Option<&'a key::Key> {
+impl KeySource for OneKey {
+    fn key<'a>(&'a self, _source: &Eid, _operations: &[key::Operation]) -> Option<&'a Key> {
         Some(&self.0)
     }
 }
@@ -832,14 +838,14 @@ impl key::KeySource for OneKey {
 #[test]
 fn a_bib_key_not_permitted_to_unwrap_is_no_key() {
     let k = rand_k(16);
-    let signing_key: key::Key = serde_json::from_value(serde_json::json!({
+    let signing_key: Key = from_value(json!({
         "kty": "oct",
         "alg": "HS256+A128KW",
         "key_ops": ["sign", "wrapKey"],
         "k": k
     }))
     .unwrap();
-    let held_key = serde_json::from_value(serde_json::json!({
+    let held_key = from_value(json!({
         "kty": "oct",
         "alg": "HS256+A128KW",
         "key_ops": ["verify"],
@@ -861,7 +867,7 @@ fn a_bib_key_not_permitted_to_unwrap_is_no_key() {
 #[test]
 fn a_bcb_key_not_permitted_to_unwrap_is_no_key() {
     let k = rand_k(16);
-    let encrypting_key: key::Key = serde_json::from_value(serde_json::json!({
+    let encrypting_key: Key = from_value(json!({
         "kty": "oct",
         "alg": "A128KW",
         "enc": "A128GCM",
@@ -869,7 +875,7 @@ fn a_bcb_key_not_permitted_to_unwrap_is_no_key() {
         "k": k
     }))
     .unwrap();
-    let held_key = serde_json::from_value(serde_json::json!({
+    let held_key = from_value(json!({
         "kty": "oct",
         "alg": "A128KW",
         "enc": "A128GCM",
@@ -1129,7 +1135,7 @@ fn test_sign_then_encrypt() {
 
     // 2. Sign
     let raw = raw_of(&bundle_bytes);
-    let mut signer = signer::Signer::new(&raw, &bundle_bytes);
+    let mut signer = Signer::new(&raw, &bundle_bytes);
     signer
         .sign_block(
             1,
@@ -1151,7 +1157,7 @@ fn test_sign_then_encrypt() {
     };
 
     let raw = raw_of(&signed_bytes);
-    let mut encryptor = encryptor::Encryptor::new(&raw, &signed_bytes);
+    let mut encryptor = Encryptor::new(&raw, &signed_bytes);
     encryptor
         .encrypt_block(
             1,
@@ -1187,13 +1193,13 @@ fn test_sign_then_encrypt() {
 
     // The payload's BIB is encrypted: it is verified as the destination
     // reads it.
-    let accepted = accept_all(&parse::parse(encrypted_bytes.clone()).unwrap(), &enc_keys).unwrap();
+    let copy = accept_all(&parse(encrypted_bytes.clone()).unwrap(), &enc_keys).unwrap();
     verify_block(
         1,
-        &accepted.bundle.blocks,
-        &accepted.data,
-        &accepted.bcbs,
-        &accepted.bibs,
+        &copy.bundle.blocks,
+        &copy.data,
+        &copy.bcbs,
+        &copy.bibs,
         &all_keys,
     )
     .expect("Verification failed");
@@ -1239,7 +1245,7 @@ fn test_rfc9173_decrypt_payload_takes_its_encrypted_bib() {
 
     // 2. Sign payload (adds BIB)
     let raw = raw_of(&bundle_bytes);
-    let mut signer = signer::Signer::new(&raw, &bundle_bytes);
+    let mut signer = Signer::new(&raw, &bundle_bytes);
     signer
         .sign_block(
             1,
@@ -1261,7 +1267,7 @@ fn test_rfc9173_decrypt_payload_takes_its_encrypted_bib() {
     };
 
     let raw = raw_of(&signed_bytes);
-    let mut encryptor = encryptor::Encryptor::new(&raw, &signed_bytes);
+    let mut encryptor = Encryptor::new(&raw, &signed_bytes);
     encryptor
         .encrypt_block(
             1,
@@ -1328,7 +1334,7 @@ fn test_rfc9173_decrypt_payload_takes_its_encrypted_bib() {
     // No security operation changes a target's CRC.
     assert_eq!(
         payload_block.crc_type,
-        hardy_bpv7::crc::CrcType::CRC32_CASTAGNOLI,
+        CrcType::CRC32_CASTAGNOLI,
         "the payload keeps its CRC through signing, encryption and decryption"
     );
 }
@@ -1356,7 +1362,7 @@ fn test_bib_removal_and_readd() {
 
     // 2. Sign payload (adds BIB)
     let raw = raw_of(&bundle_bytes);
-    let mut signer = signer::Signer::new(&raw, &bundle_bytes);
+    let mut signer = Signer::new(&raw, &bundle_bytes);
     signer
         .sign_block(
             1,
@@ -1417,7 +1423,7 @@ fn test_bib_removal_and_readd() {
 
     // 7. Re-sign payload
     let raw = raw_of(&unsigned_bytes);
-    let mut signer = signer::Signer::new(&raw, &unsigned_bytes);
+    let mut signer = Signer::new(&raw, &unsigned_bytes);
     signer
         .sign_block(
             1,
@@ -1485,7 +1491,7 @@ fn test_encrypt_then_sign_fails() {
     };
 
     let raw = raw_of(&bundle_bytes);
-    let mut encryptor = encryptor::Encryptor::new(&raw, &bundle_bytes);
+    let mut encryptor = Encryptor::new(&raw, &bundle_bytes);
     encryptor
         .encrypt_block(
             1,
@@ -1502,7 +1508,7 @@ fn test_encrypt_then_sign_fails() {
 
     // 3. Attempt to sign encrypted payload - this should fail
     let raw = raw_of(&encrypted_bytes);
-    let mut signer = signer::Signer::new(&raw, &encrypted_bytes);
+    let mut signer = Signer::new(&raw, &encrypted_bytes);
     let sign_result = signer.sign_block(
         1,
         signer::Context::HMAC_SHA2(ScopeFlags::default()),
@@ -1531,7 +1537,7 @@ fn test_signature_tamper_detection() {
                 delete_bundle_on_failure: true,
                 ..Default::default()
             })
-            .with_crc_type(crc::CrcType::None)
+            .with_crc_type(CrcType::None)
             .build(b"original payload".as_slice().into())
             .build(CreationTimestamp::now())
             .unwrap();
@@ -1547,7 +1553,7 @@ fn test_signature_tamper_detection() {
     let keys = key::KeySet::new(vec![sign_key.clone()]);
 
     let raw = raw_of(&bundle_bytes);
-    let mut signer = signer::Signer::new(&raw, &bundle_bytes);
+    let mut signer = Signer::new(&raw, &bundle_bytes);
     signer
         .sign_block(
             1,
@@ -1624,7 +1630,7 @@ fn test_bcb_without_bib_removal() {
     };
 
     let raw = raw_of(&bundle_bytes);
-    let mut encryptor = encryptor::Encryptor::new(&raw, &bundle_bytes);
+    let mut encryptor = Encryptor::new(&raw, &bundle_bytes);
     encryptor
         .encrypt_block(
             1,
@@ -1777,7 +1783,7 @@ fn test_encrypt_bib_directly_fails() {
     .unwrap();
 
     let raw = raw_of(&bundle_bytes);
-    let mut signer = signer::Signer::new(&raw, &bundle_bytes);
+    let mut signer = Signer::new(&raw, &bundle_bytes);
     signer
         .sign_block(
             1,
@@ -1814,7 +1820,7 @@ fn test_encrypt_bib_directly_fails() {
     .unwrap();
 
     let raw = raw_of(&signed_bytes);
-    let mut encryptor = encryptor::Encryptor::new(&raw, &signed_bytes);
+    let mut encryptor = Encryptor::new(&raw, &signed_bytes);
     let result = encryptor.encrypt_block(
         bib_block_num,
         encryptor::Context::AES_GCM(ScopeFlags::default()),
@@ -1864,7 +1870,7 @@ fn test_sign_primary_block_with_crc() {
     .unwrap();
 
     let raw = raw_of(&bundle_bytes);
-    let mut signer = signer::Signer::new(&raw, &bundle_bytes);
+    let mut signer = Signer::new(&raw, &bundle_bytes);
     signer
         .sign_block(
             0, // Sign the primary block
@@ -1925,7 +1931,7 @@ fn test_sign_primary_block_with_crc_no_scope_flags() {
 
     // Use ScopeFlags::NONE - no AAD included
     let raw = raw_of(&bundle_bytes);
-    let mut signer = signer::Signer::new(&raw, &bundle_bytes);
+    let mut signer = Signer::new(&raw, &bundle_bytes);
     signer
         .sign_block(
             0,
@@ -1966,7 +1972,7 @@ fn test_sign_keeps_the_crc_on_the_target_block() {
         !matches!(payload_block.crc_type, hardy_bpv7::crc::CrcType::None),
         "Payload block should have a CRC before signing"
     );
-    let extent = |block: &hardy_bpv7::block::Block| {
+    let extent = |block: &Block| {
         usize::try_from(block.extent.start).unwrap()..usize::try_from(block.extent.end).unwrap()
     };
     let before = &bundle_bytes[extent(payload_block)];
@@ -1982,7 +1988,7 @@ fn test_sign_keeps_the_crc_on_the_target_block() {
     .unwrap();
 
     let raw = raw_of(&bundle_bytes);
-    let mut signer = signer::Signer::new(&raw, &bundle_bytes);
+    let mut signer = Signer::new(&raw, &bundle_bytes);
     signer
         .sign_block(
             1,
@@ -2206,7 +2212,7 @@ fn signing_canonicalizes_an_alias_scope_bit() {
     let keys = key::KeySet::new(vec![sign_key.clone()]);
 
     let raw = raw_of(&bundle_bytes);
-    let mut signer = signer::Signer::new(&raw, &bundle_bytes);
+    let mut signer = Signer::new(&raw, &bundle_bytes);
     signer
         .sign_block(
             1,
@@ -2259,7 +2265,7 @@ fn encryption_canonicalizes_an_alias_scope_bit() {
     let keys = key::KeySet::new(vec![enc_key.clone()]);
 
     let raw = raw_of(&bundle_bytes);
-    let mut encryptor = encryptor::Encryptor::new(&raw, &bundle_bytes);
+    let mut encryptor = Encryptor::new(&raw, &bundle_bytes);
     encryptor
         .encrypt_block(
             1,
@@ -2317,7 +2323,7 @@ fn aliased_and_canonical_scopes_share_one_bib() {
         .find(|(_, b)| b.block_type == Type::Unrecognised(200))
         .expect("the extension block is present")
         .0;
-    let mut signer = signer::Signer::new(&raw, &bundle_bytes);
+    let mut signer = Signer::new(&raw, &bundle_bytes);
     signer
         .sign_block(
             1,
@@ -2381,8 +2387,9 @@ fn two_groups_signing_a_crc_primary_verify_in_either_order() {
     let sign_key = hs256_key();
     let keys = key::KeySet::new(vec![sign_key.clone()]);
 
+    // The group order varies, so 64 sessions make both orders almost certain.
     for _ in 0..64 {
-        let mut signer = signer::Signer::new(&raw, &bundle_bytes);
+        let mut signer = Signer::new(&raw, &bundle_bytes);
         signer
             .sign_block(
                 0,
@@ -2429,7 +2436,7 @@ fn signing_a_crc_primary_keeps_a_primary_scoped_operation_valid() {
     let raw = raw_of(&bundle_bytes);
     let sign_key = hs256_key();
     let sign_payload = |scope: ScopeFlags| {
-        let mut signer = signer::Signer::new(&raw, &bundle_bytes);
+        let mut signer = Signer::new(&raw, &bundle_bytes);
         signer
             .sign_block(
                 1,
@@ -2442,7 +2449,7 @@ fn signing_a_crc_primary_keeps_a_primary_scoped_operation_valid() {
         (raw_of(&bytes), bytes)
     };
     let sign_primary = |bundle: &Bundle, bytes: &[u8]| {
-        let mut signer = signer::Signer::new(bundle, bytes);
+        let mut signer = Signer::new(bundle, bytes);
         signer
             .sign_block(
                 0,
@@ -2455,11 +2462,11 @@ fn signing_a_crc_primary_keeps_a_primary_scoped_operation_valid() {
 
     let keys = key::KeySet::new(vec![sign_key.clone()]);
     for include_primary_block in [true, false] {
-        let (signed, signed_bytes) = sign_payload(ScopeFlags {
+        let (first, signed_bytes) = sign_payload(ScopeFlags {
             include_primary_block,
             ..ScopeFlags::default()
         });
-        let both = sign_primary(&signed, &signed_bytes).expect("the primary is signed");
+        let both = sign_primary(&first, &signed_bytes).expect("the primary is signed");
         let (both, parsed, bcb_ops, bib_ops) =
             validate_with_keys(&both, &keys).expect("the signed bundle validates");
         assert_eq!(parsed.primary.crc_type, raw.primary.crc_type);
@@ -2485,7 +2492,7 @@ fn signing_a_target_twice_in_one_session_is_refused() {
         .unwrap();
     let raw = raw_of(&bundle_bytes);
     let sign_key = hs256_key();
-    let mut signer = signer::Signer::new(&raw, &bundle_bytes);
+    let mut signer = Signer::new(&raw, &bundle_bytes);
     signer
         .sign_block(
             1,
@@ -2532,7 +2539,7 @@ fn a_key_wrapped_multi_target_bib_verifies_every_target() {
     }))
     .unwrap();
 
-    let mut signer = signer::Signer::new(&raw, &bundle_bytes);
+    let mut signer = Signer::new(&raw, &bundle_bytes);
     signer
         .sign_block(
             1,
@@ -2598,7 +2605,7 @@ fn sign_payload_and_extension(
         .find(|(_, b)| b.block_type == Type::Unrecognised(200))
         .expect("the extension block is present")
         .0;
-    let mut signer = signer::Signer::new(&raw, &bundle_bytes);
+    let mut signer = Signer::new(&raw, &bundle_bytes);
     signer
         .sign_block(
             1,
@@ -2692,7 +2699,7 @@ fn encrypting_under_a_bib_that_covers_the_primary_is_refused() {
         "k": rand_k(16)
     }))
     .unwrap();
-    let mut encryptor = encryptor::Encryptor::new(&raw, &APPENDIX_A_3);
+    let mut encryptor = Encryptor::new(&raw, &APPENDIX_A_3);
     let result = encryptor.encrypt_block(
         2,
         encryptor::Context::AES_GCM(ScopeFlags::default()),
@@ -2708,14 +2715,14 @@ fn encrypting_under_a_bib_that_covers_the_primary_is_refused() {
 // A bundle whose payload is encrypted, and first signed when `sign` is set
 // (the BIB is then encrypted under a BCB of its own, RFC 9172 §3.9), with
 // the keys that made it: the signing key first when there is one.
-fn encrypted_payload(sign: bool) -> (Box<[u8]>, key::KeySet) {
+fn encrypted_payload(sign: bool) -> (Box<[u8]>, KeySet) {
     let (_, bundle_bytes) = Builder::new("ipn:1.2".parse().unwrap(), "ipn:2.1".parse().unwrap())
         .with_report_to("ipn:2.1".parse().unwrap())
         .with_lifetime(Duration::from_millis(1000))
         .with_payload(b"accepted at ingress".as_slice().into())
         .build(CreationTimestamp::now())
         .unwrap();
-    let enc_key: key::Key = serde_json::from_value(serde_json::json!({
+    let enc_key: Key = from_value(json!({
         "kid": "ipn:2.1",
         "kty": "oct",
         "alg": "A128KW",
@@ -2728,7 +2735,7 @@ fn encrypted_payload(sign: bool) -> (Box<[u8]>, key::KeySet) {
 
     let mut bytes = bundle_bytes;
     if sign {
-        let sign_key: key::Key = serde_json::from_value(serde_json::json!({
+        let sign_key: Key = from_value(json!({
             "kid": "ipn:2.1",
             "kty": "oct",
             "alg": "HS256",
@@ -2737,7 +2744,7 @@ fn encrypted_payload(sign: bool) -> (Box<[u8]>, key::KeySet) {
         }))
         .unwrap();
         let raw = raw_of(&bytes);
-        let mut signer = signer::Signer::new(&raw, &bytes);
+        let mut signer = Signer::new(&raw, &bytes);
         signer
             .sign_block(
                 1,
@@ -2751,7 +2758,7 @@ fn encrypted_payload(sign: bool) -> (Box<[u8]>, key::KeySet) {
     }
 
     let raw = raw_of(&bytes);
-    let mut encryptor = encryptor::Encryptor::new(&raw, &bytes);
+    let mut encryptor = Encryptor::new(&raw, &bytes);
     encryptor
         .encrypt_block(
             1,
@@ -2763,9 +2770,9 @@ fn encrypted_payload(sign: bool) -> (Box<[u8]>, key::KeySet) {
             &enc_key,
         )
         .unwrap();
-    let encrypted = encryptor.rebuild().unwrap();
+    let bytes = encryptor.rebuild().unwrap();
     keys.push(enc_key);
-    (encrypted, key::KeySet::new(keys))
+    (bytes, KeySet::new(keys))
 }
 
 // The plaintext of each block in `numbers`, as an acceptor's earlier
@@ -2774,8 +2781,8 @@ fn plaintexts_of(
     numbers: &[u64],
     blocks: &HashMap<u64, Block>,
     data: &[u8],
-    bcb_ops: &HashMap<u64, bpsec::bcb::OperationSet>,
-    keys: &key::KeySet,
+    bcb_ops: &HashMap<u64, bcb::OperationSet>,
+    keys: &KeySet,
 ) -> Decrypted {
     let plaintext = numbers
         .iter()
@@ -2790,8 +2797,8 @@ fn plaintexts_of(
     }
 }
 
-/// Removing a block's encryption from plaintext an acceptor already holds
-/// writes the same bundle as decrypting it again.
+// Removing a block's encryption from plaintext an acceptor already holds
+// writes the same bundle as decrypting it again.
 #[test]
 fn removing_encryption_from_supplied_plaintext_matches_decrypting() {
     let (bytes, keys) = encrypted_payload(false);
@@ -2800,25 +2807,24 @@ fn removing_encryption_from_supplied_plaintext_matches_decrypting() {
 
     let mut editor = Editor::new(&parsed, &bytes).with_key_source(&keys);
     editor.remove_encryption(1).unwrap();
-    let decrypted = editor.rebuild().map(|c| Chunk::flatten(c, &bytes)).unwrap();
+    let expected = editor.rebuild().map(|c| Chunk::flatten(c, &bytes)).unwrap();
     let mut editor = Editor::new(&parsed, &bytes).with_decrypted(&plaintexts);
     editor.remove_encryption(1).unwrap();
     // No keys: the supplied plaintext is all the removal reads.
-    let supplied = editor.rebuild().map(|c| Chunk::flatten(c, &bytes)).unwrap();
-    assert_eq!(supplied, decrypted);
+    let actual = editor.rebuild().map(|c| Chunk::flatten(c, &bytes)).unwrap();
+    assert_eq!(actual, expected);
 
-    let after = raw_of(&supplied);
+    let after = raw_of(&actual);
     assert_eq!(count_blocks_of_type(&after, Type::BlockSecurity), 0);
     assert_eq!(
-        after.blocks[&1].payload(&supplied).unwrap(),
+        after.blocks[&1].payload(&actual).unwrap(),
         b"accepted at ingress"
     );
 }
 
-/// An acceptor of the BCB over a payload an encrypted BIB covers removes
-/// the BCB over the BIB with it, from plaintext it holds: the BIB is
-/// written in plaintext with its operation intact, and stripping the
-/// accepted operation removes it.
+// Accepting the BCB over a payload an encrypted BIB covers removes the BIB's
+// BCB too, from held plaintext: the BIB is written in plaintext with its
+// operation intact, and stripping the accepted operation removes it.
 #[test]
 fn accepting_an_encrypted_bib_and_its_target_from_plaintext_strips_both() {
     let (bytes, keys) = encrypted_payload(true);
@@ -2836,13 +2842,13 @@ fn accepting_an_encrypted_bib_and_its_target_from_plaintext_strips_both() {
     editor.remove_encryption(1).unwrap();
     // No keys: the supplied plaintext is all the removal reads.
     editor.remove_integrity(1).unwrap();
-    let accepted = editor.rebuild().map(|c| Chunk::flatten(c, &bytes)).unwrap();
+    let bytes = editor.rebuild().map(|c| Chunk::flatten(c, &bytes)).unwrap();
 
-    let after = raw_of(&accepted);
+    let after = raw_of(&bytes);
     assert_eq!(count_blocks_of_type(&after, Type::BlockSecurity), 0);
     assert_eq!(count_blocks_of_type(&after, Type::BlockIntegrity), 0);
     assert_eq!(
-        after.blocks[&1].payload(&accepted).unwrap(),
+        after.blocks[&1].payload(&bytes).unwrap(),
         b"accepted at ingress"
     );
 }
