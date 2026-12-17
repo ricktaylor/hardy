@@ -89,6 +89,14 @@ pub enum Error {
     #[error("an encrypted BIB covers per-hop block {0}")]
     EncryptedBibCoversPerHopBlock(u64),
 
+    /// An encrypted BIB carries an integrity operation on block `n`, which
+    /// no BCB encrypts: the primary block, or a block left in plaintext.
+    /// RFC 9172 §3.9 encrypts a BIB only together with its targets, and a
+    /// target in plaintext gives a receiver most of the BIB's plaintext,
+    /// known plaintext against the BIB's encryption.
+    #[error("an encrypted BIB covers block {0}, which no BCB encrypts")]
+    EncryptedBibCoversPlaintextBlock(u64),
+
     /// A security target is listed twice in one block, or by two blocks of the
     /// same security service.
     #[error(

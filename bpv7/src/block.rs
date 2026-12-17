@@ -480,7 +480,9 @@ pub enum BibCoverage {
     /// marks only BCB-covered blocks `Maybe`: as built under RFC 9172 §3.9,
     /// an encrypted BIB targets only blocks a BCB also covers. A partial
     /// acceptor that decrypts a target but not the BIB over it leaves a
-    /// block no BCB covers under an encrypted BIB; that block reads `None`.
+    /// block no BCB covers under an encrypted BIB; that block reads `None`,
+    /// and a keyed check that decrypts the BIB refuses the bundle
+    /// ([`EncryptedBibCoversPlaintextBlock`](crate::bpsec::Error::EncryptedBibCoversPlaintextBlock)).
     Maybe,
 }
 

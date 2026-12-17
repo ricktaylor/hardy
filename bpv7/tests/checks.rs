@@ -2782,6 +2782,107 @@ fn accept_checks_a_bib_on_the_primary_block() {
     );
 }
 
+// A bundle from ipn:1.3.1 whose block of type 199 its source signed and then
+// encrypted, the BIB over it under a BCB of its own, with the block's BCB
+// then removed and its signed plaintext put back, as a partial acceptor
+// leaves it: the keyless parse, the block's number, and the signing and
+// encryption keys. The BIB still decrypts: its BCB's AAD covers no other
+// block.
+fn encrypted_bib_over_plaintext_block() -> (Parsed, u64, Key, Key) {
+    use bpsec::{encryptor, rfc9173::ScopeFlags, signer};
+
+    let source: eid::Eid = "ipn:1.3.1".parse().unwrap();
+    let (_, data) = builder::Builder::new(source.clone(), "ipn:1.2.99".parse().unwrap())
+        .add_extension_block(block::Type::Unrecognised(199))
+        .unwrap()
+        .with_crc_type(crc::CrcType::None)
+        .build(b"one".as_slice().into())
+        .with_payload(b"payload".as_slice().into())
+        .build(creation_timestamp::CreationTimestamp::now())
+        .unwrap();
+    let built = parse::parse(Bytes::from(data)).unwrap();
+    let target = block_number(&built, block::Type::Unrecognised(199));
+    let (sign_key, enc_key) = generated_keys();
+    let signed = parse::parse(Bytes::from(
+        signer::Signer::new(&built.bundle, &built.data)
+            .sign_block(
+                target,
+                signer::Context::HMAC_SHA2(ScopeFlags::default()),
+                source.clone(),
+                &sign_key,
+            )
+            .map_err(|(_, e)| e)
+            .expect("sign the block")
+            .rebuild()
+            .expect("rebuild signed"),
+    ))
+    .unwrap();
+    let encrypted = parse::parse(Bytes::from(
+        encryptor::Encryptor::new(&signed.bundle, &signed.data)
+            .encrypt_block(
+                target,
+                encryptor::Context::AES_GCM(ScopeFlags::default()),
+                source,
+                &enc_key,
+            )
+            .map_err(|(_, e)| e)
+            .expect("encrypt the block, and so its BIB")
+            .rebuild()
+            .expect("rebuild encrypted"),
+    ))
+    .unwrap();
+
+    let target_bcb = encrypted.bundle.blocks[&target]
+        .bcb
+        .expect("the block is encrypted");
+    let mut blocks: Vec<_> = encrypted
+        .bundle
+        .blocks
+        .iter()
+        .filter(|&(&n, _)| n != target_bcb)
+        .collect();
+    blocks.sort_by_key(|(_, b)| b.extent.start);
+    let span = |extent: &core::ops::Range<u64>| {
+        usize::try_from(extent.start).unwrap()..usize::try_from(extent.end).unwrap()
+    };
+    let first = span(&blocks.first().unwrap().1.extent).start;
+    let last = span(&blocks.last().unwrap().1.extent).end;
+    let mut spliced = encrypted.data[..first].to_vec();
+    for (&n, b) in blocks {
+        if n == target {
+            spliced.extend_from_slice(&signed.data[span(&signed.bundle.blocks[&target].extent)]);
+        } else {
+            spliced.extend_from_slice(&encrypted.data[span(&b.extent)]);
+        }
+    }
+    spliced.extend_from_slice(&encrypted.data[last..]);
+    (
+        parse::parse(Bytes::from(spliced)).unwrap(),
+        target,
+        sign_key,
+        enc_key,
+    )
+}
+
+// An encrypted BIB over a block no BCB encrypts is refused once decrypted,
+// naming the block: RFC 9172 §3.9 encrypts a BIB only with its targets.
+#[test]
+fn accept_refuses_a_decrypted_bib_over_a_plaintext_block() {
+    let (parsed, target, sign_key, enc_key) = encrypted_bib_over_plaintext_block();
+    let bib = the_bib(&parsed);
+
+    let (facts, _) = accept_with(&parsed, &[target, bib], vec![sign_key, enc_key]);
+    assert!(
+        matches!(
+            facts,
+            Err(Error::InvalidBPSec(
+                bpsec::Error::EncryptedBibCoversPlaintextBlock(n)
+            )) if n == target
+        ),
+        "{facts:?}"
+    );
+}
+
 // The payload's operations are processed as it streams, so `accept` decrypts
 // only the encrypted BIB over it, and reports a key it lacks for either
 // operation before the first byte.

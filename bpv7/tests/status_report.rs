@@ -310,6 +310,10 @@ fn errors_map_to_their_reason_codes() {
             bpsec::Error::EncryptedBibCoversPerHopBlock(2).into(),
             ReasonCode::ConflictingSecurityOperation,
         ),
+        (
+            bpsec::Error::EncryptedBibCoversPlaintextBlock(2).into(),
+            ReasonCode::ConflictingSecurityOperation,
+        ),
         (Bpv7Error::NotCanonical, ReasonCode::BlockUnintelligible),
         (Bpv7Error::MissingBundleAge, ReasonCode::BlockUnintelligible),
     ] {
