@@ -1865,6 +1865,7 @@ dependencies = [
  "tokio-util",
  "trace-err",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

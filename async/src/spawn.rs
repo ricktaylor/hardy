@@ -1,8 +1,9 @@
 /// Spawns a task with optional span instrumentation.
 ///
 /// When the calling crate enables a feature that activates `tracing/attributes`,
-/// the task is wrapped in a `trace`-level span linked to the spawning context
-/// via `follows_from`. Without that feature, the task is spawned as-is.
+/// the task is wrapped in an `info`-level span, the level of `#[instrument]`'s
+/// spans, linked to the spawning context via `follows_from`. Without that
+/// feature, the task is spawned as-is.
 ///
 /// # Syntax
 ///
@@ -21,7 +22,7 @@ macro_rules! spawn {
         #[cfg(feature = "instrument")]
         {
             let task = async $($rest)*;
-            let span = tracing::trace_span!(parent: None, $name);
+            let span = tracing::info_span!(parent: None, $name);
             span.follows_from(tracing::Span::current());
             $pool.spawn(tracing::Instrument::instrument(task, span))
         }
@@ -37,8 +38,9 @@ macro_rules! spawn {
         #[cfg(feature = "instrument")]
         {
             let task = async $($rest)*;
-            // Pass fields directly to trace_span (handles any tracing field syntax)
-            let span = tracing::trace_span!(parent: None, $name, $($field)*);
+            // `info_span!` takes the fields as written, in any `tracing`
+            // field syntax.
+            let span = tracing::info_span!(parent: None, $name, $($field)*);
             span.follows_from(tracing::Span::current());
             $pool.spawn(tracing::Instrument::instrument(task, span))
         }

@@ -43,3 +43,9 @@ flume = { version = "0.12", optional = true }
 [dev-dependencies]
 hardy-async = { path = ".", features = ["tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
+tracing-subscriber = "0.3"
+
+# The spawn tests check the span `spawn!` opens, which needs `instrument`.
+[[test]]
+name = "spawn"
+required-features = ["instrument"]

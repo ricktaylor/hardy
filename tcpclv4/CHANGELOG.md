@@ -31,6 +31,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The UT-TCP-03/04 unit tests exercise the production negotiation and segmentation code (`KeepaliveInterval::negotiate` and `negotiate_segment_mtu`; `send_once` driven end-to-end against a preloaded acknowledgment stream) instead of asserting on re-implementations of the same arithmetic.
 - Bundle dispatch to the BPA moved off the session reader loop into a per-session ordered ingest task: segments, acknowledgments of outbound transfers, and keepalives keep flowing while a received bundle is being stored. The final `XFER_ACK` of a transfer is still only sent after dispatch completes, and acknowledgments are emitted in segment-arrival order.
 - Outbound segments are queued to the writer task without a per-segment completion round-trip, and the writer flushes when its command queue runs dry. The session never awaits a blocked write without concurrently processing inbound messages, removing a mutual-stall risk when both peers send large transfers simultaneously.
+- With the `instrument` feature, a session's ingest task and a passive session's writer task open their spans at `info`, the level of `#[instrument]`'s spans, where they were `trace`. A subscriber that filters spans at `info` now keeps them and their `follows_from` links to the session.
 
 ### Removed
 - The unmaintained `rustls-pemfile` dependency (RUSTSEC-2025-0134): PEM certificates and keys are loaded through `rustls::pki_types::pem::PemObject`.

@@ -301,7 +301,7 @@ impl ConnectionContext {
         };
         #[cfg(feature = "instrument")]
         let task = {
-            let span = tracing::trace_span!(parent: None, "passive_session_writer");
+            let span = tracing::info_span!(parent: None, "passive_session_writer");
             span.follows_from(Span::current());
             Instrument::instrument(task, span)
         };

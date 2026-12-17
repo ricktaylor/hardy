@@ -172,6 +172,7 @@ Both targets achieve similar coverage (~48%) as they now exercise the full sessi
 | Area | Gap | Severity | Notes |
 | :--- | :--- | :--- | :--- |
 | Scaling tests | 0 of 4 planned scaling tests implemented | Low | Full Activity scope |
+| Task spans | No test checks that `session_ingest` and `passive_session_writer` open at `info` | Low | hardy-async tests the level of `spawn!`'s spans; these two wrap their task by hand, and testing them needs a live session |
 
 ## 7. Conclusion
 
