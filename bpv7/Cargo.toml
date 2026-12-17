@@ -36,7 +36,7 @@ serde = ["dep:serde","hashbrown/serde"]
 # BPSec processing, both sides: the keyed check, the decrypting reader, the
 # editor's security edits, the signer and the encryptor. Enabled by every
 # security-context feature (rfc9173, and the future cose); a build without it
-# still parses and classifies security blocks by their flags.
+# still parses, classifies and removes security blocks by their flags.
 bpsec = []
 
 [dependencies]

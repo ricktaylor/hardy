@@ -192,7 +192,8 @@ impl TryFrom<u64> for ReasonCode {
 /// [`FailedSecurityOperation`](ReasonCode::FailedSecurityOperation) for an
 /// operation that failed to decrypt or verify, and
 /// [`ConflictingSecurityOperation`](ReasonCode::ConflictingSecurityOperation)
-/// for an encrypted BIB over a Previous Node or Bundle Age block.
+/// for an encrypted BIB over a Previous Node or Bundle Age block, or over a
+/// block no BCB encrypts.
 /// [`MissingSecurityOperation`](ReasonCode::MissingSecurityOperation) and
 /// [`UnexpectedSecurityOperation`](ReasonCode::UnexpectedSecurityOperation)
 /// follow from security policy, never from an error. Every other error is a
@@ -214,9 +215,10 @@ impl From<&crate::Error> for ReasonCode {
             crate::Error::InvalidBPSec(
                 bpsec::Error::DecryptionFailed | bpsec::Error::IntegrityCheckFailed,
             ) => Self::FailedSecurityOperation,
-            crate::Error::InvalidBPSec(bpsec::Error::EncryptedBibCoversPerHopBlock(_)) => {
-                Self::ConflictingSecurityOperation
-            }
+            crate::Error::InvalidBPSec(
+                bpsec::Error::EncryptedBibCoversPerHopBlock(_)
+                | bpsec::Error::EncryptedBibCoversPlaintextBlock(_),
+            ) => Self::ConflictingSecurityOperation,
             error if is_unknown_parameter(error) => Self::UnknownSecurityOperation,
             _ => Self::BlockUnintelligible,
         }

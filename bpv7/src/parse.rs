@@ -10,9 +10,10 @@ arrival's plaintext cache, empty until the keyed BPSec check fills it.
 #![cfg_attr(
     feature = "bpsec",
     doc = "The keyed check is a method on `Parsed` ([`Parsed::check`], defined in \
-           [`bpsec::checks`], with the `bpsec` feature); rewrites are applied through [`rewrite`]."
+           [`bpsec::checks`], with the `bpsec` feature)."
 )]
 /*!
+Rewrites are applied through [`rewrite`].
 
 [RFC 9171]: https://www.rfc-editor.org/rfc/rfc9171.html
 */
@@ -1103,15 +1104,15 @@ impl BundleParser {
         // blocks a BCB also covers: a BIB whose targets a new BCB matches
         // is encrypted with them, and a partially matched one is split so
         // only the matched results move to an encrypted BIB. Two later
-        // states break that: a security acceptor that decrypts a target but
-        // not the BIB over it (RFC 9172 §5.1.1 permits partial acceptance,
-        // and `bpsec::edit::remove_encryption` does exactly this for one
-        // target), and a non-conformant sender. An edit to such a block
-        // breaks the hidden signature, which fails closed at the downstream
-        // key-holder. A Previous Node or Bundle Age block is never marked, as
-        // no valid bundle has an encrypted BIB over one (see
-        // `Checked::Conflicting`); the Hop Count is marked, since its
-        // increment is a SHOULD (RFC 9171 §4.4.3).
+        // states break that: another implementation's security acceptor
+        // that decrypts a target but not the BIB over it (RFC 9172 §5.1.1
+        // permits partial acceptance), and a non-conformant sender. The
+        // keyed check that decrypts such a BIB refuses the bundle
+        // (`bpsec::Error::EncryptedBibCoversPlaintextBlock`). A Previous
+        // Node or Bundle Age block is never marked, as no valid bundle has
+        // an encrypted BIB over one (see `Checked::Conflicting`); the Hop
+        // Count is marked, since its increment is a SHOULD (RFC 9171
+        // §4.4.3).
         if has_undecryptable_bibs {
             for block in bundle.blocks.values_mut() {
                 // Compared by encoding, so an alias of either type counts.

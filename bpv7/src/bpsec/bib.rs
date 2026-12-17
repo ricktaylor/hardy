@@ -140,10 +140,11 @@ impl OperationSet {
     /// too (§3.9). Pure inspection — stamps no coverage; the caller stamps
     /// after a successful return.
     ///
-    /// §3.8 (a BCB targeting a BIB must share a target with it) is not
-    /// checked here — it fires only for BCB-encrypted BIBs whose
+    /// §3.8 (a BCB targeting a BIB must share a target with it) and §3.9's
+    /// converse (a BCB-encrypted BIB's targets are BCB-encrypted too) are
+    /// not checked here — they apply only to BCB-encrypted BIBs, whose
     /// OperationSet can't be decoded without keys; the checks a decrypted
-    /// BIB gets add it. Shared by the structural parser ([`crate::parse`])
+    /// BIB gets add them. Shared by the structural parser ([`crate::parse`])
     /// and the keyed [`Parsed::check`](crate::parse::Parsed::check) pass as
     /// the single source of truth for the per-OperationSet BIB rules.
     ///

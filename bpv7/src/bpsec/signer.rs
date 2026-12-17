@@ -9,8 +9,8 @@ use thiserror::Error;
 use crate::bpsec::rfc9173;
 use crate::{
     HashMap, block,
-    bpsec::{self, bib, key},
-    builder, bundle, crc,
+    bpsec::{self, bib, edit::EditorReader, key},
+    bundle, crc,
     editor::{self, Chunk, Editor},
     eid,
     reader::Reader,
@@ -42,9 +42,7 @@ pub enum Error {
 
 impl From<bpsec::Error> for Error {
     fn from(e: bpsec::Error) -> Self {
-        Error::Editor(editor::Error::Builder(builder::Error::InternalError(
-            e.into(),
-        )))
+        Error::Editor(e.into())
     }
 }
 
@@ -68,7 +66,7 @@ impl Context {
     /// that leaves the security header out, since a result bound to its
     /// BIB's block number breaks when an RFC 9172 §3.9 split at a waypoint
     /// moves it into a new BIB (RFC 9172 erratum 8723).
-    pub fn can_share(&self) -> bool {
+    fn can_share(&self) -> bool {
         match self {
             #[cfg(feature = "rfc9173")]
             Self::HMAC_SHA2(scope_flags) => rfc9173::bib_hmac_sha2::can_share(scope_flags),
@@ -104,18 +102,19 @@ impl<'a> Signer<'a> {
     ///
     /// Targets queued with the same source, context and key reference (the
     /// same `&Key`, not merely an equal one) share one BIB when the context
-    /// lets them (see [`Context::can_share`]); otherwise each gets its own.
+    /// lets them (BIB-HMAC-SHA2 does under a scope without the security
+    /// header); otherwise each gets its own.
     ///
-    /// A primary-block target keeps its CRC, so an operation already in the
-    /// bundle whose scope includes the primary keeps verifying: the primary
-    /// is immutable ([RFC 9171 Section 4.3.1]).
+    /// Every target keeps its CRC as it stands, the primary block included:
+    /// no security operation changes a target's CRC. The CRC is no part of
+    /// the IPPT (RFC 9173 §3.7), and the primary block is immutable (RFC
+    /// 9171 §4.3.1), its CRC covered by every operation whose scope
+    /// includes it.
     ///
     /// # Errors
     ///
     /// On error, returns the signer along with the error so it can be
     /// reused for recovery.
-    ///
-    /// [RFC 9171 Section 4.3.1]: https://www.rfc-editor.org/rfc/rfc9171.html#section-4.3.1
     #[allow(clippy::result_large_err)]
     pub fn sign_block(
         mut self,
@@ -141,7 +140,7 @@ impl<'a> Signer<'a> {
                 return Err((self, Error::AlreadySigned(block_number)));
             }
             block::BibCoverage::Maybe => {
-                return Err((self, bpsec::Error::MaybeHasBib(block_number).into()));
+                return Err((self, editor::Error::MaybeHasBib(block_number).into()));
             }
             block::BibCoverage::None => {}
         }
@@ -213,31 +212,10 @@ impl<'a> Signer<'a> {
                 .push(block_number);
         }
 
+        // Every target keeps its CRC: the IPPT leaves a non-primary target's
+        // out (RFC 9173 §3.7), and the primary block is immutable (RFC 9171
+        // §4.3.1), its CRC entering through its canonical form (RFC 9172 §4).
         let mut editor = Editor::new(self.original, self.source_data);
-
-        // RFC 9173 §3.8.1 has the source remove a target's CRC before
-        // computing its IPPT. The primary block keeps its CRC: it is
-        // immutable (RFC 9171 §4.3.1), and its CRC is part of the canonical
-        // form (RFC 9172 §4) that every operation whose scope includes the
-        // primary covers.
-        for &target in groups
-            .values()
-            .flat_map(|(_, targets)| targets)
-            .filter(|&&target| target != 0)
-        {
-            let target_block = self
-                .original
-                .blocks
-                .get(&target)
-                .expect("Missing target block");
-            if !matches!(target_block.crc_type, crc::CrcType::None) {
-                editor = editor
-                    .update_block_inner(target)
-                    .map_err(|(_, e)| e)?
-                    .with_crc_type(crc::CrcType::None)
-                    .rebuild();
-            }
-        }
 
         // Now build BIB blocks
         for ((bpsec_source, context, _, _), (key, targets)) in groups {
@@ -247,10 +225,10 @@ impl<'a> Signer<'a> {
                 .map_err(|(_, e)| e)?
                 .with_crc_type(crc::CrcType::None);
 
-            let source = b.block_number();
+            let security_block = b.block_number();
             editor = b.rebuild();
 
-            let editor_bs = editor::EditorReader { editor };
+            let editor_bs = EditorReader { editor };
 
             let operation_set = bib::OperationSet {
                 source: bpsec_source.clone(),
@@ -259,7 +237,7 @@ impl<'a> Signer<'a> {
                     key,
                     &bpsec_source,
                     &targets,
-                    source,
+                    security_block,
                     &editor_bs,
                 )?,
             };
@@ -267,14 +245,14 @@ impl<'a> Signer<'a> {
             // Rewrite with the real data
             editor = editor_bs
                 .editor
-                .update_block_inner(source)
+                .update_block_inner(security_block)
                 .map_err(|(_, e)| e)?
                 .with_data(emit(&operation_set).0.into())
                 .rebuild();
 
             // Set BIB coverage on target blocks
             for target in operation_set.operations.keys() {
-                editor.set_bib_target(*target, source);
+                editor.set_bib_target(*target, security_block);
             }
         }
 
@@ -287,9 +265,9 @@ impl<'a> Signer<'a> {
 fn sign_targets<'b>(
     context: &Context,
     key: &key::Key,
-    bpsec_source: &'b eid::Eid,
+    source: &'b eid::Eid,
     targets: &[u64],
-    source: u64,
+    security_block: u64,
     blocks: &'b dyn Reader<'b>,
 ) -> Result<HashMap<u64, bib::Operation>, bpsec::Error> {
     #[cfg(feature = "rfc9173")]
@@ -302,9 +280,9 @@ fn sign_targets<'b>(
                     &keying,
                     scope_flags.clone(),
                     bib::OperationArgs {
-                        source: bpsec_source,
+                        source,
                         target,
-                        security_block: source,
+                        security_block,
                         blocks,
                     },
                 )?;

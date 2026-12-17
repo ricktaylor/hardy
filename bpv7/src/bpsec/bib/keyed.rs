@@ -172,11 +172,15 @@ impl Operation {
 }
 
 impl OperationSet {
-    /// The checks a BCB-encrypted BIB gets once a keyed check decrypts it:
-    /// [`check`](Self::check) on its targets, and RFC 9172 §3.8's rule that
-    /// `bcb`, the BCB that encrypted it, must share a target with it when
-    /// its security context lets one BCB encrypt several targets
-    /// (BCB-AES-GCM cannot).
+    /// The checks a BCB-encrypted BIB gets once decrypted, by whichever
+    /// operation decrypted it: [`check`](Self::check) on its targets; RFC
+    /// 9172 §3.9's rule that a BIB is encrypted only together with its
+    /// targets, so a BCB encrypts each of them, which no BCB can for the
+    /// primary block ([`Error::EncryptedBibCoversPlaintextBlock`] names the
+    /// lowest target none encrypts); and RFC 9172 §3.8's rule that `bcb`,
+    /// the BCB that encrypted it, must share a target with it when its
+    /// security context lets one BCB encrypt several targets (BCB-AES-GCM
+    /// cannot).
     ///
     /// # Panics
     ///
@@ -191,6 +195,19 @@ impl OperationSet {
         B: Reader<'a> + ?Sized,
     {
         self.check(bib_block_number, blocks)?;
+        if let Some(target) = self
+            .operations
+            .keys()
+            .copied()
+            .filter(|&target| {
+                blocks
+                    .block_header(target)
+                    .is_some_and(|block| block.bcb.is_none())
+            })
+            .min()
+        {
+            return Err(Error::EncryptedBibCoversPlaintextBlock(target));
+        }
         if bcb.can_share()
             && !self
                 .operations

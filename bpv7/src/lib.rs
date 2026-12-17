@@ -11,10 +11,10 @@ This crate provides the building blocks for working with BPv7 bundles, including
 #![cfg_attr(
     feature = "bpsec",
     doc = "- [`bpsec::checks`]: the keyed BPSec check, a method on [`parse::Parsed`], whose parser \
-           classifies the blocks this node cannot process; [`rewrite`]: the application of block \
-           removals and re-emits through the editor."
+           classifies the blocks this node cannot process."
 )]
 /*!
+- [`rewrite`]: the application of block removals and re-emits through the editor.
 - [`builder`]: Provides a [`Builder`](builder::Builder) for constructing new bundles.
 - [`editor`]: Offers an [`Editor`](editor::Editor) for modifying existing bundles.
 - [`extension_editor`]: An [`ExtensionEditor`](extension_editor::ExtensionEditor) for scoped extension-block editing, without the owner privileges.
@@ -131,7 +131,6 @@ pub mod lifetime;
 pub mod parse;
 pub mod primary_block;
 pub mod reader;
-#[cfg(feature = "bpsec")]
 pub mod rewrite;
 pub mod status_report;
 

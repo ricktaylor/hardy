@@ -10,7 +10,7 @@ use hardy_bpv7::{
     Bundle, block,
     bpsec::{self, edit::BPSecEditor, key, rfc9173::ScopeFlags, signer},
     builder::Builder,
-    checks, crc,
+    crc,
     creation_timestamp::CreationTimestamp,
     editor::Editor,
     parse,
@@ -18,7 +18,7 @@ use hardy_bpv7::{
 use std::collections::HashMap;
 
 mod common;
-use self::common::rand_k;
+use self::common::{rand_k, verify_all_bibs};
 // Signer works on a parse-shaped `Bundle`; re-parse the builder output to
 // get one with real wire extents.
 fn reparse(
@@ -74,17 +74,8 @@ fn sign_primary_keeps_its_crc_and_verifies() {
         .expect("Failed to rebuild");
 
     // Round-trip: the signature must verify.
-    let (data, signed, bibs) = reparse(&signed_bytes);
-    let deferred = checks::verify_all_bibs(
-        &data,
-        &keys,
-        &signed.blocks,
-        &bibs,
-        &HashMap::new(),
-        &HashMap::new(),
-    )
-    .expect("signed primary bundle must verify");
-    assert!(deferred.is_empty(), "a complete buffer defers nothing");
+    let (data, signed, _) = reparse(&signed_bytes);
+    verify_all_bibs(&data, &keys).expect("signed primary bundle must verify");
 
     assert_eq!(
         signed.blocks[&0].crc_type, raw.blocks[&0].crc_type,
@@ -132,28 +123,18 @@ fn remove_integrity_clears_target_coverage() {
         .rebuild()
         .expect("Failed to rebuild");
 
-    let (data, signed, bibs) = reparse(&signed_bytes);
-    let deferred = checks::verify_all_bibs(
-        &data,
-        &keys,
-        &signed.blocks,
-        &bibs,
-        &HashMap::new(),
-        &HashMap::new(),
-    )
-    .expect("Failed to verify signed bundle");
-    assert!(deferred.is_empty(), "a complete buffer defers nothing");
+    let (data, signed, _) = reparse(&signed_bytes);
+    verify_all_bibs(&data, &keys).expect("Failed to verify signed bundle");
     assert!(
         matches!(signed.blocks[&1].bib, block::BibCoverage::Some(_)),
         "payload block should report BIB coverage after signing"
     );
-    // Default scope flags include the primary block in the IPPT, but the primary
-    // is not the BIB target here — RFC 9173 §3.8.1 removes only the *target's*
-    // CRC, so the primary retains its CRC (included as-is per §3.7 step 2).
+    // Default scope flags include the primary block in the IPPT: the primary
+    // keeps its CRC, included as it stands (§3.7), as every block does.
     assert_ne!(
         signed.blocks[&0].crc_type,
         crc::CrcType::None,
-        "primary is IPPT scope context, not a target, so its CRC is retained"
+        "the primary keeps its CRC"
     );
 
     // remove_integrity() takes the *target* block number, not the BIB's.
