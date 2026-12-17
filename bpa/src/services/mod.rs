@@ -97,6 +97,14 @@ pub enum Error {
     #[error("cannot originate a bundle with a security operation on per-hop block {0}")]
     ProtectedPerHopBlock(u64),
 
+    /// The bundle carries the BIB or BCB with this number and is addressed
+    /// to this node, which would be its security source and its destination
+    /// both. A destination accepts a bundle's security operations at
+    /// ingress (RFC 9172 §1.4), which an originated bundle never passes, and
+    /// delivery verifies and decrypts nothing.
+    #[error("cannot originate a bundle with security block {0} for a destination on this node")]
+    SecurityBlockForLocalDestination(u64),
+
     /// The bundle stream was cancelled: the producer dropped its sender
     /// before delivering the final segment, so no complete bundle arrived.
     #[error("The bundle stream was cancelled before completion")]

@@ -114,7 +114,7 @@ A per-hop block's security operations end at the next node that changes it, whic
 | ✅ | Delivery's decryption of a received payload, to an Application and to the administrative endpoint, and its `NoKey` retention: both deliveries hand over the stored payload through the record's block index, and a record still under a BCB is dropped, Block unsupported |
 | ✅ | The egress per-hop decrypt and `PerHopRefusal::Covered`: the per-hop rewrite is keyless, and a Previous Node or Bundle Age it cannot update is one no reception stores, so the editor's refusal is fatal rather than a retention |
 | ✅ | The per-attempt header rewrites' `!Send` key-source scopings, which `KeySource: Send + Sync` made unnecessary: gone with their re-parses |
-| 🔲 | A ruling on a locally originated BCB-encrypted payload addressed to a local service: acceptance is ingress-only, so it never passes the ingress admission checks, and delivery would no longer decrypt it |
+| ✅ | A locally originated bundle addressed to this node that carries a BIB or BCB: origination refuses it (`services::Error::SecurityBlockForLocalDestination`), since acceptance is ingress-only, which an originated bundle never passes, and delivery decrypts nothing |
 | 🔲 | The Previous Node insertion switch, RFC 9171 §5.4's "if the BPA is configured to attach Previous Node Blocks", on by default |
 | 🔲 | A strict Hop Count switch, for a policy that requires the limit enforced where this node cannot accept the operations on the block, which today travels unchanged and unincremented, logged |
 | 🔲 | Re-protecting the per-hop blocks a forwarder writes, the lifecycle model's source side: the egress BPSec stage (the streaming BPSec leg) |

@@ -3361,6 +3361,114 @@ async fn service_streamed_send_refuses_a_previous_node() {
     bpa.shutdown().await;
 }
 
+// A bundle from `source` to `destination` whose payload `source` signed
+// with `key`: the bundle and its BIB's block number.
+#[cfg(feature = "rfc9173")]
+fn signed_payload_bundle(source: &Eid, destination: &Eid, key: &Key) -> (Bytes, u64) {
+    let (built, data) = Builder::new(source.clone(), destination.clone())
+        .with_payload(b"signed".as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+    let mut signing = Signer::new(&built, &data);
+    signing
+        .sign_block(
+            1,
+            signer::Context::HMAC_SHA2(ScopeFlags::default()),
+            source.clone(),
+            key,
+        )
+        .expect("sign the payload");
+    let signed = parse(Bytes::from(signing.rebuild().expect("rebuild signed"))).unwrap();
+    let bib = *signed
+        .bundle
+        .blocks
+        .iter()
+        .find(|(_, b)| b.block_type == Type::BlockIntegrity)
+        .expect("the signer added a BIB")
+        .0;
+    (signed.data, bib)
+}
+
+/// Origination refuses a bundle addressed to this node that carries a BIB,
+/// and stores nothing: the bundle never passes ingress, where its
+/// destination would check the BIB. The same bundle for another node
+/// originates.
+#[cfg(feature = "rfc9173")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_streamed_send_refuses_a_bib_for_a_local_destination() {
+    let (saved, saved_rx) = SavedBundles::new();
+    let (bpa, svc, _forwarded_rx, source_eid) = streamed_originate_setup_with(Some(saved)).await;
+    let (sign_key, _) = generated_keys();
+    let local: Eid = "ipn:0.1.42".parse().unwrap();
+    let remote: Eid = "ipn:0.2.1".parse().unwrap();
+
+    let (data, bib) = signed_payload_bundle(&source_eid, &local, &sign_key);
+    assert!(matches!(
+        originate_raw(&svc, data).await,
+        Err(services::Error::SecurityBlockForLocalDestination(n)) if n == bib
+    ));
+    let (data, _) = signed_payload_bundle(&source_eid, &remote, &sign_key);
+    originate_raw(&svc, data)
+        .await
+        .expect("a signed bundle for another node originates");
+
+    assert_eq!(
+        stored_from(&saved_rx, &source_eid)
+            .await
+            .bundle
+            .primary
+            .destination,
+        remote,
+        "the first bundle stored is the one for another node"
+    );
+    bpa.shutdown().await;
+    assert!(
+        saved_rx.try_iter().all(|data| parse(data)
+            .expect("a stored bundle parses")
+            .bundle
+            .primary
+            .destination
+            != local),
+        "the bundle for this node is never stored"
+    );
+}
+
+/// Origination refuses a bundle for the administrative endpoint whose
+/// payload is under a BCB: delivery would drop it still encrypted.
+#[cfg(feature = "rfc9173")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_streamed_send_refuses_a_bcb_for_the_administrative_endpoint() {
+    let (bpa, svc, _forwarded_rx, source_eid) = streamed_originate_setup().await;
+    let (_, enc_key) = generated_keys();
+    let (built, data) = Builder::new(source_eid.clone(), "ipn:0.1.0".parse().unwrap())
+        .with_payload(b"encrypted".as_slice().into())
+        .build(CreationTimestamp::now())
+        .unwrap();
+    let mut encrypting = Encryptor::new(&built, &data);
+    encrypting
+        .encrypt_block(
+            1,
+            EncryptContext::AES_GCM(ScopeFlags::default()),
+            source_eid,
+            &enc_key,
+        )
+        .expect("encrypt the payload");
+    let encrypted = parse(Bytes::from(
+        encrypting.rebuild().expect("rebuild the encrypted bundle"),
+    ))
+    .unwrap();
+    let bcb = encrypted.bundle.blocks[&1]
+        .bcb
+        .expect("the payload is encrypted");
+
+    assert!(matches!(
+        originate_raw(&svc, encrypted.data).await,
+        Err(services::Error::SecurityBlockForLocalDestination(n)) if n == bcb
+    ));
+
+    bpa.shutdown().await;
+}
+
 // INT-BPA-03: local delivery.
 
 /// A bundle dispatched via CLA addressed to a local application is

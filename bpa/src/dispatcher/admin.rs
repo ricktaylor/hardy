@@ -21,9 +21,12 @@ impl Dispatcher {
             return;
         };
 
-        // Reception decrypted the payload into the store or refused the bundle
-        // (RFC 9172 §1.4), so a record still under a BCB is dropped. Its block
-        // index and bytes were validated at ingress, so a mismatch is fatal.
+        // Reception decrypted the payload into the store or refused the
+        // bundle (RFC 9172 §1.4), and origination refuses a security block
+        // for a destination here, so a record still under a BCB is one an
+        // older build stored, or one ingress forwarded that a later dispatch
+        // delivers here: it is dropped. Its block index and bytes were
+        // validated at ingress, so a mismatch is fatal.
         let block = bundle
             .bpv7
             .blocks

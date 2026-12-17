@@ -91,11 +91,14 @@ impl Dispatcher {
                 // The payload as stored. Its security operations were the
                 // destination's to accept at ingress (RFC 9172 §1.4), where
                 // this node decrypted it into the store or refused the
-                // bundle, so one still under a BCB here is a record no door
-                // of this build wrote: dropped, as the gate drops a bundle
-                // its destination cannot accept. The record's block index
-                // and its bytes were validated at ingress, so a disagreement
-                // between them is a BPA bug or storage corruption, and fatal.
+                // bundle, and origination refuses a security block for a
+                // destination here. One still under a BCB is a record an
+                // older build stored, or one ingress forwarded that a later
+                // dispatch delivers here: dropped, as the admission checks
+                // drop a bundle its destination cannot accept. The record's
+                // block index and its bytes were validated at ingress, so a
+                // disagreement between them is a BPA bug or storage
+                // corruption, and fatal.
                 let block = bundle
                     .bpv7
                     .blocks
@@ -302,9 +305,11 @@ mod tests {
         (parsed.bundle, parsed.data)
     }
 
-    // A stored record whose payload is still under a BCB is neither handed to
-    // the application as ciphertext nor held for a key: it is dropped as
-    // `BlockUnsupported`, and the deletion is reported.
+    // A stored record whose payload is still under a BCB, as an older build
+    // stored it or as ingress forwarded it before a later dispatch delivers
+    // it here, is neither handed to the application as ciphertext nor held
+    // for a key: it is dropped as `BlockUnsupported`, and the deletion is
+    // reported.
     #[cfg(feature = "rfc9173")]
     #[tokio::test]
     async fn a_payload_still_encrypted_at_delivery_is_dropped_unsupported() {
