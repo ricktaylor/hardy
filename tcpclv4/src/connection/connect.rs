@@ -8,7 +8,7 @@ use futures::{SinkExt, Stream, StreamExt};
 use hardy_async::TaskPool;
 use hardy_bpa::cla::ClaAddress;
 use hardy_bpv7::eid::NodeId;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::ServerName;
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpStream,
@@ -31,12 +31,15 @@ use crate::{
     connection::{
         Connection, ConnectionTx, Origin,
         context::{
-            ConnectionContext, authenticate_node_id, end_entity_certificate, negotiate_segment_mtu,
-            session_init_acceptable,
+            ConnectionContext, authenticate_node_id, negotiate_segment_mtu, session_init_acceptable,
         },
     },
     session::{Error, Ingest, Session},
-    tls::{Tls, node_id::Authentication},
+    tls::{
+        Tls,
+        node_id::Authentication,
+        peer::{PeerPath, PeerRole},
+    },
     transport::{next_with_deadline, terminate},
     writer::create_writer,
 };
@@ -200,10 +203,11 @@ impl Connector {
             ServerName::from(remote_addr.ip())
         };
 
+        let crl_reloads = tls_config.crl_reloads();
         let connector = tls_config.connector();
         // Under the contact deadline: a peer that stalls mid-handshake would
         // otherwise hold the dial open indefinitely.
-        let tls_stream = timeout_at(deadline, connector.connect(server_name, stream))
+        let tls_stream = timeout_at(deadline, connector.connect(server_name.clone(), stream))
             .await
             .map_err(|_| {
                 debug!(%local_addr, %remote_addr, "TLS handshake timed out");
@@ -216,13 +220,18 @@ impl Connector {
 
         debug!(%local_addr, %remote_addr, "TLS session key negotiation completed");
 
-        let peer_cert = end_entity_certificate(tls_stream.get_ref().1.peer_certificates());
+        let peer_path = PeerPath::new(
+            tls_config,
+            tls_stream.get_ref().1.peer_certificates(),
+            PeerRole::Server(server_name),
+            crl_reloads,
+        );
         let segment_mru = self.context.segment_mru.get();
         self.new_active(
             local_addr,
             remote_addr,
             None,
-            peer_cert,
+            peer_path,
             deadline,
             MessageCodec::new_framed(tls_stream, segment_mru),
         )
@@ -235,7 +244,7 @@ impl Connector {
         local_addr: SocketAddr,
         remote_addr: &SocketAddr,
         segment_mtu: Option<usize>,
-        peer_cert: Option<CertificateDer<'static>>,
+        peer_path: Option<PeerPath>,
         deadline: Instant,
         mut transport: T,
     ) -> Result<(), Error>
@@ -299,7 +308,7 @@ impl Connector {
 
         let authentication = match authenticate_node_id(
             self.context.tls.as_deref(),
-            peer_cert.as_ref(),
+            peer_path.as_ref().map(PeerPath::end_entity),
             &peer_init,
             *remote_addr,
         ) {
@@ -342,6 +351,7 @@ impl Connector {
             usize::try_from(self.context.transfer_mru.get().min(isize::MAX as u64))
                 .expect("clamped into the addressable range"),
             rx,
+            peer_path,
             cancel_token,
         );
 
@@ -419,6 +429,8 @@ impl Connector {
 
 #[cfg(test)]
 mod tests {
+    use tempfile::tempdir;
+    use time::OffsetDateTime;
     use tokio::{net::TcpListener, spawn, time::sleep};
     use x509_cert::der::Tag;
 
@@ -627,6 +639,81 @@ mod tests {
         let answer = server.await.unwrap();
         drop(tasks);
         (r, authentication, answer)
+    }
+
+    // RFC 9174 Section 4.4.4.1: a CRL loaded while a dialled session is up,
+    // revoking the listener's certificate, ends the session with SESS_TERM.
+    #[tokio::test]
+    async fn a_dialled_session_ends_when_its_peer_is_revoked() {
+        let pki = Pki::new("p");
+        let (cert, key) = pki.identity("listener", "localhost");
+        let crls = tempdir().unwrap();
+        let next_update = OffsetDateTime::now_utc() + time::Duration::days(1);
+        pki.crl(&crls.path().join("ca.crl"), &[], next_update);
+        let acceptor = Tls::builder()
+            .ca_certs(pki.ca_certs("p"))
+            .identity(cert.clone(), key)
+            .build()
+            .unwrap()
+            .acceptor()
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (up_tx, up_rx) = oneshot::channel();
+
+        let server = spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0u8; 6];
+            stream.read_exact(&mut header).await.unwrap();
+            stream.write_all(b"dtn!\x04\x01").await.unwrap();
+            let stream = acceptor.accept(stream).await.unwrap();
+            let mut peer = MessageCodec::new_framed(stream, 16384);
+            let Some(Ok(Message::SessionInit(_))) = peer.next().await else {
+                panic!("expected the entity's SESS_INIT");
+            };
+            peer.send(Message::SessionInit(SessionInitMessage {
+                segment_mru: 16384,
+                transfer_mru: 16384,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+            up_tx.send(()).unwrap();
+            // A generous regression bound: the session ends as soon as the
+            // reload is loaded.
+            timeout(Duration::from_secs(10), peer.next())
+                .await
+                .expect("no SESS_TERM within the bound")
+                .unwrap()
+                .unwrap()
+        });
+
+        let tls = Arc::new(
+            Tls::builder()
+                .ca_certs(pki.ca_certs("p"))
+                .crls(crls.path().to_path_buf())
+                .build()
+                .unwrap(),
+        );
+        // Held to the end: the dialled session's task runs on the pool.
+        let tasks = Arc::new(TaskPool::new());
+        let connector = Connector {
+            tasks: tasks.clone(),
+            context: test_context(Some(tls.clone())),
+        };
+        connector.connect(&addr).await.unwrap();
+        up_rx.await.unwrap();
+        pki.crl(&crls.path().join("ca.crl"), &[&cert], next_update);
+        tls.reload_crls().unwrap();
+
+        assert_eq!(
+            server.await.unwrap(),
+            Message::SessionTerm(SessionTermMessage {
+                reason_code: SessionTermReasonCode::Unknown,
+                ..Default::default()
+            })
+        );
+        drop(tasks);
     }
 
     // RFC 9174 Section 4.4.4.3, on the dialling side.
