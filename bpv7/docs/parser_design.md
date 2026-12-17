@@ -51,7 +51,7 @@ Verification (§C7) reads plaintext recovered earlier: encrypted BIB bodies from
 
 ### Extension-field decode (§D)
 
-A Previous Node, Bundle Age or Hop Count block's data is wire truth as far as RFC 9171 §4.4 defines it, so the parse decodes the plaintext ones into `Parsed::per_hop` beside the `Bundle`, and rejects data that does not decode. For an encrypted one it records the BCB that covers it (`ExtensionBlock::Encrypted`). What the values mean, the hop limit, the expiry, the previous node to reflect to, is the consumer's. A block §C8 decrypts is decoded by `Parsed::check` (§D) with the parse's own decoder, `PerHopFields::decode`, so `Parsed::per_hop` holds its value from then on.
+A Previous Node, Bundle Age or Hop Count block's data is wire truth as far as RFC 9171 §4.4 defines it, so the parse decodes the plaintext ones once, into `Parsed::per_hop` beside the `Bundle`, and rejects data that does not decode. For an encrypted one it records the BCB that covers it (`ExtensionBlock::Encrypted`). What the values mean, the hop limit, the expiry, the previous node to reflect to, is the consumer's. A block §C8 decrypts is decoded by `Parsed::check` (§D) with the parse's own decoder, `PerHopFields::decode`, so `Parsed::per_hop` holds its value from then on.
 
 ### The keyless / keyed seam
 

@@ -3,17 +3,19 @@ mod status;
 
 pub(crate) mod parse;
 
-pub use self::metadata::{BundleMetadata, ExtensionFields, Origin};
+pub use self::metadata::{BundleMetadata, Origin};
 pub use self::status::BundleStatus;
 
 use hardy_bpv7::{
+    block::ExtensionBlock,
     bundle::{Bundle as Bpv7Bundle, Id},
-    eid::Eid,
+    bundle_age::BundleAge,
     primary_block::PrimaryBlock,
 };
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
+use trace_err::*;
 
 /// A bundle together with its BPA-local processing metadata and status.
 ///
@@ -114,12 +116,13 @@ impl Bundle {
     ///
     /// For an unclocked source (a zero creation timestamp), falls back to
     /// [`received_at`](BundleMetadata::received_at) minus the Bundle Age
-    /// extension field ([`ExtensionFields::age`]) — the RFC 9171 recovery of
-    /// creation time on a node with no clock.
+    /// ([`PerHopFields::bundle_age`](hardy_bpv7::parse::PerHopFields::bundle_age))
+    /// — the RFC 9171 recovery of creation
+    /// time on a node with no clock.
     pub fn creation_time(&self) -> OffsetDateTime {
         creation_time(
             self.primary(),
-            self.metadata.extensions.age,
+            &self.metadata.per_hop.bundle_age,
             self.metadata.received_at(),
         )
     }
@@ -129,7 +132,7 @@ impl Bundle {
     pub fn expiry(&self) -> OffsetDateTime {
         expiry(
             self.primary(),
-            self.metadata.extensions.age,
+            &self.metadata.per_hop.bundle_age,
             self.metadata.received_at(),
         )
     }
@@ -139,43 +142,30 @@ impl Bundle {
     pub fn has_expired(&self) -> bool {
         self.expiry() <= OffsetDateTime::now_utc()
     }
-
-    /// Returns the EID of the node that forwarded this bundle.
-    ///
-    /// Prefers the Previous Node extension block (in-band), falling back to
-    /// the CLA peer node ID (out-of-band). Per RFC 9171 Section 4.4.1, both
-    /// identify the immediate 1-hop forwarding node when present.
-    pub fn previous_node(&self) -> Option<Eid> {
-        self.metadata
-            .extensions
-            .previous_node
-            .clone()
-            .or_else(|| match self.metadata.origin() {
-                Origin::Ingress {
-                    peer_node: Some(node),
-                    ..
-                } => Some(node.clone().into()),
-                _ => None,
-            })
-    }
 }
 
 /// The RFC 9171 creation-time rule, shared by [`Bundle::creation_time`] and
-/// the pre-store ingress gate ([`parse::HeaderVerify::gate_reason`]): the
+/// the pre-store ingress gate ([`parse::HeaderVerify::admission_reason`]): the
 /// primary block's timestamp when the source is clocked, else `received_at`
 /// minus the Bundle Age extension field. Saturates an out-of-range age (the
 /// callers' age fields are `pub`, so not necessarily wire-decoded), like
-/// [`expiry`] saturates `lifetime`.
+/// [`expiry`] saturates `lifetime`. A bundle without a creation time has its
+/// Bundle Age decoded: the parse refuses one without the block, and ingress
+/// one whose block stays encrypted.
 ///
 /// `core::time::Duration` stays qualified in this module: the imported
 /// `Duration` is `time::Duration`, the arithmetic type of the results.
 pub(crate) fn creation_time(
     primary: &PrimaryBlock,
-    age: Option<core::time::Duration>,
+    age: &ExtensionBlock<BundleAge>,
     received_at: OffsetDateTime,
 ) -> OffsetDateTime {
     primary.id.timestamp.as_datetime().unwrap_or_else(|| {
-        received_at.saturating_sub(age.unwrap_or_default().try_into().unwrap_or(Duration::MAX))
+        let age = age
+            .decoded()
+            .trace_expect("a bundle without a creation time has its Bundle Age decoded");
+        let age = core::time::Duration::from(*age);
+        received_at.saturating_sub(age.try_into().unwrap_or(Duration::MAX))
     })
 }
 
@@ -183,7 +173,7 @@ pub(crate) fn creation_time(
 /// lifetime, saturating.
 pub(crate) fn expiry(
     primary: &PrimaryBlock,
-    age: Option<core::time::Duration>,
+    age: &ExtensionBlock<BundleAge>,
     received_at: OffsetDateTime,
 ) -> OffsetDateTime {
     creation_time(primary, age, received_at)
@@ -250,7 +240,9 @@ pub mod tests {
         let mut bundle = test_bundle("ipn:0.99.1", "ipn:0.1.99");
         bundle.bpv7.primary.id.timestamp = timestamp;
         bundle.bpv7.primary.lifetime = lifetime;
-        bundle.metadata.extensions.age = age;
+        bundle.metadata.per_hop.bundle_age = age.map_or(ExtensionBlock::Absent, |age| {
+            ExtensionBlock::Decoded(age.into())
+        });
         bundle
     }
 

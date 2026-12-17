@@ -46,6 +46,8 @@ pub type ConfirmResponse = (BundleMetadata, BundleStatus);
 /// A change to how a backend stores a status or a bundle must come with a schema migration, so
 /// that a build too old to decode a record refuses the store when it opens it, and a build that
 /// can no longer read an older store's records removes or rewrites them as it upgrades it.
+/// The rule binds between released versions: a store written by an unreleased build is not an
+/// upgrade source.
 #[async_trait]
 pub trait MetadataStorage: Send + Sync {
     /// Retrieves the metadata for the bundle with the given `bundle_id`, or

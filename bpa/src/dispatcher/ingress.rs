@@ -222,7 +222,7 @@ impl Dispatcher {
         // dead bundle is dropped having spooled nothing. (The dispatch expiry
         // checkpoint re-checks lifetime after the store — a cheap, harmless
         // overlap.)
-        if let Some(reason) = hv.gate_reason(metadata.received_at()) {
+        if let Some(reason) = hv.admission_reason(metadata.received_at()) {
             count_received_dropped(&reason);
             if let ReasonCode::LifetimeExpired = reason {
                 // A bundle that arrives already expired is treated as if it
@@ -249,7 +249,7 @@ impl Dispatcher {
         // seat as the lifetime/hop admission check: a policy rejection that
         // goes beyond structural validity (deployments may relax it),
         // reported like any other admission drop (§5.6/§5.10).
-        if let Some(reason) = self.rfc9171_gate_reason(&hv) {
+        if let Some(reason) = self.rfc9171_admission_reason(&hv) {
             count_received_dropped(&reason);
             self.report_bundle_reception(
                 &hv.bundle.primary,
@@ -262,18 +262,18 @@ impl Dispatcher {
         }
 
         // Destructure the verified headers once, here at the gate: move the
-        // decoded extension fields into metadata (a Classifier may read them),
+        // decoded per-hop blocks into metadata (a Classifier may read them),
         // and keep the begun payload-BIB verifiers, the scheduled §E removals,
         // and the reception reason for the drain and store below. Nothing
         // downstream needs `hv` whole.
         let HeaderVerify {
             bundle,
-            extensions,
+            per_hop,
             to_remove,
             report,
             deferred_verifiers,
         } = hv;
-        metadata.extensions = extensions;
+        metadata.per_hop = per_hop;
 
         // The record under construction: built once here at the gate, it is
         // the one object that travels through the chain, the route lookup,
@@ -304,7 +304,7 @@ impl Dispatcher {
             mut bundle,
             decision,
         }) = self
-            .decide_at_gate(bundle, headers.clone(), &bcb_ops, report)
+            .decide_admission(bundle, headers.clone(), &bcb_ops, report)
             .await
         else {
             return Received::Disposed;
@@ -450,7 +450,7 @@ impl Dispatcher {
     // before the payload drains, so a rejection (`None`) returns with
     // nothing spooled or persisted. All rejection counting and reporting
     // happens here.
-    async fn decide_at_gate(
+    async fn decide_admission(
         &self,
         bundle: Bundle,
         headers: Bytes,
@@ -545,7 +545,7 @@ impl Dispatcher {
     // structural validity, checked pre-drain — everything it reads is
     // header material the keyed verify pass has already established. Both
     // input doors apply it (the originate raw door at its own gate).
-    pub(super) fn rfc9171_gate_reason(&self, hv: &HeaderVerify) -> Option<ReasonCode> {
+    pub(super) fn rfc9171_admission_reason(&self, hv: &HeaderVerify) -> Option<ReasonCode> {
         // RFC 9171 §4.3.1: "A CRC SHALL be present in the primary block
         // unless the bundle includes a BPSec Block Integrity Block whose
         // target is the primary block". `Maybe` coverage (undecryptable

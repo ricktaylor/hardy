@@ -2040,7 +2040,7 @@ fn build_hop_exhausted_bundle(source: &Eid, destination: &Eid, payload: &[u8]) -
 // CLA never has to spool a gigantic invalid payload. Asserted by counting the
 // segments left un-pulled in the `SegmentReceiver`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn segmented_gate_drops_before_draining_payload() {
+async fn segmented_admission_drops_before_draining_payload() {
     let node_id = IpnNodeId {
         allocator_id: 0,
         node_number: 1,
@@ -2130,7 +2130,7 @@ async fn segmented_gate_drops_before_draining_payload() {
 // (anti-amplification: it is treated as if it never arrived). Swapping the
 // two gate branches fails both halves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gate_reports_hop_exhaustion_but_not_expiry() {
+async fn admission_reports_hop_exhaustion_but_not_expiry() {
     use hardy_bpv7::status_report::{AdministrativeRecord, ReasonCode};
 
     let node_id = IpnNodeId {
@@ -4603,7 +4603,7 @@ impl cla::Cla for BlockingCla {
 /// when the flight began and re-enters dispatch — the only path to the
 /// second offer, since no further route events occur.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn forward_failure_park_recheck_redispatches() {
+async fn forward_failure_retention_recheck_redispatches() {
     let bpa = Bpa::builder().build().await.unwrap();
     bpa.start(false).await;
 
@@ -4791,7 +4791,7 @@ async fn dispatch_inbound(cla: &PipelineCla, data: Bytes) {
 
 /// Builds a strict-or-relaxed BPA around a local application at ipn:0.1.42,
 /// returning the delivery channel.
-async fn gate_fixture(
+async fn admission_fixture(
     configure: impl FnOnce(hardy_bpa::builder::BpaBuilder) -> hardy_bpa::builder::BpaBuilder,
 ) -> (Bpa, Arc<PipelineCla>, flume::Receiver<(Eid, Bytes)>) {
     let node_ids = NodeIds::try_from(
@@ -4857,8 +4857,8 @@ fn clockless_ageless_bundle(source: Eid, destination: Eid, flags: Flags) -> Byte
 /// RFC 9171 §4.3.1: with the default strict config, a primary block with
 /// neither CRC nor BIB coverage is rejected at the pre-drain gate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gate_rejects_unprotected_primary_block() {
-    let (bpa, cla, app_rx) = gate_fixture(|b| b).await;
+async fn admission_rejects_unprotected_primary_block() {
+    let (bpa, cla, app_rx) = admission_fixture(|b| b).await;
 
     dispatch_inbound(&cla, unprotected_primary_bundle()).await;
 
@@ -4874,8 +4874,8 @@ async fn gate_rejects_unprotected_primary_block() {
 /// `primary_block_integrity(false)` relaxes the §4.3.1 check: the same
 /// bundle is admitted and delivered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn relaxed_gate_admits_unprotected_primary_block() {
-    let (bpa, cla, app_rx) = gate_fixture(|b| b.primary_block_integrity(false)).await;
+async fn relaxed_admission_admits_unprotected_primary_block() {
+    let (bpa, cla, app_rx) = admission_fixture(|b| b.primary_block_integrity(false)).await;
 
     dispatch_inbound(&cla, unprotected_primary_bundle()).await;
 
@@ -5593,7 +5593,7 @@ async fn adu_originate_refuses_a_zero_lifetime() {
 /// caller, with nothing admitted. A clockless bundle without a Bundle Age
 /// block is malformed, and the parse refuses it as `InvalidBundle`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn raw_originate_applies_the_admission_gates() {
+async fn raw_originate_applies_the_admission_checks() {
     let (bpa, svc, forwarded_rx, source_eid) = streamed_originate_setup().await;
     let dest: Eid = "ipn:0.2.1".parse().unwrap();
 

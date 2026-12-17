@@ -30,7 +30,7 @@ impl Dispatcher {
         };
 
         // Snapshot the routing table before the claim: the parks below
-        // re-check it to close the park-vs-poll window (see park_bundle).
+        // re-check it to close the park-vs-poll window (see retain_bundle).
         let seen = self.rib.table_snapshot();
 
         // A transfer commits at the claim below — the reaper defers an
@@ -107,7 +107,7 @@ impl Dispatcher {
         // BCB, possibly peer-specific) belong after them. The rewrite shifts
         // block extents, so the rebuilt block map replaces the old one. It is
         // in-memory only: parks persist status alone, and a re-dispatch
-        // re-enters from the persisted representation (see park_bundle), so
+        // re-enters from the persisted representation (see retain_bundle), so
         // no exit needs to restore the stored map.
         let mut data = match self.update_extension_blocks(&bundle, data, &next_hop) {
             Ok((new_bundle, data)) => {
@@ -125,7 +125,7 @@ impl Dispatcher {
             }
             Err(PerHopRefusal::Covered(e)) => {
                 warn!("Failed to update extension blocks: {e}");
-                return OfferOutcome::Parked(bundle, bundle::BundleStatus::Waiting, seen);
+                return OfferOutcome::Retained(bundle, bundle::BundleStatus::Waiting, seen);
             }
         };
 
@@ -153,7 +153,7 @@ impl Dispatcher {
                     "CLA indicates neighbour has gone, clearing queue assignment for peer {peer}"
                 );
                 self.store.reset_peer_queue(peer).await;
-                OfferOutcome::Parked(bundle, bundle::BundleStatus::Waiting, seen)
+                OfferOutcome::Retained(bundle, bundle::BundleStatus::Waiting, seen)
             }
             Err(e) => {
                 metrics::counter!("bpa.bundle.forwarding.failed").increment(1);
@@ -167,9 +167,9 @@ impl Dispatcher {
                 // failure can be deterministic and instantaneous, so
                 // re-running dispatch inline here could spin; the retry
                 // waits in Waiting for the next routing or link event —
-                // park_bundle re-dispatches at most once, and only if such
+                // retain_bundle re-dispatches at most once, and only if such
                 // an event landed while this transfer was in flight.
-                OfferOutcome::Parked(bundle, bundle::BundleStatus::Waiting, seen)
+                OfferOutcome::Retained(bundle, bundle::BundleStatus::Waiting, seen)
             }
         }
     }
@@ -256,12 +256,12 @@ impl Dispatcher {
         source_data: Bytes,
         next_hop: &Eid,
     ) -> Result<(hardy_bpv7::Bundle, Bytes), PerHopRefusal> {
-        // We read the cached extension fields (`hop_count` / `age` from
-        // `metadata.extensions`) to rebuild the wire blocks, but never write the
+        // The cached per-hop fields (`hop_count` / `bundle_age` from
+        // `metadata.per_hop`) rebuild the wire blocks; nothing writes the
         // bumped values back: the rewrite is per-attempt and in-memory only, and
         // the cache mirrors the stored bytes, which stay as received. The cache
         // IS observed again after this rewrite: a park's reaper expiry watch
-        // reads `extensions.age`, and wants the original, un-bumped value.
+        // reads `per_hop.bundle_age`, and needs the original, un-bumped value.
         //
         // Editor needs a `&Bundle`, so re-parse structurally.
         let hardy_bpv7::parse::Parsed {
@@ -318,9 +318,9 @@ impl Dispatcher {
         // is a SHOULD (RFC 9171 §4.4.3): a Hop Count block the editor refuses
         // (BCB-covered beside an encrypted BIB that may cover it) travels
         // unchanged, with its security operations, rather than holding the
-        // bundle back. One this node could not read at ingress has no cached
-        // value, and travels unchanged too.
-        if let Some(hop_count) = &bundle.metadata.extensions.hop_count {
+        // bundle back. One this node could not decrypt at ingress has no
+        // decoded value, and travels unchanged too.
+        if let Some(hop_count) = bundle.metadata.per_hop.hop_count.decoded() {
             match editor.insert_block(hardy_bpv7::block::Type::HopCount) {
                 Ok(block) => block
                     .with_flags(hardy_bpv7::block::Flags {
@@ -341,10 +341,18 @@ impl Dispatcher {
             }
         }
 
-        // Update Bundle Age, if required
-        if bundle.metadata.extensions.age.is_some() || !bundle.id().timestamp.is_clocked() {
-            // We have a bundle age block already, or no valid clock at bundle source
-            // So we must add an updated bundle age block
+        // Bundle Age. A bundle that carries one, or has no creation time and
+        // so must (RFC 9171 §4.4.2), gets this hop's: a MUST (§5.4), so a
+        // block the editor refuses parks the bundle. A bundle a Classifier
+        // marked gets one from the clock too, for a downstream node without
+        // one (§5.5), unless its Bundle Age a BCB covers: unread here, it
+        // travels unchanged.
+        let required = bundle.metadata.per_hop.bundle_age.decoded().is_some()
+            || !bundle.id().timestamp.is_clocked();
+        let covered_age = raw.blocks.values().any(|block| {
+            block.block_type == hardy_bpv7::block::Type::BundleAge && block.bcb.is_some()
+        });
+        if required || (bundle.metadata.add_bundle_age() && !covered_age) {
             let bundle_age = (time::OffsetDateTime::now_utc() - bundle.creation_time())
                 .whole_milliseconds()
                 .clamp(0, u64::MAX as i128) as u64;

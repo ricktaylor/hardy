@@ -33,7 +33,7 @@ The following requirements are also verified by existing tests in this crate tha
 
 | LLR ID | Description | Verified By |
 | ----- | ----- | ----- |
-| [**1.2.1**](../../docs/requirements.md#bundle-pipeline-12) | Rejected bundles are never stored. | `early_route_drop_never_awaits_the_payload`, `duplicate_arrival_never_awaits_the_payload`, `gate_reports_hop_exhaustion_but_not_expiry` |
+| [**1.2.1**](../../docs/requirements.md#bundle-pipeline-12) | Rejected bundles are never stored. | `early_route_drop_never_awaits_the_payload`, `duplicate_arrival_never_awaits_the_payload`, `admission_reports_hop_exhaustion_but_not_expiry` |
 | [**1.2.2**](../../docs/requirements.md#bundle-pipeline-12) | Truncated or oversized bundles refused without a report. | `cla_streamed_ingress_truncation_is_refused`, `an_abandoned_short_transfer_is_refused_and_unreported`, `ingress_size_cap_refuses_oversized_bundle` |
 | [**1.2.3**](../../docs/requirements.md#bundle-pipeline-12) | Combined reception and deletion report on rejection. | `header_failure_reports_reception_then_deletion`, `drain_failure_reports_reception_then_deletion`, `step4_block_flag_alone_forces_reception_report` |
 | [**1.2.5**](../../docs/requirements.md#bundle-pipeline-12) | Expiry in storage deletes with a report. | `src/dispatcher/forward.rs::expired_queued_bundle_is_never_offered`; `tests/on_deliver.rs::deferred_delivery_expires_honestly`, `expiry_mid_delivery_resolves_once` |
@@ -50,7 +50,7 @@ The following requirements are also verified by existing tests in this crate tha
 | [**2.1.9**](../../docs/requirements.md#bpsec-21) | Decrypted payload never exposed to filters. | `tests/filter_dispositions.rs::an_encrypted_payload_has_no_peek` |
 | [**6.1.13**](../../docs/requirements.md#cla-apis-61) | Failed transfer returns to routing. | `deferred_outcome_completed_resolves`, `deferred_outcome_failed_redispatches`, `deferred_outcome_peer_removal_resolves_unknown` |
 | [**6.1.14**](../../docs/requirements.md#cla-apis-61) | CLA told of acceptance or refusal. | `cla_streamed_ingress_truncation_is_refused`, `cla_segmented_without_final_is_refused` |
-| [**6.1.17**](../../docs/requirements.md#routing-61) | No route means wait, not drop. | `forward_failure_park_recheck_redispatches`, `a_keyed_local_destination_waits_for_its_key_route` |
+| [**6.1.17**](../../docs/requirements.md#routing-61) | No route means wait, not drop. | `forward_failure_retention_recheck_redispatches`, `a_keyed_local_destination_waits_for_its_key_route` |
 | [**7.3.2**](../../docs/requirements.md#storage-and-recovery-73) | Stored bundles resume after restart. | `src/dispatcher/restart.rs::restart_requeues_dispatch_pending_bundle`, `restart_reparks_delivery_statuses`, `restart_resets_ack_pending_transfer` |
 | [**7.3.4**](../../docs/requirements.md#storage-and-recovery-73) | Storage recovery runs when the operator requests it at start-up. | The same three `restart.rs` tests start the BPA with recovery requested (`Bpa::start(true)`) and assert the recovered state |
 | [**13.1.1**](../../docs/requirements.md#egress-scheduling-131) | Selectable scheduling policy. | Custom `FlowControllerFactory` fixture in `tests/pipeline.rs` |

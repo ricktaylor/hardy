@@ -46,7 +46,7 @@ The evidence base for the taxonomy. Every processing point in the in→out pipel
 | Structural header parse, canonical enforcement (`parse_headers`) | read (reject) | no — spec |
 | Keyed header verify: BIB verify, BCB decrypt for extraction, NoKey liveness | read (reject) | keys already via KeyProvider/KeySource |
 | Extension fields → metadata wire cache | write (meta) | no |
-| Pre-drain gate: lifetime / hop exhaustion (`gate_reason`) + the config-gated RFC 9171 checks (`rfc9171_gate_reason`) | read (reject) | no — spec/config |
+| Pre-drain gate: lifetime / hop exhaustion (`admission_reason`) + the config-gated RFC 9171 checks (`rfc9171_admission_reason`) | read (reject) | no — spec/config |
 | Early duplicate probe (`seen_recently` — a recently committed id settles before any filter or route work; reception is still reported) | read (reject) | no |
 | **★ Ingress hook** — registered Verifiers ∥, then Classifiers | read + annotate (delta) | **yes — the hook** (headers + metadata, no payload) |
 | Route lookup at the gate — the decision of record (an explicit Drop route rejects before the drain) | read (reject) | already — RoutingAgent |
@@ -60,7 +60,7 @@ The evidence base for the taxonomy. Every processing point in the in→out pipel
 | Processing point | R/W | Pluggable? |
 |---|---|---|
 | Streamed build via `Builder::build_stream` (the payload CRC computed as the payload flows), or the raw door's header pass (`parse_headers` — the same parser and keyed header verify as CLA ingress; a security boundary) | write (create) / read (reject) | already — Service trait |
-| Raw-door admission: source check, fragment rejection, lifetime / hop exhaustion (`gate_reason`) + the config-gated RFC 9171 checks (`rfc9171_gate_reason`), early duplicate probe | read (reject) | no — spec/config |
+| Raw-door admission: source check, fragment rejection, lifetime / hop exhaustion (`admission_reason`) + the config-gated RFC 9171 checks (`rfc9171_admission_reason`), early duplicate probe | read (reject) | no — spec/config |
 | **★ Originate hook** — registered Verifiers ∥, then Classifiers | read + annotate (delta) | **yes — the hook** (pre-spool, pre-store, on the resident prefix with the declared peek held, at the raw and ADU doors alike; a Drop returns its reason to the originating service) |
 | Route lookup at the door — the decision of record (an explicit Drop route rejects to the caller) | read (reject) | already — RoutingAgent |
 | Spool (`Store::save_stream`; the raw door's `ValidatingReceiver` settles the stream verdict) | write (accumulate), read (reject) | no |
@@ -271,13 +271,14 @@ Header-only decisions are what keep this affordable: no filter kind needs the pa
 
 ## `MetadataDelta` and the traffic class
 
-The delta carries annotation-slot writes plus the two routing inputs; the `class` field arrives with the policy tranche:
+The delta carries annotation-slot writes plus the two routing inputs and the Bundle Age decision; the `class` field arrives with the policy tranche:
 
 | Field | What it is | Status |
 |---|---|---|
 | `class: Option<ClassId>` | membership of a **traffic class** — the unit of differentiated treatment | arrives with the policy tranche ([`policy_subsystem_redesign.md`](policy_subsystem_redesign.md)) |
 | `route_table: Option<TableId>` | per-bundle routing table — a routing decision, not a class property | present; `TableId` is opaque, naming only the default table until the tables arrive with the routing tranche ([`routing_table_redesign.md`](routing_table_redesign.md)) |
 | `route_key: Option<Eid>` | per-bundle routing key — the EID the RIB walks in place of the destination | present ([`routing_table_redesign.md`](routing_table_redesign.md)) |
+| `add_bundle_age: Option<bool>` | whether egress writes a Bundle Age block, from the clock, on a bundle with a creation time that carries none, for downstream nodes without a clock (RFC 9171 §5.5) | present |
 
 **The class is the unit of policy.** A traffic class is defined once — in configuration, or by an embedder in Builder code — together with *all* of its per-dimension properties: dispatch weight, egress contracts, eviction rank. `build()` compiles the definitions into one frozen `ClassPolicy` table, and every consumer reads the bundle's class properties by field access on that shared, validated object. Two simpler shapes fail in opposite directions, and the class model is the fixed point between them:
 
@@ -308,9 +309,9 @@ The delta decision forces the wider question, and the answer is a principle: **m
 
 | Group | Fields | Written by | Persisted | On restart | Filter visibility |
 |---|---|---|---|---|---|
-| **Provenance** | `received_at`; `origin: Ingress { peer_node, peer_addr, cla } \| Originated \| Recovered` | admission machinery, once | yes | kept — historical fact | read-only |
-| **Wire cache** | `previous_node`, `age`, `hop_count` | parser, from the stored bytes (a BCB-protected block this node can decrypt is cached as plaintext) | yes | kept — stored bytes never change | read-only; as received — a preceding Rewriter's edits are read through the reader |
-| **Classification** | annotation slots and the routing inputs (`route_table`, `route_key`; later `class`), plus the policy-epoch stamp | Classifier chain, via applied deltas | yes | cleared + re-derived (re-admission) | read; written only via the delta; slots gated by the declaring static; the epoch stamp invisible (engine bookkeeping) |
+| **Provenance** | `received_at`; `origin: Ingress { peer_node, peer_addr, cla } \| Originated \| Recovered` | admission machinery, once | yes | kept — historical fact | read-only; `previous_node(primary)` overlays the CLA's `peer_node` on the wire cache's `previous_node`, which stands only where the CLA announced none, and that on the bundle's source: the one answer routing (`Reflect`) and filters read |
+| **Wire cache** | `previous_node`, `bundle_age`, `hop_count` | parser, from the stored bytes (a BCB-protected block this node can decrypt is cached as plaintext) | yes | kept — stored bytes never change | read-only; as received — a preceding Rewriter's edits are read through the reader |
+| **Classification** | annotation slots, the routing inputs (`route_table`, `route_key`; later `class`) and `add_bundle_age`, plus the policy-epoch stamp | Classifier chain, via applied deltas | yes | cleared + re-derived (re-admission) | read; written only via the delta; slots gated by the declaring static; the epoch stamp invisible (engine bookkeeping) |
 | **Built-in derivations** | `to_remove` (the scheduled §5.1.1 failure-drops and `delete_block_on_failure` removals) | the header verify | yes | re-derived (re-admission) — a cache over stored bytes + keys | **none — crate-private, fixed machinery only** |
 | **Infrastructure** | `storage_name` | BPA | yes | kept | **none — unreachable outside the crate** |
 

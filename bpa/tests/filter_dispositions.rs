@@ -173,7 +173,7 @@ impl BundleStorage for ObservedStorage {
 // `Waiting` or `WaitingForService`.
 struct ObservedMetadata {
     inner: MetadataMemStorage,
-    parked_tx: flume::Sender<BundleStatus>,
+    retained_tx: flume::Sender<BundleStatus>,
 }
 
 #[async_trait]
@@ -199,7 +199,7 @@ impl MetadataStorage for ObservedMetadata {
                 BundleStatus::Waiting | BundleStatus::WaitingForService { .. }
             )
         {
-            let _ = self.parked_tx.send(status.clone());
+            let _ = self.retained_tx.send(status.clone());
         }
         Ok(swapped)
     }
@@ -919,10 +919,10 @@ async fn ingress_slot_reaches_egress_across_the_store() {
     pack.ingress_classifier("writer", SlotWriter(7));
     let (seen_tx, seen_rx) = flume::unbounded();
     pack.egress_rewriter("reader", SlotReader { seen_tx });
-    let (parked_tx, parked_rx) = flume::unbounded();
+    let (retained_tx, retained_rx) = flume::unbounded();
     let metadata = Arc::new(ObservedMetadata {
         inner: MetadataMemStorage::new(None),
-        parked_tx,
+        retained_tx,
     });
     let (bpa, cla, forwarded_rx) = setup(
         Bpa::builder()
@@ -933,7 +933,7 @@ async fn ingress_slot_reaches_egress_across_the_store() {
 
     // No peer serves ipn:0.4 yet.
     let id = arrive(&cla, SOURCE, BundleFlags::default(), "ipn:0.4.99").await;
-    assert_eq!(next(&parked_rx).await, BundleStatus::Waiting);
+    assert_eq!(next(&retained_rx).await, BundleStatus::Waiting);
     let stored = metadata
         .get(&id)
         .await

@@ -69,7 +69,7 @@ enum OfferOutcome {
     Dropped(bundle::Bundle, Option<ReasonCode>),
     /// Park for a future opportunity, closing the park-vs-poll window
     /// against the routing snapshot captured when the flight began.
-    Parked(bundle::Bundle, bundle::BundleStatus, routing::RibSnapshot),
+    Retained(bundle::Bundle, bundle::BundleStatus, routing::RibSnapshot),
     /// Deliberate detach: the CLA owns the transfer (`Accepted`) and
     /// resolves the claim later via `transfer_outcome`.
     Detached(bundle::Bundle),
@@ -273,7 +273,7 @@ impl Dispatcher {
     /// filter mutations) whose block extents no longer index the stored
     /// bytes. Reloading here keeps that invariant in one place instead of
     /// at every caller's exit.
-    pub async fn park_bundle(
+    pub async fn retain_bundle(
         &self,
         mut bundle: bundle::Bundle,
         parked: bundle::BundleStatus,
@@ -349,8 +349,8 @@ impl Dispatcher {
             }
             OfferOutcome::Dropped(bundle, Some(reason)) => self.drop_bundle(bundle, reason).await,
             OfferOutcome::Dropped(bundle, None) => self.delete_bundle(bundle).await,
-            OfferOutcome::Parked(bundle, parked, seen) => {
-                self.park_bundle(bundle, parked, &seen).await
+            OfferOutcome::Retained(bundle, parked, seen) => {
+                self.retain_bundle(bundle, parked, &seen).await
             }
             OfferOutcome::Detached(bundle) => {
                 // The counterparty owns the hand-off and resolves the claim

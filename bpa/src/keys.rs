@@ -19,7 +19,7 @@ pub trait KeyProvider: Send + Sync {
     /// input door `data` may be only a prefix — the header blocks and
     /// whatever of the payload has arrived — so a block's extent can run
     /// past its end; at the output doors it is the whole bundle. The decoded
-    /// extension fields (`previous_node`, `age`, `hop_count`) are *not*
+    /// extension fields (`previous_node`, `bundle_age`, `hop_count`) are *not*
     /// available here — keyed BPSec hasn't run yet — so an implementation
     /// that needs them must decode the relevant extension blocks itself.
     ///
