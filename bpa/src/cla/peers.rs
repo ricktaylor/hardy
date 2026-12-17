@@ -1,7 +1,15 @@
+use core::num::NonZeroU32;
+
+use hardy_async::{Semaphore, TaskPool, closeable::Receiver};
 use hardy_bpv7::eid::Eid;
 use tracing::warn;
 
 use super::*;
+use crate::{
+    bundle::Bundle,
+    lanes::seat::{budget, drain, effective},
+    policy::FlowController,
+};
 
 // PeerTable uses hardy_async::sync::spin::RwLock because:
 // 1. All operations are O(1) HashMap lookups/inserts
@@ -9,11 +17,21 @@ use super::*;
 // 3. No blocking/iteration while holding lock
 // 4. Avoids OS rwlock overhead on hot forwarding path
 
+/// The egress seat's settings, the same for every peer: the depth of each
+/// queue's in-memory channel, and the cap on any one peer's concurrent
+/// forwards, whatever its CLA declares.
+#[derive(Clone, Copy)]
+pub struct EgressConfig {
+    pub poll_channel_depth: usize,
+    pub lane_cap: NonZeroU32,
+}
+
 pub struct Peer {
     // The id every one of `queues` is keyed under.
     id: u32,
     // One poller per policy queue, indexed by the queue index — queue 0
-    // always exists (`FlowControllerFactory::queue_count` is non-zero).
+    // always exists (`FlowControllerFactory::queue_count` is non-zero). The
+    // pollers share the peer's lanes.
     queues: Vec<storage::channel::Sender>,
     // This peer's controller: owns the queue assignment (`queue_for`), so
     // the hot forwarding path touches no shared policy state.
@@ -26,9 +44,14 @@ impl Peer {
     /// happens strictly after construction ([`PeerTable::publish`]), so a
     /// `Peer` that is reachable is a `Peer` that works: there is no
     /// half-built state to guard against.
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// The peer keeps up to its effective lanes of forwards in flight: one
+    /// for a serial CLA, a limited CLA's count bounded by the egress lane
+    /// cap, or the cap for an unlimited one, shared by all of the peer's
+    /// queue pollers, so the declaration holds whatever the policy's queue
+    /// count.
     pub async fn start(
-        poll_channel_depth: usize,
+        config: EgressConfig,
         cla: Arc<registry::Cla>,
         peer: u32,
         cla_addr: ClaAddress,
@@ -43,15 +66,17 @@ impl Peer {
                 dispatcher,
                 peer,
                 cla_addr,
-                cla.lane_count,
+                cla.lanes,
             ))
             .await;
 
+        let lanes = budget(effective(cla.lanes, config.lane_cap));
         let queue_count = cla.policy.queue_count().get();
         let mut queues = Vec::with_capacity(queue_count as usize);
         for q in 0..queue_count {
             queues.push(Self::start_queue_poller(
-                poll_channel_depth,
+                config.poll_channel_depth,
+                lanes.clone(),
                 controller.clone(),
                 store.clone(),
                 tasks,
@@ -67,8 +92,14 @@ impl Peer {
         })
     }
 
+    /// Spawns a poller that forwards each bundle it receives as a task of
+    /// its own.
+    ///
+    /// Each task holds a lane of the peer's `lanes`, so the peer's queues
+    /// together keep at most the budget's offers in flight.
     fn start_queue_poller(
         poll_channel_depth: usize,
+        lanes: Semaphore,
         controller: Arc<dyn policy::FlowController>,
         store: Arc<storage::store::Store>,
         tasks: &hardy_async::TaskPool,
@@ -87,18 +118,45 @@ impl Peer {
             poll_channel_depth,
         );
 
+        let forwards = tasks.clone();
         hardy_async::spawn!(
             tasks,
             "egress_queue_poller",
             (peer = peer, queue = queue),
-            async move {
-                while let Ok(bundle) = rx.recv().await {
-                    controller.forward(queue, bundle).await;
-                }
-            }
+            async move { Self::drain_queue(rx, lanes, controller, forwards, peer, queue).await }
         );
 
         tx
+    }
+
+    /// Runs a queue poller's body: each bundle received takes a lane, and its
+    /// `controller.forward` runs on `forwards` holding the lane.
+    ///
+    /// Returns once the queue has closed and drained and every forward has
+    /// finished. `peer` only labels the forwards' spans, which exist with the
+    /// `instrument` feature.
+    #[cfg_attr(not(feature = "instrument"), allow(unused_variables))]
+    async fn drain_queue(
+        rx: Receiver<Bundle>,
+        lanes: Semaphore,
+        controller: Arc<dyn FlowController>,
+        forwards: TaskPool,
+        peer: u32,
+        queue: u32,
+    ) {
+        drain(&rx, &lanes, |bundle, lane| {
+            let controller = controller.clone();
+            hardy_async::spawn!(
+                forwards,
+                "egress_forward",
+                (peer = peer, queue = queue),
+                async move {
+                    controller.forward(queue, bundle).await;
+                    drop(lane);
+                }
+            )
+        })
+        .await
     }
 
     // Err(bundle) deliberately hands ownership back to the caller; boxing
@@ -259,7 +317,160 @@ mod tests {
     //     todo!("Verify the controller's queue_for() selects the peer queue");
     // }
 
+    use core::{future::Future, pin::pin, time::Duration};
+
+    use futures::poll;
+    use hardy_async::closeable;
+    use tokio::{task::yield_now, time::timeout};
+
     use super::*;
+    use crate::bundle::tests::test_bundle;
+
+    struct HoldController {
+        entered_tx: flume::Sender<Id>,
+        release_rx: flume::Receiver<()>,
+        finished_tx: flume::Sender<Id>,
+    }
+
+    #[async_trait]
+    impl FlowController for HoldController {
+        fn queue_for(&self) -> u32 {
+            0
+        }
+
+        async fn forward(&self, _queue: u32, bundle: Bundle) {
+            let _ = self.entered_tx.send(bundle.id().clone());
+            let _ = self.release_rx.recv_async().await;
+            let _ = self.finished_tx.send(bundle.id().clone());
+        }
+    }
+
+    struct Rig {
+        tx: closeable::Sender<Bundle>,
+        rx: closeable::Receiver<Bundle>,
+        controller: Arc<HoldController>,
+        entered_rx: flume::Receiver<Id>,
+        release_tx: flume::Sender<()>,
+        finished_rx: flume::Receiver<Id>,
+    }
+
+    // A queue's in-memory channel — what the poller drains — with `count`
+    // bundles already queued in it.
+    async fn rig(count: u32) -> Rig {
+        let (tx, rx) = closeable::bounded(16);
+        for n in 0..count {
+            tx.send(test_bundle(&format!("ipn:0.{}.1", n + 2), "ipn:0.99.1"))
+                .await
+                .unwrap();
+        }
+        let (entered_tx, entered_rx) = flume::unbounded();
+        let (release_tx, release_rx) = flume::unbounded();
+        let (finished_tx, finished_rx) = flume::unbounded();
+        Rig {
+            tx,
+            rx,
+            controller: Arc::new(HoldController {
+                entered_tx,
+                release_rx,
+                finished_tx,
+            }),
+            entered_rx,
+            release_tx,
+            finished_rx,
+        }
+    }
+
+    // Yielding lets the spawned forwards run. The timeout only bounds a
+    // regression.
+    async fn drive_until_entered<P: Future<Output = ()> + Unpin>(
+        poller: &mut P,
+        entered: &flume::Receiver<Id>,
+        n: usize,
+    ) {
+        timeout(Duration::from_secs(10), async {
+            while entered.len() < n {
+                assert!(poll!(&mut *poller).is_pending());
+                yield_now().await;
+            }
+        })
+        .await
+        .expect("the timeout only bounds a regression");
+        assert!(poll!(&mut *poller).is_pending());
+    }
+
+    // The timeout only bounds a regression.
+    async fn recv<T>(rx: &flume::Receiver<T>) -> T {
+        timeout(Duration::from_secs(10), rx.recv_async())
+            .await
+            .expect("the timeout only bounds a regression")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_poller_pulls_no_bundle_without_a_free_lane() {
+        let rig = rig(5).await;
+        let forwards = TaskPool::new();
+        let drain_queue = Peer::drain_queue(
+            rig.rx,
+            budget(NonZeroU32::new(2).unwrap()),
+            rig.controller.clone(),
+            forwards.clone(),
+            1,
+            0,
+        );
+        let mut drain_queue = pin!(drain_queue);
+
+        drive_until_entered(&mut drain_queue, &rig.entered_rx, 2).await;
+        assert_eq!(rig.tx.len(), 3, "only the two held bundles left");
+
+        rig.release_tx.send(()).unwrap();
+        recv(&rig.finished_rx).await;
+        drive_until_entered(&mut drain_queue, &rig.entered_rx, 3).await;
+        assert_eq!(rig.tx.len(), 2, "the freed lane pulled one bundle");
+
+        drop(rig.release_tx);
+        rig.tx.close();
+        drain_queue.await;
+        forwards.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_closed_queue_poller_waits_for_its_forwards() {
+        let rig = rig(2).await;
+        let forwards = TaskPool::new();
+        let drain_queue = Peer::drain_queue(
+            rig.rx,
+            budget(NonZeroU32::new(2).unwrap()),
+            rig.controller.clone(),
+            forwards.clone(),
+            1,
+            0,
+        );
+        let mut drain_queue = pin!(drain_queue);
+
+        drive_until_entered(&mut drain_queue, &rig.entered_rx, 2).await;
+        rig.tx.close();
+        assert!(
+            poll!(drain_queue.as_mut()).is_pending(),
+            "both forwards are still in flight"
+        );
+
+        rig.release_tx.send(()).unwrap();
+        recv(&rig.finished_rx).await;
+        assert!(
+            poll!(drain_queue.as_mut()).is_pending(),
+            "one forward is still in flight"
+        );
+
+        rig.release_tx.send(()).unwrap();
+        // The timeout only bounds a regression.
+        timeout(Duration::from_secs(10), drain_queue)
+            .await
+            .expect("the poller returns once its forwards finish");
+        assert_eq!(rig.finished_rx.len(), 1, "the last forward finished");
+
+        forwards.shutdown().await;
+    }
 
     #[test]
     fn reservation_holds_the_id_until_dropped() {

@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The "External CLA started" notice is a tracing log line (`-v=info`), not an unconditional one on standard error.
 - `bp ping` no longer sleeps after connecting the built-in TCPCLv4 CLA: `Tcpclv4::connect` returns once the session is registered.
 - `bp ping`'s duration arguments (`--interval`, `--timeout`, `--wait`, `--lifetime`) are parsed with `jiff`, replacing the unmaintained `humantime`. Days and weeks count as 24-hour multiples; months and years, which have no fixed length, are refused. Printed durations (RTTs, the wait notice) are whole days plus the rest balanced up to hours.
+- Tracks the `hardy-bpa` service registration change: `bp ping`'s service and `bp send`'s application register with `Lanes::Serial` (serial delivery).
 - `bp ping`'s built-in TCPCLv4 CLA declares its transfer MRU to the BPA at registration, folding it into the negotiated size cap.
 - `bp ping --lax-rfc9171` relaxes only the primary-block integrity check: `hardy-bpa`'s parse now refuses a bundle without a creation time and without a Bundle Age block, which RFC 9171 §4.4.2 makes malformed, so the option no longer admits one.
 - `bp ping --tls-insecure` and `--tls-ca` now conflict at argument parsing (previously both were accepted and rejected later at CLA startup), and problems with the CA directory are reported through the TCPCLv4 TLS loader's messages.

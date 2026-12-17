@@ -3,14 +3,32 @@
 //! This module provides gRPC server implementations that allow remote CLAs,
 //! services, and applications to connect to a BPA instance.
 
-use super::*;
 use hardy_async::sync::spin::Once;
+use hardy_bpa::services;
+use tonic::Status;
+
+use super::*;
 use proxy::*;
 
 mod application;
 mod cla;
 mod routing;
 mod service;
+
+/// Maps a failed service or application registration to the status the
+/// client receives, so a client can act on the code: an id already taken is
+/// `AlreadyExists`, an id or scheme this node cannot register is
+/// `InvalidArgument`, and a BPA shutting down is `Unavailable` (retryable).
+fn registration_error_to_status(e: services::Error) -> Status {
+    match e {
+        services::Error::ServiceIdInUse(_) => Status::already_exists(e.to_string()),
+        services::Error::AdministrativeEndpoint(_) | services::Error::NodeId(_) => {
+            Status::invalid_argument(e.to_string())
+        }
+        services::Error::Disconnected => Status::unavailable(e.to_string()),
+        other => Status::internal(other.to_string()),
+    }
+}
 
 fn to_timestamp(t: time::OffsetDateTime) -> prost_types::Timestamp {
     prost_types::Timestamp {
@@ -137,5 +155,231 @@ impl GrpcServer {
             .await?;
         self.session_tasks.shutdown().await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{SocketAddr, TcpListener};
+
+    use hardy_async::TaskPool;
+    use hardy_bpa::{
+        bpa::{Bpa, BpaRegistration},
+        lanes::Lanes,
+        node_ids,
+        services::{Service, ServiceSink, StatusNotify},
+        stream::{Receiver, Segment},
+    };
+    // `Service` is the services trait; the EID service is aliased.
+    use hardy_bpv7::{
+        bundle::Id,
+        eid::{Eid, IpnNodeId, NodeId, Service as ServiceId},
+        status_report::ReasonCode,
+    };
+    use time::OffsetDateTime;
+    use tokio::sync::mpsc::channel;
+    use tokio_stream::wrappers::ReceiverStream;
+    use tonic::Code;
+
+    use super::*;
+    // `Lanes` is the BPA's declaration; the generated message is aliased.
+    use crate::proto::{
+        lanes::{Lanes as WireLanes, lanes::Kind},
+        service::{
+            AppToBpa, RegisterRequest, ServiceToBpa, app_to_bpa,
+            application_client::ApplicationClient, register_request, service_client::ServiceClient,
+            service_to_bpa,
+        },
+    };
+
+    // The loopback host for test servers: IPv6 when available, IPv4 as a
+    // fallback (some sandboxes have no ::1).
+    fn loopback() -> SocketAddr {
+        if TcpListener::bind(("::1", 0)).is_ok() {
+            "[::1]:0".parse().unwrap()
+        } else {
+            "127.0.0.1:0".parse().unwrap()
+        }
+    }
+
+    async fn serve() -> (Arc<Bpa>, String, TaskPool) {
+        let node_ids = [NodeId::Ipn(IpnNodeId {
+            allocator_id: 0,
+            node_number: 1,
+        })]
+        .as_slice()
+        .try_into()
+        .unwrap();
+        let bpa = Arc::new(Bpa::builder().node_ids(node_ids).build().await.unwrap());
+        bpa.start(false).await;
+
+        let server = GrpcServer::new(
+            &Config {
+                address: loopback(),
+                services: vec!["service".into(), "application".into()],
+            },
+            bpa.clone(),
+        )
+        .unwrap();
+        let addr = format!("http://{}", server.local_addr());
+        let tasks = TaskPool::new();
+        let cancel = tasks.cancel_token().clone();
+        hardy_async::spawn!(tasks, "test_grpc_server", async move {
+            server.serve(cancel).await.unwrap();
+        });
+        (bpa, addr, tasks)
+    }
+
+    // The sink is kept: dropping it would unregister the service.
+    #[derive(Default)]
+    struct NullService {
+        sink: Once<Box<dyn ServiceSink>>,
+    }
+
+    #[async_trait]
+    impl Service for NullService {
+        async fn on_register(&self, _endpoint: &Eid, sink: Box<dyn ServiceSink>) {
+            self.sink.call_once(|| sink);
+        }
+
+        async fn on_unregister(&self) {}
+
+        async fn on_deliver(
+            &self,
+            _bundle_id: &Id,
+            _expiry: OffsetDateTime,
+            _total_len: u64,
+            _stream: &mut dyn Receiver<Segment>,
+        ) -> services::Result<()> {
+            Ok(())
+        }
+
+        async fn on_status_notify(
+            &self,
+            _bundle_id: &Id,
+            _from: &Eid,
+            _kind: StatusNotify,
+            _reason: ReasonCode,
+            _timestamp: Option<OffsetDateTime>,
+        ) {
+        }
+    }
+
+    fn register_request(lanes: Option<WireLanes>) -> RegisterRequest {
+        RegisterRequest {
+            service_id: Some(register_request::ServiceId::Ipn(42)),
+            lanes,
+        }
+    }
+
+    // The code the service endpoint's stream ends with, or `None` if it
+    // answered with a registration.
+    async fn register_raw_service(addr: &str, request: RegisterRequest) -> Option<Code> {
+        let (tx, rx) = channel(1);
+        tx.send(ServiceToBpa {
+            msg_id: 0,
+            msg: Some(service_to_bpa::Msg::Register(request)),
+        })
+        .await
+        .unwrap();
+        let mut responses = ServiceClient::connect(addr.to_string())
+            .await
+            .unwrap()
+            .register(ReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+        responses.message().await.err().map(|status| status.code())
+    }
+
+    // As `register_raw_service`, on the application endpoint.
+    async fn register_raw_application(addr: &str, request: RegisterRequest) -> Option<Code> {
+        let (tx, rx) = channel(1);
+        tx.send(AppToBpa {
+            msg_id: 0,
+            msg: Some(app_to_bpa::Msg::Register(request)),
+        })
+        .await
+        .unwrap();
+        let mut responses = ApplicationClient::connect(addr.to_string())
+            .await
+            .unwrap()
+            .register(ReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+        responses.message().await.err().map(|status| status.code())
+    }
+
+    #[test]
+    fn registration_errors_map_to_actionable_codes() {
+        let code = |e| registration_error_to_status(e).code();
+        assert_eq!(
+            code(services::Error::ServiceIdInUse("42".into())),
+            Code::AlreadyExists
+        );
+        assert_eq!(
+            code(services::Error::AdministrativeEndpoint("0".into())),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            code(services::Error::NodeId(node_ids::Error::NoDtnNodeId)),
+            Code::InvalidArgument
+        );
+        assert_eq!(code(services::Error::Disconnected), Code::Unavailable);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_zero_lane_limit_rejects_the_registration() {
+        let (bpa, addr, tasks) = serve().await;
+        let zero = || {
+            register_request(Some(WireLanes {
+                kind: Some(Kind::Limited(0)),
+            }))
+        };
+
+        assert_eq!(
+            register_raw_service(&addr, zero()).await,
+            Some(Code::InvalidArgument)
+        );
+        assert_eq!(
+            register_raw_application(&addr, zero()).await,
+            Some(Code::InvalidArgument)
+        );
+
+        bpa.register_service(
+            ServiceId::Ipn(42),
+            Arc::new(NullService::default()),
+            Lanes::Serial,
+        )
+        .await
+        .expect("the rejected registrations left the id free");
+
+        tasks.shutdown().await;
+        bpa.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_taken_service_id_is_already_exists() {
+        let (bpa, addr, tasks) = serve().await;
+        bpa.register_service(
+            ServiceId::Ipn(42),
+            Arc::new(NullService::default()),
+            Lanes::Serial,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            register_raw_service(&addr, register_request(None)).await,
+            Some(Code::AlreadyExists)
+        );
+        assert_eq!(
+            register_raw_application(&addr, register_request(None)).await,
+            Some(Code::AlreadyExists)
+        );
+
+        tasks.shutdown().await;
+        bpa.shutdown().await;
     }
 }

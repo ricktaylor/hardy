@@ -686,6 +686,7 @@ mod tests {
     use super::*;
     use crate::bundle::{Bundle, tests::test_bundle};
     use crate::filter::slots::MetadataDelta;
+    use crate::lanes::Lanes;
     use crate::services::registry::ServiceImpl;
     use crate::services::tests::NullService;
     use crate::storage::{BundleMemStorage, MetadataMemStorage};
@@ -729,6 +730,7 @@ mod tests {
             EidService::Ipn(42),
             eid,
             tx,
+            Lanes::Serial,
         )
     }
 
@@ -1044,7 +1046,7 @@ mod tests {
         // RoutingKey, provided the walks resolve to the same group. This
         // holds for every hash seed — lookup state is not hash input.
         let bundle = make_bundle("ipn:0.50.1");
-        let unkeyed = match rib.decide(&bundle.bpv7, &bundle.metadata).action {
+        let expected = match rib.decide(&bundle.bpv7, &bundle.metadata).action {
             Some(DispatchAction::Forward { peer, .. }) => peer,
             other => panic!("Expected Forward, got {other:?}"),
         };
@@ -1056,7 +1058,7 @@ mod tests {
             other => panic!("Expected Forward, got {other:?}"),
         };
         assert_eq!(
-            unkeyed, keyed,
+            expected, keyed,
             "The RoutingKey must not perturb member selection within a group"
         );
     }

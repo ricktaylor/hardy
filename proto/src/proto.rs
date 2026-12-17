@@ -1,5 +1,91 @@
 use super::*;
 
+// The generated code nests the message's oneof in a module named after the
+// message, which here is also the package's name.
+#[allow(clippy::module_inception)]
+pub mod lanes {
+    use core::num::NonZeroU32;
+
+    // `Lanes` is the generated message; the BPA's declaration is aliased.
+    use hardy_bpa::lanes::Lanes as BpaLanes;
+    use tonic::Status;
+
+    tonic::include_proto!("lanes");
+
+    impl From<BpaLanes> for Lanes {
+        fn from(value: BpaLanes) -> Self {
+            let lanes = match value {
+                BpaLanes::Serial => lanes::Kind::Serial(()),
+                BpaLanes::Limited(n) => lanes::Kind::Limited(n.get()),
+                BpaLanes::Unlimited => lanes::Kind::Unlimited(()),
+            };
+            Self { kind: Some(lanes) }
+        }
+    }
+
+    /// Returns the lanes a registration declares: an omitted declaration (or
+    /// an empty one) is serial, and an explicit zero limit is invalid.
+    pub fn declared(declared: Option<Lanes>) -> Result<BpaLanes, Status> {
+        match declared.and_then(|declared| declared.kind) {
+            None | Some(lanes::Kind::Serial(())) => Ok(BpaLanes::Serial),
+            Some(lanes::Kind::Limited(n)) => {
+                NonZeroU32::new(n).map(BpaLanes::Limited).ok_or_else(|| {
+                    Status::invalid_argument("lanes.limited 0 is invalid; declare serial instead")
+                })
+            }
+            Some(lanes::Kind::Unlimited(())) => Ok(BpaLanes::Unlimited),
+        }
+    }
+
+    /// Returns a registration's lanes on the wire: serial, the default,
+    /// is sent as an omitted field, so a serial registration reads the same
+    /// to a BPA that predates the field.
+    pub fn on_wire(lanes: BpaLanes) -> Option<Lanes> {
+        (lanes != BpaLanes::Serial).then(|| lanes.into())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use tonic::Code;
+
+        use super::*;
+
+        #[test]
+        fn lanes_round_trip_the_wire() {
+            assert_eq!(on_wire(BpaLanes::Serial), None);
+            for lanes in [
+                BpaLanes::Serial,
+                BpaLanes::Limited(NonZeroU32::new(4).unwrap()),
+                BpaLanes::Unlimited,
+            ] {
+                assert_eq!(declared(on_wire(lanes)).unwrap(), lanes);
+                assert_eq!(declared(Some(lanes.into())).unwrap(), lanes);
+            }
+        }
+
+        // A client built before the field existed sends no declaration.
+        #[test]
+        fn absent_lanes_are_serial() {
+            assert_eq!(declared(None).unwrap(), BpaLanes::Serial);
+            assert_eq!(
+                declared(Some(Lanes { kind: None })).unwrap(),
+                BpaLanes::Serial
+            );
+        }
+
+        #[test]
+        fn a_zero_lane_limit_is_invalid() {
+            let zero = Lanes {
+                kind: Some(lanes::Kind::Limited(0)),
+            };
+            assert_eq!(
+                declared(Some(zero)).unwrap_err().code(),
+                Code::InvalidArgument
+            );
+        }
+    }
+}
+
 pub mod cla {
     use super::*;
 
