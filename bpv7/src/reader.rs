@@ -10,14 +10,19 @@
 //!
 //! - [`PlainReader`] — the raw wire body of a parsed, wholly in-memory
 //!   bundle; no decryption, no staged rewrites.
-//! - [`Editor`](crate::editor::Editor) — a staged block's data, or a kept
-//!   block's wire body; no decryption.
+//! - [`Editor`](crate::editor::Editor) — the bundle as its staged
+//!   (unmaterialised) edits leave it: a staged block's data, or a kept
+//!   block's wire bytes; no decryption. Its headers keep their parsed
+//!   coverage stamps;
+//!   [`Editor::current_bundle`](crate::editor::Editor::current_bundle)
+//!   re-stamps them.
 //!
 #![cfg_attr(
     feature = "bpsec",
     doc = "For BCB-covered payloads decrypted on demand, see \
-           [`bpsec::DecryptingReader`](crate::bpsec::DecryptingReader), which composes a \
-           [`PlainReader`] with the BCB decrypt operation and memoises the outcomes."
+           [`bpsec::DecryptingReader`](crate::bpsec::DecryptingReader), which composes a plain \
+           reader — over the wire, or over an editor — with the BCB decrypt operation and memoises \
+           the outcomes."
 )]
 
 use hardy_cbor::decode::{Error as CborError, FromCbor, parse_exact};
