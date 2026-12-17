@@ -6,13 +6,20 @@ use crate::bpsec::{Context, key};
 
 #[derive(Error, Debug)]
 pub enum Error {
-    /// [`remove_encryption`](crate::bpsec::edit::remove_encryption) names a
-    /// block that no BCB targets.
+    /// A block named for decryption is not the target of a BCB.
+    #[cfg_attr(
+        feature = "bpsec",
+        doc = "Returned by [`remove_encryption`](crate::bpsec::edit::remove_encryption)."
+    )]
     #[error("Block is not the target of a BCB")]
     NotEncrypted,
 
-    /// [`remove_integrity`](crate::bpsec::edit::BPSecEditor::remove_integrity)
-    /// names a block that no BIB targets.
+    /// A block named for removal of its integrity is not the target of a BIB.
+    #[cfg_attr(
+        feature = "bpsec",
+        doc = "Returned by \
+               [`remove_integrity`](crate::bpsec::edit::BPSecEditor::remove_integrity)."
+    )]
     #[error("Block is not the target of a BIB")]
     NotSigned,
 
@@ -20,8 +27,11 @@ pub enum Error {
     #[error("Block {0} may be protected by an encrypted BIB that couldn't be decrypted")]
     MaybeHasBib(u64),
 
-    /// [`remove_blocks`](crate::bpsec::edit::BPSecEditor::remove_blocks) names
-    /// this BCB but not all of its targets.
+    /// The blocks named for removal include this BCB but not all of its targets.
+    #[cfg_attr(
+        feature = "bpsec",
+        doc = "Returned by [`remove_blocks`](crate::bpsec::edit::BPSecEditor::remove_blocks)."
+    )]
     #[error("Cannot remove BCB {0} without also removing all of its targets")]
     StrandsCiphertext(u64),
 
@@ -64,6 +74,12 @@ pub enum Error {
     /// An AES-GCM IV is not 8 to 16 bytes long.
     #[error("Invalid AES-GCM IV length {0}, must be 8-16 bytes (RFC 9173 Section 4.3.1)")]
     InvalidIvLength(usize),
+
+    /// A wrapped key parameter whose length no AES key wrap produces.
+    #[error(
+        "invalid wrapped key length {0}, must be a multiple of 8 bytes and at least 24 (RFC 3394 Section 2)"
+    )]
+    InvalidWrappedKeyLength(usize),
 
     /// The security context requires the security context parameter with this
     /// id, and it is absent.
@@ -114,8 +130,9 @@ pub enum Error {
     #[error("Decryption failed")]
     DecryptionFailed,
 
-    /// No key is held for the operation.
-    #[error("No key was provided for the operation")]
+    /// The key source holds no key for the security source that fits the
+    /// operation.
+    #[error("no key held for the security source fits the operation")]
     NoKey,
 
     /// The security result does not match the target, or the key held for the

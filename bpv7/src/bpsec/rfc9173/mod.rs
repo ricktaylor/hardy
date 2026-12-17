@@ -1,5 +1,8 @@
 use alloc::{borrow::Cow, boxed::Box, string::ToString, vec};
-use core::hash::{Hash, Hasher};
+use core::{
+    hash::{Hash, Hasher},
+    ops::Range,
+};
 
 use hardy_cbor::{
     decode::{FromCbor, parse_exact},
@@ -7,7 +10,10 @@ use hardy_cbor::{
 };
 use rand::TryRng;
 
-use crate::{bpsec::Error, primary_block};
+use crate::{
+    bpsec::{Error, parse},
+    primary_block,
+};
 pub(crate) mod bcb_aes_gcm;
 pub(crate) mod bib_hmac_sha2;
 
@@ -28,6 +34,17 @@ pub(super) fn canonical_primary(raw: &[u8]) -> Result<Cow<'_, [u8]>, Error> {
         Ok((pb, false)) => pb.emit().map(Cow::Owned).map_err(|_| Error::NotCanonical),
         Err(_) => Err(Error::NotCanonical),
     }
+}
+
+// Decodes a wrapped key parameter. A length no AES key wrap produces, other
+// than n + 1 64-bit blocks for n of at least two (RFC 3394 Section 2), is
+// `InvalidWrappedKeyLength`.
+fn decode_wrapped_key(range: Range<usize>, data: &[u8]) -> Result<Box<[u8]>, Error> {
+    let wrapped_key = parse::decode_box(range, data)?;
+    if wrapped_key.len() < 24 || !wrapped_key.len().is_multiple_of(8) {
+        return Err(Error::InvalidWrappedKeyLength(wrapped_key.len()));
+    }
+    Ok(wrapped_key)
 }
 
 fn rand_bytes<const N: usize>() -> Result<Box<[u8]>, Error> {

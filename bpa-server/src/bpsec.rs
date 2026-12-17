@@ -19,10 +19,10 @@ use tracing::{debug, error, info, warn};
 /// The BPA's role with respect to a security block (RFC 9172 Section 2.5).
 ///
 /// A role is expressed entirely through which operations keys are released
-/// for: releasing a key claims responsibility for the operation (a failure
-/// with a released key indicates corruption, RFC 9172 Section 5.1.1), while
-/// withholding one produces `NoKey` and the security block is forwarded
-/// intact for a downstream node.
+/// for: releasing a key that fits the operation claims responsibility for it
+/// (a failure with such a key indicates corruption, RFC 9172 Section 5.1.1),
+/// while withholding one, or releasing one that does not fit, produces
+/// `NoKey` and the security block is forwarded intact for a downstream node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SecurityRole {

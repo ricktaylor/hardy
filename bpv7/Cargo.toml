@@ -33,8 +33,10 @@ std = [
 critical-section = ["portable-atomic/critical-section"]
 rfc9173 = ["bpsec", "dep:hmac", "dep:sha2", "dep:aes-gcm", "dep:aes-kw", "dep:rand", "dep:subtle"]
 serde = ["dep:serde","hashbrown/serde"]
-# Internal feature: enables BPSec signing/encryption modules.
-# Automatically enabled by security context features (rfc9173, and future cose).
+# BPSec processing, both sides: the keyed check, the decrypting reader, the
+# editor's security edits, the signer and the encryptor. Enabled by every
+# security-context feature (rfc9173, and the future cose); a build without it
+# still parses and classifies security blocks by their flags.
 bpsec = []
 
 [dependencies]
@@ -45,16 +47,16 @@ base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 percent-encoding = { version = "2", default-features = false, features = ["alloc"] }
 bytes = { version = "1", default-features = false }
 crc = "3.4"
-sha2 = { version = "0.11", default-features = false, optional = true }
+sha2 = { version = "0.11", default-features = false, features = ["zeroize"], optional = true }
 rand = { version = "0.10", default-features = false, features = ["alloc","sys_rng"], optional = true }
 portable-atomic = { version = "1", default-features = false, features = ["fallback"] }
 zeroize = { version = "1", features = ["derive"] }
 winnow = { version = "1", default-features = false, features = ["alloc", "ascii"] }
 hashbrown = "0.17"
 smallvec = "1"
-hmac = { version = "0.13", default-features = false, optional = true }
+hmac = { version = "0.13", default-features = false, features = ["zeroize"], optional = true }
 aes-gcm = { version = "0.11", default-features = false, features = ["alloc", "aes", "zeroize"], optional = true }
-aes-kw = { version = "0.3", default-features = false, optional = true }
+aes-kw = { version = "0.3", default-features = false, features = ["zeroize"], optional = true }
 subtle = { version = "2", default-features = false, optional = true }
 serde = { version = "1", default-features = false, features = ["alloc","derive"], optional = true }
 

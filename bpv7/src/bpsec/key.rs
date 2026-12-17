@@ -6,11 +6,18 @@ use zeroize::Zeroizing;
 use crate::{HashSet, eid};
 
 /// Resolves cryptographic keys for BPSec operations by source EID and required operations.
-pub trait KeySource {
-    /// Get the key suitable for the specified operations from the given source.
-    /// Returns None if no key is available for this source/operations.
-    /// If a key is returned, it is expected to be valid for the operation;
-    /// verification/decryption failure with a provided key indicates corruption.
+///
+/// A key source is `Send + Sync`, so one source can serve every stage that
+/// processes a bundle, across `await` points and threads.
+pub trait KeySource: Send + Sync {
+    /// Returns the key for `operations` from the security source `source`,
+    /// or `None` when this source has none.
+    ///
+    /// A security context treats a returned key that does not fit its
+    /// operation, by its algorithm, type or length, or under key wrap by a
+    /// `key_ops` that does not list `unwrapKey`, as none
+    /// ([`Error::NoKey`](crate::bpsec::Error::NoKey)). A verification or
+    /// decryption that fails with a key that fits indicates corruption.
     fn key<'a>(&'a self, source: &eid::Eid, operations: &[Operation]) -> Option<&'a Key>;
 }
 
