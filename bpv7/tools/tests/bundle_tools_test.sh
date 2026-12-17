@@ -264,26 +264,26 @@ fi
 
 echo "15. Removing encryption from payload block..."
 ${BUNDLE} remove-encryption --keys "${KEYS}" -o "${OUT_DIR}/test_decrypted.bundle" "${OUT_DIR}/test_enc.bundle"
-# Check that payload BCB has been removed but BIB's BCB remains
-BCB_COUNT=$(bundle_jq_keys "${OUT_DIR}/test_decrypted.bundle" '[.blocks[] | select(.type == "BlockSecurity")] | length')
-BIB_COUNT=$(bundle_jq_keys "${OUT_DIR}/test_decrypted.bundle" '[.blocks[] | select(.type == "BlockIntegrity")] | length')
-assert_eq "$BCB_COUNT" "1" "BCB block count after payload decryption (BIB still encrypted)"
+# Per RFC 9172 §3.9 the encrypted BIB over the payload is decrypted with it, so no BCB remains
+BCB_COUNT=$(bundle_jq "${OUT_DIR}/test_decrypted.bundle" '[.blocks[] | select(.type == "BlockSecurity")] | length')
+BIB_COUNT=$(bundle_jq "${OUT_DIR}/test_decrypted.bundle" '[.blocks[] | select(.type == "BlockIntegrity")] | length')
+assert_eq "$BCB_COUNT" "0" "BCB block count after payload decryption (BIB decrypted with it)"
 assert_eq "$BIB_COUNT" "1" "BIB block count after BCB removal"
-echo "   PASS: Payload encryption removed (BIB still encrypted)"
+echo "   PASS: Payload encryption removed, with the BIB's"
 
 echo "16. Verifying decrypted bundle still has BIB..."
 ${BUNDLE} verify --keys "${KEYS}" "${OUT_DIR}/test_decrypted.bundle"
 echo "   PASS: BIB still intact after encryption removal"
 
 echo "17. Removing encryption from BIB block..."
-BIB_BLOCK_NUM=$(bundle_jq_keys "${OUT_DIR}/test_decrypted.bundle" '.blocks | to_entries[] | select(.value.type == "BlockIntegrity") | .key')
-${BUNDLE} remove-encryption --keys "${KEYS}" --block "$BIB_BLOCK_NUM" -o "${OUT_DIR}/test_fully_decrypted.bundle" "${OUT_DIR}/test_decrypted.bundle"
-# Check that all BCBs have been removed
+BIB_BLOCK_NUM=$(bundle_jq_keys "${OUT_DIR}/test_enc.bundle" '.blocks | to_entries[] | select(.value.type == "BlockIntegrity") | .key')
+${BUNDLE} remove-encryption --keys "${KEYS}" --block "$BIB_BLOCK_NUM" -o "${OUT_DIR}/test_fully_decrypted.bundle" "${OUT_DIR}/test_enc.bundle"
+# Per RFC 9172 §3.9 the payload, the BIB's target, is decrypted with the BIB
 BCB_COUNT=$(bundle_jq "${OUT_DIR}/test_fully_decrypted.bundle" '[.blocks[] | select(.type == "BlockSecurity")] | length')
 BIB_COUNT=$(bundle_jq "${OUT_DIR}/test_fully_decrypted.bundle" '[.blocks[] | select(.type == "BlockIntegrity")] | length')
-assert_eq "$BCB_COUNT" "0" "BCB block count after full decryption"
+assert_eq "$BCB_COUNT" "0" "BCB block count after BIB decryption (payload decrypted with it)"
 assert_eq "$BIB_COUNT" "1" "BIB block count (still present)"
-echo "   PASS: BIB encryption removed (all encryption removed)"
+echo "   PASS: BIB encryption removed, with the payload's"
 
 # ============================================================================
 echo
@@ -348,7 +348,6 @@ echo "   PASS: Pipeline test passed"
 
 echo "24. Testing pipeline: remove-encryption | remove-integrity | extract..."
 ${BUNDLE} remove-encryption --keys "${KEYS}" "${OUT_DIR}/test_pipeline.bundle" | \
-    ${BUNDLE} remove-encryption --keys "${KEYS}" -b 2 - | \
     ${BUNDLE} remove-integrity --keys "${KEYS}" - | \
     ${BUNDLE} extract -o "${OUT_DIR}/payload_pipeline.txt" -
 if grep -q "Pipeline test" "${OUT_DIR}/payload_pipeline.txt"; then
