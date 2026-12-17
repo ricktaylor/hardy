@@ -20,6 +20,7 @@ use core::{ops::ControlFlow, time::Duration};
 use hardy_async::async_trait;
 // Aliased: a bare `Error` in this file is the originator's `services::Error`.
 use hardy_bpv7::{
+    block,
     bpsec::{Error as BpsecError, bcb::OperationSet},
     builder::{Builder, PayloadTrailer, StreamBuild},
     bundle::{Flags, Id},
@@ -239,7 +240,10 @@ impl Dispatcher {
     /// validity checks apply at the same pre-drain
     /// seat. A producer that goes away before the final segment cancels
     /// the send: nothing is stored, and the caller gets
-    /// [`StreamCancelled`](Error::StreamCancelled).
+    /// [`StreamCancelled`](Error::StreamCancelled). A bundle addressed to
+    /// this node that carries a BIB or BCB is refused
+    /// ([`SecurityBlockForLocalDestination`](Error::SecurityBlockForLocalDestination)):
+    /// a destination accepts security operations at ingress alone.
     #[cfg_attr(feature = "instrument", instrument(skip(self, stream)))]
     pub async fn originate_raw(
         &self,
@@ -295,6 +299,30 @@ impl Dispatcher {
         // fact, settled before the gates with nothing spooled.
         if hv.parsed.bundle.primary.id.fragment_info.is_some() {
             return Err(Error::FragmentedBundle);
+        }
+
+        // A bundle for this node is delivered without passing ingress, where
+        // its destination would accept its security operations, so a
+        // payload under a BCB would be dropped at delivery and a BIB never
+        // checked.
+        if self
+            .node_ids
+            .is_local(&hv.parsed.bundle.primary.destination)
+            && let Some(security_block) = hv
+                .parsed
+                .bundle
+                .blocks
+                .iter()
+                .filter(|(_, block)| {
+                    matches!(
+                        block.block_type,
+                        block::Type::BlockIntegrity | block::Type::BlockSecurity
+                    )
+                })
+                .map(|(&number, _)| number)
+                .min()
+        {
+            return Err(Error::SecurityBlockForLocalDestination(security_block));
         }
 
         let mut metadata = BundleMetadata::originated();
