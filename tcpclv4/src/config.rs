@@ -27,7 +27,7 @@ use crate::{
     ContactTimeout, KeepaliveInterval, Tcpclv4,
     builder::Tcpclv4Builder,
     error::Error,
-    tls::{self, ClientAuth, Tls, TlsBuilder},
+    tls::{self, ClientAuth, NodeIdAuth, Tls, TlsBuilder},
 };
 
 /// A [`Tcpclv4`] build as plain data; `None` fields leave the builder
@@ -135,6 +135,15 @@ pub struct TlsConfig {
     /// Default: [`ClientAuth::Off`].
     pub client_auth: ClientAuth,
 
+    /// Authentication of a peer's SESS_INIT node ID against the NODE-ID in
+    /// its certificate (RFC 9174 Section 4.4.4.3), on both sides of a
+    /// session. Requires a `ca-certs` trust anchor. Under `required`, a
+    /// listener also needs `client-auth`, since a dialer without a
+    /// certificate has no NODE-ID.
+    ///
+    /// Default: [`NodeIdAuth::Off`].
+    pub node_id_auth: NodeIdAuth,
+
     /// SNI override presented when dialing (for certificates issued to
     /// domain names).
     pub server_name: Option<String>,
@@ -220,7 +229,8 @@ impl From<TlsConfig> for TlsBuilder {
     fn from(config: TlsConfig) -> Self {
         let mut builder = Tls::builder()
             .required(config.required)
-            .client_auth(config.client_auth);
+            .client_auth(config.client_auth)
+            .node_id_auth(config.node_id_auth);
         if let Some(dir) = config.ca_certs {
             builder = builder.ca_certs(dir);
         }

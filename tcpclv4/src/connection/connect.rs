@@ -8,7 +8,7 @@ use futures::{SinkExt, Stream, StreamExt};
 use hardy_async::TaskPool;
 use hardy_bpa::cla::ClaAddress;
 use hardy_bpv7::eid::NodeId;
-use rustls::pki_types::ServerName;
+use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpStream,
@@ -30,10 +30,13 @@ use crate::{
     },
     connection::{
         Connection, ConnectionTx, Origin,
-        context::{ConnectionContext, negotiate_segment_mtu, session_init_acceptable},
+        context::{
+            ConnectionContext, authenticate_node_id, end_entity_certificate, negotiate_segment_mtu,
+            session_init_acceptable,
+        },
     },
     session::{Error, Ingest, Session},
-    tls::Tls,
+    tls::{Tls, node_id::Authentication},
     transport::{next_with_deadline, terminate},
     writer::create_writer,
 };
@@ -166,6 +169,7 @@ impl Connector {
             local_addr,
             remote_addr,
             None,
+            None,
             deadline,
             MessageCodec::new_framed(stream, segment_mru),
         )
@@ -212,11 +216,13 @@ impl Connector {
 
         debug!(%local_addr, %remote_addr, "TLS session key negotiation completed");
 
+        let peer_cert = end_entity_certificate(tls_stream.get_ref().1.peer_certificates());
         let segment_mru = self.context.segment_mru.get();
         self.new_active(
             local_addr,
             remote_addr,
             None,
+            peer_cert,
             deadline,
             MessageCodec::new_framed(tls_stream, segment_mru),
         )
@@ -229,6 +235,7 @@ impl Connector {
         local_addr: SocketAddr,
         remote_addr: &SocketAddr,
         segment_mtu: Option<usize>,
+        peer_cert: Option<CertificateDer<'static>>,
         deadline: Instant,
         mut transport: T,
     ) -> Result<(), Error>
@@ -290,16 +297,24 @@ impl Connector {
             .negotiate(peer_init.keepalive_interval)
             .get();
 
-        if !session_init_acceptable(&peer_init) {
-            terminate(
-                transport,
-                SessionTermReasonCode::ContactFailure,
-                Duration::from_secs(u64::from(keepalive_interval) * 2),
-                &self.context.task_cancel_token,
-            )
-            .await;
-            return Err(Error::InvalidProtocol);
-        }
+        let authentication = match authenticate_node_id(
+            self.context.tls.as_deref(),
+            peer_cert.as_ref(),
+            &peer_init,
+            *remote_addr,
+        ) {
+            Ok(authentication) if session_init_acceptable(&peer_init) => authentication,
+            _ => {
+                terminate(
+                    transport,
+                    SessionTermReasonCode::ContactFailure,
+                    Duration::from_secs(u64::from(keepalive_interval) * 2),
+                    &self.context.task_cancel_token,
+                )
+                .await;
+                return Err(Error::InvalidProtocol);
+            }
+        };
 
         let (tx, rx) = mpsc::channel(1);
         let peer_node = peer_init.node_id.clone();
@@ -343,6 +358,7 @@ impl Connector {
             },
             *remote_addr,
             peer_init.node_id,
+            authentication,
         )
         .await
     }
@@ -361,6 +377,7 @@ impl Connector {
         connection: Connection,
         remote_addr: SocketAddr,
         node_id: Option<NodeId>,
+        authentication: Option<Authentication>,
     ) -> Result<(), Error>
     where
         R: Stream<Item = Result<Message, codec::Error>> + Unpin + Send + 'static,
@@ -372,7 +389,14 @@ impl Connector {
 
         hardy_async::spawn!(self.tasks, "active_session_task", async move {
             registry
-                .register_session(sink, connection, remote_addr, Origin::Dialled, node_id)
+                .register_session(
+                    sink,
+                    connection,
+                    remote_addr,
+                    Origin::Dialled,
+                    node_id,
+                    authentication,
+                )
                 .await;
 
             metrics::counter!("tcpclv4.session.established").increment(1);
@@ -396,9 +420,14 @@ impl Connector {
 #[cfg(test)]
 mod tests {
     use tokio::{net::TcpListener, spawn, time::sleep};
+    use x509_cert::der::Tag;
 
     use super::*;
-    use crate::{codec::SessionTermMessage, connection::context::tests::test_context};
+    use crate::{
+        codec::SessionTermMessage,
+        connection::context::tests::{contact_failure, session_term_reply, test_context},
+        tls::{NodeIdAuth, tests::Pki},
+    };
 
     // UT-TCP-02, RFC 9174 Section 4.3.
     #[tokio::test]
@@ -511,6 +540,130 @@ mod tests {
                 "segment_mru {segment_mru}, transfer_mru {transfer_mru}"
             );
             assert!(matches!(r, Err(Error::InvalidProtocol)), "{r:?}");
+        }
+    }
+
+    // A dialer at `policy` reaches a TLS listener whose certificate holds
+    // `claims` and whose SESS_INIT names `node_id`. Once the dial returns,
+    // the authentication the session's pool recorded is read, and the
+    // listener sends SESS_TERM. Returns the dial's result, that
+    // authentication, and the message that answers the SESS_TERM: the
+    // session's reply if it was established, the dialer's own SESS_TERM if
+    // it was refused.
+    async fn dialled_session_answer(
+        policy: NodeIdAuth,
+        claims: &[(Tag, &str)],
+        node_id: &str,
+    ) -> (Result<(), Error>, Option<Authentication>, Message) {
+        let pki = Pki::new("p");
+        let (cert, key) = pki.identity_claiming("listener", "localhost", claims);
+        let acceptor = Tls::builder()
+            .ca_certs(pki.ca_certs("p"))
+            .identity(cert, key)
+            .build()
+            .unwrap()
+            .acceptor()
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let node_id = node_id.parse().unwrap();
+        let (proceed_tx, proceed_rx) = oneshot::channel();
+
+        let server = spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0u8; 6];
+            stream.read_exact(&mut header).await.unwrap();
+            assert_eq!(header, *b"dtn!\x04\x01");
+            stream.write_all(b"dtn!\x04\x01").await.unwrap();
+            let stream = acceptor.accept(stream).await.unwrap();
+            let mut peer = MessageCodec::new_framed(stream, 16384);
+            let Some(Ok(Message::SessionInit(_))) = peer.next().await else {
+                panic!("expected the entity's SESS_INIT");
+            };
+            peer.send(Message::SessionInit(SessionInitMessage {
+                segment_mru: 16384,
+                transfer_mru: 16384,
+                node_id: Some(node_id),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+            proceed_rx.await.unwrap();
+            // A refusing dialer has closed the connection, so the send may
+            // fail; its SESS_TERM is read all the same.
+            _ = peer
+                .send(Message::SessionTerm(SessionTermMessage::default()))
+                .await;
+            // The timeout only bounds a regression; correct code answers at
+            // once.
+            timeout(Duration::from_secs(10), peer.next())
+                .await
+                .expect("no answer to SESS_TERM within the bound")
+                .unwrap()
+                .unwrap()
+        });
+
+        let tls = Tls::builder()
+            .ca_certs(pki.ca_certs("p"))
+            .node_id_auth(policy)
+            .build()
+            .unwrap();
+        // Held to the end: the dialled session's task runs on the pool.
+        let tasks = Arc::new(TaskPool::new());
+        let context = test_context(Some(Arc::new(tls)));
+        let registry = context.registry.clone();
+        let connector = Connector {
+            tasks: tasks.clone(),
+            context,
+        };
+        let r = connector.connect(&addr).await;
+        let authentication = registry
+            .pools
+            .lock()
+            .unwrap()
+            .get(&addr)
+            .and_then(|pool| pool.inner.lock().unwrap().authentication);
+        proceed_tx.send(()).unwrap();
+        let answer = server.await.unwrap();
+        drop(tasks);
+        (r, authentication, answer)
+    }
+
+    // RFC 9174 Section 4.4.4.3, on the dialling side.
+    #[tokio::test]
+    async fn active_node_id_authentication_follows_policy() {
+        // The recorded authentication of an established session, `None` for
+        // a refused one.
+        let (success, absent) = (Some(Authentication::Success), Some(Authentication::Absent));
+        for (policy, claims, established) in [
+            (
+                NodeIdAuth::Required,
+                &[(Tag::Ia5String, "ipn:2.0")][..],
+                Some(success),
+            ),
+            (NodeIdAuth::Required, &[(Tag::Ia5String, "ipn:3.0")], None),
+            (NodeIdAuth::Required, &[], None),
+            (NodeIdAuth::Required, &[(Tag::Utf8String, "ipn:2.0")], None),
+            (NodeIdAuth::Optional, &[], Some(absent)),
+            (NodeIdAuth::Optional, &[(Tag::Ia5String, "ipn:3.0")], None),
+            (NodeIdAuth::Off, &[(Tag::Ia5String, "ipn:3.0")], Some(None)),
+        ] {
+            let (r, authentication, answer) =
+                dialled_session_answer(policy, claims, "ipn:2.0").await;
+            match established {
+                Some(expected) => {
+                    assert!(r.is_ok(), "{policy:?}, {claims:?}: {r:?}");
+                    assert_eq!(authentication, expected, "{policy:?}, {claims:?}");
+                    assert_eq!(answer, session_term_reply(), "{policy:?}, {claims:?}");
+                }
+                None => {
+                    assert!(
+                        matches!(r, Err(Error::InvalidProtocol)),
+                        "{policy:?}, {claims:?}: {r:?}"
+                    );
+                    assert_eq!(answer, contact_failure(), "{policy:?}, {claims:?}");
+                }
+            }
         }
     }
 }
