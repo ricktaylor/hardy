@@ -203,6 +203,7 @@ log_step "Running Hardy baseline test..."
 
 BP_BIN="$WORKSPACE_DIR/target/release/bp"
 HARDY_IMAGE="hardy-bpa-server-interop"
+HARDY_SIDECAR_IMAGE="hardy-tcpclv4-server-interop"
 
 # Build if needed: the bp ping client and hardy-bpa-server (host binaries) and
 # the Hardy echo-server image. The peer scripts are invoked with --skip-build
@@ -211,6 +212,7 @@ HARDY_IMAGE="hardy-bpa-server-interop"
 # the same pinned trixie base as the peers, so its RTT carries the same
 # container/bridge overhead — a fair baseline, not an inline best case.
 if [ -z "$SKIP_BUILD_FLAG" ]; then
+    NOCACHE=(); [ -n "$REFRESH_FLAG" ] && NOCACHE=(--no-cache)
     log_info "Building bp (ping client) and hardy-bpa-server..."
     if ! (cd "$WORKSPACE_DIR" && cargo build --release -p hardy-tools -p hardy-bpa-server); then
         log_warn "bp build failed, skipping Hardy baseline"
@@ -220,18 +222,21 @@ if [ -z "$SKIP_BUILD_FLAG" ]; then
 
     if [ -n "$BP_BIN" ]; then
         log_info "Building Hardy echo image ($HARDY_IMAGE)..."
-        NOCACHE=""; [ -n "$REFRESH_FLAG" ] && NOCACHE="--no-cache"
         # The production Dockerfile floats on base-image tags; pin them by
         # digest for the test build (see tests/lib/docker_pins.sh).
-        PINNED_DF=$(mktemp)
-        pin_dockerfile "$WORKSPACE_DIR/bpa-server/Dockerfile" > "$PINNED_DF"
-        if ! docker build $NOCACHE -t "$HARDY_IMAGE" \
-            -f "$PINNED_DF" "$WORKSPACE_DIR"; then
+        if ! build_pinned_image "$HARDY_IMAGE" "$WORKSPACE_DIR/bpa-server/Dockerfile" \
+            "$WORKSPACE_DIR" "${NOCACHE[@]}"; then
             log_warn "Hardy echo image build failed, skipping baseline"
             RESULTS+=("Hardy|-|-|-|-|Build failed|-|")
             BP_BIN=""
         fi
-        rm -f "$PINNED_DF"
+    fi
+
+    # The mutual static peer test runs this image beside $HARDY_IMAGE.
+    log_info "Building Hardy TCPCLv4 server image ($HARDY_SIDECAR_IMAGE)..."
+    if ! build_pinned_image "$HARDY_SIDECAR_IMAGE" "$WORKSPACE_DIR/tcpclv4-server/Dockerfile" \
+        "$WORKSPACE_DIR" "${NOCACHE[@]}"; then
+        log_warn "Hardy TCPCLv4 server image build failed; the mutual static peer test will fail"
     fi
 
     # Build the MTCP/STCP CLA client for ION interop
@@ -362,6 +367,17 @@ run_peer() {
     record_peer_results "$name" "$exit_status" "$output"
     log_info "$name complete"
 }
+
+# Two Hardy nodes that dial each other (IOP-13): gated like a peer, but its
+# pings cross two Hardy nodes, so it has no row in the benchmark table.
+log_step "Running Hardy mutual static peer test..."
+MUTUAL_STATUS=0
+MUTUAL_OUTPUT=$("$SCRIPT_DIR/hardy/test_hardy_mutual_peers.sh" $SKIP_BUILD_FLAG 2>&1) || MUTUAL_STATUS=$?
+if [ -n "$LOG_DIR" ]; then
+    printf '%s\n' "$MUTUAL_OUTPUT" > "$LOG_DIR/Hardy-mutual-peers.log"
+fi
+record_peer_results "Hardy mutual peers" "$MUTUAL_STATUS" "$MUTUAL_OUTPUT"
+log_info "Hardy mutual static peer test complete"
 
 run_peer "dtn7-rs" dtn7-interop dtn7-rs/test_dtn7rs_ping.sh
 run_peer "HDTN" hdtn-interop HDTN/test_hdtn_ping.sh

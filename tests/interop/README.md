@@ -41,7 +41,7 @@ A peer that cannot run a test reports it as skipped; its script states the reaso
 ./tests/interop/run_all.sh --log-dir logs    # keep each peer script's full output
 ```
 
-Results are saved to `interop_results.md`: an RTT table for the Hardy-pings-peer direction, and a pass/fail table for every test of every peer.
+Results are saved to `interop_results.md`: an RTT table for the Hardy-pings-peer direction, and a pass/fail table for every test of every peer. The pass/fail table also holds the three tests of [`hardy/test_hardy_mutual_peers.sh`](hardy/README.md#mutual-static-peers), two Hardy nodes that dial each other, as `Hardy mutual peers`.
 
 `run_all.sh` exits 1 if any result is unexpected: a failure not listed in `KNOWN_FAILURES` in [`lib/gate.sh`](lib/gate.sh), a listed failure that now passes, or a peer script that fails before printing its summary. Each entry in `KNOWN_FAILURES` carries its reason; remove it when the failure is fixed. Peers without an image (with `--skip-build` or `--no-peer-build`) or without source (ESA-BP) are reported but do not fail the run.
 
