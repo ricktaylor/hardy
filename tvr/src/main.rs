@@ -1,11 +1,14 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, process::ExitCode, sync::Arc};
 
 use clap::Parser;
 use hardy_async::TaskPool;
 use hardy_bpa::bpa::BpaRegistration;
 use tracing::{error, info};
 
-use self::contact_plan::{load_at_startup, reload_on_change};
+use self::{
+    config::{Config, config_file},
+    contact_plan::{load_at_startup, reload_on_change},
+};
 
 mod config;
 mod contact_plan;
@@ -28,12 +31,13 @@ struct Args {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> anyhow::Result<ExitCode> {
     let args = Args::parse();
-    let config = config::Config::load(args.config)?;
+    let config_file = config_file(args.config);
+    let config = Config::load(Some(config_file.clone()))?;
 
     #[cfg(feature = "otel")]
-    let _guard = hardy_otel::init(PKG_NAME, PKG_VERSION, config.log_level);
+    let _guard = hardy_otel::init(PKG_NAME, PKG_VERSION, config.log_level, config.log_format);
 
     #[cfg(not(feature = "otel"))]
     {
@@ -49,11 +53,18 @@ async fn main() -> anyhow::Result<()> {
     }
 
     info!("{} version {} starting...", PKG_NAME, PKG_VERSION);
+    info!(config_file = %config_file.display(), "loaded configuration");
 
-    inner_main(config).await.inspect_err(|e| error!("{e}"))
+    // The error goes through tracing so that a `json` log stays one record
+    // per line; an error returned from `main` prints as plain text.
+    if let Err(e) = inner_main(config).await {
+        error!("{e:#}");
+        return Ok(ExitCode::FAILURE);
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
-async fn inner_main(config: config::Config) -> anyhow::Result<()> {
+async fn inner_main(config: Config) -> anyhow::Result<()> {
     metrics::describe_gauge!(
         "tvr_contacts",
         metrics::Unit::Count,

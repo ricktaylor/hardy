@@ -145,6 +145,7 @@ nested beneath them in a `cla` table.
 | `cla-name` | String | `hardy-tcpclv4-server` | Name to register with the BPA. |
 | `peers` | List of `host:port` strings | *(none)* | Peers to keep connected. Each is resolved via DNS and dialled at startup, and dialled again whenever no session to it remains (the peer restarted, or the link went away), at most once every 5 seconds. Two nodes may list each other: each forwards over the sessions it dialled. |
 | `log-level` | `trace`, `debug`, `info`, `warn`, `error` | `info` | Logging verbosity. |
+| `log-format` | `pretty`, `json` | `pretty` | Console log layout. `pretty` writes coloured text to stdout; `json` writes one JSON object per event to stderr, for log collection. Requires a build with the `otel` feature; without it the key is refused. |
 | `cla` | Table | *(all defaults)* | The TCPCLv4 options above. |
 
 The configuration file is given by `--config <file>`, or the

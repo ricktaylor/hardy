@@ -1,10 +1,15 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, process::ExitCode};
 
 use clap::Parser;
 use hardy_async::TaskPool;
-use tracing::info;
+#[cfg(feature = "otel")]
+use hardy_otel::LogFormat;
+use tracing::{error, info};
 
-use self::server::BpaServer;
+use self::{
+    config::{Config, config_file},
+    server::BpaServer,
+};
 
 mod bpsec;
 mod config;
@@ -34,8 +39,8 @@ struct Args {
 }
 
 #[cfg(feature = "otel")]
-fn configure_tracing(log_level: tracing::Level) -> hardy_otel::OtelGuard {
-    hardy_otel::init(PKG_NAME, PKG_VERSION, log_level)
+fn configure_tracing(log_level: tracing::Level, log_format: LogFormat) -> hardy_otel::OtelGuard {
+    hardy_otel::init(PKG_NAME, PKG_VERSION, log_level, log_format)
 }
 
 #[cfg(not(feature = "otel"))]
@@ -52,13 +57,18 @@ fn configure_tracing(log_level: tracing::Level) {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> anyhow::Result<ExitCode> {
     let args = Args::parse();
 
-    let config = config::Config::load(args.config_file)?;
-    let _guard = configure_tracing(config.log_level);
+    let config_file = config_file(args.config_file);
+    let config = Config::load(Some(config_file.clone()))?;
+    #[cfg(feature = "otel")]
+    let _guard = configure_tracing(config.log_level, config.log_format);
+    #[cfg(not(feature = "otel"))]
+    configure_tracing(config.log_level);
 
     info!("{} version {} starting...", PKG_NAME, PKG_VERSION);
+    info!(config_file = %config_file.display(), "loaded configuration");
 
     // Process policy lives here: the top-level task pool and the wiring of
     // SIGINT/SIGTERM to its cancellation token.
@@ -68,6 +78,16 @@ async fn main() -> anyhow::Result<()> {
     // An upgrade can remove records for recovery to rebuild from the bundle
     // data, so it always runs recovery.
     let recover_storage = args.recover_storage || args.upgrade_storage;
-    let server = BpaServer::new(config, tasks, args.upgrade_storage, recover_storage).await?;
-    server.run().await
+    let outcome = async {
+        let server = BpaServer::new(config, tasks, args.upgrade_storage, recover_storage).await?;
+        server.run().await
+    }
+    .await;
+    // The error goes through tracing so that a `json` log stays one record
+    // per line; an error returned from `main` prints as plain text.
+    if let Err(e) = outcome {
+        error!("{e:#}");
+        return Ok(ExitCode::FAILURE);
+    }
+    Ok(ExitCode::SUCCESS)
 }

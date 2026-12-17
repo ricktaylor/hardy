@@ -39,7 +39,16 @@ All providers use OTLP export over gRPC (via tonic) to a collector at `localhost
 
 Rather than requiring applications to configure each provider separately, `init()` sets up all three signal types with sensible defaults. It returns an `OtelGuard` that the caller must keep alive; dropping the guard triggers provider shutdown with proper flushing.
 
-This trades flexibility for simplicity - most Hardy applications need identical telemetry configuration. The `level` parameter sets the default log level, which can be overridden at runtime via the `RUST_LOG` environment variable (e.g. `RUST_LOG=debug` or `RUST_LOG=hardy_bpa=trace`).
+This trades flexibility for simplicity - most Hardy applications need identical telemetry configuration. The `level` parameter sets the default log level, which can be overridden at runtime via the `RUST_LOG` environment variable (e.g. `RUST_LOG=debug` or `RUST_LOG=hardy_bpa=trace`). The `format` parameter selects the console layout described in [Console Format](#console-format).
+
+### Console Format
+
+`LogFormat` selects the layout of the console layer; the level filters and the OTLP layers are the same for both.
+
+- `Pretty` is `tracing-subscriber`'s default text layer on stdout, with ANSI colours, for a developer at a terminal.
+- `Json` writes one JSON object per event to stderr, without ANSI colours. The event's fields, its `message` among them, are top-level keys beside `timestamp`, `level` and `target`, so a log collector indexes them without parsing text, and a multi-line message stays one record. The current span is written as a `span` object; the list of enclosing spans is not.
+
+Each binary exposes the choice as its `log-format` configuration key. OpenTelemetry trace and span IDs are not written into the JSON records.
 
 ### tracing as the Instrumentation Framework
 

@@ -25,6 +25,8 @@ This document details the unit testing strategy for the `hardy-otel` module. Thi
 
 * **Macro integration:** Verifying the full path from `metrics::*!()` macros through `with_local_recorder` to the OpenTelemetry bridge.
 
+* **Console log format:** Verifying the console layer `LogFormat` selects, and the configuration names of `LogFormat`.
+
 ## 2. Requirements Mapping
 
 The following requirements from **[requirements.md](../../docs/requirements.md)** are verified by this plan:
@@ -108,10 +110,22 @@ All tests are located in `otel/src/metrics_otel.rs`.
 | **Use without describe** | `macro_use_without_describe` | `counter!()`, `gauge!()`, `histogram!()` | No prior `describe_*!()`; instruments register and function correctly |
 | **Distinct label values** | `macro_multiple_label_values_are_distinct` | `metrics::gauge!(name, "r" => "a"/"b")` | Separate instruments: a=1.0, b=10.0 |
 
+### 3.7 Console Log Format
+
+*Objective: Verify that the console layer writes each event in the layout `LogFormat` selects. The layer tests are in `otel/src/log_format.rs`; the `LogFormat` tests are in `otel/tests/log_format_test.rs`.*
+
+| Test Scenario | Test Function | Event | Verification |
+| ----- | ----- | ----- | ----- |
+| **JSON fields at top level** | `json_record_has_top_level_fields` | `info!(bundle_id, peer, "forwarded")` inside span `dispatch` | One line; a string `timestamp`, and otherwise exactly `level` `INFO`, `target`, `message`, `bundle_id`, `peer` `7` at top level and `span` `{name: dispatch, cla: tcp}`, with no `spans` |
+| **Multi-line message** | `multi_line_message_is_one_record` | Message and field holding `\n` and `"` | One line; exactly `level`, `target`, and `message` and `error` round-tripped |
+| **Pretty is text** | `pretty_record_is_text` | `info!(bundle_id, "forwarded")` | One line that, after the timestamp, is exactly the coloured level, target, message and field |
+| **Configuration names** | `log_format_reads_lowercase_names` | — | `"pretty"` → `Pretty`, `"json"` → `Json`, `Json` → `"json"` |
+| **Default** | `log_format_defaults_to_pretty` | — | `LogFormat::default()` is `Pretty` |
+
 ## 4. Execution & Pass Criteria
 
 * **Command:** `cargo test -p hardy-otel`
 
-* **Pass Criteria:** All 28 tests listed above must return `ok`.
+* **Pass Criteria:** All 33 tests listed above must return `ok`.
 
 * **Coverage Target:** 100% line coverage for `src/metrics_otel.rs` (all `GaugeFn`, `CounterFn`, `HistogramFn` trait methods and `Recorder` registration methods exercised).

@@ -6,7 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- The `log-format` config key (`HARDY_TCPCLV4_LOG_FORMAT`) selects the console log layout: `pretty` (default), the existing coloured text on stdout, or `json`, one JSON object per event on stderr with `timestamp`, `level`, `target`, `message` and the event's fields as top-level keys. The key exists in builds with the `otel` feature; a build without it refuses the key as unknown.
+
 ### Changed
+- The configuration file in use is logged at info, as `loaded configuration` with a `config_file` field, once logging is set up, instead of being printed to stderr before it; with `log-format: json` it is a JSON record like every other line.
+- An error that stops the server after logging is set up is logged at error and the process exits with status 1, instead of the error being returned from `main` and printed to stderr as `Error: …`; with `log-format: json` it is a JSON record like every other line.
 - Static `peers` are kept connected: the server dials each again whenever no session to it remains, at most once every 5 seconds, until it is cancelled (a name lookup or dial in progress included) or unregisters from the BPA. It used to dial a peer only until the first session was up.
 - A static peer that stays unreachable is logged at warn when the outage starts and at info when it ends, with the number of failed attempts; the redials in between log at debug. Every redial used to log an info and a warn line.
 - The configured transfer MRU is declared to the BPA at registration, so the effective size cap reported back (and advertised to peers in `SESS_INIT`) folds the BPA's own limit with the MRU.

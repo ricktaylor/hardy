@@ -9,7 +9,7 @@
 
 ## 1. LLR Coverage Summary (Requirements Verification Matrix)
 
-The `hardy-otel` crate has no formal LLRs — it is internal infrastructure. The table below maps functional requirements to their verification status. All functional requirements verified (11 pass). OTEL export (traces, metrics, logs) is verified by the integration test (`tests/test_otel_export.sh`).
+The `hardy-otel` crate has no formal LLRs — it is internal infrastructure. The table below maps functional requirements to their verification status. All functional requirements verified (17 pass). OTEL export (traces, metrics, logs) is verified by the integration test (`tests/test_otel_export.sh`).
 
 | LLR | Feature | Result | Test | Part 4 Ref |
 | :--- | :--- | :--- | :--- | :--- |
@@ -26,6 +26,10 @@ The `hardy-otel` crate has no formal LLRs — it is internal infrastructure. The
 | **—** | Instrument caching | Pass | `metrics_otel.rs::recorder_register_gauge_and_use` (two registrations share state), `metrics_otel.rs::recorder_caches_counters_and_histograms` | 19.1 |
 | **—** | Description propagation | Pass | `metrics_otel.rs::recorder_describe_then_register`, `metrics_otel.rs::macro_describe_then_use`, `metrics_otel.rs::describe_after_register_does_not_retroactively_apply` | 19.1 |
 | **—** | Label value isolation | Pass | `metrics_otel.rs::macro_multiple_label_values_are_distinct` (same name, different labels → separate instruments) | 19.1 |
+| **—** | JSON console record | Pass | `log_format.rs::json_record_has_top_level_fields` | 19.1 |
+| **—** | JSON multi-line message | Pass | `log_format.rs::multi_line_message_is_one_record` | 19.1 |
+| **—** | Pretty console record | Pass | `log_format.rs::pretty_record_is_text` | 19.1 |
+| **—** | `LogFormat` configuration names | Pass | `log_format_test.rs::log_format_reads_lowercase_names`, `log_format_test.rs::log_format_defaults_to_pretty` | 19.1 |
 
 ## 2. Test Inventory
 
@@ -59,8 +63,13 @@ The `hardy-otel` crate has no formal LLRs — it is internal infrastructure. The
 | `macro_use_without_describe` | `metrics_otel.rs` | 1 | All 3 types used without prior `describe_*!()` |
 | `otel_unit_mapping` | `metrics_otel.rs` | 17 | All `metrics::Unit` variants → UCUM codes |
 | `macro_multiple_label_values_are_distinct` | `metrics_otel.rs` | 2 | Distinct label values → separate instruments |
+| `json_record_has_top_level_fields` | `log_format.rs` | 3 | JSON layer: one line; the whole record but the timestamp, with top-level keys, the current span and no span list |
+| `multi_line_message_is_one_record` | `log_format.rs` | 2 | JSON layer: newline and quote in message and field stay one record, the whole record but the timestamp |
+| `pretty_record_is_text` | `log_format.rs` | 2 | Pretty layer: one line, exact after the timestamp |
+| `log_format_reads_lowercase_names` | `tests/log_format_test.rs` | 3 | `LogFormat` serde names |
+| `log_format_defaults_to_pretty` | `tests/log_format_test.rs` | 1 | `LogFormat` default |
 
-**Total: 28 unit tests, ~80 assertions.**
+**Total: 33 unit tests, ~91 assertions.**
 
 ### Integration Tests (`tests/test_otel_export.sh`)
 
@@ -77,8 +86,9 @@ Uses a minimal OpenTelemetry Collector (contrib image) with file exporters. Test
 | Section | Scenario | Planned | Implemented | Status |
 | :--- | :--- | :--- | :--- | :--- |
 | UTP-OTEL-01 | Metrics bridge unit tests | 28 | 28 | Complete |
+| UTP-OTEL-01 §3.7 | Console log format | 5 | 5 | Complete |
 | OTEL-01..03 | OTLP export integration (traces, metrics, logs) | 3 | 3 | Complete (`test_otel_export.sh`) |
-| | **Total** | **31** | **31** | **100%** |
+| | **Total** | **36** | **36** | **100%** |
 
 ## 4. Line Coverage
 

@@ -19,6 +19,7 @@ variables (`HARDY_TVR_` prefix, `__` for nesting).
 | `watch` | `native`, `poll`, `none` | `native` | Monitor the contact plan file for changes and reload it: `native` uses OS file events, `poll` checks periodically (works in Docker), `none` disables reloading. |
 | `grpc-listen` | Address | `[::1]:50052` | TVR gRPC service listen address. |
 | `log-level` | `trace`, `debug`, `info`, `warn`, `error` | `info` | Logging verbosity. |
+| `log-format` | `pretty`, `json` | `pretty` | Console log layout. `pretty` writes coloured text to stdout; `json` writes one JSON object per event to stderr, for log collection. Requires a build with the `otel` feature; without it the key is ignored. |
 
 ## Contact Plan File Format
 

@@ -45,6 +45,7 @@ and dots. For example:
 | Config key | Environment variable |
 |------------|---------------------|
 | `log-level` | `HARDY_BPA_SERVER_LOG_LEVEL` |
+| `log-format` | `HARDY_BPA_SERVER_LOG_FORMAT` |
 | `admin-endpoints` | `HARDY_BPA_SERVER_ADMIN_ENDPOINTS` (the former `HARDY_BPA_SERVER_NODE_IDS` still works via the `node-ids` alias) |
 
 ## Top-Level Options
@@ -53,6 +54,7 @@ and dots. For example:
 |-----|-------------|---------|-------------|
 | `admin-endpoints` | String or list of EID strings | Random IPN EID | The node's administrative endpoints, at most one per scheme (`ipn:[A.]B.0` or `dtn://node/`); all other node IDs derive from these. `node-ids` is accepted as an alias. |
 | `log-level` | `trace`, `debug`, `info`, `warn`, `error` | `info` | Logging verbosity. Also settable via `--log-level` CLI argument. |
+| `log-format` | `pretty`, `json` | `pretty` | Console log layout. `pretty` writes coloured text to stdout; `json` writes one JSON object per event to stderr, for log collection. Requires the `otel` feature (in the default build); without it the key is refused. |
 | `status-reports` | `true`, `false` | `false` | Whether to generate and dispatch bundle status reports. See warning below. |
 | `processing-pool-size` | Positive integer | 4 &times; CPU cores | Maximum concurrent bundle processing tasks. |
 | `poll-channel-depth` | Positive integer | `16` | Depth of the internal channel used for polling for new bundles. |
@@ -292,6 +294,7 @@ A production-ready configuration. Its PostgreSQL metadata and S3 bundle backends
 
 ```yaml
 log-level: info
+log-format: json
 node-ids:
   - "ipn:42.0"
   - "dtn://ground-station-1/"

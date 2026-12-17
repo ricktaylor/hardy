@@ -23,10 +23,12 @@ opentelemetry-otlp = { version = "0.33", features = ["grpc-tonic", "trace", "met
 opentelemetry-appender-tracing = "0.33"
 opentelemetry-semantic-conventions = { version = "0.33", features = ["semconv_experimental"] }
 tracing-opentelemetry = "0.34"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 metrics = "0.25"
 dashmap = "6"
+serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
 opentelemetry_sdk = { version = "0.33", features = ["trace", "metrics", "logs", "testing"] }
+serde_json = "1"

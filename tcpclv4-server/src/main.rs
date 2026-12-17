@@ -1,10 +1,15 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, process::ExitCode};
 
 use clap::Parser;
 use hardy_async::{TaskPool, signal::listen_for_cancel};
+#[cfg(feature = "otel")]
+use hardy_otel::LogFormat;
 use tracing::{error, info};
 
-use crate::server::Tcpclv4Server;
+use crate::{
+    config::{Config, config_file},
+    server::Tcpclv4Server,
+};
 
 mod config;
 mod server;
@@ -13,8 +18,8 @@ const PKG_NAME: &str = env!("CARGO_PKG_NAME");
 const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(feature = "otel")]
-fn configure_tracing(log_level: tracing::Level) -> hardy_otel::OtelGuard {
-    hardy_otel::init(PKG_NAME, PKG_VERSION, log_level)
+fn configure_tracing(log_level: tracing::Level, log_format: LogFormat) -> hardy_otel::OtelGuard {
+    hardy_otel::init(PKG_NAME, PKG_VERSION, log_level, log_format)
 }
 
 #[cfg(not(feature = "otel"))]
@@ -39,22 +44,30 @@ struct Args {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> anyhow::Result<ExitCode> {
     let args = Args::parse();
-    let config = config::Config::load(args.config)?;
+    let config_file = config_file(args.config);
+    let config = Config::load(Some(config_file.clone()))?;
 
     #[cfg(feature = "otel")]
-    let _guard = configure_tracing(config.log_level);
+    let _guard = configure_tracing(config.log_level, config.log_format);
     #[cfg(not(feature = "otel"))]
     configure_tracing(config.log_level);
 
     info!("{} version {} starting...", PKG_NAME, PKG_VERSION);
+    info!(config_file = %config_file.display(), "loaded configuration");
 
     // Process policy lives here: the top-level task pool and the wiring of
     // SIGINT/SIGTERM to its cancellation token.
     let tasks = TaskPool::new();
     listen_for_cancel(&tasks);
 
-    let server = Tcpclv4Server::new(config, tasks).inspect_err(|e| error!("{e}"))?;
-    server.run().await.inspect_err(|e| error!("{e}"))
+    let outcome = async { Tcpclv4Server::new(config, tasks)?.run().await }.await;
+    // The error goes through tracing so that a `json` log stays one record
+    // per line; an error returned from `main` prints as plain text.
+    if let Err(e) = outcome {
+        error!("{e:#}");
+        return Ok(ExitCode::FAILURE);
+    }
+    Ok(ExitCode::SUCCESS)
 }

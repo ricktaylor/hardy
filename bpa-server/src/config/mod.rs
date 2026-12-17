@@ -1,10 +1,16 @@
 use core::num::{NonZeroU64, NonZeroUsize};
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::HashMap,
+    env::{var, vars_os},
+    path::PathBuf,
+};
 
 use hardy_async::watcher::WatchMode;
 use hardy_bpa::node_ids::NodeIds;
 use hardy_bpv7::eid::Service;
 use hardy_eid_patterns::EidPattern;
+#[cfg(feature = "otel")]
+use hardy_otel::LogFormat;
 use serde::{Deserialize, Serialize};
 use tracing::Level;
 
@@ -35,6 +41,16 @@ pub(crate) fn default_config_dir() -> std::path::PathBuf {
 
 fn default_config_path() -> std::path::PathBuf {
     default_config_dir().join("bpa")
+}
+
+const CONFIG_FILE_VAR: &str = "HARDY_BPA_SERVER_CONFIG_FILE";
+
+/// Returns `config_file`, else the path in `HARDY_BPA_SERVER_CONFIG_FILE`, else
+/// the platform default (`/etc/hardy/bpa` on Unix).
+pub fn config_file(config_file: Option<PathBuf>) -> PathBuf {
+    config_file
+        .or_else(|| var(CONFIG_FILE_VAR).ok().map(PathBuf::from))
+        .unwrap_or_else(default_config_path)
 }
 
 fn default_log_level() -> Level {
@@ -136,6 +152,14 @@ pub struct Config {
     #[serde(default = "default_log_level", with = "log_level_serde")]
     pub log_level: Level,
 
+    /// Defaults to [`LogFormat::Pretty`].
+    ///
+    /// Present only in builds with the `otel` feature; without it the key is
+    /// refused.
+    #[cfg(feature = "otel")]
+    #[serde(default)]
+    pub log_format: LogFormat,
+
     // Whether to generate and dispatch bundle status reports; absent
     // defers to the BPA default.
     #[serde(default)]
@@ -210,24 +234,17 @@ pub struct Config {
 }
 
 impl Config {
-    // Load the BPA server configuration.
-    //
-    // Resolution order: explicit `config_file` path, then `HARDY_BPA_SERVER_CONFIG_FILE`
-    // env var, then the platform default (`/etc/hardy/bpa` on Unix).
+    // Load the BPA server configuration from the file `config_file` resolves.
     // Environment variables prefixed with `HARDY_BPA_SERVER_` override file values.
     pub fn load(config_file: Option<PathBuf>) -> Result<Config, Error> {
-        const CONFIG_FILE_VAR: &str = "HARDY_BPA_SERVER_CONFIG_FILE";
-
-        let config_file = config_file
-            .or_else(|| std::env::var(CONFIG_FILE_VAR).ok().map(PathBuf::from))
-            .unwrap_or_else(default_config_path);
+        let config_file = self::config_file(config_file);
 
         let source_file = ::config::File::with_name(&config_file.to_string_lossy());
         // `CONFIG_FILE_VAR` is consumed above to locate the file; exclude
         // it from the override source so the strict schema does not refuse
         // it as an unknown `config-file` key. Iterating the OS environment
         // skips non-Unicode variables instead of panicking on them.
-        let overrides: ::config::Map<String, String> = std::env::vars_os()
+        let overrides: ::config::Map<String, String> = vars_os()
             .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
             .filter(|(key, _)| key != CONFIG_FILE_VAR)
             .collect();
@@ -244,13 +261,17 @@ impl Config {
             .build()?
             .try_deserialize()?;
 
-        eprintln!("Loaded configuration from '{}'", config_file.display());
         Ok(config)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        env::{remove_var, set_var},
+        fs::write,
+    };
+
     #[cfg(feature = "tcpclv4")]
     use hardy_tcpclv4::tls::ClientAuth;
     use serial_test::serial;
@@ -261,8 +282,73 @@ mod tests {
     fn write_and_load(name: &str, content: &str) -> Config {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(name);
-        std::fs::write(&path, content).unwrap();
+        write(&path, content).unwrap();
         Config::load(Some(path)).unwrap()
+    }
+
+    struct EnvGuard(&'static str);
+
+    impl EnvGuard {
+        fn set(name: &'static str, value: &str) -> Self {
+            // SAFETY: every test in this module that reads or writes the
+            // environment is #[serial], so no other thread touches it.
+            unsafe { set_var(name, value) };
+            Self(name)
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: as in `EnvGuard::set`.
+            unsafe { remove_var(self.0) };
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn config_file_prefers_argument_then_env() {
+        let explicit = PathBuf::from("/explicit/bpa.yaml");
+        {
+            let _env = EnvGuard::set("HARDY_BPA_SERVER_CONFIG_FILE", "/from-env/bpa.yaml");
+            assert_eq!(config_file(Some(explicit.clone())), explicit);
+            assert_eq!(config_file(None), PathBuf::from("/from-env/bpa.yaml"));
+        }
+        assert_eq!(config_file(None), default_config_path());
+    }
+
+    #[cfg(feature = "otel")]
+    #[test]
+    #[serial]
+    fn log_format_from_file_and_env() {
+        let config = write_and_load("format.yaml", "log-format: json\n");
+        assert_eq!(config.log_format, LogFormat::Json);
+
+        let config = write_and_load("default.yaml", "log-level: info\n");
+        assert_eq!(config.log_format, LogFormat::Pretty);
+
+        let _env = EnvGuard::set("HARDY_BPA_SERVER_LOG_FORMAT", "pretty");
+        let config = write_and_load("override.yaml", "log-format: json\n");
+        assert_eq!(config.log_format, LogFormat::Pretty);
+    }
+
+    #[cfg(feature = "otel")]
+    #[test]
+    #[serial]
+    fn invalid_log_format_errors() {
+        for value in ["yaml", "JSON"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("bad.yaml");
+            write(&path, format!("log-format: {value}\n")).unwrap();
+            let Err(Error::ConfigRead(err)) = Config::load(Some(path)) else {
+                panic!("log-format: {value} should be refused");
+            };
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "enum LogFormat does not have variant constructor {value} for key `log-format`"
+                )
+            );
+        }
     }
 
     // Empty config file produces sensible defaults. In a build without the
@@ -385,13 +471,13 @@ poll-channel-depth = 64
     fn env_overrides_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.yaml");
-        std::fs::write(&path, "log-level: info\nstatus-reports: false\n").unwrap();
+        write(&path, "log-level: info\nstatus-reports: false\n").unwrap();
 
-        unsafe { std::env::set_var("HARDY_BPA_SERVER_LOG_LEVEL", "debug") };
-        unsafe { std::env::set_var("HARDY_BPA_SERVER_STATUS_REPORTS", "true") };
+        unsafe { set_var("HARDY_BPA_SERVER_LOG_LEVEL", "debug") };
+        unsafe { set_var("HARDY_BPA_SERVER_STATUS_REPORTS", "true") };
         let config = Config::load(Some(path)).unwrap();
-        unsafe { std::env::remove_var("HARDY_BPA_SERVER_LOG_LEVEL") };
-        unsafe { std::env::remove_var("HARDY_BPA_SERVER_STATUS_REPORTS") };
+        unsafe { remove_var("HARDY_BPA_SERVER_LOG_LEVEL") };
+        unsafe { remove_var("HARDY_BPA_SERVER_STATUS_REPORTS") };
 
         assert_eq!(
             config.log_level,
@@ -411,15 +497,15 @@ poll-channel-depth = 64
     fn env_overrides_nested_fields() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.yaml");
-        std::fs::write(
+        write(
             &path,
             "storage:\n  metadata:\n    type: memory\n  bundle:\n    type: memory\n",
         )
         .unwrap();
 
-        unsafe { std::env::set_var("HARDY_BPA_SERVER_POLL_CHANNEL_DEPTH", "128") };
+        unsafe { set_var("HARDY_BPA_SERVER_POLL_CHANNEL_DEPTH", "128") };
         let config = Config::load(Some(path)).unwrap();
-        unsafe { std::env::remove_var("HARDY_BPA_SERVER_POLL_CHANNEL_DEPTH") };
+        unsafe { remove_var("HARDY_BPA_SERVER_POLL_CHANNEL_DEPTH") };
 
         assert_eq!(config.poll_channel_depth.map(|v| v.get()), Some(128));
     }
@@ -438,7 +524,7 @@ poll-channel-depth = 64
     fn invalid_log_level_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.yaml");
-        std::fs::write(&path, "log-level: banana\n").unwrap();
+        write(&path, "log-level: banana\n").unwrap();
         let result = Config::load(Some(path));
         assert!(result.is_err());
     }
@@ -449,7 +535,7 @@ poll-channel-depth = 64
     fn zero_pool_size_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.yaml");
-        std::fs::write(&path, "processing-pool-size: 0\n").unwrap();
+        write(&path, "processing-pool-size: 0\n").unwrap();
         let result = Config::load(Some(path));
         assert!(result.is_err());
     }
@@ -460,7 +546,7 @@ poll-channel-depth = 64
     fn zero_poll_channel_depth_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.yaml");
-        std::fs::write(&path, "poll-channel-depth: 0\n").unwrap();
+        write(&path, "poll-channel-depth: 0\n").unwrap();
         let result = Config::load(Some(path));
         assert!(result.is_err());
     }
@@ -471,7 +557,7 @@ poll-channel-depth = 64
     fn negative_value_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.yaml");
-        std::fs::write(&path, "poll-channel-depth: -1\n").unwrap();
+        write(&path, "poll-channel-depth: -1\n").unwrap();
         let result = Config::load(Some(path));
         assert!(result.is_err());
     }
@@ -591,7 +677,7 @@ storage:
     fn malformed_yaml_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.yaml");
-        std::fs::write(&path, "clas:\n  - name: [broken\n").unwrap();
+        write(&path, "clas:\n  - name: [broken\n").unwrap();
         let result = Config::load(Some(path));
         assert!(result.is_err());
     }
@@ -602,7 +688,7 @@ storage:
     fn malformed_toml_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.toml");
-        std::fs::write(&path, "log-level = \n").unwrap();
+        write(&path, "log-level = \n").unwrap();
         let result = Config::load(Some(path));
         assert!(result.is_err());
     }
@@ -613,7 +699,7 @@ storage:
     fn malformed_json_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.json");
-        std::fs::write(&path, "{\"log-level\":}").unwrap();
+        write(&path, "{\"log-level\":}").unwrap();
         let result = Config::load(Some(path));
         assert!(result.is_err());
     }
@@ -626,11 +712,11 @@ storage:
     fn config_file_env_var_is_not_a_schema_key() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("via-env.yaml");
-        std::fs::write(&path, "log-level: warn\n").unwrap();
+        write(&path, "log-level: warn\n").unwrap();
 
-        unsafe { std::env::set_var("HARDY_BPA_SERVER_CONFIG_FILE", &path) };
+        unsafe { set_var("HARDY_BPA_SERVER_CONFIG_FILE", &path) };
         let result = Config::load(None);
-        unsafe { std::env::remove_var("HARDY_BPA_SERVER_CONFIG_FILE") };
+        unsafe { remove_var("HARDY_BPA_SERVER_CONFIG_FILE") };
 
         let config = result.expect("the loader's own env var must not be a schema error");
         assert_eq!(config.log_level, Level::WARN);
@@ -645,7 +731,7 @@ storage:
         let dir = tempfile::tempdir().unwrap();
 
         let path = dir.path().join("extra.yaml");
-        std::fs::write(&path, "log-level: warn\nthis-field-does-not-exist: 42\n").unwrap();
+        write(&path, "log-level: warn\nthis-field-does-not-exist: 42\n").unwrap();
         let Err(err) = Config::load(Some(path)) else {
             panic!("expected a parse error");
         };
@@ -655,7 +741,7 @@ storage:
         // Sections are strict too: a typo'd storage knob is refused, not
         // silently left at the default.
         let path = dir.path().join("nested.yaml");
-        std::fs::write(&path, "storage:\n  lru-capactiy: 16\n").unwrap();
+        write(&path, "storage:\n  lru-capactiy: 16\n").unwrap();
         let Err(err) = Config::load(Some(path)) else {
             panic!("expected a parse error");
         };
@@ -726,7 +812,7 @@ admin-endpoints:
         let dir = tempfile::tempdir().unwrap();
 
         let keys_path = dir.path().join("keys.jwks");
-        std::fs::write(
+        write(
             &keys_path,
             r#"{ "keys": [{ "kid": "k", "kty": "oct", "k": "AAAA", "key_ops": ["verify"] }] }"#,
         )
@@ -738,7 +824,7 @@ admin-endpoints:
         }
 
         let config_path = dir.path().join("config.yaml");
-        std::fs::write(
+        write(
             &config_path,
             format!(
                 "bpsec:\n  keys-file: \"{}\"\n  bindings:\n    - match: \"ipn:*.*\"\n      keys: [\"k\"]\n",
@@ -770,7 +856,7 @@ admin-endpoints:
     fn tcpclv4_address_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("address.yaml");
-        std::fs::write(
+        write(
             &path,
             "clas:\n  - name: tcp\n    type: tcpclv4\n    address: \"127.0.0.1:4556\"\n",
         )
@@ -791,7 +877,7 @@ admin-endpoints:
     fn tcpclv4_keepalive_null_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("null-keepalive.yaml");
-        std::fs::write(
+        write(
             &path,
             "clas:\n  - name: tcp\n    type: tcpclv4\n    keepalive-interval: null\n",
         )

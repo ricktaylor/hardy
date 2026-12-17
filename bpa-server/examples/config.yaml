@@ -5,6 +5,11 @@
 # Can be one of: trace, debug, info, warn, error
 # log-level: "info"
 
+# The layout of console log output.
+# Can be one of: pretty (coloured text on stdout), json (one JSON object
+# per event on stderr, for log collection)
+# log-format: "pretty"
+
 # Configuration for the gRPC management interface. This section is optional.
 # The gRPC server only starts if at least one service is enabled.
 grpc:
