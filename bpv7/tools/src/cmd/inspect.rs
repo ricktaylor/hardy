@@ -117,7 +117,7 @@ impl Command {
 struct BlockSecurity {
     keys: bpsec::key::KeySet,
     bcb_ops: HashMap<u64, bpsec::bcb::OperationSet>,
-    accepted: parse::Parsed,
+    accepted: Parsed,
 }
 
 /// The typed values decoded from a bundle's known extension blocks, plus

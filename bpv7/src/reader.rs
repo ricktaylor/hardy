@@ -10,7 +10,8 @@
 //!
 //! - [`PlainReader`] — the raw wire body of a parsed, wholly in-memory
 //!   bundle; no decryption, no staged rewrites.
-//! - The editor's internal reader — staged (unmaterialised) rewrites.
+//! - [`Editor`](crate::editor::Editor) — a staged block's data, or a kept
+//!   block's wire body; no decryption.
 //!
 #![cfg_attr(
     feature = "bpsec",

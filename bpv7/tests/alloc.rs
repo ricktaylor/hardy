@@ -111,17 +111,16 @@ fn decrypting_a_target_frees_no_unzeroized_plaintext() {
     }))
     .unwrap();
     let raw = parse(Bytes::copy_from_slice(&bundle_bytes)).unwrap().bundle;
-    let encrypted_bytes = Encryptor::new(&raw, &bundle_bytes)
+    let mut encryptor = Encryptor::new(&raw, &bundle_bytes);
+    encryptor
         .encrypt_block(
             1,
             Context::AES_GCM(ScopeFlags::default()),
             "ipn:2.1".parse().unwrap(),
             &enc_key,
         )
-        .map_err(|(_, e)| e)
-        .unwrap()
-        .rebuild()
         .unwrap();
+    let encrypted_bytes = encryptor.rebuild().unwrap();
     let Parsed {
         data, bundle, bcbs, ..
     } = parse(Bytes::from(encrypted_bytes)).unwrap();
