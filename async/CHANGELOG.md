@@ -8,8 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - `signal` feature: gates the `signal` module and enables tokio's signal handling. Implies `tokio`.
+- `watcher::watch_dir` watches a directory, non-recursively, and calls back when a file in it is created, modified or removed, or when the directory itself is removed or renamed. Events are debounced and batched as for `watch`.
 
 ### Changed
+- `watcher::watch` starts watching when it is called, not when its future is first polled, and the future it returns no longer borrows the path. A change made between spawning the watch and its first poll was previously missed. Callers that `.await` the call are unaffected.
 - **BREAKING:** `signal::listen_for_cancel` now requires the `signal` feature; callers must enable it. The `tokio` feature no longer enables tokio's `signal` feature, so builds without `signal` no longer pull in tokio's signal driver and mio.
 - A build with no runtime backend feature enabled now reports a `compile_error!` naming the missing feature ahead of the unresolved-item errors. The API does not vary with the backend: every module is declared whenever any backend is.
 

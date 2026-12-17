@@ -5,7 +5,7 @@
 //! library owns.
 
 use core::num::NonZeroU64;
-use std::net::TcpListener;
+use std::{net::TcpListener, path::PathBuf};
 
 use hardy_tcpclv4::{
     Error, Tcpclv4,
@@ -151,6 +151,22 @@ fn node_id_auth_reaches_the_tls_builder() {
     );
 }
 
+#[test]
+fn crls_reach_the_tls_builder() {
+    let err = Tcpclv4::try_from(Config {
+        tls: Some(TlsConfig {
+            crls: Some(PathBuf::from("/etc/hardy/crls")),
+            ..insecure_tls()
+        }),
+        ..dial_only()
+    })
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Tls(tls::Error::CrlsWithoutAnchors)),
+        "{err:?}"
+    );
+}
+
 // The builder mapping is pure: a TLS section whose files do not exist maps
 // onto the builder without touching them, and the further builder call
 // still applies; the missing file surfaces only at build().
@@ -191,9 +207,12 @@ fn required_tls_needs_an_identity_to_listen() {
 #[cfg(feature = "serde")]
 mod schema {
     use core::num::{NonZeroU32, NonZeroUsize};
-    use std::path::PathBuf;
 
-    use hardy_tcpclv4::{ContactTimeout, KeepaliveInterval};
+    use hardy_tcpclv4::{
+        ContactTimeout, KeepaliveInterval,
+        config::WatchConfig,
+        tls::{RevocationDepth, UnknownRevocationStatus},
+    };
     use serde_json::{Error as JsonError, Value, from_value, json, to_value};
 
     use super::*;
@@ -224,6 +243,11 @@ mod schema {
                 client_auth: ClientAuth::Optional,
                 node_id_auth: NodeIdAuth::Required,
                 server_name: Some("peer.example".to_string()),
+                crls: Some(PathBuf::from("/etc/hardy/crls")),
+                revocation_depth: RevocationDepth::EndEntity,
+                unknown_revocation_status: UnknownRevocationStatus::Allow,
+                enforce_crl_expiry: true,
+                watch_crls: WatchConfig::Poll,
             }),
         }
     }
@@ -248,7 +272,12 @@ mod schema {
                 "identity": { "cert-file": "cert.pem", "private-key-file": "key.pem" },
                 "client-auth": "optional",
                 "node-id-auth": "required",
-                "server-name": "peer.example"
+                "server-name": "peer.example",
+                "crls": "/etc/hardy/crls",
+                "revocation-depth": "end-entity",
+                "unknown-revocation-status": "allow",
+                "enforce-crl-expiry": true,
+                "watch-crls": "poll"
             }
         }))
         .unwrap();
