@@ -9,7 +9,7 @@
 
 ## 1. Functional Coverage Summary
 
-The `hardy-async` crate has no formal LLRs -- it is internal infrastructure. The table below maps functional areas to their verification status. All functional areas verified (17 pass).
+The `hardy-async` crate has no formal LLRs -- it is internal infrastructure. The table below maps functional areas to their verification status. All functional areas verified (18 pass).
 
 | Area | Feature | Result | Test |
 | :--- | :--- | :--- | :--- |
@@ -30,13 +30,14 @@ The `hardy-async` crate has no formal LLRs -- it is internal infrastructure. The
 | **Notify** | Stored and lost notifications, registered waiter | Pass | `tests/notify.rs::notify_one_before_waiter_stores_permit`, `notify_waiters_before_waiter_is_lost`, `notify_waiters_wakes_registered_waiter` |
 | **time::sleep** | Early return, exact deadline | Pass | `tests/time.rs::sleep_zero_and_negative_return_without_sleeping`, `sleep_positive_sleeps_for_the_requested_duration` |
 | **signal** | Shutdown does not wait for a signal | Pass | `tests/signal.rs::shutdown_unblocks_signal_handler` |
+| **spawn!** | Task span enabled at `info` (`instrument`) | Pass | `tests/spawn.rs::the_task_span_is_enabled_at_info`, `tests/spawn.rs::the_task_span_with_fields_is_enabled_at_info` |
 | **watcher** | Change filter, rescan, one callback per batch, cancel exit | Pass | `watcher.rs::create_and_remove_of_any_kind_are_changes`, `rescan_is_a_change`, `one_batch_triggers_one_reload`, `watch_loop_ends_on_cancel_with_live_sender` |
 
 ## 2. Test Inventory
 
 ### Integration Tests (`tests/`)
 
-54 test functions in 8 binaries, one per module, through the public API.
+56 test functions in 9 binaries, one per module, through the public API.
 
 | Binary | Tests | Scope |
 | :--- | :--- | :--- |
@@ -48,6 +49,7 @@ The `hardy-async` crate has no formal LLRs -- it is internal infrastructure. The
 | `tests/notify.rs` | 3 | `notify_one` stores a permit, `notify_waiters` is lost without a waiter, `notify_waiters` wakes a registered waiter |
 | `tests/time.rs` | 2 | Zero and negative durations return without a timer; a positive sleep is ready exactly at its deadline, on the paused clock |
 | `tests/signal.rs` | 1 | `shutdown()` completes without an OS signal |
+| `tests/spawn.rs` | 2 | With `instrument`, the task's span, with span fields and without, is enabled under an `info` filter and is at `info` |
 
 ### Unit Tests
 
@@ -57,7 +59,6 @@ The `hardy-async` crate has no formal LLRs -- it is internal infrastructure. The
 
 | Module | Reason |
 | :--- | :--- |
-| `spawn.rs` | Macro -- exercised indirectly by `signal.rs` and all consuming crates |
 | `cancellation_token.rs` | Type alias -- tested through TaskPool tests |
 | `join_handle.rs` | Type alias -- tested through TaskPool and BoundedTaskPool tests |
 
@@ -80,8 +81,8 @@ Cross-reference against [`UTP-ASYNC-01`](unit_test_plan.md):
 | time::sleep | 2 | Complete |
 | Signal handling | 1 | Complete |
 | File watcher | 4 | Complete |
-| spawn! macro | 0 | Indirect (via consumers) |
-| **Total** | **58** | |
+| spawn! macro | 2 | Complete |
+| **Total** | **60** | |
 
 ## 4. Line Coverage
 
@@ -129,10 +130,9 @@ The public API tests live under `tests/`, one binary per module, and see the cra
 
 | Area | Gap | Severity | Notes |
 | :--- | :--- | :--- | :--- |
-| spawn! macro | No direct tests | Low | Macro is exercised by `signal.rs` and all consuming crates |
 | Signal delivery | The handler's reaction to a real SIGTERM or Ctrl+C is not tested | Low | Needs a process-level harness; `tests/signal.rs` covers shutdown without a signal |
 | Panic abort behaviour | Not tested | Low | TaskPool aborts on task panic; testing would require process-level harness |
 
 ## 7. Conclusion
 
-The `hardy-async` crate has 58 tests: 54 under `tests/` through the public API and 4 inline for the watcher's private `is_change_to` and `watch_loop`. Every module with logic of its own is covered: the task pools' shutdown and concurrency bound, both channel flavours' close and disconnection contracts, the locks and `Once`, `Notify`'s stored and lost notifications, `sleep`'s early return and exact deadline, shutdown with the signal handler installed, and the watcher's change filter, its treatment of a rescan and its one callback per batch. The last measured line coverage, 76.1% (534/702 lines), predates the channel, Notify, sleep, signal and watcher tests.
+The `hardy-async` crate has 60 tests: 56 under `tests/` through the public API and 4 inline for the watcher's private `is_change_to` and `watch_loop`. Every module with logic of its own is covered: the task pools' shutdown and concurrency bound, both channel flavours' close and disconnection contracts, the locks and `Once`, `Notify`'s stored and lost notifications, `sleep`'s early return and exact deadline, shutdown with the signal handler installed, the level of `spawn!`'s task span, and the watcher's change filter, its treatment of a rescan and its one callback per batch. The last measured line coverage, 76.1% (534/702 lines), predates the channel, Notify, sleep, signal and watcher tests.

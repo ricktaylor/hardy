@@ -10,7 +10,9 @@ Consolidated OpenTelemetry integration providing logs, traces, and metrics expor
 
 - **Hide complexity.** OpenTelemetry's Rust ecosystem involves multiple crates with non-trivial configuration. This library encapsulates the complexity into a single `init()` function.
 
-- **Guard-based lifecycle.** Telemetry resources must be flushed and shut down properly. The `OtelGuard` ensures providers are cleaned up when the application exits.
+- **One logging setup, with or without export.** The `log-level` setting, its `RUST_LOG` override, and the console layer come from this crate whether or not telemetry is exported, so binaries own none of them.
+
+- **Guard-based lifecycle.** Telemetry still pending at exit must be exported and every provider shut down. Dropping the `OtelGuard` does both when the application exits.
 
 ## Architecture Overview
 
@@ -31,15 +33,15 @@ Each signal type has its own SDK provider:
 - **SdkMeterProvider** - Metrics aggregation and export
 - **SdkLoggerProvider** - Log record export
 
-All providers use OTLP export over gRPC (via tonic) to a collector at `localhost:4317` by default, configurable via `OTEL_EXPORTER_OTLP_ENDPOINT`.
+All providers use OTLP export over gRPC (via tonic) to a collector at `localhost:4317` by default, configurable via `OTEL_EXPORTER_OTLP_ENDPOINT`. Once the subscriber is installed, `init()` logs at `info` the endpoint each signal's exporter dials, so an operator can see where telemetry is going.
 
 ## Key Design Decisions
 
 ### Single init() Entry Point
 
-Rather than requiring applications to configure each provider separately, `init()` sets up all three signal types with sensible defaults. It returns an `OtelGuard` that the caller must keep alive; dropping the guard triggers provider shutdown with proper flushing.
+Rather than requiring applications to configure each provider separately, `init()` sets up all three signal types with sensible defaults. It returns an `OtelGuard` that the caller must keep alive; dropping the guard shuts down each provider, which exports what is pending. An exporter that refuses its `OTEL_EXPORTER_OTLP_*` configuration (an endpoint that is not a URI, say) is an `InitError` for the binary to report at startup; `init()` builds all three exporters before it installs anything global, so the error leaves no state behind. Installing a second subscriber or `metrics` recorder is a caller's bug, and panics.
 
-This trades flexibility for simplicity - most Hardy applications need identical telemetry configuration. The `level` parameter sets the default log level, which can be overridden at runtime via the `RUST_LOG` environment variable (e.g. `RUST_LOG=debug` or `RUST_LOG=hardy_bpa=trace`).
+This trades flexibility for simplicity - most Hardy applications need identical telemetry configuration. The `level` parameter (a `LogLevel`) sets the default level of logs and exported spans, which can be overridden at runtime via the `RUST_LOG` environment variable (e.g. `RUST_LOG=debug` or `RUST_LOG=hardy_bpa=trace`).
 
 ### tracing as the Instrumentation Framework
 
@@ -65,19 +67,17 @@ The `metrics` crate's `GaugeFn` trait requires `increment(f64)` and `decrement(f
 
 A common problem with OpenTelemetry integration is telemetry-induced-telemetry: the OTLP exporter uses HTTP/gRPC, which generates its own logs and traces, which get exported, creating an infinite loop.
 
-The library filters out logs from crates used by the exporters:
-- `reqwest`, `tonic`, `tower`, `h2` - HTTP/gRPC stack
-- `opentelemetry` - Internal OpenTelemetry logs (on console output only)
+The OpenTelemetry bridge layer's `EnvFilter` turns off the crates the exporters use: `reqwest`, `tonic`, `tower`, `h2` and `hyper_util` (the HTTP/gRPC stack), and `opentelemetry-otlp` and `opentelemetry_sdk`, the targets those two log under. The trade-off is that a binary's own gRPC logs are not exported either.
 
-This filtering is applied via `EnvFilter` directives. The trade-off is that logs from these crates are suppressed even when used outside the exporter context.
+The console layer turns the same crates off, and `opentelemetry`, which matches every `opentelemetry*` target, so that the HTTP/gRPC stack and the exporters' own failures stay off the console at `debug`. The console cannot loop, so a `RUST_LOG` directive that names one of these targets keeps its level there: an `EnvFilter` keeps the directive added last for a target, and the console filter adds `RUST_LOG`'s directives again after the `=off` directives. The console-only build applies the same filter, so a binary's own gRPC server logs the same way with or without `otlp`.
 
-### Unfiltered Span Export
+### Span Export Filtering
 
-The `OpenTelemetryLayer` (span → trace export) has no level filter, unlike the log and console layers. This is intentional because span instrumentation is gated behind the opt-in `instrument` cargo feature — when disabled (the default), `#[cfg_attr(feature = "instrument", instrument(...))]` compiles away and no spans are created.
+The `OpenTelemetryLayer` (span → trace export) has the same filter as the log bridge: the configured level, or `RUST_LOG` when set, with the exporters' crates off. A layer without a filter reports no maximum level, which raises the subscriber's to `TRACE`: every `trace!` and `debug!` call site in the binary and its dependencies would be enabled, and every span built and exported, including the spans the gRPC crates create for each export.
 
-When `instrument` is enabled for debugging or profiling, all ~115 instrumented functions export spans to the collector. On a busy node this can generate significant trace volume. Trace volume should be controlled at the collector (via sampling or filtering pipelines) rather than at the application, since users enabling `instrument` typically want full visibility. The `SdkTracerProvider` also supports application-side sampling if needed (see the commented-out sampler configuration in `init_tracer`).
+Hardy's own spans exist only with the opt-in `instrument` cargo feature, and all of them are at `info`. They are the spans of `#[cfg_attr(feature = "instrument", instrument(...))]` on over a hundred functions, at the attribute's default level, and the span `hardy_async::spawn!` and TCPCLv4's session tasks open around each task, which begins a trace linked by `follows_from` to the span that spawned it. A span the filter drops is not exported, and neither are its links, so a task span below the `#[instrument]` spans' level would leave each task's spans in a trace with no link to its spawner. At level `info` or finer all of Hardy's spans are exported; at `warn` or `error` none are. Trace volume beyond that is controlled at the collector (via sampling or filtering pipelines), or in the application through the `SdkTracerProvider` builder's `with_sampler`.
 
-The longer-term intent is to support programmatic per-bundle tracing, where a filter inspects bundle content and sets metadata to mark individual bundles for tracing. Only marked bundles generate trace spans as they flow through the processing pipeline. This selective approach avoids the overhead of blanket instrumentation while providing full end-to-end visibility for bundles of interest. The unfiltered span export layer supports this model — every span for a traced bundle must reach the collector without being sampled away.
+The longer-term intent is to support programmatic per-bundle tracing, where a filter inspects bundle content and sets metadata to mark individual bundles for tracing. Only marked bundles generate trace spans as they flow through the processing pipeline. This selective approach avoids the overhead of blanket instrumentation while providing full end-to-end visibility for bundles of interest. Every span of a marked bundle must reach the collector without being sampled away, so the span layer then needs a filter of its own that passes them, in place of the log bridge's.
 
 ### Batch vs Periodic Export
 
@@ -85,15 +85,19 @@ Export strategies differ by signal type:
 - **Traces and logs** use batch export - events accumulate and are sent in batches to reduce overhead
 - **Metrics** use periodic export - aggregated values are sent at regular intervals
 
+### Light Core, OTLP Behind a Feature
+
+The crate has two layers. The core, always built, is `LogLevel` and a console-only `init()`: every Hardy server binary needs a `log-level` setting and a subscriber, including builds that export nothing, and those should not compile the OpenTelemetry and tonic stack. The `otlp` feature swaps in the exporting `init()` described above. Without it no `metrics` recorder is installed, so the `metrics` macros in the BPA and the servers record nothing.
+
+Both builds expose the same `init`, which returns a `Result` holding a guard; without `otlp` the guard holds nothing and `init` never fails. A binary therefore calls `init()` unconditionally and holds the guard, with no `cfg` of its own: whether telemetry is exported is decided only by which hardy-otel features are enabled. Splitting by feature rather than by crate keeps both subscribers in one crate, starting from the same `LogLevel` filter; the export build's console layer adds only the directives described under Telemetry Loop Prevention. CI lints and tests the crate without `otlp` as well as with it, because Cargo unifies features across a workspace build: any build that includes a binary with `otel` on compiles `hardy-otel` with `otlp`, and only a build of a single crate without it, such as `cargo fuzz` on the BPA harness, gets the core alone.
+
+`LogLevel` wraps `tracing::Level` rather than exposing it so the config spelling has one owner, in parsing and in writing, and it defaults to `info`, so a config struct needs only `#[serde(default)]`.
+
 ## Integration
 
-### With hardy-bpa-server
+hardy-bpa-server, hardy-tcpclv4-server, and hardy-tvr each depend on hardy-otel unconditionally for `LogLevel` and `init()`, and carry an `otel` feature, on by default, that enables `hardy-otel/otlp`. Each calls `init()` at startup with its configured `log-level` and holds the guard for its lifetime. Building with `--no-default-features` (plus whichever other features are wanted) leaves the OpenTelemetry stack out and logs to the console only.
 
-When compiled with the `otel` feature, the server calls `hardy_otel::init()` at startup and holds the guard for its lifetime.
-
-### With hardy-tcpclv4-server
-
-Similar integration for the standalone TCPCLv4 server.
+The mtcp interop CLA uses the core alone.
 
 ## Standards Compliance
 

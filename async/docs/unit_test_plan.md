@@ -144,13 +144,21 @@ This document details the unit test cases for the `hardy-async` module. This cra
 | **One Reload per Batch** | Batches through `watch_loop`, then `tx` dropped, which ends the loop. | `watcher.rs` | a deletion; a removal with its re-creation; a directory write-time change beside the file's creation and another file's; a directory write-time change, another file's creation and an access to the file | The callback runs once for each of the first three batches and never for the last. |
 | **Ends on Cancel** | The cancel arm with a live sender. | `watcher.rs` | token pre-cancelled | The loop returns. |
 
-### 2.12 Modules Tested Indirectly
+### 2.12 spawn! Instrumentation
 
-These modules are type aliases or a macro with no independent logic to unit-test. They are verified by the tests above and by consuming crates.
+*Objective: Verify that, with the `instrument` feature, the task's span survives the `info` span filter that hardy-otel's span export applies by default.*
+
+| Test Scenario | Description | Source File | Input | Expected Output |
+| ----- | ----- | ----- | ----- | ----- |
+| **Task Span at Info** | Spawn through `spawn!` under a subscriber that enables `info` and coarser, and read the current span inside the task. | `tests/spawn.rs` | `LevelFilter::INFO`, `spawn!(pool, "task", …)` | The task runs inside an enabled span at level `info`. |
+| **Task Span with Fields at Info** | As above, through the arm of `spawn!` that takes span fields. | `tests/spawn.rs` | `LevelFilter::INFO`, `spawn!(pool, "task", (n = 1), …)` | The task runs inside an enabled span at level `info`. |
+
+### 2.13 Modules Tested Indirectly
+
+These modules are type aliases with no independent logic to unit-test. They are verified by the tests above and by consuming crates.
 
 | Module | Verified By |
 | ----- | ----- |
-| `spawn!` macro | All crates that spawn tasks (bpa, proto, tvr, bpa-server) |
 | `CancellationToken` (type alias) | TaskPool tests (§2.1) |
 | `JoinHandle` (type alias) | TaskPool and BoundedTaskPool tests (§2.1, §2.2) |
 
@@ -158,6 +166,6 @@ These modules are type aliases or a macro with no independent logic to unit-test
 
 * **Command:** `cargo test -p hardy-async --all-features`
 
-* **Pass Criteria:** All 58 tests must return `ok`.
+* **Pass Criteria:** All 60 tests must return `ok`.
 
-* **Feature Requirements:** The public API tests live under `tests/`, one binary per module. The task pool, channel, Notify and sleep binaries are gated on `tokio`; the general locks in `tests/sync.rs` on `std`; `tests/signal.rs` on `signal`. The spin locks and `Once` are `no_std` compatible. The watcher tests are inline in `watcher.rs`, since `is_change_to` and `watch_loop` are private, and need `watcher` and `tokio`.
+* **Feature Requirements:** The public API tests live under `tests/`, one binary per module. The task pool, channel, Notify and sleep binaries are gated on `tokio`; the general locks in `tests/sync.rs` on `std`; `tests/signal.rs` on `signal`; `tests/spawn.rs` on `instrument`, through `required-features`. The spin locks and `Once` are `no_std` compatible. The watcher tests are inline in `watcher.rs`, since `is_change_to` and `watch_loop` are private, and need `watcher` and `tokio`.

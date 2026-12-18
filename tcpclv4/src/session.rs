@@ -803,7 +803,7 @@ where
         );
         #[cfg(feature = "instrument")]
         let ingest = {
-            let span = tracing::trace_span!(parent: None, "session_ingest");
+            let span = tracing::info_span!(parent: None, "session_ingest");
             span.follows_from(Span::current());
             Instrument::instrument(ingest, span)
         };

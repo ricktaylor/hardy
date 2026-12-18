@@ -35,7 +35,60 @@ The following requirements from **[requirements.md](../../docs/requirements.md)*
 
 ## 3. Unit Test Cases
 
-All tests are located in `otel/src/metrics_otel.rs`.
+The metrics bridge tests (§3.1 onwards) are located in `otel/src/metrics_otel.rs`, and the bridge filter and endpoint tests in `otel/src/otlp.rs`; both need the `otlp` feature. The console filter tests are in `otel/src/lib.rs` and run in every build. The `LogLevel` tests are in `otel/tests/log_level.rs`. The console `init` tests need a build without `otlp`; `init` installs a global subscriber, so each is the only test in its binary, `otel/tests/console_init_level.rs` and `otel/tests/console_init_rust_log.rs`. The `init` error tests need `otlp` and set the environment, so each is likewise alone in its binary, `otel/tests/init_error.rs` and `otel/tests/init_error_metrics.rs`; the `Signal` test, which needs `otlp` too, is in `otel/tests/signal.rs`.
+
+### 3.0 Log Level (LogLevel)
+
+| Test Scenario | Test Function | Operation | Expected Value |
+| ----- | ----- | ----- | ----- |
+| **Default** | `default_is_info` | `LogLevel::default()` | `Level::INFO` |
+| **Names, any case** | `names_parse_in_any_case` | parse `error`..`trace`, lower and upper case | The matching `Level` |
+| **Numeric forms** | `numeric_forms_parse` | parse `1`..`5` | `ERROR`..`TRACE` |
+| **Unknown input refused** | `unknown_names_are_refused` | parse `banana`, `""`, `0`, `6`, `warning` | `ParseLogLevelError` naming the input |
+| **Display** | `display_writes_the_lowercase_name` | `to_string()` | The lowercase name |
+| **Conversion and comparison** | `converts_to_and_compares_with_a_level` | `Level::from`; `==` and `!=` against a `Level`, either side | The wrapped level; equal to it alone |
+| **Serialize round trip** (`serde`) | `serializes_the_lowercase_name_and_parses_back` | serialize then parse each level | The lowercase name; the same level back |
+| **Deserialize refused** (`serde`) | `an_unknown_name_is_refused` | `"banana"` | The `ParseLogLevelError` message |
+
+### 3.0.1 Console Init
+
+| Test Scenario | Test Function | Operation | Expected Value |
+| ----- | ----- | ----- | ----- |
+| **Configured level** | `logs_at_the_configured_level` | `init` at `warn`, `RUST_LOG` unset | `WARN` enabled, `INFO` not, `tonic` off |
+| **`RUST_LOG` override** | `rust_log_overrides_the_configured_level` | `init` at `trace`, `RUST_LOG=error` | `ERROR` enabled, `WARN` not |
+
+### 3.0.2 Layer Filters
+
+Each filter is checked as a directive string and through `tracing::enabled!` under a scoped subscriber.
+
+| Test Scenario | Test Function | Operation | Expected Value |
+| ----- | ----- | ----- | ----- |
+| **Bridge** | `the_bridge_turns_the_exporters_crates_off` | `bridge_filter`, `RUST_LOG=info,tonic=debug` | Each suppressed crate `=off` by the target it logs under (`opentelemetry-otlp` hyphenated), replacing `tonic=debug`; `info` kept |
+| **Console** | `the_console_turns_the_exporters_crates_off` | `console_filter` at `debug`, `RUST_LOG` unset | Each suppressed crate and every `opentelemetry*` target off; `debug` kept |
+| **Console, `RUST_LOG`** | `a_crate_that_rust_log_names_keeps_its_level_on_the_console` | `console_filter`, `RUST_LOG=info,tonic=debug` | `tonic=debug` kept; the other suppressed crates and every `opentelemetry*` target off |
+
+### 3.0.3 Init Errors
+
+| Test Scenario | Test Function | Operation | Expected Value |
+| ----- | ----- | ----- | ----- |
+| **Malformed endpoint** | `a_malformed_endpoint_is_an_exporter_error` | `init`, outside a runtime, with `OTEL_EXPORTER_OTLP_ENDPOINT=not a uri` | `InitError::Exporter` for `Signal::Traces`, and its message |
+| **Signal names** | `displays_the_lowercase_signal_name` | `to_string()` on each `Signal` | `traces`, `metrics`, `logs` |
+| **Malformed metrics endpoint** | `a_malformed_metrics_endpoint_installs_nothing` | `init` with only `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=not a uri` | `InitError::Exporter` for `Signal::Metrics`; no subscriber, `metrics` recorder or tracer provider installed |
+
+### 3.0.4 Logged Endpoints
+
+The endpoint `init` logs for each signal, and whether any endpoint is configured, resolved through a lookup the test supplies in place of the environment.
+
+| Test Scenario | Test Function | Operation | Expected Value |
+| ----- | ----- | ----- | ----- |
+| **Signal variable first** | `each_signal_reads_its_own_endpoint_first` | Every variable set | Each signal's own `OTEL_EXPORTER_OTLP_<SIGNAL>_ENDPOINT` |
+| **Shared fallback** | `the_shared_endpoint_stands_in_for_a_signal_endpoint` | Only `OTEL_EXPORTER_OTLP_ENDPOINT` set | Its value |
+| **Default** | `without_a_variable_the_endpoint_is_the_grpc_default` | No variable set | `http://localhost:4317` |
+| **Empty is unset** | `an_empty_variable_counts_as_unset` | The signal's variable empty, `OTEL_EXPORTER_OTLP_ENDPOINT` set | The shared value |
+| **Schemeless endpoint** | `an_endpoint_without_a_scheme_is_https_unless_insecure` | `collector:4317` with `OTEL_EXPORTER_OTLP_INSECURE` unset, `false`, and `TRUE` | `https://`, `https://`, then `http://` before it |
+| **Signal insecure first** | `a_signal_insecure_variable_overrides_the_shared_one` | `OTEL_EXPORTER_OTLP_INSECURE=true`, the metrics variable empty | Metrics `https://`, traces `http://` |
+| **Scheme kept** | `an_endpoint_with_a_scheme_is_dialled_as_given` | `unix:` and `https://` endpoints, every `INSECURE` variable `true` | Each endpoint unchanged |
+| **Empty is not configured** | `an_empty_endpoint_variable_is_not_configured` | `endpoint_configured` with `OTEL_EXPORTER_OTLP_ENDPOINT` empty, then with only the logs variable set | `false`, then `true` |
 
 ### 3.1 Gauge State Tracking (InnerGauge)
 
@@ -110,8 +163,8 @@ All tests are located in `otel/src/metrics_otel.rs`.
 
 ## 4. Execution & Pass Criteria
 
-* **Command:** `cargo test -p hardy-otel`
+* **Command:** `cargo test -p hardy-otel --all-features`, and `cargo test -p hardy-otel` for the `LogLevel` tests without `serde` and the console `init` tests.
 
-* **Pass Criteria:** All 28 tests listed above must return `ok`.
+* **Pass Criteria:** All 50 tests listed above other than the console `init` tests must return `ok` under `--all-features`, and those 2 without it.
 
 * **Coverage Target:** 100% line coverage for `src/metrics_otel.rs` (all `GaugeFn`, `CounterFn`, `HistogramFn` trait methods and `Recorder` registration methods exercised).
