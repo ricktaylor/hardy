@@ -4,8 +4,10 @@ use super::*;
 use hardy_bpv7::bundle::Id;
 use thiserror::Error;
 
+pub use self::factory::{Context, Factory, Prebuilt, Terms};
 pub use crate::stream::Segment;
 
+pub(crate) mod factory;
 pub(crate) mod peers;
 pub(crate) mod registry;
 
@@ -218,11 +220,11 @@ pub enum TransferOutcome {
 
 /// A CLA's set-once registration declarations.
 ///
-/// Passed to [`BpaRegistration::register_cla`](crate::bpa::BpaRegistration::register_cla)
-/// alongside the CLA and sampled exactly once: the BPA snapshots every
-/// field at registration, so none of them can change — or be re-read —
-/// for the lifetime of the registration. A CLA with nothing to declare
-/// registers with `ClaInit::default()`.
+/// Returned by [`Factory::request`], or passed to
+/// [`BpaRegistration::register_cla`](crate::bpa::BpaRegistration::register_cla)
+/// with the CLA. The BPA reads it once, at registration, and holds it for
+/// the life of the registration. A CLA with nothing to declare registers
+/// with `ClaInit::default()`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ClaInit {
     /// The address type this CLA handles, if any. The BPA records it

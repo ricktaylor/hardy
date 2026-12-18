@@ -10,6 +10,9 @@ or consume raw bundle files.
 */
 
 use hardy_async::sync::spin::Once;
+// Aliased: this crate has its own `Cla` and `cla` module, and uses the
+// prelude's two-parameter `Result`.
+use hardy_bpa::cla::{Cla as BpaCla, Context, Factory, Result as ClaResult};
 use hardy_bpv7::eid::NodeId;
 use std::{
     collections::HashMap,
@@ -151,6 +154,15 @@ impl Cla {
         if let Some(sink) = self.sink.get() {
             sink.unregister().await;
         }
+    }
+}
+
+/// A built CLA is its own factory: [`Cla::new`] has already resolved its
+/// directories. It declares nothing (no address type, lanes, or receive
+/// limit).
+impl Factory for Cla {
+    fn build(self, _cx: Context) -> ClaResult<Arc<dyn BpaCla>> {
+        Ok(Arc::new(self))
     }
 }
 
