@@ -53,6 +53,7 @@ pub mod filter;
 pub mod keys;
 pub mod node_ids;
 pub mod policy;
+pub mod registration;
 pub mod routing;
 pub mod services;
 pub mod storage;

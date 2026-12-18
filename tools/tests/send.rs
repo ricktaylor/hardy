@@ -11,8 +11,9 @@ use std::{
 
 use hardy_bpa::{
     async_trait,
-    bpa::{Bpa, BpaRegistration as _},
+    bpa::Bpa,
     node_ids::NodeIds,
+    registration::BpaRegistration as _,
     routing::{RouteAction, StaticRoutingAgent},
     services::{self, Application, ApplicationSink, StatusNotify},
     stream::{Receiver, Segment, buffer_stream},
@@ -181,10 +182,11 @@ impl Application for Destination {
         self.sink.set(sink).ok().unwrap();
     }
 
-    async fn on_unregister(&self) {}
+    async fn on_unregister(&self, _endpoint: &Eid) {}
 
     async fn on_deliver(
         &self,
+        _endpoint: &Eid,
         bundle_id: &Id,
         _expiry: OffsetDateTime,
         _ack_requested: bool,

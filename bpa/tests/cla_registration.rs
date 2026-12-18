@@ -8,9 +8,10 @@ use std::sync::Arc;
 
 use hardy_bpa::{
     async_trait,
-    bpa::{Bpa, BpaRegistration},
+    bpa::Bpa,
     builder::BpaBuilder,
     cla::{self, Cla, ClaInit},
+    registration::BpaRegistration,
     stream::{Receiver, Segment},
 };
 use hardy_bpv7::eid::NodeId;

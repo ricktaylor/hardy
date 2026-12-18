@@ -1,38 +1,32 @@
-use hardy_async::{
-    async_trait,
-    sync::spin::{Mutex, Once},
-};
+use alloc::vec::Vec;
+
+use hardy_async::{async_trait, sync::spin::Mutex};
 // `Service` is this registry's record; the EID service number is aliased.
 use hardy_bpv7::eid::{Eid, Service as ServiceId};
 use portable_atomic::{AtomicU32, Ordering};
+use trace_err::*;
 use tracing::{error, info};
 
 pub use self::record::{Service, ServiceImpl};
-use self::sink::{Sink, SinkHandle};
+use self::{
+    register::resolve_endpoints,
+    sink::{Sink, SinkHandle},
+};
 use crate::{
     Arc, Bytes, Weak,
     claim_table::ClaimTable,
     dispatcher::{self, Dispatcher},
     node_ids::{self, NodeIds},
-    routing,
-    services::{self, ApplicationContext, ServiceContext, factory::BoxFactory},
+    routing::{self, Rib},
+    services::{self, Application, factory::BoxFactory},
 };
 
 mod record;
+mod register;
 mod sink;
 
-fn build(factory: BoxFactory, sink: &Arc<Sink>, eid: &Eid) -> services::Result<ServiceImpl> {
-    Ok(match factory {
-        BoxFactory::Service(build) => {
-            ServiceImpl::LowLevel(build(ServiceContext::new(sink.clone(), eid.clone()))?)
-        }
-        BoxFactory::Application(build) => {
-            ServiceImpl::Application(build(ApplicationContext::new(sink.clone(), eid.clone()))?)
-        }
-    })
-}
-
-type PendingService = (ServiceId, BoxFactory);
+/// A configured registration, made on all of its ids or none.
+type PendingService = (Vec<ServiceId>, BoxFactory);
 
 pub struct ServiceRegistryBuilder {
     services: Vec<PendingService>,
@@ -45,27 +39,28 @@ impl ServiceRegistryBuilder {
         }
     }
 
-    /// Refuses every service id that activation would refuse (the
-    /// administrative endpoint, a taken id, a scheme with no node id), so a
-    /// configuration error fails the build instead of surfacing in `start`,
-    /// after storage recovery.
+    /// Refuses every id set that activation would refuse (an empty set, the
+    /// administrative endpoint, a scheme with no node id, an id taken by this
+    /// or an earlier registration), so a configuration error fails the build
+    /// instead of surfacing in `start`, after storage recovery.
     pub fn insert(
         &mut self,
-        service_id: hardy_bpv7::eid::Service,
+        service_ids: Vec<ServiceId>,
         factory: BoxFactory,
         node_ids: &NodeIds,
     ) -> services::Result<()> {
-        if node_ids::service_is_admin_endpoint(&service_id) {
-            return Err(services::Error::AdministrativeEndpoint(
-                service_id.to_string(),
-            ));
+        resolve_endpoints(&service_ids, node_ids)?;
+        if let Some(taken) = service_ids.iter().find(|service_id| {
+            self.services
+                .iter()
+                .any(|(ids, _)| ids.contains(service_id))
+        }) {
+            return Err(services::Error::ServiceIdInUse(taken.to_string()));
         }
-        if self.services.iter().any(|(id, _)| *id == service_id) {
-            return Err(services::Error::ServiceIdInUse(service_id.to_string()));
+        for service_id in &service_ids {
+            info!(%service_id, "inserted service");
         }
-        node_ids.resolve_eid(&service_id)?;
-        info!("Inserted service: {service_id}");
-        self.services.push((service_id, factory));
+        self.services.push((service_ids, factory));
         Ok(())
     }
 
@@ -102,15 +97,15 @@ impl ServiceRegistry {
         dispatcher: &Arc<dispatcher::Dispatcher>,
     ) {
         let pending = core::mem::take(&mut *self.pending.lock());
-        for (service_id, factory) in pending {
-            // The service id was validated at build, so a failure here is a
-            // factory refusing its endpoint, or an id a runtime registration
-            // claimed first.
+        for (service_ids, factory) in pending {
+            // The ids were validated at build, so a failure here is a
+            // factory refusing its endpoints, or an id a runtime
+            // registration claimed first.
             if let Err(e) = self
-                .register(&service_id, factory, node_ids, rib, dispatcher)
+                .register(&service_ids, factory, node_ids, rib, dispatcher)
                 .await
             {
-                error!("Failed to activate configured service {service_id}: {e}");
+                error!(?service_ids, error = %e, "failed to activate configured service");
             }
         }
     }
@@ -139,13 +134,14 @@ impl ServiceRegistry {
         dispatcher: &Arc<dispatcher::Dispatcher>,
     ) -> services::Result<Eid> {
         self.register(
-            &service_id,
+            &[service_id],
             BoxFactory::service(service),
             node_ids,
             rib,
             dispatcher,
         )
         .await
+        .map(single_eid)
     }
 
     pub async fn register_application(
@@ -157,7 +153,46 @@ impl ServiceRegistry {
         dispatcher: &Arc<dispatcher::Dispatcher>,
     ) -> services::Result<Eid> {
         self.register(
-            &service_id,
+            &[service_id],
+            BoxFactory::application(application),
+            node_ids,
+            rib,
+            dispatcher,
+        )
+        .await
+        .map(single_eid)
+    }
+
+    /// Registers one service on every id in `service_ids`, all or none.
+    pub async fn register_service_endpoints(
+        self: &Arc<Self>,
+        service_ids: &[ServiceId],
+        service: Arc<dyn services::Service>,
+        node_ids: &NodeIds,
+        rib: &Arc<Rib>,
+        dispatcher: &Arc<Dispatcher>,
+    ) -> services::Result<Vec<Eid>> {
+        self.register(
+            service_ids,
+            BoxFactory::service(service),
+            node_ids,
+            rib,
+            dispatcher,
+        )
+        .await
+    }
+
+    /// Registers one application on every id in `service_ids`, all or none.
+    pub async fn register_application_endpoints(
+        self: &Arc<Self>,
+        service_ids: &[ServiceId],
+        application: Arc<dyn Application>,
+        node_ids: &NodeIds,
+        rib: &Arc<Rib>,
+        dispatcher: &Arc<Dispatcher>,
+    ) -> services::Result<Vec<Eid>> {
+        self.register(
+            service_ids,
             BoxFactory::application(application),
             node_ids,
             rib,
@@ -197,85 +232,6 @@ impl ServiceRegistry {
         hardy_bpv7::eid::Service::Ipn(id)
     }
 
-    async fn register(
-        self: &Arc<Self>,
-        service_id: &hardy_bpv7::eid::Service,
-        factory: BoxFactory,
-        node_ids: &node_ids::NodeIds,
-        rib: &Arc<routing::Rib>,
-        dispatcher: &Arc<dispatcher::Dispatcher>,
-    ) -> services::Result<Eid> {
-        if node_ids::service_is_admin_endpoint(service_id) {
-            return Err(services::Error::AdministrativeEndpoint(
-                service_id.to_string(),
-            ));
-        }
-        let eid = node_ids.resolve_eid(service_id)?;
-        if !self.services.claim(service_id.clone()) {
-            return Err(services::Error::ServiceIdInUse(service_id.to_string()));
-        }
-
-        let sink = Arc::new(Sink {
-            service: Once::new(),
-            eid: eid.clone(),
-            registry: self.clone(),
-            rib: rib.clone(),
-            dispatcher: dispatcher.clone(),
-        });
-        let service =
-            build(factory, &sink, &eid).inspect_err(|_| self.services.release(service_id))?;
-        let service = self.publish(service, service_id, &eid, dispatcher)?;
-        sink.service.call_once(|| Arc::downgrade(&service));
-
-        let _ = rib.add_service(eid.clone(), service.clone()).await;
-
-        let handle = Box::new(SinkHandle(sink));
-        match &service.service {
-            ServiceImpl::LowLevel(s) => s.on_register(&eid, handle).await,
-            ServiceImpl::Application(a) => a.on_register(&eid, handle).await,
-        }
-        // The post-registration poll is spawned, never awaited inline: a
-        // sink whose event buffer drains only after registration returns —
-        // the gRPC-bridge shape — would deadlock registration against its
-        // own announcements. Overlapping polls are safe: the poll claims
-        // each bundle out of WaitingForService with a status CAS.
-        {
-            let dispatcher = dispatcher.clone();
-            let eid = eid.clone();
-            hardy_async::spawn!(self.tasks, "post_registration_poll", async move {
-                dispatcher.poll_service_waiting(&eid).await;
-            });
-        }
-        metrics::gauge!("bpa.service.registered").increment(1.0);
-        Ok(eid)
-    }
-
-    /// Files a built service against its claim and starts its delivery queue.
-    ///
-    /// Nothing reachable is ever half-built: the service is constructed
-    /// complete and only then filed against its claim, so the RIB only sees a
-    /// deliverable service. The channel's creation-time poll recovers any
-    /// DeliverPending bundles left by an earlier registration at the same EID.
-    fn publish(
-        &self,
-        service: ServiceImpl,
-        service_id: &ServiceId,
-        eid: &Eid,
-        dispatcher: &Arc<Dispatcher>,
-    ) -> services::Result<Arc<Service>> {
-        let (tx, rx) = dispatcher.new_delivery_channel(eid);
-        let service = Service::new(service, service_id.clone(), eid.clone(), tx);
-        if !self.services.file(service_id, service.clone()) {
-            // A shutdown took the claim while the factory ran. Close the
-            // unreached service's channel: it spawned its storage poller at
-            // creation, and dropping the sender does not close it.
-            service.close_queue();
-            return Err(services::Error::Disconnected);
-        }
-        dispatcher.start_delivery_queue(service.clone(), rx);
-        Ok(service)
-    }
-
     async fn unregister(
         &self,
         service: Arc<Service>,
@@ -311,8 +267,8 @@ impl ServiceRegistry {
         rib.remove_service(&eid, service.clone()).await;
 
         match &service.service {
-            ServiceImpl::LowLevel(svc) => svc.on_unregister().await,
-            ServiceImpl::Application(app) => app.on_unregister().await,
+            ServiceImpl::LowLevel(svc) => svc.on_unregister(&eid).await,
+            ServiceImpl::Application(app) => app.on_unregister(&eid).await,
         }
 
         info!("Unregistered service: {eid}");
@@ -320,11 +276,18 @@ impl ServiceRegistry {
     }
 }
 
+/// The one EID a single-id registration resolved to.
+fn single_eid(mut eids: Vec<Eid>) -> Eid {
+    eids.pop()
+        .trace_expect("a single-id registration resolves exactly one EID")
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
-        bpa::{Bpa, BpaRegistration},
-        services::ServiceFactory,
+        bpa::Bpa,
+        registration::BpaRegistration,
+        services::{ServiceContext, ServiceFactory},
     };
 
     struct TestApp {
@@ -350,9 +313,10 @@ mod tests {
         ) {
             self.sink.call_once(|| sink);
         }
-        async fn on_unregister(&self) {}
+        async fn on_unregister(&self, _endpoint: &Eid) {}
         async fn on_deliver(
             &self,
+            _endpoint: &Eid,
             _bundle_id: &hardy_bpv7::bundle::Id,
             _expiry: time::OffsetDateTime,
             _ack_requested: bool,
@@ -444,10 +408,11 @@ mod tests {
         ) {
         }
 
-        async fn on_unregister(&self) {}
+        async fn on_unregister(&self, _endpoint: &Eid) {}
 
         async fn on_deliver(
             &self,
+            _endpoint: &Eid,
             _bundle_id: &hardy_bpv7::bundle::Id,
             _expiry: time::OffsetDateTime,
             _total_len: u64,
@@ -495,8 +460,9 @@ mod tests {
             seen_tx,
         });
         let result = registry
-            .register(&ID, factory, node_ids, rib, dispatcher)
-            .await;
+            .register(&[ID], factory, node_ids, rib, dispatcher)
+            .await
+            .map(single_eid);
         (result, seen_rx.try_recv().ok())
     }
 
@@ -537,7 +503,7 @@ mod tests {
         for admin in [ServiceId::Ipn(0), ServiceId::Dtn("".into())] {
             let service = BoxFactory::service(Arc::new(TestService));
             assert!(matches!(
-                builder.insert(admin, service, &node_ids),
+                builder.insert(vec![admin], service, &node_ids),
                 Err(services::Error::AdministrativeEndpoint(_))
             ));
         }
@@ -545,7 +511,7 @@ mod tests {
         // The neighbouring non-zero id remains registrable.
         let service = BoxFactory::service(Arc::new(TestService));
         builder
-            .insert(ServiceId::Ipn(1), service, &node_ids)
+            .insert(vec![ServiceId::Ipn(1)], service, &node_ids)
             .expect("ipn service 1 is not the admin endpoint");
     }
 }

@@ -10,8 +10,8 @@ use std::{path::PathBuf, sync::Arc};
 use clap::Parser;
 use hardy_async::{TaskPool, sync::spin::Once};
 use hardy_bpa::{
-    bpa::BpaRegistration,
     cla::{ClaAddressType, ClaInit},
+    registration::BpaRegistration,
 };
 use hardy_bpv7::eid::NodeId;
 use hardy_otel::init;

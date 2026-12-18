@@ -29,7 +29,7 @@ The tests defined here are intended to be run against **all** implementations of
 
 | Test ID | Scenario | Procedure | Expected Result |
 | :--- | :--- | :--- | :--- |
-| **SVC-01** | **Register & Unregister** | 1. Instantiate Service.<br>2. Call `on_register(source, sink)`.<br>3. Call `on_unregister()`. | 1. Service initializes.<br>2. Service cleans up resources. |
+| **SVC-01** | **Register & Unregister** | 1. Instantiate Service.<br>2. Call `on_register(source, sink)`.<br>3. Call `on_unregister(endpoint)`. | 1. Service initializes.<br>2. Service cleans up resources. |
 | **SVC-02** | **Sink Unregister** | 1. Register Service.<br>2. Service calls `sink.unregister()`. | 1. BPA receives unregister request. |
 
 ### Suite B: Reception & Notifications
@@ -38,7 +38,7 @@ The tests defined here are intended to be run against **all** implementations of
 
 | Test ID | Scenario | Procedure | Expected Result |
 | :--- | :--- | :--- | :--- |
-| **SVC-03** | **Receive Bundle** | 1. BPA calls `on_deliver(bundle_id, expiry, ack, stream, total_len)`. | 1. Service processes payload.<br>2. Service acknowledges (if applicable). |
+| **SVC-03** | **Receive Bundle** | 1. BPA calls `on_deliver(endpoint, bundle_id, expiry, total_len, stream)`. | 1. Service processes payload.<br>2. Service acknowledges (if applicable). |
 | **SVC-04** | **Receive Status** | 1. BPA calls `on_status_notify(id, from, kind, reason, time)`. | 1. Service correlates ID with sent bundle.<br>2. Service handles status update. |
 
 ### Suite C: Transmission

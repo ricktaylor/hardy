@@ -16,6 +16,7 @@ use crate::{
 };
 
 /// Which of the two service contracts the registration was made against.
+#[derive(Clone)]
 pub enum ServiceImpl {
     LowLevel(Arc<dyn services::Service>),
     Application(Arc<dyn Application>),

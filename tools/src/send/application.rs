@@ -188,10 +188,11 @@ impl services::Application for Application {
         }
     }
 
-    async fn on_unregister(&self) {}
+    async fn on_unregister(&self, _endpoint: &Eid) {}
 
     async fn on_deliver(
         &self,
+        _endpoint: &Eid,
         bundle_id: &Id,
         _expiry: OffsetDateTime,
         _ack_requested: bool,

@@ -5,8 +5,13 @@
 
 use std::{net::SocketAddr, sync::Arc};
 
-use hardy_bpa::{async_trait, bpa::BpaRegistration, cla};
-use hardy_bpv7::eid::NodeId;
+use hardy_bpa::{
+    async_trait, cla,
+    registration::BpaRegistration,
+    services::{self, Application, Service},
+};
+// Aliased: `Service` is the trait a service implements.
+use hardy_bpv7::eid::{Eid, NodeId, Service as ServiceId};
 
 // A mock CLA Sink that accepts everything and discards it.
 //
@@ -52,7 +57,7 @@ impl cla::Sink for MockSink {
 pub struct MockBpa;
 
 #[async_trait]
-impl hardy_bpa::bpa::BpaRegistration for MockBpa {
+impl BpaRegistration for MockBpa {
     async fn register_cla(
         &self,
         _name: String,
@@ -89,6 +94,22 @@ impl hardy_bpa::bpa::BpaRegistration for MockBpa {
         _service_id: hardy_bpv7::eid::Service,
         _application: Arc<dyn hardy_bpa::services::Application>,
     ) -> hardy_bpa::services::Result<hardy_bpv7::eid::Eid> {
+        unimplemented!("not needed for CLA fuzzing")
+    }
+
+    async fn register_service_endpoints(
+        &self,
+        _service_ids: &[ServiceId],
+        _service: Arc<dyn Service>,
+    ) -> services::Result<Vec<Eid>> {
+        unimplemented!("not needed for CLA fuzzing")
+    }
+
+    async fn register_application_endpoints(
+        &self,
+        _service_ids: &[ServiceId],
+        _application: Arc<dyn Application>,
+    ) -> services::Result<Vec<Eid>> {
         unimplemented!("not needed for CLA fuzzing")
     }
 

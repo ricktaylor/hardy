@@ -61,7 +61,7 @@ impl GrpcServer {
     /// `config.address`.
     pub fn new(
         config: &Config,
-        bpa: Arc<dyn hardy_bpa::bpa::BpaRegistration>,
+        bpa: Arc<dyn hardy_bpa::registration::BpaRegistration>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         if config.services.is_empty() {
             return Err("No gRPC services configured".into());
