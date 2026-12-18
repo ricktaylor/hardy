@@ -19,8 +19,12 @@ instrument = ["tracing/attributes"]
 hardy-bpa = { version = "0.2", path = "../bpa", features = ["serde", "tokio"] }
 hardy-bpv7 = { version = "0.6", path = "../bpv7", features = ["std", "serde"] }
 serde = { version = "1.0", features = ["derive"] }
+rustls-pki-types = { version = "1", features = ["std"] }
 serde_json = "1.0"
-sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "migrate", "macros", "time", "json"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "migrate", "macros", "time", "json", "tls-rustls-aws-lc-rs"] }
 thiserror = "2"
 time = { version = "0.3", features = ["std"] }
 tracing = { version = "0.1", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"

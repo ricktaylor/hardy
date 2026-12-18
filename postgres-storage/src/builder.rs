@@ -4,11 +4,16 @@ use core::{
     fmt::{self, Debug, Formatter},
     num::NonZeroU32,
 };
-use std::time::Duration;
+use std::{
+    fs::read,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
-use sqlx::postgres::PgPoolOptions;
+use rustls_pki_types::{CertificateDer, pem::PemObject};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 
-use super::{Error, PostgresStorage};
+use super::{Error, PostgresStorage, SslMode};
 
 // Pool defaults: 20 connections suits moderate throughput with a single
 // node (scale deployments should size to `worker_threads * 2` or higher),
@@ -36,6 +41,8 @@ pub struct PostgresStorageBuilder {
     idle_timeout: Option<Duration>,
     max_lifetime: Option<Duration>,
     poll_page_size: Option<NonZeroU32>,
+    ssl_mode: Option<SslMode>,
+    ssl_root_cert: Option<PathBuf>,
 }
 
 impl PostgresStorageBuilder {
@@ -48,6 +55,8 @@ impl PostgresStorageBuilder {
             idle_timeout: None,
             max_lifetime: None,
             poll_page_size: None,
+            ssl_mode: None,
+            ssl_root_cert: None,
         }
     }
 
@@ -100,6 +109,26 @@ impl PostgresStorageBuilder {
         self
     }
 
+    /// Sets the TLS mode of the connection, overriding any `sslmode` in the
+    /// database URL or the `PGSSLMODE` environment variable.
+    pub fn ssl_mode(mut self, mode: SslMode) -> Self {
+        self.ssl_mode = Some(mode);
+        self
+    }
+
+    /// Sets the PEM file of CA certificates trusted to verify the server's
+    /// certificate, in addition to the bundled public CAs, overriding any
+    /// `sslrootcert` in the database URL or the `PGSSLROOTCERT`
+    /// environment variable.
+    ///
+    /// The file is read once, by `build()`, which fails unless the TLS mode
+    /// is `VerifyCa` or `VerifyFull`; a changed file applies from the next
+    /// `build()`.
+    pub fn ssl_root_cert(mut self, path: impl Into<PathBuf>) -> Self {
+        self.ssl_root_cert = Some(path.into());
+        self
+    }
+
     /// Connects to the database, optionally running pending migrations
     /// when `upgrade` is `true`. When `upgrade` is `false` the schema is
     /// validated without modification, failing on any pending or unknown
@@ -108,14 +137,25 @@ impl PostgresStorageBuilder {
     /// # Errors
     ///
     /// Fails if no database URL is configured (neither chained nor in the
-    /// `DATABASE_URL` environment variable), if the connection cannot be
-    /// established, or on any migration mismatch.
+    /// `DATABASE_URL` environment variable), if a root certificate file is
+    /// set with a TLS mode that does not verify the server or cannot be
+    /// read as PEM, if the connection cannot be established, or on any
+    /// migration mismatch.
     pub async fn build(self, upgrade: bool) -> Result<PostgresStorage, Error> {
         let database_url = self
             .database_url
             .or_else(|| std::env::var("DATABASE_URL").ok())
             .filter(|url| !url.is_empty())
             .ok_or(Error::NoDatabaseUrl)?;
+
+        let mut connect_options: PgConnectOptions = database_url.parse()?;
+        if let Some(mode) = self.ssl_mode {
+            connect_options = connect_options.ssl_mode(mode.into());
+        }
+        if let Some(path) = &self.ssl_root_cert {
+            let pem = root_cert_pem(path, connect_options.get_ssl_mode())?;
+            connect_options = connect_options.ssl_root_cert_from_pem(pem);
+        }
 
         let pool_options = PgPoolOptions::new()
             .max_connections(
@@ -130,12 +170,31 @@ impl PostgresStorageBuilder {
 
         PostgresStorage::new(
             pool_options,
-            &database_url,
+            connect_options,
             self.poll_page_size.unwrap_or(DEFAULT_POLL_PAGE_SIZE),
             upgrade,
         )
         .await
     }
+}
+
+// Reads the root certificate file up front, so a wrong path or format is
+// reported by name at startup rather than as a failed handshake.
+fn root_cert_pem(path: &Path, mode: PgSslMode) -> Result<Vec<u8>, Error> {
+    if !matches!(mode, PgSslMode::VerifyCa | PgSslMode::VerifyFull) {
+        return Err(Error::RootCertNotVerified { mode });
+    }
+    let pem = read(path).map_err(|source| Error::RootCertRead {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut certs = CertificateDer::pem_slice_iter(&pem).peekable();
+    if certs.peek().is_none() || certs.any(|cert| cert.is_err()) {
+        return Err(Error::RootCertPem {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(pem)
 }
 
 impl Debug for PostgresStorageBuilder {
@@ -153,13 +212,20 @@ impl Debug for PostgresStorageBuilder {
             .field("idle_timeout", &self.idle_timeout)
             .field("max_lifetime", &self.max_lifetime)
             .field("poll_page_size", &self.poll_page_size)
+            .field("ssl_mode", &self.ssl_mode)
+            .field("ssl_root_cert", &self.ssl_root_cert)
             .finish()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::PostgresStorageBuilder;
+    use std::{fs::write, io::ErrorKind, path::Path};
+
+    use sqlx::postgres::PgSslMode;
+    use tempfile::tempdir;
+
+    use super::{Error, PostgresStorageBuilder, SslMode, root_cert_pem};
 
     #[test]
     fn debug_keeps_the_password_out_of_the_connection_url() {
@@ -170,5 +236,64 @@ mod tests {
         assert!(!debug.contains("hunter2"), "{debug}");
         assert!(!debug.contains("db.example"), "{debug}");
         assert!(debug.contains("database_url: Some"), "{debug}");
+    }
+
+    #[test]
+    fn root_cert_with_a_mode_that_does_not_verify_is_refused() {
+        for mode in [
+            PgSslMode::Disable,
+            PgSslMode::Allow,
+            PgSslMode::Prefer,
+            PgSslMode::Require,
+        ] {
+            let result = root_cert_pem(Path::new("/etc/hardy/certs/postgres-ca.pem"), mode);
+            assert!(
+                matches!(result, Err(Error::RootCertNotVerified { mode: m }) if format!("{m:?}") == format!("{mode:?}")),
+                "{mode:?}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_root_cert_is_a_read_error_naming_the_file() {
+        let dir = tempdir().unwrap();
+        let absent = dir.path().join("absent.pem");
+
+        match root_cert_pem(&absent, PgSslMode::VerifyFull) {
+            Err(Error::RootCertRead { path, source }) => {
+                assert_eq!(path, absent);
+                assert_eq!(source.kind(), ErrorKind::NotFound);
+            }
+            other => panic!("expected a read error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn root_cert_without_a_pem_certificate_is_refused() {
+        let dir = tempdir().unwrap();
+        let der = dir.path().join("ca.der");
+        write(&der, [0x30, 0x82, 0x01, 0x0a]).unwrap();
+
+        match root_cert_pem(&der, PgSslMode::VerifyCa) {
+            Err(Error::RootCertPem { path }) => assert_eq!(path, der),
+            other => panic!("expected no PEM certificate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn debug_prints_the_ssl_settings() {
+        let debug = format!(
+            "{:?}",
+            PostgresStorageBuilder::new()
+                .database_url("postgres://hardy:hunter2@db.example/hardy")
+                .ssl_mode(SslMode::VerifyFull)
+                .ssl_root_cert("/etc/hardy/certs/postgres-ca.pem")
+        );
+        assert!(debug.contains("ssl_mode: Some(VerifyFull)"), "{debug}");
+        assert!(
+            debug.contains("/etc/hardy/certs/postgres-ca.pem"),
+            "{debug}"
+        );
+        assert!(!debug.contains("hunter2"), "{debug}");
     }
 }

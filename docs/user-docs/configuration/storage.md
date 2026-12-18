@@ -86,6 +86,8 @@ A duration string is a number and a unit, from nanoseconds to hours (`30s`, `10m
 | `idle-timeout` | Duration string (e.g. `10m`) | `10m` | How long a connection may sit idle before it is closed; must be greater than zero. |
 | `max-lifetime` | Duration string (e.g. `30m`) | `30m` | Maximum lifetime of a pooled connection; must be greater than zero. |
 | `poll-page-size` | Positive integer | `64` | Rows fetched per page in keyset-paginated poll queries. |
+| `ssl-mode` | `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full` | the URL's `sslmode`, else `PGSSLMODE`, else `prefer` | TLS mode of the connection, with libpq's `sslmode` meanings; overrides the URL and `PGSSLMODE`. See [TLS](#postgresql-tls). |
+| `ssl-root-cert` | Path of a PEM file | the URL's `sslrootcert`, else `PGSSLROOTCERT` | CA certificates trusted to verify the server, in addition to the bundled public CAs; overrides the URL and `PGSSLROOTCERT`. Requires `ssl-mode` `verify-ca` or `verify-full`, and is read at startup. See [TLS](#postgresql-tls). |
 
 Example:
 
@@ -102,9 +104,10 @@ The connection URL is passed unchanged to the PostgreSQL driver (`sqlx`), which 
 
 Precedence, from highest to lowest:
 
-1. A parameter given in the connection URL.
-2. Its environment variable.
-3. For the password only, the password file.
+1. For the TLS mode and CA only, `ssl-mode` and `ssl-root-cert`.
+2. A parameter given in the connection URL.
+3. Its environment variable.
+4. For the password only, the password file.
 
 | Variable | Description |
 |----------|-------------|
@@ -115,10 +118,10 @@ Precedence, from highest to lowest:
 | `PGPASSWORD` | Password. |
 | `PGPASSFILE` | Path of the password file. |
 | `PGDATABASE` | Database name. |
-| `PGSSLMODE` | TLS mode. See the note below. |
-| `PGSSLROOTCERT` | Path of the CA certificate used to verify the server. See the note below. |
-| `PGSSLCERT` | Path of the client certificate. See the note below. |
-| `PGSSLKEY` | Path of the client private key. See the note below. |
+| `PGSSLMODE` | TLS mode. See [TLS](#postgresql-tls). |
+| `PGSSLROOTCERT` | Path of the CA certificates used to verify the server. See [TLS](#postgresql-tls). |
+| `PGSSLCERT` | Path of the client certificate. |
+| `PGSSLKEY` | Path of the client private key. |
 | `PGAPPNAME` | `application_name` reported to the server. |
 | `PGOPTIONS` | Extra options sent to the server at connection start (e.g. `-c search_path=hardy`). |
 
@@ -151,8 +154,29 @@ db.internal:5432:hardy:hardy:secret
 
 Prefer a password file to `PGPASSWORD`: a process environment can be read by other local users through `/proc/<pid>/environ`.
 
-!!! note
-    The server is currently built without TLS support for PostgreSQL connections: `sslmode` values `require`, `verify-ca` and `verify-full` fail to connect, `prefer` (the default) connects without TLS, and `PGSSLROOTCERT`, `PGSSLCERT` and `PGSSLKEY` have no effect.
+#### PostgreSQL TLS
+
+The connection to the database can use TLS. With no TLS setting anywhere the mode is `prefer`: the connection uses TLS when the server offers it and is plaintext otherwise, so a local server without TLS keeps working. A production deployment sets `verify-full`, which refuses to connect unless the connection is encrypted and the server's certificate chains to a trusted CA and names the host in the URL. `require` encrypts the connection but does not verify the server, so it does not protect against an attacker in the path.
+
+With `verify-ca` or `verify-full`, the server's certificate is verified against the public CAs built into Hardy and, when `ssl-root-cert` is set, the CAs in that PEM file. A deployment whose database uses a private CA mounts the CA certificate read-only into the container and names it in `ssl-root-cert`. Startup fails, naming the file, if `ssl-root-cert` is set with a mode that does not verify the server (it would be ignored), or if the file cannot be read or holds no PEM certificate. The file is read once, at startup: after the CA changes, restart Hardy. `allow` behaves as `disable`: the driver never falls back to TLS.
+
+```yaml
+storage:
+  metadata:
+    type: postgres
+    database-url: "postgresql://hardy@db.internal/hardy"
+    ssl-mode: verify-full
+    ssl-root-cert: /etc/hardy/certs/postgres-ca.pem
+```
+
+or, from the environment:
+
+```sh
+HARDY_BPA_SERVER_STORAGE__METADATA__SSL_MODE=verify-full
+HARDY_BPA_SERVER_STORAGE__METADATA__SSL_ROOT_CERT=/etc/hardy/certs/postgres-ca.pem
+```
+
+A client certificate for certificate authentication can be given with the URL's `sslcert` and `sslkey`, or `PGSSLCERT` and `PGSSLKEY`.
 
 ## `storage.bundle` — Bundle Data Backend
 

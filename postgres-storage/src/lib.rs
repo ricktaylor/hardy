@@ -9,12 +9,16 @@ applied automatically on startup or validated against the running database.
 */
 
 mod builder;
+mod ssl_mode;
 mod status;
 mod storage;
 
-use sqlx::migrate::MigrateError;
+use std::{io, path::PathBuf};
+
+use sqlx::{migrate::MigrateError, postgres::PgSslMode};
 
 pub use self::builder::PostgresStorageBuilder;
+pub use self::ssl_mode::SslMode;
 pub use self::storage::PostgresStorage;
 
 /// Errors returned by the PostgreSQL metadata storage layer.
@@ -41,6 +45,30 @@ pub enum Error {
         "database schema history does not match this build ({0}); wipe the metadata store, or run the build that wrote it"
     )]
     History(MigrateError),
+    /// A root certificate file is set, but the TLS mode does not verify the
+    /// server's certificate, so the file would be ignored.
+    #[error(
+        "a TLS root certificate is set, but TLS mode {mode:?} does not verify the server's certificate; set the mode to verify-ca or verify-full"
+    )]
+    RootCertNotVerified {
+        /// The TLS mode in effect.
+        mode: PgSslMode,
+    },
+    /// The TLS root certificate file could not be read.
+    #[error("cannot read the TLS root certificate file {}: {source}", path.display())]
+    RootCertRead {
+        /// The file named by `ssl_root_cert`.
+        path: PathBuf,
+        /// The error reading it.
+        source: io::Error,
+    },
+    /// The TLS root certificate file holds no PEM certificate, or one that
+    /// does not parse.
+    #[error("the TLS root certificate file {} holds no PEM certificate", path.display())]
+    RootCertPem {
+        /// The file named by `ssl_root_cert`.
+        path: PathBuf,
+    },
     /// A schema migration failed.
     #[error(transparent)]
     Migration(#[from] MigrateError),

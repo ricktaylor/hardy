@@ -394,10 +394,12 @@ The three-phase recovery protocol follows the BPA's `MetadataStorage` contract. 
 
 Connection strings follow the standard PostgreSQL URI format:
 ```
-postgres://user:password@host:5432/dbname?sslmode=prefer
+postgres://user:password@host:5432/dbname?sslmode=verify-full
 ```
 
-All PostgreSQL connection parameters (SSL modes, client certificates, application name, `search_path`, etc.) are configured via the connection string rather than separate config fields. The URL is parsed by `sqlx`, which takes any parameter the URL omits from the standard libpq environment variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`, …), and a password still missing after that from the password file, so deployments can supply credentials outside the URL. Parameters present in the URL take precedence. `sqlx` is built without a TLS feature, so `sslmode` values that require TLS fail to connect.
+All PostgreSQL connection parameters (SSL modes, client certificates, application name, `search_path`, etc.) are configured via the connection string rather than separate config fields. The URL is parsed by `sqlx`, which takes any parameter the URL omits from the standard libpq environment variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`, …), and a password still missing after that from the password file, so deployments can supply credentials outside the URL. Parameters present in the URL take precedence.
+
+The connection uses TLS through `sqlx`'s `tls-rustls-aws-lc-rs` feature, the rustls provider the rest of the workspace uses, and verifies the server against the bundled public CAs (`webpki-roots`). The builder's `ssl_mode` and `ssl_root_cert` set the TLS mode and an extra PEM file of trusted CAs, overriding the URL's `sslmode` and `sslrootcert` and the `PGSSLMODE` and `PGSSLROOTCERT` variables, so a deployment configures TLS in the same configuration file as the rest of the backend. `verify-full` is the production setting; `require` encrypts without verifying the server. `build()` reads the CA file once and hands its contents to `sqlx`, which builds its TLS connector from them on the first connection and keeps it for the life of the pool, so a changed CA needs a restart. Reading the file in `build()` also reports a missing or non-PEM file by name, and `build()` refuses a CA file with a mode below `verify-ca`, since `sqlx` would ignore it. `allow` behaves as `disable` in `sqlx`. The default, `prefer`, falls back to plaintext when the server does not offer TLS.
 
 ## Migrations
 

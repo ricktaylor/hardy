@@ -1,8 +1,8 @@
-#[cfg(feature = "postgres")]
-use std::num::NonZeroU32;
 use std::sync::Arc;
 #[cfg(any(feature = "postgres", feature = "s3"))]
 use std::{env::var, thread::spawn, time::Duration};
+#[cfg(feature = "postgres")]
+use std::{num::NonZeroU32, path::PathBuf};
 
 use bytes::Bytes;
 use hardy_bpa::{
@@ -19,7 +19,7 @@ use hardy_sqlite_storage::SqliteStorage;
 #[cfg(feature = "postgres")]
 use sqlx::{
     AssertSqlSafe, Connection as _,
-    postgres::{PgConnectOptions, PgConnection},
+    postgres::{PgConnectOptions, PgConnection, PgSslMode},
 };
 #[cfg(any(feature = "postgres", feature = "s3"))]
 use tokio::runtime::Builder;
@@ -140,6 +140,42 @@ pub fn postgres_maintenance_options() -> PgConnectOptions {
         .parse::<PgConnectOptions>()
         .expect("invalid TEST_POSTGRES_URL")
         .database("postgres")
+}
+
+/// The default for `TEST_POSTGRES_TLS_URL`.
+#[cfg(feature = "postgres")]
+const DEFAULT_TEST_POSTGRES_TLS_URL: &str = "postgresql://hardy:hardy@localhost:5433";
+
+/// Reads `TEST_POSTGRES_TLS_URL` (default:
+/// `postgresql://hardy:hardy@localhost:5433`), the base URL of the test
+/// server that accepts TCP connections over TLS only, **without** a
+/// database name.
+#[cfg(feature = "postgres")]
+pub fn test_postgres_tls_url() -> String {
+    var("TEST_POSTGRES_TLS_URL").unwrap_or_else(|_| DEFAULT_TEST_POSTGRES_TLS_URL.to_string())
+}
+
+/// Reads `TEST_POSTGRES_TLS_ROOT_CERT` (default: `certs/ca.crt` in this
+/// crate, where the `postgres-tls` compose service writes it), the CA that
+/// signed the TLS test server's certificate.
+#[cfg(feature = "postgres")]
+pub fn test_postgres_tls_root_cert() -> PathBuf {
+    var("TEST_POSTGRES_TLS_ROOT_CERT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/certs/ca.crt")))
+}
+
+/// Options for the maintenance database (`postgres`) of the server named by
+/// `TEST_POSTGRES_TLS_URL`, verifying its certificate against
+/// [`test_postgres_tls_root_cert`].
+#[cfg(feature = "postgres")]
+pub fn postgres_tls_maintenance_options() -> PgConnectOptions {
+    test_postgres_tls_url()
+        .parse::<PgConnectOptions>()
+        .expect("invalid TEST_POSTGRES_TLS_URL")
+        .database("postgres")
+        .ssl_mode(PgSslMode::VerifyFull)
+        .ssl_root_cert(test_postgres_tls_root_cert())
 }
 
 /// Drops its test database, and its test role if it has one, when dropped,

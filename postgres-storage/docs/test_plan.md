@@ -44,6 +44,11 @@ The status codec and the record decoder need no database, so their decoding has 
 | **PG-01** | **Status round trip** | `status.rs` | Encode every status as columns and decode them. | Each status decodes to itself. |
 | **PG-02** | **Status that does not decode** | `status.rs` | Decode, as record 7: a status missing a column, a column out of range, a negative sequence number, and an EID that does not parse. | Each fails with an error naming record 7 and the column, and its `Debug` reads as its `Display`. |
 | **PG-03** | **Stored bundle that does not decode** | `storage.rs` | Decode bytes that are not a stored bundle, as record 7. | Fails with an error naming record 7 and the decode error, and its `Debug` reads as its `Display`. |
+| **PG-04** | **TLS mode mapping** | `ssl_mode.rs` | Convert every `SslMode` to `sqlx`'s `PgSslMode`. | Each maps to the mode of the same name. |
+| **PG-05** | **TLS mode names** | `ssl_mode.rs` | Deserialize the six libpq `sslmode` names, and `verify_full` and `VerifyFull`. | The six parse to their modes; the other two are refused. |
+| **PG-06** | **Root certificate with a mode that does not verify** | `builder.rs` | Read a root certificate with `Disable`, `Allow`, `Prefer` and `Require`. | Each fails with `Error::RootCertNotVerified` naming the mode. |
+| **PG-07** | **Missing root certificate** | `builder.rs` | Read a root certificate file that does not exist, with `VerifyFull`. | Fails with `Error::RootCertRead` naming the file, with an I/O error of kind `NotFound`. |
+| **PG-08** | **Root certificate that is not PEM** | `builder.rs` | Read a file holding DER bytes, with `VerifyCa`. | Fails with `Error::RootCertPem` naming the file. |
 
 §4.1 adds integration tests for one behaviour that does need a database and is Hardy's rather than `sqlx`'s: the backend passes its database URL to `sqlx` unchanged, and operators rely on that handoff. PG-ENV-01, PG-ENV-02 and PG-ENV-04 pin Hardy's contract that the URL reaches `sqlx` unmodified and the libpq environment is honoured; PG-ENV-03 pins `sqlx`'s own merge order, which the user documentation states, and is kept because it is cheap.
 
@@ -62,13 +67,28 @@ The user documentation states that the database URL is passed to `sqlx` unchange
 
 The tests need a PostgreSQL instance with password authentication; `TEST_POSTGRES_URL` must be a TCP URL naming a role allowed to create roles and databases.
 
+### 4.2 TLS Connections
+
+The backend connects over TLS, and the builder's `ssl_mode` and `ssl_root_cert` override the `sslmode` and `sslrootcert` of the URL and the libpq environment. These tests run against a server that accepts TCP connections over TLS only, so a build without TLS support fails PG-TLS-01 and PG-TLS-02, a builder that drops `ssl_mode` fails PG-TLS-03 or PG-TLS-04, and one that drops `ssl_root_cert` fails PG-TLS-02. They live in `tests/storage/tests/postgres_tls.rs`, and each runs against its own database.
+
+| Test ID | Scenario | Expected Result |
+| :--- | :--- | :--- |
+| **PG-TLS-01** | `ssl_mode(Require)`. | `build()` connects and applies migrations. |
+| **PG-TLS-02** | `ssl_mode(VerifyFull)`, `ssl_root_cert` names the CA that signed the server's certificate. | `build()` connects and applies migrations. |
+| **PG-TLS-03** | URL with `sslmode=require`; `ssl_mode(Disable)`. | `build()` fails with SQLSTATE `28000` (`invalid_authorization_specification`): the override applies and the server refuses plaintext. |
+| **PG-TLS-04** | `ssl_mode(VerifyFull)`, no root certificate. | `build()` fails with `sqlx::Error::Io` of kind `InvalidData` carrying `rustls::Error::InvalidCertificate(UnknownIssuer)`: the bundled public CAs do not trust the server. |
+
+The tests need the `postgres-tls` compose service: `TEST_POSTGRES_TLS_URL` (default `postgresql://hardy:hardy@localhost:5433`) names it, and `TEST_POSTGRES_TLS_ROOT_CERT` (default `tests/storage/certs/ca.crt`, which the service generates) names its CA.
+
 ## 5. Execution
 
 ```sh
 # Status codec unit tests
 cargo test -p hardy-postgres-storage
 
-# Generic harness (covers trait contract) and PG-ENV-01..04 — requires running PostgreSQL
+# Generic harness (covers trait contract), PG-ENV-01..04 and PG-TLS-01..04 — requires
+# running PostgreSQL and the TLS-only server
+docker compose --profile tls-tests up -d --wait postgres postgres-tls
 TEST_POSTGRES_URL=postgresql://hardy:hardy@localhost:5432 \
   cargo test -p storage-tests --features postgres
 ```

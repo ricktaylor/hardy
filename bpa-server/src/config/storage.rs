@@ -1,9 +1,15 @@
 #[cfg(feature = "postgres-storage")]
 use core::num::NonZeroU32;
 use core::num::NonZeroUsize;
-#[cfg(any(feature = "sqlite-storage", feature = "localdisk-storage"))]
+#[cfg(any(
+    feature = "sqlite-storage",
+    feature = "localdisk-storage",
+    feature = "postgres-storage"
+))]
 use std::path::PathBuf;
 
+#[cfg(feature = "postgres-storage")]
+use hardy_postgres_storage::SslMode;
 #[cfg(feature = "s3-storage")]
 use hardy_s3_storage::{MultipartThreshold, PartSize};
 #[cfg(feature = "postgres-storage")]
@@ -59,6 +65,16 @@ pub struct PostgresConfig {
     // Rows fetched per page in keyset-paginated poll queries; must be
     // greater than zero.
     pub poll_page_size: Option<NonZeroU32>,
+
+    // TLS mode of the connection (`verify-full` in production); absent
+    // defers to the URL's `sslmode`, then `PGSSLMODE`, then `prefer`.
+    pub ssl_mode: Option<SslMode>,
+
+    // PEM file of CAs trusted to verify the server, in addition to the
+    // bundled public CAs, read at startup; requires `ssl-mode` `verify-ca`
+    // or `verify-full`. Absent defers to the URL's `sslrootcert`, then
+    // `PGSSLROOTCERT`.
+    pub ssl_root_cert: Option<PathBuf>,
 }
 
 // A pool timing: jiff's ISO 8601 or friendly duration (`30s`, `1h 30m`,
@@ -315,6 +331,31 @@ mod tests {
                 .connect_timeout,
             None
         );
+    }
+
+    // The TLS settings parse from their libpq names, and absent ones defer
+    // to the database URL.
+    #[test]
+    fn ssl_fields_parse() {
+        let config = parse(
+            r#"{"ssl-mode": "verify-full", "ssl-root-cert": "/etc/hardy/certs/postgres-ca.pem"}"#,
+        )
+        .unwrap();
+        assert_eq!(config.ssl_mode, Some(SslMode::VerifyFull));
+        assert_eq!(
+            config.ssl_root_cert,
+            Some(PathBuf::from("/etc/hardy/certs/postgres-ca.pem"))
+        );
+
+        let config = parse("{}").unwrap();
+        assert_eq!(config.ssl_mode, None);
+        assert_eq!(config.ssl_root_cert, None);
+    }
+
+    #[test]
+    fn unknown_ssl_mode_is_refused() {
+        let err = parse(r#"{"ssl-mode": "on"}"#).unwrap_err();
+        assert_eq!(err.classify(), Category::Data, "{err}");
     }
 
     // Zero and negative durations parse as SignedDurations, so refusing them
