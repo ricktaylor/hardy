@@ -175,7 +175,7 @@ Same three-phase protocol as SQLite:
 
 - Configuring PostgreSQL WAL archiving for point-in-time recovery.
 - Running regular `pg_dump` backups.
-- Using a connection pooler (e.g. PgBouncer) if running multiple Hardy instances against the same database.
+- Giving each Hardy node its own database. Two nodes using one database at once is not safe.
 
 ### A Record That Cannot Be Read
 
