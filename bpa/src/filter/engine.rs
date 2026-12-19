@@ -29,7 +29,6 @@ use hardy_bpv7::{
     editor::Chunk,
     eid::Eid,
     extension_editor::ExtensionEditor,
-    parse::{Parsed, parse},
     status_report::ReasonCode,
 };
 use tracing::{debug, error};
@@ -40,7 +39,10 @@ use super::{
 };
 use crate::{
     Bytes, HashMap,
-    bundle::{Bundle, parse::peekable_payload},
+    bundle::{
+        Bundle,
+        parse::{decode_bcbs, peekable_payload, verify_wire_envelope},
+    },
     keys::KeyProvider,
 };
 
@@ -314,11 +316,9 @@ fn rewrite(
     data: Bytes,
     key_provider: &dyn KeyProvider,
 ) -> Rewritten {
-    let Parsed {
-        data: mut buf,
-        mut bcbs,
-        ..
-    } = parse(data).unwrap_or_else(|e| output_undecodable(hook, e));
+    verify_wire_envelope(&bundle.bpv7, &data).unwrap_or_else(|e| output_undecodable(hook, e));
+    let bcbs = decode_bcbs(&bundle.bpv7, &data).unwrap_or_else(|e| output_undecodable(hook, e));
+    let mut buf = data;
     let mut keys = derive_keys(&bcbs, &bundle, &buf, key_provider);
 
     for entry in rewriters {
@@ -347,18 +347,10 @@ fn rewrite(
         if let Some((new_bundle, chunks)) = finished {
             // Keep the (bundle, data) pair consistent for the next link: the
             // rebuilt block map indexes the rewritten bytes, and keeps the
-            // BPSec coverage stamps of the blocks it carried over. The
-            // record's primary — and with it the bundle id every store
-            // operation is keyed on — is never replaced.
-            let flat = Chunk::flatten_bytes(chunks, take(&mut buf));
-            let Parsed {
-                data: new_buf,
-                bcbs: new_bcbs,
-                ..
-            } = parse(flat).unwrap_or_else(|e| {
-                rewriter_failed(&entry.label, "produced an unparseable bundle", e)
-            });
-            (buf, bcbs) = (new_buf, new_bcbs);
+            // BPSec coverage stamps of the blocks it carried over.
+            // `ExtensionEditor` cannot add, remove, or modify BCBs or
+            // BCB-covered blocks, so `bcbs` remains valid across the edit.
+            buf = Chunk::flatten_bytes(chunks, take(&mut buf));
             bundle.bpv7.blocks = new_bundle.blocks;
             keys = derive_keys(&bcbs, &bundle, &buf, key_provider);
             metrics::counter!("bpa.filter.modified", "hook" => hook).increment(1);
@@ -389,6 +381,7 @@ mod tests {
         crc::CrcType,
         creation_timestamp::CreationTimestamp,
         extension_editor::Error,
+        parse::{Parsed, parse},
         reader::{Availability, ReaderExt},
         status_report::ReasonCode,
     };
