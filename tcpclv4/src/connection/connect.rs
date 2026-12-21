@@ -2,7 +2,7 @@ use core::{
     fmt::{self, Debug, Formatter},
     time::Duration,
 };
-use std::{net::SocketAddr, sync::Arc};
+use std::{io, net::SocketAddr, sync::Arc};
 
 use futures::{SinkExt, Stream, StreamExt};
 use hardy_async::TaskPool;
@@ -19,9 +19,9 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 use trace_err::*;
+use tracing::debug;
 #[cfg(feature = "instrument")]
 use tracing::instrument;
-use tracing::{debug, error};
 
 use crate::{
     codec::{
@@ -157,7 +157,7 @@ impl Connector {
             )
             .await;
 
-            return Err(Error::InvalidProtocol);
+            return Err(Error::TlsRequired);
         }
 
         debug!(%local_addr, %remote_addr, "New TCP (NO-TLS) connection connected");
@@ -182,15 +182,9 @@ impl Connector {
         deadline: Instant,
     ) -> Result<(), Error> {
         let server_name = if let Some(configured_name) = tls_config.server_name() {
-            ServerName::try_from(configured_name.to_string()).map_err(|e| {
-                error!("Invalid configured server name for TLS: {e}");
-                Error::InvalidProtocol
-            })?
+            ServerName::try_from(configured_name.to_string()).map_err(Error::InvalidServerName)?
         } else if remote_addr.ip().is_loopback() {
-            ServerName::try_from("localhost").map_err(|e| {
-                error!("Invalid server name for TLS: {e}");
-                Error::InvalidProtocol
-            })?
+            ServerName::try_from("localhost").map_err(Error::InvalidServerName)?
         } else {
             // A certificate naming a domain rejects an IP.
             ServerName::from(remote_addr.ip())
@@ -206,8 +200,8 @@ impl Connector {
                 Error::PeerTimeout
             })?
             .map_err(|e| {
-                debug!(%local_addr, %remote_addr, "TLS session key negotiation failed: {e}");
-                Error::InvalidProtocol
+                debug!(%local_addr, %remote_addr, error = %e, "TLS session key negotiation failed");
+                handshake_error(e)
             })?;
 
         debug!(%local_addr, %remote_addr, "TLS session key negotiation completed");
@@ -298,7 +292,7 @@ impl Connector {
                 &self.context.task_cancel_token,
             )
             .await;
-            return Err(Error::InvalidProtocol);
+            return Err(Error::ContactFailure);
         }
 
         let (tx, rx) = mpsc::channel(1);
@@ -393,12 +387,24 @@ impl Connector {
     }
 }
 
+// tokio-rustls returns a TLS failure as an `io::Error` that wraps the
+// `rustls::Error`; any other failure of the handshake is transport I/O.
+fn handshake_error(e: io::Error) -> Error {
+    match e.downcast::<rustls::Error>() {
+        Ok(e) => Error::TlsHandshake(e),
+        Err(e) => Error::Io(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use rustls::CertificateError;
     use tokio::{net::TcpListener, spawn, time::sleep};
 
     use super::*;
-    use crate::{codec::SessionTermMessage, connection::context::tests::test_context};
+    use crate::{
+        codec::SessionTermMessage, connection::context::tests::test_context, tls::tests::Pki,
+    };
 
     // UT-TCP-02, RFC 9174 Section 4.3.
     #[tokio::test]
@@ -510,7 +516,131 @@ mod tests {
                 }),
                 "segment_mru {segment_mru}, transfer_mru {transfer_mru}"
             );
-            assert!(matches!(r, Err(Error::InvalidProtocol)), "{r:?}");
+            assert!(matches!(r, Err(Error::ContactFailure)), "{r:?}");
         }
+    }
+
+    // A dialer that trusts only `trusted`'s CA reaches a TLS listener whose
+    // certificate another CA issued, and the dial fails with the verifier's
+    // error rather than as a protocol error.
+    #[tokio::test]
+    async fn active_reports_an_untrusted_peer_certificate() {
+        let trusted = Pki::new("trusted");
+        let other = Pki::new("other");
+        let (cert, key) = other.identity("listener", "localhost");
+        let acceptor = Tls::builder()
+            .ca_certs(other.ca_certs("other"))
+            .identity(cert, key)
+            .build()
+            .unwrap()
+            .acceptor()
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0u8; 6];
+            stream.read_exact(&mut header).await.unwrap();
+            stream.write_all(b"dtn!\x04\x01").await.unwrap();
+            // The dialer aborts the handshake, so the accept fails.
+            _ = acceptor.accept(stream).await;
+        });
+
+        let tls = Tls::builder()
+            .ca_certs(trusted.ca_certs("trusted"))
+            .build()
+            .unwrap();
+        let connector = Connector {
+            tasks: Arc::new(TaskPool::new()),
+            context: test_context(Some(Arc::new(tls))),
+        };
+        let r = connector.connect(&addr).await;
+        // Both fixture CAs have the same empty subject, so the verifier takes
+        // the trusted CA for the issuer and finds the signature does not
+        // match.
+        assert!(
+            matches!(
+                r,
+                Err(Error::TlsHandshake(rustls::Error::InvalidCertificate(
+                    CertificateError::BadSignature
+                )))
+            ),
+            "{r:?}"
+        );
+        server.await.unwrap();
+    }
+
+    // RFC 9174 Section 4.3: a dialer that requires TLS ends the session with
+    // Contact Failure when the peer does not set CAN_TLS, and says why.
+    #[tokio::test]
+    async fn active_reports_a_peer_without_tls_when_tls_is_required() {
+        let pki = Pki::new("p");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0u8; 6];
+            stream.read_exact(&mut header).await.unwrap();
+            stream.write_all(b"dtn!\x04\x00").await.unwrap();
+            let mut peer = MessageCodec::new_framed(stream, 16384);
+            // A generous regression bound: the dialer sends SESS_TERM at
+            // once.
+            timeout(Duration::from_secs(10), peer.next())
+                .await
+                .expect("no SESS_TERM within the bound")
+                .unwrap()
+                .unwrap()
+        });
+
+        let tls = Tls::builder()
+            .ca_certs(pki.ca_certs("p"))
+            .required(true)
+            .build()
+            .unwrap();
+        let connector = Connector {
+            tasks: Arc::new(TaskPool::new()),
+            context: test_context(Some(Arc::new(tls))),
+        };
+        let r = connector.connect(&addr).await;
+        assert!(matches!(r, Err(Error::TlsRequired)), "{r:?}");
+        assert_eq!(
+            server.await.unwrap(),
+            Message::SessionTerm(SessionTermMessage {
+                reason_code: SessionTermReasonCode::ContactFailure,
+                ..Default::default()
+            })
+        );
+    }
+
+    // A configured server name that is not a valid DNS name or IP address
+    // fails the dial before the handshake starts.
+    #[tokio::test]
+    async fn active_reports_an_invalid_server_name() {
+        let pki = Pki::new("p");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0u8; 6];
+            stream.read_exact(&mut header).await.unwrap();
+            stream.write_all(b"dtn!\x04\x01").await.unwrap();
+            stream.read_to_end(&mut Vec::new()).await.unwrap();
+        });
+
+        let tls = Tls::builder()
+            .ca_certs(pki.ca_certs("p"))
+            .server_name("not a server name".to_string())
+            .build()
+            .unwrap();
+        let connector = Connector {
+            tasks: Arc::new(TaskPool::new()),
+            context: test_context(Some(Arc::new(tls))),
+        };
+        let r = connector.connect(&addr).await;
+        assert!(matches!(r, Err(Error::InvalidServerName(_))), "{r:?}");
+        server.await.unwrap();
     }
 }

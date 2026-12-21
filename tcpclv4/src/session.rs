@@ -8,6 +8,7 @@ use std::{
 use futures::{Stream, StreamExt as _};
 use hardy_bpa::cla::{Acceptance, ClaAddress, Sink, TransferOutcome};
 use hardy_bpv7::eid::NodeId;
+use rustls::pki_types::InvalidDnsNameError;
 use tokio::{
     spawn,
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
@@ -62,6 +63,26 @@ pub enum Error {
     #[error("the peer is not a TCPCLv4 speaker")]
     InvalidProtocol,
 
+    /// The TLS handshake failed, as on a peer certificate that does not
+    /// verify or a fatal alert from the peer.
+    #[error("TLS handshake failed: {0}")]
+    TlsHandshake(rustls::Error),
+
+    /// The peer's contact header does not set CAN_TLS, and the entity
+    /// requires TLS.
+    #[error("the peer does not offer TLS, which the entity requires")]
+    TlsRequired,
+
+    /// The name to verify the peer's certificate against is not a valid
+    /// server name.
+    #[error("invalid TLS server name: {0}")]
+    InvalidServerName(InvalidDnsNameError),
+
+    /// The peer's SESS_INIT cannot open a session (RFC 9174 Sections 4.7 and
+    /// 4.8), so the entity sent SESS_TERM (Contact Failure).
+    #[error("the peer's SESS_INIT is unacceptable")]
+    ContactFailure,
+
     /// The peer sent SESS_TERM.
     ///
     /// Teardown completes in-flight transfers and replies per RFC 9174 Section
@@ -111,6 +132,10 @@ impl Error {
             Error::PeerTimeout => "peer_timeout".to_string(),
             Error::ShuttingDown => "shutting_down".to_string(),
             Error::InvalidProtocol => "invalid_protocol".to_string(),
+            Error::TlsHandshake(_) => "tls_handshake".to_string(),
+            Error::TlsRequired => "tls_required".to_string(),
+            Error::InvalidServerName(_) => "invalid_server_name".to_string(),
+            Error::ContactFailure => "contact_failure".to_string(),
         }
     }
 }
@@ -881,7 +906,13 @@ where
             Error::PeerHangup => {
                 debug!("Peer hung up, ending session");
             }
-            e @ (Error::PeerTimeout | Error::ShuttingDown | Error::InvalidProtocol) => {
+            e @ (Error::PeerTimeout
+            | Error::ShuttingDown
+            | Error::InvalidProtocol
+            | Error::TlsHandshake(_)
+            | Error::TlsRequired
+            | Error::InvalidServerName(_)
+            | Error::ContactFailure) => {
                 debug!("Session failed: {e:?}, shutting down session");
                 self.shutdown(SessionTermReasonCode::Unknown).await;
             }
