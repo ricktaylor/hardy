@@ -75,6 +75,7 @@ bp ping -v=debug ipn:2.0 192.168.1.10:4556
 | `--no-payload-crc` | -- | Disable CRC on payload block (DTNME compat) |
 | `--tls-insecure` | -- | Accept self-signed TLS certificates |
 | `--tls-ca` | -- | CA bundle directory for TLS |
+| `--tls-cert`, `--tls-key` | -- | Certificate and private key presented when the peer requests client authentication (mutual TLS); need `--tls-ca` or `--tls-insecure` |
 
 ### `bp send`
 
@@ -124,6 +125,7 @@ bp send -W 5s -p hello ipn:2.7 192.168.1.10:4556
 | `--grpc-listen` | `[::1]:50051` | gRPC listen address for external CLAs |
 | `--tls-insecure` | -- | Accept self-signed TLS certificates |
 | `--tls-ca` | -- | CA bundle directory for TLS |
+| `--tls-cert`, `--tls-key` | -- | Certificate and private key presented when the peer requests client authentication (mutual TLS); need `--tls-ca` or `--tls-insecure` |
 
 The peer address is required with a built-in CLA, and refused with an external one, which dials peers of its own.
 

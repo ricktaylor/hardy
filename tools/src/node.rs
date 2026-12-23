@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::anyhow;
-use clap::Args;
+use clap::{ArgGroup, Args};
 use hardy_async::TaskPool;
 use hardy_bpa::{
     bpa::{Bpa, BpaRegistration as _},
@@ -234,6 +234,7 @@ pub enum Transport {
 /// Flattened into each subcommand's own arguments, so the pair that decides
 /// the transport is declared, and read, in one place.
 #[derive(Args, Debug)]
+#[command(group(ArgGroup::new("tls_trust").args(["tls_insecure", "tls_ca"])))]
 pub struct Options {
     /// CLA to use: the built-in `tcpclv4`, or a path to an external CLA binary
     #[arg(long, default_value = "tcpclv4")]
@@ -264,6 +265,23 @@ pub struct Options {
     /// CA certificate directory for TLS (TCPCLv4 only)
     #[arg(long = "tls-ca")]
     tls_ca: Option<PathBuf>,
+
+    /// Certificate (PEM) presented when the peer requests client
+    /// authentication (TCPCLv4 only)
+    ///
+    /// Needs --tls-key, and --tls-ca or --tls-insecure: without TLS there
+    /// is no handshake to present it in.
+    #[arg(
+        long = "tls-cert",
+        value_name = "FILE",
+        requires = "tls_key",
+        requires = "tls_trust"
+    )]
+    tls_cert: Option<PathBuf>,
+
+    /// Private key (PEM: PKCS#8, PKCS#1 or SEC1) of --tls-cert (TCPCLv4 only)
+    #[arg(long = "tls-key", value_name = "FILE", requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
 
     /// Next hop to route the destination through
     /// [default: the destination's own node]
@@ -405,17 +423,21 @@ impl Options {
         let mut builder = Tcpclv4::builder();
 
         // TLS is required as soon as --tls-insecure or --tls-ca asks for it;
-        // the two flags conflict at argument parsing, so at most one is set.
-        // Directory problems surface from build() with pathful messages.
-        if self.tls_insecure {
-            builder = builder.tls(
-                Tls::builder()
-                    .dangerous()
-                    .insecure_skip_verify()
-                    .required(true),
-            );
-        } else if let Some(ca_certs) = &self.tls_ca {
-            builder = builder.tls(Tls::builder().ca_certs(ca_certs.clone()).required(true));
+        // the two flags conflict at argument parsing, so at most one is set,
+        // and --tls-cert is refused without one of them. Directory and
+        // certificate problems surface from build() with pathful messages.
+        let tls = if self.tls_insecure {
+            Some(Tls::builder().dangerous().insecure_skip_verify())
+        } else {
+            self.tls_ca
+                .as_ref()
+                .map(|ca_certs| Tls::builder().ca_certs(ca_certs.clone()))
+        };
+        if let Some(mut tls) = tls {
+            if let (Some(cert_file), Some(key_file)) = (&self.tls_cert, &self.tls_key) {
+                tls = tls.identity(cert_file.clone(), key_file.clone());
+            }
+            builder = builder.tls(tls.required(true));
         }
 
         let cla = Arc::new(
@@ -517,7 +539,7 @@ impl Node {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
+    use clap::{Parser, error::ErrorKind};
 
     use super::{
         Cla, Eid, Endpoint, NodeId, Options, ParseClaError, ParseEndpointError, ParseSourceError,
@@ -587,6 +609,40 @@ mod tests {
                 cla: Path::new("./cla").to_path_buf(),
                 peer: "127.0.0.1:4556".parse().unwrap(),
             }
+        );
+    }
+
+    fn parse_error(args: &[&str]) -> ErrorKind {
+        Args::try_parse_from(["bp"].iter().chain(args))
+            .expect_err("the arguments are refused")
+            .kind()
+    }
+
+    // A client certificate is presented only in a TLS handshake, so one
+    // given without --tls-ca or --tls-insecure is refused rather than
+    // silently unused, and a certificate is never given without its key.
+    #[test]
+    fn a_client_certificate_needs_its_key_and_tls() {
+        let peer = "127.0.0.1:4556";
+        for trust in [&["--tls-ca", "ca"][..], &["--tls-insecure"]] {
+            let identity = ["--tls-cert", "c", "--tls-key", "k"];
+            let args = Args::try_parse_from(["bp", peer].iter().chain(trust).chain(&identity))
+                .expect("a certificate, its key and a trust policy parse")
+                .node;
+            assert_eq!(args.tls_cert.as_deref(), Some(Path::new("c")));
+            assert_eq!(args.tls_key.as_deref(), Some(Path::new("k")));
+        }
+        assert_eq!(
+            parse_error(&[peer, "--tls-cert", "c", "--tls-key", "k"]),
+            ErrorKind::MissingRequiredArgument
+        );
+        assert_eq!(
+            parse_error(&[peer, "--tls-ca", "ca", "--tls-cert", "c"]),
+            ErrorKind::MissingRequiredArgument
+        );
+        assert_eq!(
+            parse_error(&[peer, "--tls-ca", "ca", "--tls-key", "k"]),
+            ErrorKind::MissingRequiredArgument
         );
     }
 
