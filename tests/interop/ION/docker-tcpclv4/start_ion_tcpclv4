@@ -1,0 +1,138 @@
+#!/bin/bash
+# ION TCPCLv4 interop entrypoint
+#
+# Starts ION with one TCPCLv4 duct, "hardy", to node REMOTE_NODE, and runs
+# the tcpclv4_agent that carries the duct's single TCPCL session.
+#
+# Environment variables:
+#   ION_NODE_NUM   - Node number for IPN EID (default: 2)
+#   REMOTE_NODE    - Hardy's node number (default: 1)
+#   TCPCL_LISTEN   - HOST:PORT the agent listens on (passive), or
+#   TCPCL_CONNECT  - HOST:PORT the agent dials (active); exactly one is set
+#   TLS_CERT_FILE  - Certificate (PEM) the agent presents
+#   TLS_KEY_FILE   - Private key (PEM) of TLS_CERT_FILE
+#   TLS_CA_FILE    - CA certificate(s) (PEM) that verify Hardy's certificate
+#
+# With the TLS variables set, the agent requires TLS, presents TLS_CERT_FILE,
+# and verifies Hardy's certificate against TLS_CA_FILE: in both roles it
+# requires a certificate whose id-on-bundleEID matches the Node ID Hardy
+# sends in SESS_INIT, and when dialling it also checks the certificate
+# against the dialled address.
+
+set -e
+
+ION_NODE_NUM=${ION_NODE_NUM:-2}
+REMOTE_NODE=${REMOTE_NODE:-1}
+TCPCL_LISTEN=${TCPCL_LISTEN:-}
+TCPCL_CONNECT=${TCPCL_CONNECT:-}
+TLS_CERT_FILE=${TLS_CERT_FILE:-}
+TLS_KEY_FILE=${TLS_KEY_FILE:-}
+TLS_CA_FILE=${TLS_CA_FILE:-}
+
+if [ -n "$TCPCL_LISTEN" ] && [ -z "$TCPCL_CONNECT" ]; then
+    ENDPOINT=(--listen "$TCPCL_LISTEN")
+elif [ -n "$TCPCL_CONNECT" ] && [ -z "$TCPCL_LISTEN" ]; then
+    ENDPOINT=(--connect "$TCPCL_CONNECT")
+else
+    echo "Set exactly one of TCPCL_LISTEN and TCPCL_CONNECT" >&2
+    exit 1
+fi
+
+TLS_ARGS=()
+TLS_MODE="disabled"
+if [ -n "$TLS_CERT_FILE" ] && [ -n "$TLS_KEY_FILE" ] && [ -n "$TLS_CA_FILE" ]; then
+    TLS_ARGS=(--tls-cert "$TLS_CERT_FILE" --tls-key "$TLS_KEY_FILE" --tls-ca "$TLS_CA_FILE")
+    TLS_MODE="mutual ($TLS_CERT_FILE, peers verified against $TLS_CA_FILE)"
+elif [ -n "$TLS_CERT_FILE$TLS_KEY_FILE$TLS_CA_FILE" ]; then
+    echo "TLS_CERT_FILE, TLS_KEY_FILE and TLS_CA_FILE must be set together" >&2
+    exit 1
+fi
+
+echo "ION TCPCLv4 Interop Testing"
+echo "  Node:        ipn:$ION_NODE_NUM.0"
+echo "  Remote:      ipn:$REMOTE_NODE.0"
+echo "  TCPCLv4:     ${ENDPOINT[*]}"
+echo "  TLS:         $TLS_MODE"
+echo ""
+
+# wmKey and sdrName MUST match ION's compiled-in defaults (65281 and "ion").
+# All fields must be specified: ION zero-initializes unspecified fields
+# rather than using defaults when an ionconfig file is provided.
+cat > /ion/ion.ionconfig << CONF
+wmKey 65281
+sdrName ion
+wmSize 5000000
+configFlags 1
+heapWords 5000000
+CONF
+
+cat > /ion/ion.ionrc << CONF
+1 ${ION_NODE_NUM} ion.ionconfig
+s
+m horizon +0
+a range +0 +86400 ${ION_NODE_NUM} ${ION_NODE_NUM} 0
+a range +0 +86400 ${ION_NODE_NUM} ${REMOTE_NODE} 1
+a range +0 +86400 ${REMOTE_NODE} ${ION_NODE_NUM} 1
+a contact +0 +86400 ${ION_NODE_NUM} ${ION_NODE_NUM} 100000000
+a contact +0 +86400 ${ION_NODE_NUM} ${REMOTE_NODE} 100000000
+a contact +0 +86400 ${REMOTE_NODE} ${ION_NODE_NUM} 100000000
+CONF
+
+cat > /ion/ion.ionsecrc << CONF
+1
+CONF
+
+# The duct name is only the key of the shared-memory pools and control
+# sockets between tcp4cli, tcp4clo and the agent.
+cat > /ion/ion.bprc << CONF
+1
+a scheme ipn 'ipnfw' 'ipnadminep'
+a endpoint ipn:${ION_NODE_NUM}.0 x
+a endpoint ipn:${ION_NODE_NUM}.1 x
+a endpoint ipn:${ION_NODE_NUM}.7 x
+a protocol tcp4 1400 100
+a induct tcp4 hardy 'tcp4cli hardy'
+a outduct tcp4 hardy 'tcp4clo hardy'
+r 'ipnadmin ion.ipnrc'
+s
+CONF
+
+cat > /ion/ion.ipnrc << CONF
+a plan ${REMOTE_NODE} tcp4/hardy
+CONF
+
+# Each task ION spawns closes every descriptor below the soft RLIMIT_NOFILE
+# before it execs (closeAllFileDescriptors in ici/library/platform_sm.c).
+# Docker's default limit can be about a billion, which leaves every daemon
+# stuck in that loop, so the limit is lowered first.
+ulimit -n 65536
+
+cd /ion
+ionadmin ion.ionrc
+ionsecadmin ion.ionsecrc
+bpadmin ion.bprc
+
+echo "ION started; starting tcpclv4_agent"
+
+# The agent waits up to 30 seconds for the duct's pools and control sockets,
+# and an active agent redials every 5 seconds. It logs to stderr, which is
+# the container log.
+tcpclv4_agent --duct hardy --node-id "ipn:${ION_NODE_NUM}.0" "${ENDPOINT[@]}" "${TLS_ARGS[@]}" &
+AGENT_PID=$!
+
+trap 'echo "Shutting down ION..."; kill "$AGENT_PID" 2>/dev/null; bpadmin . 2>/dev/null; ionadmin . 2>/dev/null; killm 2>/dev/null; exit 0' SIGTERM SIGINT
+
+wait "$AGENT_PID" || true
+echo "tcpclv4_agent exited"
+
+# ION daemons report their errors only to ion.log, which is lost with the
+# container.
+echo "--- ION processes ---"
+for comm in /proc/[0-9]*/comm; do
+    read -r name < "$comm" 2>/dev/null && echo "  $name"
+done | sort | uniq -c
+echo "--- /dev/shm ---"
+ls -l /dev/shm
+echo "--- last 60 lines of ion.log ---"
+tail -n 60 /ion/ion.log 2>/dev/null || echo "(no ion.log)"
+exit 1

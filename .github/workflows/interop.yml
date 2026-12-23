@@ -91,6 +91,7 @@ jobs:
           hdtn hdtn-interop HDTN/docker HDTN/docker/Dockerfile
           dtnme dtnme-interop DTNME/docker DTNME/docker/Dockerfile
           ion ion-interop ION/docker ION/docker/Dockerfile
+          ion-tcpclv4 ion-tcpclv4-interop ION/docker-tcpclv4 ION/docker-tcpclv4/Dockerfile
           ud3tn ud3tn-interop ud3tn/docker ud3tn/docker/Dockerfile
           cfs cfs-interop NASA-cFS NASA-cFS/docker/Dockerfile
           unibo-bp unibo-bp-interop Unibo-BP/docker Unibo-BP/docker/Dockerfile
