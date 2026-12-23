@@ -6,7 +6,7 @@
 | **Package** | `tests/interop` |
 | **Requirements Ref** | [REQ-20](../../../docs/requirements.md#req-20-interoperability-with-existing-implementations) |
 | **Test Suite ID** | PLAN-INTEROP-01 |
-| **Version** | 1.3 |
+| **Version** | 1.4 |
 
 ## 1. Introduction
 
@@ -22,6 +22,7 @@ All implemented tests are built on a bidirectional ping/echo pattern. Every peer
 - **TEST 2 (Peer → Hardy)**: The peer's ping/send tool sends bundles to Hardy's echo service.
 - **TEST 3 and TEST 4 (Hardy → Peer, large bundles, IOP-12)**: `bp ping --size` sends 64 KiB and 1 MiB bundles to the peer's echo service and compares each echoed payload byte for byte. Over TCPCLv4, Hardy splits a bundle at the receiver's segment MRU, so these sizes span several segments for every TCPCLv4 peer except DTNME (10 MB segment MRU).
 - **TEST 5 (Peer reports delivery, IOP-07)**: `bp ping --wait-for-delivery-reports` requests every status report on each ping and passes when the peer reports the delivery of every ping.
+- **TEST 6 and TEST 7 (Mutual TLS, IOP-14)**: TEST 1 and TEST 2 over a TCPCLv4 session in which each entity presents a certificate and requires and verifies the other's. The Unibo-BP and DTNME scripts, and `ION/test_ion_mtls.sh` against ION `master`, run them (see §4).
 
 This pattern verifies session establishment, bundle encoding/decoding, CLA framing and segmentation, echo service compatibility in both directions, and delivery status reports. The Hardy baseline in `run_all.sh` runs TEST 1, TEST 3, TEST 4 and TEST 5 against a Hardy echo node as the Hardy-to-Hardy reference. `run_all.sh` also runs the mutual static peer test (IOP-13) and gates its three tests, without a row in the RTT table.
 
@@ -38,6 +39,7 @@ A peer that cannot run a test reports it as `SKIP`, with the reason in §4. A te
 | **IOP-01** | **Session Init** | 1. Start Peer (Passive).<br>2. Start Hardy (Active). | Session established; logs show successful handshake. |
 | **IOP-02** | **Keepalive** | 1. Establish Session.<br>2. Idle for 2x Keepalive interval. | Session remains active. |
 | **IOP-03** | **Graceful Close** | 1. Stop Hardy service. | Hardy sends termination signal; Peer logs "Session Terminated". |
+| **IOP-14** | **Mutual TLS** | 1. Generate a test CA and a certificate for each node signed by it; each side trusts only the CA.<br>2. Start the peer with a TLS listener that requests a client certificate; Hardy pings it with `bp ping --tls-ca --tls-cert --tls-key`, after checking that the peer refuses a dial it should refuse (no certificate for Unibo-BP; a certificate from an untrusted CA for DTNME; both, and a certificate whose `id-on-bundleEID` is not Hardy's Node ID, for ION).<br>3. Start Hardy with `client-auth = "required"`; the peer dials it presenting its certificate and verifying Hardy's, and pings it. | Both pings pass over TLS, each side having verified the other's certificate. Unibo-BP, DTNME and ION `master` (TEST 6 and TEST 7 of `Unibo-BP/test_unibo_bp_ping.sh`, `DTNME/test_dtnme_ping.sh` and `ION/test_ion_mtls.sh`). |
 | **IOP-13** | **Mutual Static Peers** | 1. Run two Hardy nodes, each a `hardy-bpa-server` with a `hardy-tcpclv4-server` sidecar that lists the other sidecar as a static peer.<br>2. Ping through each node to the other node's echo service.<br>3. Restart one sidecar and repeat. | Each BPA holds one TCPCLv4 peer for the other node, at the address its own sidecar dialled; bundles each way ride the sender's dialled session; after the restart, the other sidecar dials again and both hold again. Hardy ↔ Hardy only (`hardy/test_hardy_mutual_peers.sh`, run by `run_all.sh`). |
 
 ### Suite B: Bundle Exchange
@@ -82,12 +84,28 @@ A peer that cannot run a test reports it as `SKIP`, with the reason in §4. A te
 | **HDTN** | TCPCLv4 | A, B | Passing | `HDTN/` |
 | **DTNME** | TCPCLv4 | A, B | Passing | `DTNME/` |
 | **ION** | STCP (via mtcp-cla) | A, B | Passing | `ION/` |
+| **ION `master`** | TCPCLv4 | A (IOP-14 only) | Passing | `ION/docker-tcpclv4/`, `ION/test_ion_mtls.sh` |
 | **ud3tn** | MTCP (via mtcp-cla) | A, B | Passing | `ud3tn/` |
 | **ESA BP** | STCP (via mtcp-cla) | A, B | Passing | `ESA-BP/` |
 | **NASA cFS** | STCP (via mtcp-cla) | A, B | Passing | `NASA-cFS/` |
 | **Unibo-BP** | TCPCLv4 | A, B | Passing | `Unibo-BP/` |
 
 All 8 peer implementations are merged to main and passing 100/100 at 0% loss.
+
+### Mutual TLS per peer
+
+Unibo-BP, DTNME and ION `master` run TEST 6 and TEST 7. Support for TCPCLv4 mutual TLS in each peer, from its source:
+
+| Implementation | Mutual TLS | Notes |
+| :--- | :--- | :--- |
+| **Unibo-BP** | Run | Built with `WITH_TCPCL_TLS=1` (OpenSSL). With `--tls-ca`, its induct and outduct require and verify the peer's certificate (`SSL_VERIFY_FAIL_IF_NO_PEER_CERT`), and its outduct checks the certificate against the address it dials. |
+| **DTNME** | Run | Built `--with-wolfssl`; TLS 1.3 only. Its listener requests a client certificate and verifies one that is presented, but never sets `SSL_VERIFY_FAIL_IF_NO_PEER_CERT`, so TEST 6 checks that an untrusted certificate is refused and only logs what happens to a dial without one. Neither role checks the peer's name or node ID against the certificate. |
+| **HDTN** | Not possible | v3.0.0, and `master` as of 2026-11, verifies the listener's certificate as a dialer but never presents a client certificate, and its listener never requests one. |
+| **ION** | Run, `master` only | 4.2.0, which `test_ion_ping.sh` pins, has TCPCLv3 only and no TLS. `master` as of 2026-12-22 adds a TCPCLv4 agent with OpenSSL mutual TLS, behind `--enable-tcpclv4-external` ("demo prototype"), in no release yet; `ION/test_ion_mtls.sh` builds it as a second image. In both roles the agent requires the peer's certificate and its `id-on-bundleEID` to equal the peer's SESS_INIT Node ID, and when dialling it checks the dialled address. |
+| **dtn7-rs** | Not possible | No TLS. |
+| **ud3tn** | Not possible | TCPCLv3, MTCP, SPP and BIBE only; no TLS. |
+| **NASA cFS (BPLib)** | Not possible | UDP and the cFE Software Bus only; no TCPCL. |
+| **ESA BP** | Unknown | Closed source; the test uses an STCP element written for it. |
 
 ### Large bundles and status reports per peer
 
@@ -131,6 +149,7 @@ Every peer builds and runs in Docker on a single digest-pinned base (`debian:tri
 | Echo service | Round-trip bundle exchange in both directions |
 | CLA framing | TCPCLv4, STCP, and MTCP wire protocols |
 | Large bundles | Multi-segment TCPCLv4 transfers and large STCP/MTCP frames, Hardy → Peer (IOP-12) |
+| TCPCLv4 mutual TLS | Each side presents its certificate and verifies the other's, with Hardy dialling and with Hardy listening under `client-auth = "required"` (IOP-14, Unibo-BP, DTNME and ION `master`) |
 | Delivery status reports | Peer reports the delivery of Hardy's bundles (IOP-07) |
 
 ### NOT covered — requires dedicated tests

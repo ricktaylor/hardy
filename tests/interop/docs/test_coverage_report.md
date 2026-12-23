@@ -25,12 +25,12 @@ Coverage is measured against [`PLAN-INTEROP-01`](test_plan.md).
 
 | Suite | Scope | Planned | Implemented | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| A: Transport Connectivity (IOP-01..03, IOP-13) | Session init, keepalive, graceful close, mutual static peers | 4 | 4 | IOP-01..03 exercised by all ping tests; IOP-13 by `hardy/test_hardy_mutual_peers.sh`, Hardy ↔ Hardy only |
+| A: Transport Connectivity (IOP-01..03, IOP-13, IOP-14) | Session init, keepalive, graceful close, mutual static peers, mutual TLS | 5 | 5 | IOP-01..03 exercised by all ping tests; IOP-13 by `hardy/test_hardy_mutual_peers.sh`, Hardy ↔ Hardy only; IOP-14 by TEST 6 and TEST 7 of `Unibo-BP/test_unibo_bp_ping.sh`, `DTNME/test_dtnme_ping.sh` and `ION/test_ion_mtls.sh` (ION `master`) |
 | B: Bundle Exchange (IOP-04..06) | Hardy→Peer, Peer→Hardy, bidirectional load | 3 | 2 | IOP-04, IOP-05 covered; IOP-06 (100-bundle load) not implemented |
 | C: Administrative Logic (IOP-07..09) | Status reports, hop count, unknown blocks | 3 | 1 | IOP-07 exercised by all 9 ping tests (`status-reports = true`); IOP-08, IOP-09 not implemented |
 | D: BPSec (IOP-10) | BIB-HMAC-SHA256 verification | 1 | 0 | Not implemented |
 | E: Fragmentation (IOP-11) | Reassembly of fragmented bundles | 1 | 0 | Not implemented |
-| **Total** | | **12** | **7** | **58%** |
+| **Total** | | **13** | **8** | **62%** |
 
 Suites A and B are the core interoperability requirement. IOP-07 (delivery status reports) is verified by all ping tests. The remaining gaps (IOP-08, IOP-09, IOP-10, IOP-11) require multi-hop topologies, shared key configuration, or peer-side fragmentation capability that not all implementations support.
 
@@ -45,4 +45,4 @@ Suites A and B are the core interoperability requirement. IOP-07 (delivery statu
 
 ## 5. Conclusion
 
-9 implementations (8 peers + Hardy baseline) pass bidirectional bundle exchange over TCPCLv4, STCP, and MTCP transports. All deliver 100/100 pings at 0% loss. Transport connectivity (IOP-01..03 in Suite A) and basic bundle exchange (Suite B) are verified across all implementations; mutual static peers (IOP-13) are verified Hardy ↔ Hardy only. Administrative logic, BPSec, and fragmentation suites remain unimplemented due to peer capability constraints.
+9 implementations (8 peers + Hardy baseline) pass bidirectional bundle exchange over TCPCLv4, STCP, and MTCP transports. All deliver 100/100 pings at 0% loss. Transport connectivity (IOP-01..03 in Suite A) and basic bundle exchange (Suite B) are verified across all implementations; mutual static peers (IOP-13) are verified Hardy ↔ Hardy only, and TCPCLv4 mutual TLS (IOP-14) with Unibo-BP, DTNME and ION `master`, the only peers that support it. Administrative logic, BPSec, and fragmentation suites remain unimplemented due to peer capability constraints.

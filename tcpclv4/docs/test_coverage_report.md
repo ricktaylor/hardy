@@ -19,9 +19,9 @@ All 9 current Low-Level Requirements 3.1.1 to 3.1.10 derived from REQ-3 are **ve
 | **3.1.4** | Local Node IDs in SESS_INIT | Pass | Interop: IPN node ID exchange with all peers | 3.2 |
 | **3.1.5** | Configurable session parameters | Pass | Interop: negotiated values with all peers | 3.2 |
 | **3.1.6** | Extension items in SESS_INIT | Pass | Interop: passively exercised | 3.2 |
-| **3.1.7** | TLS support | Pass | Interop: TLS-capable peers | 3.2 |
+| **3.1.7** | TLS support | Pass | Interop: mutual TLS with Unibo-BP, DTNME and ION `master`, Hardy dialling and listening (IOP-14) | 3.2 |
 | **3.1.8** | TLS enabled by default | Pass | Interop: default configuration | 3.2 |
-| **3.1.9** | TLS Entity Identification | Pass | Interop: TLS peers | 3.2 |
+| **3.1.9** | TLS Entity Identification | Partial | Interop: DNS Name method, Hardy dialling Unibo-BP, DTNME or ION verifies the name `localhost` (IOP-14); the Network Address method is not exercised | 3.2 |
 | **3.1.10** | Session keepalive | Pass | Interop: long-running tests | 3.2 |
 
 ## 2. Test Inventory

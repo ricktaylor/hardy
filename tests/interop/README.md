@@ -14,6 +14,7 @@ Hardy is tested against 8 peer implementations. Each peer script runs the same n
 | 2 | The peer pings Hardy's echo service |
 | 3, 4 | Hardy pings the peer's echo service with 64 KiB and 1 MiB bundles; each echoed payload must match byte for byte |
 | 5 | The peer reports the delivery of each of Hardy's pings (RFC 9171 §6.1) |
+| 6, 7 | Tests 1 and 2 over TCPCLv4 mutual TLS, each side presenting a certificate and verifying the other's; only the peers that support it run them (see [test_plan.md](docs/test_plan.md#mutual-tls-per-peer)) |
 
 A peer that cannot run a test reports it as skipped; its script states the reason. See each implementation's README for architecture, configuration, and prerequisites.
 
@@ -24,6 +25,7 @@ A peer that cannot run a test reports it as skipped; its script states the reaso
 | [HDTN](HDTN/) | TCPCLv4 | Built-in (service 2047) | Passing | [README](HDTN/README.md) |
 | [DTNME](DTNME/) | TCPCLv4 | echo_me (service 7) | Passing | [README](DTNME/README.md) |
 | [ION](ION/) | STCP (via mtcp-cla) | bpecho (service 7) | Passing | [README](ION/README.md) |
+| [ION master](ION/README.md#mutual-tls-ion-master) | TCPCLv4 (tests 6 and 7 only) | bpecho (service 7) | Passing | [README](ION/README.md#mutual-tls-ion-master) |
 | [ud3tn](ud3tn/) | MTCP (via mtcp-cla) | AAP2 echo agent (service 7) | Passing | [README](ud3tn/README.md) |
 | [ESA BP](ESA-BP/) | STCP (via mtcp-cla) | STCP CLE + echo (service 7) | Passing | [README](ESA-BP/README.md) |
 | [NASA cFS](NASA-cFS/) | STCP (via mtcp-cla) | SB routing echo (service 7) | Passing | [README](NASA-cFS/README.md) |
@@ -41,7 +43,7 @@ A peer that cannot run a test reports it as skipped; its script states the reaso
 ./tests/interop/run_all.sh --log-dir logs    # keep each peer script's full output
 ```
 
-Results are saved to `interop_results.md`: an RTT table for the Hardy-pings-peer direction, and a pass/fail table for every test of every peer. The pass/fail table also holds the three tests of [`hardy/test_hardy_mutual_peers.sh`](hardy/README.md#mutual-static-peers), two Hardy nodes that dial each other, as `Hardy mutual peers`.
+Results are saved to `interop_results.md`: an RTT table for the Hardy-pings-peer direction, and a pass/fail table for every test of every peer. The pass/fail table also holds the three tests of [`hardy/test_hardy_mutual_peers.sh`](hardy/README.md#mutual-static-peers), two Hardy nodes that dial each other, as `Hardy mutual peers`, and the mutual TLS tests of [`ION/test_ion_mtls.sh`](ION/README.md#mutual-tls-ion-master) as `ION master`.
 
 `run_all.sh` exits 1 if any result is unexpected: a failure not listed in `KNOWN_FAILURES` in [`lib/gate.sh`](lib/gate.sh), a listed failure that now passes, or a peer script that fails before printing its summary. Each entry in `KNOWN_FAILURES` carries its reason; remove it when the failure is fixed. Peers without an image (with `--skip-build` or `--no-peer-build`) or without source (ESA-BP) are reported but do not fail the run.
 
