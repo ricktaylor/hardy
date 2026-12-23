@@ -12,6 +12,14 @@
 #   REMOTE_HOST   - Hostname/IP of the remote node; with REMOTE_PORT, adds a
 #                   TCPCLv4 outduct to it (optional)
 #   REMOTE_PORT   - TCPCLv4 port of the remote node (optional)
+#   TLS_CERT_FILE, TLS_KEY_FILE
+#                 - PEM certificate and private key presented by the induct
+#                   and the outduct; when both are set, TCPCLv4 sessions
+#                   offer TLS (optional)
+#   TLS_CA_FILE   - PEM certificate the peer's certificate is verified
+#                   against; with it, Unibo-BP requires a peer certificate
+#                   in both roles (mutual TLS) and, as a dialer, checks it
+#                   names REMOTE_HOST (optional, needs TLS_CERT_FILE)
 #   UNIBO_BP      - Node directory (set by the image)
 
 set -e
@@ -21,11 +29,29 @@ TCPCL_PORT=${TCPCL_PORT:-4556}
 REMOTE_NODE=${REMOTE_NODE:-1}
 REMOTE_HOST=${REMOTE_HOST:-}
 REMOTE_PORT=${REMOTE_PORT:-}
+TLS_CERT_FILE=${TLS_CERT_FILE:-}
+TLS_KEY_FILE=${TLS_KEY_FILE:-}
+TLS_CA_FILE=${TLS_CA_FILE:-}
+
+# The TLS options apply to the induct and the outduct alike.
+TLS_ARGS=()
+if [ -n "$TLS_CERT_FILE" ] && [ -n "$TLS_KEY_FILE" ]; then
+    TLS_ARGS=(--tls-cert "$TLS_CERT_FILE" --tls-key "$TLS_KEY_FILE")
+    if [ -n "$TLS_CA_FILE" ]; then
+        TLS_ARGS+=(--tls-ca "$TLS_CA_FILE")
+        TLS_MODE="mutual (verifies peers against $TLS_CA_FILE)"
+    else
+        TLS_MODE="offered (peers unverified)"
+    fi
+else
+    TLS_MODE="disabled"
+fi
 
 echo "Unibo-BP Interop Testing"
 echo "  Node ID:     $NODE_ID (ipn:$NODE_ID.0)"
 echo "  Echo:        ipn:$NODE_ID.7"
 echo "  TCPCL:       induct on port $TCPCL_PORT"
+echo "  TLS:         $TLS_MODE"
 echo "  Route:       ipn:$REMOTE_NODE.0 via ipn:$REMOTE_NODE.0 (static, contact open 24h)"
 if [ -n "$REMOTE_HOST" ] && [ -n "$REMOTE_PORT" ]; then
     echo "  Outduct:     $REMOTE_HOST:$REMOTE_PORT (TCPCLv4)"
@@ -61,7 +87,7 @@ unibo-bp start \
 retry unibo-bp-admin whoami --scheme ipn >/dev/null
 
 unibo-bp-tcpcl --daemon
-retry unibo-bp-admin tcpcl induct add --port "$TCPCL_PORT"
+retry unibo-bp-admin tcpcl induct add --port "$TCPCL_PORT" "${TLS_ARGS[@]}"
 
 # A neighbour's forwarder sends only while a contact from this node to it is
 # open (cla/src/cla/Peer.cpp sets its transmit rate from the contact, and 0
@@ -89,7 +115,8 @@ if [ -n "$REMOTE_HOST" ] && [ -n "$REMOTE_PORT" ]; then
         --peer "ipn:$REMOTE_NODE.0" \
         --hostname "$REMOTE_HOST" \
         --port "$REMOTE_PORT" \
-        --tcpcl-version 4
+        --tcpcl-version 4 \
+        "${TLS_ARGS[@]}"
 fi
 
 unibo-bp-echo --scheme ipn --daemon
