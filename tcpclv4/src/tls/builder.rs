@@ -196,15 +196,6 @@ impl TlsBuilder {
         if self.node_id_auth != NodeIdAuth::Off && ca_certs.is_none() {
             return Err(Error::NodeIdAuthWithoutAnchors);
         }
-        if self.node_id_auth == NodeIdAuth::Required
-            && self.identity.is_some()
-            && self.client_auth == ClientAuth::Off
-        {
-            warn!(
-                "node-id-auth is required but client-auth is off: dialers present no \
-                certificate, so a listener ends every session it accepts"
-            );
-        }
 
         // The trust anchors serve both directions: judging the peer's
         // certificate when dialing and, when client verification is
@@ -334,6 +325,7 @@ impl TlsBuilder {
 
         Ok(Tls {
             required: self.required,
+            client_auth: self.client_auth,
             node_id_auth: self.node_id_auth,
             server,
             client: Arc::new(client),

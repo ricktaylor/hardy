@@ -26,6 +26,7 @@ pub use self::node_id::NodeIdAuth;
 #[derive(Debug)]
 pub struct Tls {
     required: bool,
+    client_auth: ClientAuth,
     node_id_auth: NodeIdAuth,
     server: Option<Arc<ServerConfig>>,
     client: Arc<ClientConfig>,
@@ -61,6 +62,13 @@ impl Tls {
     // role) nor plaintext (refused by policy).
     pub(crate) fn required_without_identity(&self) -> bool {
         self.required && self.server.is_none()
+    }
+
+    // Whether this material requires node ID authentication but never
+    // requests a dialer's certificate: a listener would then have no
+    // NODE-ID to check and end every session it accepts.
+    pub(crate) fn node_id_auth_without_client_auth(&self) -> bool {
+        self.node_id_auth == NodeIdAuth::Required && self.client_auth == ClientAuth::Off
     }
 
     // Acceptor for the passive (listener) role; `None` when no identity

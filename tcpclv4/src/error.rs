@@ -29,6 +29,16 @@ pub enum Error {
     )]
     RequiredTlsWithoutIdentity,
 
+    /// Listeners are configured with node ID authentication required and
+    /// client authentication off: no dialer presents a certificate, so
+    /// every accepted session would have no NODE-ID to check and end with
+    /// Contact Failure (RFC 9174 Section 4.4.4.3).
+    #[error(
+        "node-id-auth is required but client-auth is off: the listeners would \
+        request no dialer certificate and end every session they accept"
+    )]
+    NodeIdAuthWithoutClientAuth,
+
     /// The entity is already registered with a BPA; the sink and the
     /// bound listener sockets were consumed by the first registration.
     #[error("the entity is already registered")]
