@@ -9,6 +9,12 @@
 #   TCPCL_PORT    - TCPCLv4 listening port (default: 4556)
 #   REMOTE_HOST   - Hostname/IP of remote DTN node (optional)
 #   REMOTE_NODE   - Remote node number (default: 2)
+#   TLS_CERT_FILE - Certificate (PEM) the interface and the link present
+#   TLS_KEY_FILE  - Private key (PEM) of TLS_CERT_FILE
+#   TLS_CA_FILE   - CA certificate(s) (PEM) that verify the peer's certificate
+#
+# With all three TLS variables set, the interface and the link require TLS,
+# present TLS_CERT_FILE and verify the peer's certificate against TLS_CA_FILE.
 #
 # Additional arguments are passed to dtnme.
 
@@ -20,12 +26,28 @@ REMOTE_HOST=${REMOTE_HOST:-}
 REMOTE_NODE=${REMOTE_NODE:-2}
 REMOTE_PORT=${REMOTE_PORT:-$TCPCL_PORT}
 ROUTING_TYPE=${ROUTING_TYPE:-static}
+TLS_CERT_FILE=${TLS_CERT_FILE:-}
+TLS_KEY_FILE=${TLS_KEY_FILE:-}
+TLS_CA_FILE=${TLS_CA_FILE:-}
+
+IFACE_TLS=""
+LINK_TLS=""
+TLS_MODE="disabled"
+if [ -n "$TLS_CERT_FILE" ] && [ -n "$TLS_KEY_FILE" ] && [ -n "$TLS_CA_FILE" ]; then
+    IFACE_TLS="tls_enabled=true require_tls=true tls_iface_cert_file=$TLS_CERT_FILE tls_iface_private_key_file=$TLS_KEY_FILE tls_iface_verify_cert_file=$TLS_CA_FILE"
+    LINK_TLS="tls_enabled=true require_tls=true tls_link_cert_file=$TLS_CERT_FILE tls_link_private_key_file=$TLS_KEY_FILE tls_link_verify_cert_file=$TLS_CA_FILE"
+    TLS_MODE="mutual ($TLS_CERT_FILE, peers verified against $TLS_CA_FILE)"
+elif [ -n "$TLS_CERT_FILE$TLS_KEY_FILE$TLS_CA_FILE" ]; then
+    echo "TLS_CERT_FILE, TLS_KEY_FILE and TLS_CA_FILE must be set together" >&2
+    exit 1
+fi
 
 echo "DTNME Interop Testing"
 echo "  Node ID:     $NODE_ID (ipn:$NODE_ID.0)"
 echo "  Echo:        ipn:$NODE_ID.7"
 echo "  TCP CL:      port $TCPCL_PORT"
 echo "  Routing:     $ROUTING_TYPE"
+echo "  TLS:         $TLS_MODE"
 if [ -n "$REMOTE_HOST" ]; then
     echo "  Remote:      $REMOTE_HOST:$REMOTE_PORT (ipn:$REMOTE_NODE.0)"
 fi
@@ -93,7 +115,7 @@ param set api_send_bp7 true
 param set api_deliver_max_memory_size 2000000
 
 # Convergence layer interfaces - only TCPCLv4 needed for Hardy interop
-interface add tcp0 tcp local_port=\$local_tcp_port
+interface add tcp0 tcp local_port=\$local_tcp_port $IFACE_TLS
 
 EOF
 
@@ -102,7 +124,7 @@ if [ -n "$REMOTE_HOST" ]; then
     cat >> /dtn/conf/dtnme_runtime.cfg << EOF
 # Remote node configuration
 log /dtnme info "Adding remote link to ${REMOTE_HOST}:${REMOTE_PORT}"
-link add remote_link ${REMOTE_HOST}:${REMOTE_PORT} ALWAYSON tcp min_retry_interval=1 max_retry_interval=2
+link add remote_link ${REMOTE_HOST}:${REMOTE_PORT} ALWAYSON tcp min_retry_interval=1 max_retry_interval=2 $LINK_TLS
 route add ipn:${REMOTE_NODE}.* remote_link
 route add dtn://node_${REMOTE_NODE}.dtn/* remote_link
 EOF
