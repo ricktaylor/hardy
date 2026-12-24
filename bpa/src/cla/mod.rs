@@ -492,7 +492,7 @@ pub trait Sink: Send + Sync {
     ///
     /// The BPA will update its routing information accordingly.
     ///
-    /// Returns `Ok(true)` when the adjacency was added, and `Ok(false)` when it was not. An address carries one adjacency per CLA, so a second `add_peer` at an address this CLA already holds is refused, and the node IDs of the existing adjacency are left as they were: a CLA that wants to replace it removes it first. An adjacency removed while it was being added, by `remove_peer` or by the CLA unregistering, also reports `false`, and so does a call made once the CLA has begun unregistering.
+    /// Returns `Ok(true)` when the adjacency was added, and `Ok(false)` when it was not. An address carries one adjacency per CLA, so a second `add_peer` at an address this CLA already holds is refused, and the node IDs of the existing adjacency are left as they were: a CLA that wants to replace it removes it first. An adjacency removed while it was being added, by `remove_peer` or by the CLA unregistering, also reports `false`, and so does a call made once the CLA has begun unregistering. A peer whose `node_ids` include a node ID of this node is refused with `Ok(false)` and nothing is registered for it, since a forward for that node ID would take the bundles addressed to its services.
     async fn add_peer(
         &self,
         cla_addr: ClaAddress,

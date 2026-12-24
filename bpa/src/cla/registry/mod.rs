@@ -343,6 +343,27 @@ impl ClaRegistry {
         cla_addr: ClaAddress,
         node_ids: &[NodeId],
     ) -> bool {
+        // A forward for one of this node's node IDs would win over delivery
+        // to its services, so a peer announcing one is refused whole.
+        if node_ids
+            .iter()
+            .any(|node_id| self.node_ids.is_local(&node_id.clone().into()))
+        {
+            let peer_node = node_ids
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" ");
+            debug!(
+                cla = %cla.name,
+                peer.addr = %cla_addr,
+                peer.node = %peer_node,
+                "peer refused, it announces a node ID of this node"
+            );
+            metrics::counter!("bpa.cla.peer.refused", "cla" => cla.name.clone()).increment(1);
+            return false;
+        }
+
         // Mint the id without publishing anything (reserved against reuse),
         // then claim the address — the adjacency's natural key — so a
         // duplicate exits before any peer state exists.

@@ -1327,6 +1327,68 @@ async fn local_delivery() {
     bpa.shutdown().await;
 }
 
+// A peer that announces this node's own node ID, beside one of its own, is
+// refused, and bundles for a local service are still delivered rather than
+// forwarded to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peer_announcing_own_node_id_is_refused() {
+    let node_id = IpnNodeId {
+        allocator_id: 0,
+        node_number: 1,
+    };
+    let node_ids = NodeIds::try_from([NodeId::Ipn(node_id)].as_slice()).unwrap();
+
+    let bpa = Bpa::builder().node_ids(node_ids).build().await.unwrap();
+    bpa.start(false).await;
+
+    let (app, app_rx) = TestApp::new();
+    bpa.register_application(Service::Ipn(42), app.clone())
+        .await
+        .unwrap();
+
+    let (cla, _forwarded_rx) = PipelineCla::new();
+    bpa.register_cla(
+        "test".to_string(),
+        cla.clone(),
+        None,
+        cla::ClaInit::default(),
+    )
+    .await
+    .unwrap();
+    let sink = cla.sink.get().unwrap();
+
+    let remote_node = NodeId::Ipn(IpnNodeId {
+        allocator_id: 0,
+        node_number: 2,
+    });
+    let peer_addr = cla::ClaAddress::Private("impostor".as_bytes().into());
+    assert!(
+        !sink
+            .add_peer(peer_addr, &[remote_node, NodeId::Ipn(node_id)])
+            .await
+            .unwrap()
+    );
+
+    let remote_source: Eid = "ipn:0.2.1".parse().unwrap();
+    let local_dest: Eid = "ipn:0.1.42".parse().unwrap();
+    let mut inbound = build_bundle(&remote_source, &local_dest, b"Hello local");
+    assert_eq!(
+        sink.dispatch(None, None, &mut inbound).await.unwrap(),
+        cla::Acceptance::Accepted
+    );
+
+    let (source, payload) =
+        // Event-driven wait; the timeout only bounds a regression.
+        tokio::time::timeout(tokio::time::Duration::from_secs(5), app_rx.recv_async())
+            .await
+            .expect("Timeout waiting for local delivery")
+            .expect("Channel closed");
+    assert_eq!(source, remote_source);
+    assert_eq!(payload.as_ref(), b"Hello local");
+
+    bpa.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------
 // Reception report reason codes (RFC 9172 §7.1)
 // ---------------------------------------------------------------------------

@@ -1228,6 +1228,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_reject_forward_own_node() {
+        let store = make_store();
+        let rib = make_rib_from(store.clone());
+        let service = make_service(&store, "ipn:0.1.42");
+        add_route(
+            &rib,
+            "ipn:0.1.42",
+            "services",
+            Action::Internal(InternalAction::Local(service.clone())),
+            1,
+        );
+
+        let result = rib.add_forward(ipn_node(1), 42).await;
+        let pattern: EidPattern = ipn_node(1).into();
+        assert!(
+            matches!(result, Err(Error::ForwardOwnNode(ref p)) if *p == pattern),
+            "Forward for own node should be rejected, got {result:?}"
+        );
+
+        let bundle = make_bundle("ipn:0.1.42");
+        let result = rib.decide(&bundle).action;
+        assert!(
+            matches!(result, Some(DispatchAction::Deliver(ref s)) if Arc::ptr_eq(s, &service)),
+            "Local delivery should be unchanged, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_allow_default_route() {
         let rib = make_rib();
         let result = rib

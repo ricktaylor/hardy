@@ -1,6 +1,9 @@
 use core::cmp::Ordering;
 
-use hardy_bpv7::{eid::Eid, status_report::ReasonCode};
+use hardy_bpv7::{
+    eid::{Eid, NodeId},
+    status_report::ReasonCode,
+};
 use hardy_eid_patterns::EidPattern;
 use smallvec::SmallVec;
 use tracing::trace;
@@ -87,6 +90,14 @@ impl RouteTable {
             if self.node_ids.is_local(next_hop) {
                 return Err(Error::ViaOwnNode(next_hop.clone()));
             }
+        }
+        if matches!(entry.action, Action::Internal(InternalAction::Forward(_)))
+            && Vec::<NodeId>::from(&*self.node_ids)
+                .into_iter()
+                .chain([NodeId::LocalNode])
+                .any(|node_id| pattern.matches(&node_id.into()))
+        {
+            return Err(Error::ForwardOwnNode(pattern));
         }
 
         let mut inserted = false;
@@ -493,7 +504,12 @@ mod tests {
         // A union pairing a specific member with a broad one: the broad
         // member must not drag the specific member's selection rank down.
         let union: EidPattern = "ipn:0.2.*|ipn:**".parse().unwrap();
-        let union_entry = entry(Action::Internal(InternalAction::Forward(1)), "union");
+        // Drop routes tell the two entries apart, as a forward on these broad
+        // patterns matches this node's own node ID and is rejected.
+        let union_entry = entry(
+            Action::Route(RouteAction::Drop(Some(ReasonCode::LifetimeExpired))),
+            "union",
+        );
         assert!(
             table
                 .insert(union.clone(), union_entry.clone(), 10)
@@ -505,7 +521,10 @@ mod tests {
         table
             .insert(
                 "ipn:0.*.*".parse().unwrap(),
-                entry(Action::Internal(InternalAction::Forward(2)), "broad"),
+                entry(
+                    Action::Route(RouteAction::Drop(Some(ReasonCode::DepletedStorage))),
+                    "broad",
+                ),
                 10,
             )
             .unwrap();
@@ -514,14 +533,18 @@ mod tests {
         // most specific pattern in the table and must win.
         let to: Eid = "ipn:0.2.5".parse().unwrap();
         match table.find_recurse(&to, false, &mut Trail::new()) {
-            Some(LookupResult::Forward(peer, _)) => assert_eq!(peer, 1),
+            Some(LookupResult::Drop(reason)) => {
+                assert_eq!(reason, Some(ReasonCode::LifetimeExpired))
+            }
             other => panic!("unexpected lookup result: {other:?}"),
         }
 
         // The union's broad member routes independently.
         let elsewhere: Eid = "ipn:7.7.7".parse().unwrap();
         match table.find_recurse(&elsewhere, false, &mut Trail::new()) {
-            Some(LookupResult::Forward(peer, _)) => assert_eq!(peer, 1),
+            Some(LookupResult::Drop(reason)) => {
+                assert_eq!(reason, Some(ReasonCode::LifetimeExpired))
+            }
             other => panic!("unexpected lookup result: {other:?}"),
         }
 
@@ -533,7 +556,9 @@ mod tests {
                 .is_none()
         );
         match table.find_recurse(&to, false, &mut Trail::new()) {
-            Some(LookupResult::Forward(peer, _)) => assert_eq!(peer, 2),
+            Some(LookupResult::Drop(reason)) => {
+                assert_eq!(reason, Some(ReasonCode::DepletedStorage))
+            }
             other => panic!("unexpected lookup result: {other:?}"),
         }
     }
@@ -566,6 +591,36 @@ mod tests {
         assert!(
             matches!(result, Err(Error::ViaOwnNode(_))),
             "Via own node should be rejected, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_forward_own_node() {
+        let mut table = make_table();
+        let pattern: EidPattern = "ipn:0.1.*".parse().unwrap();
+        let result = table.insert(
+            pattern.clone(),
+            entry(Action::Internal(InternalAction::Forward(42)), "neighbours"),
+            0,
+        );
+        assert!(
+            matches!(result, Err(Error::ForwardOwnNode(ref p)) if *p == pattern),
+            "Forward for own node should be rejected, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_forward_local_node() {
+        let mut table = make_table();
+        let pattern: EidPattern = NodeId::LocalNode.into();
+        let result = table.insert(
+            pattern.clone(),
+            entry(Action::Internal(InternalAction::Forward(42)), "neighbours"),
+            0,
+        );
+        assert!(
+            matches!(result, Err(Error::ForwardOwnNode(ref p)) if *p == pattern),
+            "Forward for the LocalNode sentinel should be rejected, got {result:?}"
         );
     }
 
