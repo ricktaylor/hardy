@@ -23,13 +23,15 @@ ARG UNIBO_BP_REF=f1337d35
 ENV DEBIAN_FRONTEND=noninteractive
 
 # The CMake configure step downloads fmt and CLI11 from GitHub. TLS for
-# TCPCLv4 (WITH_TCPCL_TLS=1, libssl-dev) is not built: the harness runs
-# TCPCLv4 in cleartext, as it does for every other peer.
+# TCPCLv4 (WITH_TCPCL_TLS=1) links OpenSSL: the mutual TLS tests (TESTS 6
+# and 7) need it, and a TCPCL induct or outduct given no certificate still
+# runs in cleartext.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     ca-certificates \
     build-essential \
     cmake \
+    libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # The submodule external/cgr/unibo-cgr has a relative URL (../unibo-cgr), so it
@@ -42,7 +44,7 @@ RUN git clone https://gitlab.com/unibo-dtn/unibo-bp.git . && \
       m=$(sed -n '/^project(/,/)/s/^[[:space:]]*VERSION[[:space:]]\{1,\}\([0-9][0-9.]*\).*/\1/p' CMakeLists.txt | head -1); \
       printf '%s%s\n' "$d" "${m:+ (declared: $m)}"; } > /interop-version
 
-RUN make init && make && make install
+RUN make init WITH_TCPCL_TLS=1 && make && make install
 
 # Runtime stage
 FROM debian:trixie-slim@sha256:28de0877c2189802884ccd20f15ee41c203573bd87bb6b883f5f46362d24c5c2
@@ -51,6 +53,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libstdc++6 \
+    libssl3t64 \
     && rm -rf /var/lib/apt/lists/*
 
 # make install puts the binaries in /usr/local/bin and the shared libraries

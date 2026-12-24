@@ -383,6 +383,21 @@ run_peer "dtn7-rs" dtn7-interop dtn7-rs/test_dtn7rs_ping.sh
 run_peer "HDTN" hdtn-interop HDTN/test_hdtn_ping.sh
 run_peer "DTNME" dtnme-interop DTNME/test_dtnme_ping.sh
 run_peer "ION" ion-interop ION/test_ion_ping.sh
+# ION's TCPCLv4 CLA exists only on ION master, so its mutual TLS tests run
+# against a second image; they send too few pings for a benchmark row.
+if [ "$BUILD_PEERS" = false ] && ! docker image inspect ion-tcpclv4-interop &>/dev/null; then
+    log_warn "ion-tcpclv4-interop Docker image not found, skipping"
+    TEST_RESULTS+=("ION master|-|-|No image|-")
+else
+    log_step "Running ION master mutual TLS test..."
+    ION_MTLS_STATUS=0
+    ION_MTLS_OUTPUT=$("$SCRIPT_DIR/ION/test_ion_mtls.sh" $SKIP_BUILD_FLAG $REFRESH_FLAG 2>&1) || ION_MTLS_STATUS=$?
+    if [ -n "$LOG_DIR" ]; then
+        printf '%s\n' "$ION_MTLS_OUTPUT" > "$LOG_DIR/ION-master-mtls.log"
+    fi
+    record_peer_results "ION master" "$ION_MTLS_STATUS" "$ION_MTLS_OUTPUT"
+    log_info "ION master mutual TLS test complete"
+fi
 run_peer "ud3tn" ud3tn-interop ud3tn/test_ud3tn_ping.sh
 run_peer "NASA cFS" cfs-interop NASA-cFS/test_cfs_ping.sh
 run_peer "Unibo-BP" unibo-bp-interop Unibo-BP/test_unibo_bp_ping.sh
@@ -506,7 +521,7 @@ OUTPUT_FILE="$SCRIPT_DIR/interop_results.md"
     echo "- **Pings**: Received/Transmitted count"
     echo "- **vs Hardy**: Percentage relative to Hardy baseline (100% = same, >100% = slower)"
     echo "- **Verdict**: Known failures are listed, with their reasons, in \`KNOWN_FAILURES\` in \`tests/interop/lib/gate.sh\`"
-    echo "- Hardy, dtn7-rs, HDTN, DTNME, Unibo-BP use TCPCLv4; ud3tn uses MTCP; ION, ESA-BP, NASA cFS use STCP via client CLA"
+    echo "- Hardy, dtn7-rs, HDTN, DTNME, Unibo-BP use TCPCLv4; ud3tn uses MTCP; ION, ESA-BP, NASA cFS use STCP via client CLA; ION master runs only the mutual TLS tests (TCPCLv4) and has no benchmark row"
     echo "- All implementations, including the Hardy baseline, run in Docker on the pinned trixie base, so container/bridge overhead is common to every row"
     echo "- The TCPCLv4 rows are directly comparable; MTCP/STCP rows carry an extra mtcp-cla bridge hop, so 'vs Hardy' reflects transport as well as implementation for those"
 } > "$OUTPUT_FILE"

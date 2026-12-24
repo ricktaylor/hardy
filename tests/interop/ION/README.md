@@ -55,6 +55,23 @@ flowchart LR
 Hardy uses the external `mtcp-cla` binary (in STCP framing mode) since
 ION uses STCP rather than TCPCLv4.
 
+## Mutual TLS (ION master)
+
+`test_ion_mtls.sh` runs Tests 6 and 7 over TCPCLv4 mutual TLS. ION's TCPCLv4 CLA exists only on ION `master`, configured with `--enable-tcpclv4-external`, which ION labels a demo prototype; no ION release has it. The script therefore builds a second image, `ion-tcpclv4-interop`, from `docker-tcpclv4/`, pinned to `master` as of 2026-12-22, and `run_all.sh` reports its tests as `ION master`.
+
+```bash
+./tests/interop/ION/test_ion_mtls.sh
+./tests/interop/ION/test_ion_mtls.sh --skip-build --refresh
+```
+
+ION's CLA is three processes: `tcp4cli` and `tcp4clo`, started by `bpadmin` for the duct `hardy`, and `tcpclv4_agent`, which carries the duct's one TCPCL session and talks to them over shared memory and Unix sockets. The entrypoint `start_ion_tcpclv4` starts the agent listening (`TCPCL_LISTEN`) or dialling (`TCPCL_CONNECT`), and passes `TLS_CERT_FILE`, `TLS_KEY_FILE` and `TLS_CA_FILE` to it as `--tls-cert`, `--tls-key` and `--tls-ca`. With them, the agent requires TLS and a peer certificate in both roles (`SSL_VERIFY_FAIL_IF_NO_PEER_CERT` when listening), requires the certificate's `id-on-bundleEID` to equal the Node ID the peer sends in SESS_INIT (RFC 9174 Section 4.4.3), and when dialling checks the certificate against the dialled address. The container runs in its own IPC namespace, unlike the STCP image's `--ipc=host`. The entrypoint lowers the open-file limit to 65536 before starting ION, as the STCP test does with `--ulimit nofile=65536:65536`: every task ION spawns closes each descriptor below that limit before it execs, and under Docker's default limit the daemons never start.
+
+**Test 6 — Hardy pings ION over mutual TLS:** the agent listens on 4556 and `bpecho` serves `ipn:2.7`. Hardy first dials three times and must be refused each time: with no client certificate, with a certificate from a CA ION does not trust, and with a certificate signed by the test CA for `ipn:3.0`, which does not match the Node ID `ipn:1.0` that Hardy sends. The first two must fail the handshake with the TLS alert ION sends, `CertificateRequired` and `UnknownCA`; an exit code alone would also pass on a local `bp` error. The last is refused at SESS_INIT, after the handshake: the agent ends the session with SESS_TERM reason 4 (Contact Failure), and `bp ping` reports either a failed send or a bundle deleted for want of a route, depending on which comes first. That check therefore requires that `bp ping` gets no reply, waits for the agent to log the end of the dial, and requires that it logged no new session. Hardy then pings with its own certificate; `bp ping --tls-ca` verifies ION's certificate as `localhost`.
+
+**Test 7 — ION pings Hardy over mutual TLS:** Hardy listens on 4556 with `client-auth = "required"`; the agent dials it, verifying Hardy's certificate against `127.0.0.1` and `ipn:1.0`. Once the agent logs a TLS session, `bping` pings `ipn:1.7`.
+
+The certificates are generated on every run by `lib/tls.sh`: a test CA signs one certificate per node, naming it as `DNS:localhost`, `IP:127.0.0.1` and `id-on-bundleEID`.
+
 ## ION Modifications
 
 None.  ION runs unmodified from upstream.  Configuration files are
@@ -67,6 +84,7 @@ the container requires `--ipc=host` and `--privileged` flags.
 
 - Docker (builds the ION container image)
 - Hardy `bp`, `hardy-bpa-server`, and `mtcp-cla` binaries built
+- `openssl`, for `test_ion_mtls.sh`
 
 ## Configuration
 
@@ -88,4 +106,8 @@ ION/
   docker/
     Dockerfile               # Multi-stage ION build from upstream
     start_ion                # Container entrypoint (generates ionrc/bprc/ipnrc configs)
+  test_ion_mtls.sh           # Mutual TLS test runner (ION master, Tests 6 and 7)
+  docker-tcpclv4/
+    Dockerfile               # ION master build with --enable-tcpclv4-external
+    start_ion_tcpclv4        # Container entrypoint (ION configs + tcpclv4_agent)
 ```

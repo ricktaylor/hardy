@@ -168,7 +168,7 @@ The tool instantiates a `Bpa` with minimal configuration and no storage backend.
 
 ### With hardy-tcpclv4
 
-TCPCLv4 is embedded for direct peer connection. The tool establishes a single connection to the specified peer address, sends ping bundles, and receives responses. TLS is supported via `--tls-insecure` and `--tls-ca` options.
+TCPCLv4 is embedded for direct peer connection. The tool establishes a single connection to the specified peer address, sends ping bundles, and receives responses. TLS is supported via `--tls-insecure` and `--tls-ca` options, and mutual TLS by presenting `--tls-cert` and `--tls-key` to a peer that requests client authentication.
 
 ### With hardy-proto
 

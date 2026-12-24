@@ -1,17 +1,17 @@
 # DTN Implementation Ping Benchmark
 
-_Generated 2026-12-15 15:10:42 by `tests/interop/run_all.sh` — do not edit by hand._
+_Generated 2026-12-23 14:18:57 by `tests/interop/run_all.sh` — do not edit by hand._
 
 | Implementation | Version | Min | Avg | Max | Stddev | Loss | Pings | vs Hardy |
 |----------------|---------|-----|-----|-----|--------|------|-------|----------|
-| Hardy | v0.2.0-812-g854505be | 1ms 658us 790ns | 4ms 93us | 12ms 890us 823ns | 3ms 74us | 0% | 20/20 | baseline |
-| dtn7-rs | v0.21.0-20-g7e2ae44 | 42ms 426us 739ns | 46ms 326us | 53ms 939us 492ns | 3ms 236us | 0% | 20/20 | 1131% (slower) |
-| HDTN | v3.0.0 | 41ms 411us 572ns | 44ms 260us | 49ms 398us 172ns | 1ms 955us | 0% | 20/20 | 1081% (slower) |
-| DTNME | 1cbc081 (declared: 1.3.3-2026-10-05) | 41ms 845us 252ns | 46ms 116us | 53ms 575us 931ns | 3ms 542us | 0% | 20/20 | 1126% (slower) |
-| ION | ion-open-source-4.2.0 (declared: 4.2.0) | 2ms 572us 121ns | 4ms 352us | 7ms 348us 783ns | 1ms 486us | 0% | 20/20 | 106% (slower) |
-| ud3tn | v0.15.2 | 44ms 186us 452ns | 47ms 13us | 53ms 598us 44ns | 2ms 320us | 0% | 20/20 | 1148% (slower) |
-| NASA cFS | cFS=v7.0.1 bpnode=v7.0.5 bplib=v7.0.5 | 3ms 257us 594ns | 8ms 335us | 13ms 841us 41ns | 2ms 883us | 0% | 20/20 | 203% (slower) |
-| Unibo-BP | f1337d3 (declared: 1.0.0) | 42ms 485us 901ns | 44ms 467us | 47ms 222us 974ns | 1ms 412us | 0% | 20/20 | 1086% (slower) |
+| Hardy | v0.2.0-866-g4fc1b848 | 1ms 513us 211ns | 2ms 923us | 9ms 506us 795ns | 2ms 138us | 0% | 20/20 | baseline |
+| dtn7-rs | v0.21.0-20-g7e2ae44 | 41ms 66us 871ns | 43ms 428us | 48ms 526us 174ns | 1ms 927us | 0% | 20/20 | 1485% (slower) |
+| HDTN | v3.0.0 | 41ms 752us 842ns | 44ms 697us | 51ms 555us 641ns | 2ms 592us | 0% | 20/20 | 1529% (slower) |
+| DTNME | 1cbc081 (declared: 1.3.3-2026-10-05) | 41ms 895us 725ns | 44ms 854us | 54ms 609us 287ns | 2ms 902us | 0% | 20/20 | 1534% (slower) |
+| ION | ion-open-source-4.2.0 (declared: 4.2.0) | 2ms 292us 196ns | 3ms 704us | 8ms 705us 43ns | 2ms 20us | 0% | 20/20 | 126% (slower) |
+| ud3tn | v0.15.2 | 43ms 423us 609ns | 45ms 760us | 49ms 879us 974ns | 1ms 656us | 0% | 20/20 | 1565% (slower) |
+| NASA cFS | cFS=v7.0.1 bpnode=v7.0.5 bplib=v7.0.5 | 1ms 788us 247ns | 7ms 362us | 13ms 563us 386ns | 3ms 220us | 0% | 20/20 | 251% (slower) |
+| Unibo-BP | f1337d3 (declared: 1.0.0) | 41ms 458us 786ns | 44ms 626us | 48ms 830us 817ns | 2ms 75us | 0% | 20/20 | 1526% (slower) |
 | ESA-BP | not built | - | - | - | - | No source | - | - |
 
 ## Results per test
@@ -40,11 +40,15 @@ _Generated 2026-12-15 15:10:42 by `tests/interop/run_all.sh` — do not edit by 
 | DTNME | 3 | Hardy pings DTNME, 64 KiB | PASS | pass |
 | DTNME | 4 | Hardy pings DTNME, 1 MiB | PASS | pass |
 | DTNME | 5 | DTNME reports delivery to Hardy | FAIL | known failure |
+| DTNME | 6 | Hardy pings DTNME over mutual TLS | PASS | pass |
+| DTNME | 7 | DTNME pings Hardy over mutual TLS | PASS | pass |
 | ION | 1 | Hardy pings ION via STCP | PASS | pass |
 | ION | 2 | ION pings Hardy via STCP | PASS | pass |
 | ION | 3 | Hardy pings ION via STCP, 64 KiB | SKIP | skipped |
 | ION | 4 | Hardy pings ION via STCP, 1 MiB | SKIP | skipped |
 | ION | 5 | ION reports delivery to Hardy | PASS | pass |
+| ION master | 6 | Hardy pings ION over mutual TLS | PASS | pass |
+| ION master | 7 | ION pings Hardy over mutual TLS | PASS | pass |
 | ud3tn | 1 | Hardy pings ud3tn via MTCP | PASS | pass |
 | ud3tn | 2 | ud3tn pings Hardy via MTCP | PASS | pass |
 | ud3tn | 3 | Hardy pings ud3tn via MTCP, 64 KiB | PASS | pass |
@@ -60,12 +64,14 @@ _Generated 2026-12-15 15:10:42 by `tests/interop/run_all.sh` — do not edit by 
 | Unibo-BP | 3 | Hardy pings Unibo-BP, 64 KiB | SKIP | skipped |
 | Unibo-BP | 4 | Hardy pings Unibo-BP, 1 MiB | SKIP | skipped |
 | Unibo-BP | 5 | Unibo-BP reports delivery to Hardy | PASS | pass |
+| Unibo-BP | 6 | Hardy pings Unibo-BP over mutual TLS | PASS | pass |
+| Unibo-BP | 7 | Unibo-BP pings Hardy over mutual TLS | PASS | pass |
 
 ## Notes
 
 - **Pings**: Received/Transmitted count
 - **vs Hardy**: Percentage relative to Hardy baseline (100% = same, >100% = slower)
 - **Verdict**: Known failures are listed, with their reasons, in `KNOWN_FAILURES` in `tests/interop/lib/gate.sh`
-- Hardy, dtn7-rs, HDTN, DTNME, Unibo-BP use TCPCLv4; ud3tn uses MTCP; ION, ESA-BP, NASA cFS use STCP via client CLA
+- Hardy, dtn7-rs, HDTN, DTNME, Unibo-BP use TCPCLv4; ud3tn uses MTCP; ION, ESA-BP, NASA cFS use STCP via client CLA; ION master runs only the mutual TLS tests (TCPCLv4) and has no benchmark row
 - All implementations, including the Hardy baseline, run in Docker on the pinned trixie base, so container/bridge overhead is common to every row
 - The TCPCLv4 rows are directly comparable; MTCP/STCP rows carry an extra mtcp-cla bridge hop, so 'vs Hardy' reflects transport as well as implementation for those

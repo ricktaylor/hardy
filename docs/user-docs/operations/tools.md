@@ -109,6 +109,7 @@ These options apply to the built-in TCPCLv4 CLA only.
 |--------|-------------|
 | `--tls-insecure` | Accept self-signed certificates (testing only). |
 | `--tls-ca` *DIR* | Directory containing CA certificates (PEM). |
+| `--tls-cert` *FILE*, `--tls-key` *FILE* | Certificate and private key (PEM) presented when the peer requests client authentication (mutual TLS). Both are needed, with `--tls-ca` or `--tls-insecure`. |
 
 ### Output
 
@@ -233,6 +234,7 @@ bp send [OPTIONS] DESTINATION [PEER]
 | `--grpc-listen` *ADDR* | gRPC listen address for an external CLA's registration. | `[::1]:50051` |
 | `--tls-insecure` | Accept self-signed TLS certificates (TCPCLv4 only). | Off |
 | `--tls-ca` *DIR* | CA certificate directory for TLS (TCPCLv4 only). | -- |
+| `--tls-cert` *FILE*, `--tls-key` *FILE* | Certificate and private key presented for mutual TLS (TCPCLv4 only); as for `bp ping`. | -- |
 
 ### Output
 

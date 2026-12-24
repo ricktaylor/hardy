@@ -61,10 +61,33 @@ RUN git clone https://github.com/nasa/DTNME.git . && \
       [ -z "$m" ] && [ -f VERSION ] && m=$(head -1 VERSION); \
       printf '%s%s\n' "$d" "${m:+ (declared: $m)}"; } > /interop-version
 
+# TCPCLv4 TLS (TESTS 6 and 7) is compiled in only with --with-wolfssl, which
+# links a wolfSSL built in third_party/wolfssl. DTNME does not ship wolfSSL;
+# third_party/aaa_build_wolfssl.sh holds the configure options it expects.
+# A link or interface without tls_enabled=true still runs cleartext.
+#
+# Since v1.3.2, BundleDaemon.h includes <openssl/evp.h>, which no DTNME source
+# uses. TCPConvergenceLayer.cc includes both BundleDaemon.h and wolfSSL, whose
+# OpenSSL compatibility layer (--enable-opensslextra, which
+# aaa_build_wolfssl.sh sets) defines the same type names, so with that
+# include --with-wolfssl does not compile; the last sed deletes it.
+ARG WOLFSSL_REF=v5.9.6-stable
+RUN git clone --depth 1 --branch ${WOLFSSL_REF} https://github.com/wolfSSL/wolfssl.git third_party/wolfssl && \
+    (cd third_party/wolfssl && ./autogen.sh) && \
+    (cd third_party && bash aaa_build_wolfssl.sh) && \
+    sed -i '/--with-wolfssl if you want/{n;s|^\./configure$|./configure --with-wolfssl|}' step_1_make_gcc_dtnme.sh && \
+    grep -qx '\./configure --with-wolfssl' step_1_make_gcc_dtnme.sh && \
+    sed -i '\|^#include <openssl/evp.h>$|d' servlib/bundling/BundleDaemon.h
+
 # Build DTNME using the provided build script
+# Neither build script fails on a failed step, so the build checks that the
+# installed daemon carries TLS: without it, the daemon holds the message that
+# turns tls_enabled off.
 RUN sh step_1_make_gcc_dtnme.sh && \
     mkdir -p /dtn && \
-    sh step_2_install_dtnme.sh /dtn 1
+    sh step_2_install_dtnme.sh /dtn 1 && \
+    test -x /dtn/bin/dtnme && \
+    ! grep -q 'TLS cannot be enabled unless compiled' /dtn/bin/dtnme
 
 # Runtime stage
 FROM debian:trixie-slim@sha256:28de0877c2189802884ccd20f15ee41c203573bd87bb6b883f5f46362d24c5c2
