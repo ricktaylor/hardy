@@ -32,6 +32,10 @@ pub enum Error {
     #[error("Route via own node {0} rejected")]
     ViaOwnNode(Eid),
 
+    /// A forward was rejected because its pattern matches a node ID of the local node.
+    #[error("forward for own node pattern {0} rejected")]
+    ForwardOwnNode(EidPattern),
+
     /// An internal error occurred.
     #[error(transparent)]
     Internal(#[from] Box<dyn core::error::Error + Send + Sync>),
