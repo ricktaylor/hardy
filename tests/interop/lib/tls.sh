@@ -9,6 +9,18 @@
 # certificate serves both. The files are named .crt and .key rather than .pem;
 # all of them are PEM.
 
+# quiet_openssl ARGS...
+#
+# Runs openssl with ARGS, printing its standard error only when it fails.
+quiet_openssl() {
+    local stderr status=0
+    stderr=$(openssl "$@" 2>&1 >/dev/null) || status=$?
+    if [ "$status" -ne 0 ]; then
+        printf 'openssl %s failed:\n%s\n' "$1" "$stderr" >&2
+    fi
+    return "$status"
+}
+
 # make_tls_ca DIR NAME
 #
 # Writes a self-signed CA certificate and its P-256 private key to
@@ -29,9 +41,9 @@ basicConstraints = critical, CA:TRUE
 keyUsage = critical, keyCertSign, cRLSign
 subjectKeyIdentifier = hash
 CNF
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    quiet_openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
         -days 1 -config "$dir/$name.cnf" \
-        -keyout "$dir/$name.key" -out "$dir/$name.crt" 2>/dev/null
+        -keyout "$dir/$name.key" -out "$dir/$name.crt"
 }
 
 # make_tls_identity DIR NAME NODE_NUM CA_NAME
@@ -64,9 +76,9 @@ subjectKeyIdentifier = hash
 authorityKeyIdentifier = keyid
 subjectAltName = DNS:localhost, IP:127.0.0.1, otherName:1.3.6.1.5.5.7.8.11;IA5:ipn:$node_num.0
 CNF
-    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-        -config "$dir/$name.cnf" -keyout "$dir/$name.key" -out "$dir/$name.csr" 2>/dev/null \
-        && openssl x509 -req -in "$dir/$name.csr" -days 1 \
+    quiet_openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -config "$dir/$name.cnf" -keyout "$dir/$name.key" -out "$dir/$name.csr" \
+        && quiet_openssl x509 -req -in "$dir/$name.csr" -days 1 \
             -CA "$dir/$ca.crt" -CAkey "$dir/$ca.key" -CAcreateserial \
-            -extfile "$dir/$name.cnf" -extensions ext -out "$dir/$name.crt" 2>/dev/null
+            -extfile "$dir/$name.cnf" -extensions ext -out "$dir/$name.crt"
 }
