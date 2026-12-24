@@ -14,7 +14,7 @@ This report summarizes the test planning and execution status for the Hardy proj
 * **Core Logic:** CBOR 74.3% line coverage (100% plan). BPv7 75.6% line coverage (100% plan). EID patterns 64.9% line coverage (85% plan, DTN glob matching known-broken).
 * **BPA:** 74.2% line coverage, 55/59 plan scenarios (93%). 2 stubs remaining (queue selection/fallback). 8 fuzz targets across 5 crates.
 * **Storage:** Generic integration suite covers trait-level CRUD, polling, and recovery for all backends. SQLite 71.8%, localdisk 94.0%, PostgreSQL and S3 via harness (16/16 and 4/4 plan).
-* **Transport:** TCPCLv4 interop-verified with 7 independent implementations + 2 fuzz targets. 8 of 9 LLRs pass; 3.1.9 is not tested (the Network Address method is not exercised).
+* **Transport:** TCPCLv4 interop-verified with 5 other TCPCLv4 implementations + 2 fuzz targets. 8 of 9 LLRs pass; 3.1.9 is not tested (the Network Address method is not exercised).
 * **gRPC Proxies:** Proto crate 31/31 plan tests, 80.4% line coverage.
 * **TVR:** 78.1% line coverage, 137/137 unit tests, 10 system/component integration tests via grpcurl.
 * **Infrastructure:** async 76.1%, OTEL 78.7% line coverage. All plan coverage 100%.
