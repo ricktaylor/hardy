@@ -43,6 +43,9 @@ if [ -n "$TLS_CERT_FILE" ] && [ -n "$TLS_KEY_FILE" ]; then
     else
         TLS_MODE="offered (peers unverified)"
     fi
+elif [ -n "$TLS_CERT_FILE$TLS_KEY_FILE$TLS_CA_FILE" ]; then
+    echo "TLS_CERT_FILE and TLS_KEY_FILE must be set together, and TLS_CA_FILE needs both" >&2
+    exit 1
 else
     TLS_MODE="disabled"
 fi
