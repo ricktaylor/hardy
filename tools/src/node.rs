@@ -417,15 +417,13 @@ impl Options {
         Ok(child)
     }
 
-    async fn dial(&self, bpa: &Bpa, peer: SocketAddr) -> anyhow::Result<()> {
-        // The command only dials, so it never claims the registered listening
-        // port.
+    // The command only dials, so the CLA never claims the registered
+    // listening port.
+    fn tcpclv4(&self) -> Result<Tcpclv4, hardy_tcpclv4::Error> {
         let mut builder = Tcpclv4::builder();
 
-        // TLS is required as soon as --tls-insecure or --tls-ca asks for it;
-        // the two flags conflict at argument parsing, so at most one is set,
-        // and --tls-cert is refused without one of them. Directory and
-        // certificate problems surface from build() with pathful messages.
+        // --tls-insecure and --tls-ca conflict at parsing, and --tls-cert
+        // needs one of them.
         let tls = if self.tls_insecure {
             Some(Tls::builder().dangerous().insecure_skip_verify())
         } else {
@@ -439,10 +437,12 @@ impl Options {
             }
             builder = builder.tls(tls.required(true));
         }
+        builder.build()
+    }
 
+    async fn dial(&self, bpa: &Bpa, peer: SocketAddr) -> anyhow::Result<()> {
         let cla = Arc::new(
-            builder
-                .build()
+            self.tcpclv4()
                 .map_err(|e| anyhow!("Failed to create CLA 'tcpclv4': {e}"))?,
         );
 
@@ -540,6 +540,7 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use clap::{Parser, error::ErrorKind};
+    use hardy_tcpclv4::{self, tls};
 
     use super::{
         Cla, Eid, Endpoint, NodeId, Options, ParseClaError, ParseEndpointError, ParseSourceError,
@@ -626,11 +627,11 @@ mod tests {
         let peer = "127.0.0.1:4556";
         for trust in [&["--tls-ca", "ca"][..], &["--tls-insecure"]] {
             let identity = ["--tls-cert", "c", "--tls-key", "k"];
-            let args = Args::try_parse_from(["bp", peer].iter().chain(trust).chain(&identity))
+            let options = Args::try_parse_from(["bp", peer].iter().chain(trust).chain(&identity))
                 .expect("a certificate, its key and a trust policy parse")
                 .node;
-            assert_eq!(args.tls_cert.as_deref(), Some(Path::new("c")));
-            assert_eq!(args.tls_key.as_deref(), Some(Path::new("k")));
+            assert_eq!(options.tls_cert.as_deref(), Some(Path::new("c")));
+            assert_eq!(options.tls_key.as_deref(), Some(Path::new("k")));
         }
         assert_eq!(
             parse_error(&[peer, "--tls-cert", "c", "--tls-key", "k"]),
@@ -644,6 +645,28 @@ mod tests {
             parse_error(&[peer, "--tls-ca", "ca", "--tls-key", "k"]),
             ErrorKind::MissingRequiredArgument
         );
+    }
+
+    // The certificate given with --tls-cert is the identity the CLA loads,
+    // so a missing file fails the build with its path.
+    #[test]
+    fn the_client_certificate_reaches_the_cla() {
+        let cert_file = "no-such-directory/client.crt";
+        let options = Args::try_parse_from([
+            "bp",
+            "127.0.0.1:4556",
+            "--tls-insecure",
+            "--tls-cert",
+            cert_file,
+            "--tls-key",
+            "k",
+        ])
+        .expect("a certificate, its key and a trust policy parse")
+        .node;
+        assert!(matches!(
+            options.tcpclv4(),
+            Err(hardy_tcpclv4::Error::Tls(tls::Error::LoadCertificate { path, .. })) if path == Path::new(cert_file)
+        ));
     }
 
     // A built-in CLA is named, never guessed, so a misspelt name is not
