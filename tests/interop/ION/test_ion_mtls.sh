@@ -431,8 +431,9 @@ CONFIG
     # bping reports "N bundles transmitted, M bundles received, X% bundle loss"
     STATS_LINE=$(echo "$PING_OUTPUT" | grep "bundle loss" | head -1)
     RECEIVED=$(echo "$STATS_LINE" | sed -E 's/.*, ([0-9]+) bundles received.*/\1/')
-    if [ -n "$RECEIVED" ] && [ "$RECEIVED" -ge 1 ] 2>/dev/null \
-        && echo "$STATS_LINE" | grep -q "0.00% bundle loss"; then
+    # "0.00% bundle loss" also matches inside "20.00% bundle loss", so the
+    # count is what shows that every ping was answered.
+    if [ "$RECEIVED" = "$PING_COUNT" ]; then
         log_info "TEST 7 PASSED: ION received $RECEIVED responses from Hardy over mutual TLS"
         TEST7_RESULT="PASS"
     elif [ -n "$STATS_LINE" ]; then
