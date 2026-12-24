@@ -540,7 +540,7 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use clap::{Parser, error::ErrorKind};
-    use hardy_tcpclv4::{self, tls};
+    use hardy_tcpclv4::tls;
 
     use super::{
         Cla, Eid, Endpoint, NodeId, Options, ParseClaError, ParseEndpointError, ParseSourceError,
