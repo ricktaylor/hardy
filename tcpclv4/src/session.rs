@@ -911,7 +911,10 @@ pub mod tests {
         stream::{Receiver, concat_stream},
     };
     use hardy_bpv7::bundle::Id;
-    use tokio::time::{Instant, sleep};
+    use tokio::{
+        sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+        time::{Instant, sleep},
+    };
 
     use super::*;
     use crate::writer::WriteCommand;
@@ -922,6 +925,7 @@ pub mod tests {
         refuse: bool,
         delay: Option<Duration>,
         dispatched: Mutex<Vec<Bytes>>,
+        added: Option<UnboundedSender<ClaAddress>>,
     }
 
     impl MockSink {
@@ -931,6 +935,7 @@ pub mod tests {
                 refuse: false,
                 delay,
                 dispatched: Mutex::new(Vec::new()),
+                added: None,
             })
         }
 
@@ -940,7 +945,21 @@ pub mod tests {
                 refuse: true,
                 delay: None,
                 dispatched: Mutex::new(Vec::new()),
+                added: None,
             })
+        }
+
+        // A sink that reports the address of every adjacency added.
+        pub fn reporting_adds() -> (Arc<Self>, UnboundedReceiver<ClaAddress>) {
+            let (tx, rx) = unbounded_channel();
+            let sink = Arc::new(Self {
+                fail: false,
+                refuse: false,
+                delay: None,
+                dispatched: Mutex::new(Vec::new()),
+                added: Some(tx),
+            });
+            (sink, rx)
         }
     }
 
@@ -970,7 +989,10 @@ pub mod tests {
             Ok(Acceptance::Accepted)
         }
 
-        async fn add_peer(&self, _cla_addr: ClaAddress, _node_ids: &[NodeId]) -> cla::Result<bool> {
+        async fn add_peer(&self, cla_addr: ClaAddress, _node_ids: &[NodeId]) -> cla::Result<bool> {
+            if let Some(added) = &self.added {
+                _ = added.send(cla_addr);
+            }
             Ok(true)
         }
 

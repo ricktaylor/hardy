@@ -48,7 +48,7 @@ These scenarios verify RFC 9174 protocol logic. All are covered by interop testi
 | **TCP-07** | **Connection Pooling** | — (REQ-13) | Interop: multi-ping connection reuse |
 | **TCP-08** | **Protocol Error** | — | Fuzz: adversarial byte streams (bad magic, invalid messages, truncated frames) |
 | **TCP-09** | **TLS Entity ID** | 3.1.9 | Interop: TLS peers with certificate validation |
-| **TCP-10** | **Node ID Authentication** | 3.1.11 | TODO (not implemented): a peer whose SESS_INIT Node ID does not match its certificate's NODE-ID SAN is refused |
+| **TCP-10** | **Node ID Authentication** | 3.1.11 | Unit tests over loopback TLS, both roles (`src/connection/connect.rs`, `src/connection/context.rs`): under `required` a session whose peer's certificate holds a matching NODE-ID is established, and one whose NODE-ID names another node, is a UTF8String, or is missing, or whose dialer presented no certificate, is ended with Contact Failure; `optional` admits the missing NODE-ID and missing certificate and ends the mismatch; `off` admits the mismatch. Outcome classification and policy in `src/tls/node_id.rs` |
 | **TCP-11** | **Retransmittable Refusal** | 3.1.12 | TODO (not implemented): a transfer the BPA refuses as incomplete is answered with an XFER_REFUSE reason that permits retransmission |
 | **TCP-10** | **Session Extensions** | 3.1.6 | Interop: passively exercised (peers send extensions) |
 | **TCP-12** | **Dial Attempts** | 3.1.1 | Unit test over loopback: a peer that never answers the contact header gets five connections before `connect` gives up with a timeout |

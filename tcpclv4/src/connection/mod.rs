@@ -24,6 +24,8 @@ use trace_err::*;
 use tracing::instrument;
 use tracing::{debug, info, warn};
 
+use crate::tls::node_id::Authentication;
+
 pub mod connect;
 pub mod context;
 pub mod listen;
@@ -108,6 +110,9 @@ struct ConnectionPoolInner {
     /// A later session naming another node joins the pool without an adjacency
     /// of its own.
     node: Option<NodeId>,
+    /// The node ID authentication outcome of the session that named `node`
+    /// (RFC 9174 Section 4.4.4.3), `None` if the policy checked nothing.
+    authentication: Option<Authentication>,
     /// Changed only under the registry's membership lock.
     advertised: bool,
 }
@@ -134,6 +139,7 @@ impl ConnectionPool {
                 idle: vec![conn],
                 dialable: origin == Origin::Dialled,
                 node: None,
+                authentication: None,
                 advertised: false,
             }),
             sink,
@@ -172,10 +178,17 @@ impl ConnectionPool {
         metrics::gauge!("tcpclv4.pool.idle").increment(1.0);
     }
 
-    fn name_node(&self, node_id: Option<NodeId>) -> Option<NodeId> {
+    fn name_node(
+        &self,
+        node_id: Option<NodeId>,
+        authentication: Option<Authentication>,
+    ) -> Option<NodeId> {
         let mut inner = self.inner.lock().trace_expect("Failed to lock mutex");
         match (&inner.node, node_id) {
-            (None, node_id) => inner.node = node_id,
+            (None, node_id) => {
+                inner.authentication = node_id.as_ref().and(authentication);
+                inner.node = node_id;
+            }
             (Some(node), Some(node_id)) if *node != node_id => {
                 warn!(
                     "A session at {} names {node_id}, but its pool's adjacency names {node}",
@@ -205,7 +218,18 @@ impl ConnectionPool {
             .add_peer(self.remote_addr.clone(), from_ref(node))
             .await
         {
-            Ok(true) => true,
+            Ok(true) => {
+                let authentication = self
+                    .inner
+                    .lock()
+                    .trace_expect("Failed to lock mutex")
+                    .authentication;
+                debug!(
+                    ?authentication,
+                    "Added the adjacency for {node} at {}", self.remote_addr
+                );
+                true
+            }
             Ok(false) => {
                 warn!(
                     "The BPA refused the adjacency for {node} at {}",
@@ -529,6 +553,7 @@ impl ConnectionRegistry {
         remote_addr: SocketAddr,
         origin: Origin,
         node_id: Option<NodeId>,
+        authentication: Option<Authentication>,
     ) {
         let _membership = self.membership.lock().await;
 
@@ -562,7 +587,7 @@ impl ConnectionRegistry {
                 .or_default();
         }
 
-        let Some(node) = pool.name_node(node_id) else {
+        let Some(node) = pool.name_node(node_id, authentication) else {
             return;
         };
         let held = self.reconcile(&node).await;
@@ -1086,6 +1111,50 @@ mod tests {
         assert_eq!(r, Err(Bytes::from_static(b"bundle")));
     }
 
+    // The outcome belongs to the node ID it authenticated, so a later
+    // session leaves it alone.
+    #[tokio::test]
+    async fn a_pool_keeps_the_authentication_of_the_session_naming_its_node() {
+        let registry = registry();
+        for (local, authentication) in [
+            (1, Some(Authentication::Success)),
+            (2, Some(Authentication::Absent)),
+        ] {
+            let (conn, _rx) = conn(local);
+            registry
+                .register_session(
+                    Arc::new(MockSink),
+                    conn,
+                    addr(4556),
+                    Origin::Dialled,
+                    Some(node(2)),
+                    authentication,
+                )
+                .await;
+        }
+        let (unnamed, _rx) = conn(3);
+        registry
+            .register_session(
+                Arc::new(MockSink),
+                unnamed,
+                addr(50000),
+                Origin::Accepted,
+                None,
+                Some(Authentication::Absent),
+            )
+            .await;
+
+        let authentication = |remote| {
+            registry.pools.lock().unwrap()[&remote]
+                .inner
+                .lock()
+                .unwrap()
+                .authentication
+        };
+        assert_eq!(authentication(addr(4556)), Some(Authentication::Success));
+        assert_eq!(authentication(addr(50000)), None);
+    }
+
     #[tokio::test]
     async fn only_dialled_addresses_get_a_dial_lock() {
         let registry = registry();
@@ -1099,6 +1168,7 @@ mod tests {
                 addr(50000),
                 Origin::Accepted,
                 None,
+                None,
             )
             .await;
         registry
@@ -1107,6 +1177,7 @@ mod tests {
                 dialled,
                 addr(4556),
                 Origin::Dialled,
+                None,
                 None,
             )
             .await;
@@ -1126,7 +1197,14 @@ mod tests {
         for (port, transfer_mtu) in [(1, 100), (2, 50), (3, 80)] {
             let (conn, _rx) = conn_with_mtu(port, transfer_mtu);
             registry
-                .register_session(Arc::new(MockSink), conn, addr(4556), Origin::Dialled, None)
+                .register_session(
+                    Arc::new(MockSink),
+                    conn,
+                    addr(4556),
+                    Origin::Dialled,
+                    None,
+                    None,
+                )
                 .await;
         }
         assert_eq!(registry.transfer_mtu(&addr(4556)), Some(50));
@@ -1174,7 +1252,14 @@ mod tests {
         let registry = registry();
         let (conn, mut rx) = conn_with_mtu(1, 8);
         registry
-            .register_session(Arc::new(MockSink), conn, addr(4556), Origin::Dialled, None)
+            .register_session(
+                Arc::new(MockSink),
+                conn,
+                addr(4556),
+                Origin::Dialled,
+                None,
+                None,
+            )
             .await;
 
         // A generous regression bound: a bundle offered to the session would
@@ -1230,6 +1315,7 @@ mod tests {
                     addr(50000),
                     Origin::Accepted,
                     None,
+                    None,
                 )
                 .await;
         }
@@ -1258,6 +1344,7 @@ mod tests {
                 addr(50000),
                 Origin::Accepted,
                 Some(node(2)),
+                None,
             )
             .await;
         assert_eq!(sink.claims(), HashMap::from([(tcp(50000), vec![node(2)])]));
@@ -1274,6 +1361,7 @@ mod tests {
             addr(50000),
             Origin::Accepted,
             Some(node(2)),
+            None,
         ));
         assert!(poll!(registration.as_mut()).is_pending());
 
@@ -1298,7 +1386,7 @@ mod tests {
     ) -> ConnectionRx {
         let (conn, rx) = conn(local);
         registry
-            .register_session(sink.clone(), conn, addr(port), origin, Some(node_id))
+            .register_session(sink.clone(), conn, addr(port), origin, Some(node_id), None)
             .await;
         rx
     }
@@ -1670,6 +1758,7 @@ mod tests {
             addr(50001),
             Origin::Accepted,
             Some(node(3)),
+            None,
         ));
         assert!(poll!(registration.as_mut()).is_pending());
 

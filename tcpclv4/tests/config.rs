@@ -11,7 +11,7 @@ use hardy_tcpclv4::{
     Error, Tcpclv4,
     builder::Tcpclv4Builder,
     config::{Config, Identity, TlsConfig},
-    tls::{self, ClientAuth},
+    tls::{self, ClientAuth, NodeIdAuth},
 };
 use tempfile::tempdir;
 
@@ -135,6 +135,22 @@ fn client_auth_reaches_the_tls_builder() {
     );
 }
 
+#[test]
+fn node_id_auth_reaches_the_tls_builder() {
+    let err = Tcpclv4::try_from(Config {
+        tls: Some(TlsConfig {
+            node_id_auth: NodeIdAuth::Required,
+            ..insecure_tls()
+        }),
+        ..dial_only()
+    })
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Tls(tls::Error::NodeIdAuthWithoutAnchors)),
+        "{err:?}"
+    );
+}
+
 // The builder mapping is pure: a TLS section whose files do not exist maps
 // onto the builder without touching them, and the further builder call
 // still applies; the missing file surfaces only at build().
@@ -206,6 +222,7 @@ mod schema {
                     key_file: PathBuf::from("key.pem"),
                 }),
                 client_auth: ClientAuth::Optional,
+                node_id_auth: NodeIdAuth::Required,
                 server_name: Some("peer.example".to_string()),
             }),
         }
@@ -230,6 +247,7 @@ mod schema {
                 "ca-certs": "/etc/hardy/ca",
                 "identity": { "cert-file": "cert.pem", "private-key-file": "key.pem" },
                 "client-auth": "optional",
+                "node-id-auth": "required",
                 "server-name": "peer.example"
             }
         }))

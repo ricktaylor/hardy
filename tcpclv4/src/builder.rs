@@ -148,7 +148,7 @@ impl Tcpclv4Builder {
 
     /// Enables TLS with the material [`build()`](Self::build) loads from `tls` (RFC 9174 Section 4.4): sessions negotiate TLS when the peer also advertises it, and plaintext peers are still accepted unless `tls` sets [`TlsBuilder::required`].
     ///
-    /// Start one with [`Tls::builder`](crate::tls::Tls::builder); a loading error is returned by `build()`. Replaces any earlier TLS choice. Listeners offer TLS only when an identity is configured; combining listeners with an identity-less required-TLS policy is rejected by `build()`.
+    /// Start one with [`Tls::builder`](crate::tls::Tls::builder); a loading error is returned by `build()`. Replaces any earlier TLS choice. Listeners offer TLS only when an identity is configured; combining listeners with an identity-less required-TLS policy, or with `node-id-auth` required and `client-auth` off, is rejected by `build()`.
     pub fn tls(mut self, tls: TlsBuilder) -> Self {
         self.tls = Some(tls);
         self
@@ -158,7 +158,7 @@ impl Tcpclv4Builder {
     ///
     /// # Errors
     ///
-    /// Returns an [`enum@Error`] when the TLS material fails to load, when a listener socket cannot be bound, or when listeners are combined with an identity-less required-TLS policy; a dial-only plaintext build cannot fail.
+    /// Returns an [`enum@Error`] when the TLS material fails to load, when a listener socket cannot be bound, or when listeners are combined with an identity-less required-TLS policy, or with `node-id-auth` required and `client-auth` off; a dial-only plaintext build cannot fail.
     pub fn build(self) -> Result<Tcpclv4> {
         otel_metrics::init();
 
@@ -185,6 +185,12 @@ impl Tcpclv4Builder {
             && !self.listeners.is_empty()
         {
             return Err(Error::RequiredTlsWithoutIdentity);
+        }
+        if let Some(tls) = &tls
+            && tls.node_id_auth_without_client_auth()
+            && !self.listeners.is_empty()
+        {
+            return Err(Error::NodeIdAuthWithoutClientAuth);
         }
 
         // Bind the passive listening elements eagerly, so socket failures
@@ -219,7 +225,86 @@ impl Tcpclv4Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
+    use crate::{
+        config::Config,
+        tls::{ClientAuth, NodeIdAuth, Tls, tests::Pki},
+    };
+
+    // RFC 9174 Section 4.4.4.3: a listener under `node-id-auth: required`
+    // finds a NODE-ID only in a dialer's certificate, so listeners with
+    // `client-auth: off`, including a plaintext-only listener without an
+    // identity, are refused; a dial-only entity is not.
+    #[test]
+    fn listeners_under_required_node_id_auth_need_client_auth() {
+        let pki = Pki::new("p");
+        let (cert, key) = pki.identity("node", "localhost");
+        for (case, listens, identity, client_auth, node_id_auth, refused) in [
+            (
+                "listener",
+                true,
+                true,
+                ClientAuth::Off,
+                NodeIdAuth::Required,
+                true,
+            ),
+            (
+                "plaintext listener",
+                true,
+                false,
+                ClientAuth::Off,
+                NodeIdAuth::Required,
+                true,
+            ),
+            (
+                "dial-only",
+                false,
+                true,
+                ClientAuth::Off,
+                NodeIdAuth::Required,
+                false,
+            ),
+            (
+                "client-auth optional",
+                true,
+                true,
+                ClientAuth::Optional,
+                NodeIdAuth::Required,
+                false,
+            ),
+            (
+                "client-auth required",
+                true,
+                true,
+                ClientAuth::Required,
+                NodeIdAuth::Required,
+                false,
+            ),
+            (
+                "optional",
+                true,
+                true,
+                ClientAuth::Off,
+                NodeIdAuth::Optional,
+                false,
+            ),
+        ] {
+            let mut tls = Tls::builder()
+                .ca_certs(pki.ca_certs("p"))
+                .client_auth(client_auth)
+                .node_id_auth(node_id_auth);
+            if identity {
+                tls = tls.identity(cert.clone(), key.clone());
+            }
+            let mut builder = Tcpclv4::builder().tls(tls);
+            if listens {
+                builder = builder.listen("127.0.0.1:0".parse().unwrap());
+            }
+            match (refused, builder.build()) {
+                (true, Err(Error::NodeIdAuthWithoutClientAuth)) | (false, Ok(_)) => {}
+                (_, result) => panic!("{case}: {result:?}"),
+            }
+        }
+    }
 
     // Every default matches its defining const, no listener exists
     // until one is added, and a plaintext build cannot fail.
