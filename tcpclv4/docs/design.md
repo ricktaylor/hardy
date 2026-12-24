@@ -140,7 +140,27 @@ The `node-id-auth` TLS policy (`TlsBuilder::node_id_auth`) decides which outcome
 
 `required` is the policy Section 4.4.5 recommends. A NODE-ID is evidence only in a certificate the PKI verified, so any policy but `off` needs `ca-certs`, and the build refuses it with `insecure-skip-verify`. A listener under `required` also needs `client-auth`, since a dialer without a certificate has no NODE-ID: with `client-auth: off` it would end every session it accepts, so the entity build refuses listeners with that combination (`Error::NodeIdAuthWithoutClientAuth`), as it refuses listeners under an identity-less required-TLS policy. The check is made by `Tcpclv4Builder::build` rather than `TlsBuilder::build`, because only the entity knows whether it listens: a dial-only entity may hold an identity to present when dialing and require NODE-ID authentication of the servers it dials, with `client-auth: off`.
 
-The outcome is logged and recorded on the session's pool, beside the node ID it authenticates, by the session that names the pool's node. Nothing reads the record yet except a debug log line; it is there for when pools are keyed or coalesced by authenticated node ID, or the BPA dials by node ID (see [Peer identity](#peer-identity)). Under `required` the dialing side still verifies the server name or IP address as well, where Section 4.4.5 would have it ignore network-level identifiers, and the Section 4.4.5 check that an extended key usage, when present, includes id-kp-bundleSecurity is not made; both need a custom rustls verifier. Certificate revocation is not checked.
+The outcome is logged and recorded on the session's pool, beside the node ID it authenticates, by the session that names the pool's node. Nothing reads the record yet except a debug log line; it is there for when pools are keyed or coalesced by authenticated node ID, or the BPA dials by node ID (see [Peer identity](#peer-identity)). Under `required` the dialing side still verifies the server name or IP address as well, where Section 4.4.5 would have it ignore network-level identifiers, and the Section 4.4.5 check that an extended key usage, when present, includes id-kp-bundleSecurity is not made; both need a custom rustls verifier. Certificate revocation is checked only under `crls` (see [Certificate revocation](#certificate-revocation)).
+
+### Certificate revocation
+
+RFC 9174 Section 4.4.4.1 requires RFC 5280 certification path validation, which includes checking that no certificate in the path is revoked (RFC 5280 Section 6.1.3). Hardy checks revocation against CRLs read from a local directory, the `crls` TLS key, and checks nothing without one. Both roles check: the dialer the listener's certificate path, and a listener under `client-auth` the dialer's. The CRLs go to rustls's WebPKI verifiers, so the dialing side installs an explicit `WebPkiServerVerifier` in place of the one `with_root_certificates` builds; with `crls` unset the two are the same verifier.
+
+Hardy does not fetch CRLs from the distribution points in certificates, and does not check OCSP. A disconnected node cannot reach a responder or a distribution point during a handshake, which is when it would need one. Getting CRLs onto nodes is left to the deployment. Section 4.4.5 recommends OCSP, but the CA/Browser Forum has since made OCSP optional for publicly trusted CAs while keeping CRLs mandatory. Stapling moves the fetch to the certificate holder, who must then reach the responder every few days: the same connectivity a short-lived certificate needs. rustls's verifier also does not validate a stapled response. Short-lived certificates, where nodes can renew them, and CRLs, where they cannot, cover the same ground.
+
+Three policy keys map onto the rustls verifier builders, and their defaults are rustls's:
+
+- `revocation-depth: chain` checks every certificate in the path but the trust anchor, so revoking an issuing CA cuts off everything it signed, which is how a two-tier CA recovers from a compromised issuing key. `end-entity` checks only the peer's own certificate.
+- `unknown-revocation-status: deny` fails a certificate whose issuer has no CRL in the directory, so a missing CRL is a configuration error rather than a pass that nothing reports.
+- `enforce-crl-expiry: false` accepts a CRL past its nextUpdate time. A node that has been out of contact holds such CRLs, and enforcing them would cut it off from every peer at the moment it reconnects. A deployment that can guarantee fresh CRLs turns it on.
+
+A CRL is evidence only against a certificate path the PKI verified, so `crls` needs `ca-certs`, and the build refuses it with `insecure-skip-verify`, as it does `client-auth` and `node-id-auth`. A directory with no CRL in it is refused too, as an empty `ca-certs` is: under `deny` it would fail every peer. Files that hold no CRL are skipped, as in `ca-certs`, and each CRL is parsed by rustls on its own while loading, so a CRL it rejects fails the build naming its file.
+
+rustls fails a revoked certificate with the TLS alert `certificate_revoked`, where Section 4.4.4.1 names `bad_certificate`. The alert is more specific, and a peer acts on either the same way, so Hardy keeps rustls's.
+
+The CRLs are loaded when the entity is built, and again whenever the directory changes once the entity is registered, so an operator who drops a new CRL in does not restart the node and drop every session. The directory is watched with `hardy-async`'s `watch_dir`, as the BPA server watches its static routes file: OS events by default, polling under `watch-crls: poll` for Docker bind mounts, and not at all under `none`. A load builds new rustls configurations for both roles and swaps them in whole, so a handshake reads one CRL set; handshakes already under way finish against the set they started with. A set that fails to load, for any of the reasons that fail the build, is logged and leaves the previous set in use, since a node that dropped its CRLs would accept the certificates they revoke. Swapping configurations means building them again, so the identity is kept as the rustls `CertifiedKey` both roles present, and not as the private key's bytes.
+
+A load checks only the handshakes that follow it: a session already up with a peer whose certificate the new set revokes stays up until it ends.
 
 The deliberately insecure trust policy (`Tls::builder().dangerous().insecure_skip_verify()`) accepts self-signed certificates for testing, with prominent warnings and the hazard spelled out at every call site.
 
@@ -267,7 +287,7 @@ A standalone application linking this library with hardy-proto for gRPC connecti
 | tokio, tokio-rustls | Async runtime and TLS |
 | tokio-util | Framed codec I/O |
 | rustls | TLS implementation; PEM certificates and keys parsed via its `pki_types` re-export |
-| x509-cert | Decodes the peer certificate's subjectAltName for its NODE-IDs, which rustls-webpki skips |
+| x509-cert | Decodes the peer certificate's subjectAltName for its NODE-IDs, which rustls-webpki skips, and recognises a DER file in the CRL directory as a CRL |
 | tower | Service pattern for listener middleware |
 
 ## Future Work

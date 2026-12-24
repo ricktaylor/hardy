@@ -34,20 +34,21 @@ pub enum Error {
     #[error("the crypto provider supports neither TLS 1.2 nor TLS 1.3: {0}")]
     UnsupportedProvider(#[source] rustls::Error),
 
-    /// rustls rejected the certificate/private-key pair for the server role.
-    #[error("failed to build the server configuration for '{}': {source}", .path.display())]
-    BuildServerConfig {
+    /// rustls rejected the private key, or found it does not match the
+    /// certificate it is paired with.
+    #[error("the private key does not serve the certificate in '{}'", .path.display())]
+    InvalidIdentity {
         path: PathBuf,
         #[source]
         source: rustls::Error,
     },
 
-    /// rustls rejected the certificate/private-key pair for the client role.
-    #[error("failed to build the client configuration for '{}': {source}", .path.display())]
-    BuildClientConfig {
+    /// Building the server-certificate verifier from the trust anchors failed.
+    #[error("failed to build the server-certificate verifier from '{}'", .path.display())]
+    BuildServerVerifier {
         path: PathBuf,
         #[source]
-        source: rustls::Error,
+        source: VerifierBuilderError,
     },
 
     /// Building the client-certificate verifier from the trust anchors failed.
@@ -79,6 +80,11 @@ pub enum Error {
     #[error("node-id-auth requires ca-certs trust anchors: insecure-skip-verify provides none")]
     NodeIdAuthWithoutAnchors,
 
+    /// CRLs were configured under the insecure trust policy, which verifies
+    /// no certificate path a CRL could revoke a certificate in.
+    #[error("crls requires ca-certs trust anchors: insecure-skip-verify provides none")]
+    CrlsWithoutAnchors,
+
     /// Enumerating the CA certificate directory or one of its entries failed.
     #[error("failed to read CA certificate directory '{}': {source}", .path.display())]
     ReadCaCerts {
@@ -106,4 +112,32 @@ pub enum Error {
     /// The CA certificate directory contained no loadable certificates.
     #[error("no certificates found in CA certificate directory '{}'", .path.display())]
     CaCertsEmpty { path: PathBuf },
+
+    /// Enumerating the CRL directory or one of its entries failed.
+    #[error("failed to read CRL directory '{}'", .path.display())]
+    ReadCrls {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    /// rustls rejected a CRL read from the file.
+    #[error("invalid CRL in '{}'", .path.display())]
+    InvalidCrl {
+        path: PathBuf,
+        #[source]
+        source: VerifierBuilderError,
+    },
+
+    /// The configured CRL directory does not exist.
+    #[error("no CRL directory at '{}'", .path.display())]
+    CrlsMissing { path: PathBuf },
+
+    /// The configured CRL path is not a directory.
+    #[error("the CRL path '{}' is a file, not a directory", .path.display())]
+    CrlsNotADirectory { path: PathBuf },
+
+    /// The CRL directory contained no loadable CRLs.
+    #[error("no CRLs found in CRL directory '{}'", .path.display())]
+    CrlsEmpty { path: PathBuf },
 }

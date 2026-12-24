@@ -509,6 +509,7 @@ The implementation and verification status of each requirement is recorded in th
 | **3.1.10** | The implementation shall support session upkeep messages when negotiated |
 | **3.1.11** | The implementation shall authenticate a peer's Node ID against the NODE-ID subject alternative name of its TLS certificate, section 4.4.4.3 of RFC 9174 |
 | **3.1.12** | A received transfer that the Bundle Protocol Agent refuses because it ended incomplete shall be refused to the peer with a reason that permits retransmission |
+| **3.1.13** | The implementation shall check a peer's TLS certificate path for revocation against Certificate Revocation Lists configured by the administrator, and shall apply a change to them without a restart, section 4.4.4.1 of RFC 9174 |
 
 ## Bundle-in-Bundle Encapsulation (4.5)
 
@@ -842,7 +843,7 @@ This annex lists every requirement that differs from the version 1.2 baseline. I
 | 2.2.1–2.2.7 | "May validate" becomes "shall create and validate". |
 | 2.2.8 | New: RFC 9173 erratum 9192 primary-block IPPT. |
 | 3.1.3 | Withdrawn: connection reuse is a means of meeting REQ-13, not a requirement. |
-| 3.1.11, 3.1.12 | New: Node ID authentication, retransmittable refusal. |
+| 3.1.11–3.1.13 | New: Node ID authentication, retransmittable refusal, certificate revocation. |
 | 4.5.1–4.5.3 | New section: Bundle-in-Bundle Encapsulation. |
 | 5.6.1–5.6.3 | New section: BTP-U. |
 | 6.1.11–6.1.21 | New: 'dtn' EID patterns, CLA peer reporting, transfer outcomes, acceptance reporting, adjacencies on demand, unresolved transfers, default-to-wait, routing agent API, static route reload, multiple routing tables. |

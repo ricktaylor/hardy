@@ -83,6 +83,29 @@
 # listeners with client-auth "off" are a startup error.
 #node-id-auth = "off"
 
+# Check peers' certificates, on both sides of a session, against the CRLs
+# (PEM or DER) in this directory (RFC 9174 Section 4.4.4.1). Requires
+# ca-certs. Unset, no certificate is checked for revocation.
+#crls = "/etc/hardy/crls"
+
+# Which certificates of a peer's path are checked against the CRLs: "chain"
+# (every certificate but the trust anchor, so a revoked issuing CA fails
+# everything it issued) or "end-entity".
+#revocation-depth = "chain"
+
+# A certificate whose issuer has no CRL in the directory: "deny" (fail it)
+# or "allow" (treat it as not revoked).
+#unknown-revocation-status = "deny"
+
+# Fail a certificate checked against a CRL past its nextUpdate time. Off by
+# default, so a node that has been out of contact can still reach its peers.
+#enforce-crl-expiry = false
+
+# Reload the CRLs when the directory changes: "native" (OS events), "poll"
+# (works across Docker bind mounts) or "none". A set that fails to load is
+# logged and the previous set stays in use.
+#watch-crls = "native"
+
 # SNI override presented when dialing (for certificates issued to domain names).
 #server-name = "dtn.example.com"
 

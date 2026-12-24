@@ -312,6 +312,9 @@ impl Cla for Tcpclv4 {
         }
 
         self.start_listeners();
+        if let Some(tls) = &self.tls {
+            tls.watch_crls(&self.tasks);
+        }
     }
 
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
@@ -482,7 +485,7 @@ async fn transmit(
 #[cfg(test)]
 mod tests {
     use core::{future::pending, iter::from_fn};
-    use std::{collections::HashMap, io::ErrorKind, net::Ipv6Addr};
+    use std::{collections::HashMap, fs, io::ErrorKind, net::Ipv6Addr};
 
     use hardy_bpa::{
         Bytes,
@@ -490,6 +493,9 @@ mod tests {
         stream::concat_stream,
     };
     use hardy_bpv7::eid::IpnNodeId;
+    use rustls::CertificateError;
+    use tempfile::tempdir;
+    use time::OffsetDateTime;
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _},
         net::TcpStream,
@@ -503,7 +509,7 @@ mod tests {
     use super::*;
     use crate::{
         connection::{Connection, ConnectionTx, Origin},
-        tls::tests::Pki,
+        tls::tests::{Pki, SERVER_NAME, handshake_errors},
     };
 
     struct MockSink;
@@ -1375,6 +1381,51 @@ mod tests {
             .unwrap();
         assert_eq!(read, 0);
         assert_eq!(cla.connection_permits.available_permits(), 1);
+    }
+
+    // The CRL directory is watched from registration, so a CRL written into
+    // it reaches the next handshake without a restart.
+    #[tokio::test]
+    async fn registration_watches_the_crl_directory() {
+        let pki = Pki::new("p");
+        let (cert, key) = pki.identity("server", SERVER_NAME);
+        let crls = tempdir().unwrap();
+        let next_update = OffsetDateTime::now_utc() + time::Duration::days(1);
+        pki.crl(&crls.path().join("ca.crl"), &[], next_update);
+        let cla = Tcpclv4::builder()
+            .tls(
+                Tls::builder()
+                    .ca_certs(pki.ca_certs("p"))
+                    .crls(crls.path().to_path_buf()),
+            )
+            .build()
+            .unwrap();
+        cla.on_register(Box::new(MockSink), &[ipn(1)], None).await;
+        let tls = cla.tls.as_ref().unwrap();
+        let mut reloads = tls.crl_reloads();
+
+        // Written beside the directory and renamed into it, so the load
+        // reads the file whole.
+        let staged = tempdir().unwrap();
+        pki.crl(&staged.path().join("ca.crl"), &[&cert], next_update);
+        fs::rename(staged.path().join("ca.crl"), crls.path().join("ca.crl")).unwrap();
+
+        // A generous regression bound: the reload follows the rename by
+        // about a second.
+        timeout(Duration::from_secs(30), reloads.changed())
+            .await
+            .expect("the CRLs were not reloaded")
+            .unwrap();
+        let server = Tls::builder()
+            .ca_certs(pki.ca_certs("p"))
+            .identity(cert, key)
+            .build()
+            .unwrap();
+        assert_eq!(
+            handshake_errors(&server, tls).await.1,
+            Some(rustls::Error::InvalidCertificate(CertificateError::Revoked))
+        );
+        cla.on_unregister().await;
     }
 
     // The shipped default listens on `[::]`. Skipped on a host without IPv6
