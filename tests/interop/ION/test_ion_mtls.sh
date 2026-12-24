@@ -226,6 +226,24 @@ ion_log_count() {
 ION_SESSION_LOG="TCPCL session established"
 ION_DIAL_END_LOG="TCPCL session established|TCPCL session terminated|inbound session establishment failed"
 
+# wait_for_dial_end COUNT_BEFORE DESCRIPTION
+# Returns 1 unless ION's agent logs the end of a dial beyond the
+# COUNT_BEFORE it had logged before the dial. The agent's stderr reaches the
+# container log after bp ping returns, so a check that reads the log, or the
+# next dial's count, waits for that line first. The 30 s bound only stops a
+# hung run; the line follows the end of the dial at once.
+wait_for_dial_end() {
+    local count_before="$1" description="$2" waited=0
+    while [ "$(ion_log_count "$ION_DIAL_END_LOG")" = "$count_before" ]; do
+        if [ "$waited" -ge 30 ]; then
+            log_error "TEST 6 FAILED: ION's agent logged no end to a dial $description"
+            return 1
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+}
+
 # expect_refusal DESCRIPTION ALERT BP_PING_TLS_ARGS...
 # Dials ION once with the given TLS options and returns 1 unless ION refuses
 # the dial. ALERT names the fatal TLS alert, as rustls names it, with which
@@ -236,7 +254,7 @@ ION_DIAL_END_LOG="TCPCL session established|TCPCL session terminated|inbound ses
 # ION's own log is what shows the refusal: the agent logs the end of the
 # dial and no new session.
 expect_refusal() {
-    local description="$1" alert="$2" sessions_before dial_ends_before waited=0
+    local description="$1" alert="$2" sessions_before dial_ends_before
     shift 2
     sessions_before=$(ion_log_count "$ION_SESSION_LOG")
     dial_ends_before=$(ion_log_count "$ION_DIAL_END_LOG")
@@ -251,23 +269,14 @@ expect_refusal() {
             log_error "TEST 6 FAILED: ION did not refuse a dial $description with a $alert alert (bp ping exit code $PING_EXIT)"
             return 1
         fi
-        return 0
+        wait_for_dial_end "$dial_ends_before" "$description"
+        return
     fi
     if [ "$PING_EXIT" -eq 0 ]; then
         log_error "TEST 6 FAILED: ION answered a ping over a dial $description"
         return 1
     fi
-    # The agent's stderr reaches the container log after bp ping returns, so
-    # the check waits for the agent to log the end of the dial. The 30 s
-    # bound only stops a hung run; the line follows the SESS_TERM at once.
-    while [ "$(ion_log_count "$ION_DIAL_END_LOG")" = "$dial_ends_before" ]; do
-        if [ "$waited" -ge 30 ]; then
-            log_error "TEST 6 FAILED: ION's agent logged no end to a dial $description"
-            return 1
-        fi
-        sleep 1
-        waited=$((waited + 1))
-    done
+    wait_for_dial_end "$dial_ends_before" "$description" || return 1
     if [ "$(ion_log_count "$ION_SESSION_LOG")" != "$sessions_before" ]; then
         log_error "TEST 6 FAILED: ION established a session with a dial $description"
         return 1
