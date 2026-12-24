@@ -107,10 +107,21 @@ CONF
 # stuck in that loop, so the limit is lowered first.
 ulimit -n 65536
 
+# run_admin TOOL RC_FILE
+# Runs an ION admin tool and, when it fails, prints the end of ion.log,
+# which goes with the container.
+run_admin() {
+    if ! "$1" "$2"; then
+        echo "$1 $2 failed; the end of ion.log:" >&2
+        tail -n 60 /ion/ion.log >&2 2>/dev/null || true
+        exit 1
+    fi
+}
+
 cd /ion
-ionadmin ion.ionrc
-ionsecadmin ion.ionsecrc
-bpadmin ion.bprc
+run_admin ionadmin ion.ionrc
+run_admin ionsecadmin ion.ionsecrc
+run_admin bpadmin ion.bprc
 
 echo "ION started; starting tcpclv4_agent"
 
