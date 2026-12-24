@@ -13,8 +13,8 @@
 
 | LLR | Feature | Result | Test | Part 4 Ref |
 | :--- | :--- | :--- | :--- | :--- |
-| **3.1.1** | Active session establishment | Pass | Interop: Hardy initiates to dtn7-rs, HDTN, DTNME, Unibo-BP | 3.2 |
-| **3.1.2** | Passive session establishment | Pass | Interop: dtn7-rs, HDTN, DTNME, Unibo-BP initiate to Hardy | 3.2 |
+| **3.1.1** | Active session establishment | Pass | Interop: Hardy initiates to dtn7-rs, HDTN, DTNME, Unibo-BP, ION `master` | 3.2 |
+| **3.1.2** | Passive session establishment | Pass | Interop: dtn7-rs, HDTN, DTNME, Unibo-BP, ION `master` initiate to Hardy | 3.2 |
 | **3.1.3** | Withdrawn in requirements 1.3 (connection reuse serves REQ-13) | — | Connection reuse still exercised by interop multi-ping | — |
 | **3.1.4** | Local Node IDs in SESS_INIT | Pass | Interop: IPN node ID exchange with all peers | 3.2 |
 | **3.1.5** | Configurable session parameters | Pass | Interop: negotiated values with all peers | 3.2 |
@@ -74,7 +74,7 @@ The crate has 133 unit tests in `src/` and 15 integration tests in `tests/config
 
 ### 3.1 Section 4 — Component Tests (TCP-01 to TCP-13)
 
-TCP-01 to TCP-10 are covered by interop testing (9) or fuzz testing (1), and TCP-12 and TCP-13 by unit tests over loopback. No dedicated component test harness is required.
+TCP-01 to TCP-10 are covered by interop testing (9, TCP-09 only in part) or fuzz testing (1), and TCP-12 and TCP-13 by unit tests over loopback. No dedicated component test harness is required.
 
 | Test ID | Scenario | LLR | Covered By |
 | :--- | :--- | :--- | :--- |
@@ -86,7 +86,7 @@ TCP-01 to TCP-10 are covered by interop testing (9) or fuzz testing (1), and TCP
 | TCP-06 | TLS Disabled | 3.1.8 | Interop (`--no-tls` config) |
 | TCP-07 | Connection Pooling | — (REQ-13) | Interop (multi-ping reuse) |
 | TCP-08 | Protocol Error | — | Fuzz (adversarial byte streams) |
-| TCP-09 | TLS Entity ID | 3.1.9 | Interop (TLS peers) |
+| TCP-09 | TLS Entity ID | 3.1.9 | Interop, in part: the DNS Name method only (IOP-14); the Network Address method is not exercised |
 | TCP-10 | Session Extensions | 3.1.6 | Interop (passively exercised) |
 | TCP-12 | Dial Attempts | 3.1.1 | Unit (`tcpclv4::connect_gives_up_after_five_attempts`) |
 | TCP-13 | IPv6 Listening | 3.1.1 | Unit (`tcpclv4::a_session_runs_over_ipv6_loopback`), skipped where the host has no IPv6 loopback |
@@ -179,9 +179,9 @@ Both targets achieve similar coverage (~48%) as they now exercise the full sessi
 
 | Area | Gap | Severity | Notes |
 | :--- | :--- | :--- | :--- |
-| TLS Entity Identification (3.1.9) | The Network Address method is not exercised: every interop test dials a loopback address, for which Hardy verifies the name `localhost` | Medium | Needs a dial to a non-loopback address whose certificate names it by IP address |
+| TLS Entity Identification (3.1.9) | The Network Address method is not exercised: every interop test dials a loopback address, for which Hardy verifies the name `localhost` | High | Needs a dial to a non-loopback address whose certificate names it by IP address |
 | Scaling tests | 0 of 4 planned scaling tests implemented | Low | Full Activity scope |
 
 ## 7. Conclusion
 
-The TCPCLv4 crate has 133 unit tests, 15 integration tests, 6 interop test suites, and 2 fuzz targets. The component scenarios TCP-01..10 are covered: 9 by interop testing against 5 other implementations, and TCP-08 (protocol error handling) by adversarial fuzz testing; TCP-12 and TCP-13 are covered by unit tests. All 15 unit test scenarios are implemented. 8 of the 9 current LLRs 3.1.1 through 3.1.10 pass; 3.1.9 is not tested, as its Network Address method is not exercised. The remaining gaps are that method and the scaling tests (Full Activity scope).
+The TCPCLv4 crate has 133 unit tests, 15 integration tests, 6 interop test suites, and 2 fuzz targets. The component scenarios TCP-01..10 are covered: 9 by interop testing against 5 other implementations, TCP-09 only in part (the DNS Name method), and TCP-08 (protocol error handling) by adversarial fuzz testing; TCP-12 and TCP-13 are covered by unit tests. All 15 unit test scenarios are implemented. 8 of the 9 current LLRs 3.1.1 through 3.1.10 pass; 3.1.9 is not tested, as its Network Address method is not exercised. The remaining gaps are that method and the scaling tests (Full Activity scope).
