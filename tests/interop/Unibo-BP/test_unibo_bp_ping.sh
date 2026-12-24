@@ -484,8 +484,8 @@ for _ in 1; do
         "ipn:$UNIBO_NODE_NUM.7" "127.0.0.1:$TCPCLV4_PORT" \
         --source "ipn:$HARDY_NODE_NUM.12345" \
         --tls-ca "$TLS_DIR/hardy-ca"
-    if [ "$PING_EXIT" -ne 2 ]; then
-        log_error "TEST 6 FAILED: Unibo-BP did not refuse a dialer without a certificate (bp ping exit code $PING_EXIT)"
+    if ! peer_sent_tls_alert CertificateRequired; then
+        log_error "TEST 6 FAILED: Unibo-BP did not refuse a dialer without a certificate with a CertificateRequired alert (bp ping exit code $PING_EXIT)"
         break
     fi
 

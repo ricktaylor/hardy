@@ -21,7 +21,7 @@ Bidirectional BPv7 bundle exchange between Hardy and [Unibo-BP](https://gitlab.c
 
 **Test 2 — Unibo-BP pings Hardy:** Unibo-BP's `unibo-bp-ping` tool sends BPv7 echo requests to `ipn:1.7` over a TCPCLv4 outduct to Hardy. Hardy's echo service responds.
 
-**Test 6 — Hardy pings Unibo-BP over mutual TLS:** Test 1 with each side presenting a certificate and verifying the other's. `bp ping --tls-ca` requires TLS and verifies Unibo-BP's certificate as `localhost`; `--tls-cert` and `--tls-key` answer Unibo-BP's certificate request. The test first checks that Unibo-BP refuses a dial without a client certificate, so the pings pass only on the certificate Hardy presents.
+**Test 6 — Hardy pings Unibo-BP over mutual TLS:** Test 1 with each side presenting a certificate and verifying the other's. `bp ping --tls-ca` requires TLS and verifies Unibo-BP's certificate as `localhost`; `--tls-cert` and `--tls-key` answer Unibo-BP's certificate request. The test first checks that Unibo-BP refuses a dial without a client certificate, with a `CertificateRequired` TLS alert, so the pings pass only on the certificate Hardy presents.
 
 **Test 7 — Unibo-BP pings Hardy over mutual TLS:** Test 2 with Hardy's listener requiring TLS and a client certificate (`client-auth = "required"`). Unibo-BP's outduct presents its certificate and verifies Hardy's against the address it dials, `127.0.0.1`.
 

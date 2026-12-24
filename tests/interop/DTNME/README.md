@@ -28,7 +28,7 @@ responds.
 
 **Tests 3, 4 and 5:** Test 1 with 64 KiB and 1 MiB bundles, and Test 1 waiting for DTNME's delivery reports.
 
-**Test 6 — Hardy pings DTNME over mutual TLS:** Test 1 with each side presenting a certificate and verifying the other's. `bp ping --tls-ca` requires TLS and verifies DTNME's certificate as `localhost`; `--tls-cert` and `--tls-key` answer DTNME's certificate request. The test first checks that DTNME refuses a client certificate signed by a CA it does not trust, so the pings pass only on a certificate DTNME has verified. It then dials without a client certificate and logs whether DTNME accepts it, without judging the outcome.
+**Test 6 — Hardy pings DTNME over mutual TLS:** Test 1 with each side presenting a certificate and verifying the other's. `bp ping --tls-ca` requires TLS and verifies DTNME's certificate as `localhost`; `--tls-cert` and `--tls-key` answer DTNME's certificate request. The test first checks that DTNME refuses a client certificate signed by a CA it does not trust, with an `UnknownCA` TLS alert, so the pings pass only on a certificate DTNME has verified. It then dials without a client certificate and logs whether DTNME accepts it, without judging the outcome.
 
 **Test 7 — DTNME pings Hardy over mutual TLS:** Test 2 with Hardy's listener requiring TLS and a client certificate (`client-auth = "required"`). DTNME's link presents its certificate and verifies Hardy's against the test CA.
 

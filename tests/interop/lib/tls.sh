@@ -82,3 +82,14 @@ CNF
             -CA "$dir/$ca.crt" -CAkey "$dir/$ca.key" -CAcreateserial \
             -extfile "$dir/$name.cnf" -extensions ext -out "$dir/$name.crt"
 }
+
+# peer_sent_tls_alert ALERT
+#
+# Returns 0 when the last hardy_ping failed to dial (exit code 2) because the
+# peer sent the fatal TLS alert ALERT, named as rustls names it
+# (CertificateRequired, UnknownCA). bp ping exits 2 for a local error too,
+# such as an unreadable certificate, so the alert is what shows that the
+# peer refused the handshake.
+peer_sent_tls_alert() {
+    [ "$PING_EXIT" -eq 2 ] && grep -qF "received fatal alert: $1" <<< "$PING_OUTPUT"
+}

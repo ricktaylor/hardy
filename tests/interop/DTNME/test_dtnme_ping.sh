@@ -531,8 +531,8 @@ for _ in 1; do
         --tls-ca "$TLS_DIR/hardy-ca" \
         --tls-cert "$TLS_DIR/rogue.crt" \
         --tls-key "$TLS_DIR/rogue.key"
-    if [ "$PING_EXIT" -ne 2 ]; then
-        log_error "TEST 6 FAILED: DTNME did not refuse an untrusted client certificate (bp ping exit code $PING_EXIT)"
+    if ! peer_sent_tls_alert UnknownCA; then
+        log_error "TEST 6 FAILED: DTNME did not refuse an untrusted client certificate with an UnknownCA alert (bp ping exit code $PING_EXIT)"
         break
     fi
 

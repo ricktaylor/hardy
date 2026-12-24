@@ -214,36 +214,61 @@ show_ion_log() {
     fi
 }
 
-# ion_sessions
-# Prints how many TCPCL sessions ION's agent has established. The agent logs
-# a session only once SESS_INIT has passed its Node ID check.
-ion_sessions() {
-    docker logs "$ION_CONTAINER" 2>&1 | grep -c "TCPCL session established" || true
+# ion_log_count PATTERN
+# Prints how many lines of ION's container log match the extended regular
+# expression PATTERN.
+ion_log_count() {
+    docker logs "$ION_CONTAINER" 2>&1 | grep -cE "$1" || true
 }
 
-# expect_refusal DESCRIPTION BP_PING_TLS_ARGS...
-# Dials ION once with the given TLS options and returns 1 unless bp ping
-# gets no reply and ION's agent established no session. A refusal in the TLS
-# handshake fails the dial (exit code 2). A refusal at SESS_INIT, after the
-# handshake, ends the session with SESS_TERM, and the ping bundle either
-# fails to send (exit code 2) or is deleted for want of a route (exit code
-# 1), depending on whether the SESS_TERM arrives first; the agent's log is
-# what shows that ION refused.
+# The agent logs a session only once SESS_INIT has passed its Node ID check,
+# and logs every inbound dial it ends, before or after that point.
+ION_SESSION_LOG="TCPCL session established"
+ION_DIAL_END_LOG="TCPCL session established|TCPCL session terminated|inbound session establishment failed"
+
+# expect_refusal DESCRIPTION ALERT BP_PING_TLS_ARGS...
+# Dials ION once with the given TLS options and returns 1 unless ION refuses
+# the dial. ALERT names the fatal TLS alert, as rustls names it, with which
+# ION refuses the handshake, or is "-" for a refusal at SESS_INIT, after the
+# handshake. A refusal at SESS_INIT ends the session with SESS_TERM, and the
+# ping bundle either fails to send (exit code 2) or is deleted for want of a
+# route (exit code 1), depending on whether the SESS_TERM arrives first, so
+# ION's own log is what shows the refusal: the agent logs the end of the
+# dial and no new session.
 expect_refusal() {
-    local description="$1" sessions_before
-    shift
-    sessions_before=$(ion_sessions)
+    local description="$1" alert="$2" sessions_before dial_ends_before waited=0
+    shift 2
+    sessions_before=$(ion_log_count "$ION_SESSION_LOG")
+    dial_ends_before=$(ion_log_count "$ION_DIAL_END_LOG")
     log_step "Hardy dialling ION $description (expected to be refused)..."
     hardy_ping "$BP_BIN" 1 \
         "ipn:$ION_NODE_NUM.7" "127.0.0.1:$TCPCLV4_PORT" \
         --source "ipn:$HARDY_NODE_NUM.12345" \
         --tls-ca "$TLS_DIR/hardy-ca" \
         "$@"
+    if [ "$alert" != "-" ]; then
+        if ! peer_sent_tls_alert "$alert"; then
+            log_error "TEST 6 FAILED: ION did not refuse a dial $description with a $alert alert (bp ping exit code $PING_EXIT)"
+            return 1
+        fi
+        return 0
+    fi
     if [ "$PING_EXIT" -eq 0 ]; then
-        log_error "TEST 6 FAILED: ION did not refuse a dial $description (bp ping exit code $PING_EXIT)"
+        log_error "TEST 6 FAILED: ION answered a ping over a dial $description"
         return 1
     fi
-    if [ "$(ion_sessions)" != "$sessions_before" ]; then
+    # The agent's stderr reaches the container log after bp ping returns, so
+    # the check waits for the agent to log the end of the dial. The 30 s
+    # bound only stops a hung run; the line follows the SESS_TERM at once.
+    while [ "$(ion_log_count "$ION_DIAL_END_LOG")" = "$dial_ends_before" ]; do
+        if [ "$waited" -ge 30 ]; then
+            log_error "TEST 6 FAILED: ION's agent logged no end to a dial $description"
+            return 1
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if [ "$(ion_log_count "$ION_SESSION_LOG")" != "$sessions_before" ]; then
         log_error "TEST 6 FAILED: ION established a session with a dial $description"
         return 1
     fi
@@ -277,10 +302,10 @@ for _ in 1; do
     # ION requires a client certificate, chained to the test CA, whose
     # id-on-bundleEID is the Node ID Hardy sends, so the pings below pass
     # only on the certificate Hardy presents.
-    expect_refusal "without a client certificate" || break
-    expect_refusal "with a client certificate from an untrusted CA" \
+    expect_refusal "without a client certificate" CertificateRequired || break
+    expect_refusal "with a client certificate from an untrusted CA" UnknownCA \
         --tls-cert "$TLS_DIR/rogue.crt" --tls-key "$TLS_DIR/rogue.key" || break
-    expect_refusal "with a client certificate for ipn:$WRONG_NODE_NUM.0" \
+    expect_refusal "with a client certificate for ipn:$WRONG_NODE_NUM.0" - \
         --tls-cert "$TLS_DIR/wrong-node.crt" --tls-key "$TLS_DIR/wrong-node.key" || break
 
     # --tls-ca requires TLS and verifies ION's certificate as localhost;
