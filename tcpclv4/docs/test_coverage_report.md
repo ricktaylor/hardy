@@ -9,19 +9,19 @@
 
 ## 1. LLR Coverage Summary (Requirements Verification Matrix)
 
-All 9 current Low-Level Requirements 3.1.1 to 3.1.10 derived from REQ-3 are **verified** (9 pass; 3.1.3 withdrawn in requirements 1.3). LLRs 3.1.11 and 3.1.12 are not yet implemented. Compliance is verified through interoperability testing ([`PLAN-INTEROP-01`](../../tests/interop/docs/test_plan.md)) against 4 TCPCLv4 peer implementations.
+8 of the 9 current Low-Level Requirements 3.1.1 to 3.1.10 derived from REQ-3 pass, and 3.1.9 is not tested (3.1.3 withdrawn in requirements 1.3): its Network Address method is not exercised (see §6). LLRs 3.1.11 and 3.1.12 are not yet implemented. Compliance is verified through interoperability testing ([`PLAN-INTEROP-01`](../../tests/interop/docs/test_plan.md)) against 5 other TCPCLv4 implementations.
 
 | LLR | Feature | Result | Test | Part 4 Ref |
 | :--- | :--- | :--- | :--- | :--- |
-| **3.1.1** | Active session establishment | Pass | Interop: Hardy initiates to dtn7-rs, HDTN, DTNME | 3.2 |
-| **3.1.2** | Passive session establishment | Pass | Interop: dtn7-rs, HDTN, DTNME initiate to Hardy | 3.2 |
+| **3.1.1** | Active session establishment | Pass | Interop: Hardy initiates to dtn7-rs, HDTN, DTNME, Unibo-BP | 3.2 |
+| **3.1.2** | Passive session establishment | Pass | Interop: dtn7-rs, HDTN, DTNME, Unibo-BP initiate to Hardy | 3.2 |
 | **3.1.3** | Withdrawn in requirements 1.3 (connection reuse serves REQ-13) | — | Connection reuse still exercised by interop multi-ping | — |
 | **3.1.4** | Local Node IDs in SESS_INIT | Pass | Interop: IPN node ID exchange with all peers | 3.2 |
 | **3.1.5** | Configurable session parameters | Pass | Interop: negotiated values with all peers | 3.2 |
 | **3.1.6** | Extension items in SESS_INIT | Pass | Interop: passively exercised | 3.2 |
 | **3.1.7** | TLS support | Pass | Interop: mutual TLS with Unibo-BP, DTNME and ION `master`, Hardy dialling and listening (IOP-14) | 3.2 |
 | **3.1.8** | TLS enabled by default | Pass | Interop: default configuration | 3.2 |
-| **3.1.9** | TLS Entity Identification | Partial | Interop: DNS Name method, Hardy dialling Unibo-BP, DTNME or ION verifies the name `localhost` (IOP-14); the Network Address method is not exercised | 3.2 |
+| **3.1.9** | TLS Entity Identification | Not tested | Interop: the DNS Name method only, Hardy dialling Unibo-BP, DTNME or ION `master` verifies the name `localhost` (IOP-14); the Network Address method is not exercised (see §6) | 3.2 |
 | **3.1.10** | Session keepalive | Pass | Interop: long-running tests | 3.2 |
 
 ## 2. Test Inventory
@@ -34,6 +34,8 @@ All 9 current Low-Level Requirements 3.1.1 to 3.1.10 derived from REQ-3 are **ve
 | **dtn7-rs** | Community | Hardy ↔ dtn7-rs | Passing |
 | **HDTN** | NASA Glenn | Hardy ↔ HDTN | Passing |
 | **DTNME** | NASA Marshal | Hardy ↔ DTNME | Passing |
+| **Unibo-BP** | University of Bologna | Hardy ↔ Unibo-BP | Passing |
+| **ION `master`** | NASA JPL | Hardy ↔ ION `master`, mutual TLS only (IOP-14) | Passing |
 
 Each test exercises bidirectional bundle transfer: contact header exchange, SESS_INIT negotiation, XFER_SEGMENT/XFER_ACK data transfer, and session teardown. See [`PLAN-INTEROP-01`](../../tests/interop/docs/test_plan.md) for details.
 
@@ -66,7 +68,7 @@ The crate has 133 unit tests in `src/` and 15 integration tests in `tests/config
 | Passive (listener) | `fuzz_targets/passive.rs` | Implemented |
 | Active (connector) | `fuzz_targets/active.rs` | Implemented |
 
-**Totals:** 4 interop test suites, 133 unit tests, 15 integration tests, 2 fuzz targets.
+**Totals:** 6 interop test suites, 133 unit tests, 15 integration tests, 2 fuzz targets.
 
 ## 3. Coverage vs Plan
 
@@ -145,7 +147,7 @@ lcov --summary lcov.info
   functions..: 7.0% (55 of 791 functions)
 ```
 
-Unit tests cover the codec (encode/decode), negotiation logic, and segmentation calculations. The remaining 75% is session management, connection handling, TLS, and listener code which requires live TCP connections — this is exercised by interop tests (4 implementations) and fuzz targets (2 targets), both of which run out-of-process and are not captured by `llvm-cov`.
+Unit tests cover the codec (encode/decode), negotiation logic, and segmentation calculations. The remaining 75% is session management, connection handling, TLS, and listener code which requires live TCP connections — this is exercised by interop tests (5 other implementations) and fuzz targets (2 targets), both of which run out-of-process and are not captured by `llvm-cov`.
 
 ### Fuzz Coverage
 
@@ -171,14 +173,15 @@ Both targets achieve similar coverage (~48%) as they now exercise the full sessi
 - **Unit test fixtures**: `session::tests::MockSink` (a recording `cla::Sink`, imported by path into the connection tests), `connection::context::tests::test_context` (a handshake context driven over a loopback socket pair against a scripted peer), and `writer::tests::RecordingSink` (a `Sink` that reports each operation on a channel, so the writer assertions wait on the event itself)
 - **Fuzz shared library** (`fuzz/src/lib.rs`): `MockSink`, `MockBpa`, `setup_listener()`, `setup_connector()`, `FUZZ_ADDR` — shared between passive and active fuzz targets
 - **Fuzz session config**: 2s contact timeout, no keepalive, tuned for per-iteration timeout (5s passive, 15s active)
-- **Interop tests**: shell scripts in `tests/interop/` ([`PLAN-INTEROP-01`](../../tests/interop/docs/test_plan.md)) exercising bidirectional bundle transfer against 4 TCPCLv4 peer implementations
+- **Interop tests**: shell scripts in `tests/interop/` ([`PLAN-INTEROP-01`](../../tests/interop/docs/test_plan.md)) exercising bidirectional bundle transfer against 5 other TCPCLv4 implementations
 
 ## 6. Key Gaps
 
 | Area | Gap | Severity | Notes |
 | :--- | :--- | :--- | :--- |
+| TLS Entity Identification (3.1.9) | The Network Address method is not exercised: every interop test dials a loopback address, for which Hardy verifies the name `localhost` | Medium | Needs a dial to a non-loopback address whose certificate names it by IP address |
 | Scaling tests | 0 of 4 planned scaling tests implemented | Low | Full Activity scope |
 
 ## 7. Conclusion
 
-The TCPCLv4 crate has 133 unit tests, 15 integration tests, 4 interop test suites, and 2 fuzz targets. The component scenarios TCP-01..10 are covered: 9 by interop testing against 4 independent implementations, and TCP-08 (protocol error handling) by adversarial fuzz testing; TCP-12 and TCP-13 are covered by unit tests. All 15 unit test scenarios are implemented. All 10 LLRs (3.1.1 through 3.1.10) are verified as Pass. The only remaining gap is the scaling tests (Full Activity scope).
+The TCPCLv4 crate has 133 unit tests, 15 integration tests, 6 interop test suites, and 2 fuzz targets. The component scenarios TCP-01..10 are covered: 9 by interop testing against 5 other implementations, and TCP-08 (protocol error handling) by adversarial fuzz testing; TCP-12 and TCP-13 are covered by unit tests. All 15 unit test scenarios are implemented. 8 of the 9 current LLRs 3.1.1 through 3.1.10 pass; 3.1.9 is not tested, as its Network Address method is not exercised. The remaining gaps are that method and the scaling tests (Full Activity scope).
