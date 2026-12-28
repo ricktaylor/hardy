@@ -436,20 +436,37 @@ pub fn authenticate_node_id(
     } else {
         Err(outcome)
     };
-    let node_id = &peer_init.node_id;
+    let peer_addr = ClaAddress::Tcp(remote_addr);
+    let peer_node = peer_init
+        .node_id
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
     match result {
         Ok(Some(Authentication::Success)) => {
-            debug!(%remote_addr, ?node_id, "Peer node ID authenticated");
+            debug!(peer.addr = %peer_addr, peer.node = %peer_node, "peer node ID authenticated");
         }
         Ok(_) => {
-            warn!(%remote_addr, ?node_id, "Peer node ID not authenticated: no NODE-ID to check");
+            debug!(peer.addr = %peer_addr, peer.node = %peer_node, "peer node ID not authenticated: no NODE-ID to check");
         }
+        // Not L7's `debug!`: the certificate verified against the operator's
+        // own trust anchors, so the operator issued the credential that
+        // claims another node, and can revoke it.
         Err(Authentication::Failure) => {
-            warn!(%remote_addr, ?node_id, "Peer node ID refused: no NODE-ID in its certificate matches");
+            warn!(peer.addr = %peer_addr, peer.node = %peer_node, "peer node ID refused: no NODE-ID in its certificate matches");
         }
         Err(_) => {
-            warn!(%remote_addr, ?node_id, "Peer node ID refused: no NODE-ID to check");
+            debug!(peer.addr = %peer_addr, peer.node = %peer_node, "peer node ID refused: no NODE-ID to check");
         }
+    }
+    if let Err(outcome) = result {
+        // A refusal is never `Success`.
+        let outcome = if outcome == Authentication::Failure {
+            "failure"
+        } else {
+            "absent"
+        };
+        metrics::counter!("tcpclv4.session.node_id_refused", "outcome" => outcome).increment(1);
     }
     result
 }
@@ -476,9 +493,16 @@ pub fn negotiate_segment_mtu(local_mtu: Option<usize>, peer_segment_mru: u64) ->
 
 #[cfg(test)]
 pub mod tests {
-    use core::num::NonZeroUsize;
-    use std::{fs, path::PathBuf};
+    use core::{
+        num::NonZeroUsize,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    use std::{collections::HashMap, fs, path::PathBuf, sync::Mutex};
 
+    use metrics::{
+        Counter, Gauge, Histogram, Key, KeyName, Label, Metadata, Recorder, SharedString, Unit,
+        with_local_recorder,
+    };
     use rcgen::{CertificateParams, KeyPair};
     use rustls::pki_types::ServerName;
     use tokio::{
@@ -491,7 +515,7 @@ pub mod tests {
     use crate::{
         codec::{SessionTermMessage, SessionTermMessageFlags},
         session::tests::MockSink,
-        tls::{ClientAuth, tests::Pki},
+        tls::{ClientAuth, node_id::tests::claiming, tests::Pki},
     };
 
     // Shared with the connector tests (T17).
@@ -795,6 +819,102 @@ pub mod tests {
         drop(peer);
         contact.await.unwrap();
         answer
+    }
+
+    // Counts the increments of each counter, by key.
+    #[derive(Default)]
+    struct CountingRecorder(Mutex<HashMap<Key, Arc<AtomicU64>>>);
+
+    impl CountingRecorder {
+        fn count(&self, name: &'static str, outcome: &'static str) -> u64 {
+            let key = Key::from_parts(name, vec![Label::new("outcome", outcome)]);
+            self.0
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map_or(0, |count| count.load(Ordering::Relaxed))
+        }
+    }
+
+    impl Recorder for CountingRecorder {
+        fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+
+        fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
+            Counter::from_arc(
+                self.0
+                    .lock()
+                    .unwrap()
+                    .entry(key.clone())
+                    .or_default()
+                    .clone(),
+            )
+        }
+
+        fn register_gauge(&self, _: &Key, _: &Metadata<'_>) -> Gauge {
+            Gauge::noop()
+        }
+
+        fn register_histogram(&self, _: &Key, _: &Metadata<'_>) -> Histogram {
+            Histogram::noop()
+        }
+    }
+
+    // L7: each node ID a policy refuses is counted under its outcome, and
+    // one it admits is not counted.
+    #[test]
+    fn refused_node_ids_are_counted_by_outcome() {
+        const REFUSED: &str = "tcpclv4.session.node_id_refused";
+        let pki = Pki::new("p");
+        let own = claiming(&[(Tag::Ia5String, "ipn:2.0")]);
+        let other = claiming(&[(Tag::Ia5String, "ipn:3.0")]);
+        let peer_init = SessionInitMessage {
+            node_id: Some("ipn:2.0".parse().unwrap()),
+            ..Default::default()
+        };
+        for (case, policy, cert, absent, failure) in [
+            ("required, no certificate", NodeIdAuth::Required, None, 1, 0),
+            (
+                "required, another node",
+                NodeIdAuth::Required,
+                Some(&other),
+                0,
+                1,
+            ),
+            ("required, a match", NodeIdAuth::Required, Some(&own), 0, 0),
+            ("optional, no certificate", NodeIdAuth::Optional, None, 0, 0),
+            (
+                "optional, another node",
+                NodeIdAuth::Optional,
+                Some(&other),
+                0,
+                1,
+            ),
+        ] {
+            let tls = Tls::builder()
+                .ca_certs(pki.ca_certs("p"))
+                .node_id_auth(policy)
+                .build()
+                .unwrap();
+            let recorder = CountingRecorder::default();
+            with_local_recorder(&recorder, || {
+                _ = authenticate_node_id(
+                    Some(&tls),
+                    cert,
+                    &peer_init,
+                    "127.0.0.1:4556".parse().unwrap(),
+                );
+            });
+            assert_eq!(
+                (
+                    recorder.count(REFUSED, "absent"),
+                    recorder.count(REFUSED, "failure")
+                ),
+                (absent, failure),
+                "{case}"
+            );
+        }
     }
 
     // RFC 9174 Section 4.4.4.3, on the accepting side.

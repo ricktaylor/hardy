@@ -157,7 +157,9 @@ pub mod tests {
             .clone()
     }
 
-    fn claiming(claims: &[(Tag, &str)]) -> CertificateDer<'static> {
+    // A self-signed certificate holding one NODE-ID per claim; shared with
+    // the connection tests (T17).
+    pub fn claiming(claims: &[(Tag, &str)]) -> CertificateDer<'static> {
         certificate(Some(subject_alt_name(Some("localhost"), claims)))
     }
 

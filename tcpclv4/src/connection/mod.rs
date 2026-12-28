@@ -225,8 +225,10 @@ impl ConnectionPool {
                     .trace_expect("Failed to lock mutex")
                     .authentication;
                 debug!(
+                    peer.node = %node,
+                    peer.addr = %self.remote_addr,
                     ?authentication,
-                    "Added the adjacency for {node} at {}", self.remote_addr
+                    "adjacency added"
                 );
                 true
             }

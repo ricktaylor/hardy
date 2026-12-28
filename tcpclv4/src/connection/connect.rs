@@ -303,8 +303,13 @@ impl Connector {
             &peer_init,
             *remote_addr,
         ) {
-            Ok(authentication) if session_init_acceptable(&peer_init) => authentication,
-            _ => {
+            Ok(authentication) if session_init_acceptable(&peer_init) => Ok(authentication),
+            Ok(_) => Err(Error::InvalidProtocol),
+            Err(_) => Err(Error::NodeIdRefused),
+        };
+        let authentication = match authentication {
+            Ok(authentication) => authentication,
+            Err(e) => {
                 terminate(
                     transport,
                     SessionTermReasonCode::ContactFailure,
@@ -312,7 +317,7 @@ impl Connector {
                     &self.context.task_cancel_token,
                 )
                 .await;
-                return Err(Error::InvalidProtocol);
+                return Err(e);
             }
         };
 
@@ -658,7 +663,7 @@ mod tests {
                 }
                 None => {
                     assert!(
-                        matches!(r, Err(Error::InvalidProtocol)),
+                        matches!(r, Err(Error::NodeIdRefused)),
                         "{policy:?}, {claims:?}: {r:?}"
                     );
                     assert_eq!(answer, contact_failure(), "{policy:?}, {claims:?}");
