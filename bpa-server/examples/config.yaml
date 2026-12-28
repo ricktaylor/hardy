@@ -181,6 +181,16 @@ clas:
     #   # when presented, accept dialers without one), or "required".
     #   client-auth: "off"
     #
+    #   # Authenticate a peer's SESS_INIT node ID against the NODE-ID in its
+    #   # certificate (RFC 9174 Section 4.4.4.3), on both sides of a session:
+    #   # "off", "optional" (end a session whose certificate names another
+    #   # node, admit one with no NODE-ID), or "required" (also end a session
+    #   # with no NODE-ID to check). Requires ca-certs. Under "required",
+    #   # listeners also need client-auth, since a dialer without a
+    #   # certificate has no NODE-ID: listeners with client-auth "off" are a
+    #   # startup error.
+    #   node-id-auth: "off"
+    #
     #   # SNI override presented when dialing (for certificates issued to
     #   # domain names).
     #   server-name: "dtn.example.com"

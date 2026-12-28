@@ -20,6 +20,14 @@ The traits are `From`, `TryFrom`, `AsRef`, `AsMut`, `Display`, `FromStr`, `Defau
 
 **Why.** Only the defining crate can implement them.
 
+### C77 MUST NOT mark a type `#[non_exhaustive]`
+
+Project rule. Every public enum and struct is exhaustive, so adding a variant or a field is a breaking change, recorded as one in the crate's CHANGELOG.
+
+**Why.** A new variant or field then fails to compile at every `match` and every struct literal that has to handle it, and those errors are the list of places to update. `#[non_exhaustive]` makes code in another crate add a wildcard arm, which hides a new variant from it without an error. The reasoning is in [btpu/docs/design.md](../../btpu/docs/design.md) ("Enum extensibility follows the trust boundary") and [bpa/docs/policy_subsystem_redesign.md](../../bpa/docs/policy_subsystem_redesign.md). An enum decoded from the wire takes values the RFC may assign later as a faithful `Unknown` variant, not with the attribute.
+
+**Check.** `git ls-files '*.rs' | xargs grep -nE '^\s*#\[non_exhaustive\]'` prints nothing.
+
 ### C3 MUST accept borrowed types in signatures
 
 Parameters are `&str`, `&[T]`, or `impl AsRef<…>`, never `&String`, `&Vec<T>`, or an owned value taken only to read it (C-GENERIC; Clippy `ptr_arg`, `needless_pass_by_value`).
@@ -571,6 +579,7 @@ Placement, synchronisation, and assertions: the [test style guide](tests.md). Th
 
 - [ ] Do `cargo fmt --check` and Clippy under `-D warnings` pass, with every suppression an `#[expect(lint, reason = "…")]` on one item and no lint level set for a whole crate? (C8, C9, C10)
 - [ ] Is every name a word from `std`, the RFCs, or this crate, with no noise-word type, vague-verb function, type-prefixed field, or type-named variable? (C13, C61, C62, C64, C65)
+- [ ] Is every type exhaustive, with no `#[non_exhaustive]`? (C77)
 - [ ] Is every named local closure a predicate the function applies more than once? (C71)
 - [ ] Are `use` statements in three ordered blocks, one nested `use` per crate, none inside a function, and every glob one of the four allowed? (C14, C15, C16, C18)
 - [ ] Is every item imported and written by name, every collision aliased `<Origin><Name>` or, for a role-named pair or two modules' `Error`/`Result`, written through its module, and every methods-only trait imported as `_`? (C19, C20, C52, C53)

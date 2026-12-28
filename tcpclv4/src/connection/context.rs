@@ -7,6 +7,7 @@ use std::{net::SocketAddr, num::NonZeroU64, sync::Arc};
 use futures::{SinkExt, StreamExt};
 use hardy_bpa::cla::{ClaAddress, Sink};
 use hardy_bpv7::eid::NodeId;
+use rustls::pki_types::CertificateDer;
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpStream,
@@ -28,7 +29,10 @@ use crate::{
     },
     connection::{Connection, ConnectionRegistry, ConnectionTx, Origin},
     session::Session,
-    tls::Tls,
+    tls::{
+        NodeIdAuth, Tls,
+        node_id::{Authentication, authenticate},
+    },
     transport::{next_with_deadline, terminate},
     writer::create_writer,
 };
@@ -187,6 +191,7 @@ impl ConnectionContext {
             local_addr,
             remote_addr,
             None,
+            None,
             deadline,
             MessageCodec::new_framed(stream, segment_mru),
         )
@@ -199,6 +204,7 @@ impl ConnectionContext {
         local_addr: SocketAddr,
         remote_addr: SocketAddr,
         segment_mtu: Option<usize>,
+        peer_cert: Option<CertificateDer<'static>>,
         deadline: Instant,
         mut transport: T,
     ) where
@@ -267,15 +273,23 @@ impl ConnectionContext {
             .negotiate(peer_init.keepalive_interval)
             .get();
 
-        if !session_init_acceptable(&peer_init) {
-            return terminate(
-                transport,
-                SessionTermReasonCode::ContactFailure,
-                Duration::from_secs(u64::from(keepalive_interval) * 2),
-                &self.task_cancel_token,
-            )
-            .await;
-        }
+        let authentication = match authenticate_node_id(
+            self.tls.as_deref(),
+            peer_cert.as_ref(),
+            &peer_init,
+            remote_addr,
+        ) {
+            Ok(authentication) if session_init_acceptable(&peer_init) => authentication,
+            _ => {
+                return terminate(
+                    transport,
+                    SessionTermReasonCode::ContactFailure,
+                    Duration::from_secs(u64::from(keepalive_interval) * 2),
+                    &self.task_cancel_token,
+                )
+                .await;
+            }
+        };
 
         let (tx, rx) = channel(1);
         let peer_node = peer_init.node_id.clone();
@@ -326,6 +340,7 @@ impl ConnectionContext {
                 remote_addr,
                 Origin::Accepted,
                 peer_init.node_id,
+                authentication,
             )
             .await;
 
@@ -368,15 +383,14 @@ impl ConnectionContext {
             Ok(Ok(tls_stream)) => tls_stream,
         };
 
-        // A verified peer holds a certificate from a trusted CA, not one
-        // bound to its Node ID (RFC 9174 Section 4.4.4.3): see Peer
-        // identity in the design document.
         debug!(%local_addr, %remote_addr, "TLS session key negotiation completed");
+        let peer_cert = end_entity_certificate(tls_stream.get_ref().1.peer_certificates());
         let segment_mru = self.segment_mru.get();
         self.new_passive(
             local_addr,
             remote_addr,
             None,
+            peer_cert,
             deadline,
             MessageCodec::new_framed(tls_stream, segment_mru),
         )
@@ -399,6 +413,73 @@ pub fn session_init_acceptable(peer_init: &SessionInitMessage) -> bool {
             .any(|item| item.item_flags.critical)
 }
 
+/// Authenticates the node ID in a peer's SESS_INIT under the node ID
+/// authentication policy of `tls` (RFC 9174 Section 4.4.4.3).
+///
+/// Returns the outcome if the policy admits the session, `None` under
+/// [`NodeIdAuth::Off`], which checks nothing, and `Err` with the outcome if
+/// the policy refuses it. `peer_cert` is the peer's end-entity certificate,
+/// `None` for a session without TLS or a dialer that presented none.
+pub fn authenticate_node_id(
+    tls: Option<&Tls>,
+    peer_cert: Option<&CertificateDer<'_>>,
+    peer_init: &SessionInitMessage,
+    remote_addr: SocketAddr,
+) -> Result<Option<Authentication>, Authentication> {
+    let policy = tls.map_or(NodeIdAuth::Off, Tls::node_id_auth);
+    if policy == NodeIdAuth::Off {
+        return Ok(None);
+    }
+    let outcome = authenticate(peer_cert, peer_init.node_id.as_ref());
+    let result = if policy.admits(outcome) {
+        Ok(Some(outcome))
+    } else {
+        Err(outcome)
+    };
+    let peer_addr = ClaAddress::Tcp(remote_addr);
+    let peer_node = peer_init
+        .node_id
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    match result {
+        Ok(Some(Authentication::Success)) => {
+            debug!(peer.addr = %peer_addr, peer.node = %peer_node, "peer node ID authenticated");
+        }
+        Ok(_) => {
+            debug!(peer.addr = %peer_addr, peer.node = %peer_node, "peer node ID not authenticated: no NODE-ID to check");
+        }
+        // Not L7's `debug!`: the certificate verified against the operator's
+        // own trust anchors, so the operator issued the credential that
+        // claims another node, and can revoke it.
+        Err(Authentication::Failure) => {
+            warn!(peer.addr = %peer_addr, peer.node = %peer_node, "peer node ID refused: no NODE-ID in its certificate matches");
+        }
+        Err(_) => {
+            debug!(peer.addr = %peer_addr, peer.node = %peer_node, "peer node ID refused: no NODE-ID to check");
+        }
+    }
+    if let Err(outcome) = result {
+        // A refusal is never `Success`.
+        let outcome = if outcome == Authentication::Failure {
+            "failure"
+        } else {
+            "absent"
+        };
+        metrics::counter!("tcpclv4.session.node_id_refused", "outcome" => outcome).increment(1);
+    }
+    result
+}
+
+/// The end-entity certificate of a TLS peer, the first of its chain.
+pub fn end_entity_certificate(
+    certs: Option<&[CertificateDer<'_>]>,
+) -> Option<CertificateDer<'static>> {
+    certs
+        .and_then(|certs| certs.first())
+        .map(|cert| cert.clone().into_owned())
+}
+
 /// The configured MTU capped by the peer's segment MRU, clamped in u64 to the
 /// allocator's bound: `as usize` could truncate a large MRU to 0 and spin the
 /// segmentation loop on empty segments.
@@ -412,17 +493,30 @@ pub fn negotiate_segment_mtu(local_mtu: Option<usize>, peer_segment_mru: u64) ->
 
 #[cfg(test)]
 pub mod tests {
-    use core::num::NonZeroUsize;
-    use std::fs;
+    use core::{
+        num::NonZeroUsize,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    use std::{collections::HashMap, fs, path::PathBuf, sync::Mutex};
 
+    use metrics::{
+        Counter, Gauge, Histogram, Key, KeyName, Label, Metadata, Recorder, SharedString, Unit,
+        with_local_recorder,
+    };
     use rcgen::{CertificateParams, KeyPair};
+    use rustls::pki_types::ServerName;
     use tokio::{
         net::TcpListener,
         time::{sleep, timeout},
     };
+    use x509_cert::der::Tag;
 
     use super::*;
-    use crate::{codec::SessionTermMessage, session::tests::MockSink};
+    use crate::{
+        codec::{SessionTermMessage, SessionTermMessageFlags},
+        session::tests::MockSink,
+        tls::{ClientAuth, node_id::tests::claiming, tests::Pki},
+    };
 
     // Shared with the connector tests (T17).
     pub fn test_context(tls: Option<Arc<Tls>>) -> ConnectionContext {
@@ -622,6 +716,243 @@ pub mod tests {
                 "segment_mru {segment_mru}, transfer_mru {transfer_mru}"
             );
             contact.await.unwrap();
+        }
+    }
+
+    // The SESS_TERM an established session answers a peer's SESS_TERM
+    // with.
+    pub fn session_term_reply() -> Message {
+        Message::SessionTerm(SessionTermMessage {
+            message_flags: SessionTermMessageFlags {
+                reply: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
+    // The SESS_TERM an entity ends a session with in place of negotiating
+    // it.
+    pub fn contact_failure() -> Message {
+        Message::SessionTerm(SessionTermMessage {
+            reason_code: SessionTermReasonCode::ContactFailure,
+            ..Default::default()
+        })
+    }
+
+    // A listener at `policy`, with client-auth optional, accepts a TLS
+    // dialer presenting `client` and naming `node_id` in its SESS_INIT.
+    // Returns the listener's own SESS_TERM if it refused the session.
+    // Otherwise, once the session's adjacency is added, the dialer reads the
+    // authentication its pool recorded and sends SESS_TERM, and returns the
+    // session's reply with that authentication.
+    async fn accepted_session_answer(
+        pki: &Pki,
+        policy: NodeIdAuth,
+        client: Option<(PathBuf, PathBuf)>,
+        node_id: &str,
+    ) -> (Message, Option<Authentication>) {
+        let (cert, key) = pki.identity("listener", "localhost");
+        let tls = Tls::builder()
+            .ca_certs(pki.ca_certs("p"))
+            .identity(cert, key)
+            .client_auth(ClientAuth::Optional)
+            .node_id_auth(policy)
+            .build()
+            .unwrap();
+        let (mut stream, server, peer_addr) = socket_pair().await;
+        let (sink, mut added) = MockSink::reporting_adds();
+        let mut context = test_context(Some(Arc::new(tls)));
+        context.sink = sink;
+        let registry = context.registry.clone();
+        let contact = spawn(context.new_contact(server, peer_addr));
+
+        stream.write_all(b"dtn!\x04\x01").await.unwrap();
+        let mut reply = [0u8; 6];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, *b"dtn!\x04\x01");
+
+        let dialer = Tls::builder().ca_certs(pki.ca_certs("p"));
+        let dialer = match client {
+            Some((cert, key)) => dialer.identity(cert, key),
+            None => dialer,
+        };
+        let stream = dialer
+            .build()
+            .unwrap()
+            .connector()
+            .connect(ServerName::try_from("localhost").unwrap(), stream)
+            .await
+            .unwrap();
+        let mut peer = MessageCodec::new_framed(stream, 16384);
+        peer.send(Message::SessionInit(SessionInitMessage {
+            segment_mru: 16384,
+            transfer_mru: 16384,
+            node_id: Some(node_id.parse().unwrap()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let Some(Ok(Message::SessionInit(_))) = peer.next().await else {
+            panic!("expected the entity's SESS_INIT");
+        };
+
+        // The timeout only bounds a regression; correct code answers at once.
+        let answer = timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                Some(_) = added.recv() => {
+                    let authentication = registry.pools.lock().unwrap()[&peer_addr]
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .authentication;
+                    peer.send(Message::SessionTerm(SessionTermMessage::default()))
+                        .await
+                        .unwrap();
+                    (peer.next().await.unwrap().unwrap(), authentication)
+                }
+                msg = peer.next() => (msg.unwrap().unwrap(), None),
+            }
+        })
+        .await
+        .expect("no SESS_TERM within the bound");
+        drop(peer);
+        contact.await.unwrap();
+        answer
+    }
+
+    // Counts the increments of each counter, by key.
+    #[derive(Default)]
+    struct CountingRecorder(Mutex<HashMap<Key, Arc<AtomicU64>>>);
+
+    impl CountingRecorder {
+        fn count(&self, name: &'static str, outcome: &'static str) -> u64 {
+            let key = Key::from_parts(name, vec![Label::new("outcome", outcome)]);
+            self.0
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map_or(0, |count| count.load(Ordering::Relaxed))
+        }
+    }
+
+    impl Recorder for CountingRecorder {
+        fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+
+        fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
+            Counter::from_arc(
+                self.0
+                    .lock()
+                    .unwrap()
+                    .entry(key.clone())
+                    .or_default()
+                    .clone(),
+            )
+        }
+
+        fn register_gauge(&self, _: &Key, _: &Metadata<'_>) -> Gauge {
+            Gauge::noop()
+        }
+
+        fn register_histogram(&self, _: &Key, _: &Metadata<'_>) -> Histogram {
+            Histogram::noop()
+        }
+    }
+
+    // L7: each node ID a policy refuses is counted under its outcome, and
+    // one it admits is not counted.
+    #[test]
+    fn refused_node_ids_are_counted_by_outcome() {
+        const REFUSED: &str = "tcpclv4.session.node_id_refused";
+        let pki = Pki::new("p");
+        let own = claiming(&[(Tag::Ia5String, "ipn:2.0")]);
+        let other = claiming(&[(Tag::Ia5String, "ipn:3.0")]);
+        let peer_init = SessionInitMessage {
+            node_id: Some("ipn:2.0".parse().unwrap()),
+            ..Default::default()
+        };
+        for (case, policy, cert, absent, failure) in [
+            ("required, no certificate", NodeIdAuth::Required, None, 1, 0),
+            (
+                "required, another node",
+                NodeIdAuth::Required,
+                Some(&other),
+                0,
+                1,
+            ),
+            ("required, a match", NodeIdAuth::Required, Some(&own), 0, 0),
+            ("optional, no certificate", NodeIdAuth::Optional, None, 0, 0),
+            (
+                "optional, another node",
+                NodeIdAuth::Optional,
+                Some(&other),
+                0,
+                1,
+            ),
+        ] {
+            let tls = Tls::builder()
+                .ca_certs(pki.ca_certs("p"))
+                .node_id_auth(policy)
+                .build()
+                .unwrap();
+            let recorder = CountingRecorder::default();
+            with_local_recorder(&recorder, || {
+                _ = authenticate_node_id(
+                    Some(&tls),
+                    cert,
+                    &peer_init,
+                    "127.0.0.1:4556".parse().unwrap(),
+                );
+            });
+            assert_eq!(
+                (
+                    recorder.count(REFUSED, "absent"),
+                    recorder.count(REFUSED, "failure")
+                ),
+                (absent, failure),
+                "{case}"
+            );
+        }
+    }
+
+    // RFC 9174 Section 4.4.4.3, on the accepting side.
+    #[tokio::test]
+    async fn passive_node_id_authentication_follows_policy() {
+        // The recorded authentication of an established session, `None` for
+        // a refused one.
+        let (success, absent) = (Some(Authentication::Success), Some(Authentication::Absent));
+        for (policy, claim, node_id, established) in [
+            (
+                NodeIdAuth::Required,
+                Some("ipn:1.0"),
+                "ipn:1.0",
+                Some(success),
+            ),
+            (NodeIdAuth::Required, Some("ipn:1.0"), "ipn:2.0", None),
+            (NodeIdAuth::Required, None, "ipn:1.0", None),
+            (NodeIdAuth::Optional, None, "ipn:1.0", Some(absent)),
+            (NodeIdAuth::Optional, Some("ipn:1.0"), "ipn:2.0", None),
+            (NodeIdAuth::Off, Some("ipn:1.0"), "ipn:2.0", Some(None)),
+        ] {
+            let pki = Pki::new("p");
+            let client = claim.map(|claim| {
+                pki.identity_claiming(
+                    "dialer",
+                    "dialer.dtn.example.com",
+                    &[(Tag::Ia5String, claim)],
+                )
+            });
+            let expected = match established {
+                Some(authentication) => (session_term_reply(), authentication),
+                None => (contact_failure(), None),
+            };
+            assert_eq!(
+                accepted_session_answer(&pki, policy, client, node_id).await,
+                expected,
+                "{policy:?}, certificate claiming {claim:?}, SESS_INIT naming {node_id}"
+            );
         }
     }
 }

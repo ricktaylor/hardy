@@ -903,6 +903,7 @@ mod tests {
                 b_listen,
                 Origin::Dialled,
                 None,
+                None,
             )
             .await;
         context
@@ -1087,6 +1088,7 @@ mod tests {
                 },
                 address,
                 Origin::Accepted,
+                None,
                 None,
             )
             .await;
