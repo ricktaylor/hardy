@@ -16,7 +16,7 @@ use rustls::{
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
-use super::{Error, Result, Tls, verifier::InsecureVerifier};
+use super::{Error, NodeIdAuth, Result, Tls, verifier::InsecureVerifier};
 
 /// The accept side's client-certificate policy: whether dialers must
 /// present a certificate chaining to the trust anchors (mutual TLS).
@@ -77,6 +77,7 @@ pub struct TlsBuilder {
 
     identity: Option<(PathBuf, PathBuf)>,
     client_auth: ClientAuth,
+    node_id_auth: NodeIdAuth,
     server_name: Option<String>,
 }
 
@@ -88,6 +89,7 @@ impl TlsBuilder {
             insecure_skip_verify: false,
             identity: None,
             client_auth: ClientAuth::default(),
+            node_id_auth: NodeIdAuth::default(),
             server_name: None,
         }
     }
@@ -134,6 +136,16 @@ impl TlsBuilder {
         self
     }
 
+    /// The policy for authenticating a peer's SESS_INIT node ID against the
+    /// NODE-ID in its certificate (RFC 9174 Section 4.4.4.3), on both
+    /// sides of a session. Anything other than [`NodeIdAuth::Off`] requires
+    /// CA trust anchors, and a session without TLS has no certificate, so
+    /// [`NodeIdAuth::Required`] ends it. Default: [`NodeIdAuth::Off`].
+    pub fn node_id_auth(mut self, policy: NodeIdAuth) -> Self {
+        self.node_id_auth = policy;
+        self
+    }
+
     /// Override the SNI name presented when dialing (for certificates
     /// issued to domain names).
     pub fn server_name(mut self, name: String) -> Self {
@@ -152,7 +164,8 @@ impl TlsBuilder {
     /// # Errors
     ///
     /// Returns an [`enum@Error`] when no trust anchor was chained, when
-    /// client verification lacks an identity or CA trust anchors, when
+    /// client verification lacks an identity or CA trust anchors, when node
+    /// ID authentication lacks CA trust anchors, when
     /// certificate material fails to load or validate, or when the crypto
     /// provider supports neither TLS 1.2 nor TLS 1.3.
     pub fn build(self) -> Result<Tls> {
@@ -177,6 +190,11 @@ impl TlsBuilder {
             if ca_certs.is_none() {
                 return Err(Error::ClientAuthWithoutAnchors);
             }
+        }
+
+        // A NODE-ID in a certificate that nothing verified proves nothing.
+        if self.node_id_auth != NodeIdAuth::Off && ca_certs.is_none() {
+            return Err(Error::NodeIdAuthWithoutAnchors);
         }
 
         // The trust anchors serve both directions: judging the peer's
@@ -307,6 +325,8 @@ impl TlsBuilder {
 
         Ok(Tls {
             required: self.required,
+            client_auth: self.client_auth,
+            node_id_auth: self.node_id_auth,
             server,
             client: Arc::new(client),
             server_name: self.server_name,
@@ -422,5 +442,21 @@ mod tests {
             .build()
             .unwrap_err();
         assert!(matches!(err, Error::ClientAuthWithoutAnchors));
+    }
+
+    // Node ID authentication against insecure trust has no anchors to
+    // verify the NODE-ID's certificate with and is rejected before any file
+    // IO happens.
+    #[test]
+    fn node_id_auth_requires_anchors() {
+        for policy in [NodeIdAuth::Optional, NodeIdAuth::Required] {
+            let err = Tls::builder()
+                .dangerous()
+                .insecure_skip_verify()
+                .node_id_auth(policy)
+                .build()
+                .unwrap_err();
+            assert!(matches!(err, Error::NodeIdAuthWithoutAnchors), "{policy:?}");
+        }
     }
 }

@@ -13,10 +13,12 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 mod builder;
 mod error;
+pub(crate) mod node_id;
 mod verifier;
 
 pub use self::builder::{ClientAuth, DangerousTlsBuilder, TlsBuilder};
 pub use self::error::{Error, Result};
+pub use self::node_id::NodeIdAuth;
 
 /// The loaded TLS material, exposed as the two roles a session can play: an
 /// acceptor for the passive side (present only when an identity is
@@ -24,6 +26,8 @@ pub use self::error::{Error, Result};
 #[derive(Debug)]
 pub struct Tls {
     required: bool,
+    client_auth: ClientAuth,
+    node_id_auth: NodeIdAuth,
     server: Option<Arc<ServerConfig>>,
     client: Arc<ClientConfig>,
     server_name: Option<String>,
@@ -60,6 +64,13 @@ impl Tls {
         self.required && self.server.is_none()
     }
 
+    // Whether this material requires node ID authentication but never
+    // requests a dialer's certificate: a listener would then have no
+    // NODE-ID to check and end every session it accepts.
+    pub(crate) fn node_id_auth_without_client_auth(&self) -> bool {
+        self.node_id_auth == NodeIdAuth::Required && self.client_auth == ClientAuth::Off
+    }
+
     // Acceptor for the passive (listener) role; `None` when no identity
     // is configured, which also gates whether the listener offers TLS.
     pub(crate) fn acceptor(&self) -> Option<TlsAcceptor> {
@@ -72,6 +83,10 @@ impl Tls {
 
     pub(crate) fn server_name(&self) -> Option<&str> {
         self.server_name.as_deref()
+    }
+
+    pub(crate) fn node_id_auth(&self) -> NodeIdAuth {
+        self.node_id_auth
     }
 }
 
@@ -90,11 +105,12 @@ pub mod tests {
         path::{Path, PathBuf},
     };
 
-    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+    use rcgen::{BasicConstraints, Certificate, CertificateParams, IsCa, Issuer, KeyPair};
     use rustls::pki_types::ServerName;
     use tokio::io::duplex;
+    use x509_cert::der::Tag;
 
-    use super::{ClientAuth, Tls};
+    use super::{ClientAuth, Tls, node_id::tests::subject_alt_name};
 
     const SERVER_NAME: &str = "peer.dtn.example.com";
 
@@ -134,6 +150,27 @@ pub mod tests {
             let params = CertificateParams::new(vec![san.to_string()]).unwrap();
             let cert = params.signed_by(&key, &self.issuer).unwrap();
 
+            self.write(name, &cert, &key)
+        }
+
+        // Mint a leaf whose subjectAltName holds `dns_name` and one NODE-ID
+        // per claim, each a value of the given tag.
+        pub fn identity_claiming(
+            &self,
+            name: &str,
+            dns_name: &str,
+            claims: &[(Tag, &str)],
+        ) -> (PathBuf, PathBuf) {
+            let key = KeyPair::generate().unwrap();
+            let mut params = CertificateParams::new(Vec::new()).unwrap();
+            params
+                .custom_extensions
+                .push(subject_alt_name(Some(dns_name), claims));
+            let cert = params.signed_by(&key, &self.issuer).unwrap();
+            self.write(name, &cert, &key)
+        }
+
+        fn write(&self, name: &str, cert: &Certificate, key: &KeyPair) -> (PathBuf, PathBuf) {
             let cert_path = self.dir.path().join(format!("{name}.crt"));
             let key_path = self.dir.path().join(format!("{name}.key"));
             fs::write(&cert_path, cert.pem()).unwrap();

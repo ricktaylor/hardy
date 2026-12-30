@@ -163,6 +163,7 @@ are available:
 |--------|------|--------|-------------|
 | `tcpclv4.session.established` | counter | | Sessions successfully established |
 | `tcpclv4.session.terminated` | counter | `reason` | Sessions terminated (by reason code, hangup, codec error, or I/O error) |
+| `tcpclv4.session.node_id_refused` | counter | `outcome` | Sessions refused by node ID authentication (`node-id-auth`): `absent` when there is no NODE-ID to check, `failure` when the peer's certificate holds NODE-IDs that do not match or are malformed |
 
 #### Transfers
 

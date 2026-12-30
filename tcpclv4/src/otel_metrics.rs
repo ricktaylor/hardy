@@ -15,6 +15,11 @@ pub fn init() {
         "TCPCLv4 sessions terminated (by reason)"
     );
     metrics::describe_counter!(
+        "tcpclv4.session.node_id_refused",
+        Unit::Count,
+        "TCPCLv4 sessions refused by node ID authentication (by outcome)"
+    );
+    metrics::describe_counter!(
         "tcpclv4.session.bytes.sent",
         Unit::Bytes,
         "Total bytes written to TCP connections"

@@ -36,6 +36,7 @@ futures = "0.3"
 rand = "0.10"
 rustls = "0.23"
 tokio-rustls = "0.26"
+x509-cert = { version = "0.3", default-features = false }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "test-util", "time"] }
