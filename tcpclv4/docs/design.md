@@ -154,7 +154,7 @@ Three policy keys map onto the rustls verifier builders, and their defaults are 
 - `unknown-revocation-status: deny` fails a certificate whose issuer has no CRL in the directory, so a missing CRL is a configuration error rather than a pass that nothing reports.
 - `enforce-crl-expiry: false` accepts a CRL past its nextUpdate time. A node that has been out of contact holds such CRLs, and enforcing them would cut it off from every peer at the moment it reconnects. A deployment that can guarantee fresh CRLs turns it on.
 
-A CRL is evidence only against a certificate path the PKI verified, so `crls` needs `ca-certs`, and the build refuses it with `insecure-skip-verify`, as it does `client-auth` and `node-id-auth`. A directory with no CRL in it is refused too, as an empty `ca-certs` is: under `deny` it would fail every peer. Files that hold no CRL are skipped, as in `ca-certs`, and each CRL is parsed by rustls on its own while loading, so a CRL it rejects fails the build naming its file.
+A CRL is evidence only against a certificate path the PKI verified, so `crls` needs `ca-certs`, and the build refuses it with `insecure-skip-verify`, as it does `client-auth` and `node-id-auth`. A directory with no CRL in it is refused too, as an empty `ca-certs` is: under `deny` it would fail every peer. Files that hold no CRL are skipped, as in `ca-certs`, and each CRL is parsed by rustls on its own while loading, so a CRL it rejects fails the build naming its file, as does a PEM CRL section that does not decode, as from a copy cut short.
 
 rustls fails a revoked certificate with the TLS alert `certificate_revoked`, where Section 4.4.4.1 names `bad_certificate`. The alert is more specific, and a peer acts on either the same way, so Hardy keeps rustls's.
 

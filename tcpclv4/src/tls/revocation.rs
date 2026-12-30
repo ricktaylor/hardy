@@ -11,11 +11,11 @@ use std::{
 };
 
 use rustls::{
-    RootCertStore,
+    CertRevocationListError, RootCertStore,
     client::{ServerCertVerifierBuilder, WebPkiServerVerifier},
     crypto::CryptoProvider,
     pki_types::{CertificateRevocationListDer, pem::PemObject},
-    server::ClientCertVerifierBuilder,
+    server::{ClientCertVerifierBuilder, VerifierBuilderError},
 };
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -138,7 +138,7 @@ pub fn load_crls(
             continue;
         }
 
-        for crl in read_crls(&path) {
+        for crl in read_crls(&path)? {
             WebPkiServerVerifier::builder_with_provider(store.clone(), provider.clone())
                 .with_crls([crl.clone()])
                 .build()
@@ -161,27 +161,47 @@ pub fn load_crls(
 
 // The CRLs in the file at `path`: its PEM CRL sections or, failing those,
 // the whole file as one DER CRL. Empty when the file cannot be read or
-// holds neither.
-fn read_crls(path: &Path) -> Vec<CertificateRevocationListDer<'static>> {
+// holds neither; an error when it holds a PEM CRL section that does not
+// decode, as a CRL copied in part does.
+fn read_crls(path: &Path) -> Result<Vec<CertificateRevocationListDer<'static>>> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) => {
             debug!(path = %path.display(), error = &e as &dyn StdError, "file skipped, not readable");
-            return Vec::new();
+            return Ok(Vec::new());
         }
     };
 
-    if let Ok(crls) = CertificateRevocationListDer::pem_slice_iter(&bytes)
+    match CertificateRevocationListDer::pem_slice_iter(&bytes)
         .collect::<std::result::Result<Vec<_>, _>>()
-        && !crls.is_empty()
     {
-        return crls;
+        Ok(crls) if !crls.is_empty() => return Ok(crls),
+        Err(_)
+            if bytes
+                .windows(PEM_CRL_LABEL.len())
+                .any(|window| window == PEM_CRL_LABEL) =>
+        {
+            return Err(unparsable(path));
+        }
+        _ => {}
     }
     if CertificateList::<Rfc5280>::from_der(&bytes).is_ok() {
-        return vec![CertificateRevocationListDer::from(bytes)];
+        return Ok(vec![CertificateRevocationListDer::from(bytes)]);
     }
     debug!(path = %path.display(), "file skipped, not a CRL");
-    Vec::new()
+    Ok(Vec::new())
+}
+
+// The encapsulation boundary of a PEM CRL section (RFC 7468 Section 5).
+const PEM_CRL_LABEL: &[u8] = b"-----BEGIN X509 CRL-----";
+
+// The error for a CRL in the file at `path` that does not parse, in the
+// words rustls uses for one it rejects.
+fn unparsable(path: &Path) -> Error {
+    Error::InvalidCrl {
+        path: path.to_path_buf(),
+        source: VerifierBuilderError::InvalidCrl(CertRevocationListError::ParseError),
+    }
 }
 
 #[cfg(test)]
@@ -501,6 +521,30 @@ mod tests {
             .unwrap_err();
         assert!(
             matches!(&err, Error::CrlsMissing { path } if *path == dir),
+            "{err:?}"
+        );
+    }
+    // A PEM CRL section whose base64 does not decode, as from a copy cut
+    // short, fails the load rather than being skipped as a file without a
+    // CRL.
+    #[test]
+    fn a_pem_crl_that_does_not_decode_names_its_file() {
+        let pki = Pki::new("p");
+        let crls = crls(&pki, &[]);
+        let path = crls.path().join("cut-short.crl");
+        fs::write(
+            &path,
+            "-----BEGIN X509 CRL-----\n!!!!\n-----END X509 CRL-----\n",
+        )
+        .unwrap();
+
+        let err = Tls::builder()
+            .ca_certs(pki.ca_certs("p"))
+            .crls(crls.path().to_path_buf())
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidCrl { path: file, .. } if *file == path),
             "{err:?}"
         );
     }
