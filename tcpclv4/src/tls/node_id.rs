@@ -2,6 +2,8 @@
 //! in a peer's end-entity certificate, judged against the node ID in its
 //! SESS_INIT.
 
+use core::fmt::{self, Display, Formatter};
+
 use hardy_bpv7::eid::NodeId;
 use rustls::pki_types::CertificateDer;
 #[cfg(feature = "serde")]
@@ -64,6 +66,16 @@ pub enum Authentication {
     /// The certificate holds NODE-IDs, and none matches the SESS_INIT node
     /// ID.
     Failure,
+}
+
+impl Display for Authentication {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Absent => "absent",
+            Self::Success => "success",
+            Self::Failure => "failure",
+        })
+    }
 }
 
 /// Authenticates `node_id` against the NODE-IDs in the end-entity
@@ -250,6 +262,14 @@ pub mod tests {
     }
 
     // RFC 9174 Section 4.4.5 for `Required`.
+    // The outcome as logs and the `outcome` metric label record it.
+    #[test]
+    fn each_outcome_displays_its_name() {
+        assert_eq!(Authentication::Absent.to_string(), "absent");
+        assert_eq!(Authentication::Success.to_string(), "success");
+        assert_eq!(Authentication::Failure.to_string(), "failure");
+    }
+
     #[test]
     fn each_policy_admits_its_outcomes() {
         for (policy, absent, success, failure) in [

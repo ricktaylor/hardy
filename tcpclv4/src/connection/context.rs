@@ -449,24 +449,16 @@ pub fn authenticate_node_id(
         Ok(_) => {
             debug!(peer.addr = %peer_addr, peer.node = %peer_node, "peer node ID not authenticated: no NODE-ID to check");
         }
-        // Not L7's `debug!`: the certificate verified against the operator's
-        // own trust anchors, so the operator issued the credential that
-        // claims another node, and can revoke it.
         Err(Authentication::Failure) => {
-            warn!(peer.addr = %peer_addr, peer.node = %peer_node, "peer node ID refused: no NODE-ID in its certificate matches");
+            debug!(peer.addr = %peer_addr, peer.node = %peer_node, "peer node ID refused: no NODE-ID in its certificate matches");
         }
         Err(_) => {
             debug!(peer.addr = %peer_addr, peer.node = %peer_node, "peer node ID refused: no NODE-ID to check");
         }
     }
     if let Err(outcome) = result {
-        // A refusal is never `Success`.
-        let outcome = if outcome == Authentication::Failure {
-            "failure"
-        } else {
-            "absent"
-        };
-        metrics::counter!("tcpclv4.session.node_id_refused", "outcome" => outcome).increment(1);
+        metrics::counter!("tcpclv4.session.node_id_refused", "outcome" => outcome.to_string())
+            .increment(1);
     }
     result
 }
@@ -867,8 +859,8 @@ pub mod tests {
     fn refused_node_ids_are_counted_by_outcome() {
         const REFUSED: &str = "tcpclv4.session.node_id_refused";
         let pki = Pki::new("p");
-        let own = claiming(&[(Tag::Ia5String, "ipn:2.0")]);
-        let other = claiming(&[(Tag::Ia5String, "ipn:3.0")]);
+        let matching_cert = claiming(&[(Tag::Ia5String, "ipn:2.0")]);
+        let other_cert = claiming(&[(Tag::Ia5String, "ipn:3.0")]);
         let peer_init = SessionInitMessage {
             node_id: Some("ipn:2.0".parse().unwrap()),
             ..Default::default()
@@ -878,16 +870,22 @@ pub mod tests {
             (
                 "required, another node",
                 NodeIdAuth::Required,
-                Some(&other),
+                Some(&other_cert),
                 0,
                 1,
             ),
-            ("required, a match", NodeIdAuth::Required, Some(&own), 0, 0),
+            (
+                "required, a match",
+                NodeIdAuth::Required,
+                Some(&matching_cert),
+                0,
+                0,
+            ),
             ("optional, no certificate", NodeIdAuth::Optional, None, 0, 0),
             (
                 "optional, another node",
                 NodeIdAuth::Optional,
-                Some(&other),
+                Some(&other_cert),
                 0,
                 1,
             ),

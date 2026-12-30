@@ -227,7 +227,7 @@ impl ConnectionPool {
                 debug!(
                     peer.node = %node,
                     peer.addr = %self.remote_addr,
-                    ?authentication,
+                    peer.authentication = authentication.map(display),
                     "adjacency added"
                 );
                 true
