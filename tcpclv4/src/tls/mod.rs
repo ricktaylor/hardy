@@ -14,9 +14,7 @@ use hardy_async::{
     sync::RwLock,
     watcher::{WatchMode, watch_dir},
 };
-#[cfg(test)]
-use tokio::sync::watch::Receiver;
-use tokio::sync::watch::Sender;
+use tokio::sync::watch::{Receiver, Sender};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::error;
 
@@ -26,6 +24,7 @@ mod builder;
 mod error;
 mod material;
 pub(crate) mod node_id;
+pub(crate) mod peer;
 mod revocation;
 mod verifier;
 
@@ -104,7 +103,7 @@ impl Tls {
     // Loads the CRLs again and rebuilds both roles' configurations with
     // them, for the handshakes that start afterwards. A set that fails to
     // load leaves the previous set in use.
-    fn reload_crls(&self) -> Result<()> {
+    pub(crate) fn reload_crls(&self) -> Result<()> {
         let crls = self.material.load_crls()?;
         let configs = self.material.configs(&crls)?;
         *self.configs.write() = configs;
@@ -139,7 +138,9 @@ impl Tls {
         tasks.spawn(watch);
     }
 
-    #[cfg(test)]
+    // The CRL sets loaded from now on. A handshake subscribes before it
+    // calls `acceptor` or `connector`, so no set loaded after the
+    // configuration it read goes unseen by its `PeerPath`.
     pub(crate) fn crl_reloads(&self) -> Receiver<u64> {
         self.crl_reloads.subscribe()
     }
