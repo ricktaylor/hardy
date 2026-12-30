@@ -140,4 +140,13 @@ pub enum Error {
     /// The CRL directory contained no loadable CRLs.
     #[error("no CRLs found in CRL directory '{}'", .path.display())]
     CrlsEmpty { path: PathBuf },
+
+    /// Two different CRLs of the same scope, neither newer than the other
+    /// by CRL number or, where either has none, by thisUpdate.
+    #[error(
+        "'{}' and '{}' hold different CRLs of the same scope, and neither is newer",
+        .path.display(),
+        .other.display()
+    )]
+    AmbiguousCrls { path: PathBuf, other: PathBuf },
 }

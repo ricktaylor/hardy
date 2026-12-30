@@ -170,14 +170,17 @@ pub mod tests {
 
     use rcgen::{
         BasicConstraints, Certificate, CertificateParams, CertificateRevocationListParams, DnType,
-        IsCa, Issuer, KeyIdMethod, KeyPair, RevokedCertParams, SerialNumber,
+        IsCa, Issuer, KeyIdMethod, KeyPair, RevokedCertParams, SerialNumber, SigningKey as _,
     };
     use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
     use time::{Duration, OffsetDateTime};
     use tokio::io::duplex;
     use x509_cert::{
         Certificate as X509Certificate,
-        der::{Decode as _, Tag},
+        certificate::Rfc5280,
+        crl::CertificateList,
+        der::{Decode as _, Encode as _, Tag, asn1::BitString, oid::AssociatedOid as _},
+        ext::pkix::CrlNumber,
     };
 
     use super::{ClientAuth, Tls, node_id::tests::subject_alt_name};
@@ -192,6 +195,8 @@ pub mod tests {
     pub struct Pki {
         dir: tempfile::TempDir,
         issuer: Issuer<'static, KeyPair>,
+        // The issuer's key, kept to sign a CRL that rcgen cannot build.
+        key: KeyPair,
         chain: String,
     }
 
@@ -208,6 +213,7 @@ pub mod tests {
 
             Self {
                 dir,
+                key: copy_key(&ca_key),
                 issuer: Issuer::new(params, ca_key),
                 chain: String::new(),
             }
@@ -224,6 +230,7 @@ pub mod tests {
 
             let pki = Self {
                 dir: tempfile::tempdir().unwrap(),
+                key: copy_key(&key),
                 issuer: Issuer::new(params, key),
                 chain: format!("{}{}", ca.pem(), self.chain),
             };
@@ -233,8 +240,19 @@ pub mod tests {
         // Writes to `path` a PEM CRL issued by this CA that revokes the
         // first certificate in each of `revoked`, valid until `next_update`.
         pub fn crl(&self, path: &Path, revoked: &[&Path], next_update: OffsetDateTime) {
+            self.write_crl(path, &self.crl_params(revoked, next_update));
+        }
+
+        // The parameters of a CRL with number 1 that revokes the first
+        // certificate in each of `revoked`, valid for the day until
+        // `next_update`.
+        pub fn crl_params(
+            &self,
+            revoked: &[&Path],
+            next_update: OffsetDateTime,
+        ) -> CertificateRevocationListParams {
             let this_update = next_update - Duration::days(1);
-            let params = CertificateRevocationListParams {
+            CertificateRevocationListParams {
                 this_update,
                 next_update,
                 crl_number: SerialNumber::from(1),
@@ -249,9 +267,33 @@ pub mod tests {
                     })
                     .collect(),
                 key_identifier_method: KeyIdMethod::Sha256,
-            };
+            }
+        }
+
+        // Writes to `path` a PEM CRL issued by this CA from `params`.
+        pub fn write_crl(&self, path: &Path, params: &CertificateRevocationListParams) {
             let crl = params.signed_by(&self.issuer).unwrap();
             fs::write(path, crl.pem().unwrap()).unwrap();
+        }
+
+        // Writes to `path` a DER CRL issued by this CA from `params`, but
+        // without the cRLNumber extension, which rcgen always adds.
+        pub fn write_crl_without_number(
+            &self,
+            path: &Path,
+            params: &CertificateRevocationListParams,
+        ) {
+            let crl = params.signed_by(&self.issuer).unwrap();
+            let mut list = CertificateList::<Rfc5280>::from_der(crl.der()).unwrap();
+            if let Some(extensions) = &mut list.tbs_cert_list.crl_extensions {
+                extensions.retain(|extension| extension.extn_id != CrlNumber::OID);
+            }
+            let signature = self
+                .key
+                .sign(&list.tbs_cert_list.to_der().unwrap())
+                .unwrap();
+            list.signature = BitString::from_bytes(&signature).unwrap();
+            fs::write(path, list.to_der().unwrap()).unwrap();
         }
 
         pub fn ca_certs(&self, name: &str) -> PathBuf {
@@ -300,6 +342,10 @@ pub mod tests {
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.distinguished_name.push(DnType::CommonName, name);
         params
+    }
+
+    fn copy_key(key: &KeyPair) -> KeyPair {
+        KeyPair::try_from(key.serialize_der()).unwrap()
     }
 
     fn serial_number(cert: &Path) -> SerialNumber {
